@@ -25,6 +25,7 @@ use crate::api::access_audit::{grant_actor, record_grant};
 use crate::api::repo_access::RepoAdmin;
 use crate::error::AppError;
 use crate::AppState;
+use rg_core::mirror::push::PushMirrorActivity;
 
 /// A push mirror as the API reports it. The credential never leaves the
 /// server; `has_credentials` says whether one is stored.
@@ -43,6 +44,11 @@ pub struct PushMirrorResponse {
     /// and deleted ones removed there.
     pub force: bool,
     pub enabled: bool,
+    /// A push is under way. How it went is in `last_sync_at` and
+    /// `last_sync_error` once this and `queued` are `false`.
+    pub syncing: bool,
+    /// A push is due and about to begin.
+    pub queued: bool,
     pub next_sync_at: Option<DateTime<Utc>>,
     /// The first ref move the remote has not received yet; `null` when it is
     /// up to date.
@@ -58,8 +64,8 @@ pub struct PushMirrorResponse {
     pub updated_at: DateTime<Utc>,
 }
 
-impl From<rg_db::entities::push_mirror::Model> for PushMirrorResponse {
-    fn from(m: rg_db::entities::push_mirror::Model) -> Self {
+impl PushMirrorResponse {
+    fn new(m: rg_db::entities::push_mirror::Model, activity: PushMirrorActivity) -> Self {
         Self {
             id: m.id,
             url: m.url,
@@ -69,6 +75,8 @@ impl From<rg_db::entities::push_mirror::Model> for PushMirrorResponse {
             sync_interval_seconds: m.sync_interval_seconds,
             force: m.force,
             enabled: m.enabled,
+            syncing: activity.syncing,
+            queued: activity.queued,
             next_sync_at: m.next_sync_at,
             pending_since: m.pending_since,
             last_sync_at: m.last_sync_at,
@@ -79,6 +87,44 @@ impl From<rg_db::entities::push_mirror::Model> for PushMirrorResponse {
             updated_at: m.updated_at,
         }
     }
+}
+
+/// `mirrors` of `repo` with what each is at.
+async fn responses(
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+    mirrors: Vec<rg_db::entities::push_mirror::Model>,
+) -> anyhow::Result<Vec<PushMirrorResponse>> {
+    let activity = rg_core::mirror::push::push_mirror_activity(&state.db, repo, &mirrors).await?;
+    Ok(mirrors
+        .into_iter()
+        .zip(activity)
+        .map(|(mirror, activity)| PushMirrorResponse::new(mirror, activity))
+        .collect())
+}
+
+/// The answer to a write that took place. What the mirror is at is left out when
+/// it cannot be read: the write is not to look like one that failed.
+async fn written(
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+    mirror: rg_db::entities::push_mirror::Model,
+) -> PushMirrorResponse {
+    let read =
+        rg_core::mirror::push::push_mirror_activity(&state.db, repo, std::slice::from_ref(&mirror))
+            .await;
+    let activity = match read {
+        Ok(activity) => activity.first().copied().unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!(
+                push_mirror_id = mirror.id,
+                error = %format!("{error:#}"),
+                "could not find out what a push mirror is at"
+            );
+            PushMirrorActivity::default()
+        }
+    };
+    PushMirrorResponse::new(mirror, activity)
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -163,14 +209,12 @@ pub async fn list_push_mirrors(
     State(state): State<AppState>,
     RepoAdmin { repo, .. }: RepoAdmin,
 ) -> impl IntoResponse {
-    match rg_core::mirror::push::list_push_mirrors(&state.db, repo.id).await {
-        Ok(mirrors) => Json(
-            mirrors
-                .into_iter()
-                .map(PushMirrorResponse::from)
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
+    let mirrors = match rg_core::mirror::push::list_push_mirrors(&state.db, repo.id).await {
+        Ok(mirrors) => mirrors,
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    match responses(&state, &repo, mirrors).await {
+        Ok(mirrors) => Json(mirrors).into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
 }
@@ -228,7 +272,11 @@ pub async fn create_push_mirror(
                 audit_details(&mirror, None),
             )
             .await;
-            (StatusCode::CREATED, Json(PushMirrorResponse::from(mirror))).into_response()
+            (
+                StatusCode::CREATED,
+                Json(written(&state, &repo, mirror).await),
+            )
+                .into_response()
         }
         Err(error) => AppError::from(error).into_response(),
     }
@@ -290,7 +338,7 @@ pub async fn update_push_mirror(
                 audit_details(&mirror, Some(credential)),
             )
             .await;
-            Json(PushMirrorResponse::from(mirror)).into_response()
+            Json(written(&state, &repo, mirror).await).into_response()
         }
         Err(error) => AppError::from(error).into_response(),
     }

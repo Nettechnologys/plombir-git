@@ -1,7 +1,7 @@
 //! REST API handlers for Issues and Issue Comments.
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ use crate::api::user_ref::UserRef;
 use crate::error::AppError;
 use crate::pagination::{PaginatedResponse, PaginationParams};
 use crate::AppState;
+use rg_db::ops::comment_kind::CommentKind;
 
 // ── Request / Response types ────────────────────────────────────────────
 
@@ -337,6 +338,10 @@ pub struct CommentResponse {
     /// set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub html_url: Option<String>,
+    /// The files uploaded into the comment, as its `/assets` lists them.
+    pub attachments: Vec<super::attachments::AttachmentResponse>,
+    /// Who reacted to it, summed up for the caller.
+    pub reactions: Vec<super::reactions::ReactionSummary>,
 }
 
 impl CommentResponse {
@@ -864,20 +869,27 @@ impl CommentPageQuery {
 pub async fn list_comments(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo: repo_model }: RepoRead,
+    headers: HeaderMap,
     Query(query): Query<CommentPageQuery>,
 ) -> impl IntoResponse {
+    let reader = super::auth::extract_user_id(&headers, &state.jwt_secret);
     match rg_core::issue::list_comments(&state.db, &owner, &repo, number, query.page()).await {
         Ok(comments) => {
-            let links = crate::html_url::Links::new(&state, &owner, &repo);
-            let comments = match comments_with_authors(&state.db, comments).await {
-                Ok(comments) => comments
-                    .into_iter()
-                    .map(|comment| comment.linked(&links, number))
-                    .collect::<Vec<_>>(),
-                Err(error) => return error.into_response(),
-            };
-            (StatusCode::OK, Json(comments)).into_response()
+            match comment_responses(
+                &state,
+                &owner,
+                &repo,
+                repo_model.id,
+                Some(number),
+                comments,
+                reader,
+            )
+            .await
+            {
+                Ok(comments) => (StatusCode::OK, Json(comments)).into_response(),
+                Err(error) => error.into_response(),
+            }
         }
         Err(e) => AppError::from(e).into_response(),
     }
@@ -903,7 +915,8 @@ pub async fn add_comment(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
     RepoAuthRead {
-        actor_id: user_id, ..
+        repo: repo_model,
+        actor_id: user_id,
     }: RepoAuthRead,
     Json(req): Json<CreateCommentRequest>,
 ) -> impl IntoResponse {
@@ -911,13 +924,20 @@ pub async fn add_comment(
         .await
     {
         Ok(comment) => {
-            let comment = match comment_with_author(&state.db, comment).await {
-                Ok(comment) => {
-                    comment.linked(&crate::html_url::Links::new(&state, &owner, &repo), number)
-                }
-                Err(error) => return error.into_response(),
-            };
-            (StatusCode::CREATED, Json(comment)).into_response()
+            match comment_response(
+                &state,
+                &owner,
+                &repo,
+                repo_model.id,
+                Some(number),
+                comment,
+                user_id,
+            )
+            .await
+            {
+                Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
+                Err(error) => error.into_response(),
+            }
         }
         // Empty body → 400 (typed in the service), unknown issue → 404, failed
         // insert → 5xx. All three used to be 400.
@@ -994,18 +1014,69 @@ async fn issues_with_authors(
     Ok(responses)
 }
 
-async fn comment_with_author(
-    db: &sea_orm::DatabaseConnection,
+/// `comments` as every answer that carries them shows them: with their authors,
+/// their links, the files uploaded into them and the reactions to them, `reader`
+/// being told their own. What it asks of the database does not grow with the
+/// number of comments.
+async fn comment_responses(
+    state: &AppState,
+    owner: &str,
+    repo_name: &str,
+    repo_id: i64,
+    issue_number: Option<i64>,
+    comments: Vec<rg_db::entities::issue_comment::Model>,
+    reader: Option<i64>,
+) -> Result<Vec<CommentResponse>, AppError> {
+    let ids: Vec<i64> = comments.iter().map(|comment| comment.id).collect();
+    let mut attachments = super::attachments::of_comments(
+        &state.db,
+        owner,
+        repo_name,
+        repo_id,
+        CommentKind::Issue,
+        &ids,
+    )
+    .await?;
+    let mut reactions =
+        super::reactions::of_comments(&state.db, CommentKind::Issue, &ids, reader).await?;
+    let links = crate::html_url::Links::new(state, owner, repo_name);
+    Ok(comments_with_authors(&state.db, comments)
+        .await?
+        .into_iter()
+        .map(|mut response| {
+            let id = response.comment.id;
+            response.attachments = attachments.remove(&id).unwrap_or_default();
+            response.reactions = reactions.remove(&id).unwrap_or_default();
+            match issue_number {
+                Some(number) => response.linked(&links, number),
+                None => response,
+            }
+        })
+        .collect())
+}
+
+/// One comment; see [`comment_responses`].
+async fn comment_response(
+    state: &AppState,
+    owner: &str,
+    repo_name: &str,
+    repo_id: i64,
+    issue_number: Option<i64>,
     comment: rg_db::entities::issue_comment::Model,
+    actor_id: i64,
 ) -> Result<CommentResponse, AppError> {
-    let mut names = super::author_names::AuthorNames::default();
-    let (author, author_bot_owner) = names.author(db, comment.author_id).await?;
-    Ok(CommentResponse {
-        comment,
-        author,
-        author_bot_owner,
-        html_url: None,
-    })
+    comment_responses(
+        state,
+        owner,
+        repo_name,
+        repo_id,
+        issue_number,
+        vec![comment],
+        Some(actor_id),
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| AppError::internal("a comment was lost on the way to its answer"))
 }
 
 async fn comments_with_authors(
@@ -1024,6 +1095,8 @@ async fn comments_with_authors(
             author,
             author_bot_owner,
             html_url: None,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
         });
     }
     Ok(responses)
@@ -1444,15 +1517,18 @@ pub async fn edit_comment(
                     Ok(issue) => issue.map(|issue| issue.number),
                     Err(error) => return AppError::from(error).into_response(),
                 };
-            match comment_with_author(&state.db, comment).await {
-                Ok(comment) => {
-                    let comment = match issue_number {
-                        Some(number) => comment
-                            .linked(&crate::html_url::Links::new(&state, &owner, &name), number),
-                        None => comment,
-                    };
-                    (StatusCode::OK, Json(comment)).into_response()
-                }
+            match comment_response(
+                &state,
+                &owner,
+                &name,
+                repo.id,
+                issue_number,
+                comment,
+                actor_id,
+            )
+            .await
+            {
+                Ok(comment) => (StatusCode::OK, Json(comment)).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -1644,10 +1720,10 @@ mod author_enrichment_tests {
         assert_eq!(enriched.author.as_deref(), Some("enrichment-author"));
         assert_eq!(enriched.issue.labels, None);
 
-        let enriched = comment_with_author(&db, comment(1, i64::MAX))
+        let enriched = comments_with_authors(&db, vec![comment(1, i64::MAX)])
             .await
             .expect("missing author is a valid result");
-        assert_eq!(enriched.author, None);
+        assert_eq!(enriched[0].author, None);
     }
 
     /// How many statements `issues_with_authors` sends for a page whose

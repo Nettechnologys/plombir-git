@@ -4,11 +4,13 @@
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import { packages } from '#lib/api/client.svelte';
   import type { PackageVersionAddress } from '#lib/api/packageVersion';
+  import { isGone } from '#lib/api/error';
   import { nextYankState } from '#lib/api/packageYank';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
   import { packageFormatLabel } from '#lib/packageFormats';
   import {
     packageInstallSnippet,
@@ -50,6 +52,7 @@
   let busyVersions = $state<Set<string>>(new Set());
   const packageRequests = new LatestRepositoryResourceRequestFence<string>();
   let routeGeneration = 0;
+  const focus = focusHold();
 
   $effect(() => {
     routeGeneration += 1;
@@ -103,6 +106,7 @@
 
   function claimVersion(version: string): boolean {
     if (isVersionBusy(version)) return false;
+    focus.take();
     busyVersions = new Set(busyVersions).add(version);
     return true;
   }
@@ -111,6 +115,9 @@
     const next = new Set(busyVersions);
     next.delete(version);
     busyVersions = next;
+    // A change took the place of a read that was under way: it is still owed.
+    if (loading) void loadPackage();
+    void focus.giveBack();
   }
 
   async function loadPackage() {
@@ -121,7 +128,6 @@
     const identity = packageIdentity(expectedFormat, expectedName);
     const claim = packageRequests.begin(expectedOwner, expectedRepo, identity);
     loading = true;
-    error = '';
     try {
       const [info, versionRes] = await Promise.all([
         packages.get(expectedOwner, expectedRepo, expectedFormat, expectedName),
@@ -131,7 +137,13 @@
       packageInfo = info;
       versions = versionRes.versions || [];
     } catch (e: any) {
-      if (packageRequests.owns(claim, owner!, repo!, packageIdentity(format!, name!))) error = e.message;
+      if (!packageRequests.owns(claim, owner!, repo!, packageIdentity(format!, name!))) return;
+      error = e.message;
+      // The last version took the package with it.
+      if (isGone(e)) {
+        packageInfo = null;
+        versions = [];
+      }
     } finally {
       if (packageRequests.owns(claim, owner!, repo!, packageIdentity(format!, name!))) loading = false;
     }
@@ -162,6 +174,7 @@
     const expectedRoute = routeGeneration;
     const versionName = versionLabel(version);
     if (!claimVersion(versionName)) return;
+    error = '';
     packageRequests.begin(expectedOwner, expectedRepo, packageIdentity(expectedFormat, expectedName));
     try {
       await packages.delete(expectedOwner, expectedRepo, expectedFormat, expectedName, versionAddress(version));
@@ -255,7 +268,7 @@
     <ErrorBanner message={error} />
   {/if}
 
-  {#if loading}
+  {#if loading && !packageInfo}
     <p class="loading-text">{t('common.loading')}</p>
   {:else if !packageInfo}
     <div class="empty">
@@ -286,7 +299,7 @@
         {#if publicSource}
           <p class="install-note">{t('packages.public_dependencies', { option: publicSource })}</p>
         {/if}
-        {#each versions as version}
+        {#each versions as version (versionLabel(version))}
           <div class="version-card" class:yanked={version.is_yanked}>
             <div class="version-header">
               <span class="version-name">v{versionLabel(version)}</span>

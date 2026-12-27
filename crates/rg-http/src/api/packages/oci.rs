@@ -74,7 +74,7 @@ pub(crate) async fn oci_image_size(
 
 /// Delete an OCI image from the browser using the ordinary repository write
 /// gate. The registry's Docker endpoint has its own token authentication.
-#[utoipa::path(delete, path = "/repos/{owner}/{name}/packages/oci/images/{digest}", tag = "Packages", responses((status = 202, description = "Image retired; unreferenced bytes await GC"), (status = 404, description = "Image absent")))]
+#[utoipa::path(delete, path = "/repos/{owner}/{name}/packages/oci/images/{digest}", tag = "Packages", responses((status = 202, description = "Image retired; unreferenced bytes await GC"), (status = 404, description = "Image absent"), (status = 503, description = "Something is being published into the repository; try again later", body = serde_json::Value)))]
 pub async fn delete_oci_image(
     State(state): State<AppState>,
     Path((owner, name, digest)): Path<(String, String, String)>,
@@ -114,13 +114,13 @@ pub async fn delete_oci_image(
         Ok(rg_db::ops::oci_ops::ManifestDeleteOutcome::ReferencedByIndex) => {
             AppError::conflict("OCI manifest is referenced by an image index").into_response()
         }
-        Err(crate::oci::ManifestRetireError::Lease(error)) => {
-            AppError::internal(format!("OCI metadata is busy: {error:#}")).into_response()
-        }
         Err(crate::oci::ManifestRetireError::LeaseRecovered) => {
-            AppError::service_unavailable("OCI metadata lease was recovered; retry deletion")
+            AppError::TryAgain("an earlier push was not finished; try again".to_string())
                 .into_response()
         }
-        Err(crate::oci::ManifestRetireError::Store(error)) => AppError::from(error).into_response(),
+        Err(
+            crate::oci::ManifestRetireError::Lease(error)
+            | crate::oci::ManifestRetireError::Store(error),
+        ) => AppError::from(error).into_response(),
     }
 }

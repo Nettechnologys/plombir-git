@@ -14,6 +14,8 @@ use crate::stored_file::{self, Asked, Packing, StoredFile};
 use crate::AppState;
 use rg_core::attachment::AttachmentTarget;
 use rg_core::platform::fs::discard_file_async;
+use rg_db::ops::comment_kind::CommentKind;
+use std::collections::HashMap;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -439,6 +441,36 @@ async fn list(
         .into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
+}
+
+/// The attachments of the comments `comment_ids`, by comment, as the list of
+/// each of them answers. The answers that carry comments carry these with them,
+/// so a page of comments does not ask for the files of every one.
+pub(crate) async fn of_comments(
+    db: &rg_db::DatabaseConnection,
+    owner: &str,
+    repo_name: &str,
+    repo_id: i64,
+    kind: CommentKind,
+    comment_ids: &[i64],
+) -> Result<HashMap<i64, Vec<AttachmentResponse>>, AppError> {
+    let target = match kind {
+        CommentKind::Issue => TargetKind::IssueComment,
+        CommentKind::Review => TargetKind::ReviewComment,
+    };
+    let found = rg_core::attachment::attachments_of_comments(db, repo_id, kind, comment_ids)
+        .await
+        .map_err(AppError::from)?;
+    Ok(found
+        .into_iter()
+        .map(|(comment, attachments)| {
+            let attachments = attachments
+                .into_iter()
+                .map(|attachment| response(owner, repo_name, target, comment, attachment))
+                .collect();
+            (comment, attachments)
+        })
+        .collect())
 }
 
 /// Where an in-flight attachment is staged and what has to be true about it.

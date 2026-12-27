@@ -151,6 +151,7 @@ fn repo_tail(path: &str) -> Option<&str> {
 const GLOBAL_ID_PLACEHOLDERS: &[&str] = &[
     "id",
     "comment_id",
+    "reaction_id",
     "attachment_id",
     "asset_id",
     "release_id",
@@ -252,10 +253,12 @@ struct Ids {
     issue_comment: i64,
     issue_attachment: i64,
     comment_attachment: i64,
+    issue_reaction: i64,
     pr_attachment: i64,
     pr_review: i64,
     review_comment: i64,
     review_comment_attachment: i64,
+    review_reaction: i64,
     wiki_revision: i64,
     hook: i64,
     delivery: i64,
@@ -297,10 +300,12 @@ impl Ids {
             issue_comment: ABSENT_ID,
             issue_attachment: ABSENT_ID,
             comment_attachment: ABSENT_ID,
+            issue_reaction: ABSENT_ID,
             pr_attachment: ABSENT_ID,
             pr_review: ABSENT_ID,
             review_comment: ABSENT_ID,
             review_comment_attachment: ABSENT_ID,
+            review_reaction: ABSENT_ID,
             wiki_revision: ABSENT_ID,
             hook: ABSENT_ID,
             delivery: ABSENT_ID,
@@ -540,6 +545,18 @@ async fn seed_vault(
             "victim issue-comment attachment",
         )
         .await;
+    ids.issue_reaction = fx
+        .create_id(
+            token,
+            fx.url(
+                VICTIM,
+                VAULT,
+                &format!("/issues/comments/{}/reactions", ids.issue_comment),
+            ),
+            serde_json::json!({"content": "eyes"}),
+            "victim issue-comment reaction",
+        )
+        .await;
     ids.time_entry = fx
         .create_id(
             token,
@@ -635,6 +652,18 @@ async fn seed_vault(
                 &format!("/pulls/comments/{}/assets", ids.review_comment),
             ),
             "victim review-comment attachment",
+        )
+        .await;
+    ids.review_reaction = fx
+        .create_id(
+            token,
+            fx.url(
+                VICTIM,
+                VAULT,
+                &format!("/pulls/comments/{}/reactions", ids.review_comment),
+            ),
+            serde_json::json!({"content": "eyes"}),
+            "victim review-comment reaction",
         )
         .await;
 
@@ -1001,6 +1030,16 @@ fn coverage(tail: &str, ids: &Ids) -> Coverage {
             ("comment_id", ids.issue_comment),
             ("attachment_id", ids.comment_attachment),
         ]),
+        "/issues/comments/{comment_id}/reactions" => probe(&[("comment_id", ids.issue_comment)]),
+        "/issues/comments/{comment_id}/reactions/{reaction_id}" => probe(&[
+            ("comment_id", ids.issue_comment),
+            ("reaction_id", ids.issue_reaction),
+        ]),
+        "/pulls/comments/{comment_id}/reactions" => probe(&[("comment_id", ids.review_comment)]),
+        "/pulls/comments/{comment_id}/reactions/{reaction_id}" => probe(&[
+            ("comment_id", ids.review_comment),
+            ("reaction_id", ids.review_reaction),
+        ]),
         "/issues/{number}/time/{id}" => probe(&[("id", ids.time_entry)]),
         // Comment moderation (card_60961272e1ba): edit and delete.
         "/issues/comments/{comment_id}" => probe(&[("comment_id", ids.issue_comment)]),
@@ -1121,6 +1160,9 @@ fn body_for(method: &str, tail: &str, ids: &Ids) -> Body {
         }
         "/boards/{id}/cards/reorder" => {
             Body::Json(serde_json::json!({"positions": [[ids.card, 0]]}))
+        }
+        "/issues/comments/{comment_id}/reactions" | "/pulls/comments/{comment_id}/reactions" => {
+            Body::Json(serde_json::json!({"content": "eyes"}))
         }
         "/pulls/{number}/reviews/{id}/dismiss" => {
             Body::Json(serde_json::json!({"message": "probe"}))

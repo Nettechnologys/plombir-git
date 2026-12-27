@@ -74,11 +74,14 @@
     if (next) agentsEnabled = next.agents_enabled;
   }
 
+  // A list of bots that was read again hands over the same name anew, and that is
+  // no reason to read the profile over what is being typed.
+  const shownBot = $derived(username);
   $effect(() => {
     // The profile of another bot is not this one's while this one's is loading.
     loaded = false;
     fill(null);
-    load(username);
+    load(shownBot);
   });
 
   async function load(bot: string) {

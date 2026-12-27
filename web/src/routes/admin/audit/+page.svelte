@@ -27,6 +27,9 @@
   let detailLoading = $state(false);
   let detailError = $state('');
   const logLoadFence = new LatestRequestFence<string>();
+  // Which filter and page the rows on the screen are of: they stay there until
+  // the ones that were asked for are read.
+  let listed = '';
   const detailLoadFence = new LatestRequestFence<string>();
 
   // Predefined action groups for the filter dropdown
@@ -94,11 +97,13 @@
       });
       if (!logLoadFence.owns(claim, identity)) return;
       logs = result.logs;
+      listed = identity;
       total = result.total;
       totalPages = Math.max(1, Math.ceil(result.total / result.per_page));
     } catch (e: any) {
       if (!logLoadFence.owns(claim, identity)) return;
       error = e.message || t('errors.load_failed');
+      if (listed !== identity) logs = [];
     } finally {
       if (logLoadFence.owns(claim, identity)) loading = false;
     }
@@ -199,12 +204,12 @@
     <ErrorBanner message={error} />
   {/if}
 
-  {#if loading}
+  {#if loading && logs.length === 0}
     <p class="loading">{t('common.loading')}</p>
   {:else if logs.length === 0}
     <p class="empty">{t('admin.audit.empty')}</p>
   {:else}
-    <div class="table-wrap">
+    <div class="table-wrap" aria-busy={loading}>
       <table class="audit-table">
         <thead>
           <tr>
@@ -217,7 +222,7 @@
           </tr>
         </thead>
         <tbody>
-          {#each logs as log}
+          {#each logs as log (log.id)}
             <tr>
               <td class="time-cell" title={formatDateTime(log.created_at)}>
                 {formatDate(log.created_at)}

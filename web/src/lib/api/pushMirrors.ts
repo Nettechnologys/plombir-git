@@ -13,6 +13,10 @@ export interface PushMirror {
   /** The remote is kept an exact copy: rewritten branches are overwritten, deleted ones removed. */
   force: boolean;
   enabled: boolean;
+  /** A push is under way. */
+  syncing: boolean;
+  /** A push is due and about to begin. */
+  queued: boolean;
   next_sync_at: string | null;
   /** The first ref move the remote has not received; `null` when it is up to date. */
   pending_since: string | null;

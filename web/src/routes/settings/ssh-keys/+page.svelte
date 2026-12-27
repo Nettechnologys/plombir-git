@@ -7,6 +7,7 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
   const confirmer = createConfirmer();
 
   let keys = $state<SshKey[]>([]);
@@ -18,6 +19,7 @@
   let title = $state('');
   let publicKey = $state('');
   const listRequests = new LatestRequestFence<'ssh-keys'>();
+  const focus = focusHold();
 
   $effect(() => {
     if (!isAuthReady()) return;
@@ -46,6 +48,7 @@
 
   function claimKey(id: number): boolean {
     if (busyKeyIds.has(id)) return false;
+    focus.take();
     busyKeyIds = new Set(busyKeyIds).add(id);
     return true;
   }
@@ -54,6 +57,7 @@
     const next = new Set(busyKeyIds);
     next.delete(id);
     busyKeyIds = next;
+    void focus.giveBack();
   }
 
   async function addKey(event: SubmitEvent) {
@@ -68,6 +72,7 @@
       return;
     }
 
+    focus.take();
     try {
       adding = true;
       error = '';
@@ -81,6 +86,7 @@
       error = err.message || t('ssh_keys.add_failed');
     } finally {
       adding = false;
+      void focus.giveBack();
     }
   }
 
@@ -158,7 +164,7 @@
 
   <section class="section">
     <h2>{t('ssh_keys.existing')}</h2>
-    {#if loading}
+    {#if loading && keys.length === 0}
       <p class="muted">{t('ssh_keys.loading')}</p>
     {:else if keys.length === 0}
       <div class="empty-state">{t('ssh_keys.empty')}</div>

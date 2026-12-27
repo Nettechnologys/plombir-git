@@ -169,6 +169,14 @@ async fn runner_status(db: &DatabaseConnection, runner_id: i64) -> String {
         .status
 }
 
+/// Retire a runner as the watchdog does that has just read its row.
+async fn retire(db: &DatabaseConnection, runner_id: i64) -> anyhow::Result<Option<u64>> {
+    let runner = rg_db::ops::runner_ops::find_by_id(db, runner_id)
+        .await?
+        .expect("the runner is there");
+    rg_db::ops::runner_ops::retire_unreachable_runner(db, runner_id, runner.last_seen_at).await
+}
+
 /// The healthy path, so the convergence test below cannot pass by the
 /// retirement quietly doing nothing at all.
 #[tokio::test]
@@ -181,11 +189,11 @@ async fn a_runner_that_stopped_answering_loses_its_jobs_and_its_status() {
         "the fixture runner is not a candidate, so nothing below is being tested"
     );
 
-    let released = rg_db::ops::runner_ops::retire_unreachable_runner(&db, runner_id)
+    let released = retire(&db, runner_id)
         .await
         .expect("retire the unreachable runner");
 
-    assert_eq!(released, 1, "the runner's job was not handed back");
+    assert_eq!(released, Some(1), "the runner's job was not handed back");
     assert_eq!(job_status(&db, job_id).await, "pending");
     assert_eq!(runner_status(&db, runner_id).await, "offline");
     assert!(
@@ -212,7 +220,7 @@ async fn a_refused_job_reset_leaves_the_runner_where_the_next_tick_finds_it() {
     .await
     .expect("hide the jobs table");
 
-    let refused = rg_db::ops::runner_ops::retire_unreachable_runner(&db, runner_id).await;
+    let refused = retire(&db, runner_id).await;
     assert!(
         refused.is_err(),
         "the reset was supposed to fail; the rest of this test proves nothing"
@@ -238,10 +246,10 @@ async fn a_refused_job_reset_leaves_the_runner_where_the_next_tick_finds_it() {
     .await
     .expect("restore the jobs table");
 
-    let released = rg_db::ops::runner_ops::retire_unreachable_runner(&db, runner_id)
+    let released = retire(&db, runner_id)
         .await
         .expect("the retry retires the runner");
-    assert_eq!(released, 1);
+    assert_eq!(released, Some(1));
     assert_eq!(job_status(&db, job_id).await, "pending");
     assert_eq!(runner_status(&db, runner_id).await, "offline");
 }
@@ -267,17 +275,17 @@ async fn read_job(db: &DatabaseConnection, job_id: i64) -> rg_db::entities::pipe
 /// started, so that is ended and not handed to somebody else.
 #[tokio::test]
 async fn a_started_job_of_a_silent_runner_is_ended_and_not_handed_back() {
-    use rg_db::ops::{pipeline_ops, runner_ops};
+    use rg_db::ops::pipeline_ops;
 
     let (db, _temp) = setup().await;
     let (job_id, runner_id) = unreachable_runner_holding_a_job(&db, "started").await;
     let job = start(&db, job_id).await;
 
     assert_eq!(
-        runner_ops::retire_unreachable_runner(&db, runner_id)
+        retire(&db, runner_id)
             .await
             .expect("retire the unreachable runner"),
-        0,
+        Some(0),
         "a job that may still be running was handed back"
     );
     assert_eq!(job_status(&db, job_id).await, "running");
@@ -319,6 +327,50 @@ async fn a_job_heard_of_since_it_was_read_is_not_ended() {
         .expect("the job is left alone")
         .is_none());
     assert_eq!(job_status(&db, job_id).await, "running");
+}
+
+/// card_cfca8288b50e: the same for the runner itself, and for a job whose runner
+/// has no row.
+#[tokio::test]
+async fn who_was_heard_of_since_the_watchdog_looked_stays_at_work() {
+    use rg_db::ops::{pipeline_ops, runner_ops};
+
+    let (db, _temp) = setup().await;
+    let (job_id, runner_id) = unreachable_runner_holding_a_job(&db, "spoke-up").await;
+    let as_read = runner_ops::find_by_id(&db, runner_id)
+        .await
+        .expect("read the runner")
+        .expect("the runner is there");
+    runner_ops::update_heartbeat(&db, runner_id)
+        .await
+        .expect("the runner says that it is there");
+    assert_eq!(
+        runner_ops::retire_unreachable_runner(&db, runner_id, as_read.last_seen_at)
+            .await
+            .expect("the runner is left alone"),
+        None
+    );
+    assert_eq!(runner_status(&db, runner_id).await, "online");
+    assert_eq!(
+        job_status(&db, job_id).await,
+        "assigned",
+        "a job was taken from a runner that is there"
+    );
+
+    let as_read = start(&db, job_id).await;
+    runner_ops::update_heartbeat_of_held_jobs(&db, runner_id, &[(job_id, Some(as_read.attempt))])
+        .await
+        .expect("something is heard of the job");
+    assert!(!pipeline_ops::reset_stuck_job(&db, &as_read)
+        .await
+        .expect("the job is left alone"));
+    assert_eq!(job_status(&db, job_id).await, "running");
+
+    let unchanged = read_job(&db, job_id).await;
+    assert!(pipeline_ops::reset_stuck_job(&db, &unchanged)
+        .await
+        .expect("nothing was heard of the job since"));
+    assert_eq!(job_status(&db, job_id).await, "pending");
 }
 
 /// A stop gives back what the stopping process has, and a report about an

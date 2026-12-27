@@ -6,6 +6,7 @@
   import { createT } from '#lib/i18n';
   import Modal from '#lib/components/Modal.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
   import { safeHexColor } from '#lib/utils/color';
 
   interface Label {
@@ -47,6 +48,7 @@
   let canWrite = $derived(permission.canWrite);
   const listRequests = new LatestRepositoryRequestFence();
   let routeGeneration = 0;
+  const focus = focusHold();
   let successTimer: ReturnType<typeof setTimeout> | undefined;
 
   const presetColors = [
@@ -86,6 +88,7 @@
 
   function claimMutation(key: string): boolean {
     if (isBusy(key)) return false;
+    focus.take();
     busyRows = new Set(busyRows).add(key);
     return true;
   }
@@ -94,6 +97,7 @@
     const next = new Set(busyRows);
     next.delete(key);
     busyRows = next;
+    void focus.giveBack();
   }
 
   function clearSuccessTimer(): void {
@@ -359,7 +363,7 @@
   {/if}
   
   <!-- Labels List -->
-  {#if loading}
+  {#if loading && labelList.length === 0}
     <div class="loading">{t('common.loading')}</div>
   {:else if labelList.length === 0}
     <div class="empty-state">

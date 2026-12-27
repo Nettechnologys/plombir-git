@@ -1,5 +1,7 @@
 {
   "common": {
+    "show_all": "Show all",
+    "show_less": "Show less",
     "sign_in": "Sign in",
     "sign_out": "Sign out",
     "cancel": "Cancel",
@@ -1463,6 +1465,8 @@
       "created": "Mirror configured.",
       "updated": "Mirror settings saved.",
       "deleted": "Mirror deleted.",
+      "syncing": "Syncing...",
+      "synced": "Mirror synced.",
       "sync_started": "Mirror sync requested.",
       "delete_confirm": "Delete this mirror configuration?",
       "url_required": "Enter a remote Git URL.",
@@ -1500,6 +1504,8 @@
       "created": "Push mirror added. The first push starts shortly.",
       "updated": "Push mirror updated.",
       "deleted": "Push mirror deleted.",
+      "syncing": "Pushing...",
+      "synced": "Pushed to {url}.",
       "sync_started": "Push queued.",
       "url_required": "Enter the remote's Git URL.",
       "load_failed": "Failed to load push mirrors",
@@ -2587,6 +2593,21 @@
     "delete_failed": "Deleting the comment failed",
     "delete_title": "Delete comment?",
     "delete_confirm": "The comment and its attachments are removed for everyone. This cannot be undone."
+  },
+  "reactions": {
+    "title": "Reactions",
+    "add": "Add a reaction",
+    "given": "{reaction}: {count}. {names}",
+    "and_others": "{names} and {count} more",
+    "failed": "The reaction could not be saved",
+    "thumbs_up": "Thumbs up",
+    "thumbs_down": "Thumbs down",
+    "laugh": "Laugh",
+    "hooray": "Hooray",
+    "confused": "Confused",
+    "heart": "Heart",
+    "rocket": "Rocket",
+    "eyes": "Eyes"
   },
   "notification_settings": {
     "telegram": "Telegram",

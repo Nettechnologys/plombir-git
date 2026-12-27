@@ -2261,3 +2261,15 @@ async fn matrices_expanded_side_by_side_share_a_limit_on_a_server_database() {
         "{refused:?}"
     );
 }
+
+/// The unique keys, the window functions of the summary and the reactions that
+/// are sent at the same moment are the database's to get right
+/// (card_17593f7f902c).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn reactions_live_through_the_api_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, db, _dir) = server_app().await;
+    crate::comment_reaction_tests::reactions_are_given_read_and_taken_back(&base, &db, &unique(""))
+        .await;
+}

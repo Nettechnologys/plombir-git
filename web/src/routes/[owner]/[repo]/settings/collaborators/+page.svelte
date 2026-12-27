@@ -6,6 +6,7 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
   import { askingAboutLeftAccess, stillStopping } from '#lib/leftAccess';
 
   const t = createT();
@@ -23,6 +24,10 @@
   let busyRows = $state<Set<string>>(new Set());
   const listRequests = new LatestRepositoryRequestFence();
   let routeGeneration = 0;
+  const focus = focusHold();
+  // Chosen in a row and not saved yet, by the id of the row. Reading the list
+  // again leaves it alone.
+  let picked = $state<Record<number, string>>({});
 
   // The collaborator's account name, or the bare id when the row outlives the
   // account it points at. A list that answers "who can push here" must name
@@ -47,6 +52,7 @@
     const expectedRepo = repo;
     routeGeneration += 1;
     collaboratorList = [];
+    picked = {};
     loading = true;
     error = '';
     success = '';
@@ -71,6 +77,7 @@
 
   function claimMutation(key: string): boolean {
     if (isBusy(key)) return false;
+    focus.take();
     busyRows = new Set(busyRows).add(key);
     return true;
   }
@@ -79,6 +86,7 @@
     const next = new Set(busyRows);
     next.delete(key);
     busyRows = next;
+    void focus.giveBack();
   }
 
   async function loadCollaborators(expectedOwner: string, expectedRepo: string) {
@@ -145,7 +153,7 @@
     const expectedOwner = owner;
     const expectedRepo = repo;
     const expectedRoute = routeGeneration;
-    const expectedPermission = collaborator.permission;
+    const expectedPermission = picked[collaborator.id] ?? collaborator.permission;
     const key = rowKey(collaborator.id);
     if (!claimMutation(key)) return;
     try {
@@ -158,6 +166,10 @@
         expectedPermission,
       );
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
+      collaboratorList = collaboratorList.map((row) =>
+        row.id === collaborator.id ? { ...row, permission: expectedPermission } : row,
+      );
+      delete picked[collaborator.id];
       success = [t('settings.collaborators.updated'), stillStopping(t, answer)].filter(Boolean).join(' ');
       await loadCollaborators(expectedOwner, expectedRepo);
     } catch (err: any) {
@@ -259,7 +271,7 @@
   <section class="section">
     <h2>{t('settings.collaborators.current')}</h2>
 
-    {#if loading}
+    {#if loading && collaboratorList.length === 0}
       <div class="loading">{t('common.loading')}</div>
     {:else if collaboratorList.length === 0}
       <div class="empty-state">{t('settings.collaborators.empty')}</div>
@@ -289,7 +301,11 @@
                   {/if}
                 </td>
                 <td>
-                  <select bind:value={collaborator.permission} disabled={isBusy(rowKey(collaborator.id))}>
+                  <select
+                    value={picked[collaborator.id] ?? collaborator.permission}
+                    onchange={(event) => (picked[collaborator.id] = event.currentTarget.value)}
+                    disabled={isBusy(rowKey(collaborator.id))}
+                  >
                     {#each permissionOptions as option}
                       <option value={option.value}>{option.label}</option>
                     {/each}

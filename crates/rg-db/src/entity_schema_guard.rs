@@ -88,6 +88,7 @@ probed_entities!(
     ci_schedule_tick,
     ci_secret,
     ci_variable,
+    comment_reaction,
     commit_signing_key,
     commit_status,
     deploy_key,

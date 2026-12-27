@@ -334,6 +334,77 @@ async fn mfa_completion_losing_to_retirement_or_delete_issues_no_session() {
     }
 }
 
+/// card_1c11612be65d: an account that is changed between the check of the code
+/// and the end of the login gets no session, and keeps its failures and the time
+/// of its last login.
+#[tokio::test]
+async fn mfa_completion_losing_to_a_change_of_the_account_records_nothing() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let account = async |user_id| {
+        rg_db::ops::user_ops::find_by_id(&db, user_id)
+            .await
+            .expect("read the account")
+            .expect("the account exists")
+    };
+
+    for (index, change) in [
+        "password_hash = 'another', session_version = session_version + 1",
+        "mfa_enabled = 0, totp_secret = NULL",
+        "totp_secret = 'another'",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let username = format!("mfa_change_{index}");
+        let (token, user_id) =
+            register_full(&base, &username, &format!("{username}@example.invalid")).await;
+        let secret = setup_mfa(&base, &token).await;
+        let primary = login(&base, &username).await;
+        let challenge = live_cookie(&primary, "plombir_git_mfa_challenge")
+            .expect("the primary factor issued an MFA challenge");
+        rg_db::ops::user_ops::record_failed_login(&db, user_id, 5)
+            .await
+            .expect("seed a failure");
+        let before = account(user_id).await;
+        assert_eq!(before.login_attempts, 1);
+        let log_before = successful_login_count(&db).await;
+        // The code is spent right after it was checked, and nothing else is
+        // written before the login ends.
+        db.execute_unprepared(&format!(
+            "CREATE TRIGGER mfa_change_{index} AFTER UPDATE OF totp_last_step ON users \
+             WHEN OLD.id = {user_id} \
+             BEGIN UPDATE users SET {change} WHERE id = OLD.id; END"
+        ))
+        .await
+        .expect("install the competing change");
+
+        let response = reqwest::Client::new()
+            .post(format!("{base}/api/v1/users/mfa/verify"))
+            .header(
+                reqwest::header::COOKIE,
+                format!("plombir_git_mfa_challenge={challenge}"),
+            )
+            .json(&serde_json::json!({
+                "username": username,
+                "code": current_code(&secret),
+                "backup": false,
+            }))
+            .send()
+            .await
+            .expect("finish MFA login");
+        assert_no_published_login(response, &format!("MFA completion vs {change}")).await;
+
+        let after = account(user_id).await;
+        assert_ne!(
+            after.totp_last_step, before.totp_last_step,
+            "{change}: the code was never checked"
+        );
+        assert_eq!(after.login_attempts, 1, "{change}: the failures are gone");
+        assert_eq!(after.last_login_at, before.last_login_at, "{change}");
+        assert_eq!(successful_login_count(&db).await, log_before);
+    }
+}
+
 #[tokio::test]
 async fn login_finalizer_failure_is_a_server_error_not_a_credential_verdict() {
     let (base, db) = spawn_test_app_with_db().await;
@@ -409,8 +480,11 @@ fn every_http_login_path_finalizes_before_it_publishes_success() {
 
     let mfa_finalizer = function_body("api/mfa.rs", "finalize_mfa_login");
     assert!(
-        code_position(&mfa_finalizer, "record_successful_login(", "MFA finalizer",)
-            < code_position(&mfa_finalizer, "log_attempt(", "MFA finalizer"),
+        code_position(
+            &mfa_finalizer,
+            "record_successful_login_for_proved_account(",
+            "MFA finalizer",
+        ) < code_position(&mfa_finalizer, "log_attempt(", "MFA finalizer"),
         "MFA success was logged before the lifecycle finalizer"
     );
     let mfa = function_body("api/mfa.rs", "verify_mfa");

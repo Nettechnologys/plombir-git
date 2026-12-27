@@ -2,7 +2,7 @@ import { marked } from 'marked';
 import { fragmentId } from '#lib/htmlUrlTargets';
 import { resolveRepositoryLinks, type RepositoryLinkTargets } from '#lib/repoReadme';
 import { escapeHtml } from '#lib/utils/search';
-import { elementsBelow, htmlTagName, parseBody, unwrapElement } from '#lib/utils/untrustedDom';
+import { attributeOf, elementsBelow, htmlTagName, markBefore, parseBody, unwrapElement } from '#lib/utils/untrustedDom';
 
 const ALLOWED_TAGS = new Set([
   'a',
@@ -107,9 +107,25 @@ function nameCheckbox(box: Element) {
   if (name) box.setAttribute('aria-label', name);
 }
 
-function sanitizeElement(element: Element) {
+/**
+ * What the ids of a text begin with, as on GitHub. The page looks for things of
+ * its own by an id, and those of a text are somebody else's words.
+ */
+const TEXT_ID_PREFIX = 'user-content-';
+
+/** The id an element gets for the name its text gave it, if it gave one. */
+function textId(element: Element, tagName: string): string | null {
+  const name = attributeOf(element, 'id') || (tagName === 'a' && attributeOf(element, 'name'));
+  if (!name) return null;
+  return name.startsWith(TEXT_ID_PREFIX) ? name : TEXT_ID_PREFIX + name;
+}
+
+function sanitizeElement(element: Element, keepIds: boolean) {
   const tagName = htmlTagName(element);
+  const id = keepIds && tagName ? textId(element, tagName) : null;
   if (tagName === null || !ALLOWED_TAGS.has(tagName)) {
+    // The element goes, and the place that links lead to stays.
+    if (id) markBefore(element, id);
     unwrapElement(element);
     return;
   }
@@ -125,15 +141,16 @@ function sanitizeElement(element: Element) {
       element.removeAttributeNode(attr);
     }
   }
+  if (id) element.setAttribute('id', id);
 
   if (tagName === 'a') {
     element.setAttribute('rel', 'nofollow noopener noreferrer');
   }
 }
 
-function sanitizePass(html: string): string {
+function sanitizePass(html: string, keepIds: boolean): string {
   const body = parseBody(html);
-  for (const element of elementsBelow(body)) sanitizeElement(element);
+  for (const element of elementsBelow(body)) sanitizeElement(element, keepIds);
   for (const box of Array.from(body.querySelectorAll('input'))) nameCheckbox(box);
   return body.innerHTML;
 }
@@ -148,7 +165,11 @@ function sanitizePass(html: string): string {
 // sanitized in exactly that form.
 const MAX_SANITIZE_PASSES = 4;
 
-export function sanitizeHtml(html: string): string {
+/**
+ * `keepIds` is for a text whose links are followed (`renderDocument`): what it
+ * calls its places stays, behind a prefix that nothing of the page has.
+ */
+export function sanitizeHtml(html: string, keepIds = false): string {
   if (typeof DOMParser === 'undefined') {
     // Deliberately no regex fallback. There used to be one, and it was the only
     // branch the CI gate ever exercised (the app is browser-only: `ssr = false`
@@ -163,9 +184,9 @@ export function sanitizeHtml(html: string): string {
     );
   }
 
-  let current = sanitizePass(html);
+  let current = sanitizePass(html, keepIds);
   for (let pass = 1; pass < MAX_SANITIZE_PASSES; pass += 1) {
-    const next = sanitizePass(current);
+    const next = sanitizePass(current, keepIds);
     if (next === current) return current;
     current = next;
   }
@@ -184,21 +205,15 @@ export function sanitizeHtml(html: string): string {
  * A text that cannot be rendered is shown as it was typed: one of them must not
  * take the page and everything else on it along.
  */
-export function renderMarkdown(content: string, links?: RepositoryLinkTargets): string {
+export function renderMarkdown(content: string, links?: RepositoryLinkTargets, keepIds = false): string {
   try {
     const html = marked.parse(content || '', { async: false }) as string;
-    return sanitizeHtml(links ? resolveRepositoryLinks(html, links) : html);
+    return sanitizeHtml(links ? resolveRepositoryLinks(html, links) : html, keepIds);
   } catch (error) {
     console.error('a Markdown text could not be rendered', error);
     return `<p>${escapeHtml(content || '').replace(/\r?\n/g, '<br>')}</p>`;
   }
 }
-
-/**
- * What the id of a heading begins with, as on GitHub. The page looks for things
- * of its own by an id, and the words of a heading are somebody else's.
- */
-const HEADING_ID_PREFIX = 'user-content-';
 
 export interface TextHeading {
   /** What a link to the heading names. */
@@ -235,18 +250,39 @@ function numbered(slugs: string[], used: Iterable<string> = []): string[] {
   });
 }
 
-/** The heading that `name` names. No id is what another heading was called. */
-function headingNamed(headings: TextHeading[], name: string): TextHeading | undefined {
-  const composed = name.normalize('NFC');
-  return headings.find(({ id, formerId }) => id === composed || formerId === name);
+/** The places of a text by what links call them: the id of each, less the prefix. */
+export type TextPlaces = ReadonlyMap<string, string>;
+
+export interface TextDocument {
+  html: string;
+  headings: TextHeading[];
+  places: TextPlaces;
+}
+
+/** A name as it is looked for when it is not found as it is written. */
+function looseName(name: string): string {
+  return name.normalize('NFC').toLowerCase().replace(/[\ufe0e\ufe0f]/g, '');
+}
+
+function placeNamed(places: TextPlaces, name: string): string | undefined {
+  return places.get(name) ?? places.get(looseName(name));
+}
+
+/** What GitHub calls a heading: the tables of contents of many a README do too. */
+function gitHubSlug(text: string): string {
+  return looseName(text).replace(/[^\p{L}\p{M}\p{N}\p{Pc}\- ]/gu, '').replace(/ /g, '-');
 }
 
 /**
  * Rendered Markdown whose headings can be linked to, and what they are. Of
  * headings that read the same, the second is `-2`. The links of the text to its
- * own headings lead there; every other link has to look with `findHeading`.
+ * own places lead there; every other link has to look with `findPlace`.
+ *
+ * A place has one id. A heading keeps the one its words make, also when the text
+ * gave it another, and two places are never called the same: a heading goes
+ * before an `<a name>`, and the first of those before the others.
  */
-export function withHeadingIds(html: string): { html: string; headings: TextHeading[] } {
+export function withHeadingIds(html: string): TextDocument {
   try {
     const body = parseBody(html);
     const elements = elementsBelow(body);
@@ -261,43 +297,69 @@ export function withHeadingIds(html: string): { html: string; headings: TextHead
     const renamed = found.filter(({ text }) => headingSlug(text) !== formerSlug(text));
     const newIds = numbered(renamed.map(({ text }) => headingSlug(text)), formerIds);
     const idOf = new Map(renamed.map(({ element }, index) => [element, newIds[index]]));
-    const byName = new Map<string, string>();
     const headings = found.map(({ element, text, level }, index) => {
       const formerId = formerIds[index];
       const id = idOf.get(element) ?? formerId;
-      element.setAttribute('id', HEADING_ID_PREFIX + id);
-      byName.set(id, id).set(formerId, id);
+      idOf.set(element, id);
       return { id, formerId, text, level };
     });
 
+    const places = new Map(headings.map(({ id }) => [id, id]));
+    for (const element of elements) {
+      const given = element.getAttribute('id')?.slice(TEXT_ID_PREFIX.length);
+      const id = idOf.get(element) ?? given;
+      if (!id) continue;
+      if (id !== given || !places.has(id)) element.setAttribute('id', TEXT_ID_PREFIX + id);
+      else if (!idOf.has(element)) element.removeAttribute('id');
+      for (const name of given ? [given, looseName(given)] : []) {
+        if (!places.has(name)) places.set(name, id);
+      }
+    }
+    for (const { id, formerId } of headings) if (!places.has(formerId)) places.set(formerId, id);
+    const seen = new Map<string, number>();
+    for (const { id, text } of headings) {
+      const slug = gitHubSlug(text);
+      const before = seen.get(slug) ?? 0;
+      seen.set(slug, before + 1);
+      const name = before > 0 ? `${slug}-${before}` : slug;
+      if (name && !places.has(name)) places.set(name, id);
+    }
+
     for (const element of elements) {
       const href = htmlTagName(element) === 'a' ? element.getAttribute('href') : null;
-      const name = (href?.startsWith('#') ? fragmentId(href) : null) ?? '';
-      const id = byName.get(name) ?? byName.get(name.normalize('NFC'));
+      const id = placeNamed(places, (href?.startsWith('#') ? fragmentId(href) : null) ?? '');
       // One whose new address is what another heading is called finds it as it is.
-      if (id && !byName.has(HEADING_ID_PREFIX + id)) element.setAttribute('href', `#${encodeURIComponent(HEADING_ID_PREFIX + id)}`);
+      if (id && !places.has(TEXT_ID_PREFIX + id)) element.setAttribute('href', `#${encodeURIComponent(TEXT_ID_PREFIX + id)}`);
     }
-    return { html: body.innerHTML, headings };
+    return { html: body.innerHTML, headings, places };
   } catch (error) {
     console.error('the headings of a text could not be read', error);
-    return { html, headings: [] };
+    return { html, headings: [], places: new Map() };
   }
 }
 
 /**
- * The one of `headings` that `name` names, in the `content` that shows them: with
+ * A text that has a page to itself, whose links to its own places are followed:
+ * its headings, and what it calls by an `id` or an `<a name>`.
+ */
+export function renderDocument(content: string, links?: RepositoryLinkTargets): TextDocument {
+  return withHeadingIds(renderMarkdown(content, links, true));
+}
+
+/**
+ * The one of `places` that `name` names, in the `content` that shows them: with
  * the prefix or, as in older links, without.
  */
-export function findHeading(
+export function findPlace(
   content: Element | undefined,
-  headings: TextHeading[],
+  places: TextPlaces,
   name: string,
 ): Element | null {
-  const heading = headingNamed(headings, name)
-    ?? (name.startsWith(HEADING_ID_PREFIX)
-      ? headingNamed(headings, name.slice(HEADING_ID_PREFIX.length))
+  const id = placeNamed(places, name)
+    ?? (name.startsWith(TEXT_ID_PREFIX)
+      ? placeNamed(places, name.slice(TEXT_ID_PREFIX.length))
       : undefined);
-  if (!heading) return null;
-  const shown = Array.from(content?.querySelectorAll('h1, h2, h3, h4, h5, h6') ?? []);
-  return shown.find((element) => element.getAttribute('id') === HEADING_ID_PREFIX + heading.id) ?? null;
+  if (!id) return null;
+  const shown = Array.from(content?.querySelectorAll('[id]') ?? []);
+  return shown.find((element) => element.getAttribute('id') === TEXT_ID_PREFIX + id) ?? null;
 }

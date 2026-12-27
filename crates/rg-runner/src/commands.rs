@@ -895,6 +895,30 @@ async fn shutdown_requested() {
 /// and the question is one indexed read.
 const JOB_LIVENESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How long the end of a job waits for the last of its live view to be sent. The
+/// whole log follows it.
+const LIVE_VIEW_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run `job`, bounded by its own timeout, with `view` beside it. A server that takes
+/// a piece of the view and does not answer costs the job no time of its own: it has
+/// run, and is not ended for that by its timeout.
+async fn beside_its_view<T>(
+    job: impl std::future::Future<Output = T>,
+    view: impl std::future::Future<Output = ()>,
+) -> T {
+    tokio::pin!(job);
+    tokio::pin!(view);
+    tokio::select! {
+        ran = &mut job => {
+            if tokio::time::timeout(LIVE_VIEW_PATIENCE, view).await.is_err() {
+                tracing::warn!("the server did not take the end of the live log in time");
+            }
+            ran
+        }
+        () = &mut view => job.await,
+    }
+}
+
 /// Drive `execution` while asking, every `interval`, whether the job is still
 /// this runner's. The first [`JobLiveness::Disowned`] drops the execution —
 /// `run_job_local` kills its process tree on drop — and comes back as `None`.
@@ -1153,8 +1177,14 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             .into_iter()
                             .collect::<Vec<_>>(),
                     );
-                    let mut live_log =
-                        crate::api::LiveLogUpload::new(client, server, runner_id, claimed, token);
+                    let mut live_log = crate::api::LiveLogUpload::new(
+                        client,
+                        server,
+                        runner_id,
+                        claimed,
+                        token,
+                        receiver.job(),
+                    );
                     // What runs the job is on the heap: it is large, and the
                     // futures around it would each hold it on the stack of the
                     // thread that polls them.
@@ -1269,18 +1299,11 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             (exit_code, log)
                         }
                     };
-                    let execution = async {
-                        let (ran, ()) = tokio::join!(
-                            run,
-                            rg_process::live_log::forward(receiver, &job_mask, &mut live_log)
-                        );
-                        ran
-                    };
                     let execution = rg_process::work_lock::WorkLock::new(processes.clone(), ())
                         .scope(rg_process::with_file_held_by_children(
                             processes,
                             // On the heap: the whole cycle is one future.
-                            Box::pin(execution),
+                            Box::pin(run),
                         ));
                     let timeout_seconds = resolve_polled_timeout(job.job_id, job.timeout);
                     let bounded = async {
@@ -1325,6 +1348,8 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             }
                         }
                     };
+                    let shown = rg_process::live_log::forward(receiver, &job_mask, &mut live_log);
+                    let bounded = beside_its_view(bounded, Box::pin(shown));
                     let owned = while_job_is_owned(bounded, liveness_interval, || {
                         job_liveness(client, server, runner_id, claimed, token)
                     })

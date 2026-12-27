@@ -3023,6 +3023,9 @@ const LIKE_A_VALUE: [(&str, &str); 4] = [
 /// The repository's variable `PRICE`: a text that spells references.
 const LIKE_A_REFERENCE: &str = "5$ ${MATRIX_DB} ${CI_REF_NAME} ${OTHER}";
 
+/// More variables of the repository, for `fromJSON()` to read.
+const OF_JSON: [(&str, &str); 2] = [("TARGETS", r#"["eu", "us"]"#), ("COUNT", "3")];
+
 /// What starts the pipeline of a [`Ran`].
 #[derive(Clone, Copy, PartialEq)]
 enum Started<'a> {
@@ -3038,8 +3041,8 @@ async fn run_on(runner: &str, workflow: &str) -> Ran {
     run_started_by(runner, workflow, Started::Push).await
 }
 
-/// [`run_on`] for any event. The repository has the variables `REGION` and
-/// `PRICE` ([`LIKE_A_REFERENCE`]), and the secrets [`LIKE_A_VALUE`].
+/// [`run_on`] for any event. The repository has the variables `REGION`, `PRICE`
+/// ([`LIKE_A_REFERENCE`]) and [`OF_JSON`], and the secrets [`LIKE_A_VALUE`].
 async fn run_started_by(runner: &str, workflow: &str, started: Started<'_>) -> Ran {
     run_beside_files(runner, &[], workflow, started).await
 }
@@ -3093,24 +3096,13 @@ async fn run_beside_files(
     let repo_id = created.json::<serde_json::Value>().await.unwrap()["id"]
         .as_i64()
         .unwrap();
-    rg_db::ops::ci_variable_ops::upsert(
-        &db,
-        rg_db::ops::ci_variable_ops::Owner::Repository(repo_id),
-        "REGION",
-        "eu-west",
-        user_id,
-    )
-    .await
-    .unwrap();
-    rg_db::ops::ci_variable_ops::upsert(
-        &db,
-        rg_db::ops::ci_variable_ops::Owner::Repository(repo_id),
-        "PRICE",
-        LIKE_A_REFERENCE,
-        user_id,
-    )
-    .await
-    .unwrap();
+    let variables = [("REGION", "eu-west"), ("PRICE", LIKE_A_REFERENCE)];
+    for (name, value) in variables.into_iter().chain(OF_JSON) {
+        let owner = rg_db::ops::ci_variable_ops::Owner::Repository(repo_id);
+        rg_db::ops::ci_variable_ops::upsert(&db, owner, name, value, user_id)
+            .await
+            .unwrap();
+    }
     for (name, value) in LIKE_A_VALUE {
         let stored = reqwest::Client::new()
             .put(format!("{base}/api/v1/repos/ran/ci/actions/secrets/{name}"))
@@ -3471,6 +3463,105 @@ async fn a_built_in_action_reads_what_a_step_wrote_on_both_runners() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// card_8cfdf7c510eb: an `actions/upload-artifact` or an `actions/cache` whose
+/// name, key or path a step made unusable fails where it stands, as the action
+/// does on GitHub: the job fails, the steps after it are skipped but for those
+/// that ask for a failure, and `steps.<id>` says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_built_in_action_a_step_made_unusable_fails_its_job_on_both_runners() {
+    // The action's `with:`, and what the log says of it.
+    let cases = [
+        (
+            "upload-artifact",
+            r#"name: "${{ env.NOBODY }}", path: out"#,
+            "artifact name must contain 1-100 characters",
+        ),
+        (
+            "upload-artifact",
+            r#"name: "${{ env.SPACED }}", path: out"#,
+            "artifact name 'not a name' must use only",
+        ),
+        (
+            "upload-artifact",
+            r#"name: fine, path: "${{ env.NOBODY }}""#,
+            "artifact requires 1-64 paths",
+        ),
+        (
+            "cache",
+            r#"key: "${{ env.NOBODY }}", path: out"#,
+            "cache key must contain 1-512 bytes",
+        ),
+        (
+            "cache",
+            r#"key: fine, path: "${{ env.NOBODY }}""#,
+            "cache requires 1-64 paths",
+        ),
+    ];
+    let mut workflow = String::from("on: push\njobs:\n");
+    for (n, (action, with, _)) in cases.iter().enumerate() {
+        for (job, after) in [
+            ("last", ""),
+            (
+                "between",
+                r#"      - run: echo "ran after"
+      - if: failure()
+        run: echo "outcome [${{ steps.built.outcome }}]"
+"#,
+            ),
+        ] {
+            workflow.push_str(&format!(
+                r#"  {job}-{n}:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p out && echo built > out/file
+          echo "SPACED=not a name" >> "$GITHUB_ENV"
+      - id: built
+        uses: actions/{action}@v4
+        with: {{ {with} }}
+{after}"#
+            ));
+        }
+    }
+    workflow.push_str(
+        r#"  sound:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p out && echo built > out/file
+          echo "GOOD=good" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ env.GOOD }}", path: out }
+"#,
+    );
+    let mut wrong = Vec::new();
+    for runner in RUNNERS {
+        let ran = run_on(runner, &workflow).await;
+        assert_eq!(ran.pipeline.status, "failed", "{runner}");
+        assert_eq!(ran.jobs["sound"].status, "success", "{runner}");
+        let published = ran.artifacts().await;
+        assert_eq!(
+            published.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["good"],
+            "{runner}"
+        );
+        for (n, (action, with, reason)) in cases.iter().enumerate() {
+            for job in ["last", "between"] {
+                let name = format!("{job}-{n}");
+                let log = ran.log(&name);
+                let said = log.contains(&format!("actions/{action}@v4 failed: {reason}"));
+                let after = job == "last"
+                    || log.contains("outcome [failure]") && !log.lines().any(|l| l == "ran after");
+                if ran.jobs[&name].status != "failed" || !said || !after {
+                    let status = &ran.jobs[&name].status;
+                    wrong.push(format!("{runner}, {job} `{with}`: {status}\n{log}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// card_1e91f4c5275c: an expression of twenty letters puts a megabyte into a
 /// step, as often as the step has it. What a step, an action and the job's
 /// outputs read together has a limit, on both runners and wherever it is put;
@@ -3585,12 +3676,7 @@ async fn what_a_step_reads_of_other_steps_has_a_limit_on_both_runners() {
             } else {
                 "at most 16 MiB"
             };
-            // What an action was to keep is not kept, and the job goes on.
-            let status = match *job {
-                "artifact" | "cache" => "success",
-                _ => "failed",
-            };
-            if ran.jobs[*job].status != status || !log.contains(limit) || log.len() > 100_000 {
+            if ran.jobs[*job].status != "failed" || !log.contains(limit) || log.len() > 100_000 {
                 wrong.push(format!(
                     "{runner}, {job}: {} {} bytes: {}",
                     ran.jobs[*job].status,
@@ -5278,4 +5364,486 @@ async fn a_step_reads_whether_the_cache_was_there_on_both_runners() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// card_b1c80afd7fa6: the `with:` of a call reads `vars.*` and `github.*`, and a
+/// matrix `fromJSON()` of an input and of a variable. Where one has no value in a
+/// run, the one job or call that needs it fails and says why; the file was refused
+/// whole for either, whatever the value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_and_a_matrix_read_the_variables_and_the_event_on_both_runners() {
+    const CALLED: &str = r#"
+on:
+  workflow_call:
+    inputs:
+      region: { type: string }
+      ref: { type: string }
+      pushed: { type: boolean }
+      count: { type: number }
+      price: { type: string }
+      list: { type: string, default: '["one"]' }
+jobs:
+  show:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        item: ${{ fromJSON(inputs.list) }}
+    steps:
+      - run: echo "[${{ inputs.region }}|${{ inputs.ref }}|${{ inputs.pushed }}|${{ inputs.count }}|${{ matrix.item }}]"
+      - run: echo '<${{ inputs.price }}>'
+      - if: inputs.pushed && inputs.count == 3
+        run: echo typed
+"#;
+    const WORKFLOW: &str = r#"
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      sizes: { type: string }
+jobs:
+  call:
+    uses: ./.gitea/workflows/called.yml
+    with:
+      region: ${{ vars.REGION }}
+      ref: on-${{ github.ref_name }}
+      pushed: ${{ github.event_name == 'push' }}
+      count: ${{ fromJSON(vars.COUNT) }}
+      price: ${{ vars.PRICE }}
+      list: ${{ vars.TARGETS }}
+  unset:
+    uses: ./.gitea/workflows/called.yml
+    with:
+      count: ${{ vars.NOBODY_SET_IT }}
+  text:
+    uses: ./.gitea/workflows/called.yml
+    with:
+      count: ${{ vars.COUNT }}
+  targets:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: ${{ fromJSON(vars.TARGETS) }}
+        include: ${{ fromJSON(vars.NOBODY_SET_IT || '[]') }}
+    steps:
+      - run: echo "to ${{ matrix.target }}"
+  sizes:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        size: ${{ fromJSON(inputs.sizes) }}
+    steps:
+      - if: matrix.size == 2 && matrix.size != '02x'
+        run: echo "size ${{ matrix.size }}"
+  asked:
+    if: matrix.size == 1
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJSON(github.event.inputs.sizes) }}
+    steps:
+      - run: echo never
+  by-hand:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        size: ${{ fromJSON(inputs.sizes) }}
+    steps:
+      - run: echo "by hand"
+"#;
+    let files = [("/ran/ci/contents/.gitea/workflows/called.yml", CALLED)];
+    for runner in RUNNERS {
+        let ran = run_beside_files(runner, &files, WORKFLOW, Started::Push).await;
+        let status = |job: &str| {
+            let _ = ran.log(job);
+            ran.jobs[job].status.clone()
+        };
+        for target in ["eu", "us"] {
+            let log = ran.log(&format!("call/show [item={target}]"));
+            assert!(
+                log.contains(&format!("[eu-west|on-main|true|3|{target}]")),
+                "{runner}: {log}"
+            );
+            assert!(
+                log.contains(&format!("<{LIKE_A_REFERENCE}>")),
+                "{runner}: {log}"
+            );
+            assert!(log.contains("typed"), "{runner}: {log}");
+            let log = ran.log(&format!("targets [target={target}]"));
+            assert!(log.contains(&format!("to {target}")), "{runner}: {log}");
+        }
+        for (job, reason) in [
+            (
+                "unset/show [item=one]",
+                "`unset` cannot call called.yml: its input `count` is a `number`, and \
+                 `vars.NOBODY_SET_IT` is empty in this run",
+            ),
+            (
+                "text/show [item=one]",
+                "its input `count` is a `number`, and `vars.COUNT` is a text",
+            ),
+            (
+                "sizes",
+                "The matrix could not be expanded: job 'ci/sizes' `fromJSON(inputs.sizes)`: \
+                 fromJSON() was given an empty text",
+            ),
+            (
+                "asked",
+                "`fromJSON(github.event.inputs.sizes)`: fromJSON() was given an empty text",
+            ),
+        ] {
+            assert_eq!(status(job), "failed", "{runner}: {job}");
+            assert!(ran.log(job).contains(reason), "{runner}: {}", ran.log(job));
+        }
+        assert_eq!(status("by-hand"), "skipped", "{runner}");
+
+        let started = Started::Dispatch(&[("sizes", "[1, 2]")]);
+        let ran = run_beside_files(runner, &files, WORKFLOW, started).await;
+        for (job, says) in [("sizes [size=1]", false), ("sizes [size=2]", true)] {
+            let log = ran.log(job);
+            assert_eq!(log.contains("size 2"), says, "{runner}: {job}: {log}");
+            assert_eq!(ran.jobs[job].status, "success", "{runner}: {job}: {log}");
+        }
+        assert!(ran.log("by-hand [size=1]").contains("by hand"), "{runner}");
+        let log = ran.log("asked");
+        assert!(
+            log.contains("must be a JSON object of matrix dimensions"),
+            "{runner}: {log}"
+        );
+    }
+}
+
+/// W20CI-R4: a matrix the run gives nothing for costs its own job, whatever that job
+/// would make of it; the others run. So does an input beside another text in the path
+/// of an artifact. Each refused the whole pipeline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_matrix_nobody_could_make_costs_one_job_on_both_runners() {
+    const WORKFLOW: &str = r#"
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      dirs: { type: string }
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo linted
+  published:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { dir: "${{ fromJSON(inputs.dirs) }}" } }
+    steps:
+      - run: echo never
+      - uses: actions/upload-artifact@v4
+        with: { name: "pkg-${{ matrix.dir }}", path: "${{ matrix.dir }}/out" }
+  decided:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { dir: "${{ fromJSON(inputs.dirs) }}" } }
+    steps:
+      - run: echo never
+      - if: fromJSON(matrix.dir) != 1
+        uses: actions/upload-artifact@v4
+        with: { name: out, path: out }
+  fields:
+    runs-on: "${{ matrix.dir }}"
+    name: Build in ${{ matrix.dir }}
+    environment: at-${{ matrix.dir }}
+    continue-on-error: is-${{ matrix.dir }}
+    container: image:${{ matrix.dir }}
+    strategy: { matrix: { dir: "${{ fromJSON(inputs.dirs) }}" } }
+    steps:
+      - run: echo never
+      - uses: actions/cache@v4
+        with: { key: "k-${{ matrix.dir }}", path: "${{ matrix.dir }}/out" }
+      - uses: actions/upload-artifact@v4
+        with: { name: ".${{ matrix.dir }}", path: out }
+  part-of-a-path:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo never
+      - uses: actions/upload-artifact@v4
+        with: { name: out, path: "${{ inputs.dirs }}/out" }
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, WORKFLOW).await;
+        assert_eq!(ran.jobs["lint"].status, "success", "{runner}");
+        for (job, reason) in [
+            ("published", "The matrix could not be expanded"),
+            ("decided", "The matrix could not be expanded"),
+            ("fields", "The matrix could not be expanded"),
+            (
+                "part-of-a-path",
+                "actions/upload-artifact: artifact path must stay within the workspace: /out. \
+                 No value in this run: `inputs.dirs`.",
+            ),
+        ] {
+            let log = ran.log(job);
+            assert_eq!(ran.jobs[job].status, "failed", "{runner}: {job}: {log}");
+            assert!(log.contains(reason), "{runner}: {job}: {log}");
+        }
+        assert_eq!(ran.jobs.len(), 5, "{runner}");
+    }
+}
+
+/// card_e567ae382219: a `concurrency.group` that comes out empty is refused by the
+/// expression it was written as. It was the group `` of every such pipeline of the
+/// repository, and they cancelled one another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_concurrency_group_is_refused_by_its_expression() {
+    const WORKFLOW: &str = r#"
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      target: { type: string }
+concurrency:
+  group: ${{ inputs.target }}
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "deployed ${{ inputs.target }}"
+"#;
+    let ran = run_on("embedded", WORKFLOW).await;
+    let logs = ran.jobs.values().filter_map(|job| job.log.as_deref());
+    let logs = logs.collect::<String>();
+    assert_eq!(ran.pipeline.status, "failed", "{logs}");
+    assert!(
+        logs.contains("ci.yml: concurrency.group `${{ inputs.target }}` is empty in this run"),
+        "{logs}"
+    );
+    assert!(!ran.jobs.contains_key("deploy"), "{logs}");
+
+    let started = Started::Dispatch(&[("target", "staging")]);
+    let ran = run_started_by("embedded", WORKFLOW, started).await;
+    assert!(ran.log("deploy").contains("deployed staging"));
+    assert_eq!(
+        ran.pipeline.concurrency_group.as_deref(),
+        Some("staging"),
+        "a group with a value is kept"
+    );
+}
+
+/// card_beeb1aba6c7d: a `number` nobody typed into the form is empty, and it was 0;
+/// a `number` and a `boolean` of a call are of their type in a matrix, and they
+/// were texts, which no `exclude` matched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blank_number_is_empty_and_a_number_in_a_matrix_is_one_on_both_runners() {
+    const CALLED: &str = r#"
+on:
+  workflow_call:
+    inputs:
+      count: { type: number }
+      flag: { type: boolean }
+jobs:
+  show:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        count: ["${{ inputs.count }}", 7]
+        flag: ["${{ inputs.flag }}"]
+        exclude:
+          - count: 7
+            flag: true
+    steps:
+      - if: matrix.count == '3.0' && matrix.flag == true
+        run: echo "a number and a boolean"
+"#;
+    const WORKFLOW: &str = r#"
+on:
+  workflow_dispatch:
+    inputs:
+      blank: { type: number }
+      sent: { type: number }
+      given: { type: number, default: 5 }
+      cleared: { type: number, default: 5 }
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "[${{ inputs.blank }}|${{ github.event.inputs.blank }}|${{ inputs.sent }}|${{ inputs.given }}|${{ inputs.cleared }}]"
+      - if: inputs.blank
+        run: echo count""ed
+      - if: inputs.given == 5
+        run: echo five
+  call:
+    uses: ./.gitea/workflows/called.yml
+    with: { count: 3, flag: true }
+  hand-on:
+    uses: ./.gitea/workflows/called.yml
+    with:
+      count: ${{ inputs.blank }}
+  hand-default-on:
+    uses: ./.gitea/workflows/called.yml
+    with:
+      count: ${{ fromJSON(inputs.cleared) }}
+"#;
+    let files = [("/ran/ci/contents/.gitea/workflows/called.yml", CALLED)];
+    for runner in RUNNERS {
+        // W20CI-R1: a field left blank has the default of its input, as on GitHub.
+        let started = Started::Dispatch(&[("sent", ""), ("cleared", "")]);
+        let ran = run_beside_files(runner, &files, WORKFLOW, started).await;
+        let log = ran.log("read");
+        assert!(log.contains("[|||5|5]"), "{runner}: {log}");
+        assert!(!log.contains("counted"), "{runner}: {log}");
+        assert!(log.contains("five"), "{runner}: {log}");
+        let log = ran.log("call/show [count=3, flag=true]");
+        assert!(log.contains("a number and a boolean"), "{runner}: {log}");
+        let shown = ran.jobs.keys().filter(|name| name.starts_with("call/"));
+        assert_eq!(shown.count(), 1, "{runner}: the 7 is excluded");
+        let _ = ran.log("hand-default-on/show [count=5, flag=false]");
+        let refused = ran.jobs.keys().find(|name| name.starts_with("hand-on/"));
+        let log = ran.log(refused.expect("the call is refused, not the file"));
+        assert!(
+            log.contains(
+                "its input `count` is a `number`, and `inputs.blank` is empty in this run"
+            ),
+            "{runner}: {log}"
+        );
+    }
+}
+
+/// card_63cbfa3bbac9: `inputs.*`, `matrix.*` and `secrets.*` are what they were when
+/// the job started, whatever a step wrote under the names of their variables; the
+/// variables themselves, and `env.*`, are what it wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expression_is_not_what_a_step_wrote_under_its_variable_on_both_runners() {
+    const WORKFLOW: &str = r#"
+on:
+  workflow_dispatch:
+    inputs:
+      note: { type: string }
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { os: [linux] } }
+    env:
+      PASSED: job ${{ inputs.note }}
+    steps:
+      - run: |
+          mkdir -p linux
+          for name in INPUT_NOTE MATRIX_OS MATRIX_DB; do
+            echo "$name=written" >> "$GITHUB_ENV"
+          done
+      - env:
+          SEEN: ${{ inputs.note }}|${{ matrix.os }}
+        run: |
+          echo "script [${{ inputs.note }}|${{ matrix.os }}]"
+          echo 'quoted [${{ inputs.note }}]'
+          echo "field [$SEEN] [$PASSED]"
+          echo "variable [$INPUT_NOTE|$MATRIX_OS]"
+          echo "env [${{ env.INPUT_NOTE }}]"
+          test "${{ secrets.MATRIX_DB }}" != written && echo "the secret is kept"
+      - env: { INPUT_NOTE: own }
+        run: echo "covered [${{ inputs.note }}] [$INPUT_NOTE]"
+      - working-directory: ${{ matrix.os }}
+        run: echo "in [${PWD##*/}]"
+      - run: echo "WROTE=wrote" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ matrix.os }}
+          key: k-${{ matrix.os }}-${{ github.ref_name }}-${{ env.MATRIX_OS }}-$WROTE
+"#;
+    for runner in RUNNERS {
+        let started = Started::Dispatch(&[("note", "asked $(id)")]);
+        let ran = run_started_by(runner, WORKFLOW, started).await;
+        let log = ran.log("read [os=linux]");
+        for expected in [
+            "script [asked $(id)|linux]",
+            "quoted [asked $(id)]",
+            "field [asked $(id)|linux] [job asked $(id)]",
+            "variable [written|written]",
+            "env [written]",
+            "the secret is kept",
+            "covered [asked $(id)] [own]",
+            "in [linux]",
+        ] {
+            assert!(log.contains(expected), "{runner}: {expected} in {log}");
+        }
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+        // W20CI-R2: and the key of a cache, as its path is.
+        let key = "k-linux-main-written-wrote";
+        assert!(ran.cached(key).await, "{runner}: {log}");
+    }
+}
+
+/// card_1a3fbdea6541: the name of a context is the same in any case, in an `if:`, in
+/// a text and in an action's file. A workflow that wrote `Matrix.os` was refused.
+/// What stands in quotes, or beside an expression, is the author's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_context_is_found_in_any_case_on_both_runners() {
+    const ACTION: &str = r#"name: greet
+inputs:
+  who: { default: nobody }
+  os: { default: none }
+runs:
+  using: composite
+  steps:
+    - if: Inputs.who == 'plain'
+      shell: bash
+      run: echo "greeted ${{ INPUTS.who }} on ${{ Inputs.os }}"
+"#;
+    const WORKFLOW: &str = r#"
+on:
+  workflow_dispatch:
+    inputs:
+      note: { type: string }
+concurrency:
+  # The end of the first expression is not in its text; ${{ is not open here.
+  group: ${{ GitHub['Ref_Name'] || '}}' }}-${{ Inputs.note == '}}' && 'no' || Inputs.note }}
+jobs:
+  first:
+    if: GitHub.Event_Name == 'workflow_dispatch' && Inputs.note == 'asked'
+    runs-on: ubuntu-latest
+    outputs:
+      word: ${{ Steps.say.Outputs.word }}
+    steps:
+      - id: say
+        run: echo "word=said" >> "$GITHUB_OUTPUT"  # {{ Matrix.os }}
+  second:
+    needs: first
+    if: Needs.first.Result == 'success'
+    runs-on: ubuntu-latest
+    strategy: { matrix: { os: [linux], region: ["${{ Vars.REGION }}"] } }
+    env: { WORD: "${{ Needs.first['Outputs'].word }}", SHAPE: "{{ Matrix.os }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - if: Matrix.os == 'linux' && Vars.REGION == 'eu-west' && Env.WORD == 'said'
+        run: echo "bare names"
+      - if: ${{ MATRIX['os'] == 'linux' && 'Matrix.os' != 'x' }}
+        run: echo "in braces"
+      - env: { SEEN: "${{ Matrix.region }}|${{ Env.WORD }}" }
+        run: echo "text [${{ Matrix.os }}|$SEEN|${{ GitHub.Event.Inputs.note }}] Matrix.os"
+      - run: echo "index [${{ GitHub['Ref_Name'] }}|${{ Matrix['os'] }}] $SHAPE {{ GitHub.Ref }}"
+      - if: ${{ Matrix.os != '}}' && Matrix.region == 'eu-west' }}
+        run: echo "braces in quotes"
+      - if: "'Matrix.os' == 'matrix.os'"
+        run: echo "texts are compared without regard to case"
+      - uses: ./greet
+        with: { who: plain, os: "${{ Matrix.os }}" }
+"#;
+    let files = [("/ran/ci/contents/greet/action.yml", ACTION)];
+    for runner in RUNNERS {
+        let started = Started::Dispatch(&[("note", "asked")]);
+        let ran = run_beside_files(runner, &files, WORKFLOW, started).await;
+        assert_eq!(
+            ran.pipeline.concurrency_group.as_deref(),
+            Some("main-asked"),
+            "{runner}"
+        );
+        let second = ran.jobs.keys().find(|name| name.starts_with("second"));
+        let log = ran.log(second.expect("the workflow is read"));
+        for expected in [
+            "bare names",
+            "in braces",
+            "text [linux|eu-west|said|asked] Matrix.os",
+            "index [main|linux] {{ Matrix.os }} {{ GitHub.Ref }}",
+            "braces in quotes",
+            "texts are compared without regard to case",
+            "greeted plain on linux",
+        ] {
+            assert!(log.contains(expected), "{runner}: {expected} in {log}");
+        }
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+    }
 }

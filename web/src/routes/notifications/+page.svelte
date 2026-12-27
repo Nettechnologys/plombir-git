@@ -6,6 +6,7 @@
   import { setUnreadCount } from '#lib/stores/unreadNotifications.svelte';
   import { getUser, isLoggedIn } from '#lib/stores/auth.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
   import Pagination from '#lib/components/Pagination.svelte';
   import { filterValue, leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
   import { createT, formatDateTime, formatTranslationFallback } from '#lib/i18n';
@@ -15,7 +16,8 @@
   let notifs = $state<NotificationRow[]>([]);
   let unreadCount = $state(0);
   let loading = $state(true);
-  let loadError = $state('');
+  // Why a list could not be read, and which: another one has yet to be.
+  let failure = $state({ list: '', reason: '' });
   // Marking failed: said above the list, which stays (card_896cba52136d).
   let actionError = $state('');
   let filterUnread = $derived(filterValue(page.url, 'unread', ['', '1']) === '1');
@@ -24,6 +26,11 @@
   let wsConnected = $state(false);
   let marking = $state(false);
   let loadGeneration = 0;
+  // Which list the rows on the screen are of, and which one the address asks for.
+  let listed = $state('');
+  let wanted = $derived(`${getUser()?.id}:${filterUnread}:${currentPage}`);
+  let loadError = $derived(failure.list === wanted ? failure.reason : '');
+  const focus = focusHold();
 
   type LoadClaim = Readonly<{
     generation: number;
@@ -43,6 +50,10 @@
     return listHref('/notifications', number, { unread: unreadOnly ? '1' : undefined });
   }
 
+  function listKey(claim: LoadClaim): string {
+    return `${claim.userId}:${claim.unreadOnly}:${claim.page}`;
+  }
+
   async function load() {
     const claim: LoadClaim = {
       generation: ++loadGeneration,
@@ -51,7 +62,6 @@
       page: currentPage,
     };
     loading = true;
-    loadError = '';
     try {
       const [listData, countData] = await Promise.all([
         notifications.list(claim.userId, claim.unreadOnly, claim.page),
@@ -60,13 +70,20 @@
       if (!ownsLoad(claim)) return;
       if (await leftForLastPage(claim.page, listData, pageHref)) return;
       notifs = listData.data;
+      listed = listKey(claim);
+      failure = { list: '', reason: '' };
       totalPages = listData.pagination?.total_pages ?? 1;
       unreadCount = countData.unread_count || 0;
       setUnreadCount(unreadCount);
     } catch (e) {
       if (!ownsLoad(claim)) return;
-      totalPages = null;
-      loadError = e instanceof Error ? e.message : t('errors.load_failed');
+      // The rows of this list stay when it could not be read again; those of
+      // another are not what the address asks for.
+      if (listed !== listKey(claim)) {
+        notifs = [];
+        totalPages = null;
+      }
+      failure = { list: listKey(claim), reason: e instanceof Error ? e.message : t('errors.load_failed') };
       console.error('Failed to load notifications:', e);
     } finally {
       if (ownsLoad(claim)) loading = false;
@@ -80,6 +97,7 @@
 
   async function markRead(id: number) {
     if (marking) return;
+    focus.take();
     marking = true;
     actionError = '';
     try {
@@ -89,11 +107,13 @@
       actionError = markFailure(e);
     } finally {
       marking = false;
+      void focus.giveBack();
     }
   }
 
   async function markAllRead() {
     if (marking) return;
+    focus.take();
     marking = true;
     actionError = '';
     try {
@@ -104,6 +124,7 @@
       actionError = markFailure(e);
     } finally {
       marking = false;
+      void focus.giveBack();
     }
   }
 
@@ -172,13 +193,16 @@
   }
 
   $effect(() => {
-    void [filterUnread, currentPage];
+    // Whose they are too: that may turn out only after the page has opened.
+    void wanted;
+    if (isLoggedIn() === false) return;
     untrack(() => void load());
   });
 
   $effect(() => {
     if (!isLoggedIn()) {
       wsConnected = false;
+      if (isLoggedIn() === false) void goto('/login');
       return;
     }
 
@@ -216,20 +240,22 @@
 
   {#if actionError}<ErrorBanner message={actionError} />{/if}
 
-  {#if loading}
-    <p>{t('common.loading')}</p>
-  {:else if loadError}
-    <ErrorBanner message={loadError} />
+  {#if loadError}<ErrorBanner message={loadError} />{/if}
+
+  {#if loading && listed !== wanted && notifs.length === 0}
+    {#if !loadError}<p>{t('common.loading')}</p>{/if}
   {:else if notifs.length === 0}
+    {#if !loadError}
     <div class="empty-state">
       <p>{t('notifications.empty')}</p>
       {#if wsConnected}
         <p class="hint">{t('notifications.hint')}</p>
       {/if}
     </div>
+    {/if}
   {:else}
-    <div class="notif-list">
-      {#each notifs as notif}
+    <div class="notif-list" aria-busy={loading && listed !== wanted}>
+      {#each notifs as notif (notif.id)}
         <div class="notif-item" class:unread={!notif.is_read}>
           <div class="notif-icon">{eventIcon(notif.subject_type ?? notif.event_type)}</div>
           <div class="notif-content">

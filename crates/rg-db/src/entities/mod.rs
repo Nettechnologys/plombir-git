@@ -22,6 +22,7 @@ pub mod ci_retention_policy;
 pub mod ci_schedule_tick;
 pub mod ci_secret;
 pub mod ci_variable;
+pub mod comment_reaction;
 pub mod commit_signing_key;
 pub mod commit_status;
 pub mod deploy_key;

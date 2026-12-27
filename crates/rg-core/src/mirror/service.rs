@@ -246,6 +246,16 @@ pub async fn get_mirror(db: &DatabaseConnection, repo_id: i64) -> Result<Option<
     rg_db::ops::mirror_ops::find_by_repo_id(db, repo_id).await
 }
 
+/// Whether a pass is at the mirror of a repository.
+///
+/// A pass writes its outcome and then gives its lease back. So whoever wants both
+/// asks this first: a mirror read after a `false` has the outcome on it.
+pub async fn is_syncing(db: &DatabaseConnection, repo_id: i64) -> Result<bool> {
+    let stale_before = Utc::now() - rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER;
+    let lease = rg_db::ops::mirror_ops::sync_lease_in_flight(db, repo_id, stale_before).await?;
+    Ok(lease.is_some())
+}
+
 /// Update mirror settings.
 ///
 /// `password` follows the same rule as on create: plaintext in, ciphertext
@@ -1151,16 +1161,11 @@ async fn publish_mirrored_refs(
     let updates = objects.scope(fetch).await?;
     drop(objects);
 
-    let served = repo_root.join(&owner).join(format!("{name}.git"));
-    let write_db = db.clone();
-    if let Some(branch) = crate::repo::service::adopt_unborn_default_branch_with(
-        served,
-        move |path| adoptable_head(path, &adoption_clone),
-        move |branch| async move {
-            rg_db::ops::repo_ops::set_default_branch(&write_db, repo_id, &branch).await
-        },
-    )
-    .await?
+    if let Some(branch) =
+        crate::repo::service::adopt_unborn_default_branch(db, repo_root, repo_id, move |path| {
+            adoptable_head(path, &adoption_clone)
+        })
+        .await?
     {
         tracing::info!(repo_id, branch = %branch, "a mirror pass adopted the upstream default branch");
     }

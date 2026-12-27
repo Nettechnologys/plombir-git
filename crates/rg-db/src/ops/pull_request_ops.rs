@@ -235,10 +235,8 @@ pub async fn update_in_transaction(
 
 /// Switch auto-merge off for `pr_id` when it is on; `true` when this call did.
 ///
-/// "On" includes an attempt [`claim_auto_merge`] holds: the flag is down while
-/// it runs, but its authority stays on the row, and [`restore_auto_merge`]
-/// raises the flag again by exactly that authority when the attempt fails.
-/// Clearing the authority is what keeps a withdrawn consent withdrawn.
+/// An attempt that is under way leaves the flag up, so this reaches it too: it
+/// is not made again once this has been written.
 ///
 /// Conditional on that state, so two writers that both decide to disarm the
 /// same pull request record one `auto_merge_disabled` between them.
@@ -262,11 +260,7 @@ pub async fn disarm_auto_merge(db: &impl ConnectionTrait, pr_id: i64) -> Result<
             Expr::value(chrono::Utc::now()),
         )
         .filter(pull_request::Column::Id.eq(pr_id))
-        .filter(
-            Condition::any()
-                .add(pull_request::Column::AutoMergeEnabled.eq(true))
-                .add(pull_request::Column::AutoMergeEnabledById.is_not_null()),
-        )
+        .filter(pull_request::Column::AutoMergeEnabled.eq(true))
         .exec(db)
         .await
         .context("db: disarm auto-merge")?;
@@ -601,7 +595,7 @@ pub async fn compare_and_swap_open_head_sha(
 /// The consent to merge that went together with the head it was given for.
 #[derive(Debug)]
 pub struct WithdrawnConsent {
-    /// Auto-merge was on, or an attempt of it was running.
+    /// Auto-merge was on.
     pub auto_merge: bool,
     /// The attempt that was waiting in the merge queue. What was built for it is
     /// the caller's to clean up.
@@ -840,29 +834,19 @@ pub async fn list_open_for_head_commit(
         .context("db: list open PRs for head commit")
 }
 
-/// Atomically claim an auto-merge so concurrent approval/CI/push events cannot
-/// merge the same PR twice.
-pub async fn claim_auto_merge(db: &DatabaseConnection, attempt: &PullRequest) -> Result<bool> {
-    let result = PrEntity::update_many()
-        .col_expr(pull_request::Column::AutoMergeEnabled, Expr::value(false))
+/// Whether the auto-merge read as `attempt` is still on and may take place: not
+/// called off since, not enabled by somebody else, not merged.
+///
+/// The flag stays up while an attempt is made. Two attempts are kept apart by
+/// the lock of the merge, and one that a dying server left is made again.
+pub async fn auto_merge_stands(db: &DatabaseConnection, attempt: &PullRequest) -> Result<bool> {
+    let standing = PrEntity::find()
         .filter(auto_merge_attempt(attempt))
-        .filter(pull_request::Column::AutoMergeEnabled.eq(true))
-        .exec(db)
+        .filter(pull_request::Column::State.eq("open"))
+        .count(db)
         .await
-        .context("db: claim auto-merge")?;
-    Ok(result.rows_affected == 1)
-}
-
-/// Restore matching authority, never authority removed by cancellation.
-pub async fn restore_auto_merge(db: &DatabaseConnection, attempt: &PullRequest) -> Result<()> {
-    PrEntity::update_many()
-        .col_expr(pull_request::Column::AutoMergeEnabled, Expr::value(true))
-        .filter(auto_merge_attempt(attempt))
-        .filter(pull_request::Column::AutoMergeEnabled.eq(false))
-        .exec(db)
-        .await
-        .context("db: restore auto-merge")?;
-    Ok(())
+        .context("db: look whether an auto-merge still stands")?;
+    Ok(standing > 0)
 }
 
 /// Disarm a rejected enable request without touching different authority.
@@ -939,8 +923,8 @@ fn auto_merge_attempt(attempt: &PullRequest) -> Condition {
     // precision is already normalized for the backend. This is an authority
     // identity, NOT a unique generation: MySQL may store whole seconds. Same
     // actor/strategy requests within that precision may match; cleanup can
-    // disarm an equivalent re-enable. Restore still requires complete authority,
-    // and every merge independently checks current head approval and pins it.
+    // disarm an equivalent re-enable. Every merge independently checks current
+    // head approval and pins it.
     let (Some(actor), Some(strategy), Some(enabled_at)) = (
         attempt.auto_merge_enabled_by_id,
         attempt.auto_merge_strategy.as_deref(),
@@ -950,7 +934,7 @@ fn auto_merge_attempt(attempt: &PullRequest) -> Condition {
     };
     Condition::all()
         .add(pull_request::Column::Id.eq(attempt.id))
-        .add(pull_request::Column::State.eq("open"))
+        .add(pull_request::Column::AutoMergeEnabled.eq(true))
         .add(pull_request::Column::AutoMergeEnabledById.eq(actor))
         .add(pull_request::Column::AutoMergeStrategy.eq(strategy))
         .add(pull_request::Column::AutoMergeEnabledAt.eq(enabled_at))
@@ -960,7 +944,16 @@ fn auto_merge_attempt(attempt: &PullRequest) -> Condition {
 ///
 /// `strategy` is written with the claim: whoever finishes the merge of a
 /// process that died has nothing else to learn it from.
-pub async fn claim_merge(db: &DatabaseConnection, pr_id: i64, strategy: &str) -> Result<bool> {
+///
+/// For an auto-merge, `attempt` is the row it was read from, and the claim holds
+/// only while it stands ([`auto_merge_stands`]): much is read between that
+/// question and this write, and whoever calls it off meanwhile has called it off.
+pub async fn claim_merge(
+    db: &DatabaseConnection,
+    pr_id: i64,
+    strategy: &str,
+    attempt: Option<&PullRequest>,
+) -> Result<bool> {
     let result = PrEntity::update_many()
         .col_expr(pull_request::Column::State, Expr::value("merging"))
         .col_expr(pull_request::Column::MergeStrategy, Expr::value(strategy))
@@ -969,6 +962,7 @@ pub async fn claim_merge(db: &DatabaseConnection, pr_id: i64, strategy: &str) ->
             Expr::value(chrono::Utc::now()),
         )
         .filter(pull_request::Column::Id.eq(pr_id))
+        .filter(attempt.map_or_else(Condition::all, auto_merge_attempt))
         .filter(pull_request::Column::State.eq("open"))
         .exec(db)
         .await
@@ -1232,7 +1226,7 @@ mod head_sha_refresh_tests {
             title: Set(title.to_string()),
             ..Default::default()
         };
-        assert!(claim_merge(&db, pr_id, "merge").await.unwrap());
+        assert!(claim_merge(&db, pr_id, "merge", None).await.unwrap());
 
         let closed = ActiveModel {
             state: Set("closed".to_string()),

@@ -1011,7 +1011,9 @@ async fn soft_delete_unless_mirror_syncing_once(
     // others have yet to go.
     match runners_go(&transaction, &runners, RowGoes::Deleted, &work).await? {
         RowsGone::Gone => {}
-        RowsGone::NoSuchRunner | RowsGone::TookAnother => return try_again(transaction).await,
+        RowsGone::NoSuchRunner | RowsGone::TookAnother | RowsGone::HeardOf => {
+            return try_again(transaction).await
+        }
     }
 
     super::security_notification_ops::repo_event(

@@ -139,6 +139,32 @@ impl Value {
     }
 }
 
+impl From<Value> for serde_json::Value {
+    fn from(value: Value) -> Self {
+        /// Up to here every whole number is itself in 64 bits of floating point.
+        const EXACT: f64 = 9_007_199_254_740_992.0;
+        match value {
+            Value::Null | Value::Unknown => Self::Null,
+            Value::Bool(value) => Self::Bool(value),
+            // `20`, not `20.0`: it becomes a text, and the text a name.
+            Value::Number(value) if value.fract() == 0.0 && value.abs() <= EXACT => {
+                Self::from(value as i64)
+            }
+            Value::Number(value) => Self::from(value),
+            Value::String(value) | Value::Untyped(value) => Self::String(value),
+            Value::List(items) | Value::Filtered(items) => {
+                Self::Array(items.into_iter().map(Self::from).collect())
+            }
+            Value::Object(entries) => Self::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, Self::from(value)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
 /// A text as a number: what a literal may spell, and what a text is cast to.
 fn read_number(text: &str) -> f64 {
     let text = text.trim();
@@ -821,6 +847,20 @@ pub fn evaluate_text(input: &str, context: &HashMap<String, String>) -> Result<S
     Ok(value.text())
 }
 
+/// The value an expression evaluates to, with its type: what `fromJSON()` gives
+/// is a list or a mapping. Only the names `context` holds may be read.
+pub fn evaluate_value(input: &str, context: &HashMap<String, String>) -> Result<serde_json::Value> {
+    let resolver = |name: &str| context.get(name).cloned().map(Value::String);
+    let (value, _) = evaluate(input, &resolver, None, false)?;
+    Ok(value.into())
+}
+
+/// Accept an expression [`evaluate_value`] can be asked for once the names
+/// `known` admits have a value, or say what is wrong with it.
+pub fn validate_value(input: &str, known: impl Fn(&str) -> bool) -> Result<()> {
+    validate_with(input, |name| known(name).then_some(Value::Unknown), None)
+}
+
 /// Evaluate a condition that waits for no job: that of a job that needs none,
 /// or one that calls no status function.
 pub fn evaluate_condition(input: &str, context: &HashMap<String, String>) -> Result<bool> {
@@ -925,6 +965,7 @@ fn evaluate(
         named_status: false,
         may_make: MAX_MADE_BYTES,
         may_read: MAX_READ_BYTES,
+        may_parse: MAX_PARSED_BYTES,
     };
     let value = parser.parse_or()?;
     if parser.peek() != &Token::End {
@@ -942,6 +983,23 @@ fn unwrap_expression(input: &str) -> Result<&str> {
             .context("condition is missing closing '}}'");
     }
     Ok(value)
+}
+
+/// Where the `}}` stands that ends an expression, in the text `after` its `${{`: the
+/// first that is not in a `'…'`, as on GitHub.
+pub fn end_of_expression(after: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    after.as_bytes().windows(2).position(|pair| {
+        in_quotes ^= pair[0] == b'\'';
+        !in_quotes && pair == b"}}"
+    })
+}
+
+/// The inside of the expression `text` is, when there is nothing beside it.
+pub fn whole_expression(text: &str) -> Option<&str> {
+    let after = text.trim().strip_prefix("${{")?;
+    let end = end_of_expression(after)?;
+    (end + 2 == after.len()).then(|| after[..end].trim())
 }
 
 /// `expression` with every index that spells a name — `github['sha']`,
@@ -985,6 +1043,65 @@ pub fn dotted(expression: &str) -> std::borrow::Cow<'_, str> {
         rest = &rest[ch.len_utf8()..];
     }
     out.into()
+}
+
+/// The contexts of Actions.
+const CONTEXTS: [&str; 12] = [
+    "github", "env", "vars", "job", "jobs", "steps", "runner", "secrets", "strategy", "matrix",
+    "needs", "inputs",
+];
+
+/// `expression` with the names that are not the author's in lower case, as
+/// everything that looks for them spells them: a context, the keys of `github`,
+/// and what a step or a needed job is asked for. GitHub finds each in any case.
+/// Text in quotes is left alone, and so is what the author named. As long as
+/// `expression`.
+pub fn with_contexts_in_lower_case(expression: &str) -> String {
+    let is_path = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '*');
+    let mut out = String::with_capacity(expression.len());
+    let mut rest = expression;
+    let mut quote = None;
+    while let Some(ch) = rest.chars().next() {
+        if quote.is_none() && is_path(ch) {
+            let (path, after) = rest.split_at(rest.find(|ch| !is_path(ch)).unwrap_or(rest.len()));
+            let indexed = after.trim_start().starts_with('[');
+            out.push_str(&path_in_lower_case(path, indexed));
+            rest = after;
+            continue;
+        }
+        match quote {
+            Some(open) if open == ch => quote = None,
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            _ => {}
+        }
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+/// One `a.b.c` of [`with_contexts_in_lower_case`]; `indexed` when a `[` follows it.
+fn path_in_lower_case(path: &str, indexed: bool) -> String {
+    let mut parts = path.split('.').map(str::to_owned).collect::<Vec<_>>();
+    let context = parts[0].to_ascii_lowercase();
+    if !CONTEXTS.contains(&context.as_str()) || (parts.len() == 1 && !indexed) {
+        return path.to_owned();
+    }
+    let ours = |index: usize, part: &str| match context.as_str() {
+        // `github.event.inputs.NAME` ends in a name of the author's.
+        "github" => index < 3,
+        "steps" | "needs" => {
+            index == 2 && ["outputs", "outcome", "conclusion", "result"].contains(&part)
+        }
+        _ => false,
+    };
+    for (index, part) in parts.iter_mut().enumerate() {
+        let lower = part.to_ascii_lowercase();
+        if index == 0 || ours(index, &lower) {
+            *part = lower;
+        }
+    }
+    parts.join(".")
 }
 
 /// Where a number or a name ends.
@@ -1155,6 +1272,10 @@ const MAX_MADE_BYTES: usize = 1024 * 1024;
 /// megabyte, and be read by every word of a long condition.
 const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
 
+/// How much JSON `fromJSON()` may read in one expression: a list of numbers takes
+/// tens of times its text.
+const MAX_PARSED_BYTES: usize = 4 * 1024 * 1024;
+
 /// Takes `bytes` off what is `left` of a limit before they are written.
 fn spend(left: &mut usize, bytes: usize, what: &str) -> Result<()> {
     match left.checked_sub(bytes) {
@@ -1195,9 +1316,11 @@ struct Parser<'a, F> {
     /// whose status functions have an answer.
     status: Option<Status>,
     named_status: bool,
-    /// What is left of [`MAX_MADE_BYTES`] and of [`MAX_READ_BYTES`].
+    /// What is left of [`MAX_MADE_BYTES`], [`MAX_READ_BYTES`] and
+    /// [`MAX_PARSED_BYTES`].
     may_make: usize,
     may_read: usize,
+    may_parse: usize,
 }
 impl<'a, F: Fn(&str) -> Option<Value>> Parser<'a, F> {
     /// Run `step` one nesting level deeper, refusing past [`MAX_NESTING`].
@@ -1479,6 +1602,8 @@ impl<'a, F: Fn(&str) -> Option<Value>> Parser<'a, F> {
                     }
                     bail!("fromJSON() was given an empty text");
                 }
+                let limit = "read at most 4 MiB of JSON with fromJSON()";
+                spend(&mut self.may_parse, json.len(), limit)?;
                 let read = serde_json::from_str(&json);
                 Value::from_json(read.context("fromJSON() was given a text that is not JSON")?)
             }
@@ -1593,6 +1718,50 @@ fn format_text(arguments: &[Value], left: &mut usize) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// card_1a3fbdea6541.
+    #[test]
+    fn a_context_is_written_in_lower_case_and_nothing_of_the_authors_is() {
+        for (written, expected) in [
+            ("Matrix.OS == 'Matrix.OS'", "matrix.OS == 'Matrix.OS'"),
+            (
+                "GitHub.Event.Inputs.Note || GITHUB.Ref_Name",
+                "github.event.inputs.Note || github.ref_name",
+            ),
+            (
+                "Steps.Build.Outputs.Name && Needs.*.Result",
+                "steps.Build.outputs.Name && needs.*.result",
+            ),
+            ("Inputs['X'] != Env.Path", "inputs['X'] != env.Path"),
+            (
+                "Matrix == Foo.Env.X && !Vars.A",
+                "Matrix == Foo.Env.X && !vars.A",
+            ),
+            ("'it''s Env.A' == Env.A", "'it''s Env.A' == env.A"),
+        ] {
+            assert_eq!(with_contexts_in_lower_case(written), expected);
+        }
+    }
+
+    /// W20CI-R3: an expression ends where GitHub ends it.
+    #[test]
+    fn an_expression_ends_outside_its_quotes() {
+        assert_eq!(whole_expression(" ${{ '}}' }} "), Some("'}}'"));
+        assert_eq!(whole_expression("${{ a }}-${{ b }}"), None);
+        assert_eq!(whole_expression("${{ a }} b }}"), None);
+    }
+
+    /// W20CI-N3: what `fromJSON()` makes of a text takes many times the text.
+    #[test]
+    fn one_expression_reads_so_much_json() {
+        let big = format!("[1{}]", " ".repeat(MAX_PARSED_BYTES / 2 - 3));
+        let context = HashMap::from([("env.BIG".to_string(), big)]);
+        let read = "fromJSON(env.BIG)[0]";
+        let twice = format!("{read} == {read}");
+        assert_eq!(evaluate_text(&twice, &context).unwrap(), "true");
+        let error = evaluate_text(&format!("{twice} && {read}"), &context).unwrap_err();
+        assert!(format!("{error:#}").contains("4 MiB of JSON"), "{error:#}");
+    }
 
     /// `&&` and `||` give back an operand, as on GitHub — the default of
     /// `actions/setup-node`'s `token:` is `''` here, not `false` — while a

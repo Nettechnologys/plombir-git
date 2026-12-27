@@ -1,4 +1,6 @@
 import { request, qs, type PaginatedResponse } from './_base.svelte';
+import type { Attachment } from './attachments';
+import type { ReactionSummary } from './reactions';
 import { repoPath } from './repoPath';
 
 function parseIssueLabels(labels: string | string[] | undefined | null): string[] {
@@ -105,6 +107,9 @@ export interface IssueComment {
   created_at: string;
   /** Later than `created_at` once the comment was edited. */
   updated_at: string;
+  /** The files uploaded into it; there is no need to ask for them. */
+  attachments: Attachment[];
+  reactions: ReactionSummary[];
 }
 
 export interface IssueUpdatePayload {

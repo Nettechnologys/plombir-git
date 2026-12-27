@@ -387,44 +387,65 @@ async fn an_auto_merge_that_lost_the_base_branch_goes_onto_the_new_tip() {
 }
 
 /// A repository without workflows.
-/// Whatever failed an attempt may fail the write that gives the auto-merge back
-/// as well. Without it the auto-merge would be off for good, so it is tried again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_auto_merge_comes_back_though_the_write_that_returns_it_failed_first() {
+/// Whatever failed an attempt may fail every other write of the server as well,
+/// so an auto-merge that is still wanted must not depend on one.
+#[tokio::test]
+async fn a_failed_auto_merge_stays_on_without_a_write_that_says_so() {
     use sea_orm::ConnectionTrait;
 
-    let fixture = fixture("restoreagain").await;
+    let fixture = fixture("failedstayson").await;
     enable_auto_merge(&fixture).await;
     for trigger in [
         "CREATE TRIGGER no_merge BEFORE UPDATE OF state ON pull_requests \
          WHEN NEW.state = 'merging' BEGIN SELECT RAISE(ABORT, 'out of order'); END",
-        "CREATE TRIGGER no_return BEFORE UPDATE OF auto_merge_enabled ON pull_requests \
-         WHEN NEW.auto_merge_enabled BEGIN SELECT RAISE(ABORT, 'out of order'); END",
+        "CREATE TRIGGER no_flag BEFORE UPDATE OF auto_merge_enabled ON pull_requests \
+         WHEN NEW.auto_merge_enabled <> OLD.auto_merge_enabled \
+         BEGIN SELECT RAISE(ABORT, 'out of order'); END",
     ] {
         fixture.db.execute_unprepared(trigger).await.unwrap();
     }
-    let enabled = || async {
-        rg_db::ops::pull_request_ops::find_by_repo_and_number(&fixture.db, fixture.repo.id, 1)
-            .await
-            .unwrap()
-            .unwrap()
-            .auto_merge_enabled
-    };
 
-    let (attempt, ()) = tokio::join!(try_auto_merge(&fixture), async {
-        while enabled().await {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        fixture
-            .db
-            .execute_unprepared("DROP TRIGGER no_return")
-            .await
-            .unwrap();
-    });
+    let error = try_auto_merge(&fixture)
+        .await
+        .expect_err("the merge itself had to fail");
 
-    assert!(attempt.is_err(), "the merge itself had to fail");
-    assert!(enabled().await, "the auto-merge was lost");
+    assert!(format!("{error:#}").contains("claim PR merge"), "{error:#}");
+    let pr = rg_db::ops::pull_request_ops::find_by_repo_and_number(&fixture.db, fixture.repo.id, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pr.auto_merge_enabled, "the auto-merge was lost");
+}
+
+/// A pull request that was closed and opened again waits for nobody's merge.
+#[tokio::test]
+async fn an_auto_merge_does_not_come_back_with_a_reopened_pull_request() {
+    let fixture = fixture("reopenedoff").await;
+    enable_auto_merge(&fixture).await;
+    for state in ["closed", "open"] {
+        rg_core::pull_request::update_pr(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.owner.username,
+            &fixture.repo.name,
+            1,
+            None,
+            None,
+            Some(state.to_string()),
+            None,
+            fixture.owner.id,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    let waiting = rg_db::ops::pull_request_ops::list_waiting_auto_merges(&fixture.db)
+        .await
+        .unwrap();
+    assert!(waiting.is_empty(), "{waiting:?}");
+    let outcome = try_auto_merge(&fixture).await.unwrap();
+    assert_eq!(outcome.status, "disabled");
 }
 
 struct NoCi;
@@ -947,11 +968,11 @@ pub(crate) mod fork_auto_merge_approval_tests {
     }
 
     #[tokio::test]
-    async fn an_old_auto_merge_attempt_cannot_revive_cancel_or_claim_a_new_request() {
+    async fn an_old_auto_merge_attempt_does_not_stand_after_a_cancel_or_for_a_new_request() {
         let f = fixture("autoattempt").await;
         enable_auto_merge(&f).await;
         let old = pr(&f).await;
-        assert!(pull_request_ops::claim_auto_merge(&f.db, &old)
+        assert!(pull_request_ops::auto_merge_stands(&f.db, &old)
             .await
             .unwrap());
         rg_core::pull_request::disable_auto_merge(
@@ -963,9 +984,9 @@ pub(crate) mod fork_auto_merge_approval_tests {
         )
         .await
         .unwrap();
-        pull_request_ops::restore_auto_merge(&f.db, &old)
+        assert!(!pull_request_ops::auto_merge_stands(&f.db, &old)
             .await
-            .unwrap();
+            .unwrap());
         let canceled = pr(&f).await;
         assert!(!canceled.auto_merge_enabled);
         assert!(canceled.auto_merge_strategy.is_none());
@@ -985,12 +1006,9 @@ pub(crate) mod fork_auto_merge_approval_tests {
         .unwrap();
         let current = pr(&f).await;
         assert_ne!(current.auto_merge_strategy, old.auto_merge_strategy);
-        assert!(!pull_request_ops::claim_auto_merge(&f.db, &old)
+        assert!(!pull_request_ops::auto_merge_stands(&f.db, &old)
             .await
             .unwrap());
-        pull_request_ops::restore_auto_merge(&f.db, &old)
-            .await
-            .unwrap();
         pull_request_ops::clear_auto_merge_attempt(&f.db, &old)
             .await
             .unwrap();
@@ -1005,29 +1023,25 @@ pub(crate) mod fork_auto_merge_approval_tests {
             current.auto_merge_enabled_by_id
         );
         assert_eq!(retained.auto_merge_strategy, current.auto_merge_strategy);
-        assert!(pull_request_ops::claim_auto_merge(&f.db, &current)
+        assert!(pull_request_ops::auto_merge_stands(&f.db, &current)
             .await
             .unwrap());
-        pull_request_ops::restore_auto_merge(&f.db, &current)
-            .await
-            .unwrap();
         assert!(pr(&f).await.auto_merge_enabled);
         pull_request_ops::clear_auto_merge_attempt(&f.db, &current)
             .await
             .unwrap();
         assert!(!pr(&f).await.auto_merge_enabled);
     }
-    /// The fork author's push lands while an auto-merge attempt holds the
-    /// consent (flag down, authority kept). The withdrawal must reach that held
-    /// consent too: the attempt then fails on the moved head and restores
-    /// whatever authority is still on the row.
+    /// The fork author's push lands while an auto-merge is attempted. The
+    /// withdrawal reaches that attempt too: it fails on the moved head and is not
+    /// made again.
     #[tokio::test]
-    async fn a_head_move_while_an_attempt_holds_auto_merge_withdraws_it_for_good() {
+    async fn a_head_move_while_an_auto_merge_is_attempted_withdraws_it_for_good() {
         let f = fixture("autoheld").await;
         fork(&f).await;
         enable_auto_merge(&f).await;
         let attempt = pr(&f).await;
-        assert!(pull_request_ops::claim_auto_merge(&f.db, &attempt)
+        assert!(pull_request_ops::auto_merge_stands(&f.db, &attempt)
             .await
             .unwrap());
 
@@ -1047,14 +1061,14 @@ pub(crate) mod fork_auto_merge_approval_tests {
         )
         .await
         .unwrap();
-        pull_request_ops::restore_auto_merge(&f.db, &attempt)
+        assert!(!pull_request_ops::auto_merge_stands(&f.db, &attempt)
             .await
-            .unwrap();
+            .unwrap());
 
         let after = pr(&f).await;
         assert!(
             !after.auto_merge_enabled,
-            "the failed attempt re-armed the consent the push withdrew"
+            "the consent outlived the push that withdrew it"
         );
         assert!(after.auto_merge_enabled_by_id.is_none());
         assert!(after.auto_merge_strategy.is_none());
@@ -1075,11 +1089,11 @@ pub(crate) mod fork_auto_merge_approval_tests {
         );
     }
     #[tokio::test]
-    async fn equivalent_timestamp_requests_can_only_restore_complete_authority_or_disarm() {
+    async fn equivalent_timestamp_requests_stand_for_each_other_and_can_be_disarmed() {
         let f = fixture("autoequivalent").await;
         enable_auto_merge(&f).await;
         let old = pr(&f).await;
-        assert!(pull_request_ops::claim_auto_merge(&f.db, &old)
+        assert!(pull_request_ops::auto_merge_stands(&f.db, &old)
             .await
             .unwrap());
         rg_core::pull_request::disable_auto_merge(
@@ -1096,12 +1110,12 @@ pub(crate) mod fork_auto_merge_approval_tests {
         let mut twin: pull_request::ActiveModel = pr(&f).await.into();
         twin.auto_merge_enabled_at = Set(old.auto_merge_enabled_at);
         let twin = twin.update(&f.db).await.unwrap();
-        assert!(pull_request_ops::claim_auto_merge(&f.db, &twin)
+        assert!(pull_request_ops::auto_merge_stands(&f.db, &twin)
             .await
             .unwrap());
-        pull_request_ops::restore_auto_merge(&f.db, &old)
+        assert!(pull_request_ops::auto_merge_stands(&f.db, &old)
             .await
-            .unwrap();
+            .unwrap());
         let restored = pr(&f).await;
         assert!(restored.auto_merge_enabled);
         assert_eq!(restored.auto_merge_strategy, old.auto_merge_strategy);

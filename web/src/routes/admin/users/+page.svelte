@@ -9,6 +9,7 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
   import { stillStopping } from '#lib/leftAccess';
 
   const t = createT();
@@ -45,6 +46,10 @@
   let searchText = $state('');
   let search = $state('');
   const listRequests = new LatestRequestFence<string>();
+  // Which page the rows on the screen are of: they stay there until the one
+  // that was asked for is read.
+  let listed = '';
+  const focus = focusHold();
 
   $effect(() => {
     if (!isAuthReady()) return;
@@ -65,6 +70,7 @@
 
   function claimUser(id: number): boolean {
     if (isUserBusy(id)) return false;
+    focus.take();
     busyUserIds = new Set(busyUserIds).add(id);
     return true;
   }
@@ -73,6 +79,7 @@
     const next = new Set(busyUserIds);
     next.delete(id);
     busyUserIds = next;
+    void focus.giveBack();
   }
 
   async function loadUsers() {
@@ -89,12 +96,14 @@
         : await admin.listUsers(expectedPage, expectedPerPage);
       if (listRequests.owns(claim, pageRequestKey(page, perPage, search))) {
         users = result.data;
+        listed = identity;
         total = result.pagination?.total ?? 0;
         totalPages = result.pagination?.total_pages ?? 1;
       }
     } catch (e: any) {
       if (listRequests.owns(claim, pageRequestKey(page, perPage, search))) {
         error = e.message || t('errors.load_failed');
+        if (listed !== identity) users = [];
       }
     } finally {
       if (listRequests.owns(claim, pageRequestKey(page, perPage, search))) loading = false;
@@ -321,13 +330,13 @@
     <button type="submit" class="btn-sm">{t('common.search')}</button>
   </form>
 
-  {#if loading}
+  {#if loading && users.length === 0}
     <p class="loading">{t('common.loading')}</p>
   {:else}
     {#if users.length === 0 && !error}
       <p class="loading">{t('admin.users.none_found')}</p>
     {/if}
-    <div class="table-wrap">
+    <div class="table-wrap" aria-busy={loading}>
       <table class="users-table">
         <thead>
           <tr>
@@ -342,7 +351,7 @@
           </tr>
         </thead>
         <tbody>
-          {#each users as u}
+          {#each users as u (u.id)}
             <tr>
               <td class="username">{u.username}</td>
               <td class="email">{u.email}</td>

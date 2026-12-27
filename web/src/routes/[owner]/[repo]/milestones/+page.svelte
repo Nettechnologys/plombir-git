@@ -18,6 +18,7 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
   import Markdown from '#lib/components/Markdown.svelte';
 
   const t = createT();
@@ -40,6 +41,7 @@
   const milestoneListRequests = new LatestRepositoryRequestFence();
   const milestoneDetailRequests = new LatestRepositoryResourceRequestFence<number>();
   let routeGeneration = 0;
+  const focus = focusHold();
 
   const visibleMilestones = $derived(
     filter === 'all' ? milestoneList : milestoneList.filter((milestone) => milestone.state === filter)
@@ -82,7 +84,6 @@
     if (!isCurrentRoute(route)) return;
     const claim = milestoneListRequests.begin(expectedOwner, expectedRepo);
     loading = true;
-    error = '';
     try {
       const nextMilestones = await milestones.list(expectedOwner, expectedRepo);
       if (milestoneListRequests.owns(claim, owner, repo) && isCurrentRoute(route)) {
@@ -97,6 +98,14 @@
         loading = false;
       }
     }
+  }
+
+  function endMutation(route: MilestoneRoute) {
+    if (!isCurrentRoute(route)) return;
+    mutationBusy = false;
+    // The change took the place of a read that was under way: it is still owed.
+    if (loading) void loadMilestones(route.owner, route.repo, route.generation);
+    void focus.giveBack();
   }
 
   function startCreate() {
@@ -149,6 +158,7 @@
     const expectedEditingId = editingId;
     const formSnapshot = { ...form };
     milestoneListRequests.begin(route.owner, route.repo);
+    focus.take();
     mutationBusy = true;
     error = '';
     try {
@@ -168,7 +178,7 @@
     } catch (e: any) {
       if (isCurrentRoute(route)) error = e.message;
     } finally {
-      if (isCurrentRoute(route)) mutationBusy = false;
+      endMutation(route);
     }
   }
 
@@ -176,6 +186,7 @@
     if (mutationBusy) return;
     const route = currentRoute();
     milestoneListRequests.begin(route.owner, route.repo);
+    focus.take();
     mutationBusy = true;
     error = '';
     try {
@@ -187,7 +198,7 @@
     } catch (e: any) {
       if (isCurrentRoute(route)) error = e.message;
     } finally {
-      if (isCurrentRoute(route)) mutationBusy = false;
+      endMutation(route);
     }
   }
 
@@ -200,6 +211,7 @@
 
     const route = currentRoute();
     milestoneListRequests.begin(route.owner, route.repo);
+    focus.take();
     mutationBusy = true;
     error = '';
     try {
@@ -210,7 +222,7 @@
     } catch (e: any) {
       if (isCurrentRoute(route)) error = e.message;
     } finally {
-      if (isCurrentRoute(route)) mutationBusy = false;
+      endMutation(route);
     }
   }
 </script>
@@ -277,7 +289,7 @@
   </section>
   {/if}
 
-  {#if loading}
+  {#if loading && milestoneList.length === 0}
     <p class="loading">{t('common.loading')}</p>
   {:else if visibleMilestones.length === 0}
     <div class="empty">{t('milestones.empty')}</div>

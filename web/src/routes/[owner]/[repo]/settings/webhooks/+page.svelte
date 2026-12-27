@@ -10,6 +10,7 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -61,6 +62,7 @@
   let busyRows = $state<Set<string>>(new Set());
   const listRequests = new LatestRepositoryRequestFence();
   let routeGeneration = 0;
+  const focus = focusHold();
   let redeliveryRefreshController: AbortController | undefined;
 
   $effect(() => {
@@ -108,6 +110,7 @@
 
   function claimMutation(key: string): boolean {
     if (isBusy(key)) return false;
+    focus.take();
     busyRows = new Set(busyRows).add(key);
     return true;
   }
@@ -116,6 +119,7 @@
     const next = new Set(busyRows);
     next.delete(key);
     busyRows = next;
+    void focus.giveBack();
   }
 
   async function loadWebhooks(expectedOwner: string, expectedRepo: string) {
@@ -449,13 +453,13 @@
 
   <section class="section">
     <h2>{t('settings.webhooks.current', 'Configured webhooks')}</h2>
-    {#if loading}
+    {#if loading && hooks.length === 0}
       <div class="loading">{t('common.loading')}</div>
     {:else if hooks.length === 0}
       <div class="empty-state">{t('settings.webhooks.empty', 'No webhooks configured yet.')}</div>
     {:else}
       <div class="hook-list">
-        {#each hooks as hook}
+        {#each hooks as hook (hook.id)}
           <article class="hook-item">
             <div class="hook-main">
               <div class="hook-url">{hook.url}</div>

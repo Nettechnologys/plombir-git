@@ -305,7 +305,7 @@ pub async fn create_pr(
         delivery_tracker,
         repo_id,
         &target_repo.name,
-        Some(author_id),
+        Some(Actor::Present(author_id)),
         pr.number,
         &pr.title,
         "opened",
@@ -616,18 +616,45 @@ pub(super) async fn repository_namespace(
         .await
 }
 
+/// Whose doing a change of a pull request is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    /// Somebody who sees what comes of it, and is not told of it as well.
+    Present(i64),
+    /// Somebody who asked for it earlier, with auto-merge or the merge queue,
+    /// and has yet to hear that it happened.
+    Away(i64),
+}
+
+impl Actor {
+    fn id(self) -> i64 {
+        match self {
+            Self::Present(id) | Self::Away(id) => id,
+        }
+    }
+}
+
+/// An account that is only named by its id is the one that is here.
+impl From<i64> for Actor {
+    fn from(id: i64) -> Self {
+        Self::Present(id)
+    }
+}
+
 /// Notify watchers of a PR event (`opened` / `closed` / `reopened` / `merged`).
 ///
 /// `actor_name` is the account that caused the transition, and is `None` when
-/// there isn't one: an auto-merge or a merge-queue merge is performed by the
-/// server, not by a user. The body then states the action without an actor
+/// nobody can be named: the account is gone, or the server finished a merge
+/// that was interrupted. The body then states the action without an actor
 /// instead of rendering a leading blank, and no recipient is excluded from the
-/// fan-out.
+/// fan-out. `tell_actor` leaves the one who is named among the recipients.
+#[allow(clippy::too_many_arguments)]
 async fn notify_watchers_pr(
     db: &impl crate::db::DbPools,
     repo_id: i64,
     repo_name: &str,
     actor_name: Option<&str>,
+    tell_actor: bool,
     pr_number: i64,
     pr_title: &str,
     action: &str,
@@ -640,7 +667,10 @@ async fn notify_watchers_pr(
         db,
         &crate::notification::WatchEvent {
             repo_id,
-            author_name: actor_name.unwrap_or_default().to_string(),
+            author_name: actor_name
+                .filter(|_| !tell_actor)
+                .unwrap_or_default()
+                .to_string(),
             title: format!("PR #{} {} in {}", pr_number, action, repo_name),
             notification_type: "pull_request".to_string(),
             body: Some(body),
@@ -679,7 +709,7 @@ fn announce_pr_to_watchers(
     tracker: Option<&crate::task_tracker::TaskTracker>,
     repo_id: i64,
     repo_name: &str,
-    actor_id: Option<i64>,
+    actor: Option<Actor>,
     pr_number: i64,
     pr_title: &str,
     action: &str,
@@ -690,8 +720,8 @@ fn announce_pr_to_watchers(
     let pr_title = pr_title.to_string();
     let action = action.to_string();
     tracker.spawn(async move {
-        let actor_name = match actor_id {
-            Some(actor_id) => watch_actor_name(db.read(), repo_id, actor_id).await,
+        let actor_name = match actor {
+            Some(actor) => watch_actor_name(db.read(), repo_id, actor.id()).await,
             None => None,
         };
         if let Err(e) = notify_watchers_pr(
@@ -699,6 +729,7 @@ fn announce_pr_to_watchers(
             repo_id,
             &repo_name,
             actor_name.as_deref(),
+            matches!(actor, Some(Actor::Away(_))),
             pr_number,
             &pr_title,
             &action,
@@ -960,7 +991,7 @@ pub async fn update_pr(
             delivery_tracker,
             updated.repo_id,
             repo_name,
-            Some(actor_id),
+            Some(Actor::Present(actor_id)),
             updated.number,
             &updated.title,
             if closed { "closed" } else { "reopened" },
@@ -5433,10 +5464,26 @@ pub async fn try_auto_merge(
             merge: None,
         });
     }
-    if !pull_request_ops::claim_auto_merge(db, &pr).await? {
+    // The lock of the merge is what keeps two attempts apart, and the row goes
+    // on saying that the auto-merge is wanted until it has taken place: a server
+    // that dies in between leaves it on, for the regular pass to try again.
+    let lock = match operation_lock::take(repo_root, Subject::Merge(pr.id)).await {
+        Ok(lock) => lock,
+        Err(error) if operation_lock::is_busy(&error) => {
+            return Ok(AutoMergeOutcome {
+                status: "pending".into(),
+                reason: crate::error::client_facing_message(&error),
+                merge: None,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    // Whoever had the lock before may have merged it, and whoever enabled it may
+    // have called it off while the rules were read.
+    if !pull_request_ops::auto_merge_stands(db, &pr).await? {
         return Ok(AutoMergeOutcome {
             status: "pending".into(),
-            reason: Some("another automatic merge attempt is already running".into()),
+            reason: Some("the pull request changed while its automatic merge began".into()),
             merge: None,
         });
     }
@@ -5453,7 +5500,7 @@ pub async fn try_auto_merge(
     // (card_9ff26bb95dc9).
     let mut attempts = 1;
     let merge = loop {
-        let error = match merge_pr(
+        let error = match merge_pr_holding(
             &pools,
             repo_root,
             owner,
@@ -5462,16 +5509,17 @@ pub async fn try_auto_merge(
             actor_id,
             strategy,
             pr.head_sha.as_deref(),
-            None,
+            Some(&pr),
             storage_limits,
+            &lock,
         )
         .await
         {
             Ok(merge) => break merge,
             Err(error) => error,
         };
-        // Disabled since it was asked above, perhaps: then there is nothing to
-        // put back. If that cannot be found out the next attempt asks again.
+        // Disabled since it was asked above, perhaps. If that cannot be found out
+        // the next attempt asks again.
         match call_off_without_account(db, &pr).await {
             Ok(Some(called_off)) => return Ok(called_off),
             Ok(None) => {}
@@ -5481,12 +5529,11 @@ pub async fn try_auto_merge(
                 "could not find out whether an auto-merge still has an account behind it"
             ),
         }
-        put_back_auto_merge(db, &pr).await;
-        // Whatever woke this up does so once, so nobody else would try again.
-        // Claimed anew, because it may have been called off by now.
+        // Whatever woke this up does so once, so nobody else would try again
+        // soon. It may have been called off by now.
         if lost_the_base(&error)
             && attempts < AUTO_MERGE_ATTEMPTS
-            && pull_request_ops::claim_auto_merge(db, &pr).await?
+            && pull_request_ops::auto_merge_stands(db, &pr).await?
         {
             attempts += 1;
             continue;
@@ -5505,30 +5552,6 @@ pub async fn try_auto_merge(
         reason: None,
         merge: Some(merge),
     })
-}
-
-/// How long to wait before each further try to give a claimed auto-merge back.
-const AUTO_MERGE_RESTORE_DELAYS_MS: [u64; 5] = [100, 400, 1_000, 2_000, 4_000];
-
-/// Give back what [`pull_request_ops::claim_auto_merge`] took, after an attempt
-/// that failed. Whatever failed the attempt may fail this write too, and without
-/// it the auto-merge is off for good, so it is tried for some seconds.
-async fn put_back_auto_merge(db: &DatabaseConnection, attempt: &PullRequest) {
-    let mut delays = AUTO_MERGE_RESTORE_DELAYS_MS.into_iter();
-    loop {
-        let Err(error) = pull_request_ops::restore_auto_merge(db, attempt).await else {
-            return;
-        };
-        let Some(delay) = delays.next() else {
-            tracing::error!(
-                pr_id = attempt.id,
-                error = %format!("{error:#}"),
-                "failed to restore auto-merge after merge error"
-            );
-            return;
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-    }
 }
 
 /// Attempt every enabled PR whose source now points at this commit. Used by
@@ -5735,16 +5758,17 @@ pub async fn merge_pr(
     owner: &str,
     repo_name: &str,
     number: i64,
-    actor_id: i64,
+    merger: impl Into<Actor>,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
 ) -> Result<MergeResult> {
+    let merger = merger.into();
     let db = db.owned();
     let pr = get_pr(db.read(), owner, repo_name, number).await?;
 
-    refuse_who_may_not_merge(db.read(), owner, repo_name, actor_id).await?;
+    refuse_who_may_not_merge(db.read(), owner, repo_name, merger.id()).await?;
 
     // Held from before the claim until the row is settled, by the thread that
     // moves the branch too: a merge is somebody else's to look after only when
@@ -5756,9 +5780,10 @@ pub async fn merge_pr(
         owner,
         repo_name,
         number,
-        actor_id,
+        merger,
         strategy,
         expected_head_sha,
+        None,
         delivery_tracker,
         storage_limits,
         &lock,
@@ -5766,10 +5791,13 @@ pub async fn merge_pr(
     .await
 }
 
-/// [`merge_pr`] for the merge queue, which holds `lock`, the one of this merge,
-/// for as long as it has the entry.
+/// [`merge_pr`] for whoever holds `lock`, the one of this merge, already: the
+/// merge queue for as long as it has the entry, an auto-merge for its attempts.
+///
+/// `auto_merge` is the row an auto-merge was read from. One that is called off
+/// before the merge is claimed does not take place.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn merge_queued_pr(
+pub(super) async fn merge_pr_holding(
     db: &crate::db::Db,
     repo_root: &std::path::Path,
     owner: &str,
@@ -5777,7 +5805,8 @@ pub(super) async fn merge_queued_pr(
     number: i64,
     actor_id: i64,
     strategy: MergeStrategy,
-    expected_head_sha: &str,
+    expected_head_sha: Option<&str>,
+    auto_merge: Option<&PullRequest>,
     storage_limits: &crate::storage_quota::StorageLimits,
     lock: &OperationLock,
 ) -> Result<MergeResult> {
@@ -5788,9 +5817,10 @@ pub(super) async fn merge_queued_pr(
         owner,
         repo_name,
         number,
-        actor_id,
+        Actor::Away(actor_id),
         strategy,
-        Some(expected_head_sha),
+        expected_head_sha,
+        auto_merge,
         None,
         storage_limits,
         lock,
@@ -5806,9 +5836,10 @@ async fn merge_under_lock(
     owner: &str,
     repo_name: &str,
     number: i64,
-    actor_id: i64,
+    merger: Actor,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
+    auto_merge: Option<&PullRequest>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
     lock: &OperationLock,
@@ -5876,7 +5907,7 @@ async fn merge_under_lock(
     // A merge finds much of what it writes in the repository already, a tree
     // that nothing reached until now among it.
     let objects = crate::repo::objects::keep(repo_root, pr.repo_id).await?;
-    if !pull_request_ops::claim_merge(db, pr.id, strategy.as_str()).await? {
+    if !pull_request_ops::claim_merge(db, pr.id, strategy.as_str(), auto_merge).await? {
         return Err(crate::error::conflict(
             "the pull request changed while its merge began; retry the merge",
         ));
@@ -5888,7 +5919,7 @@ async fn merge_under_lock(
         owner,
         repo_name,
         pr.clone(),
-        actor_id,
+        merger,
         strategy,
         pinned_head.as_deref(),
         delivery_tracker,
@@ -5925,6 +5956,7 @@ async fn merge_under_lock(
                     owner,
                     repo_name,
                     pr,
+                    merger,
                     landed,
                     strategy,
                     delivery_tracker,
@@ -6021,6 +6053,8 @@ async fn settle_interrupted_merge(
         owner,
         repo_name,
         row,
+        // Nothing written down says whose merge it was.
+        None,
         landed.merge,
         strategy,
         landed.base,
@@ -6310,7 +6344,7 @@ async fn merge_claimed_pr(
     owner: &str,
     repo_name: &str,
     pr: PullRequest,
-    actor_id: i64,
+    merger: Actor,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
@@ -6327,10 +6361,10 @@ async fn merge_claimed_pr(
         bail!("repository path does not exist: {:?}", repo_path);
     }
     require_pull_request_branch(&repo_path, "base", &pr.base_branch)?;
-    let foreign_locks = crate::lfs::locks::held_by_others(db, pr.repo_id, Some(actor_id))
+    let foreign_locks = crate::lfs::locks::held_by_others(db, pr.repo_id, Some(merger.id()))
         .await
         .context("load the LFS locks other people hold")?;
-    let identity = merge_identity(db, &pr, actor_id).await?;
+    let identity = merge_identity(db, &pr, merger.id()).await?;
 
     // For fork PRs, fetch head branch into target repo
     if let super::fork_source::Source::Available(head_repo) = source {
@@ -6438,6 +6472,7 @@ async fn merge_claimed_pr(
             owner,
             repo_name,
             pr,
+            merger,
             merged,
             strategy,
             delivery_tracker,
@@ -6472,6 +6507,7 @@ async fn merge_claimed_pr(
         owner,
         repo_name,
         pr,
+        merger,
         merged,
         strategy,
         delivery_tracker,
@@ -6891,6 +6927,7 @@ async fn update_pr_merged(
     owner: &str,
     repo_name: &str,
     pr: PullRequest,
+    merged_by: Actor,
     landed: LandedMerge,
     strategy: MergeStrategy,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
@@ -6924,6 +6961,7 @@ async fn update_pr_merged(
         owner,
         repo_name,
         merged_pr,
+        Some(merged_by),
         landed.merge,
         strategy,
         landed.base,
@@ -6934,12 +6972,17 @@ async fn update_pr_merged(
 
 /// Tell everybody who has to know that `merged_pr` was merged. None of it can
 /// fail the merge.
+///
+/// `merged_by` is whose merge everybody is told it was: who pressed the button,
+/// turned auto-merge on or put the pull request into the queue. It is `None` for
+/// a merge that was interrupted and is only finished here.
 #[allow(clippy::too_many_arguments)]
 async fn announce_merged(
     pools: &crate::db::Db,
     owner: &str,
     repo_name: &str,
     merged_pr: PullRequest,
+    merged_by: Option<Actor>,
     merge_commit_sha: String,
     strategy: MergeStrategy,
     base_sha_before: Option<String>,
@@ -6950,7 +6993,7 @@ async fn announce_merged(
         db,
         merged_pr.repo_id,
         merged_pr.id,
-        None,
+        merged_by.map(Actor::id),
         "pull_request_merged",
         None,
         serde_json::json!({
@@ -6970,6 +7013,19 @@ async fn announce_merged(
     }
 
     // Trigger pull_request.merged webhook
+    let merger = match merged_by {
+        Some(actor) => {
+            crate::notification::best_effort_user_by_id(
+                db,
+                actor.id(),
+                merged_pr.repo_id,
+                "pull_request",
+                "merger",
+            )
+            .await
+        }
+        None => None,
+    };
     let merge_payload = serde_json::json!({
         "id": merged_pr.id,
         "repo_id": merged_pr.repo_id,
@@ -6977,6 +7033,11 @@ async fn announce_merged(
         "title": merged_pr.title,
         "merge_commit_sha": merge_commit_sha,
         "strategy": format!("{:?}", strategy).to_lowercase(),
+        // Named as GitHub names it, and `null` when there is nobody to name.
+        "merged_by": merger.map(|user| serde_json::json!({
+            "id": user.id,
+            "login": user.username,
+        })),
     });
     if let Err(e) =
         crate::webhook::service::trigger_pr_merged(pools, merged_pr.repo_id, &merge_payload).await
@@ -6984,15 +7045,12 @@ async fn announce_merged(
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger PR merged webhook");
     }
 
-    // No actor: this path serves the REST merge, auto-merge and the merge queue
-    // alike, and the last two have no user behind them. `merge_pr` does not
-    // carry the caller's id, so naming one here would mean guessing.
     announce_pr_to_watchers(
         pools,
         delivery_tracker,
         merged_pr.repo_id,
         repo_name,
-        None,
+        merged_by,
         merged_pr.number,
         &merged_pr.title,
         "merged",

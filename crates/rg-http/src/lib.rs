@@ -805,6 +805,23 @@ impl AppState {
         });
     }
 
+    /// Let the merge queue go on after somebody canceled `pipeline`, if it is one
+    /// of its own. Detached, for whoever canceled it waits for no merge.
+    ///
+    /// Only for a person's cancel. The queue cancels pipelines too, in the middle
+    /// of a pass that goes on by itself.
+    pub fn spawn_queue_after_cancel(&self, pipeline: &rg_db::entities::pipeline::Model) {
+        if pipeline.trigger_type != rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER {
+            return;
+        }
+        let (state, repo_id, sha) = (self.clone(), pipeline.repo_id, pipeline.commit_sha.clone());
+        self.delivery_tracker.spawn(async move {
+            state
+                .evaluate_merges_and_spawn_hooks(repo_id, &sha, None)
+                .await;
+        });
+    }
+
     /// Trigger the `pull_request` pipeline for a PR that just opened or was
     /// reopened, detached through the delivery tracker.
     ///
@@ -1809,11 +1826,9 @@ pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
         // A runner may have started the job since it was listed: then it
         // is left alone, or it would run twice.
         let reset = if job.runner_id.is_some() {
-            rg_db::ops::pipeline_ops::hand_back_unstarted_job(&state.db, job)
-                .await
-                .map(|_| ())
+            rg_db::ops::pipeline_ops::hand_back_unstarted_job(&state.db, job).await
         } else {
-            rg_db::ops::pipeline_ops::reset_stuck_job(&state.db, job_id).await
+            rg_db::ops::pipeline_ops::reset_stuck_job(&state.db, job).await
         };
         if let Err(e) = reset {
             tracing::error!(job_id, error = %format!("{e:#}"), "Failed to reset stuck job");
@@ -1881,9 +1896,11 @@ pub async fn retire_silent_runners(state: &AppState, heard: &hearing::Hearing) {
             name = %runner.name,
             "Runner watchdog: marking runner as offline"
         );
-        // First what it had started. A job that could not be ended, or
-        // was heard of just now, leaves the runner to the next tick.
-        if !crate::api::runners::end_jobs_of_silent_runner(state, runner.id).await {
+        // First what it had started. A job that could not be ended, or a word of
+        // the job or the runner since, leaves the runner to the next tick.
+        if !crate::api::runners::end_jobs_of_silent_runner(state, runner.id, runner.last_seen_at)
+            .await
+        {
             continue;
         }
         // Releasing the jobs and marking the runner offline are one
@@ -1894,8 +1911,18 @@ pub async fn retire_silent_runners(state: &AppState, heard: &hearing::Hearing) {
         // Now either both land or neither does, and a runner whose
         // retirement failed is still `online`/`busy` for the next tick,
         // sixty seconds later.
-        match rg_db::ops::runner_ops::retire_unreachable_runner(&state.db, runner.id).await {
-            Ok(_) => retired += 1,
+        match rg_db::ops::runner_ops::retire_unreachable_runner(
+            &state.db,
+            runner.id,
+            runner.last_seen_at,
+        )
+        .await
+        {
+            Ok(Some(_)) => retired += 1,
+            Ok(None) => tracing::info!(
+                runner_id = runner.id,
+                "Runner watchdog: the runner was heard of again and stays"
+            ),
             Err(e) => tracing::error!(
                 runner_id = runner.id,
                 error = %format!("{e:#}"),
@@ -2595,9 +2622,13 @@ mod ci_jobs_running_gauge_tests {
              the hand-summing whose two halves never matched"
         );
 
-        rg_db::ops::pipeline_ops::reset_stuck_job(&db, job_id)
+        let stuck = rg_db::ops::pipeline_ops::get_job(&db, job_id)
             .await
-            .expect("reset the fixture job the way the watchdog does");
+            .expect("read the fixture job")
+            .expect("the fixture job is there");
+        assert!(rg_db::ops::pipeline_ops::reset_stuck_job(&db, &stuck)
+            .await
+            .expect("reset the fixture job the way the watchdog does"));
         super::refresh_entity_gauges(&db).await;
         assert_eq!(
             gauge(),

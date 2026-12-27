@@ -1,5 +1,7 @@
 {
   "common": {
+    "show_all": "显示全部",
+    "show_less": "收起",
     "sign_in": "登录",
     "sign_out": "退出",
     "cancel": "取消",
@@ -1463,6 +1465,8 @@
       "created": "镜像已配置。",
       "updated": "镜像设置已保存。",
       "deleted": "镜像已删除。",
+      "syncing": "正在同步…",
+      "synced": "镜像已同步。",
       "sync_started": "已请求镜像同步。",
       "delete_confirm": "删除此镜像配置？",
       "url_required": "请输入远端 Git URL。",
@@ -1500,6 +1504,8 @@
       "created": "已添加推送镜像，首次推送即将开始。",
       "updated": "已更新推送镜像。",
       "deleted": "已删除推送镜像。",
+      "syncing": "正在推送…",
+      "synced": "已推送到 {url}。",
       "sync_started": "推送已排队。",
       "url_required": "请输入远端的 Git URL。",
       "load_failed": "加载推送镜像失败",
@@ -2587,6 +2593,21 @@
     "delete_failed": "删除评论失败",
     "delete_title": "删除评论？",
     "delete_confirm": "该评论及其附件将对所有人删除。此操作无法撤销。"
+  },
+  "reactions": {
+    "title": "回应",
+    "add": "添加回应",
+    "given": "{reaction}：{count}。{names}",
+    "and_others": "{names} 等，另有 {count} 人",
+    "failed": "无法保存回应",
+    "thumbs_up": "赞",
+    "thumbs_down": "踩",
+    "laugh": "大笑",
+    "hooray": "庆祝",
+    "confused": "困惑",
+    "heart": "爱心",
+    "rocket": "火箭",
+    "eyes": "关注"
   },
   "notification_settings": {
     "telegram": "Telegram",

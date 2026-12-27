@@ -24,6 +24,7 @@ const COMPARED_AS_IT_IS = [
     columns: {
       agent_run: ['status'],
       audit_log: ['action', 'resource_type'],
+      comment_reaction: ['content'],
       email_confirmation: ['purpose'],
       import_task: ['status'],
       imported_object: ['kind'],

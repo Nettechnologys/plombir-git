@@ -25,6 +25,10 @@ let pendingMfaUsername = $state<string | null>(null);
 // The login (username or email) whose administrator-chosen password has to be
 // replaced before any session exists.
 let pendingPasswordChangeLogin = $state<string | null>(null);
+// Whose the pages on the screen are, also after their session ended by itself:
+// what they typed waits for them. `audience` changes when the pages have to go.
+let shownTo: number | null = null;
+let audience = $state(0);
 let sessionGeneration = 0;
 let lastRefreshAttempt = -Infinity;
 let refreshInFlight: Promise<void> | null = null;
@@ -44,7 +48,7 @@ setIdentityConflictHandler(async () => {
   try {
     const me = await auth.me({ omitBearer: true });
     if (generation !== sessionGeneration) return;
-    currentUser = sessionUser(me);
+    meet(sessionUser(me));
     setToken(null);
     authReady = true;
     sessionCheckError = null;
@@ -63,6 +67,20 @@ setIdentityConflictHandler(async () => {
     sessionCheckError = cause instanceof Error ? cause.message : 'Session check failed';
   }
 });
+
+/** `next` turned out to be signed in, by whatever another tab did. */
+function meet(next: User) {
+  if (shownTo !== null && shownTo !== next.id) audience += 1;
+  shownTo = next.id;
+  currentUser = next;
+}
+
+/** Whoever was signed in has left, and takes along what the pages show. */
+function leave() {
+  if (shownTo !== null) audience += 1;
+  shownTo = null;
+  currentUser = null;
+}
 
 function sessionUser(me: Awaited<ReturnType<typeof auth.me>>): User {
   return {
@@ -84,13 +102,24 @@ async function adoptSession(token: string) {
   setToken(token);
   const me = await auth.me();
   if (generation !== sessionGeneration) return;
+  // Not `meet`: the page that signs somebody in shows nothing of the one before,
+  // and has yet to go on.
   currentUser = sessionUser(me);
+  shownTo = currentUser.id;
   authReady = true;
   sessionCheckError = null;
 }
 
 export function getUser() {
   return currentUser;
+}
+
+/**
+ * Another number each time the pages on the screen stop being for whoever they
+ * were made for. The root layout makes them anew then.
+ */
+export function getAudience() {
+  return audience;
 }
 
 export function isLoggedIn() {
@@ -282,7 +311,7 @@ export async function fetchUser() {
   try {
     const me = await auth.me();
     if (generation !== sessionGeneration) return;
-    currentUser = sessionUser(me);
+    meet(sessionUser(me));
     authReady = true;
     sessionCheckError = null;
   } catch (cause: unknown) {
@@ -327,7 +356,7 @@ export async function logout() {
     sessionGeneration++;
   }
   setToken(null);
-  currentUser = null;
+  leave();
   authReady = true;
   sessionCheckError = null;
   pendingMfaUsername = null;
@@ -343,7 +372,7 @@ export async function adoptConfirmedSession(token: string) {
 export function forgetDeletedAccount() {
   sessionGeneration++;
   setToken(null);
-  currentUser = null;
+  leave();
   authReady = true;
   sessionCheckError = null;
 }

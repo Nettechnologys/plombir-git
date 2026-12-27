@@ -7,9 +7,11 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
 
   const confirmer = createConfirmer();
   const listRequests = new LatestRequestFence<'signing-keys'>();
+  const focus = focusHold();
   let keys = $state<SigningKey[]>([]);
   let loading = $state(true);
   let adding = $state(false);
@@ -53,6 +55,7 @@
       error = t('signing_keys.required');
       return;
     }
+    focus.take();
     adding = true;
     error = '';
     success = '';
@@ -66,6 +69,7 @@
       error = message(cause);
     } finally {
       adding = false;
+      void focus.giveBack();
     }
   }
 
@@ -76,6 +80,7 @@
       confirmLabel: t('signing_keys.delete'),
     }))) return;
     if (deleting.has(key.id)) return;
+    focus.take();
     deleting = new Set(deleting).add(key.id);
     error = '';
     success = '';
@@ -89,6 +94,7 @@
       const next = new Set(deleting);
       next.delete(key.id);
       deleting = next;
+      void focus.giveBack();
     }
   }
 </script>
@@ -123,7 +129,7 @@
 
   <section class="section">
     <h2>{t('signing_keys.existing')}</h2>
-    {#if loading}
+    {#if loading && keys.length === 0}
       <p>{t('signing_keys.loading')}</p>
     {:else if keys.length === 0}
       <div class="empty-state">{t('signing_keys.empty')}</div>

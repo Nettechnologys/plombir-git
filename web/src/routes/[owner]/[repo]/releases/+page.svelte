@@ -10,6 +10,8 @@
   } from '#lib/api/client.svelte';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import FoldedText from '#lib/components/FoldedText.svelte';
+  import { focusHold } from '#lib/focusHold';
   import Markdown from '#lib/components/Markdown.svelte';
   import {
     LatestRepositoryResourceRequestFence,
@@ -60,8 +62,11 @@
   // (card_3625a7b89abb); a reader used to be handed every one of them.
   const permission = viewerPermission(() => owner, () => repo);
   let canWrite = $derived(permission.canWrite);
+  // The page the rows on the screen are of: it stays there while another is read.
+  let listedPage = 0;
   const releaseListRequests = new LatestRepositoryResourceRequestFence<number>();
   let routeGeneration = 0;
+  const focus = focusHold();
 
   function buildBrowseLink(tag: string) {
     const params = new URLSearchParams();
@@ -126,6 +131,7 @@
 
   function claimRelease(id: number): boolean {
     if (isReleaseBusy(id)) return false;
+    focus.take();
     busyReleaseIds = new Set(busyReleaseIds).add(id);
     return true;
   }
@@ -134,6 +140,7 @@
     const next = new Set(busyReleaseIds);
     next.delete(id);
     busyReleaseIds = next;
+    void focus.giveBack();
   }
 
   function releaseIdForAsset(id: number): number | null {
@@ -151,6 +158,7 @@
   function claimAsset(id: number): boolean {
     const releaseId = releaseIdForAsset(id);
     if (busyAssetIds.has(id) || (releaseId !== null && busyReleaseIds.has(releaseId))) return false;
+    focus.take();
     busyAssetIds = new Set(busyAssetIds).add(id);
     return true;
   }
@@ -159,12 +167,12 @@
     const next = new Set(busyAssetIds);
     next.delete(id);
     busyAssetIds = next;
+    void focus.giveBack();
   }
 
   async function loadReleases(expectedOwner: string, expectedRepo: string, expectedPage: number) {
     const claim = releaseListRequests.begin(expectedOwner, expectedRepo, expectedPage);
     loading = true;
-    error = '';
     try {
       // Awaited before the assets, because whether a 404 from the attestation
       // endpoints means "unsigned" depends on the answer. A failure leaves the
@@ -181,11 +189,12 @@
       ]);
       if (!ownsListClaim(claim)) return;
       if (info) attestationEnabled = info.attestation_enabled;
-      releaseList = res.data;
-      totalPages = res.pagination?.total_pages ?? 1;
-      await loadReleaseAssets(expectedOwner, expectedRepo, releaseList, claim);
+      await loadReleaseAssets(expectedOwner, expectedRepo, res.data, res.pagination?.total_pages ?? 1, claim);
     } catch (e: any) {
-      if (ownsListClaim(claim)) error = e.message;
+      if (!ownsListClaim(claim)) return;
+      error = e.message;
+      // What is on the screen is another page, not the one that was asked for.
+      if (listedPage !== expectedPage) releaseList = [];
     } finally {
       if (ownsListClaim(claim)) loading = false;
     }
@@ -195,6 +204,7 @@
     expectedOwner: string,
     expectedRepo: string,
     items: any[],
+    pages: number,
     claim: RepositoryResourceRequestClaim<number>,
   ) {
     const entries = await Promise.all(
@@ -217,6 +227,11 @@
       attestationEnabled === true,
     );
     if (!ownsListClaim(claim)) return;
+    // The rows and their files arrive together: a release without its files yet
+    // reads as one that has none.
+    releaseList = items;
+    totalPages = pages;
+    listedPage = claim.resource;
     releaseAssets = Object.fromEntries(entries.map(({ release, assets }) => [release.id, assets]));
     attestationPresence = nextAttestationPresence;
     const failures = entries.filter(({ loadError }) => loadError);
@@ -233,9 +248,7 @@
     // publish into, or release controls owned by, a later page 1 visit.
     routeGeneration += 1;
     currentPage = nextPage;
-    releaseList = [];
-    releaseAssets = {};
-    attestationPresence = {};
+    error = '';
     attestationReports = {};
     attestationErrors = {};
     confirmDeleteId = null;
@@ -252,6 +265,11 @@
     void loadReleases(owner!, repo!, nextPage);
   }
 
+  /** A change took the place of a read that was under way: it is still owed. */
+  function readAgainIfOwed() {
+    if (loading) void loadReleases(owner!, repo!, currentPage);
+  }
+
   async function handleDelete(id: number) {
     const expectedOwner = owner!;
     const expectedRepo = repo!;
@@ -259,6 +277,7 @@
     const expectedRoute = routeGeneration;
     if (!claimRelease(id)) return;
     releaseListRequests.begin(expectedOwner, expectedRepo, expectedPage);
+    error = '';
     try {
       deletingId = id;
       await releases.delete(expectedOwner, expectedRepo, id);
@@ -271,6 +290,7 @@
       if (isCurrentListIntent(expectedOwner, expectedRepo, expectedPage, expectedRoute)) {
         deletingId = null;
         releaseRelease(id);
+        readAgainIfOwed();
       }
     }
   }
@@ -309,6 +329,7 @@
         delete nextProgress[releaseId];
         uploadProgress = nextProgress;
         releaseRelease(releaseId);
+        readAgainIfOwed();
       }
     }
   }
@@ -356,6 +377,7 @@
       if (isCurrentListIntent(expectedOwner, expectedRepo, expectedPage, expectedRoute)) {
         deletingAssetId = null;
         releaseAsset(assetId);
+        readAgainIfOwed();
       }
     }
   }
@@ -419,6 +441,7 @@
       if (isCurrentListIntent(expectedOwner, expectedRepo, expectedPage, expectedRoute)) {
         signingAssetId = null;
         releaseAsset(asset.id);
+        readAgainIfOwed();
       }
     }
   }
@@ -506,7 +529,7 @@
     <ErrorBanner message={error} />
   {/if}
 
-  {#if loading}
+  {#if loading && releaseList.length === 0}
     <p class="loading-text">{t('common.loading')}</p>
   {:else if releaseList.length === 0}
     <div class="empty">
@@ -516,7 +539,7 @@
       {/if}
     </div>
   {:else}
-    <div class="release-list">
+    <div class="release-list" aria-busy={loading}>
       {#each releaseList as release (release.id)}
         <div class="release-card">
           <div class="release-header">
@@ -534,10 +557,14 @@
             </div>
           </div>
 
-          <h2 class="release-title">{release.title}</h2>
+          <h2 class="release-title" id={`release-${release.id}`}>{release.title}</h2>
 
           {#if release.body}
-            <div class="release-body"><Markdown text={release.body} /></div>
+            <div class="release-body">
+              <FoldedText whole={Boolean(linkedReleaseId)} describedby={`release-${release.id}`}>
+                <Markdown text={release.body} />
+              </FoldedText>
+            </div>
           {/if}
 
           <div class="release-meta">

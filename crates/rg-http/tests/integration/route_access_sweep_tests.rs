@@ -405,6 +405,15 @@ const VACUOUS_ALLOW: &[(&str, &str)] = &[
         "the fixture accounts register with a password and hold no passkey",
     ),
     (
+        "outsider public-repo DELETE /api/v1/repos/{owner}/{name}/issues/comments/{comment_id}/reactions/{reaction_id}",
+        "a reaction is taken back by whoever gave it, and the seeded one is the owner's: the \
+         outsider is answered 404 by the ownership check behind the gate. The owner's cell is real",
+    ),
+    (
+        "outsider public-repo DELETE /api/v1/repos/{owner}/{name}/pulls/comments/{comment_id}/reactions/{reaction_id}",
+        "the same of the owner's reaction to a review comment",
+    ),
+    (
         "outsider global DELETE /api/v1/users/ssh-keys/{id}",
         "the SSH key is the owner's, and a key id belongs to one account: the outsider is \
          answered 404 by the ownership check behind the gate. The owner's cell is real",
@@ -1238,6 +1247,9 @@ struct RepoSeed {
     /// `/pulls/comments/{comment_id}/assets/...` resolve through the comment
     /// they hang on and refuse an attachment that hangs on anything else.
     issue_comment_attachment_id: String,
+    /// The owner's reaction to each of the two comments.
+    issue_comment_reaction_id: String,
+    review_comment_reaction_id: String,
     review_comment_attachment_id: String,
     release_id: String,
     asset_id: String,
@@ -1316,6 +1328,8 @@ impl RepoSeed {
             issue_attachment_id: absent(),
             pull_attachment_id: absent(),
             issue_comment_attachment_id: absent(),
+            issue_comment_reaction_id: absent(),
+            review_comment_reaction_id: absent(),
             review_comment_attachment_id: absent(),
             release_id: absent(),
             asset_id: absent(),
@@ -1639,6 +1653,23 @@ async fn seed_repo_rows(
             "{prefix}/pulls/comments/{review_comment_id}/assets"
         ))
         .await,
+    ))
+    .await;
+    let reaction = |comment: String| async move {
+        fx.client
+            .post(format!("{comment}/reactions"))
+            .bearer_auth(&fx.owner_token)
+            .json(&serde_json::json!({"content": "eyes"}))
+            .send()
+            .await
+            .unwrap()
+    };
+    let issue_comment_reaction = json_of(created("issue comment reaction")(
+        reaction(format!("{prefix}/issues/comments/{comment_id}")).await,
+    ))
+    .await;
+    let review_comment_reaction = json_of(created("review comment reaction")(
+        reaction(format!("{prefix}/pulls/comments/{review_comment_id}")).await,
     ))
     .await;
 
@@ -2061,6 +2092,8 @@ async fn seed_repo_rows(
         issue_attachment_id: id_of(issue_attachment),
         pull_attachment_id: id_of(pull_attachment),
         issue_comment_attachment_id: id_of(issue_comment_attachment),
+        issue_comment_reaction_id: id_of(issue_comment_reaction),
+        review_comment_reaction_id: id_of(review_comment_reaction),
         review_comment_attachment_id: id_of(review_comment_attachment),
         release_id,
         asset_id: id_of(asset),
@@ -2232,6 +2265,8 @@ fn fill(fact: &RouteFact, repo: &RepoSeed, globals: &GlobalSeed, org: &str) -> S
             "number" if path.contains("/pulls/") => &repo.pull_number,
             // A job's steps are numbered from 1; the seeded job has one.
             "number" if path.contains("/steps/{number}") => "1",
+            "reaction_id" if path.contains("/pulls/comments/") => &repo.review_comment_reaction_id,
+            "reaction_id" => &repo.issue_comment_reaction_id,
             "attachment_id" if path.contains("/pulls/comments/") => {
                 &repo.review_comment_attachment_id
             }
@@ -2410,6 +2445,10 @@ fn access_body(fact: &RouteFact) -> serde_json::Value {
         "rg_http::api::reviews::request_reviewer" => serde_json::json!({"username": OWNER}),
         "rg_http::api::issues::edit_comment" | "rg_http::api::reviews::edit_review_comment" => {
             serde_json::json!({"body": "route access sweep"})
+        }
+        "rg_http::api::reactions::add_issue_comment_reaction"
+        | "rg_http::api::reactions::add_review_comment_reaction" => {
+            serde_json::json!({"content": "eyes"})
         }
         _ => serde_json::json!({}),
     }

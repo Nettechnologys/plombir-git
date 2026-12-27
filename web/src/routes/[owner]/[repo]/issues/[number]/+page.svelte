@@ -2,6 +2,7 @@
   import { onDestroy, untrack } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
+  import ReactionBar from '#lib/components/ReactionBar.svelte';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import AttachmentPanel from '#lib/components/AttachmentPanel.svelte';
   import BotBadge from '#lib/components/BotBadge.svelte';
@@ -521,6 +522,27 @@
     }
   }
 
+  /**
+   * Announce a change to a part of a comment that has a control of its own, and
+   * return what to call when it is over: with what the change makes of the
+   * comment there is by then, or with nothing after a refusal. Not with the part
+   * itself: another change may have been made to it meanwhile, also from the
+   * same comment shown in another place.
+   */
+  function changeComment(commentId: number) {
+    const route = currentRoute();
+    commentRequests.begin(route.owner, route.repo, route.number);
+    return (update?: (now: IssueComment) => Partial<IssueComment>) => {
+      if (!isCurrentRoute(route)) return;
+      if (update) {
+        commentList = commentList.map((candidate) =>
+          candidate.id === commentId ? { ...candidate, ...update(candidate) } : candidate,
+        );
+      }
+      readCommentsAgainIfOwed(route);
+    };
+  }
+
   function askDeleteComment(comment: IssueComment) {
     pendingCommentDelete = comment;
     commentDeleteError = '';
@@ -755,7 +777,8 @@
           {:else}
             <div class="comment-body markdown-body">{@html renderMarkdown(comment.body)}</div>
           {/if}
-          <AttachmentPanel {owner} {repo} target="issues/comments" targetId={comment.id} {canWrite} />
+          <ReactionBar {owner} {repo} target="issues/comments" commentId={comment.id} given={comment.reactions ?? []} viewer={viewer?.username ?? null} change={() => changeComment(comment.id)} />
+          <AttachmentPanel {owner} {repo} target="issues/comments" targetId={comment.id} {canWrite} attached={comment.attachments} change={() => changeComment(comment.id)} />
         </div>
       {/each}
 

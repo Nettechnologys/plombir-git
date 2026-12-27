@@ -2,7 +2,9 @@
 //! expands to.
 //!
 //! A matrix is a mapping of dimensions plus GitHub's two adjustments,
-//! `exclude` and `include`, and any part of it — or the whole of it — may be
+//! `exclude` and `include`, and any part of it — or the whole of it — may be an
+//! expression: one over the inputs, the variables and the event of the run
+//! ([`MatrixExpression`]), which has its value when the graph is written, or
 //! `${{ fromJSON(needs.<job>.outputs.<name>) }}`. A matrix that reads a needed
 //! job's outputs cannot be expanded when the workflow is read: the pipeline
 //! graph carries the job as one placeholder, and the variants are written when
@@ -35,6 +37,68 @@ impl std::fmt::Display for NeedsOutput {
     }
 }
 
+/// `${{ … }}` in the place of a matrix or of an entry of one, which reads what is
+/// known when the run starts: `fromJSON(inputs.x)`, `fromJSON(vars.X)`.
+///
+/// Every reader of the workflow fills in the names it has a value for, each as a
+/// literal, and [`Self::settle`] evaluates what they leave. A value that makes no
+/// matrix is this run's and not the file's: the one job fails for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct MatrixExpression {
+    /// What the file has between the braces.
+    written: String,
+    /// The same, with the values filled in so far.
+    pub(crate) reading: String,
+    /// What it came to, or why it came to nothing.
+    value: Option<Result<Value, String>>,
+}
+
+impl MatrixExpression {
+    /// The expression `text` is and nothing beside it, if it reads only what a
+    /// run has when it starts.
+    fn parse(text: &str) -> Option<Self> {
+        let inner = rg_process::ci_condition::whole_expression(text)?;
+        let written = rg_process::ci_condition::dotted(inner).into_owned();
+        crate::gitea_actions::validate_run_expression(&written).ok()?;
+        Some(Self {
+            reading: written.clone(),
+            written,
+            value: None,
+        })
+    }
+
+    /// Evaluate it, every name but those of `context` having been filled in.
+    pub(crate) fn settle(
+        &mut self,
+        context: &std::collections::HashMap<String, String>,
+        budget: &Budget,
+    ) {
+        let value = rg_process::ci_condition::evaluate_value(&self.reading, context)
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|value| {
+                budget.text(value.to_string().len())?;
+                Ok(value)
+            });
+        // Nobody reads it again, and it may hold what `value` holds.
+        self.reading.clear();
+        self.value = Some(value);
+    }
+
+    fn read(&self) -> Result<Value, String> {
+        match &self.value {
+            Some(Ok(value)) => Ok(value.clone()),
+            Some(Err(reason)) => Err(format!("{self}: {reason}")),
+            None => Err(format!("{self} has no value")),
+        }
+    }
+}
+
+impl std::fmt::Display for MatrixExpression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "`{}`", self.written)
+    }
+}
+
 /// One entry of a matrix mapping — a dimension, `include` or `exclude`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +107,16 @@ pub(crate) enum MatrixEntry {
     Value(Value),
     /// `${{ fromJSON(needs.<job>.outputs.<output>) }}`.
     FromNeeds(NeedsOutput),
+    /// `${{ fromJSON(inputs.<name>) }}`.
+    FromRun(MatrixExpression),
+}
+
+impl MatrixEntry {
+    fn parse(text: &str) -> Option<Self> {
+        from_json_expression(text)
+            .map(Self::FromNeeds)
+            .or_else(|| MatrixExpression::parse(text).map(Self::FromRun))
+    }
 }
 
 /// A job's `strategy.matrix` as the file spells it.
@@ -51,6 +125,8 @@ pub(crate) enum MatrixEntry {
 pub(crate) enum MatrixSpec {
     /// `matrix: ${{ fromJSON(needs.<job>.outputs.<output>) }}`.
     Whole(NeedsOutput),
+    /// `matrix: ${{ fromJSON(inputs.<name>) }}`.
+    WholeFromRun(MatrixExpression),
     /// A mapping, by key.
     Entries(BTreeMap<String, MatrixEntry>),
 }
@@ -60,17 +136,17 @@ impl MatrixSpec {
     /// behind the job and the path.
     pub(crate) fn parse(raw: &Value) -> Result<Self, (String, String)> {
         match raw {
-            Value::String(text) => from_json_expression(text)
-                .map(Self::Whole)
-                .ok_or_else(|| (String::new(), from_json_refusal(text))),
+            Value::String(text) => match MatrixEntry::parse(text) {
+                Some(MatrixEntry::FromNeeds(reference)) => Ok(Self::Whole(reference)),
+                Some(MatrixEntry::FromRun(expression)) => Ok(Self::WholeFromRun(expression)),
+                _ => Err((String::new(), from_json_refusal(text))),
+            },
             Value::Object(entries) => {
                 let mut parsed = BTreeMap::new();
                 for (key, value) in entries {
                     let entry = match value {
-                        Value::String(text) => MatrixEntry::FromNeeds(
-                            from_json_expression(text)
-                                .ok_or_else(|| (format!(".{key}"), from_json_refusal(text)))?,
-                        ),
+                        Value::String(text) => MatrixEntry::parse(text)
+                            .ok_or_else(|| (format!(".{key}"), from_json_refusal(text)))?,
                         value => {
                             check_entry(key, value)
                                 .map_err(|(at, reason)| (format!(".{key}{at}"), reason))?;
@@ -83,8 +159,38 @@ impl MatrixSpec {
             }
             _ => Err((
                 String::new(),
-                "must be a mapping, or `${{ fromJSON(needs.<job>.outputs.<name>) }}`".into(),
+                "must be a mapping, or `${{ fromJSON(…) }}`".into(),
             )),
+        }
+    }
+
+    /// The expressions this matrix reads the run with.
+    pub(crate) fn expressions(&self) -> Vec<&MatrixExpression> {
+        match self {
+            Self::Whole(_) => Vec::new(),
+            Self::WholeFromRun(expression) => vec![expression],
+            Self::Entries(entries) => entries
+                .values()
+                .filter_map(|entry| match entry {
+                    MatrixEntry::FromRun(expression) => Some(expression),
+                    MatrixEntry::Value(_) | MatrixEntry::FromNeeds(_) => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// [`Self::expressions`], to fill in.
+    pub(crate) fn expressions_mut(&mut self) -> Vec<&mut MatrixExpression> {
+        match self {
+            Self::Whole(_) => Vec::new(),
+            Self::WholeFromRun(expression) => vec![expression],
+            Self::Entries(entries) => entries
+                .values_mut()
+                .filter_map(|entry| match entry {
+                    MatrixEntry::FromRun(expression) => Some(expression),
+                    MatrixEntry::Value(_) | MatrixEntry::FromNeeds(_) => None,
+                })
+                .collect(),
         }
     }
 
@@ -93,11 +199,12 @@ impl MatrixSpec {
     pub(crate) fn needs_outputs(&self) -> Vec<&NeedsOutput> {
         match self {
             Self::Whole(reference) => vec![reference],
+            Self::WholeFromRun(_) => Vec::new(),
             Self::Entries(entries) => entries
                 .values()
                 .filter_map(|entry| match entry {
                     MatrixEntry::FromNeeds(reference) => Some(reference),
-                    MatrixEntry::Value(_) => None,
+                    MatrixEntry::Value(_) | MatrixEntry::FromRun(_) => None,
                 })
                 .collect(),
         }
@@ -122,6 +229,31 @@ impl MatrixSpec {
             }
         }
         texts
+    }
+
+    /// Put the value `typed` has for a string of the file in its place.
+    pub(crate) fn type_values(&mut self, typed: impl Fn(&str) -> Option<Value>) {
+        fn walk(value: &mut Value, typed: &impl Fn(&str) -> Option<Value>) {
+            match value {
+                Value::String(text) => {
+                    if let Some(found) = typed(text) {
+                        *value = found;
+                    }
+                }
+                Value::Array(items) => items.iter_mut().for_each(|item| walk(item, typed)),
+                Value::Object(fields) => {
+                    fields.values_mut().for_each(|field| walk(field, typed));
+                }
+                _ => {}
+            }
+        }
+        if let Self::Entries(entries) = self {
+            for entry in entries.values_mut() {
+                if let MatrixEntry::Value(value) = entry {
+                    walk(value, &typed);
+                }
+            }
+        }
     }
 
     /// Every string written in the file, where an expression may stand. The
@@ -164,33 +296,38 @@ impl MatrixSpec {
             serde_json::from_str(&text)
                 .map_err(|error| format!("`{reference}` is not JSON: {error}"))
         };
-        match self {
-            Self::Whole(reference) => match read(reference)? {
-                Value::Object(entries) => {
-                    for (key, value) in &entries {
-                        check_entry(key, value).map_err(|(at, reason)| {
-                            format!("`{reference}` → {key}{at} {reason}")
-                        })?;
-                    }
-                    Ok(entries)
+        let whole = |source: String, value: Value| match value {
+            Value::Object(entries) => {
+                for (key, value) in &entries {
+                    check_entry(key, value)
+                        .map_err(|(at, reason)| format!("{source} → {key}{at} {reason}"))?;
                 }
-                _ => Err(format!(
-                    "`{reference}` must be a JSON object of matrix dimensions"
-                )),
-            },
+                Ok(entries)
+            }
+            _ => Err(format!(
+                "{source} must be a JSON object of matrix dimensions"
+            )),
+        };
+        match self {
+            Self::Whole(reference) => whole(format!("`{reference}`"), read(reference)?),
+            Self::WholeFromRun(expression) => whole(expression.to_string(), expression.read()?),
             Self::Entries(entries) => {
                 let mut resolved = serde_json::Map::new();
                 for (key, entry) in entries {
-                    let value = match entry {
-                        MatrixEntry::Value(value) => value.clone(),
+                    let (source, value) = match entry {
+                        MatrixEntry::Value(value) => {
+                            resolved.insert(key.clone(), value.clone());
+                            continue;
+                        }
                         MatrixEntry::FromNeeds(reference) => {
-                            let value = read(reference)?;
-                            check_entry(key, &value).map_err(|(at, reason)| {
-                                format!("`{reference}` for {key}{at} {reason}")
-                            })?;
-                            value
+                            (format!("`{reference}`"), read(reference)?)
+                        }
+                        MatrixEntry::FromRun(expression) => {
+                            (expression.to_string(), expression.read()?)
                         }
                     };
+                    check_entry(key, &value)
+                        .map_err(|(at, reason)| format!("{source} for {key}{at} {reason}"))?;
                     resolved.insert(key.clone(), value);
                 }
                 Ok(resolved)
@@ -202,7 +339,7 @@ impl MatrixSpec {
 /// `${{ fromJSON(needs.<job>.outputs.<name>) }}` and nothing else around it.
 /// GitHub's function names ignore case.
 fn from_json_expression(text: &str) -> Option<NeedsOutput> {
-    let inner = text.trim().strip_prefix("${{")?.strip_suffix("}}")?.trim();
+    let inner = rg_process::ci_condition::whole_expression(text)?;
     let (function, rest) = inner.split_once('(')?;
     if !function.trim().eq_ignore_ascii_case("fromjson") {
         return None;
@@ -218,8 +355,9 @@ fn from_json_expression(text: &str) -> Option<NeedsOutput> {
 
 fn from_json_refusal(text: &str) -> String {
     format!(
-        "`{text}` is not a matrix this engine can read: a list in the file, or \
-         `${{{{ fromJSON(needs.<job>.outputs.<name>) }}}}`"
+        "`{text}` is not a matrix this engine can read: a list in the file, \
+         `${{{{ fromJSON(needs.<job>.outputs.<name>) }}}}`, or an expression over `inputs.*`, \
+         `github.event.inputs.*`, `vars.*` and `github.*` such as `${{{{ fromJSON(inputs.<name>) }}}}`"
     )
 }
 
@@ -618,7 +756,8 @@ mod tests {
             })
         );
         for refused in [
-            "${{ fromJSON(inputs.matrix) }}",
+            "${{ fromJSON(secrets.MATRIX) }}",
+            "${{ fromJSON(needs.setup.outputs.matrix || '{}') }}",
             "${{ needs.setup.outputs.matrix }}",
             "prefix ${{ fromJSON(needs.setup.outputs.matrix) }}",
             "${{ toJSON(needs.setup.outputs.matrix) }}",
@@ -650,6 +789,48 @@ mod tests {
                 pairs(&[("os", "mac")]),
             ]
         );
+    }
+
+    #[test]
+    fn what_the_run_gives_is_checked_like_the_file() {
+        let settled = |written: &str, reading: &str| {
+            let mut spec = MatrixSpec::parse(&Value::String(written.into())).unwrap();
+            for expression in spec.expressions_mut() {
+                expression.reading = reading.into();
+                expression.settle(&Default::default(), &Budget::default());
+            }
+            spec.resolve(|_| None)
+        };
+        let resolved = settled(
+            "${{ fromJSON(inputs.matrix) }}",
+            r#"fromJSON('{"node": [18, 20.5], "lts": [true]}')"#,
+        )
+        .unwrap();
+        assert_eq!(
+            as_text(combinations(&resolved, &Budget::default()).unwrap()),
+            [
+                pairs(&[("lts", "true"), ("node", "18")]),
+                pairs(&[("lts", "true"), ("node", "20.5")]),
+            ]
+        );
+        for (reading, named) in [
+            (
+                "fromJSON('')",
+                "`fromJSON(inputs.matrix)`: fromJSON() was given an empty text",
+            ),
+            ("fromJSON('{nope')", "is not JSON"),
+            (
+                "fromJSON('[1]')",
+                "must be a JSON object of matrix dimensions",
+            ),
+            (
+                r#"fromJSON('{"os": "linux"}')"#,
+                "os must be a list of strings",
+            ),
+        ] {
+            let error = settled("${{ fromJSON(inputs.matrix) }}", reading).expect_err(reading);
+            assert!(error.contains(named), "{reading}: {error}");
+        }
     }
 
     #[test]

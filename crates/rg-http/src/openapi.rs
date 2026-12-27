@@ -413,6 +413,13 @@ pub(crate) fn stamp_security(
         crate::api::attachments::create_review_comment_attachment,
         crate::api::attachments::get_review_comment_attachment,
         crate::api::attachments::delete_review_comment_attachment,
+        // Reactions
+        crate::api::reactions::list_issue_comment_reactions,
+        crate::api::reactions::add_issue_comment_reaction,
+        crate::api::reactions::remove_issue_comment_reaction,
+        crate::api::reactions::list_review_comment_reactions,
+        crate::api::reactions::add_review_comment_reaction,
+        crate::api::reactions::remove_review_comment_reaction,
         // Labels
         crate::api::labels::list_labels,
         crate::api::labels::get_label,
@@ -863,6 +870,7 @@ pub(crate) fn stamp_security(
         (name = "Labels", description = "Label management"),
         (name = "Pull Requests", description = "Pull request workflow"),
         (name = "Reviews", description = "Code review"),
+        (name = "Reactions", description = "Reactions to the comments of issues and pull requests"),
         (name = "Wiki", description = "Wiki pages"),
         (name = "LFS", description = "Git Large File Storage"),
         (name = "Webhooks", description = "Webhook management"),

@@ -21,6 +21,9 @@
   let showDeleteConfirm = $state(false);
   let deleting = $state(false);
   const listRequests = new LatestRequestFence<string>();
+  // Which page the rows on the screen are of: they stay there until the one
+  // that was asked for is read.
+  let listed = '';
 
   $effect(() => {
     if (!isAuthReady()) return;
@@ -45,12 +48,14 @@
       const result = await admin.listOrgs(expectedPage, expectedPerPage);
       if (listRequests.owns(claim, pageRequestKey(page, perPage))) {
         orgs = result.data;
+        listed = identity;
         total = result.pagination?.total ?? 0;
         totalPages = result.pagination?.total_pages ?? 1;
       }
     } catch (e: any) {
       if (listRequests.owns(claim, pageRequestKey(page, perPage))) {
         error = e.message || t('errors.load_failed');
+        if (listed !== identity) orgs = [];
       }
     } finally {
       if (listRequests.owns(claim, pageRequestKey(page, perPage))) loading = false;
@@ -107,12 +112,12 @@
     <ErrorBanner message={error} />
   {/if}
 
-  {#if loading}
+  {#if loading && orgs.length === 0}
     <p class="loading">{t('common.loading')}</p>
   {:else if orgs.length === 0}
     <p class="empty">{t('orgs.no_orgs')}</p>
   {:else}
-    <div class="table-wrap">
+    <div class="table-wrap" aria-busy={loading}>
       <table class="orgs-table">
         <thead>
           <tr>
@@ -125,7 +130,7 @@
           </tr>
         </thead>
         <tbody>
-          {#each orgs as org}
+          {#each orgs as org (org.id)}
             <tr>
               <td class="name">
                 <a href={`/orgs/${org.name}`}>{org.name}</a>

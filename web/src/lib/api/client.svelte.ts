@@ -57,6 +57,16 @@ export {
 } from './auth';
 export { attachments, type Attachment, type AttachmentTarget } from './attachments';
 export {
+  REACTIONS,
+  reactions,
+  withReaction,
+  withoutReaction,
+  type Reaction,
+  type ReactionContent,
+  type ReactionSummary,
+  type ReactionTarget,
+} from './reactions';
+export {
   releases,
   type AttestationEnvelope,
   type AttestationReport,

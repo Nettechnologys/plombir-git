@@ -462,3 +462,64 @@ async fn a_move_does_not_settle_a_clone_that_a_git_is_still_at() {
     assert!(live.exists() && !staged.exists());
     assert_eq!(instance.journal().await, Vec::<String>::new());
 }
+
+/// card_71f0f67008a8: a rename that changes the default branch too has moved `HEAD`
+/// before it died, and the row names the old branch.
+#[tokio::test]
+async fn an_unfinished_rename_gives_head_back_along_with_the_directory() {
+    let git = |args: &[&str]| {
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        git.run(args, None).unwrap().ensure_success().unwrap();
+    };
+    for journaled in [true, false] {
+        let instance = Instance::new().await;
+        let source = instance.git_dir("site");
+        std::fs::remove_dir(&source).unwrap();
+        let at = source.to_str().unwrap();
+        git(&["init", "-q", "--bare", "--initial-branch=main", at]);
+        let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        git(&["-C", at, "hash-object", "-w", "-t", "tree", "/dev/null"]);
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        for branch in ["main", "dev"] {
+            let commit = [&["-C", at], &who[..], &["commit-tree", tree, "-m", branch]].concat();
+            let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+            let commit = gateway.run(&commit, None).unwrap();
+            commit.ensure_success().unwrap();
+            let name = format!("refs/heads/{branch}");
+            git(&["-C", at, "update-ref", &name, commit.stdout_str().trim()]);
+        }
+        git(&["-C", at, "symbolic-ref", "HEAD", "refs/heads/dev"]);
+        if journaled {
+            instance.leave_a_dead_rename("moved").await;
+        } else {
+            // It died between `HEAD` and its journal entry, and left its lease.
+            let bid = rg_db::ops::repo_ops::bid_for_transfer_lease(
+                &instance.db,
+                instance.repo_id,
+                instance.owner_id,
+                None,
+                "alice",
+                "alice",
+                &deletion_recovery::new_move_id(instance.repo_id),
+                chrono::Utc::now() - rg_db::ops::repo_ops::TRANSFER_LEASE_STALE_AFTER,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                bid,
+                rg_db::ops::repo_ops::TransferLeaseBid::Granted
+            ));
+        }
+
+        let report = instance.recover().await;
+
+        assert!(instance.is_whole_at("site").await, "{report:?}");
+        assert_eq!(instance.journal().await, Vec::<String>::new());
+        let head = std::fs::read_to_string(source.join("HEAD")).unwrap();
+        assert_eq!(
+            head.trim(),
+            "ref: refs/heads/main",
+            "journaled: {journaled}, {report:?}"
+        );
+    }
+}

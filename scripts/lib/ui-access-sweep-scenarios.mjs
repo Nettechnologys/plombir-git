@@ -1325,7 +1325,8 @@ const repoDeployKeys = privileged(
 // takes it all the way round — configure, save, sync, delete — and leaves the
 // shared repository as it found it. The remote never resolves: the sync is
 // answered `200` at once and the failure is recorded on the mirror, as a real
-// one is. A mirror is not deleted while its pass runs, so that is waited for.
+// one is. A mirror is not deleted while its pass runs, so that is waited for, and
+// the page has to show the failure without being loaded again.
 const repoPullMirror = privileged(
   async (context) => {
     await context.navigate(settingsPage(context, 'mirror'));
@@ -1335,8 +1336,8 @@ const repoPullMirror = privileged(
     await context.click('form.mirror-form button[type="submit"]');
     await context.waitForText('.success-banner', 'Mirror settings saved.');
     await context.clickByText('form.mirror-form button', 'Sync now');
-    await context.waitForText('.success-banner', 'Mirror sync requested.');
     await mirrorPassToEnd(context);
+    await context.waitForSelector('section .error-detail');
     await context.clickByText('form.mirror-form button', 'Delete mirror');
     await context.click('.confirm-modal-accept');
     await context.waitForText('.success-banner', 'Mirror deleted.');
@@ -1363,7 +1364,8 @@ const repoPushMirrors = privileged(
     await context.click('form.mirror-form button[type="submit"]');
     await context.waitForText('.mirror-url', context.fixture.browserPushMirrorUrl);
     await context.clickWithin('li.mirror', context.fixture.pushMirrorUrl, 'button', 'Push now');
-    await context.waitForText('.success-banner', 'Push queued.');
+    // The remote does not resolve, and the page shows that without a reload.
+    await context.waitForText('li.mirror:has(.error-detail) .mirror-url', context.fixture.pushMirrorUrl);
     await context.clickWithin('li.mirror', context.fixture.pushMirrorUrl, 'button', 'Disable');
     await context.waitForText('.success-banner', 'Push mirror updated.');
     await context.clickWithin('li.mirror', context.fixture.pushMirrorUrl, 'button', 'Delete');

@@ -151,6 +151,47 @@ beside a file are compared with it and not stored. `maven-metadata.xml` is
 always made from what the registry holds, and for a `-SNAPSHOT` version it
 names the newest build.
 
+### Comments
+
+An issue or review comment comes with the files uploaded into it, in
+`attachments`: the entries `GET …/issues/comments/{comment_id}/assets` and
+`GET …/pulls/comments/{comment_id}/assets` list. A client that has read the
+comments has no need to ask for the files of each.
+
+### Reactions
+
+Whoever may comment on an issue or a pull request may react to its comments.
+There are eight reactions, under the names GitHub's API has for them: `+1` 👍,
+`-1` 👎, `laugh` 😄, `hooray` 🎉, `confused` 😕, `heart` ❤️, `rocket` 🚀 and
+`eyes` 👀. The two kinds of comment count their ids apart, so each has its own
+routes, `…/issues/comments/{comment_id}/reactions` and
+`…/pulls/comments/{comment_id}/reactions`:
+
+```bash
+REACTIONS="$BASE_URL/api/v1/repos/you/app/issues/comments/42/reactions"
+
+# React. 201 with the reaction; 200 with the same one if it was there already.
+curl -X POST "$REACTIONS" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"content": "eyes"}'
+# {"id":7,"content":"eyes","author_id":3,"author":"you","created_at":"…"}
+
+# Who reacted, oldest first: 20 to a page, up to 100 with `per_page`. A page
+# shorter than that is the last one. `content` leaves the others out.
+curl "$REACTIONS?content=eyes" -H "Authorization: Bearer $TOKEN"
+
+# Take back your own: 204. Anybody else's is a 404, for an administrator too.
+curl -X DELETE "$REACTIONS/7" -H "Authorization: Bearer $TOKEN"
+```
+
+A comment carries the sum in `reactions`, so a list of comments needs no request
+for each of them: for every reaction it was given the `content`, the `count`, the
+names of the first ten `users`, and in `viewer_reaction_id` the caller's own, or
+`null`. That is how a bot finds after a restart what it has reacted to.
+
+A reaction goes with its comment and with the account that gave it. It sends no
+notification and no webhook. Reactions are to comments only: the text of an
+issue, of a pull request or of a review takes none.
+
 ### Links to the web app (`html_url`)
 
 Repositories, issues, issue comments, pull requests, review comments, pipelines

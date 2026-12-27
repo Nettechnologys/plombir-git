@@ -307,6 +307,40 @@ pub async fn update_push_mirror(
     Ok(updated)
 }
 
+/// What a push mirror is at, beyond how its last pass went.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PushMirrorActivity {
+    /// A pass is under way.
+    pub syncing: bool,
+    /// Its time has come, and it waits for the scheduler to begin a pass.
+    pub queued: bool,
+}
+
+/// What each of the `mirrors` of `repo` is at.
+pub async fn push_mirror_activity(
+    db: &DatabaseConnection,
+    repo: &rg_db::entities::repository::Model,
+    mirrors: &[PushMirror],
+) -> Result<Vec<PushMirrorActivity>> {
+    let now = Utc::now();
+    let is_due = |mirror: &PushMirror| {
+        mirror.enabled && mirror.next_sync_at.is_some_and(|due_at| due_at <= now)
+    };
+    // Nothing is begun for an owner who is disabled, however long it is due.
+    let may_begin =
+        mirrors.iter().any(is_due) && rg_db::ops::repo_ops::may_act_by_itself(db, repo).await?;
+    Ok(mirrors
+        .iter()
+        .map(|mirror| {
+            let syncing = rg_db::ops::push_mirror_ops::is_syncing(mirror);
+            PushMirrorActivity {
+                syncing,
+                queued: !syncing && may_begin && is_due(mirror),
+            }
+        })
+        .collect())
+}
+
 pub async fn delete_push_mirror(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<()> {
     if rg_db::ops::push_mirror_ops::delete_for_repo(db, repo_id, id).await? {
         Ok(())

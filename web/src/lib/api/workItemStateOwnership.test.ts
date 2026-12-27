@@ -197,12 +197,13 @@ describe('repository work-item state ownership', () => {
 		staleClosed.reject(new Error('stale closed error'));
 		await settle();
 		expect(rendered.container.textContent).not.toContain('stale closed error');
-		expect(rendered.container.querySelector('.text-secondary')).not.toBeNull();
+		const rows = () => element(rendered!.container, '.issue-list').getAttribute('aria-busy');
+		expect(rows()).toBe('true');
 
 		currentAll.resolve({ data: [issue(3, 'Current all issue')], pagination: pagination() });
 		await settle();
 		expect(rendered.container.textContent).toContain('Current all issue');
-		expect(rendered.container.querySelector('.text-secondary')).toBeNull();
+		expect(rows()).toBe('false');
 	});
 
 	it('keeps a post-create issue list and serializes duplicate creates', async () => {

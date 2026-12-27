@@ -24,6 +24,9 @@
   let owner = $derived(page.params.owner!);
   let repo = $derived(page.params.repo!);
   let prList = $state<any[]>([]);
+  // Which filter and page the rows on the screen are of: they stay there until
+  // the ones that were asked for are read.
+  let listed = '';
   let loading = $state(true);
   let error = $state('');
   let filterState = $derived(filterValue(page.url, 'state', FILTERS));
@@ -245,6 +248,7 @@
       ) {
         if (await leftForLastPage(expectedPage, nextPulls, pageHref)) return;
         prList = nextPulls.data;
+        listed = shown;
         totalPages = nextPulls.pagination?.total_pages ?? 1;
       }
     } catch (e: any) {
@@ -254,6 +258,7 @@
       ) {
         error = e.message;
         totalPages = null;
+        if (listed !== shown) prList = [];
       }
     } finally {
       if (
@@ -502,13 +507,13 @@
     <ErrorBanner message={error} />
   {/if}
 
-  {#if loading}
+  {#if loading && prList.length === 0}
     <p class="text-secondary">{t('common.loading')}</p>
   {:else if prList.length === 0}
     <div class="empty"><p>{t('pulls.empty', { state: t(`pulls.state_label.${filterState}`, undefined, formatTranslationFallback(filterState)) })}</p></div>
   {:else}
-    <div class="pr-list gh-list">
-      {#each prList as pr}
+    <div class="pr-list gh-list" aria-busy={loading}>
+      {#each prList as pr (pr.id)}
         <a href={`/${owner}/${repo}/pulls/${pr.number}`} class="pr-item gh-list-item">
           <span class="pr-icon">
             {pr.state === 'merged' ? '⊛' : pr.state === 'closed' ? '✓' : '⑂'}

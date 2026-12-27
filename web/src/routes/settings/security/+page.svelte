@@ -24,10 +24,13 @@
   import ImportedAuthorshipSection from '#lib/components/ImportedAuthorshipSection.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
 
   const t = createT();
   const confirmer = createConfirmer();
 
+  // Until the first read of the page. After a change to one section the others
+  // stay in place.
   let loading = $state(true);
   let saving = $state(false);
   let error = $state('');
@@ -80,6 +83,7 @@
   const backupStatusRequests = new LatestRequestFence<'backup-status'>();
   const passkeyRequests = new LatestRequestFence<'passkeys'>();
   const ssoRequests = new LatestRequestFence<'sso-links'>();
+  const focus = focusHold();
 
   const mfaStateUnknown = $derived(backupStatus === UNKNOWN);
   const backupCodes = $derived(backupStatus === UNKNOWN ? null : backupStatus);
@@ -108,6 +112,7 @@
       success = t('account_security.sso.linked_notice');
     }
     ssoError = readSsoError(window.location.search);
+    loading = true;
     loadSecurity();
     void loadPasswordKind();
   });
@@ -123,7 +128,6 @@
 
   async function loadSecurity() {
     const claim = securityRequests.begin('security-load');
-    loading = true;
     error = '';
     // Each slot claims its own state owner, synchronously, inside its loader,
     // so a retry of one section cannot publish over a mutation running in
@@ -199,6 +203,7 @@
   async function linkSsoProvider(provider: PublicSsoProvider) {
     if (ssoBusy) return;
     try {
+      focus.take();
       ssoBusy = true;
       error = '';
       success = '';
@@ -207,6 +212,7 @@
     } catch (err: any) {
       error = err.message || t('account_security.sso.link_failed', { provider: provider.name });
       ssoBusy = false;
+      void focus.giveBack();
     }
   }
 
@@ -215,6 +221,7 @@
     if (passkeyBusy) return;
     const claim = passkeyRequests.begin('passkeys');
     try {
+      focus.take();
       passkeyBusy = true;
       error = '';
       success = '';
@@ -226,6 +233,7 @@
       error = err.message || t('account_security.passkeys.register_failed');
     } finally {
       passkeyBusy = false;
+      void focus.giveBack();
     }
   }
 
@@ -238,6 +246,7 @@
     if (passkeyBusy) return;
     const claim = passkeyRequests.begin('passkeys');
     try {
+      focus.take();
       passkeyBusy = true;
       error = '';
       success = '';
@@ -250,6 +259,7 @@
       error = err.message || t('account_security.passkeys.remove_failed');
     } finally {
       passkeyBusy = false;
+      void focus.giveBack();
     }
   }
 
@@ -262,6 +272,7 @@
     if (ssoBusy) return;
     const claim = ssoRequests.begin('sso-links');
     try {
+      focus.take();
       ssoBusy = true;
       error = '';
       success = '';
@@ -274,12 +285,14 @@
       error = err.message || t('account_security.sso.unlink_failed');
     } finally {
       ssoBusy = false;
+      void focus.giveBack();
     }
   }
 
   async function startSetup() {
     if (saving) return;
     try {
+      focus.take();
       saving = true;
       error = '';
       success = '';
@@ -289,6 +302,7 @@
       error = err.message || t('account_security.mfa.setup_failed');
     } finally {
       saving = false;
+      void focus.giveBack();
     }
   }
 
@@ -320,6 +334,7 @@
     }
 
     try {
+      focus.take();
       saving = true;
       error = '';
       success = '';
@@ -334,6 +349,7 @@
       error = err.message || t('account_security.mfa.enable_failed');
     } finally {
       saving = false;
+      void focus.giveBack();
     }
   }
 
@@ -347,6 +363,7 @@
     }))) return;
 
     try {
+      focus.take();
       saving = true;
       error = '';
       success = '';
@@ -359,6 +376,7 @@
       error = err.message || t('account_security.mfa.disable_failed');
     } finally {
       saving = false;
+      void focus.giveBack();
     }
   }
 
@@ -372,6 +390,7 @@
     }))) return;
 
     try {
+      focus.take();
       saving = true;
       error = '';
       success = '';
@@ -383,6 +402,7 @@
       error = err.message || t('account_security.mfa.regenerate_failed');
     } finally {
       saving = false;
+      void focus.giveBack();
     }
   }
 
