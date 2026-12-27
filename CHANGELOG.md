@@ -28,16 +28,32 @@ This project records user-facing changes here. The format follows
   `${{ fromJSON(inputs.targets) }}`, `${{ fromJSON(vars.VERSIONS) }}`.
 - The names of contexts in a workflow are read in any case (`Matrix.os`), and
   `github['ref_name']` is read in every field, no longer in `if:` alone.
+- An external runner can be told to run jobs in containers only: `containers_only`
+  in its configuration, or `--containers-only`. A job without an `image:` then waits
+  for another runner, and its log says why. See `docs/runner.md`.
+- An external runner takes its id and its token from `PLOMBIR_GIT_RUNNER_ID` and
+  `PLOMBIR_GIT_RUNNER_TOKEN`, too. The compose examples pass them this way, so the
+  token is no longer on a command line. The flags work as before.
+- The tool cache of a new branch begins with a copy of the tools that the
+  `setup-*` actions installed for the default branch, 2 GiB of them at most.
+- A JavaScript action may name its inputs and what it saves as on GitHub, `foo.bar`
+  for one. When a step does not start because a variable is too long, the log names
+  the variable.
 
 ### Changed
 
-- One migration runs on the first start: `m20261227_000001_comment_reactions`
-  creates the table `comment_reactions`. No existing table changes.
+- Two migrations run on the first start: `m20261227_000001_comment_reactions`
+  creates the table `comment_reactions`, and
+  `m20261227_000010_runner_job_stops_heard_at` adds a column to `runner_job_stops`,
+  which is small.
 - Update `plombir-git-runner` with the server. The runner protocol is still 10, so
   a runner of 0.5.0 goes on taking jobs, but what a runner decides stays as it was
   until it is updated: an unusable cache or artifact in the middle of a job, an
-  unset secret in a service, a variable a step wrote over an input, and the live
-  log after an outage.
+  unset secret in a service, a variable a step wrote over an input, the live log
+  after an outage, the tools a new branch begins with, and the names of the inputs
+  of a JavaScript action.
+- Tool caches follow the number of a repository and no longer its name. Each is
+  filled anew once after the update.
 - **Behaviour change (CI):** a job fails when `actions/upload-artifact` or
   `actions/cache` comes out without a usable name, key or path after an earlier
   step, or when its `if:` cannot be read there. It used to stay green with nothing
@@ -104,12 +120,28 @@ This project records user-facing changes here. The format follows
   interrupted.
 - A file that is uploaded to a release while the release is deleted no longer stays
   on disk.
+- Time in which the server was stopped, or could not reach its database, no longer
+  counts towards the five minutes that a `concurrency` group waits for a canceled
+  job to stop.
+- A pull request that is opened after a push left its branch without a pipeline,
+  because of the limit of one push, gets a failed pipeline that can be retried.
+- Containers that the embedded runner left are stopped also after a move to external
+  runners.
+- What a job had printed before the update from 0.4.6 interrupted it is kept.
+- The directory of a job that could not be deleted is tried again every six hours,
+  and not only at the next start.
+- A cache or an artifact stores a file that has several names once, and many deep
+  trees at a time no longer use up the open files of a runner.
+- A runner that cannot work in its directory for jobs, because another account made
+  it, does not start and says what to do. It used to fail every job.
 - The notifications page sends a reader who is not signed in to the login page.
 - The message that something could not be read goes away once it has been read, on
   the pages of pipelines, logged time and agent tokens.
 
 ### Security
 
+- The log of an external runner is not cut inside a value that was given to the job,
+  and of a `docker` command that prints too much only the length is shown.
 - An open page is built anew when its account signs out or another tab signs in to
   a different one, so nothing it had read for the previous account stays on it.
 - A sign-in with a second factor is recorded only for the account as it was when the
