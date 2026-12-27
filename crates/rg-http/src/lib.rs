@@ -1896,9 +1896,11 @@ pub async fn retire_silent_runners(state: &AppState, heard: &hearing::Hearing) {
             name = %runner.name,
             "Runner watchdog: marking runner as offline"
         );
-        // First what it had started. A job that could not be ended, or
-        // was heard of just now, leaves the runner to the next tick.
-        if !crate::api::runners::end_jobs_of_silent_runner(state, runner.id).await {
+        // First what it had started. A job that could not be ended, or a word of
+        // the job or the runner since, leaves the runner to the next tick.
+        if !crate::api::runners::end_jobs_of_silent_runner(state, runner.id, runner.last_seen_at)
+            .await
+        {
             continue;
         }
         // Releasing the jobs and marking the runner offline are one

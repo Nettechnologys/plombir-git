@@ -4359,6 +4359,28 @@ pub async fn fail_lost_job(
     job: &pipeline_job::Model,
     reason: &str,
 ) -> Result<Option<FinishRunnerJobTransition>> {
+    fail_unheard_job(db, job, reason, None).await
+}
+
+/// [`fail_lost_job`] for a runner that is given up, `last_word` being the
+/// `last_seen_at` it was judged by. `None` as well when the runner has said
+/// anything since, which says that it is there, also about a job it began or
+/// named only then.
+pub async fn fail_job_of_silent_runner(
+    db: &DatabaseConnection,
+    job: &pipeline_job::Model,
+    reason: &str,
+    last_word: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<FinishRunnerJobTransition>> {
+    fail_unheard_job(db, job, reason, Some(last_word)).await
+}
+
+async fn fail_unheard_job(
+    db: &DatabaseConnection,
+    job: &pipeline_job::Model,
+    reason: &str,
+    last_word: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<FinishRunnerJobTransition>> {
     crate::contention::retry_transaction("end a job its runner lost", || async {
         let pipeline_id = pipeline_of_job(db, job).await?;
         let tx = db.begin().await.context("db: begin lost job transaction")?;
@@ -4371,6 +4393,12 @@ pub async fn fail_lost_job(
             let Some(current) = unheard_of else {
                 return Ok(None);
             };
+            // After the job, as in a heartbeat.
+            if let (Some(last_word), Some(runner_id)) = (last_word, current.runner_id) {
+                if !super::runner_ops::lock_silent_runner(&tx, runner_id, last_word).await? {
+                    return Ok(None);
+                }
+            }
             let of_an_agent_run = !fail_agent_run_jobs(&tx, std::slice::from_ref(&current))
                 .await?
                 .is_empty();

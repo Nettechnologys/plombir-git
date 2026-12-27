@@ -241,6 +241,21 @@ pub(crate) async fn lock_live_runner(tx: &DatabaseTransaction, runner_id: i64) -
     Ok(runner.is_some())
 }
 
+/// Lock the row of a runner that is given up. Whether it has said nothing since
+/// `last_word`.
+pub(crate) async fn lock_silent_runner(
+    tx: &DatabaseTransaction,
+    runner_id: i64,
+    last_word: chrono::DateTime<Utc>,
+) -> Result<bool> {
+    let runner = RunnerEntity::find_by_id(runner_id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .context("db: lock a silent runner")?;
+    Ok(runner.is_some_and(|runner| runner.last_seen_at == last_word))
+}
+
 /// How the row of a runner goes.
 #[derive(Clone, Copy)]
 pub(crate) enum RowGoes {
@@ -376,7 +391,7 @@ pub async fn mark_busy_runner_online(db: &impl ConnectionTrait, runner_id: i64) 
 /// Retire a runner the watchdog found unreachable: hand back the jobs it never
 /// started and mark it `offline`, both or neither. The ones it did start are
 /// not handed back, as they may still be running there: the watchdog ends them
-/// first ([`fail_lost_job`](crate::ops::pipeline_ops::fail_lost_job)).
+/// first ([`fail_job_of_silent_runner`](crate::ops::pipeline_ops::fail_job_of_silent_runner)).
 ///
 /// The two writes are only correct together, and the watchdog used to make them
 /// separately, in the order that disarms its own retry: `status = 'offline'`

@@ -925,10 +925,28 @@ async fn exercise_lost_runner_job_contract(db: &DatabaseConnection, repo_id: i64
     assert_eq!(open.len(), 1);
     assert_eq!((open[0].id, open[0].status.as_str()), (job_id, "running"));
 
-    let ended = pipeline_ops::fail_lost_job(db, &open[0], "the runner no longer has it")
+    // The watchdog had read an older word of the runner than its last.
+    let seen = runner_ops::find_by_id(db, runner_id)
         .await
-        .expect("end the lost job")
-        .expect("nothing was heard of the job");
+        .expect("read the runner")
+        .expect("the runner is there")
+        .last_seen_at;
+    assert!(pipeline_ops::fail_job_of_silent_runner(
+        db,
+        &open[0],
+        "too early",
+        seen - chrono::Duration::minutes(2)
+    )
+    .await
+    .expect("leave the job of a runner that is there")
+    .is_none());
+    assert_eq!(read().await.status, "running");
+
+    let ended =
+        pipeline_ops::fail_job_of_silent_runner(db, &open[0], "the runner no longer has it", seen)
+            .await
+            .expect("end the lost job")
+            .expect("nothing was heard of the job");
     assert_eq!(
         ended.completed_pipeline.map(|pipeline| pipeline.status),
         Some("failed".to_string())
