@@ -3120,7 +3120,8 @@ pub async fn run_job_steps(
     let services = match services.filter(|services| !services.specs.is_empty()) {
         None => None,
         Some(services) => {
-            match crate::ci_services::start_services(&services, job_env, &directory.own.0).await {
+            let env = with_unset_secrets(job_env, secrets);
+            match crate::ci_services::start_services(&services, &env, &directory.own.0).await {
                 Ok(started) => Some(started),
                 Err(failed) => return failed_job(failed.exit_code, mask.mask(&failed.log)),
             }
@@ -3249,6 +3250,22 @@ pub async fn run_job_steps(
         outputs: result.outputs,
         taken: result.taken,
     }
+}
+
+/// `job_env` with an empty value for each secret the job names and nobody set,
+/// which is what a step reads for it. The fields of a service are filled in from
+/// the variables that are there, and any other `${NAME}` in them is a text.
+fn with_unset_secrets(
+    job_env: &[(String, String)],
+    secrets: Option<&BTreeSet<String>>,
+) -> Vec<(String, String)> {
+    let mut env = job_env.to_vec();
+    for name in secrets.into_iter().flatten() {
+        if !job_env.iter().any(|(given, _)| given == name) {
+            env.push((name.clone(), String::new()));
+        }
+    }
+    env
 }
 
 fn failed_job(exit_code: i32, log: String) -> JobRun {
