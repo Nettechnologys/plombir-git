@@ -175,7 +175,8 @@ pub struct StepSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionStep>,
     /// The fields above that read `env.*`, for a runner to read again once an
-    /// earlier step wrote the variable to `$GITHUB_ENV`. A runner below
+    /// earlier step wrote the variable to `$GITHUB_ENV`, and the script when it
+    /// reads any variable of the job a step may write. A runner below
     /// [`BUILT_IN_CONDITIONS_PROTOCOL`] refuses a step with a field it does not
     /// know, so it is not handed this one and goes by the fields as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1061,7 +1062,13 @@ impl RuntimeContext<'_> {
             Some(pieces) if changed(pieces) => step_text::field(pieces, &values),
             _ => self.resolve_sealed(text),
         };
-        let run_is_changed = changed(&reads.run);
+        let reads_variables =
+            || Shell::parse(step.shell.as_deref()).is_ok_and(|shell| shell.reads_variables());
+        // `${{ inputs.x }}` in a script is a reference to `INPUT_X`, and is not what
+        // a step wrote under that name.
+        let covered = |name: &str| values.written(name).is_some();
+        let run_is_changed = changed(&reads.run)
+            || (step_text::reads_variable(&reads.run, &covered) && reads_variables());
         let mut resolved = StepSpec {
             run: if run_is_changed {
                 String::new()
@@ -1082,9 +1089,14 @@ impl RuntimeContext<'_> {
         // After its own `env:`, which must not cover them.
         if run_is_changed {
             // A shell that cannot be read is refused where the step is started.
-            let reads_variables =
-                Shell::parse(step.shell.as_deref()).is_ok_and(|shell| shell.reads_variables());
+            let reads_variables = reads_variables();
             let mut pieces = reads.run.clone();
+            if reads_variables {
+                for name in step_text::read_past(&mut pieces, &covered) {
+                    let given = step_text::given_in(&name);
+                    resolved.env.insert(given, format!("${{{name}}}"));
+                }
+            }
             let expressions = step_text::leave_out_unknown(&mut pieces);
             let (run, held) = step_text::script(&pieces, reads_variables, &values);
             let not_written = |expression: &str| {
@@ -1224,7 +1236,7 @@ pub fn is_a_mark(name: &str) -> bool {
 
 /// Variables a `$GITHUB_ENV` line may not set: the runner's own, and the two
 /// that `$GITHUB_PATH` and the runner answer for.
-fn reserved_for_the_runner(name: &str) -> bool {
+pub fn reserved_for_the_runner(name: &str) -> bool {
     crate::job_environment::RUNNER_OWNED_VARIABLES.contains(&name)
         || is_a_mark(name)
         || FILE_COMMANDS.contains(&name)
@@ -2251,9 +2263,12 @@ fn step_environment(
             (name.to_string(), value)
         })
         .collect();
-    // What `${NAME}` in a declared value reads: what the step may see.
-    let mut visible = job_env.clone();
-    visible.extend(carried_env.iter().cloned());
+    // What `${NAME}` in a declared value reads: what the step may see. The job's
+    // own value stands for an expression, `${{ inputs.x }}` or `${{ secrets.X }}`,
+    // whatever a step wrote under the name of its variable; an `env.*` a step
+    // wrote is in the field already ([`StepSpec::reads_env`]).
+    let mut visible = carried_env.iter().cloned().collect::<BTreeMap<_, _>>();
+    visible.extend(job_env.clone());
     visible.insert(DOLLAR_PLACEHOLDER.into(), "$".into());
     // A composite action's step reads its directory in `env:` as well as in
     // `run:` — `${{ github.action_path }}` became this variable.
@@ -2339,8 +2354,8 @@ struct StepEnvironment {
     env: Vec<(String, String)>,
     /// What `${NAME}` in the step's declared values reads: the job's
     /// variables the step may see, what earlier steps wrote to `$GITHUB_ENV`
-    /// and, in an action's step, `GITHUB_ACTION_PATH` — never the step's own
-    /// `env:`.
+    /// under any other name and, in an action's step, `GITHUB_ACTION_PATH` —
+    /// never the step's own `env:`.
     placeholders: BTreeMap<String, String>,
     /// Why nothing may run with it: its variables read too much.
     refused: Option<String>,

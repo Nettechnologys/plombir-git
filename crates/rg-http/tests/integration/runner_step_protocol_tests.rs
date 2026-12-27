@@ -5628,3 +5628,59 @@ jobs:
         );
     }
 }
+
+/// card_63cbfa3bbac9: `inputs.*`, `matrix.*` and `secrets.*` are what they were when
+/// the job started, whatever a step wrote under the names of their variables; the
+/// variables themselves, and `env.*`, are what it wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expression_is_not_what_a_step_wrote_under_its_variable_on_both_runners() {
+    const WORKFLOW: &str = r#"
+on:
+  workflow_dispatch:
+    inputs:
+      note: { type: string }
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { os: [linux] } }
+    env:
+      PASSED: job ${{ inputs.note }}
+    steps:
+      - run: |
+          mkdir -p linux
+          for name in INPUT_NOTE MATRIX_OS MATRIX_DB; do
+            echo "$name=written" >> "$GITHUB_ENV"
+          done
+      - env:
+          SEEN: ${{ inputs.note }}|${{ matrix.os }}
+        run: |
+          echo "script [${{ inputs.note }}|${{ matrix.os }}]"
+          echo 'quoted [${{ inputs.note }}]'
+          echo "field [$SEEN] [$PASSED]"
+          echo "variable [$INPUT_NOTE|$MATRIX_OS]"
+          echo "env [${{ env.INPUT_NOTE }}]"
+          test "${{ secrets.MATRIX_DB }}" != written && echo "the secret is kept"
+      - env: { INPUT_NOTE: own }
+        run: echo "covered [${{ inputs.note }}] [$INPUT_NOTE]"
+      - working-directory: ${{ matrix.os }}
+        run: echo "in [${PWD##*/}]"
+"#;
+    for runner in RUNNERS {
+        let started = Started::Dispatch(&[("note", "asked $(id)")]);
+        let ran = run_started_by(runner, WORKFLOW, started).await;
+        let log = ran.log("read [os=linux]");
+        for expected in [
+            "script [asked $(id)|linux]",
+            "quoted [asked $(id)]",
+            "field [asked $(id)|linux] [job asked $(id)]",
+            "variable [written|written]",
+            "env [written]",
+            "the secret is kept",
+            "covered [asked $(id)] [own]",
+            "in [linux]",
+        ] {
+            assert!(log.contains(expected), "{runner}: {expected} in {log}");
+        }
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+    }
+}

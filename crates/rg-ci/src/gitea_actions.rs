@@ -4571,7 +4571,7 @@ impl GiteaWorkflow {
                     },
                     action: Some(action.clone()),
                     reads_env: env
-                        .reads_env(step, None, None)
+                        .reads_env(step, None, None, None)
                         .filter(|_| !steps.is_empty()),
                 });
                 continue;
@@ -4600,7 +4600,7 @@ impl GiteaWorkflow {
                     .or(default_working_directory);
                 // Before the first step nobody wrote anything.
                 let reads_env = env
-                    .reads_env(step, Some(run_cmd), directory)
+                    .reads_env(step, Some(run_cmd), shell.as_deref(), directory)
                     .filter(|_| !steps.is_empty());
                 let working_directory =
                     directory.map(|directory| env.substitute(directory, Some(&step.env), false));
@@ -7337,33 +7337,44 @@ impl<'a> JobEnv<'a> {
     }
 
     /// The fields of `step` that read a variable of the job, for the runner to
-    /// read again after the steps before it. `None` when no field does.
+    /// read again after the steps before it. `None` when no field does. An
+    /// expression of another context is a variable too in a script a shell reads,
+    /// and the runner reads it past what a step wrote under that name; any other
+    /// field has it filled in by the runner, which knows both.
     fn reads_env(
         &self,
         step: &GiteaStep,
         run: Option<&str>,
+        shell: Option<&str>,
         working_directory: Option<&str>,
     ) -> Option<EnvReads> {
-        let pieces = |text: &str, step_env: Option<&HashMap<String, String>>, opened: bool| {
-            // Only a script is read by a process that has the step's `env:`.
-            let pieces = text_pieces(
-                &self.parts_to_read_again(text, step_env, opened),
-                step_env.filter(|_| opened),
-                &self.secrets,
-            );
+        // Only a script is read by a process that has the step's `env:`.
+        let pieces = |text: &str, step_env: Option<&HashMap<String, String>>| {
+            let parts = self.parts_to_read_again(text, step_env, false);
+            let pieces = text_pieces(&parts, None, &self.secrets);
             Some(pieces).filter(|pieces| rg_process::step_text::reads_env(pieces, &|_| true))
         };
+        let script = |run: &str| {
+            let parts = self.parts_to_read_again(run, Some(&step.env), true);
+            text_pieces(&parts, Some(&step.env), &self.secrets)
+        };
+        let may_be_written = |name: &str| !rg_process::ci_steps::reserved_for_the_runner(name);
         let reads = EnvReads {
             run: run
-                .and_then(|run| pieces(run, Some(&step.env), true))
+                .map(script)
+                .filter(|pieces| {
+                    rg_process::step_text::reads_env(pieces, &|_| true)
+                        || (reads_variables(shell)
+                            && rg_process::step_text::reads_variable(pieces, &may_be_written))
+                })
                 .unwrap_or_default(),
             env: step
                 .env
                 .iter()
-                .filter_map(|(name, value)| Some((name.clone(), pieces(value, None, false)?)))
+                .filter_map(|(name, value)| Some((name.clone(), pieces(value, None)?)))
                 .collect(),
             working_directory: working_directory
-                .and_then(|directory| pieces(directory, Some(&step.env), false))
+                .and_then(|directory| pieces(directory, Some(&step.env)))
                 .unwrap_or_default(),
         };
         (!reads.is_empty()).then_some(reads)

@@ -34,7 +34,8 @@ pub enum TextPiece {
     },
 }
 
-/// The fields of one step that read `env.*`; one that reads none is not here.
+/// The fields of one step that read `env.*`, and a script that reads a variable of
+/// the job a step may write; any other field is not here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvReads {
@@ -58,6 +59,31 @@ pub fn reads_env(pieces: &[TextPiece], asked: &impl Fn(&str) -> bool) -> bool {
         TextPiece::Env { name, declared } => asked(name) || reads_env(declared, asked),
         _ => false,
     })
+}
+
+/// Whether one of `pieces` reads a variable of the job, other than as an `env.*`,
+/// that `asked` is true of.
+pub fn reads_variable(pieces: &[TextPiece], asked: &impl Fn(&str) -> bool) -> bool {
+    pieces.iter().any(|piece| match piece {
+        TextPiece::Variable { name, .. } => asked(name),
+        TextPiece::Env { declared, .. } => reads_variable(declared, asked),
+        TextPiece::Text(_) | TextPiece::Runtime(_) => false,
+    })
+}
+
+/// Has a script read past what a step wrote: each variable of the job that `asked`
+/// is true of is read from the one [`given_in`] names. Gives the names it was
+/// true of.
+pub fn read_past(pieces: &mut [TextPiece], asked: &impl Fn(&str) -> bool) -> Vec<String> {
+    let mut read = Vec::new();
+    edit_pieces(pieces, &mut |piece| {
+        if let TextPiece::Variable { name, .. } = piece {
+            if asked(name) {
+                read.push(std::mem::replace(name, given_in(name)));
+            }
+        }
+    });
+    read
 }
 
 /// Give each piece that is no `env.*` to `edit`, those inside one included.
@@ -142,8 +168,8 @@ pub fn held_in(name: &str) -> String {
 /// What the names of the variables of [`given_in`] start with.
 pub const GIVEN: &str = "PLOMBIR_GIT_GIVEN_";
 
-/// The variable a script reads the job's `name` from in a step whose own `env:`
-/// covers that name.
+/// The variable a script reads the job's `name` from where another value has that
+/// name: the step's own `env:` covers it, or a step wrote it to `$GITHUB_ENV`.
 pub fn given_in(name: &str) -> String {
     format!("{GIVEN}{name}")
 }

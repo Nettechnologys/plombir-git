@@ -1544,6 +1544,11 @@ somebody else may have shaped belongs in the step's `env:`. A variable an
 earlier step wrote to `$GITHUB_ENV`, read as `${{ env.NAME }}`, is the written
 value, and one no step wrote is what the workflow's `env:` has.
 
+Only `env.*` reads what a step wrote. `${{ inputs.note }}` is the input after an
+`echo INPUT_NOTE=other >> "$GITHUB_ENV"` as before it, as on GitHub, and so are
+`matrix.*` and `secrets.*`; `$INPUT_NOTE` in a later script is `other`. On
+`plombir-git-runner` 0.5.0 and older such a line changes the expression too.
+
 Unlike on GitHub, a written value is read from the environment and is never
 code: a `$(…)` or a `;` in it is printed, and `run: ${{ env.CMD }}` does not run
 a whole command that a step wrote — `eval "$CMD"` does. A script of another
@@ -1617,8 +1622,8 @@ sets it — in an `env:` of any level or as a matrix key — or reads
 `env.PLOMBIR_GIT_DOLLAR` is refused, and so is one that does either with a name
 that starts with `PLOMBIR_GIT_WRITTEN_`, in which a script reads what a step
 wrote to `$GITHUB_ENV`, or with `PLOMBIR_GIT_GIVEN_`, in which it reads an
-expression whose variable the step's own `env:` covers or shares its name with a
-secret of the job. A new secret or repository variable cannot be called
+expression whose variable the step's own `env:` covers, a step wrote to
+`$GITHUB_ENV`, or shares its name with a secret of the job. A new secret or repository variable cannot be called
 `PLOMBIR_GIT_DOLLAR`, and one stored before the name was reserved does not
 replace it. A new secret cannot have a name with one of the two prefixes either;
 one stored before can still be given a new value, for the native jobs that read
