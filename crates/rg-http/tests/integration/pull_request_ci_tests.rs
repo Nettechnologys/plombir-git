@@ -963,9 +963,16 @@ impl Fixture {
             external_url: None,
             storage_limits: Default::default(),
         };
-        rg_core::pull_request::trigger_pull_request_ci(&self.db, &self.repo_root, pr, None, &ci)
-            .await
-            .expect("the producer must not fail, it either runs or holds")
+        rg_core::pull_request::trigger_pull_request_ci(
+            &self.db,
+            &self.repo_root,
+            pr,
+            None,
+            &ci,
+            None,
+        )
+        .await
+        .expect("the producer must not fail, it either runs or holds")
     }
 }
 

@@ -25,7 +25,7 @@ describe('what a job waiting for a person waits for', () => {
 	});
 
 	it.each([
-		'sign_in', 'no_write_access', 'not_an_approver', 'already_approved', 'held_code', 'no_environment',
+		'group_over', 'sign_in', 'no_write_access', 'not_an_approver', 'already_approved', 'held_code', 'no_environment',
 	] as const)('is what the server says stands in the reader’s way (%s)', (reason) => {
 		const ship = job('ship', 'waiting_approval', reason);
 		expect(gate('waiting_approval', [stage('deploy', 'waiting_approval', ship)], ship))

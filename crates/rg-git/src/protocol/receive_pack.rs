@@ -1595,6 +1595,21 @@ struct SignatureTime {
 }
 
 impl SignatureTime {
+    /// The verifier of `keys`, which takes a part of this time to make.
+    fn verifier(
+        &self,
+        keys: &[crate::signatures::RegisteredSigningKey],
+    ) -> Result<crate::signatures::SignatureVerifier> {
+        rg_process::until_abandoned(self.is_abandoned.clone(), || {
+            crate::signatures::SignatureVerifier::new_until(keys, self.until)
+        })
+    }
+
+    fn is_over(&self) -> bool {
+        self.is_abandoned.load(std::sync::atomic::Ordering::Relaxed)
+            || std::time::Instant::now() >= self.until
+    }
+
     /// The whole time, from now on. `is_abandoned` tells that whoever pushes has
     /// left, and nobody hears the answer.
     fn from_now(is_abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
@@ -1666,6 +1681,10 @@ impl std::error::Error for RequiredSignatureError {}
 /// broken verifier is not evidence that the pusher supplied an unsigned
 /// commit.  Receive-pack and Plombir Git's server-side commit adapter share this
 /// function so both paths keep the same matcher and `%G?` semantics.
+///
+/// A ref that is created answers for its whole history here. `repo_path` may be the
+/// scratch repository a commit was made in, and what its branches have proves
+/// nothing.
 pub fn unsigned_commit_for_required_signature_with_keys(
     repo_path: &Path,
     old_sha: &str,
@@ -1678,43 +1697,106 @@ pub fn unsigned_commit_for_required_signature_with_keys(
         repo_path,
         (old_sha, new_sha),
         refname,
-        patterns,
-        keys,
+        &SignatureRule {
+            patterns,
+            keys,
+            held: &[],
+        },
         &[],
         &SignatureTime::from_now(Default::default()),
     )
+}
+
+/// Whose signature the commits of which refs have to carry.
+struct SignatureRule<'a> {
+    patterns: &'a [String],
+    keys: &'a [crate::signatures::RegisteredSigningKey],
+    /// The commits that the branches under the rule were at before the push. A
+    /// branch that is created does not answer for these and what is behind them.
+    held: &'a [String],
+}
+
+impl SignatureRule<'_> {
+    fn applies_to(&self, refname: &str) -> bool {
+        self.patterns
+            .iter()
+            .any(|pattern| ref_matches_rejection_pattern(refname, pattern))
+    }
+}
+
+/// The commits that the refs under `patterns` are at in `repo_path`.
+///
+/// Only these: a commit on any other ref was never held to the rule. What cannot be
+/// read is left out, and its history is checked again.
+fn commits_held_by_rule(
+    repo_path: &Path,
+    patterns: &[String],
+    env: &[(&str, &str)],
+) -> Vec<String> {
+    let read = || -> Result<Vec<String>> {
+        let refs = crate::ref_advertisement::collect(repo_path)?.refs;
+        let tips: std::collections::BTreeSet<&str> = refs
+            .iter()
+            .filter(|(_, refname)| {
+                patterns
+                    .iter()
+                    .any(|pattern| ref_matches_rejection_pattern(refname, pattern))
+            })
+            .map(|(tip, _)| tip.as_str())
+            .collect();
+        if tips.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tips: Vec<&str> = tips.into_iter().collect();
+        let commits = commits_named(repo_path, &tips, env)?;
+        Ok(commits.into_iter().flatten().collect())
+    };
+    read().unwrap_or_else(|error| {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "the branches under a signature rule could not be read; the whole history of a new one is checked"
+        );
+        Vec::new()
+    })
 }
 
 fn unsigned_commit_for_required_signature_with_env(
     repo_path: &Path,
     (old_sha, new_sha): Move<'_>,
     refname: &str,
-    patterns: &[String],
-    keys: &[crate::signatures::RegisteredSigningKey],
+    rule: &SignatureRule<'_>,
     env: &[(&str, &str)],
     time: &SignatureTime,
 ) -> std::result::Result<Option<String>, RequiredSignatureError> {
-    if !patterns
-        .iter()
-        .any(|pattern| ref_matches_rejection_pattern(refname, pattern))
-    {
+    if !rule.applies_to(refname) {
         return Ok(None);
     }
 
-    let verifier = crate::signatures::SignatureVerifier::new(keys)
-        .map_err(|error| RequiredSignatureError::Unavailable(format!("{error:#}")))?;
+    let verifier = time
+        .verifier(rule.keys)
+        .map_err(|error| match time.is_over() {
+            true => RequiredSignatureError::TooLong,
+            false => RequiredSignatureError::Unavailable(format!("{error:#}")),
+        })?;
 
     let gateway = crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|error| RequiredSignatureError::Unavailable(format!("{error:#}")))?;
-    let mut args = vec!["rev-list", new_sha];
-    let old_exclusion;
-    if !old_sha.starts_with("0000000") {
-        old_exclusion = format!("^{old_sha}");
-        args.push(&old_exclusion);
-    }
+    let had = if old_sha == NULL_SHA1 {
+        rule.held
+            .iter()
+            .map(|commit| format!("^{commit}\n"))
+            .collect()
+    } else {
+        format!("^{old_sha}\n")
+    };
     let commits = gateway
-        .run_with_env(&args, Some(repo_path), env)
+        .run_with_input(
+            &["rev-list", new_sha, "--stdin"],
+            Some(repo_path),
+            env,
+            had.as_bytes(),
+        )
         .map_err(RequiredSignatureError::Enumeration)?;
     if !commits.success() {
         return Err(RequiredSignatureError::Enumeration(anyhow::anyhow!(
@@ -1816,6 +1898,54 @@ impl Verdicts {
     }
 }
 
+/// The commits that some moves of a push bring to their refs. The moves of refs that
+/// are there and the creations are read apart, for they have different things behind
+/// them.
+struct BroughtCommits<'a> {
+    parts: Vec<(Vec<usize>, Vec<Move<'a>>, PushedHistory)>,
+    moves: usize,
+}
+
+impl<'a> BroughtCommits<'a> {
+    /// What is behind `held` a creation does not bring.
+    fn read(
+        repo_path: &Path,
+        moves: &[Move<'a>],
+        held: &[String],
+        env: &[(&str, &str)],
+    ) -> Result<Self> {
+        let mut parts = Vec::new();
+        for (creates, behind) in [(false, &[][..]), (true, held)] {
+            let (places, moves): (Vec<usize>, Vec<Move<'a>>) = moves
+                .iter()
+                .enumerate()
+                .filter(|(_, (old, _))| (*old == NULL_SHA1) == creates)
+                .map(|(place, moved)| (place, *moved))
+                .unzip();
+            if !moves.is_empty() {
+                let history = PushedHistory::read(repo_path, &moves, behind, env)?;
+                parts.push((places, moves, history));
+            }
+        }
+        Ok(Self {
+            parts,
+            moves: moves.len(),
+        })
+    }
+
+    /// [`PushedHistory::first_brought`] for every move, in their order.
+    fn first<T>(&self, mut find: impl FnMut(&str) -> Option<T>) -> Vec<Option<T>> {
+        let mut answers: Vec<Option<T>> = (0..self.moves).map(|_| None).collect();
+        for (places, moves, history) in &self.parts {
+            let found = history.first_brought(moves, &mut find);
+            for (place, found) in places.iter().zip(found) {
+                answers[*place] = found;
+            }
+        }
+        answers
+    }
+}
+
 /// The first commit without a valid signature that each of `moves` brings to its
 /// ref, in their order: [`unsigned_commit_for_required_signature_with_env`] for
 /// many refs, with the history read once and all signatures checked by one git.
@@ -1825,7 +1955,7 @@ impl Verdicts {
 fn unsigned_commits_brought(
     repo_path: &Path,
     moves: &[Move<'_>],
-    keys: &[crate::signatures::RegisteredSigningKey],
+    rule: &SignatureRule<'_>,
     env: &[(&str, &str)],
     time: &SignatureTime,
 ) -> Result<Vec<std::result::Result<Option<String>, RequiredSignatureError>>> {
@@ -1849,11 +1979,11 @@ fn unsigned_commits_brought(
     let brought = if known.is_empty() {
         Vec::new()
     } else {
-        let verifier = crate::signatures::SignatureVerifier::new(keys)?;
-        let history = PushedHistory::read(repo_path, &known, env)?;
+        let verifier = time.verifier(rule.keys)?;
+        let brought = BroughtCommits::read(repo_path, &known, rule.held, env)?;
         let mut listed = std::collections::HashSet::new();
         let mut commits = Vec::new();
-        history.first_brought(&known, |commit| {
+        brought.first(|commit| {
             if listed.insert(commit.to_string()) {
                 commits.push(commit.to_string());
             }
@@ -1867,10 +1997,8 @@ fn unsigned_commits_brought(
         {
             return Err(failure);
         }
-        let refused = history.first_brought(&known, |commit| {
-            verdicts.refuse(commit).then(|| commit.to_string())
-        });
-        let unknown = history.first_brought(&known, |commit| verdicts.unknown(commit));
+        let refused = brought.first(|commit| verdicts.refuse(commit).then(|| commit.to_string()));
+        let unknown = brought.first(|commit| verdicts.unknown(commit));
         refused
             .into_iter()
             .zip(unknown)
@@ -1928,6 +2056,16 @@ fn enforce_signed_commit_policies_with_env(
                     .any(|pattern| ref_matches_rejection_pattern(&update.refname, pattern))
         })
         .collect();
+    let held = if ruled.iter().any(|update| update.old_sha == NULL_SHA1) {
+        commits_held_by_rule(repo_path, patterns, env)
+    } else {
+        Vec::new()
+    };
+    let rule = SignatureRule {
+        patterns,
+        keys,
+        held: &held,
+    };
     let together = if ruled.len() < 2 {
         None
     } else {
@@ -1935,7 +2073,7 @@ fn enforce_signed_commit_policies_with_env(
             .iter()
             .map(|update| (update.old_sha.as_str(), update.new_sha.as_str()))
             .collect();
-        unsigned_commits_brought(repo_path, &moves, keys, env, time)
+        unsigned_commits_brought(repo_path, &moves, &rule, env, time)
             .inspect_err(|error| {
                 tracing::warn!(
                     error = %format!("{error:#}"),
@@ -1952,8 +2090,7 @@ fn enforce_signed_commit_policies_with_env(
                     repo_path,
                     (&update.old_sha, &update.new_sha),
                     &update.refname,
-                    patterns,
-                    keys,
+                    &rule,
                     env,
                     time,
                 )
@@ -2284,7 +2421,7 @@ fn fast_forwards(repo_path: &Path, moves: &[Move<'_>], env: &[(&str, &str)]) -> 
     let answers: Vec<Result<bool>> = if known.is_empty() {
         Vec::new()
     } else {
-        match PushedHistory::read(repo_path, &known, env) {
+        match PushedHistory::read(repo_path, &known, &[], env) {
             Ok(history) => history.fast_forwards(&known).into_iter().map(Ok).collect(),
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "the history of a push could not be read at once");
@@ -6242,6 +6379,116 @@ mod push_policy_tests {
             assert!(updates[0].message.contains(&unsigned), "{updates:?}");
             assert_all_landed(&updates[1..]);
             assert_eq!(checks(&started), 1, "{started:#?}");
+        }
+    }
+
+    /// The commits of a branch under a signature rule are not asked about again when
+    /// another such branch begins at them, whatever was committed before the rule.
+    #[tokio::test]
+    async fn a_new_branch_answers_only_for_what_no_branch_under_the_rule_has() {
+        let served = Served::new();
+        let repo = served.bare.as_path();
+        let (key, private) = signing_key(&served.work);
+        let policy = PushPolicy {
+            require_signed_refs: vec!["refs/heads/main".into(), "refs/heads/release/*".into()],
+            signing_keys: vec![key],
+            ..PushPolicy::default()
+        };
+        let new = |tip: &str, name: &str| {
+            (
+                NULL_SHA1.to_string(),
+                tip.to_string(),
+                format!("refs/heads/{name}"),
+            )
+        };
+        // The first commit of the fixtures has no signature, and is on main.
+        let chain = signed_chain(repo, &served.base, 3, &private);
+        git(repo, &["update-ref", "refs/heads/main", &chain[1]]);
+
+        let one = [new(&chain[1], "release/1")];
+        let several = [
+            new(&chain[0], "release/2"),
+            new(&chain[2], "release/3"),
+            (chain[1].clone(), chain[2].clone(), "refs/heads/main".into()),
+        ];
+        for commands in [&one[..], &several[..]] {
+            let (updates, _) = push_counting(repo, commands, &policy).await;
+            assert_all_landed(&updates);
+        }
+    }
+
+    /// What was in the repository before counts only from a branch under the rule. A
+    /// commit without a signature stays out of a new branch wherever else it is, and
+    /// also when the same push offers it to a branch that is there or to a second new
+    /// one.
+    #[tokio::test]
+    async fn a_new_branch_brings_no_unsigned_commit_from_elsewhere() {
+        let served = Served::new();
+        let repo = served.bare.as_path();
+        let (key, private) = signing_key(&served.work);
+        let policy = PushPolicy {
+            require_signed_refs: vec!["refs/heads/main".into(), "refs/heads/release/*".into()],
+            signing_keys: vec![key],
+            ..PushPolicy::default()
+        };
+        let chain = signed_chain(repo, &served.base, 2, &private);
+        git(repo, &["update-ref", "refs/heads/main", &chain[0]]);
+        let unsigned = siblings(repo, &chain[0], 1).remove(0);
+        let above = signed_chain(repo, &unsigned, 1, &private).remove(0);
+        for elsewhere in [
+            "refs/heads/feature",
+            "refs/heads/releases",
+            "refs/tags/release/1",
+            "refs/plombir/pr/1/head",
+            "refs/merge-queue/1",
+        ] {
+            git(repo, &["update-ref", elsewhere, &above]);
+        }
+        let new = |tip: &str, name: &str| {
+            (
+                NULL_SHA1.to_string(),
+                tip.to_string(),
+                format!("refs/heads/{name}"),
+            )
+        };
+
+        let offered_to_main = (
+            chain[0].clone(),
+            above.clone(),
+            "refs/heads/main".to_string(),
+        );
+        let one = [new(&above, "release/1")];
+        let several = [
+            new(&unsigned, "release/2"),
+            offered_to_main,
+            new(&above, "release/3"),
+        ];
+        for commands in [&one[..], &several[..]] {
+            let (updates, _) = push_counting(repo, commands, &policy).await;
+            for update in &updates {
+                assert_eq!(update.status, "error", "{} landed", update.refname);
+                assert!(update.message.contains(&unsigned), "{}", update.message);
+            }
+        }
+
+        // Once a branch under the rule has the commit, a new one may begin there. One
+        // that exists still answers for all it did not have, alone in the push or not.
+        git(repo, &["update-ref", "refs/heads/release/old", &above]);
+        let moved = (
+            chain[0].clone(),
+            above.clone(),
+            "refs/heads/main".to_string(),
+        );
+        for commands in [
+            &[moved.clone()][..],
+            &[new(&above, "release/4"), moved.clone()][..],
+        ] {
+            let (updates, _) = push_counting(repo, commands, &policy).await;
+            for update in &updates {
+                let lands = update.refname != "refs/heads/main";
+                assert_eq!(update.status == "ok", lands, "{update:?}");
+                assert_eq!(update.message.contains(&unsigned), !lands, "{update:?}");
+            }
         }
     }
 

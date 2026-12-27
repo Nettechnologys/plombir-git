@@ -21,4 +21,15 @@ describe('highlighting what a search asked for', () => {
 	it('marks nothing for a query of quotes alone', () => {
 		expect(highlightText('say "hi"', '""')).toBe('say &quot;hi&quot;');
 	});
+
+	// card_60c9d8093eae: the words are looked for in the text, not in its HTML.
+	it.each(['amp', 'lt', 'gt', 'quot', '39'])('leaves the character that is written with %s alone', (word) => {
+		expect(highlightText(`a & b < c > d "e" 'f'`, word)).toBe(highlightText(`a & b < c > d "e" 'f'`, ''));
+	});
+
+	it('marks the characters HTML escapes, and escapes them', () => {
+		expect(highlightText('if a && b <T>', '&& <t>')).toBe(
+			`if a ${mark('&amp;&amp;')} b ${mark('&lt;T&gt;')}`,
+		);
+	});
 });

@@ -214,6 +214,36 @@ pub fn is_unique_violation_anyhow(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether the database failed, and not something about the thing at hand.
+pub fn is_database_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<sea_orm::DbErr>())
+}
+
+/// True when PostgreSQL refused a value for being past one of its own limits
+/// (`program_limit_exceeded`): the text of a row that does not fit a `tsvector`,
+/// for one. The same value is refused again however often it is written.
+///
+/// The code does not say which limit, and the message is in the language of the
+/// server. A key too long for a B-tree index has the same code: whoever asks has
+/// to know that the table has no index on such a column.
+pub fn is_program_limit_exceeded(error: &anyhow::Error) -> bool {
+    use sea_orm::sqlx::postgres::PgDatabaseError;
+    use sea_orm::{DbErr, RuntimeErr, SqlxError};
+
+    error.chain().any(|cause| {
+        let Some(
+            DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(error)))
+            | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(error))),
+        ) = cause.downcast_ref::<DbErr>()
+        else {
+            return false;
+        };
+        error
+            .try_downcast_ref::<PgDatabaseError>()
+            .is_some_and(|error| error.code() == "54000")
+    })
+}
+
 /// What the backend's own error says about the other writers it met.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Contention {

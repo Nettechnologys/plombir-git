@@ -18,6 +18,10 @@
 //!   and every minute for the sake of a neighbour that died. A neighbour that is
 //!   alive, however slow, keeps its lock and its leases.
 //!
+//! Work that may take longer than its lease lasts renews it as long as it goes on
+//! ([`LeaseHold::scope_renewed`]), and where nothing else keeps others away it
+//! ends with the lease ([`LeaseHold::scope_while_held`]).
+//!
 //! Dropping work does not stop a blocking thread it has started, and that thread
 //! still writes what the lease protects. It takes a clone of the hold along
 //! ([`current`]), so the lease is free when the last of them is done.
@@ -30,6 +34,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use futures::future::BoxFuture;
@@ -86,6 +91,70 @@ impl LeaseHold {
             let mut held = current();
             held.push(self.clone());
             HELD.scope(held, work).await
+        }
+    }
+}
+
+/// How often work that may take longer than its lease says that it goes on. The
+/// leases last hours, so a database that is away for one is no harm.
+const RENEW_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(10 * 60)
+};
+
+impl LeaseHold {
+    /// [`scope`](Self::scope) for work that may take longer than its lease lasts:
+    /// `renew` puts the end off, and says whether the lease was still there.
+    ///
+    /// It goes on beside the work and ends with it, so a server that is gone, or
+    /// work that was dropped, renews nothing. Work that has lost its lease goes on
+    /// too: this is for work that something else protects as well.
+    pub(crate) async fn scope_renewed<R: Future<Output = anyhow::Result<bool>>, T>(
+        &self,
+        renew: impl Fn() -> R,
+        work: impl Future<Output = T>,
+    ) -> T {
+        let mut work = std::pin::pin!(self.scope(work));
+        tokio::select! {
+            biased;
+            done = &mut work => done,
+            () = renew_until_lost(renew) => work.await,
+        }
+    }
+
+    /// [`scope_renewed`](Self::scope_renewed) for work that nothing but its lease
+    /// protects: it is dropped as soon as the lease is lost, and there is no outcome.
+    pub(crate) async fn scope_while_held<R: Future<Output = anyhow::Result<bool>>, T>(
+        &self,
+        renew: impl Fn() -> R,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::select! {
+            biased;
+            done = self.scope(work) => Some(done),
+            () = renew_until_lost(renew) => None,
+        }
+    }
+}
+
+/// Renew a lease until it is not there any more.
+async fn renew_until_lost<R: Future<Output = anyhow::Result<bool>>>(renew: impl Fn() -> R) {
+    loop {
+        tokio::time::sleep(RENEW_EVERY).await;
+        match renew().await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(
+                    "work under way has lost its lease: it ran out before it could be renewed \
+                     and somebody else took it, or what it was for is deleted"
+                );
+                return;
+            }
+            Err(error) => tracing::warn!(
+                error = %format!("{error:#}"),
+                "could not renew the lease of work that goes on; it is tried again"
+            ),
         }
     }
 }
@@ -198,7 +267,6 @@ pub(crate) async fn announced_servers(repo_root: &Path) -> anyhow::Result<Vec<i6
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     fn counted() -> (Arc<AtomicUsize>, LeaseHold) {
         let given_back = Arc::new(AtomicUsize::new(0));

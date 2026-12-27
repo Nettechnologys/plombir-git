@@ -341,6 +341,16 @@ impl rg_core::ci::CiTrigger for CiEngine {
         })
     }
 
+    fn would_start_pipeline_async<'a>(
+        &'a self,
+        query: rg_core::ci::WorkflowEventQuery<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
+        let query = rg_core::ci::OwnedWorkflowEventQuery::new(query);
+        Box::pin(run_ci_config_gate(move || {
+            would_start_pipeline(query.as_query())
+        }))
+    }
+
     fn workflow_dispatch_schema(
         &self,
         query: rg_core::ci::WorkflowDispatchSchemaQuery<'_>,
@@ -1723,14 +1733,17 @@ async fn create_variant_jobs(
                 .enumerate()
                 .map(|(index, mut step)| {
                     step.name = step_label(&step.name, &context);
+                    if let Some(condition) = &mut step.condition {
+                        *condition = gitea_actions::matrix_in_condition(condition, &variant);
+                    }
+                    // The runner may write a script anew that needs no value as
+                    // it is: a step can write the delimiter of a here-document.
+                    if let Some(reads) = &mut step.reads_env {
+                        give_values(rows, &variant, &mut reads.run);
+                    }
                     if gitea_actions::awaits_values(&step.run) {
                         match with_values_written_in(rows, &variant, &step.run) {
-                            Ok(run) => {
-                                step.run = run;
-                                if let Some(reads) = &mut step.reads_env {
-                                    give_values(rows, &variant, &mut reads.run);
-                                }
-                            }
+                            Ok(run) => step.run = run,
                             // The script is kept as the workflow has it.
                             Err(expressions) => {
                                 let left_out = step.condition.as_deref().is_some_and(|condition| {
@@ -4031,9 +4044,9 @@ fn expression_values<'a>(
     }
 }
 
-/// [`with_values_written_in`] for the pieces of a script it had no objection to:
-/// the runner writes it again when a step wrote one of its variables. A secret
-/// never comes this far with a script that needs its value.
+/// [`with_values_written_in`] for the pieces of a script: the runner writes it
+/// again when a step wrote one of its variables. One that could be code is not
+/// given, nor is a secret, and the runner refuses the step where a value is needed.
 fn give_values(rows: &JobRowContext<'_>, variant: &MatrixVariant, run: &mut [TextPiece]) {
     let value_of = expression_values(rows, variant);
     edit_pieces(run, &mut |piece| {
@@ -5647,6 +5660,42 @@ fn sorted_workflows(
     let mut workflows: Vec<(&String, &String)> = sources.iter().collect();
     workflows.sort_by_key(|(name, _)| *name);
     workflows
+}
+
+/// Whether a trigger with these values leaves a pipeline: one with jobs, or the
+/// failed one that says what is wrong with the configuration.
+fn would_start_pipeline(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<bool> {
+    if !rg_core::ci::has_ci_config_checked(query.repo_path, query.commit_sha)? {
+        return Ok(false);
+    }
+    // Which workflows are selected does not depend on the name of the repository.
+    let repository = RepositoryName {
+        owner: "",
+        name: "",
+    };
+    let selected = read_ci_config_with_inputs(
+        query.repo_path,
+        repository,
+        query.commit_sha,
+        query.ref_name,
+        WorkflowInvocation {
+            event: query.event,
+            base_branch: query.base_branch,
+            head_branch: None,
+            previous_sha: query.previous_sha,
+            inputs: None,
+            schedule: None,
+            actions: None,
+            vars: None,
+        },
+    )
+    .and_then(|mut config| select_jobs_for_ref(&mut config, query.ref_name));
+    match selected {
+        Ok(()) => Ok(true),
+        Err(error) if error.is::<rg_core::ci::NoMatchingCiJobs>() => Ok(false),
+        Err(error) if error.is::<rg_core::error::InvalidRequest>() => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// The branch `on:`-filters are matched against for this event.
@@ -13222,6 +13271,78 @@ mod trigger_filter_tests {
         );
     }
 
+    /// A new branch is asked for all it brings, not for its last commit, and the
+    /// first push of a repository has only that to go by.
+    #[test]
+    fn a_new_branch_is_filtered_by_all_its_commits() {
+        const NEW: &str = "0000000000000000000000000000000000000000";
+        let (temp, _) = commit_repo(&[
+            (
+                ".gitea/workflows/backend.yml",
+                &workflow("  push:\n    paths:\n      - backend/**\n"),
+            ),
+            ("backend/main.rs", b"fn main() {}\n"),
+            ("README.md", b"docs\n"),
+        ]);
+        let git = |args: &[&str]| {
+            let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+            let output = git.run(args, Some(temp.path())).unwrap();
+            output.ensure_success().unwrap();
+            output.stdout_str().trim().to_owned()
+        };
+        let default_branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        let default_ref = format!("refs/heads/{default_branch}");
+        let runs = |sha: &str, ref_name: &str| {
+            // On the server `HEAD` names the default branch, whatever is pushed.
+            let checked_out = git(&["symbolic-ref", "HEAD"]);
+            git(&["symbolic-ref", "HEAD", &default_ref]);
+            let query = rg_core::ci::WorkflowEventQuery {
+                repo_path: temp.path(),
+                commit_sha: sha,
+                event: "push",
+                ref_name,
+                base_branch: None,
+                previous_sha: Some(NEW),
+            };
+            let started = would_start_pipeline(query).unwrap();
+            let read = read_ci_config_for_test(temp.path(), sha, ref_name, "push", None, Some(NEW));
+            assert_eq!(read.is_ok(), started, "{ref_name}: {read:?}");
+            git(&["symbolic-ref", "HEAD", &checked_out]);
+            started
+        };
+
+        // The default branch goes on, so its tip is not where the others left it.
+        let (start, moved_on) = commit_again(&temp, &[("backend/other.rs", b"// main\n")]);
+        assert!(runs(&moved_on, &default_ref));
+
+        git(&["checkout", "-q", "-b", "code", &start]);
+        let (_, first) = commit_again(&temp, &[("backend/main.rs", b"fn main() { /**/ }\n")]);
+        commit_again(&temp, &[("README.md", b"docs, edited\n")]);
+        let (_, third) = commit_again(&temp, &[("README.md", b"docs, edited twice\n")]);
+        assert!(runs(&first, "refs/heads/first"));
+        assert!(
+            runs(&third, "refs/heads/code"),
+            "the first of three commits touched backend/"
+        );
+
+        git(&["checkout", "-q", "-b", "words", &start]);
+        commit_again(&temp, &[("README.md", b"other docs\n")]);
+        let (_, words) = commit_again(&temp, &[("README.md", b"more docs\n")]);
+        assert!(!runs(&words, "refs/heads/words"));
+
+        // With nothing to compare with, the commit is asked what it did itself: a
+        // branch at a commit the default branch has, and one with a history of its own.
+        assert!(runs(&moved_on, "refs/heads/same"));
+        git(&["checkout", "-q", "--orphan", "alone"]);
+        let (_, alone) = commit_again(&temp, &[("README.md", b"alone\n")]);
+        assert!(
+            runs(&alone, "refs/heads/alone"),
+            "a root commit adds it all"
+        );
+        git(&["branch", "-D", &default_branch]);
+        assert!(!runs(&third, "refs/heads/code"));
+    }
+
     /// card_bafc06ac4f57: a pull-request path filter asks what the whole PR
     /// contributes relative to its target, not what only its last commit did.
     #[test]
@@ -16463,7 +16584,11 @@ jobs:
                 "      - run: echo ${{ secrets.PLOMBIR_GIT_DOLLAR }}\n".into(),
             ),
         ] {
-            for name in ["PLOMBIR_GIT_DOLLAR", "PLOMBIR_GIT_WRITTEN_PRICE"] {
+            for name in [
+                "PLOMBIR_GIT_DOLLAR",
+                "PLOMBIR_GIT_WRITTEN_PRICE",
+                "PLOMBIR_GIT_GIVEN_PRICE",
+            ] {
                 let workflow = format!(
                     "on: push\n{top}jobs:\n  ship:\n    runs-on: ubuntu-latest\n{job}    steps:\n{step}      - run: echo ok\n"
                 )

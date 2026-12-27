@@ -52,6 +52,19 @@ pub async fn exists_by_file_path(db: &DatabaseConnection, file_path: &str) -> Re
         .is_some())
 }
 
+/// Where the files of a job's artifacts are, as their rows say: the key of a blob,
+/// or in the rows of old versions a path under the repository root of then.
+pub async fn list_file_paths(db: &DatabaseConnection, job_id: i64) -> Result<Vec<String>> {
+    ArtifactEntity::find()
+        .select_only()
+        .column(Column::FilePath)
+        .filter(Column::JobId.eq(job_id))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list the files of a job's artifacts")
+}
+
 /// List artifacts by pipeline ID.
 /// Fetches all jobs belonging to the pipeline's stages, then queries artifacts.
 pub async fn list_by_pipeline(db: &DatabaseConnection, pipeline_id: i64) -> Result<Vec<Artifact>> {

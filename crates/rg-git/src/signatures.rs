@@ -8,7 +8,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
@@ -27,10 +27,13 @@ pub struct RegisteredSigningKey {
     pub email: String,
 }
 
+const GPG_KEY_BEGIN: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+const GPG_KEY_END: &str = "-----END PGP PUBLIC KEY BLOCK-----";
+
 /// Return the canonical public half and primary fingerprint of one OpenPGP key.
 /// Private key material is never returned to the caller or stored in the DB.
 pub fn validate_gpg_public_key(input: &str, expected_email: &str) -> Result<(String, String)> {
-    if input.len() > 65_536 || !input.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+    if input.len() > 65_536 || !input.contains(GPG_KEY_BEGIN) {
         bail!("expected one armored GPG public key (at most 64 KiB)");
     }
     let home = tempfile::tempdir().context("create temporary GPG home")?;
@@ -89,6 +92,24 @@ pub fn validate_gpg_public_key(input: &str, expected_email: &str) -> Result<(Str
 }
 
 fn run_gpg(home: &Path, args: &[&str]) -> Result<Output> {
+    run_gpg_for(home, args, GPG_TIME)
+}
+
+/// How long gpg may take for anything but the keys of the instance.
+const GPG_TIME: Duration = Duration::from_secs(10);
+
+/// What each of the keys that are imported together adds to that. It takes gpg some
+/// 3 ms on an idle machine.
+const GPG_TIME_PER_KEY: Duration = Duration::from_millis(50);
+
+/// Gpg did its work and refused what it was given.
+#[derive(Debug, thiserror::Error)]
+#[error("GPG rejected {0}")]
+struct GpgRejected(&'static str);
+
+fn run_gpg_for(home: &Path, args: &[&str], time: Duration) -> Result<Output> {
+    #[cfg(test)]
+    crate::test_support::usage::note_git(Some(home), args);
     let mut command = Command::new("gpg");
     command
         .env_clear()
@@ -98,9 +119,14 @@ fn run_gpg(home: &Path, args: &[&str]) -> Result<Output> {
         .arg("--homedir")
         .arg(home)
         .args(args);
+    let patience = rg_process::Patience {
+        total: time,
+        idle: None,
+        abandonable: true,
+    };
     let output = match rg_process::output_in_process_tree_with_timeout_and_limit(
         &mut command,
-        Duration::from_secs(10),
+        patience,
         256 * 1024,
         64 * 1024,
     )
@@ -108,15 +134,14 @@ fn run_gpg(home: &Path, args: &[&str]) -> Result<Output> {
     {
         rg_process::TimedOutput::Completed(output) => output,
         rg_process::TimedOutput::TimedOut => bail!("GPG verifier timed out"),
+        rg_process::TimedOutput::Abandoned => bail!("nobody waits for the GPG verifier"),
         rg_process::TimedOutput::OutputTooLarge { .. } => {
-            bail!("GPG verifier output was too large")
+            return Err(GpgRejected("the public keys, with more to say than is read").into());
         }
         // Neither a budget nor a reader is attached above, so these cannot come
         // back; spelled out rather than folded into a wildcard so a new variant
         // is a compile error here too.
-        rg_process::TimedOutput::WentQuiet { .. }
-        | rg_process::TimedOutput::Abandoned
-        | rg_process::TimedOutput::StoppedByReader => {
+        rg_process::TimedOutput::WentQuiet { .. } | rg_process::TimedOutput::StoppedByReader => {
             bail!("GPG verifier was stopped by a reader it was never given")
         }
         rg_process::TimedOutput::DiskBudgetExceeded { .. } => {
@@ -124,9 +149,122 @@ fn run_gpg(home: &Path, args: &[&str]) -> Result<Output> {
         }
     };
     if !output.status.success() {
-        bail!("GPG rejected the public key or trust material");
+        return Err(GpgRejected("the public key or trust material").into());
     }
     Ok(output)
+}
+
+fn warn_of_damaged_key(key: &RegisteredSigningKey, error: &anyhow::Error) {
+    tracing::warn!(
+        kind = ?key.kind,
+        fingerprint = %key.fingerprint,
+        error = %format!("{error:#}"),
+        "a registered signing key is damaged; what it signed is not verified"
+    );
+}
+
+/// The armored block of `key`, which must be whole: with the next one behind it, gpg
+/// would read an open block on into that.
+fn armored_gpg_key(key: &RegisteredSigningKey) -> Result<&str> {
+    ensure_safe_email(key)?;
+    let armored = key.public_key.trim();
+    if !armored.starts_with(GPG_KEY_BEGIN)
+        || !armored.ends_with(GPG_KEY_END)
+        || armored.matches("-----BEGIN").count() != 1
+        || armored.matches("-----END").count() != 1
+    {
+        bail!("it is not one armored GPG public key");
+    }
+    if key.fingerprint.is_empty() || !key.fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("its fingerprint is malformed");
+    }
+    Ok(armored)
+}
+
+/// The line of `key` for the file of allowed signers.
+fn allowed_signer(key: &RegisteredSigningKey) -> Result<String> {
+    ensure_safe_email(key)?;
+    let mut fields = key.public_key.split_whitespace();
+    let algorithm = fields.next().context("it has no type")?;
+    let blob = fields.next().context("it has no body")?;
+    if !algorithm.starts_with("ssh-")
+        && !algorithm.starts_with("ecdsa-")
+        && !algorithm.starts_with("sk-")
+        || !blob
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
+    {
+        bail!("it is not an SSH public key");
+    }
+    Ok(format!("{} {} {}\n", key.email, algorithm, blob))
+}
+
+fn ensure_safe_email(key: &RegisteredSigningKey) -> Result<()> {
+    if !safe_signing_email(&key.email) {
+        bail!("its email is unsafe as a principal");
+    }
+    Ok(())
+}
+
+/// Import `keys` into `gpg_home` and trust them, all in one run of gpg. What gpg rejects
+/// is halved until the damaged keys are found, which are left out: that takes a few runs
+/// for each of them, however many keys there are.
+///
+/// Gpg runs quietly: it has a few lines to say of every key.
+fn import_gpg_keys(
+    scratch: &Path,
+    gpg_home: &Path,
+    keys: &[(&RegisteredSigningKey, &str)],
+    until: Instant,
+) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let run = |command: &str, name: &str, text: String| {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("there was no time to read all registered GPG keys");
+        }
+        let file = scratch.join(name);
+        std::fs::write(&file, text)?;
+        let file = file.to_str().context("GPG path is not UTF-8")?;
+        run_gpg_for(gpg_home, &["--quiet", command, file], left)
+    };
+
+    let mut trust = String::new();
+    let mut parts = vec![keys];
+    while let Some(part) = parts.pop() {
+        let armored: Vec<&str> = part.iter().map(|(_, armored)| *armored).collect();
+        match run("--import", "gpg-keys.asc", armored.join("\n") + "\n") {
+            Ok(_) => {
+                for (key, _) in part {
+                    trust.push_str(&format!("{}:6:\n", key.fingerprint));
+                }
+            }
+            Err(error) if !error.is::<GpgRejected>() => return Err(error),
+            Err(error) => match part {
+                [(key, _)] => warn_of_damaged_key(key, &error),
+                _ => {
+                    let (first, second) = part.split_at(part.len() / 2);
+                    parts.extend([second, first]);
+                }
+            },
+        }
+    }
+    if trust.is_empty() {
+        return Ok(());
+    }
+    // Gpg goes on after a line that it rejects, and the others count.
+    match run("--import-ownertrust", "ownertrust", trust) {
+        Err(error) if error.is::<GpgRejected>() => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "the fingerprint of a registered GPG key is damaged; what it signed is not verified"
+            );
+            Ok(())
+        }
+        other => other.map(drop),
+    }
 }
 
 /// One request's isolated keyring. Kept alive across all commits in a push.
@@ -138,62 +276,38 @@ pub struct SignatureVerifier {
 }
 
 impl SignatureVerifier {
+    /// A verifier that goes by `keys`. One of them that is damaged is passed over with
+    /// a warning: what it signed is unknown then, and the others still count.
     pub fn new(keys: &[RegisteredSigningKey]) -> Result<Self> {
+        let count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+        let time = GPG_TIME.saturating_add(GPG_TIME_PER_KEY.saturating_mul(count));
+        Self::new_until(keys, Instant::now() + time)
+    }
+
+    /// [`Self::new`] for a check that is over at `until`.
+    pub(crate) fn new_until(keys: &[RegisteredSigningKey], until: Instant) -> Result<Self> {
+        if Instant::now() >= until {
+            bail!("the time to verify signatures is over");
+        }
         let home = tempfile::tempdir().context("create signature verifier home")?;
         let gpg_home = home.path().join("gnupg");
         std::fs::create_dir(&gpg_home).context("create isolated GPG keyring")?;
         run_gpg(&gpg_home, &["--version"])?;
-        let allowed_signers = home.path().join("allowed-signers");
         let mut ssh_lines = String::new();
-        let mut trust = String::new();
-        for (index, key) in keys.iter().enumerate() {
-            if !safe_signing_email(&key.email) {
-                bail!("registered signing key has an unsafe email principal");
-            }
-            match key.kind {
-                SigningKeyKind::Gpg => {
-                    let source = home.path().join(format!("gpg-{index}.asc"));
-                    std::fs::write(&source, &key.public_key)?;
-                    run_gpg(
-                        &gpg_home,
-                        &[
-                            "--import",
-                            source.to_str().context("GPG path is not UTF-8")?,
-                        ],
-                    )?;
-                    if !key.fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
-                        bail!("registered GPG fingerprint is malformed");
-                    }
-                    trust.push_str(&format!("{}:6:\n", key.fingerprint));
-                }
-                SigningKeyKind::Ssh => {
-                    let mut fields = key.public_key.split_whitespace();
-                    let algorithm = fields.next().context("registered SSH key has no type")?;
-                    let blob = fields.next().context("registered SSH key has no body")?;
-                    if !algorithm.starts_with("ssh-")
-                        && !algorithm.starts_with("ecdsa-")
-                        && !algorithm.starts_with("sk-")
-                        || !blob
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
-                    {
-                        bail!("registered SSH public key is malformed");
-                    }
-                    ssh_lines.push_str(&format!("{} {} {}\n", key.email, algorithm, blob));
-                }
+        let mut gpg_keys = Vec::new();
+        for key in keys {
+            let read = match key.kind {
+                SigningKeyKind::Gpg => armored_gpg_key(key).map(|armored| {
+                    gpg_keys.push((key, armored));
+                }),
+                SigningKeyKind::Ssh => allowed_signer(key).map(|line| ssh_lines.push_str(&line)),
+            };
+            if let Err(error) = read {
+                warn_of_damaged_key(key, &error);
             }
         }
-        if !trust.is_empty() {
-            let trust_file = home.path().join("ownertrust");
-            std::fs::write(&trust_file, trust)?;
-            run_gpg(
-                &gpg_home,
-                &[
-                    "--import-ownertrust",
-                    trust_file.to_str().context("GPG path is not UTF-8")?,
-                ],
-            )?;
-        }
+        import_gpg_keys(home.path(), &gpg_home, &gpg_keys, until)?;
+        let allowed_signers = home.path().join("allowed-signers");
         std::fs::write(&allowed_signers, ssh_lines)?;
         Ok(Self {
             _home: home,
@@ -528,6 +642,138 @@ mod tests {
                 .status,
             "U"
         );
+    }
+
+    /// The keys of an instance are given to gpg together. Each of them counts, the
+    /// first and the last.
+    #[test]
+    fn many_gpg_keys_are_registered_by_one_gpg() {
+        let client = tempfile::tempdir().unwrap();
+        let env = [("GNUPGHOME", client.path().to_str().unwrap())];
+        let keys: Vec<RegisteredSigningKey> = ["alice", "bob", "carol"]
+            .iter()
+            .map(|name| {
+                let email = format!("{name}@example.com");
+                let user = format!("{name} <{email}>");
+                let mut generate = vec!["--pinentry-mode", "loopback", "--passphrase", ""];
+                generate.extend(["--quick-generate-key", &user, "ed25519", "sign", "0"]);
+                run_gpg(client.path(), &generate).unwrap();
+                let exported = run_gpg(client.path(), &["--armor", "--export", &email]);
+                let armored = String::from_utf8(exported.unwrap().stdout).unwrap();
+                let (public_key, fingerprint) = validate_gpg_public_key(&armored, &email).unwrap();
+                RegisteredSigningKey {
+                    kind: SigningKeyKind::Gpg,
+                    // As it may be in the database.
+                    public_key: public_key.trim_end().to_string(),
+                    fingerprint,
+                    email,
+                }
+            })
+            .collect();
+        let repo = tempfile::tempdir().unwrap();
+        let mut signed = vec![commit(repo.path(), &env)];
+        for key in &keys {
+            let email = format!("user.email={}", key.email);
+            let signer = format!("user.signingkey={}", key.fingerprint);
+            let mut args = vec!["-c", &email, "-c", &signer, "commit", "--allow-empty"];
+            args.extend(["-S", "-m", "signed"]);
+            git(repo.path(), &args, &env);
+            signed.push(git(repo.path(), &["rev-parse", "HEAD"], &env));
+        }
+
+        let mut runs = Vec::new();
+        for registered in [&keys[..1], &keys[..]] {
+            let verifier = SignatureVerifier::new(registered).unwrap();
+            runs.push(crate::test_support::usage::take_git_commands(&verifier.gpg_home).len());
+            let found: Vec<String> = signed
+                .iter()
+                .map(|sha| verifier.check_commit(repo.path(), sha, &[]).unwrap().status)
+                .collect();
+            assert_eq!(found[0], "N");
+            for (at, status) in found[1..].iter().enumerate() {
+                assert_eq!(status == "G", at < registered.len(), "{found:?}");
+            }
+        }
+        assert_eq!(runs[0], runs[1], "gpg was started for each key");
+
+        // Among many it is found in a few runs, and only while there is time and
+        // somebody to answer.
+        let mut many: Vec<_> = keys.iter().cycle().take(64).cloned().collect();
+        let blob = many[40].public_key.clone();
+        let half = blob.len() / 2;
+        many[40].public_key = format!("{}AAAA{}", &blob[..half], &blob[half + 4..]);
+        let verifier = SignatureVerifier::new(&many).unwrap();
+        let runs = crate::test_support::usage::take_git_commands(&verifier.gpg_home).len();
+        assert!(
+            runs < 20,
+            "gpg was started {runs} times for one damaged key"
+        );
+        for sha in &signed[1..] {
+            let check = verifier.check_commit(repo.path(), sha, &[]).unwrap();
+            assert_eq!(check.status, "G");
+        }
+
+        // One that is damaged is passed over, whatever is wrong with it, and takes
+        // none of its neighbours along.
+        let whole = keys[1].public_key.clone();
+        let (body, end) = whole.rsplit_once("-----END").unwrap();
+        let middle = body.len() / 2;
+        let damaged = [
+            ("no key at all".to_string(), None),
+            (body.to_string(), None),
+            (end.to_string(), None),
+            (
+                format!("{}AAAA{}", &whole[..middle], &whole[middle + 4..]),
+                None,
+            ),
+            (whole.clone(), Some("not a fingerprint")),
+            (whole.clone(), Some("ABCD")),
+            (whole.clone(), Some("")),
+        ];
+        let mut unnamed = keys[1].clone();
+        unnamed.fingerprint.clear();
+        assert!(armored_gpg_key(&unnamed).is_err());
+        for (public_key, fingerprint) in damaged {
+            let mut keys = keys.clone();
+            keys[1].public_key = public_key.clone();
+            if let Some(fingerprint) = fingerprint {
+                keys[1].fingerprint = fingerprint.to_string();
+            }
+            let verifier = SignatureVerifier::new(&keys).unwrap();
+            let found: Vec<bool> = signed[1..]
+                .iter()
+                .map(|sha| verifier.check_commit(repo.path(), sha, &[]).unwrap().status == "G")
+                .collect();
+            assert_eq!(found, [true, false, true], "{fingerprint:?} {public_key}");
+        }
+    }
+
+    /// Reading the keys ends with the time for the check, and with whoever asked for it.
+    #[test]
+    fn registered_keys_are_read_while_somebody_waits() {
+        let client = tempfile::tempdir().unwrap();
+        let email = "alice@example.com";
+        let mut generate = vec!["--pinentry-mode", "loopback", "--passphrase", ""];
+        let user = format!("alice <{email}>");
+        generate.extend(["--quick-generate-key", &user, "ed25519", "sign", "0"]);
+        run_gpg(client.path(), &generate).unwrap();
+        let exported = run_gpg(client.path(), &["--armor", "--export"]).unwrap();
+        let armored = String::from_utf8(exported.stdout).unwrap();
+        let (public_key, fingerprint) = validate_gpg_public_key(&armored, email).unwrap();
+        let keys = [RegisteredSigningKey {
+            kind: SigningKeyKind::Gpg,
+            public_key,
+            fingerprint,
+            email: email.to_string(),
+        }];
+        let soon = Instant::now() + Duration::from_secs(60);
+        assert!(SignatureVerifier::new_until(&keys, soon).is_ok());
+        assert!(SignatureVerifier::new_until(&keys, Instant::now()).is_err());
+        // Nothing is begun then, not for keys that take no time either.
+        assert!(SignatureVerifier::new_until(&[], Instant::now()).is_err());
+        let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let abandoned = || SignatureVerifier::new_until(&keys, soon).is_err();
+        assert!(rg_process::until_abandoned(left, abandoned));
     }
 
     #[test]

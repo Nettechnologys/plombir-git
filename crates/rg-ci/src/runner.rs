@@ -641,7 +641,9 @@ impl PipelineRunner {
         )
         .await;
         let mut command = self.docker_command();
-        command.args(["rm", "-f", &container_name]);
+        command
+            .args(rg_process::ci_services::REMOVE_CONTAINERS)
+            .arg(&container_name);
         let removal = command.output();
         match tokio::time::timeout(CONTAINER_REMOVAL_TIMEOUT, removal).await {
             Ok(Ok(output)) if output.status.success() => {}
@@ -1041,6 +1043,9 @@ impl PipelineRunner {
                     &self.notification_pools(),
                     self.pipeline_id,
                 );
+                if let Err(error) = self.evaluate_waiting_merges().await {
+                    tracing::warn!(pipeline_id = self.pipeline_id, error = %format!("{error:#}"), "the merge queue was not told of a failed pipeline");
+                }
             }
             Ok(false) => {}
             Err(update_error) => {
@@ -1206,9 +1211,8 @@ impl PipelineRunner {
             }
 
             match self.run_stage(stage, pipeline_failed).await? {
-                StageOutcome::Paused | StageOutcome::Settled | StageOutcome::Interrupted => {
-                    return Ok(())
-                }
+                StageOutcome::Paused => return self.evaluate_waiting_merges().await,
+                StageOutcome::Settled | StageOutcome::Interrupted => return Ok(()),
                 StageOutcome::Completed(stage_failed) => {
                     if stage_failed {
                         pipeline_failed = true;
@@ -1261,9 +1265,7 @@ impl PipelineRunner {
             );
         }
 
-        if pipeline_status == "success" {
-            self.run_success_followups().await?;
-        }
+        self.evaluate_waiting_merges().await?;
 
         tracing::info!(
             pipeline_id = self.pipeline_id,
@@ -1612,15 +1614,16 @@ impl PipelineRunner {
         Ok(Some(stage_failed))
     }
 
-    /// After a successful pipeline, evaluate auto-merges and the merge queue
-    /// for the head commit. These are best-effort side effects: failures are
-    /// logged, never propagated back to the pipeline result. An agent run's
-    /// success is none about its commit and evaluates nothing.
-    async fn run_success_followups(&self) -> Result<()> {
+    /// Evaluate auto-merges and the merge queue for the commit of a pipeline that
+    /// has come to an end, or to a person, when that
+    /// [concerns them](rg_core::ci::moves_waiting_merges). These are best-effort
+    /// side effects: failures are logged, never propagated back to the pipeline
+    /// result.
+    async fn evaluate_waiting_merges(&self) -> Result<()> {
         let Some(pipeline) = pipeline_ops::get_pipeline(&self.db, self.pipeline_id).await? else {
             return Ok(());
         };
-        if !rg_core::ci::checks_the_commit(&pipeline.trigger_type) {
+        if !rg_core::ci::moves_waiting_merges(&pipeline) {
             return Ok(());
         }
 
@@ -2947,12 +2950,11 @@ impl PipelineRunner {
     /// a second full copy of the artifact that no row and no retention sweep
     /// would ever come back for.
     async fn publish_artifact(&self, job_id: i64, name: &str, paths: &[String]) -> Result<()> {
-        let staging = self
-            .storage_root()
-            .join("_artifacts")
-            .join("jobs")
-            .join(job_id.to_string());
-        let archive = staging.join(format!("{}.{name}.tar", uuid::Uuid::new_v4()));
+        let staging = rg_core::artifact::staging_directory(self.storage_root(), job_id);
+        let archive = staging.join(rg_core::staging::artifact_archive_spool_name(
+            uuid::Uuid::new_v4(),
+            Some(name),
+        ));
         let workspace = self.workspace_path();
         let pack_paths = paths.to_vec();
         let pack_archive = archive.clone();
@@ -6956,7 +6958,7 @@ esac
         let program = temp.path().join("docker-remove-fixture");
         std::fs::write(
             &program,
-            "#!/bin/sh\nstate=$(dirname \"$0\")\n[ \"$1\" = rm ] && [ \"$2\" = -f ] || exit 64\nrm -f \"$state/$3\"\n",
+            "#!/bin/sh\nstate=$(dirname \"$0\")\n[ \"$1\" = rm ] && [ \"$2 $3\" = '-f -v' ] || exit 64\nrm -f \"$state/$4\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -7021,7 +7023,7 @@ esac
             std::fs::read_to_string(fixture.root.join("rm.args"))
                 .unwrap()
                 .trim(),
-            format!("rm -f {container_name}")
+            format!("rm -f -v {container_name}")
         );
         assert!(!fixture.root.join("container.live").exists());
     }
@@ -7068,7 +7070,7 @@ esac
             std::fs::read_to_string(fixture.root.join("rm.args"))
                 .unwrap()
                 .trim(),
-            format!("rm -f {container_name}")
+            format!("rm -f -v {container_name}")
         );
         assert_process_stops(fixture.pid("client.pid"), "docker client").await;
         assert_process_stops(fixture.pid("container.pid"), "docker container").await;

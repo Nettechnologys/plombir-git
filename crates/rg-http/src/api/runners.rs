@@ -845,6 +845,7 @@ async fn after_job_settled(
         // work again: the pipeline ends here, not with the next poll. Asked of a
         // repeated finish too, for the server may have gone down before it did.
         settle_reached_jobs(state, repo_id).await;
+        pipeline_may_wait(state, job.stage_id).await;
     }
 
     // Metrics: job left the running set — count its outcome and, if we know when
@@ -993,7 +994,7 @@ async fn pipeline_finished(
     pipeline: &rg_db::entities::pipeline::Model,
     completed_now: bool,
 ) {
-    if pipeline.status == "success" && rg_core::ci::checks_the_commit(&pipeline.trigger_type) {
+    if rg_core::ci::moves_waiting_merges(pipeline) {
         // The graph is committed before success follow-ups can move refs
         // or spawn new work. Re-running this hook remains guarded by the
         // merge/queue operations it evaluates.
@@ -1027,52 +1028,241 @@ async fn pipeline_finished(
 
 /// Expand every matrix and decide every held job of `repo_id` whose stage was
 /// reached, and again while that reaches another stage: a job skipped here may
-/// be the last one the next stage waits for.
-async fn settle_reached_jobs(state: &AppState, repo_id: i64) {
-    let mut seen = std::collections::HashSet::new();
+/// be the last one the next stage waits for. Returns the jobs that could not be
+/// settled; they stay as they are, for the next poll or
+/// [`settle_jobs_without_a_poll`].
+async fn settle_reached_jobs(state: &AppState, repo_id: i64) -> SettleRound {
+    let mut round = SettleRound::default();
     loop {
-        let before = seen.len();
-        expand_ready_matrices(state, repo_id, &mut seen).await;
-        decide_ready_conditions(state, repo_id, &mut seen).await;
-        if seen.len() == before {
-            return;
+        let before = round.seen.len();
+        expand_ready_matrices(state, repo_id, &mut round).await;
+        decide_ready_conditions(state, repo_id, &mut round).await;
+        if round.seen.len() == before {
+            return round;
         }
     }
 }
 
-/// Expand every matrix of `repo_id` whose stage was reached, but those `seen`:
-/// one that could not be expanded is tried once a poll. Each is carried to its
+/// What came of settling the reached jobs of one repository.
+#[derive(Default)]
+struct SettleRound {
+    /// Every job that was tried, by its id. Each is tried once.
+    seen: std::collections::HashSet<i64>,
+    unsettled: Vec<UnsettledJob>,
+    /// The database did not say which jobs there are, so one that is not
+    /// `unsettled` may be so all the same.
+    unlisted: bool,
+}
+
+/// A job the server could neither run nor skip, and why not.
+struct UnsettledJob {
+    job: rg_db::entities::pipeline_job::Model,
+    error: anyhow::Error,
+}
+
+/// How long the server tries to settle one job before the job fails.
+pub const UNSETTLED_JOB_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// The jobs that could not be settled, by their id. Kept by the pass that asks,
+/// so the time starts anew with the server.
+pub type UnsettledJobs = std::collections::HashMap<i64, UnsettledFor>;
+
+/// How long one job could not be settled for a reason of its own.
+///
+/// Only the time between two passes that both found that reason counts. While
+/// the database fails nothing is known of the job, which may be a sound one.
+pub struct UnsettledFor {
+    repo_id: i64,
+    counted: std::time::Duration,
+    /// When the last pass found the reason. `None` if the database failed since.
+    found: Option<tokio::time::Instant>,
+}
+
+impl UnsettledFor {
+    /// Keep the time that has been counted, and count none until the next pass
+    /// that finds the reason.
+    fn pause(mut self) -> Self {
+        self.found = None;
+        self
+    }
+}
+
+/// Settle what runners' polls and finishes left, on a server whose jobs run on
+/// external runners: the last job of a pipeline may have ended while a job after
+/// it could not be decided, and no runner may ever ask for work again. A job
+/// that cannot be settled for `deadline` fails, with the reason in its log, so
+/// that its pipeline ends. An error of the database is no such reason, however
+/// long it lasts.
+pub async fn settle_jobs_without_a_poll(
+    state: &AppState,
+    known: &mut UnsettledJobs,
+    deadline: std::time::Duration,
+) {
+    if !state.external_runners {
+        // The embedded runner settles them as it walks its pipeline.
+        return;
+    }
+    let mut before = std::mem::take(known);
+    let repositories = match rg_db::ops::pipeline_condition_ops::repositories_with_deferred_jobs(
+        &state.db,
+    )
+    .await
+    {
+        Ok(repositories) => repositories,
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "Runner watchdog: failed to look for jobs that wait to be decided");
+            known.extend(before.into_iter().map(|(id, job)| (id, job.pause())));
+            return;
+        }
+    };
+    for repo_id in repositories {
+        let round = settle_reached_jobs(state, repo_id).await;
+        let mut failed_one = false;
+        for unsettled in round.unsettled {
+            let job_id = unsettled.job.id;
+            let earlier = before.remove(&job_id);
+            if rg_db::is_database_error(&unsettled.error) {
+                known.extend(earlier.map(|job| (job_id, job.pause())));
+                continue;
+            }
+            let now = tokio::time::Instant::now();
+            let Some(mut job) = earlier else {
+                known.insert(
+                    job_id,
+                    UnsettledFor {
+                        repo_id,
+                        counted: std::time::Duration::ZERO,
+                        found: Some(now),
+                    },
+                );
+                continue;
+            };
+            job.counted += job
+                .found
+                .map_or(std::time::Duration::ZERO, |last| now - last);
+            job.found = Some(now);
+            if job.counted >= deadline && fail_unsettled_job(state, unsettled, job.counted).await {
+                failed_one = true;
+            } else {
+                known.insert(job_id, job);
+            }
+        }
+        if round.unlisted {
+            known.extend(
+                before
+                    .extract_if(|_, job| job.repo_id == repo_id)
+                    .map(|(id, job)| (id, job.pause())),
+            );
+        }
+        if failed_one {
+            // The failure may have reached another stage, whose jobs are to be
+            // skipped, or to run after it.
+            settle_reached_jobs(state, repo_id).await;
+        }
+    }
+}
+
+/// Fail a job that could not be settled `for_long`. Whether it is over.
+async fn fail_unsettled_job(
+    state: &AppState,
+    unsettled: UnsettledJob,
+    for_long: std::time::Duration,
+) -> bool {
+    let UnsettledJob { job, error } = unsettled;
+    let job_id = job.id;
+    // The whole chain is in the server's log; it may name what is not for
+    // everybody who can read the job.
+    let log = format!(
+        "[plombir-git] This job was ended: for {} minutes the server could not decide whether it \
+         runs, or with which matrix. The last error was: {error}\n",
+        for_long.as_secs() / 60
+    );
+    let ending = state.clone();
+    let ended = state.tracked_ref_operation(async move {
+        let settled =
+            rg_db::ops::pipeline_condition_ops::settle_held_job(&ending.db, &job, "failed", &log)
+                .await?;
+        match settled {
+            Some(pipeline) => pipeline_finished(&ending, &pipeline, true).await,
+            None => pipeline_may_wait(&ending, job.stage_id).await,
+        }
+        Ok(())
+    });
+    match ended.await {
+        Ok(()) => {
+            tracing::warn!(job_id, "ended a job that could not be decided");
+            true
+        }
+        Err(error) => {
+            tracing::error!(job_id, error = %format!("{error:#}"), "a job that could not be decided could not be ended either");
+            false
+        }
+    }
+}
+
+/// Let the merge queue look at the pipeline of `stage_id`, if it is one of its
+/// own and waits for a person now. Asked after whatever may have been the last
+/// thing it had to do before that: nothing more happens to it by itself.
+async fn pipeline_may_wait(state: &AppState, stage_id: i64) {
+    use rg_db::ops::pipeline_ops;
+
+    let found = async {
+        let Some(stage) = pipeline_ops::get_stage_by_id(&state.db, stage_id).await? else {
+            return Ok(None);
+        };
+        pipeline_ops::get_pipeline(&state.db, stage.pipeline_id).await
+    };
+    match found.await {
+        Ok(Some(pipeline))
+            if pipeline_ops::is_active_pipeline_work(&pipeline.status)
+                && rg_core::ci::moves_waiting_merges(&pipeline) =>
+        {
+            state
+                .evaluate_merges_and_spawn_hooks(pipeline.repo_id, &pipeline.commit_sha, None)
+                .await;
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            stage_id,
+            error = %format!("{error:#}"),
+            "the merge queue was not told whether its pipeline waits; its next regular pass finds out"
+        ),
+    }
+}
+
+/// Expand every matrix of `repo_id` whose stage was reached, but those `round`
+/// has seen: one that could not be expanded is tried once a poll and added to
+/// the unsettled ones. Each is carried to its
 /// end, for the poll that found it may be over in the middle, with a pipeline
 /// settled and nobody told. A failure is the
 /// expansion's own to report — the placeholder fails with the reason, or the
 /// error is logged here — and never the poll's: the runner asked for work,
 /// and other jobs may still be there to give it.
-async fn expand_ready_matrices(
-    state: &AppState,
-    repo_id: i64,
-    seen: &mut std::collections::HashSet<i64>,
-) {
+async fn expand_ready_matrices(state: &AppState, repo_id: i64, round: &mut SettleRound) {
     let ready = match rg_db::ops::pipeline_matrix_ops::ready_deferred_jobs(&state.db, repo_id).await
     {
         Ok(ready) => ready,
         Err(error) => {
             tracing::error!(repo_id, error = %format!("{error:#}"), "poll_job: deferred matrices could not be listed");
+            round.unlisted = true;
             return;
         }
     };
     for placeholder in ready {
-        if !seen.insert(placeholder.id) {
+        if !round.seen.insert(placeholder.id) {
             continue;
         }
         let job_id = placeholder.id;
+        let job = placeholder.clone();
         let polled = state.clone();
         let expanded = state.tracked_ref_operation(async move {
             let settled = polled
                 .ci_engine
                 .expand_deferred_matrix(&polled.db, &placeholder)
                 .await?;
-            if let Some(pipeline) = settled {
-                pipeline_finished(&polled, &pipeline, true).await;
+            match settled {
+                Some(pipeline) => pipeline_finished(&polled, &pipeline, true).await,
+                None => pipeline_may_wait(&polled, placeholder.stage_id).await,
             }
             Ok(())
         });
@@ -1082,6 +1272,7 @@ async fn expand_ready_matrices(
                 error = %format!("{error:#}"),
                 "poll_job: a deferred matrix could not be expanded"
             );
+            round.unsettled.push(UnsettledJob { job, error });
         }
     }
 }
@@ -1089,11 +1280,7 @@ async fn expand_ready_matrices(
 /// Decide every job of `repo_id` that waits for the jobs it needs and whose
 /// stage was reached — run it or skip it. Like [`expand_ready_matrices`], a
 /// failure is the decision's own to report and never the poll's.
-async fn decide_ready_conditions(
-    state: &AppState,
-    repo_id: i64,
-    seen: &mut std::collections::HashSet<i64>,
-) {
+async fn decide_ready_conditions(state: &AppState, repo_id: i64, round: &mut SettleRound) {
     let ready = match rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(
         &state.db, repo_id,
     )
@@ -1102,22 +1289,25 @@ async fn decide_ready_conditions(
         Ok(ready) => ready,
         Err(error) => {
             tracing::error!(repo_id, error = %format!("{error:#}"), "poll_job: held jobs could not be listed");
+            round.unlisted = true;
             return;
         }
     };
     for held in ready {
-        if !seen.insert(held.id) {
+        if !round.seen.insert(held.id) {
             continue;
         }
         let job_id = held.id;
+        let job = held.clone();
         let polled = state.clone();
         let decided = state.tracked_ref_operation(async move {
             let settled = polled
                 .ci_engine
                 .decide_deferred_condition(&polled.db, &held)
                 .await?;
-            if let Some(pipeline) = settled {
-                pipeline_finished(&polled, &pipeline, true).await;
+            match settled {
+                Some(pipeline) => pipeline_finished(&polled, &pipeline, true).await,
+                None => pipeline_may_wait(&polled, held.stage_id).await,
             }
             Ok(())
         });
@@ -1127,6 +1317,7 @@ async fn decide_ready_conditions(
                 error = %format!("{error:#}"),
                 "poll_job: a held job could not be decided"
             );
+            round.unsettled.push(UnsettledJob { job, error });
         }
     }
 }
@@ -2923,15 +3114,16 @@ pub async fn download_workspace(
         let (repo_path, commit_sha) = (repo_path.clone(), commit_sha.clone());
         let limits = state.storage_limits;
         tokio::task::spawn_blocking(move || {
-            rg_core::ci::workspaces::refuse_too_large(&repo_path, &commit_sha, &limits)
+            rg_core::ci::workspaces::refuse_too_large(&repo_path, &commit_sha, &limits)?;
+            rg_git::whole_tree::WholeTree::of(&repo_path)
         })
         .await
     };
-    match measured {
-        Ok(Ok(())) => {}
+    let whole = match measured {
+        Ok(Ok(whole)) => whole,
         Ok(Err(error)) => return AppError::from(error).into_response(),
         Err(error) => return AppError::internal(format!("{error}")).into_response(),
-    }
+    };
 
     // Stream `git archive` stdout straight to the runner with an idle guard
     // instead of buffering the whole tar in memory (card_93d08fc4a67f). A large
@@ -2945,16 +3137,20 @@ pub async fn download_workspace(
     // The tree and not the commit: the job gets the files as they are committed,
     // as from a checkout. For a commit, git fills in what is marked
     // `export-subst`, and holds each such file in memory (card_74f1177fd892).
+    // What is marked `export-ignore` is in it (card_34b64025151b).
     let tree = format!("{commit_sha}^{{tree}}");
     let child = match gateway
-        .spawn_async(&["archive", "--format=tar", &tree], Some(&repo_path))
+        .spawn_async(&["archive", "--format=tar", &tree], Some(whole.path()))
         .await
     {
         Ok(child) => child,
         Err(error) => return AppError::internal(format!("{error}")).into_response(),
     };
     let stream = match crate::http_stream::split_git_child(child) {
-        Ok(stream) => stream,
+        Ok(stream) => crate::http_stream::GitChildStream {
+            whole_tree: Some(whole),
+            ..stream
+        },
         Err(error) => return AppError::internal(format!("{error}")).into_response(),
     };
     (

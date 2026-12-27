@@ -1607,6 +1607,7 @@ async fn ci_of_an_imported_fork_waits_for_an_approval_of_the_commit() {
             &pr,
             None,
             &ci,
+            None,
         )
         .await
         .expect("it runs or it waits");

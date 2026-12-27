@@ -839,7 +839,8 @@ struct StatusCheckPipelines {
     /// The latest run of the pull request itself (`refs/pull/<n>/head`).
     pull_request: Option<rg_db::entities::pipeline::Model>,
     /// The latest run on the head commit that no pull request produced — the
-    /// push of the branch, a manual run.
+    /// push of the branch, a manual run. One of the pull request's own branch goes
+    /// before those of other refs at the commit.
     branch: Option<rg_db::entities::pipeline::Model>,
 }
 
@@ -879,14 +880,23 @@ async fn status_check_pipelines(
     )
     .await
     .context("db: find the pull request's pipeline for status check")?;
-    let branch = pipeline_ops::find_latest_by_repo_and_commit(
-        db,
-        repo_id,
-        head_sha,
-        pipeline_ops::PipelineSelector::NotTriggeredBy(crate::pull_request::ci::PULL_REQUEST_EVENT),
-    )
-    .await
-    .context("db: find the branch pipeline for status check")?;
+    // The branch of a fork is another one than that of its name here.
+    let own_ref = format!("refs/heads/{}", pr.head_branch);
+    let own = pr
+        .head_repo_id
+        .is_none()
+        .then_some(pipeline_ops::PipelineSelector::OnRef(&own_ref));
+    let any =
+        pipeline_ops::PipelineSelector::NotTriggeredBy(crate::pull_request::ci::PULL_REQUEST_EVENT);
+    let mut branch = None;
+    for selector in own.into_iter().chain([any]) {
+        branch = pipeline_ops::find_latest_by_repo_and_commit(db, repo_id, head_sha, selector)
+            .await
+            .context("db: find the branch pipeline for status check")?;
+        if branch.is_some() {
+            break;
+        }
+    }
     Ok(StatusCheckPipelines {
         pull_request,
         branch,

@@ -56,6 +56,13 @@
 //!   other way round, and nobody waits in a circle for two reasons: whoever has a
 //!   repository to itself never asks for the lock of a merge, and whoever is to
 //!   have the objects alone takes them only if they are free that moment.
+//! - **A pass of a mirror goes the other way round too.** It holds the clone
+//!   ([`Subject::MirrorClone`]) to its end, and shares the lock of the repository
+//!   for each LFS object it stores and that of the objects for its refs, waiting
+//!   for both. Whoever deletes or moves the repository has it alone and asks for
+//!   the clone then. Nobody waits in a circle because nobody ever waits for a
+//!   clone: it is [`take`]n or refused, the repository is let go with the refusal,
+//!   and the pass gets it. So the lock of a clone must not be waited for.
 //!
 //! # What this rests on
 //!
@@ -122,6 +129,7 @@ pub enum Subject {
     /// The clone a mirror keeps of its upstream, by its repository: for a pass
     /// from its fetch to its end, and for whoever moves or deletes the clone,
     /// with the repository or without it ([`crate::mirror::service::take_clone`]).
+    /// Never waited for.
     MirrorClone(i64),
 }
 

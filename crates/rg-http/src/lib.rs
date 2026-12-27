@@ -710,6 +710,67 @@ impl AppState {
         }
     }
 
+    /// Attempt every auto-merge that waits, for an attempt that failed in the
+    /// server is not woken again by what it waited for.
+    ///
+    /// `refused` is what the pass before learned: a pull request that cannot be
+    /// merged as it is — a conflict, a head that moved — is left alone until its
+    /// row changes. Each attempt writes to that row, and would put the pull
+    /// request on top of every list each time.
+    pub async fn run_auto_merges(&self, refused: &mut RefusedAutoMerges) {
+        let waiting = match rg_db::ops::pull_request_ops::list_waiting_auto_merges(&self.db).await {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                tracing::error!(error = %format!("{error:#}"), "could not look for auto-merges that wait");
+                return;
+            }
+        };
+        let before = std::mem::take(refused);
+        for (pr_id, updated_at) in waiting {
+            if before.get(&pr_id) == Some(&updated_at) {
+                refused.insert(pr_id, updated_at);
+                continue;
+            }
+            let state = self.clone();
+            // A task of its own, as for the merge queues below.
+            let attempt = self.tracked_ref_operation(async move {
+                let outcome = rg_core::pull_request::try_waiting_auto_merge(
+                    &state.db_pools(),
+                    &state.repo_root,
+                    pr_id,
+                    &state.storage_limits,
+                )
+                .await?;
+                let moved = outcome.merge.and_then(|merge| merge.base_ref_update);
+                state.spawn_merge_push_hooks(None, moved.into_iter().collect());
+                Ok(())
+            });
+            let Err(error) = attempt.await else {
+                continue;
+            };
+            if rg_core::error::client_facing_message(&error).is_none() {
+                tracing::warn!(
+                    pr_id,
+                    error = %format!("{error:#}"),
+                    "an auto-merge failed; the next regular pass tries it again"
+                );
+                continue;
+            }
+            tracing::info!(pr_id, reason = %format!("{error:#}"), "an auto-merge was refused");
+            match rg_db::ops::pull_request_ops::find_by_id(&self.db, pr_id).await {
+                Ok(Some(pr)) => {
+                    refused.insert(pr_id, pr.updated_at);
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    pr_id,
+                    error = %format!("{error:#}"),
+                    "could not read a pull request whose auto-merge was refused"
+                ),
+            }
+        }
+    }
+
     /// Evaluate the merges a commit that just became a head unblocks, and run
     /// the hooks for whatever branches they moved.
     ///
@@ -1596,14 +1657,19 @@ const FIRST_PULL_REQUEST_PASS: std::time::Duration = std::time::Duration::from_s
 /// Repositories read from the database at a time.
 const PULL_REQUEST_PASS_PAGE: u64 = 200;
 
+/// Pull requests whose auto-merge was refused, by their id, with the
+/// `updated_at` they had then.
+pub type RefusedAutoMerges = std::collections::HashMap<i64, chrono::DateTime<chrono::Utc>>;
+
 /// Finish what a pull request's own operations could not: every few minutes the
-/// interrupted merges and the merge queues, and once a day the commits that are
+/// interrupted merges, the auto-merges and the merge queues, and once a day the commits that are
 /// on no ref of their pull request and the heads that lag behind their branch.
 async fn run_pull_request_upkeep(
     state: AppState,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut next_pass = tokio::time::Instant::now() + FIRST_PULL_REQUEST_PASS;
+    let mut refused_auto_merges = RefusedAutoMerges::new();
     loop {
         match rg_core::pull_request::settle_stale_merges(
             &state.db_pools(),
@@ -1618,6 +1684,10 @@ async fn run_pull_request_upkeep(
             }
         }
         tokio::select! {
+            _ = state.run_auto_merges(&mut refused_auto_merges) => {}
+            _ = shutdown_rx.changed() => return,
+        }
+        tokio::select! {
             _ = state.run_merge_queues() => {}
             _ = shutdown_rx.changed() => return,
         }
@@ -1626,6 +1696,9 @@ async fn run_pull_request_upkeep(
                 _ = keep_pull_request_commits(&state) => {}
                 _ = shutdown_rx.changed() => return,
             }
+            // What refused a merge may have been elsewhere: a protected branch,
+            // or the rights of whoever asked for it.
+            refused_auto_merges.clear();
             next_pass = tokio::time::Instant::now() + PULL_REQUEST_PASS_INTERVAL;
         }
         tokio::select! {
@@ -1818,6 +1891,7 @@ async fn run_runner_watchdog(state: AppState, mut shutdown_rx: tokio::sync::watc
         _ = shutdown_rx.changed() => return,
     }
 
+    let mut unsettled = api::runners::UnsettledJobs::new();
     loop {
         // Check every 60 seconds
         tokio::select! {
@@ -1836,6 +1910,15 @@ async fn run_runner_watchdog(state: AppState, mut shutdown_rx: tokio::sync::watc
         // failed it instead, and the run ends now, its token with it
         // (card_4e61d764c20c).
         crate::api::runners::settle_lost_agent_runs(&state).await;
+
+        // 2c. Jobs the server itself is to run or skip, which only the polls and
+        // finishes of external runners did.
+        api::runners::settle_jobs_without_a_poll(
+            &state,
+            &mut unsettled,
+            api::runners::UNSETTLED_JOB_DEADLINE,
+        )
+        .await;
 
         // 3. Restart the pipelines whose embedded runner died in this process.
         //

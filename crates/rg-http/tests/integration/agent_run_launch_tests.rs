@@ -6016,6 +6016,7 @@ async fn the_whole_cycle_from_assignment_to_a_persons_merge() {
             &pull_request,
             None,
             &f.state.pipeline_ci(),
+            None,
         )
         .await
         .expect("the gate answers")

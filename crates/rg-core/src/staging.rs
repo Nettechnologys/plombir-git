@@ -103,6 +103,9 @@ pub enum StagingArea {
     /// for them to be on the disk of the repositories and not in a `/tmp` that
     /// may be memory.
     ArchiveLists,
+    /// The git directories with only the branches and tags of a repository, in which
+    /// `git archive` fills in the files that ask for it. Each one is a directory.
+    ArchiveRefs,
 }
 
 impl StagingArea {
@@ -116,6 +119,7 @@ impl StagingArea {
         StagingArea::GitRequests,
         StagingArea::Attachments,
         StagingArea::ArchiveLists,
+        StagingArea::ArchiveRefs,
     ];
 
     /// The directory name under `<repo_root>/.tmp/`.
@@ -126,7 +130,13 @@ impl StagingArea {
             StagingArea::GitRequests => "git-requests",
             StagingArea::Attachments => "attachments",
             StagingArea::ArchiveLists => "archive-lists",
+            StagingArea::ArchiveRefs => "archive-refs",
         }
+    }
+
+    /// Whether what is staged here is a directory and not a file.
+    const fn holds_trees(self) -> bool {
+        matches!(self, StagingArea::ArchiveRefs)
     }
 
     /// Where this area lives under `repo_root`.
@@ -201,6 +211,26 @@ pub fn audit_archive_spool_name(archive_id: uuid::Uuid) -> String {
 /// the finished one, `<key>.tar`.
 pub fn action_archive_spool_name(key: &str, pack_id: uuid::Uuid) -> String {
     format!("{key}.{}.partial", pack_id.simple())
+}
+
+/// The archive of an artifact in the directory of its job
+/// ([`crate::artifact::staging_directory`]), until the job publishes it. The runner
+/// inside the server adds the `artifact`'s name.
+pub fn artifact_archive_spool_name(id: uuid::Uuid, artifact: Option<&str>) -> String {
+    match artifact {
+        Some(artifact) => format!("{id}.{artifact}.tar"),
+        None => format!("{id}.tar"),
+    }
+}
+
+/// Whether `name` is one of [`artifact_archive_spool_name`].
+///
+/// Not a [`SiblingSpool`] either: a row of an old version can name a file there, so
+/// `artifact::discard_unpublished_archives` asks the database first.
+pub(crate) fn is_artifact_archive_spool(name: &str) -> bool {
+    name.strip_suffix(".tar")
+        .map(|rest| rest.split_once('.').map_or(rest, |(id, _)| id))
+        .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
 }
 
 /// Whether `name` is a copy that v0.4.6 and older made of an attachment's file
@@ -573,13 +603,13 @@ impl SweepReport {
 /// undeletable entry is counted and logged rather than allowed to hold up
 /// startup. Serving with an unswept spool is strictly better than not serving.
 ///
-/// Only regular files are touched. A symlink is never followed and never
+/// Only regular files are touched, and directories in the areas that stage them. A symlink is never followed and never
 /// removed — nothing in these directories creates one, so its presence means
 /// something the sweep does not understand put it there.
 pub async fn sweep_stale_spools(repo_root: &Path, older_than: Duration) -> SweepReport {
     let mut report = SweepReport::default();
     for area in StagingArea::ALL {
-        report.merge(sweep_one_area(&area.path_in(repo_root), older_than).await);
+        report.merge(sweep_one_area(*area, repo_root, older_than).await);
     }
     report.merge(sweep_stale_sibling_spools(repo_root, older_than).await);
     report
@@ -706,8 +736,9 @@ async fn is_skipped_directory(path: &Path) -> bool {
     name.ends_with(".git") && tokio::fs::symlink_metadata(path.join("HEAD")).await.is_ok()
 }
 
-async fn sweep_one_area(directory: &Path, older_than: Duration) -> SweepReport {
+async fn sweep_one_area(area: StagingArea, repo_root: &Path, older_than: Duration) -> SweepReport {
     let mut report = SweepReport::default();
+    let directory = &area.path_in(repo_root);
 
     let mut entries = match tokio::fs::read_dir(directory).await {
         Ok(entries) => entries,
@@ -749,11 +780,11 @@ async fn sweep_one_area(directory: &Path, older_than: Duration) -> SweepReport {
                 continue;
             }
         };
-        if !metadata.is_file() {
-            continue;
+        if metadata.is_dir() && area.holds_trees() {
+            retire_tree_if_stale(&path, &metadata, older_than, &mut report).await;
+        } else if metadata.is_file() {
+            retire_if_stale(&path, &metadata, older_than, &mut report).await;
         }
-
-        retire_if_stale(&path, &metadata, older_than, &mut report).await;
     }
 
     report
@@ -1045,6 +1076,43 @@ mod tests {
                 directory.display()
             );
         }
+    }
+
+    /// An area whose spools are directories loses the stale ones whole, and only that
+    /// area does: in the others nothing makes a directory.
+    #[tokio::test]
+    async fn a_stale_directory_goes_from_the_area_that_stages_directories() {
+        let root = tempfile::tempdir().expect("repo root");
+        let refs = root.path().join("repository/info");
+        std::fs::create_dir_all(&refs).expect("a directory of a repository");
+        std::fs::write(refs.join("attributes"), b"kept").expect("a file of a repository");
+        for area in StagingArea::ALL {
+            let directory = area.path_in(root.path());
+            for name in ["abandoned", "in-flight"] {
+                let staged = directory.join(name);
+                std::fs::create_dir_all(staged.join("refs")).expect("a staged directory");
+                std::fs::write(staged.join("packed-refs"), b"").expect("a file in it");
+                std::os::unix::fs::symlink(&refs, staged.join("info")).expect("a link in it");
+            }
+            age_directory(
+                &directory.join("abandoned"),
+                STALE_SPOOL_AGE + Duration::from_secs(60),
+            );
+        }
+
+        let report = sweep_stale_spools(root.path(), STALE_SPOOL_AGE).await;
+
+        assert_eq!((report.removed, report.retained, report.failed), (1, 1, 0));
+        for area in StagingArea::ALL {
+            let directory = area.path_in(root.path());
+            assert_eq!(
+                directory.join("abandoned").exists(),
+                *area != StagingArea::ArchiveRefs,
+                "{area:?}"
+            );
+            assert!(directory.join("in-flight").exists(), "{area:?}");
+        }
+        assert!(refs.join("attributes").exists(), "the link was followed");
     }
 
     /// A first boot, and every boot on an instance that has never used one of

@@ -577,6 +577,21 @@ pub fn check_url_static(raw: &str) -> Result<()> {
 /// explicitly configured identity and `IdentitiesOnly=yes` contract.
 pub const ALLOWED_GIT_URL_SCHEMES: &[&str] = &["https", "http", "git"];
 
+/// Refuse a git address with a line break, a tab or another control character.
+///
+/// The URL parser takes some of them out without a word, so what it approves is
+/// not what git and the database are given. Ask before parsing an address that
+/// is passed on as it was typed.
+pub(crate) fn refuse_control_characters(address: &str) -> Result<()> {
+    if address.trim().contains(char::is_control) {
+        return Err(crate::error::invalid_request(
+            "the git address contains a control character, such as a line break or a tab; enter \
+             it as one line",
+        ));
+    }
+    Ok(())
+}
+
 /// Split a git remote into `(scheme, host)`.
 ///
 /// Handles both the allowed URL forms (`https://`, `http://`, `git://`) and SSH
@@ -588,6 +603,7 @@ fn split_git_remote(raw: &str) -> Result<(String, String)> {
     if raw.is_empty() {
         return Err(crate::error::invalid_request("git remote URL is empty"));
     }
+    refuse_control_characters(raw)?;
     // Standard URL form. scp-like shorthand fails to parse as a URL (the `@` in
     // the authority is not a valid scheme char) and falls through below.
     if let Ok(url) = reqwest::Url::parse(raw) {
@@ -674,6 +690,7 @@ async fn resolve_git_http_remote(
     raw: &str,
     is_forbidden: Option<fn(IpAddr) -> bool>,
 ) -> Result<GuardedGitRemote> {
+    refuse_control_characters(raw)?;
     let trimmed = raw.trim();
     let url = reqwest::Url::parse(trimmed)
         .map_err(|error| crate::error::invalid_request(format!("invalid git remote: {error}")))?;
@@ -1326,6 +1343,42 @@ mod tests {
         ] {
             assert!(check_git_url_static(s).is_ok(), "{s} should be allowed");
         }
+    }
+
+    /// The parser takes line breaks and tabs out of an address and says nothing,
+    /// so the address it approves is not the one git is given.
+    #[tokio::test]
+    async fn a_git_address_with_a_control_character_is_refused() {
+        let trusted =
+            crate::import::trust::TrustedImportOrigins::parse(&["https://127.0.0.1".to_string()])
+                .unwrap();
+        for control in ['\r', '\n', '\t', '\0', '\u{1b}', '\u{7f}'] {
+            let address = |host: &str| format!("https://{host}/owner/re{control}po.git");
+            let public = address("1.1.1.1");
+            let private = address("127.0.0.1");
+            for (door, refused) in [
+                ("static", check_git_url_static(&public)),
+                ("guarded", guard_git_url(&public).await.map(drop)),
+                ("trusted static", trusted.check_url_static(&private)),
+                ("trusted", trusted.git_destination(&private).await.map(drop)),
+            ] {
+                let error = refused.expect_err(&format!("{door}: {control:?} was let through"));
+                assert!(
+                    error.is::<crate::error::InvalidRequest>(),
+                    "{door}: {error:#}"
+                );
+                let shown = format!("{error:#}");
+                assert!(shown.contains("control character"), "{door}: {shown}");
+                assert!(!shown.contains(control), "{door}: {shown:?}");
+            }
+        }
+
+        // What surrounds an address pasted with its line break is cut off by
+        // everybody who reads it.
+        let pasted = " https://1.1.1.1/owner/repo.git\r\n";
+        check_git_url_static(pasted).unwrap();
+        let remote = guard_git_url(pasted).await.unwrap();
+        assert_eq!(remote.url(), "https://1.1.1.1/owner/repo.git");
     }
 
     #[test]

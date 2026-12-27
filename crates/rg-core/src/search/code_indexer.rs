@@ -1037,7 +1037,9 @@ impl CodeIndexer {
                     return Ok(false);
                 }
                 delete_rows(&transaction, key, &ids).await?;
-                insert_entries(&transaction, key, &entries).await?;
+                let left_out = insert_entries(&transaction, key, &entries).await?;
+                let files = files.saturating_sub(left_out.files).max(0);
+                let bytes = bytes.saturating_sub(left_out.bytes).max(0);
                 let backend = transaction.get_database_backend();
                 transaction
                     .execute(Statement::from_sql_and_values(
@@ -1101,18 +1103,23 @@ impl CodeIndexer {
         }
         after_write(BuildPoint::Allocated).await?;
 
+        let mut left_out = LeftOut::default();
         for (index, chunk) in build_chunks(entries).enumerate() {
-            if !self.write_chunk(repo_id, key, chunk).await? {
+            let Some(of_chunk) = self.write_chunk(repo_id, key, chunk).await? else {
                 return Ok(BuildOutcome::Superseded);
-            }
+            };
+            left_out.add(of_chunk);
             after_write(BuildPoint::ChunkCommitted(index)).await?;
         }
 
-        let files = i64::try_from(entries.len()).unwrap_or(i64::MAX);
+        let files = i64::try_from(entries.len())
+            .unwrap_or(i64::MAX)
+            .saturating_sub(left_out.files);
         let bytes = entries
             .iter()
             .map(|entry| i64::try_from(entry.content.len()).unwrap_or(i64::MAX))
-            .fold(0i64, i64::saturating_add);
+            .fold(0i64, i64::saturating_add)
+            .saturating_sub(left_out.bytes);
         let Some(retired) = self
             .publish_generation(repo_id, key, tree, files, bytes)
             .await?
@@ -1283,8 +1290,14 @@ impl CodeIndexer {
         }
     }
 
-    /// Write one chunk of a new generation. `false`: a newer rebuild took over.
-    async fn write_chunk(&self, repo_id: i64, key: i64, chunk: &[IndexEntry]) -> Result<bool> {
+    /// Write one chunk of a new generation, and answer what the index could not
+    /// take of it. `None`: a newer rebuild took over.
+    async fn write_chunk(
+        &self,
+        repo_id: i64,
+        key: i64,
+        chunk: &[IndexEntry],
+    ) -> Result<Option<LeftOut>> {
         let mut budget = rg_db::contention::ContentionBudget::for_bulk_write();
         loop {
             let attempt = budget.begin_attempt();
@@ -1296,10 +1309,9 @@ impl CodeIndexer {
                     .await?;
                 let state = read_state(&transaction, repo_id, true).await?;
                 if state.building_key != Some(key) {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                insert_entries(&transaction, key, chunk).await?;
-                Ok(true)
+                insert_entries(&transaction, key, chunk).await.map(Some)
             }
             .await;
             if let Some(owned) = self
@@ -1643,46 +1655,123 @@ async fn delete_rows(transaction: &DatabaseTransaction, key: i64, ids: &[i64]) -
     Ok(())
 }
 
-/// Insert entries under `key` with parameterized multi-row INSERTs.
-/// `rg_db::prepare_sql` converts portable bind markers to PostgreSQL's
-/// numbered form before execution.
+/// The files one write left out of the index, because the database cannot index
+/// them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct LeftOut {
+    files: i64,
+    bytes: i64,
+}
+
+impl LeftOut {
+    fn add(&mut self, other: Self) {
+        self.files = self.files.saturating_add(other.files);
+        self.bytes = self.bytes.saturating_add(other.bytes);
+    }
+}
+
+/// Insert entries under `key`.
+///
+/// PostgreSQL keeps the words of a row in a `tsvector` of at most 1 MiB, which
+/// a file within [`MAX_INDEXED_FILE_BYTES`] can exceed when it has very many
+/// different words. Such a file is left out like one that is too large, and
+/// answered, so that the counts of the snapshot do not claim it. Each batch is
+/// written behind a savepoint there: the refusal of one row would otherwise end
+/// the transaction, and the index of the whole repository with it.
 async fn insert_entries(
     transaction: &DatabaseTransaction,
     key: i64,
     entries: &[IndexEntry],
-) -> Result<()> {
-    let backend = transaction.get_database_backend();
-    for (batch_index, chunk) in entries.chunks(INSERT_BATCH_ROWS).enumerate() {
-        let mut placeholders = String::new();
-        let mut params: Vec<Value> = Vec::with_capacity(chunk.len() * 5);
-        for (i, entry) in chunk.iter().enumerate() {
-            if i > 0 {
-                placeholders.push_str(", ");
-            }
-            placeholders.push_str("(?, ?, ?, ?, ?)");
-            params.push(Value::from(key));
-            params.push(Value::from(entry.file_path.clone()));
-            params.push(Value::from(entry.file_name.clone()));
-            params.push(Value::from(entry.content.clone()));
-            params.push(Value::from(entry.language.clone()));
+) -> Result<LeftOut> {
+    let mut left_out = LeftOut::default();
+    for batch in entries.chunks(INSERT_BATCH_ROWS) {
+        if transaction.get_database_backend() != DatabaseBackend::Postgres {
+            insert_batch(transaction, key, batch).await?;
+            continue;
         }
-        let sql = rg_db::prepare_sql(
-            backend,
-            &format!(
-                "INSERT INTO code_fts(repo_id, file_path, file_name, content, language) VALUES {}",
-                placeholders
-            ),
-        );
-        transaction
-            .execute(Statement::from_sql_and_values(backend, &sql, params))
-            .await
-            .with_context(|| {
-                format!(
-                    "insert code index batch {} under key {key}",
-                    batch_index + 1
-                )
-            })?;
+        if insert_batch_that_fits(transaction, key, batch).await? {
+            continue;
+        }
+        for entry in batch.chunks(1) {
+            // A batch of one has just been refused.
+            if batch.len() > 1 && insert_batch_that_fits(transaction, key, entry).await? {
+                continue;
+            }
+            for entry in entry {
+                tracing::info!(
+                    key,
+                    file_path = %entry.file_path,
+                    "a file has too many different words for the code index; it is left out"
+                );
+                left_out.add(LeftOut {
+                    files: 1,
+                    bytes: i64::try_from(entry.content.len()).unwrap_or(i64::MAX),
+                });
+            }
+        }
     }
+    Ok(left_out)
+}
+
+/// [`insert_batch`] behind a savepoint. `false`: a row of it is past what the
+/// database can index, and none was written.
+async fn insert_batch_that_fits(
+    transaction: &DatabaseTransaction,
+    key: i64,
+    batch: &[IndexEntry],
+) -> Result<bool> {
+    let savepoint = transaction
+        .begin()
+        .await
+        .context("begin a savepoint for code index rows")?;
+    match insert_batch(&savepoint, key, batch).await {
+        Ok(()) => {
+            savepoint
+                .commit()
+                .await
+                .context("release the savepoint of code index rows")?;
+            Ok(true)
+        }
+        Err(error) if rg_db::is_program_limit_exceeded(&error) => {
+            savepoint
+                .rollback()
+                .await
+                .context("roll back code index rows the database cannot index")?;
+            Ok(false)
+        }
+        // The caller rolls the whole transaction back.
+        Err(error) => Err(error),
+    }
+}
+
+/// One parameterized multi-row INSERT. `rg_db::prepare_sql` converts portable
+/// bind markers to PostgreSQL's numbered form before execution.
+async fn insert_batch(
+    connection: &impl ConnectionTrait,
+    key: i64,
+    batch: &[IndexEntry],
+) -> Result<()> {
+    let backend = connection.get_database_backend();
+    let mut params: Vec<Value> = Vec::with_capacity(batch.len() * 5);
+    for entry in batch {
+        params.push(Value::from(key));
+        params.push(Value::from(entry.file_path.clone()));
+        params.push(Value::from(entry.file_name.clone()));
+        params.push(Value::from(entry.content.clone()));
+        params.push(Value::from(entry.language.clone()));
+    }
+    let placeholders = vec!["(?, ?, ?, ?, ?)"; batch.len()].join(", ");
+    let sql = rg_db::prepare_sql(
+        backend,
+        &format!(
+            "INSERT INTO code_fts(repo_id, file_path, file_name, content, language) \
+             VALUES {placeholders}"
+        ),
+    );
+    connection
+        .execute(Statement::from_sql_and_values(backend, &sql, params))
+        .await
+        .with_context(|| format!("insert code index rows under key {key}"))?;
     Ok(())
 }
 
@@ -2480,6 +2569,67 @@ mod tests {
             second_paths,
             "rows of failed, superseded or retired generations survived: {stored:?}"
         );
+    }
+
+    /// A source file within [`MAX_INDEXED_FILE_BYTES`] in which every word is
+    /// another one: PostgreSQL cannot keep the words of it in one `tsvector`.
+    fn a_file_of_different_words(first: &str) -> String {
+        let mut text = format!("{first}\n");
+        for word in 0..130_000 {
+            text.push_str(&format!("w{word:06}\n"));
+        }
+        assert!(text.len() as u64 <= MAX_INDEXED_FILE_BYTES);
+        text
+    }
+
+    /// card_f41ea524c860: a file the database cannot index costs that file, in a
+    /// first index and in the refresh of a push, and never the files beside it.
+    async fn exercise_a_file_of_too_many_words(db: &DatabaseConnection, repo_id: i64) {
+        let indexer = CodeIndexer::new(db.clone());
+        let left_out = i64::from(db.get_database_backend() == DatabaseBackend::Postgres);
+        let (_dir, worktree) = committed_repository(&[
+            ("a.rs", b"fn zzbefore() {}\n"),
+            ("m.rs", a_file_of_different_words("zzmany").as_bytes()),
+            ("z.rs", b"fn zzafter() {}\n"),
+        ]);
+        let found = |query: &'static str| search_paths(&indexer, query, Some(repo_id));
+
+        let files = indexer
+            .index_repository(repo_id, &worktree, "HEAD")
+            .await
+            .expect("index a repository with a file of very many words");
+        assert_eq!(files as i64, 3 - left_out);
+        assert_eq!(found("zzbefore").await, ["a.rs"]);
+        assert_eq!(found("zzafter").await, ["z.rs"]);
+        assert_eq!(found("zzmany").await.len() as i64, 1 - left_out);
+
+        let more = a_file_of_different_words("zzmore");
+        std::fs::write(worktree.join("more.rs"), &more).expect("add another such file");
+        std::fs::write(worktree.join("z.rs"), b"fn zzpushed() {}\n").expect("change one beside");
+        commit_all(&worktree, "more words");
+        let files = indexer
+            .refresh_repository(repo_id, &worktree, "HEAD")
+            .await
+            .expect("refresh with another file of very many words")
+            .expect("the repository is indexed");
+        assert_eq!(files as i64, 4 - 2 * left_out);
+        assert_eq!(found("zzpushed").await, ["z.rs"]);
+        assert!(found("zzafter").await.is_empty());
+        assert_eq!(found("zzmore").await.len() as i64, 1 - left_out);
+        let published = state(&indexer, repo_id).await;
+        assert_eq!(
+            published.indexed_files,
+            indexer.indexed_file_count(repo_id).await.unwrap(),
+            "the snapshot counts what it holds"
+        );
+        let stored = stored_rows(db, repo_id).await;
+        assert_eq!(stored.len() as i64, published.indexed_files);
+        if left_out == 1 {
+            assert_eq!(
+                published.indexed_bytes,
+                (b"fn zzbefore() {}\n".len() + b"fn zzpushed() {}\n".len()) as i64
+            );
+        }
     }
 
     async fn exercise_deleted_repository_rejects_refresh(indexer: &CodeIndexer, repo_id: i64) {
@@ -3519,6 +3669,7 @@ mod tests {
         .await;
 
         exercise_generation_rebuild(&db, TEST_REPO_ID).await;
+        exercise_a_file_of_too_many_words(&db, TEST_REPO_ID).await;
         exercise_deleted_repository_rejects_refresh(&CodeIndexer::new(db.clone()), TEST_REPO_ID)
             .await;
     }
@@ -3542,6 +3693,7 @@ mod tests {
         let repo_id = seed_repository(&db, None, None, &suffix[..12]).await;
 
         exercise_generation_rebuild(&db, repo_id).await;
+        exercise_a_file_of_too_many_words(&db, repo_id).await;
         exercise_deleted_repository_rejects_refresh(&CodeIndexer::new(db), repo_id).await;
     }
 

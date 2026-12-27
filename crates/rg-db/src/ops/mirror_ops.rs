@@ -389,12 +389,10 @@ fn due_sync() -> Select<MirrorEntity> {
 /// How long a mirror sync lease may go unreleased before another pass is
 /// allowed to take the mirror over.
 ///
-/// A pass that is still cloning has not abandoned anything, so this is not a
-/// deadline for the clone — it is the point past which a *dead* holder must stop
-/// blocking the mirror, and above all must stop making the repository it belongs
-/// to impossible to delete. Generous enough that a large upstream on a slow
-/// remote is never timed out, short enough that a crashed process is not a
-/// permanent obstruction. Deliberately the same horizon as
+/// A pass that goes on renews its lease ([`renew_sync_lease`]), however long it
+/// takes, so this is not a deadline for the clone — it is the point past which a
+/// *dead* holder must stop blocking the mirror, and above all must stop making the
+/// repository it belongs to impossible to delete. Deliberately the same horizon as
 /// [`crate::ops::repo_ops::TRANSFER_LEASE_STALE_AFTER`]: both cover one
 /// long-running byte move made by a process that can die without releasing.
 pub const SYNC_LEASE_STALE_AFTER: chrono::Duration = chrono::Duration::hours(6);
@@ -554,6 +552,19 @@ pub async fn bid_for_sync_lease(
             .context("db: roll back a refused mirror sync lease bid")?,
     }
     Ok(outcome)
+}
+
+/// Say that the pass which holds the lease as `token` goes on. `false` when it has
+/// lost it.
+pub async fn renew_sync_lease(db: &DatabaseConnection, repo_id: i64, token: &str) -> Result<bool> {
+    let renewed = mirror_sync_lease::Entity::update_many()
+        .col_expr(mirror_sync_lease::Column::Since, Expr::value(Utc::now()))
+        .filter(mirror_sync_lease::Column::RepoId.eq(repo_id))
+        .filter(mirror_sync_lease::Column::Token.eq(token))
+        .exec(db)
+        .await
+        .context("db: renew mirror sync lease")?;
+    Ok(renewed.rows_affected > 0)
 }
 
 /// Release a sync lease. Returns whether this token still held it — `false`

@@ -24,6 +24,7 @@
 use crate::budget::Budget;
 use anyhow::{Context, Result};
 use rg_process::ci_steps::{is_a_mark, named};
+use rg_process::step_text::{given_in, GIVEN};
 use rg_process::step_text::{EnvReads, TextPiece};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1822,7 +1823,9 @@ fn expressions_without_a_value(workflow: &GiteaWorkflow) -> Vec<String> {
             }
             if let Some(run) = &step.run {
                 let shell = step.shell.as_deref().or(default_shell.as_deref());
-                if let Err(reason) = script_for(&env.parts(run, Some(&step.env), true), shell) {
+                if let Err(reason) =
+                    script_for(&env.parts(run, Some(&step.env), true), &step.env, shell)
+                {
                     problems.insert(format!("{site} run {reason}"));
                 }
             }
@@ -2972,7 +2975,8 @@ impl GiteaWorkflow {
     /// message names `\+` / `\[` as the spelling that keeps working.
     ///
     /// The fifth is size: a pattern longer than [`MAX_FILTER_PATTERN_BYTES`]
-    /// is refused before it reaches the matcher, whose cost grows with it.
+    /// is refused before it reaches the matcher, whose cost grows with it. So is a
+    /// list of more than [`MAX_FILTER_PATTERNS`].
     ///
     /// Naming them here is the answer [`Self::unsupported_event_filter_keys`]
     /// already gives an unknown key. The alternative is what this tree did
@@ -2997,6 +3001,14 @@ impl GiteaWorkflow {
                 ("paths-ignore", filter.paths_ignore.as_ref(), None),
             ] {
                 let Some(patterns) = patterns else { continue };
+                if patterns.len() > MAX_FILTER_PATTERNS {
+                    defects.push(format!(
+                        "{trigger_name}.{key}: {} patterns are more than the \
+                         {MAX_FILTER_PATTERNS} a filter may have",
+                        patterns.len()
+                    ));
+                    continue;
+                }
                 for pattern in patterns {
                     if pattern.len() > MAX_FILTER_PATTERN_BYTES {
                         defects.push(format!(
@@ -3955,7 +3967,11 @@ impl GiteaWorkflow {
             // a pre-steps runner is told it cannot run — reads every condition
             // as if the steps before it succeeded. The steps themselves carry
             // their `if:` to the runner, which reads it between steps.
+            // One that asks for the matrix is another in each variant.
             let statically_runs = step.condition.as_deref().is_none_or(|condition| {
+                if step.uses.is_none() && reads_the_matrix(condition) {
+                    return true;
+                }
                 let variables = names_in_condition(condition)
                     .into_iter()
                     .filter_map(|name| {
@@ -4157,8 +4173,17 @@ impl GiteaWorkflow {
                 // script the shell reads the values in.
                 let shell = step.shell.clone().or_else(|| default_shell.clone());
                 let parts = env.parts(run_cmd, Some(&step.env), true);
-                let run =
-                    script_for(&parts, shell.as_deref()).unwrap_or_else(|_| references(&parts));
+                let run = script_for(&parts, &step.env, shell.as_deref())
+                    .unwrap_or_else(|_| references(&parts));
+                let mut covered = BTreeSet::new();
+                if reads_variables(shell.as_deref()) {
+                    let parts = env.parts_to_read_again(run_cmd, Some(&step.env), true);
+                    covered_variables(&parts, &step.env, &mut covered);
+                }
+                let mut resolved_step_env = resolved_step_env;
+                for name in covered {
+                    resolved_step_env.insert(given_in(&name), format!("${{{name}}}"));
+                }
                 let directory = step
                     .working_directory
                     .as_deref()
@@ -4357,8 +4382,9 @@ fn step_command(
     let mut prologue = String::new();
     // Sorted, so the same workflow always renders the same script text —
     // `HashMap` order would otherwise churn the stored script between runs.
+    // What the step covers is read before it is covered.
     let mut names = env.keys().collect::<Vec<_>>();
-    names.sort();
+    names.sort_by_key(|name| (!name.starts_with(GIVEN), *name));
     for name in names {
         prologue.push_str(&format!(
             "export {}={}\n",
@@ -5078,6 +5104,9 @@ fn negated_pattern(pattern: &str) -> Option<&str> {
 /// with a `**` in it is still well under a hundred.
 const MAX_FILTER_PATTERN_BYTES: usize = 256;
 
+/// The most patterns one such list may have: the other factor its author chooses.
+const MAX_FILTER_PATTERNS: usize = 200;
+
 /// Does the pattern end in a backslash with nothing left to escape?
 ///
 /// Counted as a run, not as one byte: `a\\` ends in an escaped backslash and is
@@ -5174,6 +5203,9 @@ enum ChangedPathsRange<'a> {
     /// single-commit push and an under-approximation for a fast-forward of
     /// several commits — the honest limit of what the caller handed over.
     PreviousRevision(Option<&'a str>),
+    /// A ref that did not exist before: its contribution since it left the default
+    /// branch, however many commits that is.
+    NewRef { default_branch: &'a str },
     /// A pull request is the head's contribution since it diverged from the
     /// target branch, not merely the head commit's own diff.
     PullRequest { base_branch: &'a str },
@@ -5198,6 +5230,11 @@ impl<'a> ChangedPaths<'a> {
     ) -> Self {
         let range = if event == PULL_REQUEST_TRIGGER {
             ChangedPathsRange::PullRequest { base_branch }
+        } else if previous_sha.is_some_and(|sha| sha.chars().all(|c| c == '0')) {
+            // The zero sha is how the git protocol spells "this ref did not exist".
+            ChangedPathsRange::NewRef {
+                default_branch: base_branch,
+            }
         } else {
             ChangedPathsRange::PreviousRevision(previous_sha)
         };
@@ -5231,6 +5268,27 @@ impl<'a> ChangedPaths<'a> {
     }
 }
 
+/// Where `commit` left the default branch. `None` when that branch is not there, has
+/// nothing in common with it, or has the commit itself, which is so when the default
+/// branch is what was created.
+fn fork_point(
+    repo: &gix::Repository,
+    default_branch: &str,
+    commit: gix::ObjectId,
+) -> Result<Option<gix::ObjectId>> {
+    let default_ref = format!("refs/heads/{default_branch}");
+    let Some(mut default) = repo.try_find_reference(&default_ref)? else {
+        return Ok(None);
+    };
+    let default = default.peel_to_id()?.detach();
+    let base = repo
+        .merge_base(default, commit)
+        .with_context(|| format!("failed to compare {default_ref} with {commit}"))?;
+    Ok(base
+        .map(|base| base.detach())
+        .filter(|base| *base != commit))
+}
+
 fn changed_paths_between(source: &ChangedPathsSource<'_>) -> Result<Vec<String>> {
     use gix::bstr::ByteSlice;
 
@@ -5243,24 +5301,26 @@ fn changed_paths_between(source: &ChangedPathsSource<'_>) -> Result<Vec<String>>
         .with_context(|| format!("{} is not a commit", source.commit_sha))?;
     let new_tree = commit.tree()?;
 
+    let tree_of_parent = || {
+        commit
+            .parent_ids()
+            .next()
+            .and_then(|id| id.object().ok()?.peel_to_commit().ok()?.tree().ok())
+    };
     let previous = match source.range {
-        ChangedPathsRange::PreviousRevision(previous_sha) => {
-            // The zero sha is how the git protocol spells "this ref did not exist", so
-            // it is a branch being created rather than a revision to diff against.
-            previous_sha
-                .filter(|sha| !sha.chars().all(|c| c == '0'))
-                .map(|sha| {
-                    repo.rev_parse_single(sha)
-                        .with_context(|| format!("previous commit not found: {sha}"))
-                        .and_then(|id| Ok(id.object()?.peel_to_commit()?.tree()?))
-                })
-                .transpose()?
-                .or_else(|| {
-                    commit
-                        .parent_ids()
-                        .next()
-                        .and_then(|id| id.object().ok()?.peel_to_commit().ok()?.tree().ok())
-                })
+        ChangedPathsRange::PreviousRevision(previous_sha) => previous_sha
+            .map(|sha| {
+                repo.rev_parse_single(sha)
+                    .with_context(|| format!("previous commit not found: {sha}"))
+                    .and_then(|id| Ok(id.object()?.peel_to_commit()?.tree()?))
+            })
+            .transpose()?
+            .or_else(tree_of_parent),
+        ChangedPathsRange::NewRef { default_branch } => {
+            match fork_point(repo, default_branch, commit.id)? {
+                Some(base) => Some(repo.find_commit(base)?.tree()?),
+                None => tree_of_parent(),
+            }
         }
         ChangedPathsRange::PullRequest { base_branch } => {
             let base_ref = format!("refs/heads/{base_branch}");
@@ -5569,6 +5629,29 @@ fn answered_for_each_variant(step: &GiteaStep) -> bool {
         .is_some_and(|uses| is_cache(uses) || uses.starts_with("actions/upload-artifact@"))
 }
 
+/// The `if:` of a step with every `matrix.<name>` in it written as the value
+/// `variant` has, of the type it has. One the variant does not have is empty.
+pub(crate) fn matrix_in_condition(condition: &str, variant: &crate::MatrixVariant) -> String {
+    let literal = |name: &str| {
+        let coordinates = &variant.coordinates;
+        let found = coordinates.get_key_value(name).or_else(|| {
+            coordinates
+                .iter()
+                .find(|(key, _)| crate::condition::same_name(key, name))
+        });
+        let Some((key, value)) = found else {
+            return Ok(condition_literal(""));
+        };
+        Ok(match variant.types.get(key) {
+            // Both are spelled there as the matrix has them, and are no text.
+            Some(&("boolean" | "number")) => value.clone(),
+            _ => condition_literal(value),
+        })
+    };
+    // A literal is never refused.
+    context_in_condition(condition, "matrix.", literal).unwrap_or_else(|_| condition.to_owned())
+}
+
 /// Why a step's `if:` cannot be honoured, or `None` when it can.
 ///
 /// A `run:` step's condition is read by the runner between steps, so the
@@ -5581,11 +5664,14 @@ fn unsupported_step_condition(step: &GiteaStep, condition: &str) -> Option<Strin
     if let Err(error) = crate::condition::validate_step_condition(condition) {
         return Some(format!("unsupported step condition {condition}: {error:#}"));
     }
-    if reads_the_matrix(condition) && !answered_for_each_variant(step) {
+    // The runner's steps have the values of their variant written into them
+    // (`matrix_in_condition`). What is left is `actions/checkout`, which is no
+    // step of its own.
+    if step.uses.is_some() && reads_the_matrix(condition) && !answered_for_each_variant(step) {
         return Some(format!(
-            "unsupported step condition {condition}: `matrix.` is not available to a step condition \
-             other than that of actions/cache and actions/upload-artifact — set a variable from it \
-             in the job's `env:` and read that"
+            "unsupported step condition {condition}: `matrix.` is not available to the condition of \
+             {}, which is the same for every variant",
+            step.uses.as_deref().unwrap_or_default()
         ));
     }
     let after_a_failure = crate::condition::runs_after_failure(condition);
@@ -5709,12 +5795,12 @@ fn vars_in_expression(
     let bytes = expression.as_bytes();
     let mut out = String::with_capacity(expression.len());
     let mut index = 0;
-    let mut in_string = false;
+    let mut in_string = None;
     while index < bytes.len() {
         let byte = bytes[index];
-        if byte == b'\'' {
-            in_string = !in_string;
-            out.push('\'');
+        if matches!(byte, b'\'' | b'"') && in_string.is_none_or(|quote| quote == byte) {
+            in_string = in_string.xor(Some(byte));
+            out.push(char::from(byte));
             index += 1;
             continue;
         }
@@ -5722,7 +5808,7 @@ fn vars_in_expression(
             let before = bytes[index - 1];
             !(before.is_ascii_alphanumeric() || matches!(before, b'_' | b'-' | b'.'))
         };
-        if !in_string && boundary && expression[index..].starts_with("vars.") {
+        if in_string.is_none() && boundary && expression[index..].starts_with("vars.") {
             let start = index + "vars.".len();
             let len = expression[start..]
                 .bytes()
@@ -5970,12 +6056,12 @@ fn context_in_expression(
     let bytes = expression.as_bytes();
     let mut out = String::with_capacity(expression.len());
     let mut index = 0;
-    let mut in_string = false;
+    let mut in_string = None;
     while index < bytes.len() {
         let byte = bytes[index];
-        if byte == b'\'' {
-            in_string = !in_string;
-            out.push('\'');
+        if matches!(byte, b'\'' | b'"') && in_string.is_none_or(|quote| quote == byte) {
+            in_string = in_string.xor(Some(byte));
+            out.push(char::from(byte));
             index += 1;
             continue;
         }
@@ -5983,7 +6069,7 @@ fn context_in_expression(
             let before = bytes[index - 1];
             !(before.is_ascii_alphanumeric() || matches!(before, b'_' | b'-' | b'.'))
         };
-        if !in_string && boundary && expression[index..].starts_with(prefix) {
+        if in_string.is_none() && boundary && expression[index..].starts_with(prefix) {
             let start = index + prefix.len();
             let len = expression[start..]
                 .bytes()
@@ -6450,15 +6536,48 @@ fn as_declared(parts: Vec<TextPart>) -> Vec<TextPart> {
     out
 }
 
-/// `parts` as the runner is handed them, and as [`script_for`] writes them.
-fn text_pieces(parts: &[TextPart]) -> Vec<TextPiece> {
+/// Whether the `env:` of a step covers the variable `name` of its job, for a
+/// `${NAME}` the runner fills in: no other name can be read past it.
+fn covered(name: &str, step_env: Option<&HashMap<String, String>>) -> bool {
+    step_env.is_some_and(|env| env.contains_key(name))
+        && !name.starts_with(|ch: char| ch.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|byte| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+}
+
+/// The variables of the job that `parts` read and the `env:` of their step
+/// covers.
+fn covered_variables(
+    parts: &[TextPart],
+    step_env: &HashMap<String, String>,
+    found: &mut BTreeSet<String>,
+) {
+    for part in parts {
+        match part {
+            TextPart::Text(_) => {}
+            TextPart::Expression(key) => {
+                found.extend(variable_read_by(key).filter(|name| covered(name, Some(step_env))));
+            }
+            TextPart::Env { declared, .. } => covered_variables(declared, step_env, found),
+        }
+    }
+}
+
+/// `parts` as the runner is handed them, and as [`script_for`] writes them. In a
+/// script, `step_env` is what its shell reads before the job's variables.
+fn text_pieces(parts: &[TextPart], step_env: Option<&HashMap<String, String>>) -> Vec<TextPiece> {
     parts
         .iter()
         .map(|part| match part {
             TextPart::Text(text) => TextPiece::Text(text.clone()),
             TextPart::Expression(key) => match variable_read_by(key) {
                 Some(name) => TextPiece::Variable {
-                    name,
+                    name: if covered(&name, step_env) {
+                        given_in(&name)
+                    } else {
+                        name
+                    },
                     expression: key.clone(),
                     value: None,
                 },
@@ -6466,7 +6585,7 @@ fn text_pieces(parts: &[TextPart]) -> Vec<TextPiece> {
             },
             TextPart::Env { name, declared } => TextPiece::Env {
                 name: name.clone(),
-                declared: text_pieces(declared),
+                declared: text_pieces(declared, step_env),
             },
         })
         .collect()
@@ -6616,7 +6735,11 @@ impl<'a> JobEnv<'a> {
         working_directory: Option<&str>,
     ) -> Option<EnvReads> {
         let pieces = |text: &str, step_env: Option<&HashMap<String, String>>, opened: bool| {
-            let pieces = text_pieces(&self.parts_to_read_again(text, step_env, opened));
+            // Only a script is read by a process that has the step's `env:`.
+            let pieces = text_pieces(
+                &self.parts_to_read_again(text, step_env, opened),
+                step_env.filter(|_| opened),
+            );
             Some(pieces).filter(|pieces| rg_process::step_text::reads_env(pieces, &|_| true))
         };
         let reads = EnvReads {
@@ -7112,7 +7235,14 @@ fn references(parts: &[TextPart]) -> String {
 ///
 /// `Err` is why there is no such script: a secret would be stored with it, or it
 /// is too long.
-fn script_for(parts: &[TextPart], shell: Option<&str>) -> std::result::Result<String, String> {
+///
+/// `step_env` is the step's own `env:`: a variable of the job that it covers is
+/// read from another ([`given_in`]).
+fn script_for(
+    parts: &[TextPart],
+    step_env: &HashMap<String, String>,
+    shell: Option<&str>,
+) -> std::result::Result<String, String> {
     use rg_process::step_text::{script, NothingRan};
 
     crate::budget::script(
@@ -7124,7 +7254,11 @@ fn script_for(parts: &[TextPart], shell: Option<&str>) -> std::result::Result<St
             })
             .sum(),
     )?;
-    let (script, _) = script(&text_pieces(parts), reads_variables(shell), &NothingRan);
+    let (script, _) = script(
+        &text_pieces(parts, Some(step_env)),
+        reads_variables(shell),
+        &NothingRan,
+    );
     let secret = workflow_expressions(&script)
         .into_iter()
         .find(|key| context_member(key, "secrets").is_some());
@@ -7203,6 +7337,34 @@ mod tests {
             let reason = unsupported_step_condition(step, step.condition.as_deref().unwrap());
             assert_eq!(reason.is_some(), refused, "{condition}: {reason:?}");
         }
+    }
+
+    /// card_14a03ae43d35: an expression in a script is its own value, also where
+    /// the step's `env:` has a variable of the name it is read from. The
+    /// step is given the value under another name, by reference: a secret is not
+    /// stored with it.
+    #[test]
+    fn an_expression_is_not_read_from_the_variable_a_step_covers() {
+        let config = GiteaWorkflow::parse(
+            "on: push\njobs:\n  a:\n    steps:\n      - env:\n          TOKEN: Bearer ${{ secrets.TOKEN }}\n        run: echo \"${{ secrets.TOKEN }} ${{ secrets.OTHER }} ${{ env.TOKEN }} $TOKEN\"\n      - run: echo \"${{ secrets.TOKEN }}\"\n",
+        )
+        .unwrap()
+        .to_ci_config(&test_context());
+        let steps = config.jobs["a"].steps.as_ref().unwrap();
+        assert_eq!(
+            steps[0].run,
+            "echo \"${PLOMBIR_GIT_GIVEN_TOKEN} ${OTHER} Bearer ${PLOMBIR_GIT_GIVEN_TOKEN} $TOKEN\""
+        );
+        let env = steps[0].env.clone().into_iter().collect::<Vec<_>>();
+        assert_eq!(
+            env,
+            [
+                ("PLOMBIR_GIT_GIVEN_TOKEN".into(), "${TOKEN}".into()),
+                ("TOKEN".into(), "Bearer ${TOKEN}".into()),
+            ]
+        );
+        assert_eq!(steps[1].run, "echo \"${TOKEN}\"");
+        assert!(steps[1].env.is_empty());
     }
 
     /// What a committed workflow's scalars mean must not move with the parser:
@@ -8396,6 +8558,32 @@ jobs:
         }
     }
 
+    /// So does it with the number of patterns.
+    #[test]
+    fn a_filter_of_too_many_patterns_is_refused_by_name() {
+        for key in ["branches", "tags-ignore", "paths", "paths-ignore"] {
+            let workflow = |count: usize| {
+                let patterns = "      - 'docs/**'\n".repeat(count);
+                GiteaWorkflow::parse(&format!(
+                    "on:\n  push:\n    {key}:\n{patterns}jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+                ))
+                .expect("the filter parses; the validator judges it")
+            };
+            workflow(MAX_FILTER_PATTERNS)
+                .validate_supported_triggers()
+                .expect("a filter exactly at the limit is accepted");
+            let error = workflow(MAX_FILTER_PATTERNS + 1)
+                .validate_supported_triggers()
+                .expect_err("a filter past the limit is refused")
+                .to_string();
+            let said = format!(
+                "push.{key}: {} patterns are more than the {MAX_FILTER_PATTERNS}",
+                MAX_FILTER_PATTERNS + 1
+            );
+            assert!(error.contains(&said), "missing {said:?}: {error}");
+        }
+    }
+
     /// `!` only means something a list can give it: it excludes what an
     /// earlier pattern of the same list selected. The three shapes below cannot
     /// carry that meaning, and a pattern that cannot mean anything is refused
@@ -9219,7 +9407,6 @@ jobs:
                 "      - uses: actions/upload-artifact@v4\n        if: always()\n        with:\n          path: out\n",
                 "cannot run after a failure",
             ),
-            ("      - run: echo ok\n        if: matrix.os == 'linux'\n", "`matrix.` is not available"),
             ("      - run: echo ok\n        if: hashFiles('x')\n", "unsupported step condition"),
         ] {
             let yaml = format!("on: push\njobs:\n  build:\n    steps:\n{step}");

@@ -52,6 +52,7 @@
 //! - Pack generation and thin-pack indexing use `git` CLI — not pure Rust.
 //!   These are the remaining migration items tracked in Project Memory.
 
+pub mod archive_refs;
 mod archive_text;
 pub mod attribute_files;
 pub mod cli_gateway;
@@ -69,6 +70,7 @@ pub mod repository;
 pub mod sideband;
 pub mod signatures;
 pub mod tree_walk;
+pub mod whole_tree;
 
 #[cfg(test)]
 pub(crate) mod test_support; // Fixtures shared by unit tests of several protocol modules

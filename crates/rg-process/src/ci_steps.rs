@@ -1072,14 +1072,21 @@ impl RuntimeContext<'_> {
             // A shell that cannot be read is refused where the step is started.
             let reads_variables =
                 Shell::parse(step.shell.as_deref()).is_ok_and(|shell| shell.reads_variables());
-            let (run, held) = step_text::script(&reads.run, reads_variables, &values);
+            let mut pieces = reads.run.clone();
+            let expressions = step_text::leave_out_unknown(&mut pieces);
+            let (run, held) = step_text::script(&pieces, reads_variables, &values);
+            let not_written = |expression: &str| {
+                format!(
+                    "`${{{{ {expression} }}}}` is not written into this script: no variable is \
+                     read there, and the value could be code or end the here-document it stands \
+                     in. Hand it over in the step's `env:` and read that variable"
+                )
+            };
+            let left_out = expressions.iter().find(|(mark, _)| run.contains(*mark));
+            refused = left_out.map(|(_, expression)| not_written(expression));
             for (name, value) in held {
                 if run.contains(&step_text::left_out(&step_text::held_in(&name))) {
-                    refused = Some(format!(
-                        "`${{{{ env.{name} }}}}` is not written into this script: no variable \
-                         is read there, and the value a step wrote could be code. Hand it over in \
-                         the step's `env:` and read that variable"
-                    ));
+                    refused = Some(not_written(&format!("env.{name}")));
                 }
                 let value = seal_placeholders(&value);
                 resolved.env.insert(step_text::held_in(&name), value);
@@ -1193,10 +1200,13 @@ const FILE_COMMANDS: [&str; 4] = [
 ];
 
 /// Whether `name` is one of the runner's own marks, which no workflow sets or
-/// reads: the `$` of a sealed text ([`DOLLAR_PLACEHOLDER`]), and what a step
-/// wrote to `$GITHUB_ENV`, for a script ([`step_text::held_in`]).
+/// reads: the `$` of a sealed text ([`DOLLAR_PLACEHOLDER`]), what a step wrote
+/// to `$GITHUB_ENV`, for a script ([`step_text::held_in`]), and what the step's
+/// own `env:` covers ([`step_text::given_in`]).
 pub fn is_a_mark(name: &str) -> bool {
-    name == DOLLAR_PLACEHOLDER || name.starts_with(step_text::HELD)
+    name == DOLLAR_PLACEHOLDER
+        || name.starts_with(step_text::HELD)
+        || name.starts_with(step_text::GIVEN)
 }
 
 /// Variables a `$GITHUB_ENV` line may not set: the runner's own, and the two
@@ -1579,17 +1589,17 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             Some(action) => materialize_action(run, action, &mut in_place).await,
             None => Ok(()),
         };
-        let (code, log, mut file_commands) = match prepared {
+        let (code, log, commands) = match prepared {
             _ if refused.is_some() => (
                 None,
                 format!("[plombir-git-runner] {}\n", refused.unwrap_or_default()),
-                Err(String::new()),
+                FileCommands::default(),
             ),
             Ok(()) => execute_step(run, step, number, &environment).await,
             Err(reason) => (
                 None,
                 format!("[plombir-git-runner] the action's files are not here: {reason}\n"),
-                Err(String::new()),
+                FileCommands::default(),
             ),
         };
         let finished_at = SystemTime::now();
@@ -1597,7 +1607,6 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
 
         let mut log = log;
         let mut failed = code != Some(0);
-        let mut outputs = BTreeMap::new();
         if let Some(line) = log
             .lines()
             .find(|line| line.trim_start().starts_with("::set-output "))
@@ -1613,47 +1622,43 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             );
             failed = true;
         }
-        // What an action has to clean up is known to it however it ended.
-        if let (Some(action), Ok(commands)) = (&step.action, &mut file_commands) {
+        // What a step wrote counts however it ended, as on GitHub: a report of
+        // the tests that failed is an output of the step that ran them.
+        let FileCommands {
+            env: written,
+            path,
+            summary,
+            mut outputs,
+            mut state,
+            mut refused,
+        } = commands;
+        if let Some(action) = &step.action {
             action_states
                 .entry(action.state.clone())
                 .or_default()
-                .append(&mut commands.state);
+                .append(&mut state);
         }
-        if !failed {
-            match file_commands.and_then(|commands| {
-                within_output_budget(&commands.outputs, &mut output_bytes).map(|()| commands)
-            }) {
-                Ok(FileCommands {
-                    env: written,
-                    path,
-                    summary,
-                    outputs: written_outputs,
-                    state: _,
-                }) => {
-                    outputs = written_outputs;
-                    carried_env.extend(written);
-                    for directory in path.into_iter().rev() {
-                        carried_path.insert(0, directory);
-                    }
-                    if !summary.trim().is_empty() {
-                        push_line(&mut log, "[plombir-git-runner] step summary:");
-                        log.push_str(&summary);
-                        if !log.ends_with('\n') {
-                            log.push('\n');
-                        }
-                    }
-                }
-                Err(reason) => {
-                    push_line(
-                        &mut log,
-                        &format!(
-                            "[plombir-git-runner] the step's file commands were refused: {reason}"
-                        ),
-                    );
-                    failed = true;
-                }
+        carried_env.extend(written);
+        for directory in path.into_iter().rev() {
+            carried_path.insert(0, directory);
+        }
+        if !summary.trim().is_empty() {
+            push_line(&mut log, "[plombir-git-runner] step summary:");
+            log.push_str(&summary);
+            if !log.ends_with('\n') {
+                log.push('\n');
             }
+        }
+        if let Err(reason) = within_output_budget(&outputs, &mut output_bytes) {
+            outputs.clear();
+            refused.push(reason);
+        }
+        for reason in refused {
+            push_line(
+                &mut log,
+                &format!("[plombir-git-runner] the step's file commands were refused: {reason}"),
+            );
+            failed = true;
         }
         let outcome = if failed {
             StepOutcome::Failure
@@ -2073,19 +2078,22 @@ fn remember(states: &mut HashMap<String, StepState>, step: &StepSpec, result: &S
 }
 
 /// Count a step's outputs against the job's budget, naming the key that
-/// crosses it — an output is refused whole rather than cut.
+/// crosses it — an output is refused whole rather than cut, and the others of
+/// its step with it. What is refused is not counted.
 fn within_output_budget(
     outputs: &BTreeMap<String, String>,
     used: &mut usize,
 ) -> Result<(), String> {
+    let mut total = *used;
     for (name, value) in outputs {
-        *used += name.len() + value.len();
-        if *used > MAX_JOB_OUTPUT_BYTES {
+        total += name.len() + value.len();
+        if total > MAX_JOB_OUTPUT_BYTES {
             return Err(format!(
                 "$GITHUB_OUTPUT `{name}` takes the job's outputs past {MAX_JOB_OUTPUT_BYTES} bytes"
             ));
         }
     }
+    *used = total;
     Ok(())
 }
 
@@ -2422,6 +2430,8 @@ fn step_paths(run: &StepRun<'_>, number: usize, step: &StepSpec) -> StepPaths {
     }
 }
 
+/// What a step wrote to the files it was given.
+#[derive(Default)]
 struct FileCommands {
     env: Vec<(String, String)>,
     path: Vec<String>,
@@ -2429,26 +2439,27 @@ struct FileCommands {
     outputs: BTreeMap<String, String>,
     /// What a JavaScript action's step wrote to `$GITHUB_STATE`.
     state: Vec<(String, String)>,
+    /// Why a file of them was left out, for each that was. The others count.
+    refused: Vec<String>,
 }
 
 /// Run one step to its end. Returns its exit code (`None` when it never
 /// started or ran out of time), its log, and what it wrote to its file
-/// commands.
+/// commands, which is nothing for one that never started.
 async fn execute_step(
     run: &StepRun<'_>,
     step: &StepSpec,
     number: usize,
     environment: &StepEnvironment,
-) -> (Option<i32>, String, Result<FileCommands, String>) {
+) -> (Option<i32>, String, FileCommands) {
     let env = &environment.env;
-    let no_commands = || Err(String::new());
     let shell = match Shell::parse(step.shell.as_deref()) {
         Ok(shell) => shell,
         Err(reason) => {
             return (
                 None,
                 format!("[plombir-git-runner] {reason}\n"),
-                no_commands(),
+                FileCommands::default(),
             )
         }
     };
@@ -2460,7 +2471,7 @@ async fn execute_step(
                 return (
                     None,
                     format!("[plombir-git-runner] {reason}\n"),
-                    no_commands(),
+                    FileCommands::default(),
                 )
             }
         };
@@ -2474,18 +2485,27 @@ async fn execute_step(
                 format!(
                     "[plombir-git-runner] the job's $RUNNER_TEMP could not be opened: {error}\n"
                 ),
-                no_commands(),
+                FileCommands::default(),
             )
         }
     };
     let extension = shell.extension();
     let runs_node = step.action.as_ref().is_some_and(ActionStep::runs_node);
+    // What is left out of a script leaves one there (`step_text::left_out`), and
+    // no shell reads one as it is written.
+    if !runs_node && step.run.contains('\0') {
+        return (
+            None,
+            "[plombir-git-runner] the step's script holds a NUL and is not run\n".to_string(),
+            FileCommands::default(),
+        );
+    }
     let script = (!runs_node).then(|| (format!("step-{number}.{extension}"), step.run.as_bytes()));
     let empty = ["env", "path", "summary", "output", "state"]
         .map(|file| (format!("{file}-{number}"), b"".as_slice()));
     for (file, contents) in script.into_iter().chain(empty) {
         if let Err(reason) = make_step_file(&temp, &file, contents) {
-            return (None, reason, no_commands());
+            return (None, reason, FileCommands::default());
         }
     }
     // A JavaScript action's step is its entry file run by Node, in the
@@ -2575,34 +2595,43 @@ async fn execute_step(
             }
         }
     };
-    let commands = (|| {
-        let read =
-            |file: &str, name: &str| read_file_command(&temp, &format!("{file}-{number}"), name);
-        let written = read("env", "GITHUB_ENV")?;
-        let env = parse_env_file(&written).map_err(|reason| format!("$GITHUB_ENV {reason}"))?;
-        let path = read("path", "GITHUB_PATH")?
+    let mut refused = Vec::new();
+    let mut read = |file: &str, name: &str| {
+        read_file_command(&temp, &format!("{file}-{number}"), name).unwrap_or_else(|reason| {
+            refused.push(reason);
+            String::new()
+        })
+    };
+    let [env, path, summary, outputs, state] = [
+        ("env", "GITHUB_ENV"),
+        ("path", "GITHUB_PATH"),
+        ("summary", "GITHUB_STEP_SUMMARY"),
+        ("output", "GITHUB_OUTPUT"),
+        ("state", "GITHUB_STATE"),
+    ]
+    .map(|(file, name)| read(file, name));
+    let mut parsed = |name: &str, parsed: Result<Vec<(String, String)>, String>| {
+        parsed.unwrap_or_else(|reason| {
+            refused.push(format!("${name} {reason}"));
+            Vec::new()
+        })
+    };
+    let env = parsed("GITHUB_ENV", parse_env_file(&env));
+    let outputs = parsed("GITHUB_OUTPUT", parse_output_file(&outputs));
+    let state = parsed("GITHUB_STATE", parse_output_file(&state));
+    let commands = FileCommands {
+        env,
+        path: path
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .map(str::to_string)
-            .collect();
-        let summary = read("summary", "GITHUB_STEP_SUMMARY")?;
-        let written = read("output", "GITHUB_OUTPUT")?;
-        let outputs = parse_output_file(&written)
-            .map_err(|reason| format!("$GITHUB_OUTPUT {reason}"))?
-            .into_iter()
-            .collect();
-        let written = read("state", "GITHUB_STATE")?;
-        let state =
-            parse_output_file(&written).map_err(|reason| format!("$GITHUB_STATE {reason}"))?;
-        Ok(FileCommands {
-            env,
-            path,
-            summary,
-            outputs,
-            state,
-        })
-    })();
+            .collect(),
+        summary,
+        outputs: outputs.into_iter().collect(),
+        state,
+        refused,
+    };
     let log = match &step.action {
         Some(action) if runs_node && node_missing(code, &log) => format!(
             "{log}[plombir-git-runner] this step runs a JavaScript action (runs.using: {}), and \
@@ -3139,7 +3168,9 @@ fn failed_job(exit_code: i32, log: String) -> JobRun {
 /// costs a pause, not the job.
 async fn remove_container(program: &std::ffi::OsStr, name: &str) {
     let mut command = crate::docker_job::client(program);
-    command.args(["rm", "-f", name]);
+    command
+        .args(crate::ci_services::REMOVE_CONTAINERS)
+        .arg(name);
     match tokio::time::timeout(std::time::Duration::from_secs(10), command.output()).await {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => {
@@ -3290,6 +3321,82 @@ mod tests {
         )
         .await;
         (result, recorder.events, root)
+    }
+
+    /// A value that would end the here-document it is written into stops the step
+    /// by its name. So does whatever else leaves a NUL in a script.
+    #[tokio::test]
+    async fn a_value_that_ends_its_document_stops_the_step() {
+        let text = |text: &str| TextPiece::Text(text.to_owned());
+        let documents = [
+            ("cat <<'END+1'\n", "\nEND+1\n", "END+1"),
+            ("cat <<-'END+1'\n\t", "\n\tEND+1\n", "END+1"),
+            ("echo `cat <<'EOF'\n", "\nEOF\n`\n", "EOF"),
+            (
+                "cat <<'EOF'\n${{ steps.s.outputs.out }}\n",
+                "\nEOF\n",
+                "EOF",
+            ),
+        ];
+        for (open, close, delimiter) in documents {
+            for (value, runs) in [(delimiter, false), ("fine", true)] {
+                let mut first = step(
+                    "First",
+                    "echo FLAG=1 >> \"$GITHUB_ENV\"\necho out=ok >> \"$GITHUB_OUTPUT\"",
+                );
+                first.id = Some("s".into());
+                let mut second = step("Second", "exit 9");
+                let mut pieces = vec![
+                    text("echo started "),
+                    TextPiece::Env {
+                        name: "FLAG".into(),
+                        declared: Vec::new(),
+                    },
+                    text("\n"),
+                ];
+                match open.split_once("${{ steps.s.outputs.out }}") {
+                    Some((before, after)) => pieces.extend([
+                        text(before),
+                        TextPiece::Runtime("steps.s.outputs.out".into()),
+                        text(after),
+                    ]),
+                    None => pieces.push(text(open)),
+                }
+                pieces.push(TextPiece::Variable {
+                    name: "INPUT_BODY".into(),
+                    expression: "inputs.body".into(),
+                    value: Some(value.into()),
+                });
+                pieces.push(text(close));
+                second.reads_env = Some(EnvReads {
+                    run: pieces,
+                    ..EnvReads::default()
+                });
+                let (result, _, _root) = run(&[first, second]).await;
+                let ran = &result.steps[1];
+                let case = format!("{open:?} {value}: {:?}", ran.log);
+                assert_eq!(ran.exit_code, runs.then_some(0), "{case}");
+                assert_eq!(ran.log.contains("started 1"), runs, "{case}");
+                assert_eq!(
+                    ran.log.lines().any(|line| line.trim() == "fine"),
+                    runs,
+                    "{case}"
+                );
+                assert_ne!(
+                    ran.log
+                        .contains("`${{ inputs.body }}` is not written into this script"),
+                    runs,
+                    "{case}"
+                );
+                assert!(!ran.log.contains('\0'), "{case}");
+            }
+        }
+
+        let (result, _, _root) = run(&[step("Nul", "echo started\necho a\0b")]).await;
+        let ran = &result.steps[0];
+        assert_eq!(ran.exit_code, None, "{:?}", ran.log);
+        assert!(!ran.log.contains("started"), "{:?}", ran.log);
+        assert!(ran.log.contains("holds a NUL"), "{:?}", ran.log);
     }
 
     /// An archive of one JavaScript action, handed out by key.
@@ -3955,6 +4062,82 @@ mod tests {
         );
     }
 
+    /// card_e0c61be88ab2: what a step wrote to its files counts however it
+    /// ended, for the steps after it, the job's `outputs:` and its log.
+    #[tokio::test]
+    async fn a_failed_step_leaves_what_it_wrote() {
+        let mut fails = step(
+            "Tests",
+            "echo word=kept >> \"$GITHUB_OUTPUT\"\necho LEFT=left >> \"$GITHUB_ENV\"\nmkdir -p \"$RUNNER_TEMP/bin\"\nprintf '#!/bin/sh\\necho tool-ran\\n' > \"$RUNNER_TEMP/bin/my-tool\"\nchmod +x \"$RUNNER_TEMP/bin/my-tool\"\necho \"$RUNNER_TEMP/bin\" >> \"$GITHUB_PATH\"\necho '2 tests failed' >> \"$GITHUB_STEP_SUMMARY\"\nexit 3",
+        );
+        fails.id = Some("tests".into());
+        let mut read = step(
+            "Read",
+            "echo \"[${{ steps.tests.outputs.word }}] [$LEFT] $(my-tool)\"",
+        );
+        read.condition = Some("always()".into());
+        let outputs = BTreeMap::from([(
+            "word".to_string(),
+            "${{ steps.tests.outputs.word }}".to_string(),
+        )]);
+        let steps = [fails, read];
+        let (result, _root) = run_with(&steps, &BTreeMap::new(), &outputs, job_env()).await;
+        assert_eq!(result.exit_code, 3, "{}", result.log);
+        let (failed, read) = (&result.steps[0], &result.steps[1]);
+        assert_eq!(failed.exit_code, Some(3));
+        assert!(failed.log.contains("2 tests failed"), "{}", failed.log);
+        assert!(read.log.contains("[kept] [left] tool-ran"), "{}", read.log);
+        assert_eq!(result.outputs["word"], "kept");
+    }
+
+    /// Each file is read by itself: one that is wrong is named, fails a step that
+    /// had not failed, and takes neither the place of another reason nor what the
+    /// other files say.
+    #[tokio::test]
+    async fn a_file_that_is_wrong_does_not_stand_for_the_others() {
+        for (exit, code) in [(0, -1), (3, 3)] {
+            let mut wrong = step(
+                "Wrong",
+                &format!(
+                    "echo no variable >> \"$GITHUB_ENV\"\necho word=kept >> \"$GITHUB_OUTPUT\"\necho 'the summary' >> \"$GITHUB_STEP_SUMMARY\"\nexit {exit}"
+                ),
+            );
+            wrong.id = Some("wrong".into());
+            let mut read = step("Read", "echo \"[${{ steps.wrong.outputs.word }}]\"");
+            read.condition = Some("failure()".into());
+            let steps = [wrong, read];
+            let (result, _root) =
+                run_with(&steps, &BTreeMap::new(), &BTreeMap::new(), job_env()).await;
+            assert_eq!(result.exit_code, code, "{}", result.log);
+            let log = &result.steps[0].log;
+            assert_eq!(result.steps[0].exit_code, Some(exit), "{log}");
+            assert_eq!(result.steps[0].outcome, StepOutcome::Failure, "{log}");
+            assert!(log.contains("$GITHUB_ENV line 1"), "{log}");
+            assert!(log.contains("the summary"), "{log}");
+            let read = &result.steps[1].log;
+            assert!(read.contains("[kept]"), "{read}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_step_that_ran_out_of_time_leaves_what_it_wrote() {
+        let mut slow = step(
+            "Slow",
+            "echo word=kept >> \"$GITHUB_OUTPUT\"\necho 'so far' >> \"$GITHUB_STEP_SUMMARY\"\nsleep 600",
+        );
+        slow.id = Some("slow".into());
+        slow.timeout_minutes = Some(1);
+        let mut read = step("Read", "echo \"[${{ steps.slow.outputs.word }}]\"");
+        read.condition = Some("always()".into());
+        let steps = [slow, read];
+        let (result, _, _root) = run_with_minute(&steps, std::time::Duration::from_secs(2)).await;
+        let (slow, read) = (&result.steps[0], &result.steps[1]);
+        assert_eq!(slow.exit_code, None);
+        assert!(slow.log.contains("timeout-minutes: 1"), "{}", slow.log);
+        assert!(slow.log.contains("so far"), "{}", slow.log);
+        assert!(read.log.contains("[kept]"), "{}", read.log);
+    }
+
     /// A step's `env:` overrides what an earlier step wrote to `$GITHUB_ENV`,
     /// and a `$GITHUB_ENV` line naming a runner variable fails the step.
     #[tokio::test]
@@ -4219,13 +4402,20 @@ mod tests {
             Ok(started) => started,
             Err(failed) => panic!("the container did not start: {}", failed.log),
         };
-        let mut slow = step("Slow", "echo $$ > /tmp/slow.pid; sleep 600 & sleep 600");
+        let mut slow = step(
+            "Slow",
+            "echo word=kept >> \"$GITHUB_OUTPUT\"; echo $$ > /tmp/slow.pid; sleep 600 & sleep 600",
+        );
+        slow.id = Some("slow".into());
         slow.timeout_minutes = Some(1);
         let mut after = step(
             "After",
-            "if kill -0 \"$(cat /tmp/slow.pid)\" 2>/dev/null; then echo alive; else echo gone; fi",
+            "if kill -0 \"$(cat /tmp/slow.pid)\" 2>/dev/null; then echo alive; else echo gone; fi\necho \"left ${{ steps.slow.outputs.word }}\"\necho \"given $PLOMBIR_GIT_GIVEN_NO_PROXY\"",
         );
         after.condition = Some("always()".into());
+        after
+            .env
+            .insert(step_text::given_in("NO_PROXY"), "is ${CI}".into());
         let steps = [
             step("Install", "echo installed > /tmp/marker\necho artefact > out.txt\nmkdir -p /tmp/bin && printf '#!/bin/sh\\necho tool-ran\\n' > /tmp/bin/tool && chmod +x /tmp/bin/tool\necho /tmp/bin >> \"$GITHUB_PATH\""),
             step("Find", "cat /tmp/marker\ntool\necho \"workspace=$GITHUB_WORKSPACE\""),
@@ -4277,6 +4467,12 @@ mod tests {
         assert_eq!(result.steps[2].outcome, StepOutcome::Failure);
         assert!(
             result.steps[2].log.contains("timeout-minutes"),
+            "{}",
+            result.log
+        );
+        assert!(result.steps[3].log.contains("left kept"), "{}", result.log);
+        assert!(
+            result.steps[3].log.contains("given is true"),
             "{}",
             result.log
         );
@@ -4774,6 +4970,7 @@ mod tests {
             ("CI_JOB_TOKEN=x\n", "set by the runner"),
             ("PLOMBIR_GIT_DOLLAR=x\n", "set by the runner"),
             ("PLOMBIR_GIT_WRITTEN_A=x\n", "set by the runner"),
+            ("PLOMBIR_GIT_GIVEN_A=x\n", "set by the runner"),
         ] {
             let error = parse_env_file(text).expect_err(text);
             assert!(error.contains(named), "{text:?}: {error}");
@@ -4842,6 +5039,52 @@ mod services_docker_tests {
         left
     }
 
+    fn docker(args: &[&str]) -> Vec<String> {
+        let output = std::process::Command::new("docker")
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The volumes Docker made for the containers of the job `owner`: its own and
+    /// those of its services.
+    fn volumes_of(owner: &str) -> Vec<String> {
+        let filter = format!("label={OWNER_LABEL}={owner}");
+        let mut containers = docker(&["ps", "-aq", "--filter", &filter]);
+        containers.push(owner.to_string());
+        let format = "{{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}} {{end}}{{end}}";
+        let mut inspect = vec!["inspect", "--format", format];
+        inspect.extend(containers.iter().map(String::as_str));
+        docker(&inspect)
+    }
+
+    /// card_c7b38f126751: a `VOLUME` of an image is a volume without a name for
+    /// each of its containers, and nobody else removes it.
+    fn assert_removed(volumes: &[String]) {
+        assert_eq!(volumes.len(), 2, "the job's and the service's: {volumes:?}");
+        let mut left = docker(&["volume", "ls", "-q"]);
+        left.retain(|volume| volumes.contains(volume));
+        assert_eq!(left, Vec::<String>::new(), "volumes outlived the job");
+    }
+
+    /// Looks up the volumes of the job while its first step runs.
+    struct Volumes<'a> {
+        owner: &'a str,
+        found: Vec<String>,
+    }
+
+    impl StepReporter for Volumes<'_> {
+        async fn started(&mut self, _number: usize) {
+            self.found = volumes_of(self.owner);
+        }
+        async fn finished(&mut self, _result: &StepResult) {}
+        fn job_ended(&mut self, _exit_code: i32, _outputs: &BTreeMap<String, String>) {}
+    }
+
     struct Job {
         _root: tempfile::TempDir,
         workspace: PathBuf,
@@ -4908,11 +5151,15 @@ mod services_docker_tests {
     #[ignore = "needs a Docker daemon and the postgres:17-alpine image"]
     async fn a_step_reaches_a_healthy_service_by_its_key_and_nothing_is_left() {
         let job = job("healthy");
+        let mut volumes = Volumes {
+            owner: &job.name,
+            found: Vec::new(),
+        };
         let result = run(
             &job,
             &[step("Ready", "pg_isready -h postgres -U postgres")],
             &[postgres()],
-            &mut Silent,
+            &mut volumes,
         )
         .await;
 
@@ -4928,6 +5175,7 @@ mod services_docker_tests {
             Vec::<String>::new(),
             "services outlived the job"
         );
+        assert_removed(&volumes.found);
     }
 
     /// Reports when the first step starts, so the test can cancel the job while
@@ -4968,6 +5216,7 @@ mod services_docker_tests {
             !leftovers(&job.name).is_empty(),
             "the services were not running while the step was"
         );
+        let volumes = volumes_of(&job.name);
         // What both runners do after dropping the job's future.
         remove_container(std::ffi::OsStr::new("docker"), &job.name).await;
 
@@ -4983,5 +5232,6 @@ mod services_docker_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
+        assert_removed(&volumes);
     }
 }

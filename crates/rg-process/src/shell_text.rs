@@ -495,8 +495,16 @@ impl Writer<'_> {
         let mut quoted = false;
         let mut quote = None;
         while let Some(unit) = self.units.get(self.at) {
-            let Unit::Char(ch) = *unit else {
-                return Err(Lost);
+            let ch = match *unit {
+                Unit::Char(ch) => ch,
+                // A delimiter that a step wrote. The shell reads no variable in
+                // one: the reference itself is the word that ends the document.
+                Unit::Variable { name, .. } if name.starts_with(HELD) => {
+                    push(&mut delimiter, unit);
+                    self.copy();
+                    continue;
+                }
+                _ => return Err(Lost),
             };
             match quote {
                 Some(open) if ch == open => quote = None,
@@ -615,7 +623,7 @@ impl Writer<'_> {
                     // Whatever reads the document may run it: another language, or
                     // the backticks it stands in.
                     Unit::Variable { name, expression }
-                        if name.starts_with(HELD) && (ended || !is_no_code(expression)) =>
+                        if ended || name.starts_with(HELD) && !is_no_code(expression) =>
                     {
                         self.out.push_str(&left_out(name));
                     }
@@ -773,6 +781,47 @@ mod tests {
             ("cat <<'a b'\n@\na b\n", "cat <<'a b'\n${{ env.X }}\na b\n"),
         ] {
             assert_eq!(written(script), expected, "{script}");
+        }
+    }
+
+    /// A delimiter that a step wrote is a word like any other, and the document
+    /// it ends has the values in it.
+    #[test]
+    fn a_written_delimiter_ends_its_document() {
+        let delimiter = || Piece::Variable {
+            name: format!("{HELD}END"),
+            expression: "TEXT+".into(),
+        };
+        let value = |value: &str| Piece::Variable {
+            name: "X".into(),
+            expression: value.to_owned().into(),
+        };
+        for (quote, given, expected) in [
+            ("'", "linux", "linux"),
+            ("'", "TEXT+", "TEXT+"),
+            ("", "it's", "${X}"),
+        ] {
+            let script = write(
+                &[
+                    Piece::Text("cat <<"),
+                    Piece::Text(quote),
+                    delimiter(),
+                    Piece::Text(quote),
+                    Piece::Text("\n"),
+                    value(given),
+                    Piece::Text("\n"),
+                    delimiter(),
+                    Piece::Text("\necho '"),
+                    value(given),
+                    Piece::Text("'"),
+                ],
+                &|_, _| true,
+            );
+            let end = format!("${{{HELD}END}}");
+            assert_eq!(
+                script,
+                format!("cat <<{quote}{end}{quote}\n{expected}\n{end}\necho ''\"${{X}}\"''")
+            );
         }
     }
 

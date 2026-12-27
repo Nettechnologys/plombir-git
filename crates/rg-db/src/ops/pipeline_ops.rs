@@ -438,7 +438,8 @@ pub async fn play_manual_job(db: &impl ConnectionTrait, id: i64) -> Result<bool>
 
 /// Release a manual job and resume its stage and pipeline as one transition.
 /// `false` when there is nothing to release: the pipeline does not wait at this
-/// stage, not yet or no longer, or the job is not manual.
+/// stage, not yet or no longer, or the job is not manual. [`MergeGroupOver`] when
+/// it waits there in vain.
 ///
 /// The job status is the scheduler-visible child of the stage and pipeline.
 /// Publishing it first would make a failed parent update impossible to repair
@@ -501,6 +502,7 @@ pub struct ApprovalRelease {
 
 /// Release an approved job and, when it was the last gate, resume its graph.
 /// Nothing is released while the pipeline does not wait at the job's stage.
+/// [`MergeGroupOver`] when it waits there in vain.
 pub async fn release_approved_job_and_resume_approval_chain(
     db: &DatabaseConnection,
     pipeline_id: i64,
@@ -697,6 +699,10 @@ pub fn waits_at_stage(
 /// [`lock_graph_for_stage_transition`], and whether the locked pipeline
 /// [waits at](waits_at_stage) the stage. Every transition that moves a stage or
 /// the pipeline takes the same lock first, so the answer holds until `tx` ends.
+///
+/// [`MergeGroupOver`] when it does and nothing can come of it. The entry of the
+/// merge queue is read and not locked: whoever ends it cancels this pipeline too,
+/// and waits for this lock to do so.
 async fn lock_graph_at_gate(
     tx: &DatabaseTransaction,
     stage_id: i64,
@@ -711,7 +717,13 @@ async fn lock_graph_at_gate(
         .await?
         .ok_or_else(|| anyhow::anyhow!("pipeline {pipeline_id} not found for {transition}"))?;
     let stages = list_stages_by_pipeline(tx, pipeline_id).await?;
-    Ok(waits_at_stage(&pipeline.status, &stages, stage_id, gate))
+    if !waits_at_stage(&pipeline.status, &stages, stage_id, gate) {
+        return Ok(false);
+    }
+    if merge_group_is_over(tx, &pipeline).await? {
+        return Err(MergeGroupOver.into());
+    }
+    Ok(true)
 }
 
 /// Send the pipeline on from the gate it waits at. The caller has found it there
@@ -1396,12 +1408,66 @@ pub async fn find_merge_group_pipeline(
     pipeline::Entity::find()
         .filter(pipeline::Column::RepoId.eq(repo_id))
         .filter(pipeline::Column::CommitSha.eq(commit_sha))
-        .filter(pipeline::Column::TriggerType.eq("merge_group"))
+        .filter(pipeline::Column::TriggerType.eq(MERGE_GROUP_TRIGGER))
         .order_by_desc(pipeline::Column::Id)
         .one(db)
         .await
         .context("db: find merge-group pipeline by commit")
 }
+
+/// The `trigger_type` of a pipeline that checks a merge group.
+pub const MERGE_GROUP_TRIGGER: &str = "merge_group";
+
+/// Whether something of the pipeline has failed that it cannot pass with. A
+/// stage does not say so while a job of it waits for a person: it has the status
+/// of that gate then, whatever became of the other jobs.
+pub async fn has_failed_work(db: &impl ConnectionTrait, pipeline_id: i64) -> Result<bool> {
+    let failed_stages = pipeline_stage::Entity::find()
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .filter(pipeline_stage::Column::Status.eq("failed"))
+        .count(db)
+        .await
+        .context("db: look for a failed stage")?;
+    if failed_stages > 0 {
+        return Ok(true);
+    }
+    let failed_jobs = pipeline_job::Entity::find()
+        .join(
+            JoinType::InnerJoin,
+            pipeline_job::Relation::PipelineStage.def(),
+        )
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .filter(pipeline_job::Column::Status.is_in(UNSUCCESSFUL_OUTCOMES))
+        .filter(pipeline_job::Column::AllowFailure.eq(false))
+        .count(db)
+        .await
+        .context("db: look for a failed job")?;
+    Ok(failed_jobs > 0)
+}
+
+/// Whether `pipeline` checks a merge group that nothing can come of any more:
+/// it has failed, or no entry of the merge queue waits for this pipeline. No
+/// person lets a job of it go on.
+pub async fn merge_group_is_over(
+    db: &impl ConnectionTrait,
+    pipeline: &pipeline::Model,
+) -> Result<bool> {
+    Ok(pipeline.trigger_type == MERGE_GROUP_TRIGGER
+        && (!super::merge_queue_ops::waits_for_pipeline(db, pipeline).await?
+            || has_failed_work(db, pipeline.id).await?))
+}
+
+/// A job was not let go on, because [`merge_group_is_over`].
+#[derive(Debug)]
+pub struct MergeGroupOver;
+
+impl std::fmt::Display for MergeGroupOver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the merge group of the job's pipeline has failed or left the queue")
+    }
+}
+
+impl std::error::Error for MergeGroupOver {}
 
 // ── Status cascade helpers ──────────────────────────
 // After a job finishes, check if its stage is done; if so, update stage status.
@@ -3747,8 +3813,10 @@ pub fn is_finished_pipeline_work(status: &str) -> bool {
 /// canceled job's stage up green would release exactly what the cancellation
 /// was meant to prevent: the success hooks and auto-merge.
 fn is_unsuccessful_outcome(status: &str) -> bool {
-    matches!(status, "failure" | "failed" | "error" | "canceled")
+    UNSUCCESSFUL_OUTCOMES.contains(&status)
 }
+
+const UNSUCCESSFUL_OUTCOMES: [&str; 4] = ["failure", "failed", "error", "canceled"];
 
 /// Whether the pipeline still owns its own execution.
 ///

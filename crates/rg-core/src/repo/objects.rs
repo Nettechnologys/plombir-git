@@ -14,8 +14,9 @@
 //! - **Whoever deletes objects** has to hold it alone, only if nobody is in the
 //!   way at that moment (`operation_lock::attempt`), and never waits for it: that
 //!   is what makes it safe to share inside every other lock. Nobody deletes any
-//!   so far. Every git of ours has `gc.pruneExpire=never`, and a repack only
-//!   moves objects from one pack to another, which git finds again by itself.
+//!   so far, only what never became one ([`discard_unfinished_objects`]). Every git of
+//!   ours has `gc.pruneExpire=never`, and a repack only moves objects from one
+//!   pack to another, which git finds again by itself.
 //! - **Whoever only reads** takes no lock. A deletion has to leave alone what a
 //!   read may have begun with.
 //!
@@ -27,9 +28,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use rg_git::maintenance::{self, unfinished_objects};
 use rg_git::protocol::receive_pack::{KeepObjects, KeptObjects};
 use rg_git::protocol::ClientRefusal;
 use rg_process::work_lock::WorkLock;
+use sea_orm::DatabaseConnection;
 
 use crate::operation_lock::{self, OperationLock, Subject};
 
@@ -73,6 +76,111 @@ impl KeepObjects for ObjectsOf {
             Ok(WorkLock::new(lock.file(), lock))
         })
     }
+}
+
+/// How long nobody has written to an unfinished object before it is taken for
+/// left behind. Longer than any git of ours may run: an import has a repository
+/// to itself and does not share the lock.
+const UNFINISHED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Remove from every repository what a git that was killed had begun to write
+/// among its objects, a day after. Once a day, before the repack.
+///
+/// A repository in which something is under way, or that is being moved, is left
+/// for the next day, and so is one without a row, which somebody may be creating.
+pub async fn discard_unfinished_objects(db: &DatabaseConnection, repo_root: &Path) {
+    let root = repo_root.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || {
+        let mut found = rg_git::maintenance::repositories_under(&root)?;
+        // Only these need a lock and a look at the database.
+        found.retain(|repository| !unfinished_objects(repository, UNFINISHED_FOR).is_empty());
+        anyhow::Ok(found)
+    });
+    let found = match found.await.map_err(anyhow::Error::from) {
+        Ok(Ok(found)) => found,
+        Ok(Err(error)) | Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "could not look for what a killed git left in the repositories"
+            );
+            return;
+        }
+    };
+    for path in found {
+        match discard_unfinished_in(db, repo_root, &path).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(
+                repo = %path.display(),
+                removed,
+                "removed what a git that was killed had begun to write"
+            ),
+            Err(error) => tracing::warn!(
+                repo = %path.display(),
+                error = %format!("{error:#}"),
+                "could not remove what a git that was killed had begun to write; the next daily \
+                 pass tries again"
+            ),
+        }
+    }
+}
+
+async fn discard_unfinished_in(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    path: &Path,
+) -> Result<usize> {
+    let owner = path.parent().and_then(Path::file_name);
+    let name = path.file_stem();
+    let (Some(owner), Some(name)) = (
+        owner.and_then(|owner| owner.to_str()),
+        name.and_then(|name| name.to_str()),
+    ) else {
+        return Ok(0);
+    };
+    let Some(repository) = crate::repo::service::find_repo_by_owner_name(db, owner, name).await?
+    else {
+        return Ok(0);
+    };
+    discard_unfinished_of(db, repo_root, repository.id, path).await
+}
+
+/// Clear `path` if it is where the repository `repo_id` is, and nobody is at work
+/// in it or moves it meanwhile.
+async fn discard_unfinished_of(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repo_id: i64,
+    path: &Path,
+) -> Result<usize> {
+    let kept = crate::repo::service::keep_storage_in_place(db, repo_root, repo_id).await;
+    let place = match kept {
+        Ok(place) => place,
+        Err(error) if operation_lock::is_busy(&error) => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    // Since its name was looked up it may have been moved, and the name be that of
+    // another repository.
+    let served = repo_root
+        .join(&place.owner)
+        .join(format!("{}.git", place.name));
+    if served != path {
+        return Ok(0);
+    }
+    let objects = operation_lock::attempt(repo_root, Subject::Objects(repo_id)).await?;
+    let Some(objects) = objects else {
+        return Ok(0);
+    };
+    let path = path.to_path_buf();
+    let work = objects.scope(crate::blocking::change_repository(
+        "removing unfinished objects",
+        move || {
+            Ok(maintenance::discard_unfinished_objects(
+                &path,
+                UNFINISHED_FOR,
+            ))
+        },
+    ));
+    place.lock.scope(work).await
 }
 
 /// Somebody who pushes hears why they have to wait. The API goes by the error.

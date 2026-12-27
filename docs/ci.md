@@ -163,7 +163,7 @@ that reads its history or its locale has to know which one it got.
 
 | | Embedded runner, on the host | Embedded runner, in a container | External runner (`forgekeep-runner`) |
 |---|---|---|---|
-| Workspace | `git worktree add --detach` of the repository at the pipeline's commit, with the full history | The same worktree, mounted at `/workspace` | A **snapshot** of the commit's tree (`git archive`): the files as they are committed, `export-subst` not applied, and **no `.git`** |
+| Workspace | `git worktree add --detach` of the repository at the pipeline's commit, with the full history | The same worktree, mounted at `/workspace` | A **snapshot** of the commit's tree (`git archive`): the files as they are committed, those marked `export-ignore` too, `export-subst` not applied, and **no `.git`** |
 | `git rev-parse HEAD`, `git log`, `git ls-files` | Work | Fail: the worktree's `.git` is a link to the server's repository on the host, which is not mounted into the container | Fail with "not a git repository" |
 
 Wherever `git` cannot see the workspace, `CI_COMMIT_SHA` is the commit and the
@@ -298,6 +298,7 @@ and for the job itself. It says what the job waits for (`action`: `play` or
 | `reason` | |
 |---|---|
 | `not_reached` | The pipeline does not wait at this job yet, or not any more. |
+| `group_over` | The pipeline checks a [merge group](features.md#merge-queue) that has failed, or that has left the merge queue. |
 | `sign_in` | The caller is not signed in. |
 | `no_write_access` | Only somebody with write access starts a manual job. |
 | `not_an_approver` | The caller may not approve this [environment](#environment). |
@@ -724,6 +725,33 @@ deploy:
   says what to do about it.
 - A pipeline that stopped at a `manual` job or an approval still holds its group.
   Run the job, or cancel the pipeline, to let the next one start.
+
+## How many pipelines one push starts
+
+One push starts at most 100 pipelines. Those of the open pull requests from the
+branches it moves count with its own. When there would be more, the default branch
+comes first, then the branches that require status checks together with the heads of
+open pull requests into such branches, then the other protected branches, then the
+rest in the order they were pushed.
+
+The push itself is accepted whole. Who got no pipeline can be seen:
+
+- An open pull request gets a failed pipeline, `Too many pipelines in one push`, for
+  each one it goes without: its own when a workflow is for `pull_request`, and that of
+  its branch when one is for `push`. So it does not pass on the pipeline of another ref
+  at its commit. Retry the failed pipeline to run the checks.
+- One failed entry of the same name on the pipelines page says how many branches, tags
+  and pull requests were to start a pipeline and did not, and names the first 20. It
+  belongs to no commit (`commit_sha` is all zeros), is no status check of any, and
+  cannot be retried.
+
+The author of the first of these pull requests is notified, not those of all.
+
+Whether a branch or a tag without an open pull request was to start a pipeline is looked
+up 200 times past the limit. After that they are only counted.
+
+A later push to a branch starts its pipeline, and where the configuration allows a
+manual run, so does the pipelines page.
 
 ## When the file is wrong
 

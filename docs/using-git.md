@@ -28,7 +28,8 @@ git push origin main
 
 A repository with a pull mirror (**Settings → Mirror**, or
 `POST /api/v1/repos/<owner>/<repo>/mirror`) fetches its upstream on the
-interval it is given, or on **Sync now**, and every pass that succeeds
+interval it is given, or on **Sync now** (which begins a pass and does not wait
+for it: reload the page to see how it went), and every pass that succeeds
 publishes the upstream's branches and tags to the repository clients clone.
 The first pass also points the repository's default branch at the upstream's
 when the repository has no branch of that name yet.
@@ -198,7 +199,8 @@ directories, or with more than 128 MiB of their paths, answers `413`: clone it.
 
 A file that `.gitattributes` marks `export-subst` has its `$Format:…$`
 placeholders (`$Format:%H$`, `$Format:%(describe)$`) filled in, as by
-`git archive`. The server first estimates how much text that makes, and answers
+`git archive`. `$Format:%D$` and `$Format:%d$` list the branches and tags at the
+commit, as in a clone, and none of the refs the server keeps for itself. The server first estimates how much text that makes, and answers
 `413` past 64 MiB in one archive: a message of a megabyte in place of each of a
 hundred `$Format:%B$` is past it. So is an archive in which a marked file is
 larger than 64 MiB, or also has a `working-tree-encoding`. The estimate is on

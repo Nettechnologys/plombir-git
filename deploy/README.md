@@ -611,8 +611,8 @@ there, on SQLite either:
   MySQL this waits for a start at least an hour later. Elsewhere it takes a
   running server a minute.
 - On PostgreSQL and MySQL, what a server was working on when it was killed stays
-  locked for a while: a mirror for six hours, a push mirror for one, an LFS object
-  or a registry blob for 15 minutes.
+  locked for a while: a mirror or a push mirror for six hours, an LFS object or a
+  registry blob for 15 minutes.
 
 If a lock fails for any other reason, such as an NFS server whose lock manager
 does not answer, the request is refused before it changes anything, and the

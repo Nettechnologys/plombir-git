@@ -379,6 +379,46 @@ async fn an_auto_merge_that_lost_the_base_branch_goes_onto_the_new_tip() {
 }
 
 /// A repository without workflows.
+/// Whatever failed an attempt may fail the write that gives the auto-merge back
+/// as well. Without it the auto-merge would be off for good, so it is tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_auto_merge_comes_back_though_the_write_that_returns_it_failed_first() {
+    use sea_orm::ConnectionTrait;
+
+    let fixture = fixture("restoreagain").await;
+    enable_auto_merge(&fixture).await;
+    for trigger in [
+        "CREATE TRIGGER no_merge BEFORE UPDATE OF state ON pull_requests \
+         WHEN NEW.state = 'merging' BEGIN SELECT RAISE(ABORT, 'out of order'); END",
+        "CREATE TRIGGER no_return BEFORE UPDATE OF auto_merge_enabled ON pull_requests \
+         WHEN NEW.auto_merge_enabled BEGIN SELECT RAISE(ABORT, 'out of order'); END",
+    ] {
+        fixture.db.execute_unprepared(trigger).await.unwrap();
+    }
+    let enabled = || async {
+        rg_db::ops::pull_request_ops::find_by_repo_and_number(&fixture.db, fixture.repo.id, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_merge_enabled
+    };
+
+    let (attempt, ()) = tokio::join!(try_auto_merge(&fixture), async {
+        while enabled().await {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        fixture
+            .db
+            .execute_unprepared("DROP TRIGGER no_return")
+            .await
+            .unwrap();
+    });
+
+    assert!(attempt.is_err(), "the merge itself had to fail");
+    assert!(enabled().await, "the auto-merge was lost");
+}
+
 struct NoCi;
 
 impl rg_core::ci::CiTrigger for NoCi {

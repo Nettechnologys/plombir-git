@@ -67,6 +67,7 @@ describe.each([
 ] as const)('a %s job', (status, label, method) => {
 	it.each([
 		['held_code', 'has approved CI of this code yet'],
+		['group_over', 'nothing can come of this merge group any more'],
 		[status === 'manual' ? 'no_write_access' : 'not_an_approver', status === 'manual' ? 'write access' : 'approve this environment'],
 	] as const)('says why the one who reads it cannot answer for it (%s)', async (reason, text) => {
 		const card = await open(detail(status, 'success', status, status, reason));

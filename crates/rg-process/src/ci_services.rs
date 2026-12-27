@@ -400,6 +400,11 @@ impl Drop for StartedServices {
     }
 }
 
+/// Removes the containers named after it, running or not, and the volumes
+/// without a name that Docker made for the `VOLUME`s of their images. A volume
+/// with a name stays.
+pub const REMOVE_CONTAINERS: [&str; 3] = ["rm", "-f", "-v"];
+
 /// Remove the services of the job whose container is `owner`, and their
 /// network, whatever state the job is in. Never fails: what it cannot remove is
 /// logged, and `sweep_orphans` takes it later.
@@ -411,7 +416,7 @@ pub async fn remove_services_of(program: &OsStr, owner: &str) {
         .unwrap_or_default();
     if !containers.is_empty() {
         let mut command = cli(program);
-        command.args(["rm", "-f"]).args(&containers);
+        command.args(REMOVE_CONTAINERS).args(&containers);
         if bounded(&mut command).await.is_none() {
             tracing::warn!(owner, "failed to remove a job's service containers");
         }
@@ -473,7 +478,7 @@ pub async fn remove_everything_of(
             }
             return Ok(());
         }
-        let mut remove = vec!["rm", "-f"];
+        let mut remove = REMOVE_CONTAINERS.to_vec();
         remove.extend(left.iter().map(String::as_str));
         // What it says is not the answer, the next listing is.
         if let Err(error) = run_docker(program, &remove).await {
@@ -654,7 +659,7 @@ fn remove_services_of_blocking(program: &OsStr, owner: &str) {
         .map(|stdout| stdout.split_whitespace().map(str::to_string).collect())
         .unwrap_or_default();
     if !containers.is_empty() {
-        let mut args = vec!["rm", "-f"];
+        let mut args = REMOVE_CONTAINERS.to_vec();
         args.extend(containers.iter().map(String::as_str));
         if run(&args).is_none() {
             tracing::warn!(owner, "failed to remove a dropped job's service containers");
@@ -1034,7 +1039,7 @@ pub async fn sweep_orphans(program: &OsStr) {
             container = name,
             "removing the container of a job whose runner is gone"
         );
-        if bounded(cli(program).args(["rm", "-f", name]))
+        if bounded(cli(program).args(REMOVE_CONTAINERS).arg(name))
             .await
             .is_none()
         {

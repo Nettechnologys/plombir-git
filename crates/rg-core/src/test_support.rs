@@ -101,6 +101,20 @@ pub(crate) async fn write_migrated_database(path: &std::path::Path) {
     std::fs::write(path, migrated).expect("write the migrated database");
 }
 
+/// A migrated database in a file of `directory`, for work that is dropped while
+/// it runs. A query cut short takes its connection along, and a database in
+/// memory goes with its only one.
+pub(crate) async fn migrated_file_database(
+    directory: &std::path::Path,
+) -> sea_orm::DatabaseConnection {
+    let path = directory.join("test.db");
+    write_migrated_database(&path).await;
+    let url = format!("sqlite://{}", path.display());
+    rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .expect("connect test database")
+}
+
 /// A remote that speaks HTTP Basic: 401 until an `Authorization` header shows
 /// up, then 403 so `git` stops instead of retrying. Returns the bound address,
 /// number of requests, and the credentials the remote actually received.

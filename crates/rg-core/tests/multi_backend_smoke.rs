@@ -282,7 +282,7 @@ async fn exercise_admin_user_mutation_contract(db: &DatabaseConnection, suffix: 
     rg_db::ops::user_ops::record_failed_login(db, ordinary.id, 5)
         .await
         .expect("seed a failed login on the open account");
-    let unlocked = rg_db::ops::user_ops::reset_login_failures_if_open(db, ordinary.id)
+    let unlocked = rg_db::ops::user_ops::reset_login_failures_if_open(db, &ordinary)
         .await
         .expect("reset failures on the open account")
         .expect("the ordinary unlock target remains open");
@@ -363,7 +363,7 @@ async fn exercise_admin_user_mutation_contract(db: &DatabaseConnection, suffix: 
             .expect("claim the admin-unlock account for retirement")
     );
     assert!(
-        rg_db::ops::user_ops::reset_login_failures_if_open(db, retiring_unlock.id)
+        rg_db::ops::user_ops::reset_login_failures_if_open(db, &retiring_unlock)
             .await
             .expect("retirement is an outcome, not an admin-unlock database error")
             .is_none(),
@@ -378,7 +378,7 @@ async fn exercise_admin_user_mutation_contract(db: &DatabaseConnection, suffix: 
         .await
         .expect("finish deleting the admin-unlock account"));
     assert!(
-        rg_db::ops::user_ops::reset_login_failures_if_open(db, retiring_unlock.id)
+        rg_db::ops::user_ops::reset_login_failures_if_open(db, &retiring_unlock)
             .await
             .expect("physical deletion is an outcome, not an admin-unlock database error")
             .is_none()
@@ -398,7 +398,7 @@ async fn exercise_login_finalization_contract(db: &DatabaseConnection, suffix: &
     rg_db::ops::user_ops::record_failed_login(db, plain.id, 5)
         .await
         .expect("seed a failed primary-factor attempt");
-    let plain = rg_db::ops::user_ops::finalize_primary_login(db, plain.id)
+    let plain = rg_db::ops::user_ops::finalize_password_login(db, &plain)
         .await
         .expect("finalize an open plain account")
         .expect("the plain account remains open");
@@ -408,6 +408,43 @@ async fn exercise_login_finalization_contract(db: &DatabaseConnection, suffix: &
         plain.last_login_at.is_some(),
         "a primary factor completes login while MFA is off"
     );
+
+    // The password is proof for the account it was checked against, not for the
+    // one that has another password, or other sessions, by now.
+    use rg_db::ops::user_ops::{finalize_password_login, reset_login_failures_if_open};
+    rg_db::ops::user_ops::record_failed_login(db, plain.id, 5)
+        .await
+        .expect("seed a failure that a refused login must leave");
+    for checked in [
+        rg_db::entities::user::Model {
+            session_version: plain.session_version - 1,
+            ..plain.clone()
+        },
+        rg_db::entities::user::Model {
+            password_hash: "the one before".into(),
+            ..plain.clone()
+        },
+    ] {
+        assert!(finalize_password_login(db, &checked)
+            .await
+            .expect("a changed password is an outcome")
+            .is_none());
+        assert!(reset_login_failures_if_open(db, &checked)
+            .await
+            .expect("a changed password is an outcome")
+            .is_none());
+        let kept = rg_db::ops::user_ops::find_by_id(db, plain.id)
+            .await
+            .expect("read the account")
+            .expect("the account exists");
+        assert_eq!(kept.login_attempts, 1, "a refused login reset the count");
+    }
+    for _ in 0..2 {
+        assert!(reset_login_failures_if_open(db, &plain)
+            .await
+            .expect("nothing changed")
+            .is_some());
+    }
 
     let mfa = rg_db::ops::user_ops::create_user(
         db,
@@ -434,7 +471,7 @@ async fn exercise_login_finalization_contract(db: &DatabaseConnection, suffix: &
         "a fresh primary-factor challenge erased the second-factor failure"
     );
     assert_eq!(pending.last_login_at, None);
-    let pending = rg_db::ops::user_ops::reset_login_failures_if_open(db, mfa.id)
+    let pending = rg_db::ops::user_ops::reset_login_failures_if_open(db, &pending)
         .await
         .expect("finalize a password-only noninteractive attempt")
         .expect("the MFA account remains open");
@@ -1912,6 +1949,98 @@ async fn exercise_released_queue_entry_contract(
     ));
 }
 
+/// W15S-R1 and W15S-R2: whether a job of a merge group may be let go on, by the
+/// work that failed beside it and by the entry of the queue.
+async fn exercise_merge_group_gate_contract(db: &DatabaseConnection, repo_id: i64, actor_id: i64) {
+    use rg_db::ops::{merge_queue_ops, pipeline_ops};
+
+    let pr = portable_merge_queue_pr(db, repo_id, actor_id, 11).await;
+    let entry = merge_queue_ops::enqueue(db, repo_id, pr.id, actor_id, "merge")
+        .await
+        .expect("enqueue the portable gated fixture")
+        .expect("the portable parents remain live");
+    let sha = "c".repeat(40);
+    let pipeline_id = pipeline_ops::create_pipeline(
+        db,
+        repo_id,
+        &sha,
+        &format!("refs/merge-queue/{}", entry.id),
+        pipeline_ops::MERGE_GROUP_TRIGGER,
+        None,
+    )
+    .await
+    .expect("create the pipeline of a merge group")
+    .id;
+    let stage_id = pipeline_ops::create_stage(db, pipeline_id, "build", 0)
+        .await
+        .expect("create the stage of a merge group")
+        .id;
+    let mut jobs = Vec::new();
+    for (name, allowed, status) in [
+        ("allowed", true, "failed"),
+        ("test", false, "success"),
+        ("deploy", false, "manual"),
+    ] {
+        let job_id = pipeline_ops::create_job(
+            db,
+            stage_id,
+            name,
+            "true",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            allowed,
+            None,
+            (status == "manual").then_some("manual"),
+            None,
+        )
+        .await
+        .expect("create a job of a merge group")
+        .id;
+        pipeline_ops::update_job_result(db, job_id, status, None, None, None, None)
+            .await
+            .expect("settle a job of a merge group");
+        jobs.push(job_id);
+    }
+    pipeline_ops::update_stage_status(db, stage_id, "manual", None, None)
+        .await
+        .expect("park the stage of a merge group");
+    pipeline_ops::update_pipeline_status(db, pipeline_id, "manual", None, None)
+        .await
+        .expect("park the pipeline of a merge group");
+    let play = || {
+        pipeline_ops::play_manual_job_and_resume_pipeline_chain(db, pipeline_id, stage_id, jobs[2])
+    };
+    let refused = |played: anyhow::Result<bool>| {
+        played.is_err_and(|error| error.is::<pipeline_ops::MergeGroupOver>())
+    };
+
+    assert!(refused(play().await), "no entry names the pipeline");
+    assert!(merge_queue_ops::set_merge_group(
+        db,
+        entry.id,
+        entry.attempt_number,
+        &sha,
+        &sha,
+        &sha,
+        pipeline_id,
+    )
+    .await
+    .expect("name the pipeline"));
+    let settle = |status: &'static str| {
+        pipeline_ops::update_job_result(db, jobs[1], status, None, None, None, None)
+    };
+    settle("failed").await.expect("fail a job of a merge group");
+    assert!(refused(play().await), "a job of the group has failed");
+    settle("success")
+        .await
+        .expect("pass a job of a merge group");
+    assert!(play().await.expect("play a job of a sound merge group"));
+}
+
 async fn exercise_auto_merge_attempt_contract(
     db: &DatabaseConnection,
     owner: &rg_db::entities::user::Model,
@@ -1935,6 +2064,14 @@ async fn exercise_auto_merge_attempt_contract(
         .unwrap()
         .unwrap();
     assert_eq!(enabled.auto_merge_enabled_at, stored.auto_merge_enabled_at);
+    let waiting = || async {
+        let mut waiting = pull_request_ops::list_waiting_auto_merges(db)
+            .await
+            .expect("list the auto-merges that wait");
+        waiting.retain(|(id, _)| *id == pr.id);
+        waiting
+    };
+    assert_eq!(waiting().await, [(pr.id, stored.updated_at)]);
     assert!(pull_request_ops::claim_auto_merge(db, &enabled)
         .await
         .unwrap());
@@ -1945,6 +2082,7 @@ async fn exercise_auto_merge_attempt_contract(
             .unwrap()
             .auto_merge_enabled
     );
+    assert!(waiting().await.is_empty(), "an attempt holds it");
     pull_request_ops::restore_auto_merge(db, &enabled)
         .await
         .unwrap();
@@ -2066,6 +2204,7 @@ async fn exercise_merge_queue_parent_delete_contract(
 
     exercise_failing_queue_entry_contract(db, repo_delete_repo_id, actor_id).await;
     exercise_released_queue_entry_contract(db, repo_delete_repo_id, actor_id).await;
+    exercise_merge_group_gate_contract(db, repo_delete_repo_id, actor_id).await;
 
     let terminal_pr = portable_merge_queue_pr(db, repo_delete_repo_id, actor_id, 2).await;
     let terminal = rg_db::ops::merge_queue_ops::enqueue(
@@ -6615,7 +6754,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         .expect("locked user exists");
     assert_eq!(locked_user.login_attempts, 5);
     assert!(locked_user.locked_until.is_some());
-    rg_db::ops::user_ops::reset_login_failures_if_open(&db, user.id)
+    rg_db::ops::user_ops::reset_login_failures_if_open(&db, &locked_user)
         .await
         .expect("reset failed logins")
         .expect("locked user remains open");
@@ -9327,6 +9466,16 @@ async fn held_jobs_are_portable() {
             .is_empty(),
         "setup has not run"
     );
+    assert_eq!(
+        pipeline_condition_ops::repositories_with_deferred_jobs(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|id| *id == repo.id)
+            .count(),
+        1,
+        "a repository is named once, however many jobs of it are held"
+    );
     pipeline_ops::finish_embedded_job(
         &db,
         pipeline.id,
@@ -9383,6 +9532,13 @@ async fn held_jobs_are_portable() {
     assert_eq!(
         (skipped_job.status.as_str(), skipped_job.deferred_condition),
         ("skipped", None)
+    );
+    assert!(
+        !pipeline_condition_ops::repositories_with_deferred_jobs(&db)
+            .await
+            .unwrap()
+            .contains(&repo.id),
+        "no job of it is held any more"
     );
     assert!(pipeline_ops::assign_job(&db, released, runner.id)
         .await

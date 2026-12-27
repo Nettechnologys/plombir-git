@@ -130,6 +130,105 @@ async fn an_archive_whose_placeholders_make_too_much_text_is_refused_before_it_b
     );
 }
 
+/// `%D` and its like list the refs at the commit. The ones the server keeps for
+/// itself are shown to nobody, and are not listed there either.
+#[tokio::test]
+async fn an_archive_names_only_the_refs_that_clients_are_shown() {
+    const OWNER: &str = "subst-refs";
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (token, _) = register_full(&base, OWNER, "subst-refs@example.com").await;
+    create_repo(&base, &token, "subst").await;
+    let bare = repo_root.join(OWNER).join("subst.git");
+    let sha = commit(
+        &bare,
+        &[
+            (".gitattributes", "version export-subst\n".to_string()),
+            (
+                "version",
+                "$Format:%D$|$Format:%d$|$Format:%(describe)$|$Format:%H$".to_string(),
+            ),
+        ],
+        "released",
+    );
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(&bare, &["update-ref", "refs/heads/main", &sha]);
+    let tagger = [
+        "-c",
+        "user.name=Archiver",
+        "-c",
+        "user.email=archiver@example.invalid",
+    ];
+    git(
+        &bare,
+        &[&tagger[..], &["tag", "-m", "one", "v1", &sha]].concat(),
+    );
+    // Refs are read where they are, packed or not.
+    for refname in ["refs/forks/9/head", "refs/imported-pulls/3"] {
+        git(&bare, &["update-ref", refname, &sha]);
+    }
+    git(&bare, &["pack-refs", "--all"]);
+    for refname in ["refs/merge-queue/7", "refs/plombir/pr/1/head"] {
+        git(&bare, &["update-ref", refname, &sha]);
+    }
+
+    let named = "HEAD -> main, tag: v1";
+    for asked in ["main", "v1", &sha] {
+        let response = reqwest::Client::new()
+            .get(format!(
+                "{base}/api/v1/repos/{OWNER}/subst/archive/{asked}.tar.gz"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{asked}");
+        let archive = response.bytes().await.unwrap();
+        assert_eq!(
+            file_of(flate2::read::GzDecoder::new(&archive[..]), "version"),
+            format!("{named}| ({named})|v1|{sha}"),
+            "{asked}"
+        );
+    }
+    // An archive that nobody reads to its end leaves nothing behind either.
+    let staged = repo_root.join(".tmp/archive-refs");
+    let left = || std::fs::read_dir(&staged).unwrap().count();
+    let mut random = 1u64;
+    let noise = std::iter::repeat_with(|| {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        char::from(b'!' + (random >> 33) as u8 % 90)
+    });
+    let sha = commit(
+        &bare,
+        &[
+            (".gitattributes", "version export-subst\n".to_string()),
+            ("noise", noise.take(48 * 1024 * 1024).collect()),
+            ("version", "$Format:%D$".to_string()),
+        ],
+        "large",
+    );
+    git(&bare, &["update-ref", "refs/heads/main", &sha]);
+    let mut response = reqwest::Client::new()
+        .get(format!(
+            "{base}/api/v1/repos/{OWNER}/subst/archive/main.tar.gz"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.chunk().await.unwrap().is_some());
+    assert_eq!(left(), 1, "git works in a directory of its own");
+    drop(response);
+    for _ in 0..200 {
+        if left() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the directory of an abandoned archive is still there");
+}
+
 /// The embedded runner checks the commit out, and a checkout fills nothing in.
 #[tokio::test]
 async fn an_external_runner_gets_the_files_as_they_are_committed() {
@@ -152,7 +251,11 @@ async fn an_external_runner_gets_the_files_as_they_are_committed() {
     let sha = commit(
         &repo_root.join(OWNER).join("subst.git"),
         &[
-            (".gitattributes", "version export-subst\n".to_string()),
+            (
+                ".gitattributes",
+                "version export-subst\ntests.txt export-ignore\n".to_string(),
+            ),
+            ("tests.txt", "tests".to_string()),
             ("version", content.to_string()),
         ],
         "a message",
@@ -191,4 +294,6 @@ async fn an_external_runner_gets_the_files_as_they_are_committed() {
     assert_eq!(response.status(), 200);
     let archive = response.bytes().await.unwrap();
     assert_eq!(file_of(&archive[..], "version"), content);
+    // card_34b64025151b: a job gets what a checkout has.
+    assert_eq!(file_of(&archive[..], "tests.txt"), "tests");
 }

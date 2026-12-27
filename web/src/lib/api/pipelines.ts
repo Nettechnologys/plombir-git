@@ -56,6 +56,7 @@ export interface PipelineSummary {
 /** Why the caller may not let a job go on (`JobGateResponse.reason`). */
 export type JobGateReason =
   | 'not_reached'
+  | 'group_over'
   | 'sign_in'
   | 'no_write_access'
   | 'not_an_approver'

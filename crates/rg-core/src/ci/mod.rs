@@ -3,9 +3,12 @@
 pub mod cron;
 pub mod embedded_runners;
 pub mod log_write_queue;
+mod push_limit;
 pub mod schedule;
 pub mod tool_caches;
 pub mod workspaces;
+
+pub use push_limit::{publish_left_out, PushPipelines, MAX_PIPELINES_PER_PUSH, NO_COMMIT};
 
 use anyhow::{Context, Result};
 use sea_orm::{DatabaseConnection, TransactionTrait};
@@ -217,6 +220,22 @@ pub fn receives_ci_secrets(trigger_type: &str) -> bool {
 /// card_569b140e762a).
 pub fn checks_the_commit(trigger_type: &str) -> bool {
     trigger_type != AGENT_RUN_EVENT
+}
+
+/// Whether what waits to be merged is looked at again, now that `pipeline` has
+/// come to its status.
+///
+/// A success may be the one a merge waited for. The merge queue also goes on
+/// after a group that has failed, and one that has failed may say so only by
+/// waiting for a person: the queue is what finds that out.
+pub fn moves_waiting_merges(pipeline: &rg_db::entities::pipeline::Model) -> bool {
+    match pipeline.status.as_str() {
+        "success" => checks_the_commit(&pipeline.trigger_type),
+        "failed" | "manual" | "waiting_approval" => {
+            pipeline.trigger_type == rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER
+        }
+        _ => false,
+    }
 }
 
 /// The event a cron tick of `on: schedule` runs a workflow under.
@@ -850,7 +869,25 @@ pub async fn publish_configuration_failure(
     params: ConfigurationFailureParams<'_>,
     error: &anyhow::Error,
 ) -> Result<Option<i64>> {
-    publish_failure(params, error, false).await
+    let Some(log) = rejected_configuration_log(error) else {
+        return Ok(None);
+    };
+    let text = FailedPipelineText {
+        run_name: None,
+        stage: "configuration",
+        job: "CI configuration",
+        log,
+    };
+    publish_failure(params, text, false).await.map(Some)
+}
+
+fn rejected_configuration_log(error: &anyhow::Error) -> Option<String> {
+    let reason = &error
+        .downcast_ref::<crate::error::InvalidRequest>()?
+        .message;
+    Some(format!(
+        "CI configuration rejected before any job could run.\n\n{reason}\n"
+    ))
 }
 
 /// [`publish_configuration_failure`] for a push that was withheld: written once
@@ -859,25 +896,51 @@ pub async fn publish_withheld_push_failure(
     params: ConfigurationFailureParams<'_>,
     error: &anyhow::Error,
 ) -> Result<Option<i64>> {
-    publish_failure(params, error, true).await
+    let Some(log) = rejected_configuration_log(error) else {
+        return Ok(None);
+    };
+    let text = FailedPipelineText {
+        run_name: None,
+        stage: "configuration",
+        job: "CI configuration",
+        log,
+    };
+    publish_failure(params, text, true).await.map(Some)
+}
+
+/// What a pipeline that failed before it had a job says.
+struct FailedPipelineText {
+    run_name: Option<&'static str>,
+    stage: &'static str,
+    job: &'static str,
+    log: String,
 }
 
 async fn publish_failure(
     params: ConfigurationFailureParams<'_>,
-    error: &anyhow::Error,
+    text: FailedPipelineText,
     withheld_push: bool,
-) -> Result<Option<i64>> {
-    let Some(reason) = error
-        .downcast_ref::<crate::error::InvalidRequest>()
-        .map(|invalid| invalid.message.clone())
-    else {
-        return Ok(None);
-    };
+) -> Result<i64> {
+    let db = crate::db::Db::new(
+        params.db.clone(),
+        params.write_pool.unwrap_or(params.db).clone(),
+    )
+    .with_notifier(params.notifier.cloned());
+    let pipeline_id = write_failure(params, text, withheld_push).await?;
+    crate::notification::thread::notify_ci_failed(&db, pipeline_id);
+    Ok(pipeline_id)
+}
 
+/// [`publish_failure`] that nobody is told of.
+async fn write_failure(
+    params: ConfigurationFailureParams<'_>,
+    text: FailedPipelineText,
+    withheld_push: bool,
+) -> Result<i64> {
     let ConfigurationFailureParams {
         db,
-        write_pool,
-        notifier,
+        write_pool: _,
+        notifier: _,
         repo_id,
         commit_sha,
         ref_name,
@@ -889,7 +952,6 @@ async fn publish_failure(
         schedule,
     } = params;
     let now = chrono::Utc::now().naive_utc();
-    let log = format!("CI configuration rejected before any job could run.\n\n{reason}\n");
     let tx = db
         .begin()
         .await
@@ -912,26 +974,13 @@ async fn publish_failure(
                 head_branch,
                 previous_sha,
                 schedule: schedule.map(|run| (run.workflow, run.cron)),
-                run_name: None,
+                run_name: text.run_name,
             },
         )
         .await?;
-        let stage =
-            rg_db::ops::pipeline_ops::create_stage(&tx, pipeline.id, "configuration", 0).await?;
+        let stage = rg_db::ops::pipeline_ops::create_stage(&tx, pipeline.id, text.stage, 0).await?;
         let job = rg_db::ops::pipeline_ops::create_job(
-            &tx,
-            stage.id,
-            "CI configuration",
-            "",
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
+            &tx, stage.id, text.job, "", None, None, None, None, None, None, false, None, None,
             None,
         )
         .await?;
@@ -940,7 +989,7 @@ async fn publish_failure(
             job.id,
             "failed",
             Some(1),
-            Some(&log),
+            Some(&text.log),
             Some(now),
             Some(now),
         )
@@ -991,12 +1040,7 @@ async fn publish_failure(
     tx.commit()
         .await
         .context("db: commit CI configuration failure graph")?;
-    crate::notification::thread::notify_ci_failed(
-        &crate::db::Db::new(db.clone(), write_pool.unwrap_or(db).clone())
-            .with_notifier(notifier.cloned()),
-        pipeline_id,
-    );
-    Ok(Some(pipeline_id))
+    Ok(pipeline_id)
 }
 
 /// Trait for CI pipeline triggering, implemented by `rg-ci`.
@@ -1077,6 +1121,18 @@ pub trait CiTrigger: Send + Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
         let answer = self.has_workflow_for_event_checked(query);
         Box::pin(async move { answer })
+    }
+
+    /// Whether [`Self::trigger_pipeline`] for this event would leave a pipeline, be
+    /// it only the failed one that names what is wrong with the configuration.
+    ///
+    /// For a push that starts no more of them, which is to say how many it left out.
+    /// A test double whose configuration selects every push inherits this default.
+    fn would_start_pipeline_async<'a>(
+        &'a self,
+        query: WorkflowEventQuery<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+        self.has_ci_config_checked_async(query.repo_path, query.commit_sha)
     }
 
     /// Return the validated manual-run form at an immutable commit.

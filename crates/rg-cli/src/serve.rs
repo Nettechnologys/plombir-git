@@ -1927,8 +1927,13 @@ fn spawn_maintenance_tasks(
     storage: &ServeStorage,
     shutdown_rx: &tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<Vec<tokio::task::JoinHandle<()>>> {
+    let (db, repo_root) = (storage.db.clone(), storage.repo_root.clone());
     let mut workers = vec![rg_git::maintenance::spawn_daily(
         storage.repo_root.clone(),
+        move || {
+            let (db, repo_root) = (db.clone(), repo_root.clone());
+            async move { rg_core::repo::discard_unfinished_objects(&db, &repo_root).await }
+        },
         shutdown_rx.clone(),
     )];
     workers.push(spawn_recovery_watch(storage, shutdown_rx));

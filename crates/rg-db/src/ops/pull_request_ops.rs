@@ -464,6 +464,31 @@ pub async fn list_open_with_head(
         .context("db: find PRs for source branch")
 }
 
+/// Open PRs whose head is one of the named branches of this source repository.
+pub async fn list_open_with_heads(
+    db: &DatabaseConnection,
+    source_repo_id: i64,
+    head_branches: &[String],
+) -> Result<Vec<PullRequest>> {
+    let mut open = Vec::new();
+    for names in head_branches.chunks(COMMITS_PER_QUERY) {
+        open.extend(
+            PrEntity::find()
+                .filter(head_repository_condition(source_repo_id))
+                .filter(exact::is_in(
+                    db.get_database_backend(),
+                    pull_request::Column::HeadBranch,
+                    names,
+                ))
+                .filter(pull_request::Column::State.eq("open"))
+                .all(db)
+                .await
+                .context("db: find PRs for source branches")?,
+        );
+    }
+    Ok(open)
+}
+
 pub(crate) fn open_with_head_query(
     backend: DbBackend,
     source_repo_id: i64,
@@ -504,7 +529,7 @@ pub async fn list_open_with_head_under(
         .collect())
 }
 
-/// Commits asked about in one statement. SQLite binds at most 32766 values.
+/// Commits, or branches, asked about in one statement. SQLite binds at most 32766 values.
 const COMMITS_PER_QUERY: usize = 1000;
 
 /// The merged pull requests of `repo_id` whose merge left their base branch at
@@ -777,6 +802,24 @@ pub async fn list_auto_merge_for_head_commit(
         .all(db)
         .await
         .context("db: list auto-merge PRs for head commit")
+}
+
+/// Every pull request of the instance whose auto-merge is on and may take place,
+/// as `(id, updated_at)`.
+pub async fn list_waiting_auto_merges(
+    db: &DatabaseConnection,
+) -> Result<Vec<(i64, chrono::DateTime<chrono::Utc>)>> {
+    PrEntity::find()
+        .select_only()
+        .columns([pull_request::Column::Id, pull_request::Column::UpdatedAt])
+        .filter(pull_request::Column::State.eq("open"))
+        .filter(pull_request::Column::AutoMergeEnabled.eq(true))
+        .filter(pull_request::Column::IsDraft.eq(false))
+        .order_by_asc(pull_request::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list the pull requests that wait for auto-merge")
 }
 
 /// Open pull requests whose head is `commit_sha` and that `repo_id` speaks for,

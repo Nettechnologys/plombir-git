@@ -5,7 +5,8 @@
 //! graceful compensation cannot run after `SIGKILL`, and the artifact row is
 //! otherwise the only durable handle by which retention can find the bytes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -97,6 +98,126 @@ pub async fn publish_from_file(
         }
     })
     .await
+}
+
+/// Where the archives of a job wait to be published.
+pub fn staging_directory(repo_root: &Path, job_id: i64) -> PathBuf {
+    staging_root(repo_root).join(job_id.to_string())
+}
+
+fn staging_root(repo_root: &Path) -> PathBuf {
+    repo_root.join("_artifacts").join("jobs")
+}
+
+/// Delete the archives that nobody has written to for `older_than` and no row
+/// names: whoever staged them was killed before they were published. Returns how
+/// many could not be settled and stay for the next start.
+pub(crate) async fn discard_unpublished_archives(
+    db: &rg_db::DatabaseConnection,
+    repo_root: &Path,
+    older_than: Duration,
+) -> usize {
+    let root = staging_root(repo_root);
+    let found = tokio::task::spawn_blocking(move || stale_archives(&root, older_than)).await;
+    let mut failed = 0;
+    for (job_id, archives) in found.unwrap_or_default() {
+        let named = match rg_db::ops::artifact_ops::list_file_paths(db, job_id).await {
+            Ok(named) => named,
+            Err(error) => {
+                tracing::warn!(
+                    job_id,
+                    error = %format!("{error:#}"),
+                    "could not find out whether the archives a CI job staged were published; they \
+                     stay there for the next start"
+                );
+                failed += archives.len();
+                continue;
+            }
+        };
+        for archive in archives {
+            // By the name alone: the root may have moved since the row was written.
+            if named
+                .iter()
+                .any(|named| Path::new(named).file_name() == archive.file_name())
+            {
+                continue;
+            }
+            match tokio::fs::remove_file(&archive).await {
+                Ok(()) => tracing::info!(
+                    job_id,
+                    path = %archive.display(),
+                    "removed the archive of an artifact that was never published"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(
+                        job_id,
+                        path = %archive.display(),
+                        %error,
+                        "could not remove the archive of an artifact that was never published"
+                    );
+                    failed += 1;
+                }
+            }
+        }
+        // It holds nothing but staged archives. One with something left in it stays.
+        let directory = staging_directory(repo_root, job_id);
+        if let Err(error) = tokio::fs::remove_dir(&directory).await {
+            use std::io::ErrorKind::{DirectoryNotEmpty, NotFound};
+            if !matches!(error.kind(), DirectoryNotEmpty | NotFound) {
+                tracing::warn!(
+                    job_id,
+                    path = %directory.display(),
+                    %error,
+                    "could not remove the empty directory of a CI job's staged archives"
+                );
+            }
+        }
+    }
+    failed
+}
+
+/// The archives under `root` untouched for `older_than`, by job.
+fn stale_archives(root: &Path, older_than: Duration) -> Vec<(i64, Vec<PathBuf>)> {
+    let entries_of = |directory: &Path| match std::fs::read_dir(directory) {
+        Ok(entries) => entries.flatten().collect(),
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %directory.display(),
+                    %error,
+                    "could not look for archives of CI artifacts that were never published"
+                );
+            }
+            Vec::new()
+        }
+    };
+    let is_stale = |entry: &std::fs::DirEntry| {
+        // Of the entry itself, not of what a link leads to.
+        let metadata = entry.metadata().ok()?;
+        let age = metadata.modified().ok()?.elapsed().ok()?;
+        Some(metadata.is_file() && age >= older_than)
+    };
+    let mut found = Vec::new();
+    for job in entries_of(root) {
+        let Some(job_id) = job.file_name().to_str().and_then(|id| id.parse().ok()) else {
+            continue;
+        };
+        if !job.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let mut archives = entries_of(&job.path());
+        archives.retain(|entry| {
+            let name = entry.file_name();
+            name.to_str()
+                .is_some_and(crate::staging::is_artifact_archive_spool)
+                && is_stale(entry) == Some(true)
+        });
+        if !archives.is_empty() {
+            found.push((job_id, archives.iter().map(|entry| entry.path()).collect()));
+        }
+    }
+    found
 }
 
 /// Finish the graceful failure path without weakening the crash path.

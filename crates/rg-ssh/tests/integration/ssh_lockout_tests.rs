@@ -148,6 +148,42 @@ async fn failed_ssh_passwords_lock_the_account() {
     h.server.abort();
 }
 
+/// card_787323680dd1: a password that was changed, or whose sessions were ended,
+/// after it was checked opens no SSH session: nothing would end it afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_password_changed_after_the_check_opens_no_session() {
+    let h = harness("ssh_changed").await;
+    let before = h.user().await;
+    for change in [
+        "session_version = session_version + 1",
+        "password_hash = 'another'",
+    ] {
+        h.db.execute_unprepared(&format!(
+            "CREATE TRIGGER change_password BEFORE UPDATE OF login_attempts ON users \
+             BEGIN UPDATE users SET {change} WHERE id = OLD.id; END"
+        ))
+        .await
+        .expect("install the competing change");
+        assert!(
+            !h.try_password("ssh_changed", PASSWORD).await,
+            "a session was opened in spite of `{change}`"
+        );
+        assert_eq!(h.user().await.login_attempts, 0, "the password was right");
+
+        h.db.execute_unprepared("DROP TRIGGER change_password")
+            .await
+            .expect("remove the competing change");
+        h.db.execute_unprepared(&format!(
+            "UPDATE users SET password_hash = '{}'",
+            before.password_hash
+        ))
+        .await
+        .expect("put the password back");
+        assert!(h.try_password("ssh_changed", PASSWORD).await);
+    }
+    h.server.abort();
+}
+
 /// A lock set anywhere — the web login, an administrator, this SSH door — has
 /// to hold on this one, and the rejection has to be filed as such.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

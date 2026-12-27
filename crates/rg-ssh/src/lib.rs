@@ -2369,9 +2369,9 @@ impl SshHandler {
 
         match attempt {
             Ok(rg_core::auth::lockout::PasswordAttempt::Accepted(account)) => {
-                // The generation is read from the row this password was checked
-                // against by the lifecycle finalizer, so a reset racing the
-                // credential lookup cannot make this session stale at birth.
+                // The generation of the row this password was checked against:
+                // had it changed since, the finalizer would have refused, so a
+                // password reset ends this session like every other.
                 self.authenticated_identity = Some(AuthenticatedIdentity::User {
                     user_id: account.id,
                     credential: UserCredential::Password {

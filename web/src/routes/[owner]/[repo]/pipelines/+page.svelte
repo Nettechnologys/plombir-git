@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { goto } from '$app/navigation';
   import { page } from '$app/state';
+  import { untrack } from 'svelte';
   import { onDestroy } from 'svelte';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import PipelineBadge from '#lib/components/PipelineBadge.svelte';
@@ -18,6 +20,8 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Pagination from '#lib/components/Pagination.svelte';
+  import { leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
   import { parseServerTime } from '#lib/serverTime';
   import { personGate, type PersonGate } from '#lib/pipelineGate';
 
@@ -31,6 +35,8 @@
   const permission = viewerPermission(() => owner, () => repo);
   const canWrite = $derived(permission.canWrite);
   let pipelineList = $state<PipelineSummary[]>([]);
+  let currentPage = $derived(pageNumber(page.url));
+  let totalPages = $state<number | null>(null);
   let selectedPipeline = $state<any>(null);
   let selectedPipelineId = $state<number | null>(null);
   let loading = $state(true);
@@ -109,6 +115,7 @@
     }
     disconnectJobLogSocket();
     pipelineList = [];
+    totalPages = null;
     selectedPipeline = null;
     selectedPipelineId = null;
     selectedJob = null;
@@ -132,9 +139,13 @@
     busyJobIds = new Set();
     loading = true;
     error = '';
-    void loadPipelines(expectedOwner, expectedRepo);
     void loadTriggerRefs(expectedOwner, expectedRepo);
     return () => { if (refreshInterval) clearInterval(refreshInterval); };
+  });
+
+  $effect(() => {
+    const expected = [owner, repo, currentPage] as const;
+    untrack(() => void loadPipelines(...expected));
   });
 
   $effect(() => {
@@ -216,12 +227,22 @@
     return linkedId(page.url.searchParams.get('pipeline'));
   }
 
-  async function loadPipelines(expectedOwner: string, expectedRepo: string) {
+  /** Another page of the list. The pipeline a link named stays in the address. */
+  function pageHref(number: number): string {
+    return listHref(`/${owner}/${repo}/pipelines`, number, {
+      pipeline: page.url.searchParams.get('pipeline') ?? undefined,
+    });
+  }
+
+  async function loadPipelines(expectedOwner: string, expectedRepo: string, expectedPage = currentPage) {
     const claim = pipelineListRequests.begin(expectedOwner, expectedRepo);
     try {
-      loading = true;
-      const pipeResult = await pipelines.list(expectedOwner, expectedRepo);
+      // The pipeline that is open stays on the screen while its list changes.
+      loading = pipelineList.length === 0;
+      const pipeResult = await pipelines.list(expectedOwner, expectedRepo, expectedPage);
       if (!pipelineListRequests.owns(claim, owner, repo)) return;
+      if (await leftForLastPage(expectedPage, pipeResult, pageHref)) return;
+      totalPages = pipeResult.pagination?.total_pages ?? 1;
       pipelineList = pipeResult.data;
       if (selectedPipelineId === null) {
         // A link names its pipeline — the API's `html_url` is
@@ -233,7 +254,10 @@
         }
       }
     } catch (e: any) {
-      if (pipelineListRequests.owns(claim, owner, repo)) error = e.message;
+      if (pipelineListRequests.owns(claim, owner, repo)) {
+        error = e.message;
+        totalPages = null;
+      }
     } finally {
       if (pipelineListRequests.owns(claim, owner, repo)) loading = false;
     }
@@ -272,7 +296,6 @@
     }
 
     triggerSchemaLoading = true;
-    error = '';
     try {
       const schema = await pipelines.workflowDispatchSchema(expectedOwner, expectedRepo, requestedRef);
       if (!triggerSchemaRequests.owns(claim, owner, repo, triggerRef.trim())) return;
@@ -480,7 +503,9 @@
     try {
       const created = await pipelines.trigger(expectedOwner, expectedRepo, requestedRef, expectedInputs);
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
-      await loadPipelines(expectedOwner, expectedRepo);
+      // The new one is at the top of the first page.
+      if (currentPage > 1) await goto(pageHref(1), { reset: false });
+      else await loadPipelines(expectedOwner, expectedRepo);
       await selectPipeline(created.id, expectedOwner, expectedRepo, expectedRoute);
     } catch (e: any) {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) error = e.message;
@@ -538,6 +563,7 @@
       case 'jobs': return t('pipeline.job_waits.jobs', { name });
       case 'approval': return t('pipeline.job_waits.approval', { name });
       case 'pipeline': return t('pipeline.job_waits.pipeline', { name });
+      case 'group_over': return t('pipeline.job_waits.group_over');
       case 'sign_in': return t('pipeline.job_waits.sign_in');
       case 'no_write_access': return t('pipeline.job_waits.no_write_access');
       case 'not_an_approver': return t('pipeline.job_waits.not_an_approver');
@@ -856,7 +882,7 @@
         list="pipeline-trigger-refs"
         value={triggerRef}
         oninput={(event) => updateTriggerRef(event.currentTarget.value)}
-        onchange={() => loadDispatchSchema(triggerRef)}
+        onchange={() => { error = ''; void loadDispatchSchema(triggerRef); }}
         placeholder={t('pipeline.run_ref_placeholder')}
         autocomplete="off"
         disabled={triggering}
@@ -967,6 +993,7 @@
             </div>
           {/each}
         </div>
+        <Pagination page={currentPage} {totalPages} href={pageHref} label={t('repo.tabs.pipelines')} />
       </div>
 
       <!-- Pipeline detail -->

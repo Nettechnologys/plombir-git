@@ -94,7 +94,7 @@ impl TrustedImportOrigins {
     /// classification; malformed URLs and non-HTTP(S) trust entries never do.
     pub fn check_url_static(&self, raw: &str) -> Result<()> {
         if self.contains(raw) {
-            return Ok(());
+            return crate::net::refuse_control_characters(raw);
         }
         crate::net::check_git_url_static(raw)
     }

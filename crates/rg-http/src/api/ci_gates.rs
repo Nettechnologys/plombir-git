@@ -3,10 +3,11 @@
 //! A `when: manual` job waits for Play, one bound for a protected environment
 //! for an approval. Both of those requests ask [`Gates`] first, and so does the
 //! answer that tells a reader whether they may send one. The last word on
-//! whether the pipeline still stands at the job's stage belongs to the
-//! transaction that releases it, which asks the same
-//! [`waits_at_stage`](rg_db::ops::pipeline_ops::waits_at_stage) under the
-//! pipeline's lock.
+//! whether the pipeline still stands at the job's stage, and whether its merge
+//! group can still pass, belongs to the transaction that releases it, which asks
+//! the same [`waits_at_stage`](rg_db::ops::pipeline_ops::waits_at_stage) and
+//! [`merge_group_is_over`](rg_db::ops::pipeline_ops::merge_group_is_over) under
+//! the pipeline's lock.
 
 use std::collections::HashMap;
 
@@ -54,6 +55,8 @@ pub(crate) enum Refusal {
     NotWaiting(GateAction),
     /// The pipeline has yet to come to the job's stage, or has left it.
     NotReached,
+    /// The pipeline checks a merge group that has failed or left the queue.
+    GroupOver,
     /// The job waits for an approval and names no environment.
     NoEnvironment,
     /// The environment was deleted, or is not protected any more.
@@ -74,6 +77,7 @@ impl Refusal {
             Self::NotAnApprover => "not_an_approver",
             Self::NotWaiting(_) => "not_waiting",
             Self::NotReached => "not_reached",
+            Self::GroupOver => "group_over",
             Self::NoEnvironment | Self::EnvironmentGone => "no_environment",
             Self::HeldCode => "held_code",
             Self::AlreadyApproved => "already_approved",
@@ -91,7 +95,8 @@ pub(crate) struct JobGateResponse {
     /// Whether that request would be granted to the caller now.
     allowed: bool,
     /// Why not: `not_reached` (the pipeline does not wait at this job yet),
-    /// `sign_in`, `no_write_access`, `not_an_approver`, `needs_person` (the
+    /// `group_over` (it checks a merge group that has failed or left the merge
+    /// queue), `sign_in`, `no_write_access`, `not_an_approver`, `needs_person` (the
     /// caller is a bot), `already_approved` (by the caller, and more approvals
     /// are needed), `held_code` (nobody approved CI of code from outside) or
     /// `no_environment` (it is gone or no longer protected). Absent when the
@@ -120,12 +125,25 @@ impl From<Refusal> for AppError {
                 "the pipeline does not wait at this job's stage: what comes before it has not \
                  finished",
             ),
+            Refusal::GroupOver => Self::conflict(
+                "nothing can come of this merge group any more: a job of it has failed, or the \
+                 merge queue no longer waits for this pipeline",
+            ),
             Refusal::NoEnvironment => Self::conflict("job has no protected environment"),
             Refusal::EnvironmentGone => Self::conflict("protected environment no longer exists"),
             Refusal::HeldCode => Self::conflict(rg_core::pull_request::external_head::HELD),
             Refusal::AlreadyApproved => Self::conflict("user already approved this job"),
         }
     }
+}
+
+/// The transaction that releases a job asks once more, and may be the first to
+/// find its merge group over.
+pub(crate) fn not_released(error: anyhow::Error) -> AppError {
+    if error.is::<rg_db::ops::pipeline_ops::MergeGroupOver>() {
+        return Refusal::GroupOver.into();
+    }
+    error.into()
 }
 
 pub(crate) const NEEDS_PERSON: &str = "a person must approve a protected environment";
@@ -212,6 +230,7 @@ pub(crate) struct Gates<'a> {
     pipeline: &'a pipeline::Model,
     asker: Asker<'a>,
     stages: Option<Vec<pipeline_stage::Model>>,
+    group_over: Option<bool>,
     may_write: Option<bool>,
     may_admin: Option<bool>,
     held: Option<bool>,
@@ -231,6 +250,7 @@ impl<'a> Gates<'a> {
             pipeline,
             asker,
             stages: None,
+            group_over: None,
             may_write: None,
             may_admin: None,
             held: None,
@@ -305,6 +325,16 @@ impl<'a> Gates<'a> {
         let stages = self.stages.as_deref().unwrap_or_default();
         if !waits_at_stage(&self.pipeline.status, stages, job.stage_id, action.status()) {
             return Err(Refusal::NotReached.into());
+        }
+        if self.group_over.is_none() {
+            self.group_over = Some(
+                rg_db::ops::pipeline_ops::merge_group_is_over(&self.state.db, self.pipeline)
+                    .await
+                    .map_err(AppError::from)?,
+            );
+        }
+        if self.group_over == Some(true) {
+            return Err(Refusal::GroupOver.into());
         }
         Ok(())
     }

@@ -25,6 +25,17 @@ pub async fn stopped_by<F: Future>(stop: CancellationToken, work: F) -> F::Outpu
     STOP.scope(stop, work).await
 }
 
+/// Go on with `work` once whoever asked for it has their answer. The shutdown
+/// waits for it, and it ends with the server like the work that began it
+/// ([`stopped_by`]).
+pub(crate) fn go_on_with(work: impl Future<Output = ()> + Send + 'static) {
+    use tracing::Instrument as _;
+
+    let stop = STOP.try_with(Clone::clone).unwrap_or_default();
+    let work = stopped_by(stop, Box::pin(work)).in_current_span();
+    crate::task_tracker::delivery_tracker().spawn(work);
+}
+
 /// Whether the server stops, and with it the running work ([`stopped_by`]).
 pub(crate) fn is_stopping() -> bool {
     STOP.try_with(CancellationToken::is_cancelled)

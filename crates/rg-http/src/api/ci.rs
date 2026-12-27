@@ -957,7 +957,7 @@ pub async fn play_job(
     .await
     {
         Ok(released) => released,
-        Err(error) => return AppError::from(error).into_response(),
+        Err(error) => return crate::api::ci_gates::not_released(error).into_response(),
     };
     if !released {
         // Losing this race is the textbook `Conflict`: a double click, a retry
@@ -1188,7 +1188,7 @@ pub async fn trigger_pipeline(
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
-        (status = 409, description = "The pipeline ref no longer exists, or holds imported code or an agent's, whose CI nobody approved", body = serde_json::Value),
+        (status = 409, description = "The pipeline ref no longer exists, or holds imported code or an agent's, whose CI nobody approved; or the entry names what a push did not start and has no commit", body = serde_json::Value),
     ),
 )]
 pub async fn retry_pipeline(
@@ -1206,6 +1206,12 @@ pub async fn retry_pipeline(
     if pipeline.trigger_type == rg_core::ci::AGENT_RUN_EVENT {
         return AppError::conflict(
             "an agent run is not retried as a pipeline; assign the issue to the bot again",
+        )
+        .into_response();
+    }
+    if pipeline.commit_sha == rg_core::ci::NO_COMMIT {
+        return AppError::conflict(
+            "this entry names what a push did not start and has no commit to run",
         )
         .into_response();
     }

@@ -651,7 +651,7 @@ async fn release_if_ready(
     .await
     {
         Ok(release) => release,
-        Err(error) => return Err(AppError::from(error).into_response()),
+        Err(error) => return Err(crate::api::ci_gates::not_released(error).into_response()),
     };
     if release.resumed_pipeline {
         if let Err(error) = state

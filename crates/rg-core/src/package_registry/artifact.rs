@@ -14,7 +14,7 @@
 //! document, a fixture in a test — and spooling those would buy nothing.
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{ExtractedMetadata, PackageAdapter};
 
@@ -37,6 +37,8 @@ pub enum PackageArtifact {
     Bytes(Vec<u8>),
     /// Bytes spooled to a request-private temporary file by the ingress.
     Spooled { path: tempfile::TempPath, len: u64 },
+    /// A published file, read where it is stored and left there.
+    Stored { path: PathBuf, len: u64 },
 }
 
 /// The two independent verdicts produced while inspecting a package artifact.
@@ -65,7 +67,7 @@ impl PackageArtifact {
     pub fn len(&self) -> u64 {
         match self {
             Self::Bytes(bytes) => bytes.len() as u64,
-            Self::Spooled { len, .. } => *len,
+            Self::Spooled { len, .. } | Self::Stored { len, .. } => *len,
         }
     }
 
@@ -109,7 +111,7 @@ impl PackageArtifact {
         .await
     }
 
-    /// The spool file backing this artifact, if it has one.
+    /// The file backing this artifact, if it has one.
     ///
     /// Storage uses it to publish the artifact with a file-to-file copy instead
     /// of reading it into the process first.
@@ -117,6 +119,7 @@ impl PackageArtifact {
         match self {
             Self::Bytes(_) => None,
             Self::Spooled { path, .. } => Some(path),
+            Self::Stored { path, .. } => Some(path),
         }
     }
 
@@ -126,22 +129,9 @@ impl PackageArtifact {
     /// caller that wants more than a header wants [`reader`](Self::reader).
     pub fn head(&self, n: usize) -> std::io::Result<Vec<u8>> {
         let n = n.min(MAX_HEAD_BYTES);
-        match self {
-            Self::Bytes(bytes) => Ok(bytes[..n.min(bytes.len())].to_vec()),
-            Self::Spooled { path, .. } => {
-                let mut file = std::fs::File::open(path)?;
-                let mut head = vec![0_u8; n];
-                let mut filled = 0;
-                while filled < n {
-                    match file.read(&mut head[filled..])? {
-                        0 => break,
-                        read => filled += read,
-                    }
-                }
-                head.truncate(filled);
-                Ok(head)
-            }
-        }
+        let mut head = Vec::with_capacity(n);
+        self.reader()?.take(n as u64).read_to_end(&mut head)?;
+        Ok(head)
     }
 
     /// Whether the artifact opens with `magic`.
@@ -159,13 +149,18 @@ impl PackageArtifact {
     /// find a central directory at the end of the file; the tar-based ones only
     /// ever read forward.
     pub fn reader(&self) -> std::io::Result<ArtifactReader<'_>> {
-        match self {
-            Self::Bytes(bytes) => Ok(ArtifactReader::Bytes(Cursor::new(bytes.as_slice()))),
-            Self::Spooled { path, .. } => Ok(ArtifactReader::File(
-                std::fs::File::open(path)
-                    .map(|file| std::io::BufReader::with_capacity(64 * 1024, file))?,
-            )),
-        }
+        let path: &Path = match self {
+            Self::Bytes(bytes) => {
+                return Ok(ArtifactReader::Bytes(Cursor::new(bytes.as_slice())));
+            }
+            Self::Spooled { path, .. } => path,
+            Self::Stored { path, .. } => path,
+        };
+        let file = std::fs::File::open(path)?;
+        Ok(ArtifactReader::File(std::io::BufReader::with_capacity(
+            64 * 1024,
+            file,
+        )))
     }
 
     /// The whole artifact in memory.
@@ -177,6 +172,7 @@ impl PackageArtifact {
         match self {
             Self::Bytes(bytes) => Ok(bytes.clone()),
             Self::Spooled { path, .. } => std::fs::read(path),
+            Self::Stored { path, .. } => std::fs::read(path),
         }
     }
 }

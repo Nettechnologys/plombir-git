@@ -399,6 +399,13 @@ paths agree. A tag push is the deliberate exception: the Actions dialect treats
 both path filters as satisfied without computing a diff, leaving `tags` /
 `tags-ignore` (when declared) to decide whether the workflow runs.
 
+For a push to a branch that is there, “changed paths” means everything between its
+old tip and the new one. For a push that creates a branch it means everything since
+the branch left the default branch, not merely the last commit. A new branch that has
+nothing in common with the default branch, or is at a commit the default branch has,
+is asked for the changes of that one commit against its first parent, and so is the
+first push of the default branch itself.
+
 For `pull_request`, “changed paths” means the pull request's net diff from the
 merge base of its target branch through its current head — not merely the last
 commit. For `merge_group`, the candidate is already a speculative merge commit,
@@ -502,7 +509,9 @@ mark in its name.
 
 A pattern is at most 256 bytes long, and a longer one is refused by name. The
 cost of matching grows with the length of the pattern, and a push asks every
-pattern once per changed path.
+pattern once per changed path. For the same reason one `branches`, `tags` or `paths`
+list, or its `-ignore` twin, has at most 200 patterns; a longer one is refused with
+the number it has.
 
 ## `workflow_dispatch` and `workflow_call` inputs
 
@@ -611,7 +620,10 @@ jobs:
 The pipeline ends `failed` all the same, once the last of its jobs has finished,
 and until then it is `running`: a merge that requires it is refused, and the
 merge queue waits. An approval such a job asks for is asked for beside the
-failure too. Canceling the pipeline still stops every job. The stages of the
+failure too, but the merge queue does not wait for it: once nothing else of the
+pipeline is at work, the entry fails, the pipeline is canceled and the next
+entry is taken. From the failure on, nobody can approve or start a job of that
+pipeline. Canceling the pipeline still stops every job. The stages of the
 [native format](ci.md) are its author's order, and there a failed stage skips
 all the stages after it.
 
@@ -823,8 +835,8 @@ pipeline stays `failed` however green the clean-up is. It may read its matrix fr
 ([A matrix from a needed job's outputs](#a-matrix-from-a-needed-jobs-outputs)).
 
 A **step**'s `if:` is read by the runner between steps — see [Steps](#steps) —
-so it has all four status functions and, on a `run:`, no `matrix.`, and reads
-`steps.*` and `needs.*` ([Outputs](#outputs)). `steps.*` is not available in a
+so it has all four status functions, and reads `matrix.*`, `steps.*` and
+`needs.*` ([Outputs](#outputs)). `steps.*` is not available in a
 job's `if:`, which is read before the job's first step runs.
 
 ## Steps
@@ -891,6 +903,13 @@ defines:
   become the step's outputs. See [Outputs](#outputs).
 - `$GITHUB_STEP_SUMMARY` — Markdown appended to the step's own log.
 
+They count however the step ended, as on GitHub: what a step wrote before it
+failed or ran out of its `timeout-minutes` is there for the steps after it and
+for the job's `outputs:`, and its summary is in its log. A line that cannot be
+read leaves out the file it is in, is named in the log, and fails the step; the
+other files still count. This takes a `plombir-git-runner` of the server's
+version: an older one leaves out the files of a step that failed.
+
 `GITHUB_WORKSPACE`, `RUNNER_TEMP` and `GITHUB_ACTIONS=true` are set as on
 GitHub. Each file is capped at 1 MiB and is read as the regular file the runner
 made: a step that leaves a link, a pipe or a directory in its place fails, and so
@@ -910,11 +929,12 @@ bash. `cmd` and `powershell` are refused — the runners are Linux.
 `failure()` its opposite, `always()` runs regardless and `cancelled()` is false
 (a canceled job stops where it stands). A condition that names none of them
 means `success() && <condition>`. A step whose condition says no is shown as
-skipped. `matrix.` is not available to the condition of a `run:` step — set a
-variable from it in the job's `env:` and read that; `actions/cache` and
-`actions/upload-artifact` [may read it](#if). A status function other than
-`success()` on either of the two is refused: they run once, after a job that
-succeeded, not in the sequence.
+skipped. `matrix.NAME` is the value of the job's own variant, with the
+[type](#if) the matrix gives it: `if: matrix.os == 'linux'` leaves the step
+out of the other variants. Only the `if:` of `actions/checkout`, which is done
+for every job, may not read it. A status function other than `success()` on
+`actions/cache` or `actions/upload-artifact` is refused: they run once, after a
+job that succeeded, not in the sequence.
 
 **A failure stops the job.** After a step fails, the steps after it are
 skipped, unless their condition asks for `failure()` or `always()`. A failing
@@ -1481,8 +1501,9 @@ a whole command that a step wrote — `eval "$CMD"` does. A script of another
 language, and a quoted here-document that also reads an output, read no
 variable, and nor does a document whose delimiter is more than letters, digits
 and `_ - .`. There the value is written in only when it is made of letters,
-digits, spaces and `_ - . / : @ + ,`; with any other the step fails and says so.
-Hand it over in the step's `env:`.
+digits, spaces and `_ - . / : @ + ,` and is not the line that ends the document;
+with any other the step fails and names the expression. Hand it over in the
+step's `env:`.
 
 A `plombir-git-runner` below protocol 10 is handed the script with the
 workflow's values, whatever a step wrote; `$NAME` is the written value on every
@@ -1534,7 +1555,8 @@ jobs:
 Two things are still written into the script as they are, as on GitHub: a
 `vars.*` value, which those who configure the repository set, and an output —
 `steps.*`, `needs.*` — which the runner puts there. Where somebody else may have
-shaped an output, use `env:` for it as well.
+shaped an output, use `env:` for it as well. A script that holds a NUL is not
+run, wherever it is from.
 
 A here-document handed to another program — `python - <<'EOF'` — is still the
 shell's: it reads the value from a variable, and the program then finds it in
@@ -1545,7 +1567,8 @@ a value travels to the runner. The name is the runner's own: a workflow that
 sets it — in an `env:` of any level or as a matrix key — or reads
 `env.PLOMBIR_GIT_DOLLAR` is refused, and so is one that does either with a name
 that starts with `PLOMBIR_GIT_WRITTEN_`, in which a script reads what a step
-wrote to `$GITHUB_ENV`. A new secret or repository variable cannot be called
+wrote to `$GITHUB_ENV`, or with `PLOMBIR_GIT_GIVEN_`, in which it reads an
+expression whose variable the step's own `env:` covers. A new secret or repository variable cannot be called
 `PLOMBIR_GIT_DOLLAR`, and one stored before the name was reserved does not
 replace it. In the `key`
 of `actions/cache` a `$` of an input, a `vars.*` value, a `matrix.*` value or a
@@ -1791,7 +1814,8 @@ take ownership of its data directory and drop to its own user (`CHOWN`,
 everything else is dropped.
 
 The services and their network go when the job does — after its last step, on a
-timeout, on a cancellation. A runner that dies with a job in hand leaves them
+timeout, on a cancellation — and so does the storage Docker made for the
+`VOLUME`s of their images and of the job's own. A runner that dies with a job in hand leaves them
 behind, and the next job with services on the same machine removes them first.
 
 Services need Docker. The built-in runner refuses a job with `services:` when

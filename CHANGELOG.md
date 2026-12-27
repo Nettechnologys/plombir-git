@@ -350,7 +350,8 @@ This project records user-facing changes here. The format follows
   (`SERVER_BUSY`) with `Retry-After` when none is free. One of more than 1,000,000
   files and directories, 128 MiB of paths, or 64 MiB of text put in for
   `export-subst` answers `413`. An external runner and a packed action get the
-  files as they are committed, without `export-subst`.
+  files as a checkout has them: those marked `export-ignore` too, and without
+  `export-subst`.
 - A repository has at most 20,000 LFS locks, and one person 10,000 of them. A
   push whose lock check takes over two minutes is refused with the reason.
 - One HTTP request of `git fetch` carries one command, as git sends it, and what
@@ -373,6 +374,38 @@ This project records user-facing changes here. The format follows
   `[imports].max_clone_size_mb` allows. Mirror intervals are at most a year.
 - Search requires every word on all three databases and ignores the case of
   Cyrillic letters. Dates outside the years 1000–9999 are a `400`.
+- Lists of issues, pull requests, pipelines, repositories and notifications
+  have pages, and so do the issues to log time on. The page and the filter are
+  in the address. A card of a board can be linked to any issue, not only to one
+  of the first hundred.
+- `POST /api/v1/repos/{owner}/{name}/mirror/sync`, and "Sync now" of a pull
+  mirror, answer as soon as the sync has begun. `last_sync_at` and
+  `last_sync_error` say how it went.
+- A step that fails or runs out of time keeps what it wrote to
+  `$GITHUB_OUTPUT`, `$GITHUB_ENV`, `$GITHUB_PATH` and `$GITHUB_STEP_SUMMARY`,
+  as on GitHub: later steps with `always()` or `failure()` see it. A file that
+  cannot be read fails the step and does not discard the others. An external
+  runner has to be updated for this.
+- `${{ inputs.x }}`, `${{ matrix.x }}`, `${{ secrets.X }}` and
+  `${{ github.* }}` in `run:` are no longer replaced by a variable of the same
+  name in the step's `env:`. Names that start with `PLOMBIR_GIT_GIVEN_` are
+  reserved.
+- `if:` of any step may read `matrix.*`, except on `actions/checkout`.
+- A step is refused, naming the expression, when a value would end the
+  here-document it is written into. A script that holds a NUL is not run.
+- A new branch is checked for signatures by the commits it brings. Those
+  already on a branch under a signature rule are not checked again.
+- `$Format:%D$` and `$Format:%d$` in an archive name branches and tags only.
+- `paths` and `paths-ignore` compare a new branch with where it left the
+  default branch. A filter of a workflow takes at most 200 patterns; a longer
+  one is refused by name.
+- One push starts at most 100 pipelines, those of its pull requests included.
+  The default branch comes first, then branches that require status checks and
+  pull requests into them, then other protected branches. An open pull request
+  left without one gets a failed pipeline that can be retried, and an entry on
+  the pipelines page names the others.
+- Status checks of a pull request go by the pipeline of its own branch before
+  those of other refs at the same commit.
 
 ### Fixed
 
@@ -713,6 +746,40 @@ This project records user-facing changes here. The format follows
   use, is told with `Retry-After` when to come back.
 - Git's own housekeeping no longer runs on behind a fetch, a merge or a commit.
   A repository stays where it is until the clone of an import into it is over.
+- The page waits for a fork, a merge, an applied suggestion and an upload of a
+  package as long as they take. It gave up after 30 seconds and reported a
+  failure.
+- A search for `amp`, `lt`, `gt` or `quot` no longer breaks the characters `&`,
+  `<`, `>` and `"` in its results.
+- The page of pipelines says when its list could not be loaded.
+- A mirror pass that takes longer than six hours is no longer taken over by
+  another server. A push mirror pass that has lost its lease ends without
+  pushing.
+- Files that a killed git left unfinished in a repository are removed after a
+  day. Unreachable objects are still kept.
+- Archives of CI artifacts that a killed job never published are removed at the
+  next start once they are 12 hours old. `package check` no longer copies
+  stored packages to `/tmp`.
+- The unnamed volumes of a job's service and step containers are removed with
+  them. Those left by earlier versions stay until `docker volume prune`.
+- A git address with a line break, a tab or another control character in it is
+  refused.
+- A pipeline on external runners ends though no runner asks for work again: the
+  server settles held jobs and waiting matrices once a minute, and a job it
+  cannot settle for 15 minutes fails with the reason in its log.
+- An auto-merge whose attempt ended in an error of the server is tried again
+  about every ten minutes; a refused one is tried again when the pull request
+  changes, and once a day.
+- PostgreSQL: a file with more different words than a `tsvector` holds is left
+  out of the code index alone; the rest of the repository is indexed.
+- A login with a password is refused if the password or the sessions of the
+  account changed after the password was checked, in the browser, over SSH and
+  at the registries.
+- A damaged signing key is left out with a warning, and the other registered
+  keys count. All GPG keys are imported in one run of gpg.
+- The merge queue no longer waits for an approval in a merge group that has
+  already failed: the entry fails and the next pull request is taken. A waiting
+  job of such a group can no longer be approved or started and answers `409`.
 
 ## [0.4.6] - 2026-12-25
 

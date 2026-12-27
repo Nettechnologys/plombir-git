@@ -101,19 +101,28 @@ impl std::fmt::Display for ArchiveRefusal {
     }
 }
 
-/// Why the commit `id` is more than an archive may be, or `None`.
+/// What an archive of a commit takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveVerdict {
+    /// Its files are written as they are.
+    AsCommitted,
+    /// Git fills some of them in, and may name refs there: see
+    /// [`crate::archive_refs::ClientRefs`].
+    FilledIn,
+    Refused(ArchiveRefusal),
+}
+
+/// Whether the commit `id` is more than an archive may be, and what git does to its
+/// files.
 ///
 /// Asked before the first byte of it: past that, the only way to refuse is to
 /// break the archive off. What has no tree is left to git, which says so.
-pub fn archive_refusal(
-    repo: &gix::Repository,
-    id: gix::ObjectId,
-) -> Result<Option<ArchiveRefusal>> {
+pub fn judge_archive(repo: &gix::Repository, id: gix::ObjectId) -> Result<ArchiveVerdict> {
     let object = repo
         .find_object(id)
         .context("failed to read the commit of an archive")?;
     let Ok(tree) = object.peel_to_tree() else {
-        return Ok(None);
+        return Ok(ArchiveVerdict::AsCommitted);
     };
     let mut attributes = HashSet::new();
     let budget = WalkBudget::with_path_bytes(MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_PATH_BYTES);
@@ -127,28 +136,28 @@ pub fn archive_refusal(
         }
     })?;
     if !is_whole {
-        return Ok(Some(ArchiveRefusal::TooManyFiles));
+        return Ok(ArchiveVerdict::Refused(ArchiveRefusal::TooManyFiles));
     }
     let Some(mut text) = ArchiveText::of(repo, id)? else {
-        return Ok(None);
+        return Ok(ArchiveVerdict::AsCommitted);
     };
     if !archive_text::may_mark(repo, &attributes)? {
-        return Ok(None);
+        return Ok(ArchiveVerdict::AsCommitted);
     }
     let budget = WalkBudget {
         until,
         ..WalkBudget::with_path_bytes(MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_PATH_BYTES)
     };
     let Some(files) = files_of(repo, tree.id, budget)? else {
-        return Ok(Some(ArchiveRefusal::TooManyFiles));
+        return Ok(ArchiveVerdict::Refused(ArchiveRefusal::TooManyFiles));
     };
     for marked in archive_text::marked(repo, id, &files, until)? {
         text.count(&files, &marked)?;
         if !text.is_within() {
-            return Ok(Some(ArchiveRefusal::TooMuchText));
+            return Ok(ArchiveVerdict::Refused(ArchiveRefusal::TooMuchText));
         }
     }
-    Ok(None)
+    Ok(ArchiveVerdict::FilledIn)
 }
 
 /// The files of an archive of `tree`, without links. `None` when it has too many.

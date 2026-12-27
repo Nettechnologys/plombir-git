@@ -2487,15 +2487,10 @@ fn repository_filesystem_directories(
             hint: crate::platform::fs::REPO_ROOT_HINT,
         },
     ];
-    directories.extend(job_ids.iter().map(|job_id| {
-        RepositoryFilesystemDirectory {
-            live: repo_root
-                .join("_artifacts")
-                .join("jobs")
-                .join(job_id.to_string()),
-            kind: "legacy CI artifact directory",
-            hint: crate::platform::fs::BLOB_STORAGE_HINT,
-        }
+    directories.extend(job_ids.iter().map(|job_id| RepositoryFilesystemDirectory {
+        live: crate::artifact::staging_directory(repo_root, *job_id),
+        kind: "legacy CI artifact directory",
+        hint: crate::platform::fs::BLOB_STORAGE_HINT,
     }));
     directories.extend(
         legacy_package_files

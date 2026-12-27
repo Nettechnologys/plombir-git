@@ -744,13 +744,13 @@ async fn output_in_process_tree_with_capture_limit(
 /// into user space, not the size of any buffer allocated on top of it.
 pub fn output_in_process_tree_with_timeout_and_limit(
     command: &mut std::process::Command,
-    timeout: Duration,
+    patience: impl Into<Patience>,
     stdout_limit_bytes: u64,
     stderr_limit_bytes: u64,
 ) -> Result<TimedOutput, ProcessOutputError> {
     output_in_process_tree_with_timeout_limit_and_disk_budget(
         command,
-        timeout,
+        patience,
         stdout_limit_bytes,
         stderr_limit_bytes,
         None,
@@ -781,7 +781,7 @@ pub type StdoutSink = Box<dyn FnMut(&[u8]) -> std::ops::ControlFlow<()> + Send>;
 /// can pass for the command's own.
 pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
     command: &mut std::process::Command,
-    timeout: Duration,
+    patience: impl Into<Patience>,
     stdout_limit_bytes: u64,
     stderr_limit_bytes: u64,
     disk_budget: Option<&DiskBudget>,
@@ -790,7 +790,7 @@ pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
     output_in_process_tree_with_input(
         command,
         Stdio::null(),
-        timeout.into(),
+        patience.into(),
         stdout_limit_bytes,
         stderr_limit_bytes,
         disk_budget,

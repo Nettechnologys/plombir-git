@@ -348,6 +348,7 @@ export const repos = {
     request<any>(`${repoPath(owner, repo)}/fork`, {
       method: 'POST',
       ...(opts ? { body: JSON.stringify(opts) } : {}),
+      timeoutMs: NO_TIMEOUT,
     }),
   forks: (owner: string, repo: string, page?: number, perPage?: number) =>
     request<PaginatedResponse<RepositoryFork>>(`${repoPath(owner, repo)}/forks${qs({ page, per_page: perPage })}`),

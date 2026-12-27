@@ -259,6 +259,10 @@ pub(crate) struct GitChildStream {
     /// The place in the git-session limiter this download holds, if it needs
     /// one: given back when the body ends or its reader is gone.
     pub session: Option<rg_core::git_sessions::GitSessionPermit>,
+    /// The repository made for this one archive, which goes once git has ended.
+    pub whole_tree: Option<rg_git::whole_tree::WholeTree>,
+    /// The git directory git works in, if it is not that of the repository.
+    pub refs: Option<rg_git::archive_refs::ClientRefs>,
 }
 
 /// Close stdin, start the stderr drain and take stdout off a freshly spawned
@@ -296,6 +300,8 @@ pub(crate) fn split_git_child(mut child: tokio::process::Child) -> std::io::Resu
         stderr,
         head: axum::body::Bytes::new(),
         session: None,
+        whole_tree: None,
+        refs: None,
     })
 }
 
@@ -349,6 +355,8 @@ pub(crate) fn git_child_body_with_idle(
             stderr,
             head,
             session: _session,
+            whole_tree: _whole_tree,
+            refs: _refs,
         } = stream;
 
         let ended = pump_child_stdout(&mut stdout, &tx, head, idle, idle_secs, &source).await;

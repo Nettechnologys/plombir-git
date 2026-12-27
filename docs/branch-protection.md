@@ -24,6 +24,18 @@ warning at every start. A later release will turn `require_pr` on in these
 rules. Do it yourself before that, and add the people who should go on pushing
 directly to `allowed_push_users`: the upgrade adds nobody.
 
+A new branch under `require_signed_commits` is checked only for commits that no
+other branch under such a rule had before the push. Branches of the same push do not
+count for each other. Commits that are only on other branches or on tags are checked,
+and a branch that already exists is checked for every commit it did not have.
+
+A rule is not applied to the past: commits a branch had when it came under the rule
+stay there, signed or not, and a new branch that begins at them is let through. It
+adds no commit that a protected branch does not have already. So a release branch can
+begin at a `main` that is older than its rule. This goes for all branches under such
+rules together: when `legacy/*` comes under one with an unsigned history, a new
+`release/x` can begin there too.
+
 A pull request is opened only into a branch that exists.
 
 ## Which status checks count

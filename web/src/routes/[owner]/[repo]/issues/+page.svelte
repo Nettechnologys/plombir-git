@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { goto } from '$app/navigation';
   import { page } from '$app/state';
+  import { untrack } from 'svelte';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import BotBadge from '#lib/components/BotBadge.svelte';
   import ImportedBadge from '#lib/components/ImportedBadge.svelte';
@@ -13,15 +15,22 @@
   import { safeHexColor } from '#lib/utils/color';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Pagination from '#lib/components/Pagination.svelte';
+  import { filterValue, leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
 
   const t = createT();
+  const FILTERS = ['open', 'closed', 'all'];
 
   let owner = $derived(page.params.owner!);
   let repo = $derived(page.params.repo!);
   let issueList = $state<any[]>([]);
   let loading = $state(true);
   let error = $state('');
-  let filterState = $state('open');
+  let filterState = $derived(filterValue(page.url, 'state', FILTERS));
+  let currentPage = $derived(pageNumber(page.url));
+  let totalPages = $state<number | null>(null);
+  // What the list shows: an answer for another filter or page is a late one.
+  let shown = $derived(`${filterState}:${currentPage}`);
   let showCreate = $state(false);
   let showChooser = $state(false);
   let templatesLoaded = $state(false);
@@ -50,8 +59,8 @@
     const expectedOwner = owner;
     const expectedRepo = repo;
     routeGeneration += 1;
-    filterState = 'open';
     issueList = [];
+    totalPages = null;
     showCreate = false;
     showChooser = false;
     templatesLoaded = false;
@@ -66,8 +75,12 @@
     newTemplate = '';
     creating = false;
     error = '';
-    void loadIssues(expectedOwner, expectedRepo, 'open', routeGeneration);
     void loadLabelOptions(expectedOwner, expectedRepo);
+  });
+
+  $effect(() => {
+    const expected = [owner, repo, filterState, currentPage] as const;
+    untrack(() => void loadIssues(...expected));
   });
 
   function isCurrentRoute(expectedOwner: string, expectedRepo: string, expectedRoute: number) {
@@ -101,40 +114,47 @@
     newLabels = newLabels.filter((label) => label !== name);
   }
 
+  function pageHref(number: number, filter = filterState): string {
+    return listHref(`/${owner}/${repo}/issues`, number, { state: filter === FILTERS[0] ? undefined : filter });
+  }
+
   function selectFilter(nextFilter: string) {
     if (filterState === nextFilter) return;
-    filterState = nextFilter;
-    void loadIssues(owner, repo, nextFilter, routeGeneration);
+    void goto(pageHref(1, nextFilter), { reset: false });
   }
 
   async function loadIssues(
     expectedOwner = owner,
     expectedRepo = repo,
     expectedFilter = filterState,
+    expectedPage = currentPage,
     expectedRoute = routeGeneration,
   ) {
     if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
-    const claim = issueListRequests.begin(expectedOwner, expectedRepo, expectedFilter);
+    const claim = issueListRequests.begin(expectedOwner, expectedRepo, `${expectedFilter}:${expectedPage}`);
     try {
       loading = true;
       error = '';
-      const nextIssues = (await issues.list(expectedOwner, expectedRepo, expectedFilter)).data;
+      const nextIssues = await issues.list(expectedOwner, expectedRepo, expectedFilter, expectedPage);
       if (
-        issueListRequests.owns(claim, owner, repo, filterState) &&
+        issueListRequests.owns(claim, owner, repo, shown) &&
         isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)
       ) {
-        issueList = nextIssues;
+        if (await leftForLastPage(expectedPage, nextIssues, pageHref)) return;
+        issueList = nextIssues.data;
+        totalPages = nextIssues.pagination?.total_pages ?? 1;
       }
     } catch (e: any) {
       if (
-        issueListRequests.owns(claim, owner, repo, filterState) &&
+        issueListRequests.owns(claim, owner, repo, shown) &&
         isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)
       ) {
         error = e.message;
+        totalPages = null;
       }
     } finally {
       if (
-        issueListRequests.owns(claim, owner, repo, filterState) &&
+        issueListRequests.owns(claim, owner, repo, shown) &&
         isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)
       ) {
         loading = false;
@@ -148,7 +168,7 @@
     const expectedOwner = owner;
     const expectedRepo = repo;
     const expectedRoute = routeGeneration;
-    issueListRequests.begin(expectedOwner, expectedRepo, filterState);
+    issueListRequests.begin(expectedOwner, expectedRepo, shown);
     try {
       creating = true;
       error = '';
@@ -175,7 +195,9 @@
       newBody = '';
       newLabels = [];
       newTemplate = '';
-      await loadIssues(expectedOwner, expectedRepo, filterState, expectedRoute);
+      // The new one is at the top of the first page.
+      if (currentPage > 1) await goto(pageHref(1), { reset: false });
+      else await loadIssues(expectedOwner, expectedRepo, filterState, 1, expectedRoute);
     } catch (e: any) {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) error = e.message;
     } finally {
@@ -387,6 +409,8 @@
       {/each}
     </div>
   {/if}
+
+  <Pagination page={currentPage} {totalPages} href={pageHref} label={t('issues.title')} />
 </div>
 
 <style>

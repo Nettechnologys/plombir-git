@@ -1638,21 +1638,43 @@ where
 
 #[derive(Clone, Copy)]
 enum AuthenticationFinalization<'a> {
-    /// The password or directory bind succeeded. Whether that completes login
-    /// is decided from the row in the UPDATE itself: an account that currently
-    /// carries MFA retains the shared failure counter until full proof.
-    PrimaryFactor,
+    /// The first factor succeeded. Whether that completes login is decided
+    /// from the row in the UPDATE itself: an account that currently carries MFA
+    /// retains the shared failure counter until full proof. A password is proof
+    /// only for the account as it was read for the check: `Some` of that row.
+    PrimaryFactor(Option<&'a User>),
     /// A factor which completes authentication succeeded.
     Completed,
     /// Complete a passkey login only for the account snapshot proved before
     /// the assertion. A reset committed in flight must invalidate that proof.
     CompletedFor(&'a User),
     /// A password was proved without completing an interactive login. Preserve
-    /// the shared failure counter while a second factor remains required.
-    FailuresOnly,
+    /// the shared failure counter while a second factor remains required. Only
+    /// for the account as it was read for the check.
+    FailuresOnly(&'a User),
     /// All required factors were proved against this account snapshot. Reset
     /// failures without recording a new login or accepting a changed identity.
     Reauthentication(&'a User),
+}
+
+impl<'a> AuthenticationFinalization<'a> {
+    /// The row a password was checked against, when that is all that was proved.
+    /// The factors are not part of it: whether a second one is owed is asked of
+    /// the account as it is now.
+    fn checked_password(self) -> Option<&'a User> {
+        match self {
+            Self::PrimaryFactor(checked) => checked,
+            Self::FailuresOnly(checked) => Some(checked),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `current` still has the password, and the session generation, that
+/// `checked` had.
+fn password_still_stands(current: &User, checked: &User) -> bool {
+    current.session_version == checked.session_version
+        && current.password_hash == checked.password_hash
 }
 
 async fn finalize_authentication_state_if_open(
@@ -1661,10 +1683,10 @@ async fn finalize_authentication_state_if_open(
     finalization: AuthenticationFinalization<'_>,
 ) -> Result<Option<User>> {
     let operation = match finalization {
-        AuthenticationFinalization::PrimaryFactor => "primary login",
+        AuthenticationFinalization::PrimaryFactor(_) => "primary login",
         AuthenticationFinalization::Completed => "completed login",
         AuthenticationFinalization::CompletedFor(_) => "proved completed login",
-        AuthenticationFinalization::FailuresOnly => "login-failure reset",
+        AuthenticationFinalization::FailuresOnly(_) => "login-failure reset",
         AuthenticationFinalization::Reauthentication(_) => "reauthentication",
     };
     crate::contention::retry_transaction(operation, || async move {
@@ -1681,7 +1703,7 @@ async fn finalize_authentication_state_if_open(
                 // the fifth never locks the account. The same statement still
                 // clears password failures and records completion when MFA is
                 // currently off.
-                AuthenticationFinalization::PrimaryFactor => UserEntity::update_many()
+                AuthenticationFinalization::PrimaryFactor(_) => UserEntity::update_many()
                     .col_expr(user::Column::UpdatedAt, Expr::value(now))
                     .col_expr(
                         user::Column::LoginAttempts,
@@ -1719,7 +1741,7 @@ async fn finalize_authentication_state_if_open(
                         Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
                     )
                     .col_expr(user::Column::LastLoginAt, Expr::value(Some(now))),
-                AuthenticationFinalization::FailuresOnly => UserEntity::update_many()
+                AuthenticationFinalization::FailuresOnly(_) => UserEntity::update_many()
                     .col_expr(user::Column::UpdatedAt, Expr::value(now))
                     .col_expr(
                         user::Column::LoginAttempts,
@@ -1767,6 +1789,10 @@ async fn finalize_authentication_state_if_open(
                     Some(secret) => update.filter(user::Column::TotpSecret.eq(secret.clone())),
                     None => update.filter(user::Column::TotpSecret.is_null()),
                 }
+            } else if let Some(checked) = finalization.checked_password() {
+                update
+                    .filter(user::Column::SessionVersion.eq(checked.session_version))
+                    .filter(user::Column::PasswordHash.eq(checked.password_hash.clone()))
             } else {
                 update
             };
@@ -1786,12 +1812,13 @@ async fn finalize_authentication_state_if_open(
                 | AuthenticationFinalization::CompletedFor(proved) => {
                     current.is_usable()
                         && current.locked_until.is_none_or(|until| until <= now)
-                        && current.session_version == proved.session_version
-                        && current.password_hash == proved.password_hash
+                        && password_still_stands(current, proved)
                         && current.mfa_enabled == proved.mfa_enabled
                         && current.totp_secret == proved.totp_secret
                 }
-                _ => true,
+                _ => finalization
+                    .checked_password()
+                    .is_none_or(|checked| password_still_stands(current, checked)),
             }))
         }
         .await;
@@ -1815,15 +1842,36 @@ async fn finalize_authentication_state_if_open(
     .await
 }
 
-/// Finalize a password or LDAP first factor while the account remains open.
+/// Finalize the first factor an identity provider vouched for, while the account
+/// remains open. For a password see [`finalize_password_login`].
 ///
 /// The MFA flag is read by the same conditional UPDATE which resets the
 /// failures. A non-MFA account records a completed login; an MFA account does
 /// not advance `last_login_at` until its second factor succeeds. The returned
 /// row is the fresh source of both that decision and the session generation.
 pub async fn finalize_primary_login(db: &DatabaseConnection, user_id: i64) -> Result<Option<User>> {
-    finalize_authentication_state_if_open(db, user_id, AuthenticationFinalization::PrimaryFactor)
-        .await
+    finalize_authentication_state_if_open(
+        db,
+        user_id,
+        AuthenticationFinalization::PrimaryFactor(None),
+    )
+    .await
+}
+
+/// [`finalize_primary_login`] for a password that was checked against `checked`.
+///
+/// `None` is also an account whose password or session generation is another one
+/// by now: the session would be born after the change that was to end it.
+pub async fn finalize_password_login(
+    db: &DatabaseConnection,
+    checked: &User,
+) -> Result<Option<User>> {
+    finalize_authentication_state_if_open(
+        db,
+        checked.id,
+        AuthenticationFinalization::PrimaryFactor(Some(checked)),
+    )
+    .await
 }
 
 /// Record a completed login only while the account remains open.
@@ -1855,16 +1903,22 @@ pub async fn record_successful_login_for_proved_account(
 /// Finalize password proof while the account remains open. Reset failures only
 /// when MFA is off; a correct password must not erase second-factor failures.
 ///
-/// `None` covers both a retirement claim and a physical DELETE. The update and
+/// `checked` is the row the password was checked against. `None` covers a
+/// retirement claim, a physical DELETE, and an account whose password or session
+/// generation has changed since `checked` was read. The update and
 /// its verification read share one retryable transaction so a successful reset
 /// cannot be reported absent merely because retirement started immediately
 /// after it, while a MySQL unchanged-update result still re-reads as success.
 pub async fn reset_login_failures_if_open(
     db: &DatabaseConnection,
-    user_id: i64,
+    checked: &User,
 ) -> Result<Option<User>> {
-    finalize_authentication_state_if_open(db, user_id, AuthenticationFinalization::FailuresOnly)
-        .await
+    finalize_authentication_state_if_open(
+        db,
+        checked.id,
+        AuthenticationFinalization::FailuresOnly(checked),
+    )
+    .await
 }
 
 /// Clear failures after full reauthentication, only for the account and factor

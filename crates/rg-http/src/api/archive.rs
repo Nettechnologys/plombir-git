@@ -13,6 +13,8 @@ use axum::{
 
 use crate::api::repo_access::{CiRead, RepoContents};
 use crate::error::AppError;
+use rg_git::archive_refs::ClientRefs;
+use rg_git::tree_walk::ArchiveVerdict;
 
 /// The one 4xx message this endpoint has for a tree-ish it could not resolve.
 ///
@@ -139,21 +141,28 @@ pub async fn download_archive(
     // ref outside the server's namespaces, a commit the refs reach — and git
     // is handed the commit it resolved to (card_7443e2b0ba2c). A name the
     // resolver refuses keeps this endpoint's `400`.
-    let tree_ish = {
+    let (tree_ish, refs) = {
         let repo_path = repo_path.clone();
         let name = sha.clone();
+        let scratch = rg_core::staging::StagingArea::ArchiveRefs.path_in(&state.repo_root);
         let resolved = tokio::task::spawn_blocking(move || {
             let repo = rg_git::repository::open(&repo_path)
                 .map_err(|error| crate::error::repository_storage_open_error(&repo_path, error))?;
             let id = rg_core::repo::refs::resolve_client_ref(&repo, &name, &repo_path)?;
             // A few objects make a tree of millions of files (card_a4db13fd644c),
             // and a few bytes any amount of text (card_74f1177fd892).
-            let refusal = rg_git::tree_walk::archive_refusal(&repo, id.detach())?;
-            anyhow::Ok(refusal.map_or_else(|| Ok(id.to_string()), Err))
+            // Where git fills files in it may list the refs at the commit, and is
+            // not to name those the server keeps for itself (card_efd3f9accb8f).
+            let refs = match rg_git::tree_walk::judge_archive(&repo, id.detach())? {
+                ArchiveVerdict::AsCommitted => None,
+                ArchiveVerdict::FilledIn => Some(ClientRefs::of(&repo, &scratch)?),
+                ArchiveVerdict::Refused(refusal) => return Ok(Err(refusal)),
+            };
+            anyhow::Ok(Ok((id.to_string(), refs)))
         })
         .await;
         match resolved {
-            Ok(Ok(Ok(id))) => id,
+            Ok(Ok(Ok(archived))) => archived,
             Ok(Ok(Err(refusal))) => {
                 return AppError::payload_too_large(refusal.to_string()).into_response()
             }
@@ -187,9 +196,13 @@ pub async fn download_archive(
     // `git_cmd_secs` while it did (card_fbdae59573ca). Neither figure was chosen
     // by any configured limit; both were chosen by whoever clicked the button.
     let child = match git
-        .spawn_async(
+        .spawn_async_with_env(
             &["archive", &format!("--format={git_format}"), &tree_ish],
             Some(&repo_path),
+            refs.as_ref()
+                .map(ClientRefs::env)
+                .as_ref()
+                .map_or(&[], |env| env),
         )
         .await
     {
@@ -204,6 +217,7 @@ pub async fn download_archive(
         }
     };
     stream.session = Some(session);
+    stream.refs = refs;
 
     // Read the first chunk before answering. Streaming and honest status codes
     // pull in opposite directions — once a byte of body is on the wire the

@@ -156,11 +156,12 @@ fn docker_cli_inherits_variable(name: &str) -> bool {
 /// of one of them would be the one it reads. What only a credential helper
 /// reads is not — that client starts no helper.
 pub fn is_host_sensitive_variable(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    // A step's `NO_PROXY` under the name its script reads: no host tool has it.
-    if upper.starts_with(crate::step_text::HELD) {
+    // A step's `NO_PROXY` under the name its script reads. Only as the runner
+    // spells it, which nobody else may: no host tool reads such a name.
+    if crate::ci_steps::is_a_mark(name) {
         return false;
     }
+    let upper = name.to_ascii_uppercase();
     docker_run_inherits_variable(&upper)
         || GO_RUNTIME_VARIABLES.contains(&upper.as_str())
         || ["LD_", "DYLD_", "SSL_CERT_"]
@@ -323,6 +324,35 @@ mod tests {
                 reaches_container(name),
                 "{name} is an ordinary job variable"
             );
+        }
+    }
+
+    /// A step reads its variables under names of the runner's, and those reach it
+    /// whatever they end in. No host client reads one or passes one on.
+    #[test]
+    fn the_names_the_runner_makes_reach_a_step_and_nothing_of_the_host() {
+        use crate::step_text::{given_in, held_in};
+
+        for of in [
+            "INPUT_HTTP_PROXY",
+            "MATRIX_NO_PROXY",
+            "MY_PROXY",
+            "NO_PROXY",
+        ] {
+            for name in [given_in(of), held_in(of)] {
+                assert!(reaches_step(&name), "{name}");
+                assert!(reaches_container(&name), "{name}");
+                assert!(!docker_cli_inherits_variable(&name), "{name}");
+                // Another spelling is somebody else's variable.
+                for other in [
+                    name.to_lowercase(),
+                    format!("X{name}"),
+                    format!("{name}=A_PROXY"),
+                ] {
+                    assert!(!reaches_step(&other), "{other}");
+                    assert!(!docker_cli_inherits_variable(&other), "{other}");
+                }
+            }
         }
     }
 

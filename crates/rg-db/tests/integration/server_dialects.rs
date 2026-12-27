@@ -7,9 +7,9 @@
 //! file.
 
 use rg_db::entities::{
-    access_token, audit_log, ci_environment, commit_status, milestone, mirror, notification,
-    oauth_account, protected_branch, protected_tag, pull_request, push_mirror, release, repository,
-    wiki_page,
+    access_token, audit_log, ci_environment, commit_status, milestone, mirror, mirror_sync_lease,
+    notification, oauth_account, protected_branch, protected_tag, pull_request, push_mirror,
+    release, repository, wiki_page,
 };
 use rg_db::ops::ci_schedule_ops::{self, TickClaim};
 use rg_db::ops::imported_object_ops::{self, ObjectKind, SourceRepository};
@@ -17,12 +17,14 @@ use rg_db::ops::lfs_lock_ops::{self, LockAttempt, LockQuery};
 use rg_db::ops::oci_ops::{self, ManifestInsertOutcome};
 use rg_db::ops::sso_provider_ops::{self, SsoProviderInput, SsoProviderUpdate};
 use rg_db::ops::{
-    audit_log_ops, branch_push_ops, ci_environment_ops, commit_status_ops, email_confirmation_ops,
-    login_log_ops, mirror_ops, notification_ops, npm_dist_tag_ops, oauth_account_ops, org_ops,
-    package_file_ops, package_ops, package_registry_ops, package_version_ops, pipeline_matrix_ops,
-    pipeline_ops, protected_branch_ops, protected_tag_ops, pull_request_ops, push_mirror_ops,
-    release_ops, runner_ops, thread_subscription_ops, user_ops, wiki_page_ops,
+    artifact_ops, audit_log_ops, branch_push_ops, ci_environment_ops, commit_status_ops,
+    email_confirmation_ops, login_log_ops, mirror_ops, notification_ops, npm_dist_tag_ops,
+    oauth_account_ops, org_ops, package_file_ops, package_ops, package_registry_ops,
+    package_version_ops, pipeline_matrix_ops, pipeline_ops, protected_branch_ops,
+    protected_tag_ops, pull_request_ops, push_mirror_ops, release_ops, runner_ops,
+    thread_subscription_ops, user_ops, wiki_page_ops,
 };
+use rg_db::sea_orm::sea_query::Expr;
 use rg_db::sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr,
     EntityTrait, NotSet, QueryFilter, Set, Statement, TransactionTrait,
@@ -1964,6 +1966,35 @@ async fn a_mirror_that_a_pass_is_at_is_not_due_on_every_backend() {
         .expect("take the lease"));
     assert_eq!(due().await, (false, false));
 
+    // card_6fe91b46afe4: seven hours later nobody has heard of the passes, until
+    // they say that they go on. Another pass cannot say it for them.
+    let taken = now - chrono::Duration::hours(7);
+    mirror_sync_lease::Entity::update_many()
+        .col_expr(mirror_sync_lease::Column::Since, Expr::value(taken))
+        .filter(mirror_sync_lease::Column::RepoId.eq(repo_id))
+        .exec(&db)
+        .await
+        .expect("age the lease of the pull mirror");
+    push_mirror::Entity::update_many()
+        .col_expr(push_mirror::Column::LeaseAcquiredAt, Expr::value(taken))
+        .filter(push_mirror::Column::Id.eq(pushed.id))
+        .exec(&db)
+        .await
+        .expect("age the lease of the push mirror");
+    assert_eq!(due().await, (true, true));
+    for (token, holds) in [("another-pass", false), ("a-pass", true)] {
+        let renewed = (
+            mirror_ops::renew_sync_lease(&db, repo_id, token)
+                .await
+                .expect("renew"),
+            push_mirror_ops::renew_lease(&db, pushed.id, token)
+                .await
+                .expect("renew"),
+        );
+        assert_eq!(renewed, (holds, holds), "{token}");
+        assert_eq!(due().await, (!holds, !holds), "{token}");
+    }
+
     assert!(mirror_ops::release_sync_lease(&db, repo_id, "a-pass")
         .await
         .expect("release"));
@@ -1971,4 +2002,41 @@ async fn a_mirror_that_a_pass_is_at_is_not_due_on_every_backend() {
         .await
         .expect("release"));
     assert_eq!(due().await, (true, true));
+}
+
+/// card_4b94e789b9f4: an archive that a row names is never cleared away.
+#[tokio::test]
+async fn the_files_of_a_jobs_artifacts_are_listed_on_every_backend() {
+    let Fixture {
+        db, repo_id, _dir, ..
+    } = fixture().await;
+    let pipeline =
+        pipeline_ops::create_pipeline(&db, repo_id, "abc", "refs/heads/main", "push", None)
+            .await
+            .expect("create a pipeline");
+    let stage = pipeline_ops::create_stage(&db, pipeline.id, "build", 0)
+        .await
+        .expect("create a stage");
+    let mut jobs = Vec::new();
+    for name in ["first", "second"] {
+        let job = pipeline_ops::create_job(
+            &db, stage.id, name, "true", None, None, None, None, None, None, false, None, None,
+            None,
+        )
+        .await
+        .expect("create a job");
+        jobs.push(job.id);
+    }
+    let created = [(jobs[0], "a.tar"), (jobs[0], "b.zip"), (jobs[1], "c.tar")];
+    for (job, file) in created {
+        artifact_ops::create_artifact(&db, job, file, file, 1, None, None)
+            .await
+            .expect("create an artifact");
+    }
+
+    for (job, expected) in [(jobs[0], vec!["a.tar", "b.zip"]), (jobs[1], vec!["c.tar"])] {
+        let mut files = artifact_ops::list_file_paths(&db, job).await.expect("list");
+        files.sort();
+        assert_eq!(files, expected);
+    }
 }

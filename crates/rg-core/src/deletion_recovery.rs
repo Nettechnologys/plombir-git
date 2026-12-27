@@ -1331,6 +1331,10 @@ async fn run_pass(
         let copies = crate::attachment::settle_deletion_copies(db, repo_root, bound).await;
         report.restored += copies.restored;
         report.failed += copies.failed;
+        // By their age even when nobody else is there: a runner that staged one
+        // before this start may still come to publish it.
+        let age = crate::staging::STALE_SPOOL_AGE;
+        report.failed += crate::artifact::discard_unpublished_archives(db, repo_root, age).await;
     }
     // After the entries: one that was settled no longer speaks for its lease.
     match release_abandoned_transfer_leases(&storage, db, &mut pass).await {
@@ -4336,6 +4340,65 @@ mod tests {
                 "a live artifact row must protect {key} regardless of marker state"
             );
         }
+    }
+
+    /// An archive waits in `_artifacts/jobs/<job>/` until its job publishes it. A
+    /// server killed in between leaves a full copy of the artifact there. The rows
+    /// of old versions name files in the same directories.
+    #[tokio::test]
+    async fn archives_of_artifacts_that_were_never_published_go_at_the_start() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, _) = repository_db().await;
+        let jobs = root.path().join("_artifacts/jobs");
+        let a_while_ago = std::time::SystemTime::now()
+            - crate::staging::STALE_SPOOL_AGE
+            - Duration::from_secs(60);
+        let archive = |job: &str, name: &str, is_old: bool| {
+            let path = jobs.join(job).join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"an archive").unwrap();
+            if is_old {
+                let times = std::fs::FileTimes::new().set_modified(a_while_ago);
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_times(times).unwrap();
+            }
+            path
+        };
+        const ID: &str = "11111111-1111-4111-8111-11111111111";
+        let left = [
+            archive("41", &format!("{ID}1.tar"), true),
+            archive("41", &format!("{ID}2.build.x86_64.tar"), true),
+            archive("42", &format!("{ID}3.tar"), true),
+            archive("43", &format!("{ID}9.tar"), true),
+        ];
+        let named = archive("42", &format!("{ID}4.tar"), true);
+        let kept = [
+            archive("41", &format!("{ID}5.tar"), false),
+            archive("41", &format!("{ID}6.build.tar"), false),
+            archive("41", "bounded.txt", true),
+            archive("41", "report.tar", true),
+            archive("41", &format!("{ID}7.tar.deleted-abc"), true),
+            archive("not-a-job", &format!("{ID}8.tar"), true),
+            named,
+        ];
+        // The root may have been spelled otherwise when the row was written.
+        let path = format!("/data/old/_artifacts/jobs/42/{ID}4.tar");
+        rg_db::ops::artifact_ops::create_artifact(&db, 42, "report", &path, 10, None, None)
+            .await
+            .unwrap();
+
+        // Alone or not: a runner that staged its archive before this start may
+        // publish it now.
+        let report = recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await;
+
+        assert_eq!(report, RecoveryReport::default());
+        for path in &left {
+            assert!(!path.exists(), "{path:?} is still there");
+        }
+        for path in &kept {
+            assert!(path.exists(), "{path:?} is gone");
+        }
+        assert!(!jobs.join("43").exists(), "an empty directory was left");
     }
 
     async fn package_version_for_recovery(

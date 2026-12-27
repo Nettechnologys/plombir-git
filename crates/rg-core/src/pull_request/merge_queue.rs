@@ -379,6 +379,16 @@ async fn finish_entry(
     status: &str,
     failure_reason: Option<String>,
 ) -> Result<bool> {
+    // The pipeline goes first, and an error of that is the caller's. The next
+    // pass comes back to an entry that is still in the queue, and to nothing
+    // else: a pipeline left behind would wait for its approval for good. Not so
+    // for a merge that took place, whose ref moves an error here would lose.
+    if let Some(pipeline_id) = entry.merge_group_pipeline_id.filter(|_| status != "merged") {
+        if !queue_attempt_is_current(db, entry).await? {
+            return Ok(false);
+        }
+        rg_db::ops::pipeline_ops::cancel_pipeline_chain(db, pipeline_id).await?;
+    }
     if !merge_queue_ops::finish(
         db,
         entry.id,
@@ -402,9 +412,8 @@ async fn after_finish(
     status: &str,
     failure_reason: Option<String>,
 ) {
-    // Reached from every terminal path, including the ones CI had nothing to do
-    // with. When the pipeline is why the entry finished it is already terminal
-    // and this changes nothing.
+    // For the paths that end the entry without `finish_entry`, or as merged. In
+    // every other the pipeline is over by now, and this changes nothing.
     release_merge_group_pipeline(db, entry, &format!("the queue entry finished as {status}")).await;
     // The conditional write above already moved the entry to its terminal
     // status, and nothing below can take that back. So the timeline write is
@@ -968,7 +977,7 @@ async fn process_repository_into(
             }
             // The database answers for every entry, so no other one is served
             // better, and this one is not to blame.
-            Err(error) if is_database_error(&error) => return Err(error),
+            Err(error) if rg_db::is_database_error(&error) => return Err(error),
             Err(error) => {
                 broken.insert(entry.id);
                 tracing::error!(
@@ -1011,11 +1020,6 @@ const GIVE_UP_AFTER: Duration = Duration::hours(1);
 /// the same reason as [`MERGE_GROUP_CONFLICT_REASON`].
 const GIVEN_UP_REASON: &str = "the server could not process this entry of the merge queue for an \
      hour; an operator has the details. Enqueue the pull request again to retry";
-
-/// Whether the database failed, and not something about the entry at hand.
-fn is_database_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.is::<sea_orm::DbErr>())
-}
 
 /// What the pass does after an entry it has looked at.
 enum Step {
@@ -2341,6 +2345,22 @@ async fn merge_group_state(
                 MergeGroupState::Abandoned
             } else {
                 MergeGroupState::Failed
+            }
+        }
+        // It stands until somebody approves or starts a job, and whatever comes
+        // of that the group cannot pass any more. One still at work comes to
+        // its end by itself.
+        status @ ("manual" | "waiting_approval")
+            if rg_db::ops::pipeline_ops::has_failed_work(db, pipeline.id).await? =>
+        {
+            let reason = format!(
+                "a job of merge-group pipeline #{} has failed, and the rest of it is {status}",
+                pipeline.id
+            );
+            if finish_entry(db, repo_root, entry, "failed", Some(reason)).await? {
+                MergeGroupState::Failed
+            } else {
+                MergeGroupState::Abandoned
             }
         }
         status => {
@@ -6462,6 +6482,75 @@ mod stuck_entry_tests {
             assert_eq!(entry.status, "failed", "{name}");
             let reason = entry.failure_reason.unwrap_or_default();
             assert!(reason.contains(says), "{name}: {reason}");
+        }
+    }
+
+    /// card_c454ed1bcbee: a group that has failed cannot pass any more, whatever
+    /// comes of a job that waits for an approval beside the failure. One still at
+    /// work is left to finish.
+    #[tokio::test]
+    async fn a_failed_group_does_not_wait_for_an_approval() {
+        use rg_db::ops::pipeline_ops;
+
+        for waits in ["waiting_approval", "manual"] {
+            let (fixture, second) = two_queued(&format!("queue-failed-{waits}")).await;
+            let pass = || async {
+                process_repository_with_ci(
+                    &fixture.db,
+                    &fixture.repo_root,
+                    &fixture.repository,
+                    &ci(&PendingCi),
+                )
+                .await
+            };
+            assert!(pass().await.error.is_none());
+            let pipeline = first_entry(&fixture)
+                .await
+                .merge_group_pipeline_id
+                .expect("the group has a pipeline");
+            let mut stages = Vec::new();
+            for (order, name) in [(0, "test"), (1, "deploy")] {
+                let stage = pipeline_ops::create_stage(&fixture.db, pipeline, name, order)
+                    .await
+                    .unwrap();
+                stages.push(stage.id);
+            }
+            let set_pipeline = |status: &'static str| {
+                pipeline_ops::update_pipeline_status(&fixture.db, pipeline, status, None, None)
+            };
+            let set_stage = |id: i64, status: &'static str| {
+                pipeline_ops::update_stage_status(&fixture.db, id, status, None, None)
+            };
+
+            set_stage(stages[1], waits).await.unwrap();
+            set_pipeline(waits).await.unwrap();
+            let run = pass().await;
+            assert!(run.error.is_none(), "{waits}: {:?}", run.error);
+            assert!(run.done.failed.is_empty(), "{waits}: nothing has failed");
+
+            set_stage(stages[0], "failed").await.unwrap();
+            set_pipeline("running").await.unwrap();
+            assert!(
+                pass().await.done.failed.is_empty(),
+                "{waits}: still at work"
+            );
+
+            set_pipeline(waits).await.unwrap();
+            let run = pass().await;
+            assert!(run.error.is_none(), "{waits}: {:?}", run.error);
+            assert_eq!(run.done.failed, vec![fixture.pr.id], "{waits}");
+            let entry = first_entry(&fixture).await;
+            assert_eq!(entry.status, "failed", "{waits}");
+            let reason = entry.failure_reason.unwrap_or_default();
+            assert!(reason.contains("has failed"), "{waits}: {reason}");
+            let next = merge_queue_ops::find_by_pr(&fixture.db, second)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                next.merge_group_pipeline_id.is_some(),
+                "{waits}: the next pull request is verified"
+            );
         }
     }
 

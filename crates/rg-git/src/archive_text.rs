@@ -71,9 +71,14 @@ pub(crate) struct Marked {
     is_converted: bool,
 }
 
-/// Whether one of the `.gitattributes` files `ids` says anything of `export-subst`.
-/// Without the word no file is marked, by a macro neither.
+/// Whether one of the `.gitattributes` files `ids`, or the attributes the host has
+/// given the repository, says anything of `export-subst`. Without the word no file is
+/// marked, by a macro neither.
 pub(crate) fn may_mark(repo: &gix::Repository, ids: &HashSet<ObjectId>) -> Result<bool> {
+    let of_the_host = std::fs::read(repo.git_dir().join("info/attributes"));
+    if of_the_host.is_ok_and(|attributes| attributes.contains_str("export-subst")) {
+        return Ok(true);
+    }
     for id in ids {
         let header = repo.find_header(*id).context("failed to read attributes")?;
         if header.size() > MAX_READ {
@@ -340,10 +345,17 @@ impl<'a> ArchiveText<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree_walk::{archive_refusal, files_of, ArchiveRefusal, WalkBudget};
+    use crate::tree_walk::{files_of, judge_archive, ArchiveRefusal, ArchiveVerdict, WalkBudget};
     use gix::objs::tree::{Entry, EntryKind};
     use gix::objs::Write as _;
     use std::collections::BTreeMap;
+
+    fn archive_refusal(repo: &gix::Repository, id: ObjectId) -> Result<Option<ArchiveRefusal>> {
+        Ok(match judge_archive(repo, id)? {
+            ArchiveVerdict::Refused(refusal) => Some(refusal),
+            ArchiveVerdict::AsCommitted | ArchiveVerdict::FilledIn => None,
+        })
+    }
 
     /// The directory of `files`.
     fn tree(repo: &gix::Repository, files: &[(&str, &str)]) -> ObjectId {
@@ -478,6 +490,19 @@ mod tests {
             assert!(filled_in(&repo, id, "v").contains("<the message>"));
             assert_eq!(archive_refusal(&repo, id).unwrap(), None, "{encoding}");
         }
+        // The host may mark a file too.
+        let many = "$Format:%B$".repeat(80);
+        let id = commit(&repo, &[("v", many.as_str())], &"x".repeat(1024 * 1024));
+        assert_eq!(
+            judge_archive(&repo, id).unwrap(),
+            ArchiveVerdict::AsCommitted
+        );
+        std::fs::create_dir_all(repo.git_dir().join("info")).unwrap();
+        std::fs::write(repo.git_dir().join("info/attributes"), "v export-subst\n").unwrap();
+        assert_eq!(
+            judge_archive(&repo, id).unwrap(),
+            ArchiveVerdict::Refused(ArchiveRefusal::TooMuchText)
+        );
         // For a tree there is no commit to tell of.
         let tree = repo.find_commit(id).unwrap().tree_id().unwrap().detach();
         assert_eq!(archive_refusal(&repo, tree).unwrap(), None);

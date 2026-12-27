@@ -212,7 +212,13 @@ pub(super) struct PushedHistory {
 const AT_ONCE: usize = u64::BITS as usize;
 
 impl PushedHistory {
-    pub fn read(repo_path: &Path, moves: &[Move<'_>], env: &[(&str, &str)]) -> Result<Self> {
+    /// Without what is behind any of `behind`, and those commits themselves.
+    pub fn read(
+        repo_path: &Path,
+        moves: &[Move<'_>],
+        behind: &[String],
+        env: &[(&str, &str)],
+    ) -> Result<Self> {
         let olds: HashSet<&str> = moves.iter().map(|(old, _)| *old).collect();
         let shared = if olds.contains(NULL_SHA1) {
             None
@@ -228,6 +234,9 @@ impl PushedHistory {
         if let Some(shared) = shared {
             // Its parents, not itself: it may be the old value of a ref.
             input.push_str(&format!("^{shared}^@\n"));
+        }
+        for commit in behind {
+            input.push_str(&format!("^{commit}\n"));
         }
         let output = gateway()?.run_with_input(
             &["rev-list", "--topo-order", "--parents", "--stdin"],

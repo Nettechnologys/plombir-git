@@ -388,6 +388,7 @@ impl Fixture {
             &pr,
             None,
             &self.state.pipeline_ci(),
+            None,
         )
         .await
         .expect("the gate answers")

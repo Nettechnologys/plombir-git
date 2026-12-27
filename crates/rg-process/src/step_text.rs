@@ -139,9 +139,39 @@ pub fn held_in(name: &str) -> String {
     format!("{HELD}{name}")
 }
 
-/// What stands in a script for a value of the [`held_in`] variable `variable`
-/// that could be code there, where no variable is read. No script has a NUL of
-/// its own.
+/// What the names of the variables of [`given_in`] start with.
+pub const GIVEN: &str = "PLOMBIR_GIT_GIVEN_";
+
+/// The variable a script reads the job's `name` from in a step whose own `env:`
+/// covers that name.
+pub fn given_in(name: &str) -> String {
+    format!("{GIVEN}{name}")
+}
+
+/// Has every expression of `pieces` that has no value yet [`left_out`] where it
+/// would have to be written into the script. Gives the expressions of `pieces`,
+/// those with a value too, by what stands in the script for one left out of it: a
+/// value is as well, where it would end the here-document it stands in.
+pub fn leave_out_unknown(pieces: &mut [TextPiece]) -> BTreeMap<String, String> {
+    let mut expressions = BTreeMap::new();
+    edit_pieces(pieces, &mut |piece| {
+        if let TextPiece::Variable {
+            name,
+            expression,
+            value,
+        } = piece
+        {
+            let mark = left_out(name);
+            expressions.insert(mark.clone(), expression.clone());
+            value.get_or_insert(mark);
+        }
+    });
+    expressions
+}
+
+/// What stands in a script for the value of the variable `variable` that could
+/// be code there, where no variable is read. No script has a NUL of its own, and
+/// one that has any is not run.
 pub fn left_out(variable: &str) -> String {
     format!("\0{variable}\0")
 }

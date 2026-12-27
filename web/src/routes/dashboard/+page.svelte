@@ -2,8 +2,11 @@
   import { isLoggedIn, getUser } from '#lib/stores/auth.svelte';
   import { orgs, repos, type Collaboration, type Organization } from '#lib/api/client.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Pagination from '#lib/components/Pagination.svelte';
+  import { leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
+  import { untrack } from 'svelte';
   import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
   import { isUnavailable, optionalSection } from '#lib/optionalSection';
@@ -12,6 +15,8 @@
 
   let owner = $derived(getUser()?.username || '');
   let repoList = $state<any[]>([]);
+  let currentPage = $derived(pageNumber(page.url));
+  let totalPages = $state<number | null>(null);
   let loading = $state(true);
   let error = $state('');
   let showCreate = $state(false);
@@ -63,6 +68,7 @@
     accountGeneration += 1;
     const expectedAccount = accountGeneration;
     repoList = [];
+    totalPages = null;
     myOrgs = [];
     organizationsLoading = true;
     organizationsUnavailable = false;
@@ -85,11 +91,19 @@
       void goto('/login');
       return;
     }
-    void loadRepos(expectedOwner, expectedAccount);
     void loadTemplates(expectedOwner, expectedAccount);
     void loadOrgs(expectedOwner, expectedAccount);
     void loadCollaborations(expectedOwner, expectedAccount);
   });
+
+  $effect(() => {
+    const expected = [owner, currentPage] as const;
+    untrack(() => { if (isLoggedIn()) void loadRepos(...expected); });
+  });
+
+  function pageHref(number: number): string {
+    return listHref('/dashboard', number);
+  }
 
   // `?owner=<name>` is how the rest of the app hands this form a namespace —
   // the organization page and an owner profile both link here rather than
@@ -108,19 +122,26 @@
     return owner === expectedOwner && accountGeneration === expectedAccount;
   }
 
-  async function loadRepos(expectedOwner = owner, expectedAccount = accountGeneration) {
+  async function loadRepos(
+    expectedOwner = owner,
+    expectedPage = currentPage,
+    expectedAccount = accountGeneration,
+  ) {
     if (!expectedOwner || !isCurrentAccount(expectedOwner, expectedAccount)) return;
     const claim = repoRequests.begin(expectedOwner);
     try {
       loading = true;
       error = '';
-      const result = await repos.list(expectedOwner);
+      const result = await repos.list(expectedOwner, expectedPage);
       if (repoRequests.owns(claim, owner) && isCurrentAccount(expectedOwner, expectedAccount)) {
+        if (await leftForLastPage(expectedPage, result, pageHref)) return;
         repoList = result.data;
+        totalPages = result.pagination?.total_pages ?? 1;
       }
     } catch (e: any) {
       if (repoRequests.owns(claim, owner) && isCurrentAccount(expectedOwner, expectedAccount)) {
         error = e.message;
+        totalPages = null;
       }
     } finally {
       if (repoRequests.owns(claim, owner) && isCurrentAccount(expectedOwner, expectedAccount)) {
@@ -461,6 +482,8 @@
       {/each}
     </div>
   {/if}
+
+  <Pagination page={currentPage} {totalPages} href={pageHref} label={t('common.repositories')} />
 
   <!-- Hidden while there is nothing to show: most accounts own everything they see. -->
   {#if collaborationsUnavailable}

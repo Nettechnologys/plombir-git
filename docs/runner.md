@@ -29,6 +29,12 @@ The server hands jobs to registered runners only with `external_runners = true`
 under `[ci]`. With the default `false` it keeps running every job in-process, and
 a registered runner polls without ever being given one.
 
+Whether a job runs at all, and the jobs of a matrix that depends on earlier
+outputs, the server decides itself. It does so when a runner finishes a job or
+asks for one, and once a minute without them, so a pipeline ends though no runner
+is left to ask. A job the server could not decide for 15 minutes fails, with the
+last error in its log.
+
 ### Register
 
 Registration mints the runner's identity, and it needs an **admin user's JWT** —

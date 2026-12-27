@@ -28,6 +28,7 @@
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
+  const ISSUE_OPTIONS = 100;
   const confirmer = createConfirmer();
 
   let owner = $derived(page.params.owner!);
@@ -41,6 +42,10 @@
   let activeBoard = $state<Board | null>(null);
   let columns = $state<BoardColumn[]>([]);
   let issueOptions = $state<Issue[]>([]);
+  // The last page of issues the options hold, and whether there are more.
+  let issueOptionsPage = $state(1);
+  let moreIssueOptions = $state(false);
+  let issueOptionsLoading = $state(false);
   let loading = $state(true);
   let error = $state('');
   let boardMutationBusy = $state(false);
@@ -78,6 +83,8 @@
     activeBoard = null;
     columns = [];
     issueOptions = [];
+    moreIssueOptions = false;
+    issueOptionsLoading = false;
     loading = true;
     error = '';
     boardMutationBusy = false;
@@ -131,6 +138,26 @@
     return board.columns.map((entry) => ({ ...entry.column, cards: entry.cards || [] }));
   }
 
+  async function loadMoreIssueOptions() {
+    if (issueOptionsLoading) return;
+    const route = { owner, repo, generation: routeGeneration };
+    const next = issueOptionsPage + 1;
+    issueOptionsLoading = true;
+    try {
+      const answer = await issues.list(route.owner, route.repo, undefined, next, ISSUE_OPTIONS);
+      if (!isCurrentRoute(route)) return;
+      // An issue opened meanwhile pushes a listed one onto the next page.
+      const listed = new Set(issueOptions.map((issue) => issue.id));
+      issueOptions = [...issueOptions, ...answer.data.filter((issue) => !listed.has(issue.id))];
+      issueOptionsPage = next;
+      moreIssueOptions = next < (answer.pagination?.total_pages ?? 1);
+    } catch (e: any) {
+      if (isCurrentRoute(route)) error = e.message;
+    } finally {
+      if (isCurrentRoute(route)) issueOptionsLoading = false;
+    }
+  }
+
   async function loadBoards(
     expectedOwner = owner,
     expectedRepo = repo,
@@ -143,11 +170,13 @@
       loading = true;
       const [boardsData, issuesData] = await Promise.all([
         boards.list(expectedOwner, expectedRepo),
-        issues.list(expectedOwner, expectedRepo, undefined, 1, 100),
+        issues.list(expectedOwner, expectedRepo, undefined, 1, ISSUE_OPTIONS),
       ]);
       if (!boardListRequests.owns(claim, owner, repo) || !isCurrentRoute(route)) return;
       boardList = boardsData;
       issueOptions = issuesData.data;
+      issueOptionsPage = 1;
+      moreIssueOptions = (issuesData.pagination?.total_pages ?? 1) > 1;
       if (boardsData.length > 0) {
         await selectBoard(boardsData[0], route);
       }
@@ -513,6 +542,9 @@
             {/if}
           </select>
         </label>
+        {#if moreIssueOptions}
+          <button type="button" class="btn btn-sm" onclick={loadMoreIssueOptions} disabled={issueOptionsLoading} aria-busy={issueOptionsLoading}>{t('board.more_issues')}</button>
+        {/if}
         <div class="modal-actions">
           <button class="btn" onclick={() => (editingCard = null)}>{t('common.cancel')}</button>
           <button class="btn btn-primary" onclick={saveCard} disabled={boardControlsBusy} aria-busy={boardControlsBusy}>{t('common.save')}</button>

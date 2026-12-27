@@ -48,6 +48,15 @@ function privileged(owner, outsider) {
   return Object.freeze({ owner, outsider });
 }
 
+async function mirrorPassToEnd(context) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const response = await context.request(settingsApi(context, '/mirror'));
+    if (response.status === 200 && JSON.parse(response.text).last_sync_error) return;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error('the mirror pass of an unreachable remote recorded no failure');
+}
+
 async function requestSequence(context, requests) {
   for (const [path, options] of requests) await context.request(path, options);
 }
@@ -1315,7 +1324,8 @@ const repoDeployKeys = privileged(
 // A pull mirror closes the repository to pushes while it exists, so the owner
 // takes it all the way round — configure, save, sync, delete — and leaves the
 // shared repository as it found it. The remote never resolves: the sync is
-// answered `200` with the failure recorded on the mirror, as a real one is.
+// answered `200` at once and the failure is recorded on the mirror, as a real
+// one is. A mirror is not deleted while its pass runs, so that is waited for.
 const repoPullMirror = privileged(
   async (context) => {
     await context.navigate(settingsPage(context, 'mirror'));
@@ -1326,6 +1336,7 @@ const repoPullMirror = privileged(
     await context.waitForText('.success-banner', 'Mirror settings saved.');
     await context.clickByText('form.mirror-form button', 'Sync now');
     await context.waitForText('.success-banner', 'Mirror sync requested.');
+    await mirrorPassToEnd(context);
     await context.clickByText('form.mirror-form button', 'Delete mirror');
     await context.click('.confirm-modal-accept');
     await context.waitForText('.success-banner', 'Mirror deleted.');

@@ -17,9 +17,9 @@ use super::bounded_sync_error;
 use crate::entities::push_mirror::{ActiveModel, Column, Entity, Model};
 use crate::entities::repository;
 
-/// How long a pass may hold a mirror before another may take it over. The git
-/// gateway ends a push before this, however busy it is; a lease this old belongs
-/// to a process that died mid-pass.
+/// How long a pass that says nothing may hold a mirror before another may take it
+/// over. One that goes on renews its lease ([`renew_lease`]), so a lease this old
+/// belongs to a process that died mid-pass.
 pub const SYNC_LEASE_STALE_AFTER: chrono::Duration = chrono::Duration::hours(6);
 
 /// The `next_sync_at` that makes a mirror due right away.
@@ -257,6 +257,19 @@ pub async fn acquire_lease(db: &DatabaseConnection, id: i64, token: &str) -> Res
         .await
         .context("db: take a push mirror lease")?;
     Ok(taken.rows_affected > 0)
+}
+
+/// Say that the pass which holds the lease as `token` goes on. `false` when it has
+/// lost it.
+pub async fn renew_lease(db: &DatabaseConnection, id: i64, token: &str) -> Result<bool> {
+    let renewed = Entity::update_many()
+        .col_expr(Column::LeaseAcquiredAt, Expr::value(Utc::now()))
+        .filter(Column::Id.eq(id))
+        .filter(Column::LeaseToken.eq(token))
+        .exec(db)
+        .await
+        .context("db: renew a push mirror lease")?;
+    Ok(renewed.rows_affected > 0)
 }
 
 /// Give the lease back without a word on how the pass went: it did not come to

@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    QueryFilter, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 
 use crate::entities::{pipeline, pipeline_job};
@@ -50,6 +50,29 @@ pub async fn ready_deferred_conditions(
         .all(db)
         .await
         .context("db: find held jobs")
+}
+
+/// The repositories with a job the server has yet to decide or expand
+/// ([`ready_deferred_conditions`], `pipeline_matrix_ops::ready_deferred_jobs`),
+/// whether its stage is reached or not.
+pub async fn repositories_with_deferred_jobs(db: &DatabaseConnection) -> Result<Vec<i64>> {
+    pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::RepoId)
+        .distinct()
+        .filter(pipeline_job::Column::Status.eq("pending"))
+        .filter(pipeline_job::Column::RunnerId.is_null())
+        .filter(pipeline_job::Column::RepoId.is_not_null())
+        .filter(
+            pipeline_job::Column::DeferredCondition
+                .is_not_null()
+                .or(pipeline_job::Column::DeferredMatrix.is_not_null()),
+        )
+        .order_by_asc(pipeline_job::Column::RepoId)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: find repositories with deferred jobs")
 }
 
 /// The held jobs of one stage, for a runner that walks the stage itself.

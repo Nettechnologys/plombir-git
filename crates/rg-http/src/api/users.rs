@@ -336,7 +336,8 @@ pub async fn register(
 ///
 /// `Some` is a fresh row read in the same transaction as the conditional
 /// update. It is the only source for the MFA decision and session generation.
-/// `None` means retirement or physical deletion won after credential proof;
+/// `None` means retirement, physical deletion or a password change won after
+/// credential proof;
 /// `Err` means the server could not establish either outcome. Neither may be
 /// collapsed into a session.
 pub(crate) fn finalized_login_user(
@@ -348,7 +349,7 @@ pub(crate) fn finalized_login_user(
         Ok(None) => {
             tracing::warn!(
                 user_id,
-                "login: the account retired between credential verification and login completion"
+                "login: the account retired, or changed its password or sessions, between credential verification and login completion"
             );
             Err(AppError::unauthorized("invalid credentials"))
         }
@@ -405,7 +406,7 @@ pub async fn login(
             let verified_user = outcome.user;
             let finalized = match finalized_login_user(
                 verified_user.id,
-                rg_db::ops::user_ops::finalize_primary_login(&state.db, verified_user.id).await,
+                rg_db::ops::user_ops::finalize_password_login(&state.db, &verified_user).await,
             ) {
                 Ok(user) => user,
                 Err(error) => {

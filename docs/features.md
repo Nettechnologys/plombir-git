@@ -17,7 +17,7 @@
 | Webhooks | Registration, delivery, HMAC-SHA256 signatures, delivery history | [Webhook API](../crates/rg-http/src/api/webhooks.rs) |
 | Notifications | In-app, per-event email (SMTP) and Telegram, security alerts, and real-time WebSocket delivery | [Notification delivery](../crates/rg-core/src/notification/thread.rs) |
 | Registries | Package registry and OCI container registry; a package name is one package by the rule of its protocol — NuGet ids and crates whatever their case, PyPI projects whatever their case and separators — and two spellings from before that rule are both kept, listed apart and offered to clients together. The stock clients publish and install: `mvn deploy` and `gradle publish` with module metadata, signatures, SBOMs and snapshots, `dotnet nuget push` with an API key, `gem push`, `install` and `yank`, `npm publish`, `deprecate` and `unpublish`, `twine upload`; Composer packages need no version in `composer.json` | [Package API](../crates/rg-http/src/api/packages/mod.rs) |
-| Search | Global search of repositories, issues, wiki, PRs, users and indexed code; repository code search in the browser and AI API (build a code index explicitly before the first search; the AI API searches the default branch and refuses any other `ref`) | [Search API](../crates/rg-http/src/api/search.rs) |
+| Search | Global search of repositories, issues, wiki, PRs, users and indexed code; repository code search in the browser and AI API (build a code index explicitly before the first search; a file over 1 MiB is left out, and on PostgreSQL also one with more different words than a `tsvector` holds; the AI API searches the default branch and refuses any other `ref`) | [Search API](../crates/rg-http/src/api/search.rs) |
 | Import | Pull repositories, issues, PRs, labels, milestones, release records and wiki from GitHub / GitLab / Gitea / Forgejo; issues and PRs keep their source numbers; an import the source cut off — its request quota was spent — says when to start it again, and started again into the same repository goes on where it stopped: each issue, PR and release is recorded with the server and repository it came from, so another source's object of the same number is a conflict and not "already here"; an issue or PR is written with everything on it or not at all, and one that was refused is named and tried again by the next import; issues and PRs are saved page by page as the source lists them, and an answer over 64 MiB, a list over 10 000 pages or more records than `[imports].max_clone_size_mb` end the import with that reason, what arrived being kept; imports into one repository take turns; every PR head commit is kept even when its branch is gone, and an import that finds the repository cloned already fetches the heads of PRs opened or pushed to since, and the LFS objects they point at, without moving a branch that is here; an open PR from a fork is opened here from a branch of its own, `pr-<number>/<branch>`, never from this repository's branch of the same name, and CI of that branch waits for a writer to approve the exact commit, as a fork's does; one whose commit the source did not give is closed here and named in the receipt; a feature the source repository has turned off is named there too; a title, label or milestone longer than 255 characters is shortened, the whole title opening the text below it, and named in the task's stats, while a label or milestone that would then have the name of another one is left out; a PR's comments on lines of the diff come over under the review they were written in, on the line, side and commit the source placed them; who an issue or PR was assigned to, and whose review it asked for, is kept as the source's logins beside it; a GitHub, Gitea or Forgejo release brings its files, each stored under the SHA-256 of what arrived (checked against the one GitHub lists) and paid for out of the repository's `[limits]` and the import's clone budget, and a file that could not be brought is named in the task's stats with the reason — a GitLab release's links are not fetched; imported release authorship belongs to the importing account; the repository an import creates is private unless the request says otherwise; a finished import answers a `receipt` (`GET /api/v1/imports/{id}`) that sets the source's listing beside what the repository holds — branches and tags by SHA, the default branch by its head commit, issues, PRs, labels, milestones, releases, comments, reviews and LFS objects — names what is missing, and lists what no import can bring (secret values, branch protection, webhooks, reactions) | [Import service](../crates/rg-core/src/import/service.rs) |
 | Operations | TLS/HTTPS, TOML config, rate limiting, log rotation, unified pagination, registered GPG/SSH commit-signature verification, audit log, health checks | [Server startup](../crates/rg-cli/src/serve.rs) |
 | AI agents | Model Context Protocol built into the server (`POST /api/v1/mcp`) and as a stdio binary (`plombir-git-mcp`); bot accounts, narrowed tokens, per-bot rate limits and audit ([details](mcp.md#mcp-over-http-and-agent-accounts)) | [MCP API](../crates/rg-http/src/api/mcp.rs) |
@@ -148,6 +148,14 @@ starts the hour anew. A database error stops the
 pass and counts against no entry. A request to enqueue answers for its own pull
 request, not for one that broke beside it.
 
+A merge group has failed once a job has that may not fail. If a job of it waits
+for an approval or for somebody to start it by then, it is no longer waited for:
+once nothing else of the pipeline is at work, the pipeline is canceled and the
+queue goes on with the next entry. Nobody can approve or start a job in the
+pipeline of a merge group that has failed or that has left the queue; the API
+answers `409`. If the pipeline cannot be canceled, the entry stays until the
+next pass.
+
 If somebody else changes the base branch while the queue is merging, the entry
 goes back to its place and is built again on the new tip.
 
@@ -164,6 +172,11 @@ keeps both. Re-enable auto-merge or enqueue again once you have looked at the
 new head. If the request to enable auto-merge returns an
 error, its attempt is cleared. A failed background attempt can retry, but cannot
 restore an authorization the user has canceled.
+
+An attempt that ends in an error of the server is made again about every ten
+minutes, without another review or check to wake it. One that was refused, for a
+conflict for example, is made again when the pull request changes, and otherwise
+about once a day.
 
 ## Release drafts
 

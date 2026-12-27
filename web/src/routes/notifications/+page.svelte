@@ -1,9 +1,13 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
+  import { page } from '$app/state';
+  import { untrack } from 'svelte';
   import { notifications, connectNotificationWebSocket, type NotificationRow } from '#lib/api/client.svelte';
   import { setUnreadCount } from '#lib/stores/unreadNotifications.svelte';
   import { getUser, isLoggedIn } from '#lib/stores/auth.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Pagination from '#lib/components/Pagination.svelte';
+  import { filterValue, leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
   import { createT, formatDateTime, formatTranslationFallback } from '#lib/i18n';
 
   const t = createT();
@@ -14,7 +18,9 @@
   let loadError = $state('');
   // Marking failed: said above the list, which stays (card_896cba52136d).
   let actionError = $state('');
-  let filterUnread = $state(false);
+  let filterUnread = $derived(filterValue(page.url, 'unread', ['', '1']) === '1');
+  let currentPage = $derived(pageNumber(page.url));
+  let totalPages = $state<number | null>(null);
   let wsConnected = $state(false);
   let marking = $state(false);
   let loadGeneration = 0;
@@ -23,12 +29,18 @@
     generation: number;
     userId: number | undefined;
     unreadOnly: boolean;
+    page: number;
   }>;
 
   function ownsLoad(claim: LoadClaim): boolean {
     return claim.generation === loadGeneration
       && claim.userId === getUser()?.id
-      && claim.unreadOnly === filterUnread;
+      && claim.unreadOnly === filterUnread
+      && claim.page === currentPage;
+  }
+
+  function pageHref(number: number, unreadOnly = filterUnread): string {
+    return listHref('/notifications', number, { unread: unreadOnly ? '1' : undefined });
   }
 
   async function load() {
@@ -36,20 +48,24 @@
       generation: ++loadGeneration,
       userId: getUser()?.id,
       unreadOnly: filterUnread,
+      page: currentPage,
     };
     loading = true;
     loadError = '';
     try {
       const [listData, countData] = await Promise.all([
-        notifications.list(claim.userId, claim.unreadOnly),
+        notifications.list(claim.userId, claim.unreadOnly, claim.page),
         notifications.unreadCount(claim.userId),
       ]);
       if (!ownsLoad(claim)) return;
+      if (await leftForLastPage(claim.page, listData, pageHref)) return;
       notifs = listData.data;
+      totalPages = listData.pagination?.total_pages ?? 1;
       unreadCount = countData.unread_count || 0;
       setUnreadCount(unreadCount);
     } catch (e) {
       if (!ownsLoad(claim)) return;
+      totalPages = null;
       loadError = e instanceof Error ? e.message : t('errors.load_failed');
       console.error('Failed to load notifications:', e);
     } finally {
@@ -155,7 +171,11 @@
     );
   }
 
-  void load();
+  $effect(() => {
+    void [filterUnread, currentPage];
+    untrack(() => void load());
+  });
+
   $effect(() => {
     if (!isLoggedIn()) {
       wsConnected = false;
@@ -183,7 +203,7 @@
         {wsConnected ? `🟢 ${t('nav.live')}` : `🔴 ${t('nav.offline')}`}
       </span>
       <label class="filter">
-        <input type="checkbox" bind:checked={filterUnread} onchange={load} />
+        <input type="checkbox" checked={filterUnread} onchange={(event) => goto(pageHref(1, event.currentTarget.checked), { reset: false })} />
         {t('notifications.unread_only')}
       </label>
       {#if unreadCount > 0}
@@ -245,6 +265,8 @@
       {/each}
     </div>
   {/if}
+
+  <Pagination page={currentPage} {totalPages} href={pageHref} label={t('notifications.title')} />
 </div>
 
 <style>

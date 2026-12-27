@@ -369,8 +369,10 @@ pub(crate) trait ActionLoader {
 /// The name of the archive of one directory of one commit of one repository.
 pub(crate) fn archive_key(source: &str, sha: &str, path: &str) -> String {
     use sha2::{Digest, Sha256};
+    // The last part tells it from an archive made without the files that are
+    // marked `export-ignore`, which may still be there.
     hex::encode(Sha256::digest(
-        format!("{source}\0{sha}\0{path}").as_bytes(),
+        format!("{source}\0{sha}\0{path}\0whole").as_bytes(),
     ))
 }
 
@@ -1494,7 +1496,8 @@ pub(crate) const ACTION_ARCHIVES_DIR: &str = rg_core::ci::ACTION_ARCHIVES_DIR;
 
 /// Make the archive of `path` at `sha` of `repository` under `archives`,
 /// unless it is already there — `git archive`, so what a runner unpacks is
-/// exactly the committed tree. Bounded by `max_mb` (`0`: no bound) like the
+/// exactly the committed tree, with what a release leaves out
+/// ([`rg_git::whole_tree`]). Bounded by `max_mb` (`0`: no bound) like the
 /// upstream cache, and the archives used least recently go once they hold
 /// more.
 pub(crate) fn pack_action(
@@ -1530,6 +1533,7 @@ pub(crate) fn pack_action(
     } else {
         format!("{sha}:{path}")
     };
+    let whole = rg_git::whole_tree::WholeTree::of(repository).map_err(ActionLoadError::Failed)?;
     // Counted while it is written: one file under many names is an archive of
     // any size (card_a4db13fd644c).
     let limit = match max_mb {
@@ -1547,7 +1551,7 @@ pub(crate) fn pack_action(
     let packed = rg_git::invocation::local(git)
         .run_into(
             &["archive", "--format=tar", &tree],
-            Some(repository),
+            Some(whole.path()),
             Box::new(move |bytes| {
                 let mut written = sink.lock().unwrap_or_else(|error| error.into_inner());
                 let Ok(before) = *written else {
@@ -2545,7 +2549,8 @@ mod tests {
 
     /// An action is packed as it is committed: git fills a file marked
     /// `export-subst` in only for a whole commit, and there out of proportion to
-    /// what is in it (card_74f1177fd892).
+    /// what is in it (card_74f1177fd892). One marked `export-ignore` is among its
+    /// files, as in a checkout (card_34b64025151b).
     #[test]
     fn an_action_is_packed_as_it_is_committed() {
         use std::io::Read as _;
@@ -2554,9 +2559,18 @@ mod tests {
         let work = dir.path().join("action");
         std::fs::create_dir_all(work.join("sub")).unwrap();
         let content = "$Format:%H$ $Format:%B$\n";
-        std::fs::write(work.join(".gitattributes"), "version export-subst\n").unwrap();
-        for file in ["version", "sub/version"] {
-            std::fs::write(work.join(file), content).unwrap();
+        let attributes = "version export-subst\ntests export-ignore\n*.md export-ignore\n";
+        std::fs::create_dir_all(work.join("tests")).unwrap();
+        std::fs::create_dir_all(work.join("sub/tests")).unwrap();
+        for directory in ["", "sub/"] {
+            for (file, content) in [
+                (".gitattributes", attributes),
+                ("version", content),
+                ("tests/data", "data"),
+                ("notes.md", "notes"),
+            ] {
+                std::fs::write(work.join(format!("{directory}{file}")), content).unwrap();
+            }
         }
         let git = |args: &[&str]| {
             let identity = ["-c", "user.name=A", "-c", "user.email=a@example.invalid"];
@@ -2578,6 +2592,14 @@ mod tests {
             let Ok(packed) = pack_action(&archives, &work, &sha, path, "key", 1) else {
                 panic!("the action was not packed");
             };
+            let names = tar::Archive::new(std::fs::File::open(&packed).unwrap())
+                .entries()
+                .unwrap()
+                .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+                .collect::<Vec<_>>();
+            for file in ["tests/data", "notes.md"] {
+                assert!(names.iter().any(|name| name == file), "`{path}`: {names:?}");
+            }
             let mut archive = tar::Archive::new(std::fs::File::open(packed).unwrap());
             let mut entry = archive
                 .entries()

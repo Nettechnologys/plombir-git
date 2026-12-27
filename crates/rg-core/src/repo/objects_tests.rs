@@ -921,3 +921,96 @@ async fn the_git_of_an_abandoned_push_still_keeps_the_objects() {
         becomes_free(root.path(), Subject::Objects(REPOSITORY)).await;
     }
 }
+
+/// A fetch or a push that was killed leaves the pack it was receiving, and no
+/// `git gc` of ours clears it away. Whole objects stay whatever their age, and so
+/// does what somebody may still be writing.
+#[tokio::test]
+async fn what_a_killed_git_left_goes_after_a_day() {
+    let f = fixture("killed-git").await;
+    let unreachable = f.commit("no ref has it");
+    let objects = f.bare.join("objects");
+    let stranger = f.root.join(&f.owner.username).join("no-row.git");
+    std::fs::create_dir_all(stranger.join("objects/pack")).unwrap();
+    std::fs::write(stranger.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let elsewhere = f.root.join("elsewhere");
+    std::fs::write(&elsewhere, "not git's").unwrap();
+
+    let a_day_ago = std::time::SystemTime::now() - UNFINISHED_FOR - Duration::from_secs(60);
+    let age = |path: &Path| {
+        let times = std::fs::FileTimes::new().set_modified(a_day_ago);
+        std::fs::File::open(path).unwrap().set_times(times).unwrap();
+    };
+    let written = |path: PathBuf| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "half an object").unwrap();
+        path
+    };
+    let loose = objects.join(&unreachable[..2]);
+    let old = [
+        written(objects.join("tmp_obj_old")),
+        written(objects.join("pack/tmp_pack_old")),
+        written(objects.join("pack/tmp_idx_old")),
+        written(loose.join("tmp_obj_old")),
+        written(objects.join("tmp_objdir-incoming-old/pack/tmp_pack_old")),
+    ];
+    let mut kept = vec![
+        written(objects.join("pack/tmp_pack_fresh")),
+        written(objects.join("tmp_objdir-incoming-slow/pack/tmp_pack_fresh")),
+    ];
+    for path in &old {
+        age(path);
+    }
+    for directory in ["tmp_objdir-incoming-old", "tmp_objdir-incoming-slow"] {
+        age(&objects.join(directory).join("pack"));
+        age(&objects.join(directory));
+    }
+    for name in ["pack/keep-me.pack", "info/tmp_not_gits"] {
+        kept.push(written(objects.join(name)));
+        age(kept.last().unwrap());
+    }
+    kept.push(written(stranger.join("objects/pack/tmp_pack_old")));
+    age(kept.last().unwrap());
+    kept.push(loose.join(&unreachable[2..]));
+    age(kept.last().unwrap());
+    #[cfg(unix)]
+    {
+        kept.push(objects.join("tmp_link"));
+        std::os::unix::fs::symlink(&elsewhere, kept.last().unwrap()).unwrap();
+        age(&elsewhere);
+    }
+
+    let push = keep(&f.root, f.repository.id).await.unwrap();
+    discard_unfinished_objects(&f.db, &f.root).await;
+    for path in old.iter().chain(&kept) {
+        assert!(path.exists(), "{path:?} went in the middle of a push");
+    }
+    drop(push);
+    // Whoever moves the repository, or puts another in its place, has it alone.
+    let subject = Subject::Repository(f.repository.id);
+    let moved = operation_lock::take(&f.root, subject).await.unwrap();
+    discard_unfinished_objects(&f.db, &f.root).await;
+    for path in &old {
+        assert!(
+            path.exists(),
+            "{path:?} went while the repository was moved"
+        );
+    }
+    drop(moved);
+    // The name it had when it was looked up is another's by now.
+    let another = &stranger;
+    let of = discard_unfinished_of(&f.db, &f.root, f.repository.id, another).await;
+    assert_eq!(of.unwrap(), 0);
+    assert!(stranger.join("objects/pack/tmp_pack_old").exists());
+
+    discard_unfinished_objects(&f.db, &f.root).await;
+    for path in &old {
+        assert!(!path.exists(), "{path:?} is still there");
+    }
+    assert!(!objects.join("tmp_objdir-incoming-old").exists());
+    for path in &kept {
+        assert!(path.exists(), "{path:?} is gone");
+    }
+    f.git(&["cat-file", "-e", &unreachable]);
+    assert!(is_free(&f.root, f.objects()).await);
+}

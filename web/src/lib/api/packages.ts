@@ -2,6 +2,7 @@ import { withApiBase, request, qs, type PaginationMeta } from './_base.svelte';
 import { packageVersionParts, type PackageVersionAddress } from './packageVersion';
 import { buildPackageYankPayload, packageYankPath } from './packageYank';
 import { repoPath } from './repoPath';
+import { NO_TIMEOUT } from './timeouts';
 
 interface PackageSummaryResponse {
   id: number;
@@ -221,7 +222,9 @@ export const packages = {
       method: 'POST',
       body: body instanceof Blob ? body : (body as string),
       headers,
-    } as RequestInit);
+      // As long as the file takes to go up.
+      timeoutMs: NO_TIMEOUT,
+    });
   },
   create: (owner: string, repo: string, pkg_type: string, data: { name: string; version: string; description?: string; homepage?: string; repository_url?: string; semver?: string; file?: File }) => {
     if (!data.file) {

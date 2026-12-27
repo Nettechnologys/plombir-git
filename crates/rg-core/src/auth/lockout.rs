@@ -63,10 +63,9 @@ pub const MAX_FAILED_PASSWORD_ATTEMPTS: i32 = 5;
 pub enum PasswordAttempt {
     /// The password matched an account that is allowed to authenticate.
     ///
-    /// Carries the fresh row from the lifecycle finalizer. A password reset may
-    /// advance `session_version` after the credential lookup; an SSH session
-    /// must not be born with the stale generation merely because the password
-    /// itself was correct.
+    /// Carries the fresh row from the lifecycle finalizer, which has the
+    /// password and the `session_version` of the row the password was checked
+    /// against: a change of either in between is a rejection.
     Accepted(Box<User>),
     /// The password was right, and it is not enough: the account carries a
     /// second factor this door has no way to ask for.
@@ -134,8 +133,9 @@ pub struct AttemptOrigin<'a> {
 /// its strike must not turn it into an accepted one, so that best-effort write
 /// is logged and the rejection stands. A *correct* password is different. It
 /// is accepted only after a conditional lifecycle finalizer confirms the
-/// account is still open; an unavailable finalizer is an error, and a vanished
-/// account is a rejection.
+/// account is still open and has the password it was checked against; an
+/// unavailable finalizer is an error, and an account that vanished or changed
+/// its password is a rejection.
 ///
 /// An account with no password here is never struck: this door could not have
 /// opened it with any password, so a wrong one is no guess at it — and counting
@@ -238,7 +238,7 @@ async fn settle(
             // are already zero: skipping the no-op case would leave the common
             // SSH/registry path with no check after password verification, so a
             // retirement which won in that gap could still be answered Accept.
-            match user_ops::reset_login_failures_if_open(db, user.id).await? {
+            match user_ops::reset_login_failures_if_open(db, user).await? {
                 // Ahead of the second factor: a password nobody but an
                 // administrator knows yet must not get as far as a session.
                 Some(finalized) if finalized.password_change_required => {
@@ -254,7 +254,7 @@ async fn settle(
                     tracing::warn!(
                         user_id = user.id,
                         channel = origin.channel,
-                        "password verified after the account had begun retirement; refusing authentication"
+                        "password verified, but the account began retirement or changed its password or sessions meanwhile; refusing authentication"
                     );
                 }
             }

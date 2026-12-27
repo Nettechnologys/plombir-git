@@ -5481,9 +5481,7 @@ pub async fn try_auto_merge(
                 "could not find out whether an auto-merge still has an account behind it"
             ),
         }
-        if let Err(restore_error) = pull_request_ops::restore_auto_merge(db, &pr).await {
-            tracing::error!(pr_id = pr.id, %restore_error, "failed to restore auto-merge after merge error");
-        }
+        put_back_auto_merge(db, &pr).await;
         // Whatever woke this up does so once, so nobody else would try again.
         // Claimed anew, because it may have been called off by now.
         if lost_the_base(&error)
@@ -5509,6 +5507,30 @@ pub async fn try_auto_merge(
     })
 }
 
+/// How long to wait before each further try to give a claimed auto-merge back.
+const AUTO_MERGE_RESTORE_DELAYS_MS: [u64; 5] = [100, 400, 1_000, 2_000, 4_000];
+
+/// Give back what [`pull_request_ops::claim_auto_merge`] took, after an attempt
+/// that failed. Whatever failed the attempt may fail this write too, and without
+/// it the auto-merge is off for good, so it is tried for some seconds.
+async fn put_back_auto_merge(db: &DatabaseConnection, attempt: &PullRequest) {
+    let mut delays = AUTO_MERGE_RESTORE_DELAYS_MS.into_iter();
+    loop {
+        let Err(error) = pull_request_ops::restore_auto_merge(db, attempt).await else {
+            return;
+        };
+        let Some(delay) = delays.next() else {
+            tracing::error!(
+                pr_id = attempt.id,
+                error = %format!("{error:#}"),
+                "failed to restore auto-merge after merge error"
+            );
+            return;
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
+}
+
 /// Attempt every enabled PR whose source now points at this commit. Used by
 /// push and CI-completion hooks for same-repository and fork pull requests.
 pub async fn try_auto_merges_for_head_commit(
@@ -5530,58 +5552,62 @@ pub async fn try_auto_merges_for_head_commit(
         // hooks from exactly this vector, so throwing it away leaves a merge
         // commit on the branch that no pipeline, webhook or watcher ever hears
         // about (card_94dbd5fd4bce). One unreadable row costs its own pull
-        // request an attempt, nothing more.
-        let repository = match repo_entity::Entity::find_by_id(pr.repo_id).one(db).await {
-            Ok(Some(repository)) => repository,
-            Ok(None) => {
-                tracing::warn!(
-                    pr_id = pr.id,
-                    repo_id = pr.repo_id,
-                    "automatic merge attempt skipped: target repository not found"
-                );
-                continue;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    pr_id = pr.id,
-                    repo_id = pr.repo_id,
-                    error = %format!("{error:#}"),
-                    "automatic merge attempt skipped: target repository could not be read"
-                );
-                continue;
-            }
-        };
-        let namespace = match repository_namespace(db, &repository).await {
-            Ok(namespace) => namespace,
-            Err(error) => {
-                tracing::warn!(
-                    pr_id = pr.id,
-                    repo_id = pr.repo_id,
-                    error = %format!("{error:#}"),
-                    "automatic merge attempt skipped: repository namespace could not be resolved"
-                );
-                continue;
-            }
-        };
-        match try_auto_merge(
-            &pools,
-            repo_root,
-            &namespace,
-            &repository.name,
-            pr.number,
-            storage_limits,
-        )
-        .await
-        {
+        // request an attempt, nothing more: the regular pass makes the next one
+        // ([`try_waiting_auto_merge`]).
+        match attempt_auto_merge_of(&pools, repo_root, &pr, storage_limits).await {
             Ok(outcome) => outcomes.push(outcome),
             Err(error) => tracing::warn!(
                 pr_id = pr.id,
+                repo_id = pr.repo_id,
                 error = %format!("{error:#}"),
                 "automatic merge attempt failed"
             ),
         }
     }
     Ok(outcomes)
+}
+
+/// Attempt the auto-merge of one pull request again, if it is still wanted.
+///
+/// What wakes an auto-merge — a check that turned green, a review, a push —
+/// does so once. An attempt the server could not finish then has nobody else to
+/// come back for it, so a regular pass does.
+pub async fn try_waiting_auto_merge(
+    db: &impl crate::db::DbPools,
+    repo_root: &std::path::Path,
+    pr_id: i64,
+    storage_limits: &crate::storage_quota::StorageLimits,
+) -> Result<AutoMergeOutcome> {
+    let pools = db.owned();
+    let pr = pull_request_ops::find_by_id(pools.read(), pr_id)
+        .await?
+        .ok_or_else(|| NotFound::new("pull request"))?;
+    attempt_auto_merge_of(&pools, repo_root, &pr, storage_limits).await
+}
+
+/// [`try_auto_merge`] of a pull request known by its row.
+async fn attempt_auto_merge_of(
+    pools: &crate::db::Db,
+    repo_root: &std::path::Path,
+    pr: &PullRequest,
+    storage_limits: &crate::storage_quota::StorageLimits,
+) -> Result<AutoMergeOutcome> {
+    let db = pools.read();
+    let repository = repo_entity::Entity::find_by_id(pr.repo_id)
+        .one(db)
+        .await
+        .context("db: read the target repository of an auto-merge")?
+        .ok_or_else(|| crate::error::not_found("repository"))?;
+    let namespace = repository_namespace(db, &repository).await?;
+    try_auto_merge(
+        pools,
+        repo_root,
+        &namespace,
+        &repository.name,
+        pr.number,
+        storage_limits,
+    )
+    .await
 }
 
 /// A base-branch move a merge made, named together with the repository whose

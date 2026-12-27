@@ -69,6 +69,7 @@ use rg_git::cli_gateway::global_gateway;
 use rg_git::credentials::{credential_invocation, GitCredentials};
 use sea_orm::ActiveValue::Set;
 use sea_orm::DatabaseConnection;
+use std::future::Future;
 use std::path::Path;
 
 use super::transport::MirrorTransportPolicy;
@@ -438,15 +439,13 @@ async fn push_one(
     );
     let (credentials, result) = match credentials {
         Ok(credentials) => {
-            let (credentials, result) = hold
-                .scope(push_pass(
-                    db,
-                    mirror,
-                    repo_root,
-                    transport_policy,
-                    credentials,
-                ))
-                .await;
+            // The objects of a big repository may take longer than the lease.
+            let renew = || rg_db::ops::push_mirror_ops::renew_lease(db, mirror.id, &token);
+            let work = push_pass(db, mirror, &token, repo_root, transport_policy, credentials);
+            // Nothing else keeps another pass away from the remote.
+            let Some((credentials, result)) = hold.scope_while_held(renew, work).await else {
+                return false;
+            };
             (Some(credentials), result)
         }
         Err(_) => (
@@ -458,6 +457,14 @@ async fn push_one(
         ),
     };
 
+    if result.as_ref().is_err_and(|error| error.is::<LeaseLost>()) {
+        // What there is to say about the mirror is for whoever has the lease.
+        tracing::warn!(
+            mirror_id = mirror.id,
+            "a push mirror pass ended before its push: it had lost its lease"
+        );
+        return false;
+    }
     if result.is_err() && crate::blocking::is_stopping() {
         // Not a failure of the remote: nothing is recorded, `hold` gives the
         // lease back, and the next start finds the mirror due.
@@ -517,6 +524,7 @@ async fn push_one(
 async fn push_pass(
     db: &DatabaseConnection,
     mirror: &PushMirror,
+    token: &str,
     repo_root: &Path,
     transport_policy: MirrorTransportPolicy,
     credentials: Option<GitCredentials>,
@@ -554,6 +562,14 @@ async fn push_pass(
             || mirror.last_sync_error.is_some()
             || !reading.is_current().await,
     };
+    // The last renewal may be minutes ago, and be the last there was.
+    let still_ours = async {
+        match rg_db::ops::push_mirror_ops::renew_lease(db, mirror.id, token).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(LeaseLost.into()),
+            Err(error) => Err(error.context("the push was not begun without a sure lease")),
+        }
+    };
     let (credentials, result) = send_to_remote(
         lfs,
         served,
@@ -561,6 +577,7 @@ async fn push_pass(
         credentials,
         mirror.force,
         transport_policy,
+        still_ours,
     )
     .await;
     if result.is_ok() {
@@ -601,6 +618,11 @@ impl ReadingNote {
     }
 }
 
+/// Another pass may have the mirror by now.
+#[derive(Debug, thiserror::Error)]
+#[error("the pass has lost its lease")]
+struct LeaseLost;
+
 /// What a pass needs to send the LFS objects beside the refs.
 struct LfsSide<'a> {
     storage: &'a dyn crate::blob_storage::BlobStorage,
@@ -612,7 +634,7 @@ struct LfsSide<'a> {
     whole_history: bool,
 }
 
-/// The LFS objects, then the refs. Hands the credential back so the caller
+/// The LFS objects, then the refs if `may_push` says so. Hands the credential back so the caller
 /// can mask it out of whatever the failure says.
 async fn send_to_remote(
     lfs: LfsSide<'_>,
@@ -621,6 +643,7 @@ async fn send_to_remote(
     credentials: Option<GitCredentials>,
     force: bool,
     transport_policy: MirrorTransportPolicy,
+    may_push: impl Future<Output = Result<()>>,
 ) -> (Option<GitCredentials>, Result<()>) {
     let whole_history = lfs.whole_history;
     let scan = crate::blocking::run_blocking_git("push mirror LFS pointer scan", move || {
@@ -668,6 +691,9 @@ async fn send_to_remote(
     // The next pass takes the refs the remote has for the objects behind them.
     if crate::blocking::is_stopping() {
         return (credentials, Err(crate::blocking::stopping()));
+    }
+    if let Err(error) = may_push.await {
+        return (credentials, Err(error));
     }
 
     let lease = crate::lease::current();
@@ -845,7 +871,8 @@ fn run_git_push(
 mod tests {
     use super::*;
     use crate::test_support::{
-        hurry_git, migrated_memory_database, spawn_git_http_backend, spawn_unhurried_git_remote,
+        hurry_git, migrated_file_database, migrated_memory_database, spawn_git_http_backend,
+        spawn_unhurried_git_remote,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use rg_db::entities::repository;
@@ -1198,9 +1225,11 @@ mod tests {
                     whole_history,
                 };
                 let remote = crate::net::GuardedGitRemote::unbound_for_test(&remote_url);
-                send_to_remote(lfs, served, remote, credentials(), false, policy)
-                    .await
-                    .1
+                send_to_remote(lfs, served, remote, credentials(), false, policy, async {
+                    Ok(())
+                })
+                .await
+                .1
             }
         };
 
@@ -1575,9 +1604,9 @@ mod tests {
         use rg_db::ops::push_mirror_ops;
         use std::os::unix::fs::PermissionsExt;
 
-        let db = migrated_memory_database().await;
-        let repo_id = seeded_repo(&db).await;
         let directory = tempfile::tempdir().unwrap();
+        let db = migrated_file_database(directory.path()).await;
+        let repo_id = seeded_repo(&db).await;
         let repo_root = directory.path().join("repos");
         let (served, _work) = served_repository(directory.path());
         let owned = repo_root.join("push-mirror-owner");
@@ -1646,19 +1675,22 @@ mod tests {
         assert_eq!(due.len(), 1, "the next start goes on with it");
     }
 
-    /// W14N-N7: the refs a remote has stand for the objects behind them, and the
-    /// next pass does not send those again. A server that is stopped while it sends
-    /// the objects does not send the refs.
-    #[tokio::test]
-    async fn a_server_stopped_among_the_lfs_objects_sends_no_refs() {
-        use crate::test_support::a_remote_was_asked_for;
+    /// A mirror that is due, of a repository with an LFS object to send, at a remote
+    /// that takes for ever over one. With the repository root, and the remote.
+    async fn a_mirror_with_an_object_to_send(
+        directory: &Path,
+    ) -> (
+        DatabaseConnection,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        PushMirror,
+    ) {
         use rg_db::ops::push_mirror_ops;
 
-        let db = migrated_memory_database().await;
+        let db = migrated_file_database(directory).await;
         let repo_id = seeded_repo(&db).await;
-        let directory = tempfile::tempdir().unwrap();
-        let repo_root = directory.path().join("repos");
-        let (served, work) = served_repository(directory.path());
+        let repo_root = directory.join("repos");
+        let (served, work) = served_repository(directory);
         let payload: &[u8] = b"a binary this server holds";
         commit_pointer(&work, "large.bin", payload);
         git(&work, &["push", "-q", served.to_str().unwrap(), "main"]);
@@ -1666,8 +1698,8 @@ mod tests {
         let owned = repo_root.join("push-mirror-owner");
         std::fs::create_dir_all(&owned).unwrap();
         std::fs::rename(served, owned.join("pushed.git")).unwrap();
-        git(directory.path(), &["init", "-q", "--bare", "target.git"]);
-        let target = directory.path().join("target.git");
+        git(directory, &["init", "-q", "--bare", "target.git"]);
+        let target = directory.join("target.git");
         let now = Utc::now();
         let mirror = push_mirror_ops::create(
             &db,
@@ -1687,6 +1719,22 @@ mod tests {
         )
         .await
         .unwrap();
+        (db, repo_root, target, mirror)
+    }
+
+    /// W14N-N7: the refs a remote has stand for the objects behind them, and the
+    /// next pass does not send those again. A server that is stopped while it sends
+    /// the objects does not send the refs.
+    #[tokio::test]
+    async fn a_server_stopped_among_the_lfs_objects_sends_no_refs() {
+        use crate::test_support::a_remote_was_asked_for;
+        use rg_db::ops::push_mirror_ops;
+        use sea_orm::EntityTrait as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (db, repo_root, target, mirror) =
+            a_mirror_with_an_object_to_send(directory.path()).await;
+        let repo_id = mirror.repo_id;
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let scheduler = crate::mirror::push_scheduler::spawn_push_mirrors_with_shutdown(
             db.clone(),
@@ -1703,6 +1751,29 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(a_remote_was_asked_for("/info/lfs/"), "no objects were sent");
+
+        // card_6fe91b46afe4: the objects of a big repository take longer than the
+        // lease of a server that is gone lasts.
+        use rg_db::entities::push_mirror;
+        push_mirror::Entity::update_many()
+            .col_expr(
+                push_mirror::Column::LeaseAcquiredAt,
+                sea_orm::sea_query::Expr::value(Utc::now() - chrono::Duration::hours(7)),
+            )
+            .exec(&db)
+            .await
+            .unwrap();
+        let mut is_kept = false;
+        for _ in 0..200 {
+            let due = push_mirror_ops::still_due(&db, mirror.id).await.unwrap();
+            is_kept = due.is_none();
+            if is_kept {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(is_kept, "another pass could take the mirror");
+
         stop.send(true).unwrap();
         scheduler.await.unwrap();
         assert!(
@@ -1723,6 +1794,95 @@ mod tests {
         assert_eq!(row.last_sync_error, None, "the remote did nothing");
         let due = push_mirror_ops::list_due(&db, 10).await.unwrap();
         assert_eq!(due.len(), 1, "the next start goes on with it");
+    }
+
+    /// W15M-N3: nothing but its lease keeps another pass away from the remote. One
+    /// that has lost it ends where it is, and has nothing to say about the mirror.
+    #[tokio::test]
+    async fn a_pass_without_its_lease_sends_nothing_more() {
+        use crate::test_support::a_remote_was_asked_for;
+        use rg_db::entities::push_mirror;
+        use rg_db::ops::push_mirror_ops;
+        use sea_orm::EntityTrait as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (db, repo_root, target, mirror) =
+            a_mirror_with_an_object_to_send(directory.path()).await;
+        let policy = MirrorTransportPolicy::new(true);
+        let pass = push_one(&db, &mirror, &repo_root, policy, KEY);
+        let another_takes_it = async {
+            while !a_remote_was_asked_for("/info/lfs/") {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            push_mirror::Entity::update_many()
+                .col_expr(
+                    push_mirror::Column::LeaseToken,
+                    sea_orm::sea_query::Expr::value("another-pass"),
+                )
+                .exec(&db)
+                .await
+                .unwrap();
+        };
+        let (ran, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(pass, another_takes_it)
+        })
+        .await
+        .expect("the pass went on without its lease");
+
+        assert!(!ran, "it was no pass");
+        assert!(!a_remote_was_asked_for("git-receive-pack"), "it pushed");
+        assert_eq!(rev(&target, "refs/heads/main"), None);
+        let row = push_mirror_ops::find_for_repo(&db, mirror.repo_id, mirror.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.lease_token.as_deref(), Some("another-pass"));
+        assert_eq!(row.last_sync_error, None);
+    }
+
+    /// The lease may have gone since it was last renewed, so it is asked for once
+    /// more before the push.
+    #[tokio::test]
+    async fn no_push_is_begun_without_the_lease() {
+        use crate::test_support::a_remote_was_asked_for;
+
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path().join("repos");
+        let (served, _work) = served_repository(directory.path());
+        git(directory.path(), &["init", "-q", "--bare", "target.git"]);
+        let url = spawn_unhurried_git_remote(&directory.path().join("target.git"), None);
+        let storage = crate::blob_storage::instance_blob_storage(&repo_root);
+        let lfs = LfsSide {
+            storage: &storage,
+            repo_root: &repo_root,
+            repository: crate::lfs::service::LfsRepository {
+                id: 1,
+                owner: "push-mirror-owner",
+                name: "pushed",
+            },
+            guard: &Loopback,
+            whole_history: false,
+        };
+        let sent = send_to_remote(
+            lfs,
+            served,
+            crate::net::GuardedGitRemote::unbound_for_test(&url),
+            None,
+            false,
+            MirrorTransportPolicy::new(true),
+            async { Err(LeaseLost.into()) },
+        );
+        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(20), sent)
+            .await
+            .expect("it waits for the remote");
+
+        let refused = result.expect_err("it had no lease");
+        assert!(refused.is::<LeaseLost>(), "{refused:#}");
+        assert!(
+            a_remote_was_asked_for("git-upload-pack"),
+            "nothing was asked"
+        );
+        assert!(!a_remote_was_asked_for("git-receive-pack"), "it pushed");
     }
 
     /// The same, at the step itself: its last word is that the server stops, not
@@ -1762,6 +1922,7 @@ mod tests {
                 None,
                 false,
                 MirrorTransportPolicy::new(true),
+                async { Ok(()) },
             ),
         );
         let stopping = async {

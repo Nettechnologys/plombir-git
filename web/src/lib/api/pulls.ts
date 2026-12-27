@@ -1,6 +1,7 @@
 import { request, qs, type PaginatedResponse } from './_base.svelte';
 import { formatHeadRef } from '../pullHeadRef';
 import { repoPath } from './repoPath';
+import { NO_TIMEOUT } from './timeouts';
 
 export type DiffLine = {
   kind: 'meta' | 'context' | 'addition' | 'deletion';
@@ -161,6 +162,7 @@ export const pulls = {
     request<MergeOutcome>(`${repoPath(owner, repo)}/pulls/${number}/merge`, {
       method: 'POST',
       body: JSON.stringify({ strategy, head_sha: headSha, delete_head_branch: opts.deleteHeadBranch ?? false }),
+      timeoutMs: NO_TIMEOUT,
     }),
   /**
    * Delete an open or closed pull request — repository administrators only
@@ -171,7 +173,7 @@ export const pulls = {
   enableAutoMerge: (owner: string, repo: string, number: number, strategy: string, headSha: string | null) =>
     request<{ status: 'disabled' | 'pending' | 'merged'; reason?: string; merge?: any }>(
       `${repoPath(owner, repo)}/pulls/${number}/auto-merge`,
-      { method: 'PUT', body: JSON.stringify({ strategy, head_sha: headSha }) },
+      { method: 'PUT', body: JSON.stringify({ strategy, head_sha: headSha }), timeoutMs: NO_TIMEOUT },
     ),
   disableAutoMerge: (owner: string, repo: string, number: number) =>
     request<any>(`${repoPath(owner, repo)}/pulls/${number}/auto-merge`, { method: 'DELETE' }),
@@ -281,11 +283,13 @@ export const reviews = {
   applySuggestion: (owner: string, repo: string, number: number, commentId: number) =>
     request<any>(`${repoPath(owner, repo)}/pulls/${number}/comments/${commentId}/suggestion/apply`, {
       method: 'POST',
+      timeoutMs: NO_TIMEOUT,
     }),
   applySuggestions: (owner: string, repo: string, number: number, commentIds: number[]) =>
     request<{ comments: any[]; commit_sha: string }>(`${repoPath(owner, repo)}/pulls/${number}/suggestions/apply`, {
       method: 'POST',
       body: JSON.stringify({ comment_ids: commentIds }),
+      timeoutMs: NO_TIMEOUT,
     }),
   requestedReviewers: (owner: string, repo: string, number: number) =>
     request<Array<{ id: number; reviewer_id: number; username: string; requested_by_id: number; created_at: string }>>(

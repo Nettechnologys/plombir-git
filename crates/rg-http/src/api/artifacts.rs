@@ -213,7 +213,7 @@ pub async fn stage_artifact(
         return error.into_response();
     }
 
-    let directory = artifact_root(&state).join("jobs").join(job_id.to_string());
+    let directory = rg_core::artifact::staging_directory(&state.repo_root, job_id);
 
     match stage_archive_file(body, &directory, ARTIFACT_ARCHIVE_MAX_BYTES).await {
         Ok(path) => {
@@ -261,7 +261,8 @@ async fn stage_archive_file(
                 &error,
             ))
         })?;
-    let path = directory.join(format!("{}.tar", Uuid::new_v4()));
+    let name = rg_core::staging::artifact_archive_spool_name(Uuid::new_v4(), None);
+    let path = directory.join(name);
 
     match stream_to_file(body, &path, max_bytes).await {
         Ok(0) => {
@@ -352,7 +353,7 @@ async fn discard_staged_file(path: &FsPath) {
 /// completion, so anything still here belongs to an attempt that did not get
 /// that far.
 pub(crate) async fn discard_job_staging(state: &AppState, job_id: i64) {
-    let directory = artifact_root(state).join("jobs").join(job_id.to_string());
+    let directory = rg_core::artifact::staging_directory(&state.repo_root, job_id);
     discard_stale_staging(&directory).await;
     // The directory itself only ever holds staged archives, so an empty one is
     // nothing to keep. `NotFound` is the normal answer for a job that staged
@@ -751,7 +752,7 @@ async fn persist_artifact_upload(
     request: UploadArtifactRequest,
 ) -> Result<ParsedArtifactUpload, AppError> {
     let file_path = PathBuf::from(request.file_path);
-    let job_root = artifact_root(state).join("jobs").join(job_id.to_string());
+    let job_root = rg_core::artifact::staging_directory(&state.repo_root, job_id);
     if !is_path_under(&file_path, &job_root) {
         return Err(AppError::bad_request(
             "artifact metadata path must reference an existing file in this job's storage",
