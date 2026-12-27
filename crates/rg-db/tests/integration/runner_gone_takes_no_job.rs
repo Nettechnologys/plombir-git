@@ -61,9 +61,14 @@ impl Goes {
     async fn go(self, db: &DatabaseConnection, runner_id: i64, repo_id: i64) {
         match self {
             Self::Silent => {
-                runner_ops::retire_unreachable_runner(db, runner_id)
+                let runner = runner_ops::find_by_id(db, runner_id)
                     .await
-                    .expect("retire the runner");
+                    .expect("read the runner")
+                    .expect("the runner is there");
+                runner_ops::retire_unreachable_runner(db, runner_id, runner.last_seen_at)
+                    .await
+                    .expect("retire the runner")
+                    .expect("nothing was heard of the runner");
             }
             Self::WithItsRepository => {
                 let stale_before = chrono::Utc::now() - chrono::Duration::hours(1);

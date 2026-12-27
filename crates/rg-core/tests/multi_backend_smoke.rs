@@ -34,6 +34,14 @@ where
     }
 }
 
+/// Retire a runner as the watchdog does that has just read its row.
+async fn retire_as_read(db: &DatabaseConnection, runner_id: i64) -> anyhow::Result<Option<u64>> {
+    let runner = rg_db::ops::runner_ops::find_by_id(db, runner_id)
+        .await?
+        .expect("the runner is there");
+    rg_db::ops::runner_ops::retire_unreachable_runner(db, runner_id, runner.last_seen_at).await
+}
+
 /// Wait until this process has the file at `path` open `times` times: whoever is to
 /// wait for a lock on it has got that far.
 async fn wait_until_open(path: &std::path::Path, times: usize) {
@@ -10440,9 +10448,9 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
                         .await
                     }
                     "handed back" => pipeline_ops::hand_back_active_job(&db, job_id).await,
-                    _ => runner_ops::retire_unreachable_runner(&db, runner_id)
+                    _ => retire_as_read(&db, runner_id)
                         .await
-                        .map(|handed_back| handed_back > 0),
+                        .map(|handed_back| handed_back > Some(0)),
                 }
             })
         };
@@ -10691,9 +10699,9 @@ async fn a_runner_is_locked_after_its_jobs(db: &rg_db::DatabaseConnection, repo_
                         "deregister" => runner_ops::deregister_runner(&db, runner_id)
                             .await
                             .map(|ended| ended.is_some()),
-                        _ => runner_ops::retire_unreachable_runner(&db, runner_id)
+                        _ => retire_as_read(&db, runner_id)
                             .await
-                            .map(|_| true),
+                            .map(|handed_back| handed_back.is_some()),
                     }
                 })
             };

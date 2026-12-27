@@ -3180,10 +3180,16 @@ async fn requeue_job_alone(db: &DatabaseConnection, job_id: i64, held: Condition
 /// Reset a stuck job back to pending, unassigning the runner. A job of an
 /// agent run is failed instead ([`fail_agent_run_jobs`]).
 ///
-/// One that has settled since the watchdog listed it is left as it ended.
-pub async fn reset_stuck_job(db: &DatabaseConnection, job_id: i64) -> Result<()> {
-    requeue_job_alone(db, job_id, Condition::all()).await?;
-    Ok(())
+/// `job` is the row the watchdog judged it by. One that has settled, was handed
+/// out anew or said something since is left as it is. Whether it was put back.
+pub async fn reset_stuck_job(db: &DatabaseConnection, job: &pipeline_job::Model) -> Result<bool> {
+    let unheard_of = Condition::all()
+        .add(pipeline_job::Column::Attempt.eq(job.attempt))
+        .add(match job.updated_at {
+            Some(last_word) => pipeline_job::Column::UpdatedAt.eq(last_word),
+            None => pipeline_job::Column::UpdatedAt.is_null(),
+        });
+    requeue_job_alone(db, job.id, unheard_of).await
 }
 
 /// Hand one still-active job back to the pool, unassigning its runner.

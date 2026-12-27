@@ -5002,10 +5002,22 @@ async fn a_lost_runner_fails_the_agent_run_instead_of_restarting_it() {
             .unwrap();
     }
 
-    let released = rg_db::ops::runner_ops::retire_unreachable_runner(&f.db, runner.id)
-        .await
-        .unwrap();
-    assert_eq!(released, 1, "only the ordinary job goes back to the queue");
+    let released = rg_db::ops::runner_ops::retire_unreachable_runner(
+        &f.db,
+        runner.id,
+        rg_db::ops::runner_ops::find_by_id(&f.db, runner.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seen_at,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        released,
+        Some(1),
+        "only the ordinary job goes back to the queue"
+    );
     let agent_job = rg_db::ops::pipeline_ops::get_job(&f.db, agent_job.id)
         .await
         .unwrap()
