@@ -456,10 +456,18 @@ struct NodeRuns {
     using: String,
     main: String,
     pre: Option<String>,
-    #[serde(rename = "pre-if")]
+    #[serde(
+        rename = "pre-if",
+        default,
+        deserialize_with = "crate::gitea_actions::deserialize_condition"
+    )]
     pre_if: Option<String>,
     post: Option<String>,
-    #[serde(rename = "post-if")]
+    #[serde(
+        rename = "post-if",
+        default,
+        deserialize_with = "crate::gitea_actions::deserialize_condition"
+    )]
     post_if: Option<String>,
 }
 
@@ -467,7 +475,8 @@ struct NodeRuns {
 const NODE_RUNTIMES: &[&str] = &["node12", "node16", "node20", "node24"];
 
 fn parse_manifest(label: &str, manifest: &str) -> Result<ParsedAction, String> {
-    let manifest: ActionManifest = rg_core::yaml::from_str(manifest)
+    let manifest = crate::gitea_actions::with_contexts_in_lower_case(manifest);
+    let manifest: ActionManifest = rg_core::yaml::from_str(&manifest)
         .map_err(|error| format!("action {label}: action.yml: {error:#}"))?;
     let using = manifest
         .runs

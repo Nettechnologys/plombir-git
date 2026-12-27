@@ -1027,6 +1027,65 @@ pub fn dotted(expression: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
+/// The contexts of Actions.
+const CONTEXTS: [&str; 12] = [
+    "github", "env", "vars", "job", "jobs", "steps", "runner", "secrets", "strategy", "matrix",
+    "needs", "inputs",
+];
+
+/// `expression` with the names that are not the author's in lower case, as
+/// everything that looks for them spells them: a context, the keys of `github`,
+/// and what a step or a needed job is asked for. GitHub finds each in any case.
+/// Text in quotes is left alone, and so is what the author named. As long as
+/// `expression`.
+pub fn with_contexts_in_lower_case(expression: &str) -> String {
+    let is_path = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '*');
+    let mut out = String::with_capacity(expression.len());
+    let mut rest = expression;
+    let mut quote = None;
+    while let Some(ch) = rest.chars().next() {
+        if quote.is_none() && is_path(ch) {
+            let (path, after) = rest.split_at(rest.find(|ch| !is_path(ch)).unwrap_or(rest.len()));
+            let indexed = after.trim_start().starts_with('[');
+            out.push_str(&path_in_lower_case(path, indexed));
+            rest = after;
+            continue;
+        }
+        match quote {
+            Some(open) if open == ch => quote = None,
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            _ => {}
+        }
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+/// One `a.b.c` of [`with_contexts_in_lower_case`]; `indexed` when a `[` follows it.
+fn path_in_lower_case(path: &str, indexed: bool) -> String {
+    let mut parts = path.split('.').map(str::to_owned).collect::<Vec<_>>();
+    let context = parts[0].to_ascii_lowercase();
+    if !CONTEXTS.contains(&context.as_str()) || (parts.len() == 1 && !indexed) {
+        return path.to_owned();
+    }
+    let ours = |index: usize, part: &str| match context.as_str() {
+        // `github.event.inputs.NAME` ends in a name of the author's.
+        "github" => index < 3,
+        "steps" | "needs" => {
+            index == 2 && ["outputs", "outcome", "conclusion", "result"].contains(&part)
+        }
+        _ => false,
+    };
+    for (index, part) in parts.iter_mut().enumerate() {
+        let lower = part.to_ascii_lowercase();
+        if index == 0 || ours(index, &lower) {
+            *part = lower;
+        }
+    }
+    parts.join(".")
+}
+
 /// Where a number or a name ends.
 fn is_boundary(ch: char) -> bool {
     ch.is_whitespace() || "()[],!=<>&|".contains(ch)
@@ -1633,6 +1692,30 @@ fn format_text(arguments: &[Value], left: &mut usize) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// card_1a3fbdea6541.
+    #[test]
+    fn a_context_is_written_in_lower_case_and_nothing_of_the_authors_is() {
+        for (written, expected) in [
+            ("Matrix.OS == 'Matrix.OS'", "matrix.OS == 'Matrix.OS'"),
+            (
+                "GitHub.Event.Inputs.Note || GITHUB.Ref_Name",
+                "github.event.inputs.Note || github.ref_name",
+            ),
+            (
+                "Steps.Build.Outputs.Name && Needs.*.Result",
+                "steps.Build.outputs.Name && needs.*.result",
+            ),
+            ("Inputs['X'] != Env.Path", "inputs['X'] != env.Path"),
+            (
+                "Matrix == Foo.Env.X && !Vars.A",
+                "Matrix == Foo.Env.X && !vars.A",
+            ),
+            ("'it''s Env.A' == Env.A", "'it''s Env.A' == env.A"),
+        ] {
+            assert_eq!(with_contexts_in_lower_case(written), expected);
+        }
+    }
 
     /// `&&` and `||` give back an operand, as on GitHub — the default of
     /// `actions/setup-node`'s `token:` is `''` here, not `false` — while a

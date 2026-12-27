@@ -691,7 +691,9 @@ for the type of a matrix value alone says so in the job's log, and how to write 
 condition. A pipeline created before matrix values had types ends as it began.
 
 The names of steps, of jobs, of their outputs and of matrix keys are the same in
-any case: `steps.build.outputs.VERSION` reads the `version` a step wrote.
+any case: `steps.build.outputs.VERSION` reads the `version` a step wrote. So are
+the names of the contexts and the keys of `github`, in every field:
+`Matrix.os` is `matrix.os`, and `GitHub.Ref_Name` is `github.ref_name`.
 
 Contexts are `github.ref`, `github.ref_name`, `github.event_name`, `github.sha`,
 `github.repository`, `github.repository_owner`, `github.event.schedule`,

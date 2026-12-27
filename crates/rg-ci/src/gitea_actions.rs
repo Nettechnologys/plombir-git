@@ -2946,9 +2946,33 @@ fn validate_job_runs_on(raw: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+/// `yaml` with `${{ Matrix.os }}` as `${{ matrix.os }}` in every field there is, as
+/// long as it was: the place of a mistake stays the one it has in the file. An
+/// `if:` may do without the braces, and is read so by [`deserialize_condition`].
+pub(crate) fn with_contexts_in_lower_case(yaml: &str) -> String {
+    let mut out = String::with_capacity(yaml.len());
+    let mut rest = yaml;
+    while let Some(close) = rest.find("}}") {
+        let (before, after) = rest.split_at(close);
+        match before.rfind("${{") {
+            Some(open) => {
+                let (text, expression) = before.split_at(open);
+                out.push_str(text);
+                out.push_str(&crate::condition::with_contexts_in_lower_case(expression));
+            }
+            None => out.push_str(before),
+        }
+        out.push_str("}}");
+        rest = &after[2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 impl GiteaWorkflow {
     /// Parse a Gitea Actions workflow YAML string.
     pub fn parse(yaml: &str) -> Result<Self> {
+        let yaml = &with_contexts_in_lower_case(yaml);
         let raw: serde_json::Value = rg_core::yaml::from_str(yaml)?;
         validate_job_runs_on(&raw)?;
         validate_job_environments(&raw)?;
@@ -5273,14 +5297,18 @@ fn call_outputs(
     Ok(outputs)
 }
 
-/// An `if:` with the names in it spelled one way: `github['sha']` is
-/// `github.sha` to everything that looks for what a condition reads.
-fn deserialize_condition<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+/// An `if:` with the names in it spelled one way: `github['sha']` and `GitHub.sha`
+/// are `github.sha` to everything that looks for what a condition reads.
+pub(crate) fn deserialize_condition<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let condition = Option::<String>::deserialize(deserializer)?;
-    Ok(condition.map(|condition| crate::condition::dotted(&condition).into_owned()))
+    Ok(condition.map(|condition| {
+        crate::condition::with_contexts_in_lower_case(&crate::condition::dotted(&condition))
+    }))
 }
 
 fn deserialize_optional_string_or_vec<'de, D>(

@@ -5684,3 +5684,78 @@ jobs:
         assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
     }
 }
+
+/// card_1a3fbdea6541: the name of a context is the same in any case, in an `if:`, in
+/// a text and in an action's file. A workflow that wrote `Matrix.os` was refused.
+/// What stands in quotes, or beside an expression, is the author's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_context_is_found_in_any_case_on_both_runners() {
+    const ACTION: &str = r#"name: greet
+inputs:
+  who: { default: nobody }
+  os: { default: none }
+runs:
+  using: composite
+  steps:
+    - if: Inputs.who == 'plain'
+      shell: bash
+      run: echo "greeted ${{ INPUTS.who }} on ${{ Inputs.os }}"
+"#;
+    const WORKFLOW: &str = r#"
+on:
+  workflow_dispatch:
+    inputs:
+      note: { type: string }
+concurrency:
+  group: ${{ GitHub.Ref_Name }}-${{ Inputs.note }}
+jobs:
+  first:
+    if: GitHub.Event_Name == 'workflow_dispatch' && Inputs.note == 'asked'
+    runs-on: ubuntu-latest
+    outputs:
+      word: ${{ Steps.say.Outputs.word }}
+    steps:
+      - id: say
+        run: echo "word=said" >> "$GITHUB_OUTPUT"
+  second:
+    needs: first
+    if: Needs.first.Result == 'success'
+    runs-on: ubuntu-latest
+    strategy: { matrix: { os: [linux], region: ["${{ Vars.REGION }}"] } }
+    env: { WORD: "${{ Needs.first.Outputs.word }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - if: Matrix.os == 'linux' && Vars.REGION == 'eu-west' && Env.WORD == 'said'
+        run: echo "bare names"
+      - if: ${{ MATRIX['os'] == 'linux' && 'Matrix.os' != 'x' }}
+        run: echo "in braces"
+      - env: { SEEN: "${{ Matrix.region }}|${{ Env.WORD }}" }
+        run: echo "text [${{ Matrix.os }}|$SEEN|${{ GitHub.Event.Inputs.note }}] Matrix.os"
+      - if: "'Matrix.os' == 'matrix.os'"
+        run: echo "texts are compared without regard to case"
+      - uses: ./greet
+        with: { who: plain, os: "${{ Matrix.os }}" }
+"#;
+    let files = [("/ran/ci/contents/greet/action.yml", ACTION)];
+    for runner in RUNNERS {
+        let started = Started::Dispatch(&[("note", "asked")]);
+        let ran = run_beside_files(runner, &files, WORKFLOW, started).await;
+        assert_eq!(
+            ran.pipeline.concurrency_group.as_deref(),
+            Some("main-asked"),
+            "{runner}"
+        );
+        let second = ran.jobs.keys().find(|name| name.starts_with("second"));
+        let log = ran.log(second.expect("the workflow is read"));
+        for expected in [
+            "bare names",
+            "in braces",
+            "text [linux|eu-west|said|asked] Matrix.os",
+            "texts are compared without regard to case",
+            "greeted plain on linux",
+        ] {
+            assert!(log.contains(expected), "{runner}: {expected} in {log}");
+        }
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+    }
+}
