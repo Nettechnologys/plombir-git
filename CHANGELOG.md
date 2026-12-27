@@ -6,6 +6,11 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- An import from GitHub reads the issues again. It asked for them with a filter
+  only Gitea and Forgejo know, and GitHub refused the list with `422`.
+
 ## [0.5.0] - 2026-12-27
 
 The findings of a full audit are closed: who may approve, merge and deploy is

@@ -26,7 +26,8 @@ pub enum ApiDialect {
     GitHub,
     /// Gitea and Forgejo: `?limit=` instead of `?per_page=`, a page of at most
     /// 50 items by default (`[api] MAX_RESPONSE_ITEMS`), no `sort` on the
-    /// issue and pull request lists, and `Authorization: token …`.
+    /// issue and pull request lists, `type=issues` to leave the pull requests
+    /// out of the issue list, and `Authorization: token …`.
     Gitea,
 }
 
@@ -53,6 +54,16 @@ impl ApiDialect {
         match self {
             Self::GitHub => "&sort=created&direction=asc",
             Self::Gitea => "",
+        }
+    }
+
+    /// Leaves the pull requests out of the issue list where the server can.
+    /// GitHub cannot: its `type` is the name of an issue type, and it answers
+    /// `422` to one the repository does not have.
+    fn issues_only(self) -> &'static str {
+        match self {
+            Self::GitHub => "",
+            Self::Gitea => "&type=issues",
         }
     }
 }
@@ -555,10 +566,11 @@ impl GitHubClient {
         // order it writes them in is the order the progress line counts and
         // the local ids follow.
         self.pages(format!(
-            "{}/repos/{}/{}/issues?state=all&type=issues{}&{}",
+            "{}/repos/{}/{}/issues?state=all{}{}&{}",
             self.base_url,
             owner,
             repo,
+            self.dialect.issues_only(),
             self.dialect.oldest_first(),
             self.dialect.page_size()
         ))
@@ -1375,6 +1387,29 @@ mod source_answer_tests {
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].milestone.as_ref().map(|m| m.number), Some(2));
         assert_eq!(server.await.expect("server").len(), 1);
+    }
+
+    /// GitHub answers `422` to `type=issues`, Gitea's filter: there `type` is the
+    /// name of an issue type.
+    #[tokio::test]
+    async fn a_github_issue_list_is_asked_for_without_gitea_s_type_filter() {
+        let (listener, origin) = bound().await;
+        let server = tokio::spawn(serve(listener, vec![respond(b"", "[]")]));
+
+        github(&origin)
+            .list_issues("octo", "widgets")
+            .all()
+            .await
+            .expect("an empty list");
+
+        let requests = server.await.expect("server");
+        assert!(
+            requests[0].starts_with(
+                "GET /repos/octo/widgets/issues?state=all&sort=created&direction=asc&per_page=100 "
+            ),
+            "{}",
+            requests[0]
+        );
     }
 
     /// Gitea sends no `Link` on labels, milestones and reviews, only
