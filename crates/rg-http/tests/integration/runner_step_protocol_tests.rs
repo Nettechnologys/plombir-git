@@ -5517,6 +5517,78 @@ jobs:
     }
 }
 
+/// W20CI-R4: a matrix the run gives nothing for costs its own job, whatever that job
+/// would make of it; the others run. So does an input beside another text in the path
+/// of an artifact. Each refused the whole pipeline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_matrix_nobody_could_make_costs_one_job_on_both_runners() {
+    const WORKFLOW: &str = r#"
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      dirs: { type: string }
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo linted
+  published:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { dir: "${{ fromJSON(inputs.dirs) }}" } }
+    steps:
+      - run: echo never
+      - uses: actions/upload-artifact@v4
+        with: { name: "pkg-${{ matrix.dir }}", path: "${{ matrix.dir }}/out" }
+  decided:
+    runs-on: ubuntu-latest
+    strategy: { matrix: { dir: "${{ fromJSON(inputs.dirs) }}" } }
+    steps:
+      - run: echo never
+      - if: fromJSON(matrix.dir) != 1
+        uses: actions/upload-artifact@v4
+        with: { name: out, path: out }
+  fields:
+    runs-on: "${{ matrix.dir }}"
+    name: Build in ${{ matrix.dir }}
+    environment: at-${{ matrix.dir }}
+    continue-on-error: is-${{ matrix.dir }}
+    container: image:${{ matrix.dir }}
+    strategy: { matrix: { dir: "${{ fromJSON(inputs.dirs) }}" } }
+    steps:
+      - run: echo never
+      - uses: actions/cache@v4
+        with: { key: "k-${{ matrix.dir }}", path: "${{ matrix.dir }}/out" }
+      - uses: actions/upload-artifact@v4
+        with: { name: ".${{ matrix.dir }}", path: out }
+  part-of-a-path:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo never
+      - uses: actions/upload-artifact@v4
+        with: { name: out, path: "${{ inputs.dirs }}/out" }
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, WORKFLOW).await;
+        assert_eq!(ran.jobs["lint"].status, "success", "{runner}");
+        for (job, reason) in [
+            ("published", "The matrix could not be expanded"),
+            ("decided", "The matrix could not be expanded"),
+            ("fields", "The matrix could not be expanded"),
+            (
+                "part-of-a-path",
+                "actions/upload-artifact: artifact path must stay within the workspace: /out. \
+                 No value in this run: `inputs.dirs`.",
+            ),
+        ] {
+            let log = ran.log(job);
+            assert_eq!(ran.jobs[job].status, "failed", "{runner}: {job}: {log}");
+            assert!(log.contains(reason), "{runner}: {job}: {log}");
+        }
+        assert_eq!(ran.jobs.len(), 5, "{runner}");
+    }
+}
+
 /// card_e567ae382219: a `concurrency.group` that comes out empty is refused by the
 /// expression it was written as. It was the group `` of every such pipeline of the
 /// repository, and they cancelled one another.

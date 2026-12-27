@@ -1726,6 +1726,25 @@ struct JobRowContext<'a> {
     base_ref: &'a str,
 }
 
+/// The job of a matrix nobody could make. It does not start, and what it would
+/// start with reads that matrix: `path: ${{ matrix.dir }}/out` is `/out` in it, no
+/// path of an artifact. That is no mistake of the file, and the other jobs run.
+fn without_what_it_runs_with(job_config: &config::JobConfig) -> config::JobConfig {
+    let templates = job_config.action_templates.as_ref();
+    config::JobConfig {
+        image: None,
+        tags: None,
+        environment: None,
+        cache: None,
+        artifacts: None,
+        action_templates: templates.map(|templates| config::ActionJobTemplates {
+            display_name: templates.display_name.clone(),
+            ..Default::default()
+        }),
+        ..job_config.clone()
+    }
+}
+
 /// Write the rows of one job of the graph, one [`JobRow`] per matrix variant.
 /// The pipeline build calls it for every job, and a
 /// matrix decided at run time calls it once its placeholder is taken.
@@ -1745,8 +1764,14 @@ async fn create_variant_jobs(
         trigger_type,
         ..
     } = *rows;
-    let written_for_all = job_config;
     for variant in variants {
+        let of_no_variant;
+        let written_for_all = if variant.refused.is_some() {
+            of_no_variant = without_what_it_runs_with(job_config);
+            &of_no_variant
+        } else {
+            job_config
+        };
         let (of_the_variant, mut built_in_actions) =
             with_actions_of_variant(rows, written_for_all, &variant)?;
         let job_config = of_the_variant.as_ref().unwrap_or(written_for_all);
@@ -4768,6 +4793,20 @@ fn resolve_action_job_fields(
                 let problem = format!("the `{field}` of actions/upload-artifact is empty");
                 artifact_refused = Some(unset(field, templates).refusal(&problem));
             }
+        }
+        // What is left beside a value that is not there: `${{ inputs.dir }}/out`
+        // is `/out`.
+        if artifact_refused.is_none() {
+            let mut unset_in_it = unset("name", name_template);
+            unset_in_it.0.extend(unset("path", path_templates).0);
+            let left = config::ArtifactsConfig {
+                name: name.cloned(),
+                paths: paths.clone(),
+            };
+            let rule = artifact_spec(&variant.name, &left).err();
+            artifact_refused = rule
+                .filter(|_| !unset_in_it.is_empty())
+                .map(|rule| unset_in_it.refusal(&format!("actions/upload-artifact: {rule}")));
         }
     }
 

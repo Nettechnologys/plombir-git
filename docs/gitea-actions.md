@@ -1515,9 +1515,10 @@ A secret nobody set is empty in the same places, in a service as in a step. In a
 `run:`, an `env:` and a service the runner reads it, so `plombir-git-runner` of
 0.5.0 and before still hands a service the text `${NAME}` for it.
 
-A part of a value is no value either: `node:${{ inputs.tag }}` and
-`environment: deploy-${{ inputs.target }}` fail the job when what is left names
-no image or no environment of the repository. The log of a job that failed this
+A part of a value is no value either: `node:${{ inputs.tag }}`,
+`environment: deploy-${{ inputs.target }}` and an artifact's
+`path: ${{ inputs.dir }}/out` fail the job when what is left names no image, no
+environment of the repository or no path in the workspace. The log of a job that failed this
 way gives the field and the expressions without a value, and `continue-on-error`
 does not excuse it. A job whose `if:` leaves it out is skipped as usual, so
 `if: github.event_name == 'workflow_dispatch'` keeps one that needs its inputs
