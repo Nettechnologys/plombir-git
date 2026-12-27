@@ -6,7 +6,10 @@
 use anyhow::Result;
 use sea_orm::DatabaseConnection;
 
-use super::{publish_failure, write_failure, ConfigurationFailureParams, FailedPipelineText};
+use super::{
+    publish_failure, write_failure, ConfigurationFailureParams, FailedPipelineText,
+    HasPushPipeline, WrittenIf,
+};
 
 /// The `commit_sha` of a pipeline that stands for no commit. Nothing that asks how the
 /// CI of a commit went can find it.
@@ -79,7 +82,7 @@ impl PushPipelines {
              already, and one push starts no more. The commit is not checked. Retry this \
              pipeline to check it.\n"
         );
-        let pipeline_id = write_failure(params, text(log), false).await?;
+        let pipeline_id = write_failure(params, text(log), WrittenIf::Always).await?;
         self.failed.get_or_insert(pipeline_id);
         Ok(())
     }
@@ -160,7 +163,7 @@ pub async fn publish_left_out(
         previous_sha: None,
         schedule: None,
     };
-    publish_failure(params, text(pipelines.log()), false)
+    publish_failure(params, text(pipelines.log()), WrittenIf::Always)
         .await
         .map(Some)
 }
@@ -199,13 +202,20 @@ pub(crate) async fn may_be_left_out(
 /// Record that a branch [was left out](may_be_left_out) of its push, once a pull
 /// request is open from it. It stands for the pipeline the push was to start, and a
 /// retry starts that one.
-pub(crate) async fn fail_left_out(params: ConfigurationFailureParams<'_>) -> Result<i64> {
+///
+/// `None` when the branch has got one since. Two pull requests may be opened from it at
+/// once, or one while the push looks for those opened meanwhile. A second failed
+/// pipeline could come after the retry of the first, and undo what that one found.
+pub(crate) async fn fail_left_out(params: ConfigurationFailureParams<'_>) -> Result<Option<i64>> {
     let log = format!(
         "The push that brought this commit was to start more than {MAX_PIPELINES_PER_PUSH} \
          pipelines, and one push starts no more. This branch got none, and the commit is not \
          checked. Retry this pipeline to check it.\n"
     );
-    publish_failure(params, text(log), false).await
+    match publish_failure(params, text(log), WrittenIf::NoPushPipeline).await {
+        Err(error) if error.is::<HasPushPipeline>() => Ok(None),
+        written => written.map(Some),
+    }
 }
 
 fn text(log: String) -> FailedPipelineText {

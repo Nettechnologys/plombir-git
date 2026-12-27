@@ -512,7 +512,6 @@ async fn fail_branch_left_out(
         schedule: None,
     })
     .await
-    .map(Some)
 }
 
 async fn fail_branch_left_out_best_effort(

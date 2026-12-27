@@ -3139,6 +3139,9 @@ mod tests {
         is_push_only: bool,
         /// Who pushes is written down, as whoever receives a push does.
         is_recorded: bool,
+        /// So many look up at once whether a push was to start a pipeline, and none
+        /// goes on before the others.
+        together: Option<tokio::sync::Barrier>,
     }
 
     impl CiTrigger for EveryRefCi {
@@ -3156,7 +3159,12 @@ mod tests {
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>
         {
             self.looked_up.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(true) })
+            Box::pin(async {
+                if let Some(together) = &self.together {
+                    together.wait().await;
+                }
+                Ok(true)
+            })
         }
 
         fn trigger_pipeline<'a>(
@@ -3242,6 +3250,21 @@ mod tests {
         };
         post_push_hooks(&params, &updates).await;
         commit
+    }
+
+    fn wiring_of(ci: &EveryRefCi) -> crate::pull_request::ci::PipelineCi<'_> {
+        crate::pull_request::ci::PipelineCi {
+            trigger: ci,
+            write_pool: None,
+            notifier: None,
+            docker_enabled: false,
+            external_runners: false,
+            allow_host_runner: false,
+            jwt_secret: None,
+            encryption_key: None,
+            external_url: None,
+            storage_limits: Default::default(),
+        }
     }
 
     async fn pipelines_of(
@@ -3564,21 +3587,9 @@ mod tests {
         assert_eq!(of_branch(MAX).await.len(), 0);
 
         let repo_root = target.path.parent().and_then(Path::parent).unwrap();
-        let wiring = crate::pull_request::ci::PipelineCi {
-            trigger: &ci,
-            write_pool: None,
-            notifier: None,
-            docker_enabled: false,
-            external_runners: false,
-            allow_host_runner: false,
-            jwt_secret: None,
-            encryption_key: None,
-            external_url: None,
-            storage_limits: Default::default(),
-        };
-        let open = |at: usize, author: Option<i64>| {
+        let wiring = wiring_of(&ci);
+        let open = |at: usize, author: Option<i64>, wiring| {
             let (db, id, commit) = (&db, pull_requests[at].id, &commit);
-            let wiring = &wiring;
             async move {
                 db.execute_unprepared(&format!(
                     "UPDATE pull_requests SET state = 'open', head_sha = '{commit}' WHERE id = {id}"
@@ -3596,7 +3607,7 @@ mod tests {
         for (at, is_allowed) in [(0, true), (MAX, false), (MAX + 4, false)] {
             // The second time it is opened again.
             for _ in 0..2 {
-                open(at, target.personal_owner_id).await;
+                open(at, target.personal_owner_id, &wiring).await;
             }
             let own = of_branch(at).await;
             assert_eq!(own.len(), 1, "{at}: {own:?}");
@@ -3614,11 +3625,26 @@ mod tests {
             assert_eq!(verdict.is_ok(), is_allowed, "{at}: {verdict:?}");
         }
 
+        // Two requests at once, neither of which has found a pipeline.
+        let at_once = EveryRefCi {
+            is_push_only: true,
+            together: Some(tokio::sync::Barrier::new(2)),
+            ..Default::default()
+        };
+        let at_once = wiring_of(&at_once);
+        tokio::join!(
+            open(MAX + 2, target.personal_owner_id, &at_once),
+            open(MAX + 2, target.personal_owner_id, &at_once)
+        );
+        let own = of_branch(MAX + 2).await;
+        assert_eq!(own.len(), 1, "opened twice at once: {own:?}");
+        assert_eq!(own[0].status, "failed");
+
         // A branch no push of the time brought is as it was.
         db.execute_unprepared("UPDATE branch_pushes SET created_at = '2026-01-01T00:00:00+00:00'")
             .await
             .unwrap();
-        open(MAX + 1, target.personal_owner_id).await;
+        open(MAX + 1, target.personal_owner_id, &wiring).await;
         assert_eq!(of_branch(MAX + 1).await.len(), 0);
     }
 
