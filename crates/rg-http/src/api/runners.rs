@@ -141,6 +141,11 @@ pub struct PollJobResponse {
     /// one job of that ref to the next; `null` for a job that gets an empty one
     /// of its own. A runner that does not read this keeps one for all its jobs.
     tool_cache_ref: Option<String>,
+    /// The ref of the default branch, for a job with a `tool_cache_ref`: what that
+    /// one begins with is a copy of the tools kept for this one. A runner that does
+    /// not read this begins with nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_cache_default_ref: Option<String>,
     /// The caches and the artifact whose `if:` the runner answers between the
     /// steps — `{after, uses, condition, env, matrix, does}`. A runner below
     /// [`rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL`] does not read it, and runs
@@ -2537,17 +2542,19 @@ async fn prepare_dispatch(
     }
     let (cache_key, cache_paths) = cache;
     let (artifact_name, artifact_paths) = artifact;
-    let tool_cache_ref = match rg_core::ci::tool_caches::ref_of_pipeline(&state.db, &pipeline).await
-    {
-        Ok(reference) => reference,
+    let tool_cache = match rg_core::ci::tool_caches::refs_of_pipeline(&state.db, &pipeline).await {
+        Ok(refs) => refs,
         Err(error) => {
             tracing::error!(job_id = job.id, runner_id, error = %format!("{error:#}"), "poll_job: tool cache lookup failed");
             return Err(AppError::from(error).into_response());
         }
     };
+    let (tool_cache_ref, tool_cache_default_ref) =
+        tool_cache.map(|refs| (refs.own, refs.default)).unzip();
     let resp = PollJobResponse {
         needs,
         tool_cache_ref,
+        tool_cache_default_ref,
         outputs,
         services: context.services,
         secrets: context.secrets,

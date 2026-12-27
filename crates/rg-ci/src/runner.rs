@@ -5081,6 +5081,47 @@ mod tests {
         }
     }
 
+    /// card_19199d89beca: the first job of a branch finds the tools the default
+    /// branch has, and what it does to them stays with the branch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_branch_begins_with_the_tools_of_the_default_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = cache_runner(temp.path()).await;
+        let install = |version: &str| {
+            format!(
+                "cd \"$RUNNER_TOOL_CACHE\"; mkdir -p node/{version}/x64; \
+                 echo \"$PWD/node/{version}\" > node/{version}/x64/home; \
+                 touch node/{version}/x64.complete"
+            )
+        };
+        let look = "cd \"$RUNNER_TOOL_CACHE\"; echo \"found=[$(ls node | xargs)]\"; \
+                    [ \"$(cat node/20/x64/home)\" = \"$PWD/node/20\" ] && echo at-home";
+        for (ref_name, script, found) in [
+            ("refs/heads/main", install("20"), ""),
+            (
+                "refs/heads/feature",
+                look.to_string(),
+                "found=[20]\nat-home",
+            ),
+            (
+                "refs/heads/feature",
+                format!("{}; echo spoilt > node/20/x64/home", install("22")),
+                "",
+            ),
+            ("refs/heads/main", look.to_string(), "found=[20]\nat-home"),
+            (
+                "refs/tags/v1",
+                "ls \"$RUNNER_TOOL_CACHE\" | wc -l".into(),
+                "0",
+            ),
+        ] {
+            let (code, log) = run_scripts(&runner, ref_name, &[script]).await;
+            assert_eq!(code, 0, "{ref_name}: {log}");
+            assert!(log.contains(found), "{ref_name}, {found}: {log}");
+        }
+    }
+
     /// The jobs of an earlier version wrote to all of `_ci_tool_cache/<id>`. What
     /// they left there is nothing the runner goes by.
     #[cfg(unix)]

@@ -788,6 +788,7 @@ mod tests {
             egress: None,
             actions: Vec::new(),
             tool_cache_ref: None,
+            tool_cache_default_ref: None,
         };
         let cache = resolved_cache(&job, &[("CI_SHA".into(), "abc".into())])
             .unwrap()

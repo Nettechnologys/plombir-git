@@ -86,7 +86,8 @@ fn tool_cache_ref(told: Option<&Option<String>>, variables: &[(String, String)])
     reference.starts_with("refs/heads/").then_some(reference)
 }
 
-/// The tool cache of the ref a job is for, while the job runs. Those no job used
+/// The tool cache of the ref a job is for, while the job runs. A new one begins
+/// with the tools of `default`, the ref of the default branch. Those no job used
 /// for long are deleted on the way.
 ///
 /// Runners of several repositories, and of several servers, may share the
@@ -94,9 +95,11 @@ fn tool_cache_ref(told: Option<&Option<String>>, variables: &[(String, String)])
 pub(crate) async fn tool_cache_of(
     server: &str,
     told: Option<&Option<String>>,
+    default: Option<&str>,
     variables: &[(String, String)],
 ) -> Option<rg_process::tool_cache::ToolCache> {
     let reference = tool_cache_ref(told, variables)?;
+    let default = default.map(str::to_string);
     let repository = variables
         .iter()
         .rev()
@@ -110,6 +113,7 @@ pub(crate) async fn tool_cache_of(
             &root.join(TOOL_CACHES_DIRECTORY),
             &repository,
             &reference,
+            default.as_deref(),
         )
     })
     .await

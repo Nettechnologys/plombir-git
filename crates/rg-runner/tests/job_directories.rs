@@ -270,3 +270,37 @@ fn a_ref_has_a_tool_cache_of_its_own_beside_an_old_server() {
         ["", "", "0", "", "", "1"]
     );
 }
+
+/// card_19199d89beca: a server that names the default branch has the first job of
+/// another one find the tools that are there, and the default branch keeps its own.
+#[test]
+fn a_new_branch_begins_with_the_tools_of_the_default_one() {
+    let root = tempfile::tempdir().unwrap();
+    let install = |version: &str| {
+        format!(
+            r#"cd "$RUNNER_TOOL_CACHE"; mkdir -p node/{version}/x64; touch node/{version}/x64.complete"#
+        )
+    };
+    let look = |name: &str| format!(r#"ls "$RUNNER_TOOL_CACHE/node" | xargs > "$ROOT/{name}""#);
+    let (main, feature) = ("refs/heads/main", "refs/heads/feature");
+    let jobs = [
+        (main, install("20")),
+        (feature, look("first")),
+        (feature, install("22")),
+        (feature, look("own")),
+        (main, look("main")),
+    ]
+    .into_iter()
+    .map(|(reference, script)| {
+        let mut job = job(reference, "push", &[&script]);
+        job["tool_cache_ref"] = json!(reference);
+        job["tool_cache_default_ref"] = json!(main);
+        job
+    })
+    .collect();
+    let (ends, logs) = done(root.path(), jobs);
+    assert_eq!(ends, ["success"; 5], "{logs}");
+    let found = ["first", "own", "main"]
+        .map(|name| std::fs::read_to_string(root.path().join(name)).unwrap());
+    assert_eq!(found, ["20\n", "20 22\n", "20\n"]);
+}

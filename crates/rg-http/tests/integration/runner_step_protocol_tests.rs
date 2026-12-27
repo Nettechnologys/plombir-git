@@ -185,6 +185,31 @@ async fn an_old_runner_still_takes_the_native_jobs() {
     assert!(body["steps"].is_null(), "{body}");
 }
 
+/// card_19199d89beca: a runner is told whose tool cache a job uses and whose tools
+/// a new one begins with, and neither for a job that keeps none.
+#[tokio::test]
+async fn a_job_names_the_default_branch_beside_its_own_tool_cache() {
+    use sea_orm::ConnectionTrait;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "tools").await;
+    for (ref_name, told) in [
+        ("refs/heads/feature", Some("refs/heads/feature")),
+        ("refs/tags/v1", None),
+    ] {
+        db.execute_unprepared(&format!("UPDATE pipelines SET ref_name = '{ref_name}'"))
+            .await
+            .unwrap();
+        job(&db, seeded.stage_id, ref_name, &[]).await;
+        let response = poll(&base, &seeded, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(body["tool_cache_ref"].as_str(), told, "{body}");
+        let default = body["tool_cache_default_ref"].as_str();
+        assert_eq!(default, told.map(|_| "refs/heads/main"), "{body}");
+    }
+}
+
 #[tokio::test]
 async fn step_reports_land_while_the_job_runs_masked_and_show_on_the_job_page() {
     let (base, db) = spawn_test_app_with_db().await;

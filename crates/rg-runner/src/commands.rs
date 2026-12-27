@@ -1227,6 +1227,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             let tool_cache = crate::workspace::tool_cache_of(
                                 server,
                                 job.tool_cache_ref.as_ref(),
+                                job.tool_cache_default_ref.as_deref(),
                                 &variables,
                             )
                             .await;

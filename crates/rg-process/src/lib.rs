@@ -42,6 +42,8 @@ mod shell_text;
 pub mod step_text;
 pub mod tar_headers;
 pub mod tool_cache;
+#[cfg(unix)]
+mod tool_cache_seed;
 pub mod work_lock;
 pub mod workspace_archive;
 
