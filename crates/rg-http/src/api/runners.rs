@@ -141,6 +141,10 @@ pub struct PollJobResponse {
     /// one job of that ref to the next; `null` for a job that gets an empty one
     /// of its own. A runner that does not read this keeps one for all its jobs.
     tool_cache_ref: Option<String>,
+    /// Whose job this is: a runner that shares its machine keeps the tool caches
+    /// of repositories apart by it. Unlike the name, a new repository never has
+    /// the one of another. A runner that does not read this goes by the name.
+    repository_id: i64,
     /// The caches and the artifact whose `if:` the runner answers between the
     /// steps — `{after, uses, condition, env, matrix, does}`. A runner below
     /// [`rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL`] does not read it, and runs
@@ -2605,6 +2609,7 @@ async fn prepare_dispatch(
     let resp = PollJobResponse {
         needs,
         tool_cache_ref,
+        repository_id: pipeline.repo_id,
         outputs,
         services: context.services,
         secrets: context.secrets,

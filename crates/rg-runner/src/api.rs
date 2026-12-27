@@ -158,6 +158,9 @@ pub struct PollJobResponse {
     /// `None` from a server that does not say.
     #[serde(default, deserialize_with = "said")]
     pub(crate) tool_cache_ref: Option<Option<String>>,
+    /// Whose tool cache that is; `None` from a server that does not say.
+    #[serde(default)]
+    pub(crate) repository_id: Option<i64>,
 }
 
 /// A field that is there, `null` or not.

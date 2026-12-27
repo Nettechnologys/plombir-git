@@ -25,8 +25,8 @@ use crate::executor::{
 };
 use crate::job_mark::{retire_job, stop_abandoned_jobs, JobMark};
 use crate::workspace::{
-    job_artifact_path, keep_sweeping_stale_job_entries, sweep_stale_job_entries, Unremoved,
-    MAX_EXTERNAL_JOB_TIMEOUT_SECS, STALE_JOB_ENTRY_AGE,
+    job_artifact_path, keep_sweeping_stale_job_entries, prepare_jobs_directory,
+    sweep_stale_job_entries, Unremoved, MAX_EXTERNAL_JOB_TIMEOUT_SECS, STALE_JOB_ENTRY_AGE,
 };
 
 /// Connect timeout (TCP + TLS handshake only) for the runner's HTTP client.
@@ -587,6 +587,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
     // Install before the startup sweep: cache archives, workspaces, artifact
     // spools and every child job process inherit this process-wide policy.
     state_permissions.install();
+    prepare_jobs_directory()?;
     tracing::info!(
         state_permissions = %state_permissions,
         umask = %format!("{:04o}", state_permissions.umask()),
@@ -1278,6 +1279,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             };
                             let tool_cache = crate::workspace::tool_cache_of(
                                 server,
+                                job.repository_id,
                                 job.tool_cache_ref.as_ref(),
                                 &variables,
                             )

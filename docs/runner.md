@@ -207,6 +207,10 @@ question for a job. If the container is gone for good, delete the job's
 - anything on a file system without file locks. The runner warns about it when
   the job starts.
 
+Runners of several accounts on one machine need a `TMPDIR` of their own each. One
+that cannot write to the `plombir-git-runner/jobs` of another does not start and
+names the directory.
+
 Files of a job that were left behind and are two days old are deleted when a runner starts and every six hours while it runs. What
 it cannot delete, such as files a container wrote as root, it says once in its log.
 

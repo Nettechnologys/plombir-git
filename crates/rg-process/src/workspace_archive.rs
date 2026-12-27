@@ -21,7 +21,10 @@
 //! - what was resolved is what is packed: the walk goes from open directory to
 //!   open directory ([`crate::job_directory`]), so it does not matter what a
 //!   name in the workspace stands for a moment later. A cache is packed and
-//!   restored between two steps, with whatever the job left running beside.
+//!   restored between two steps, with whatever the job left running beside;
+//! - a file with several names is packed once, and is a link under the others:
+//!   the store of a package manager is made of such files, and a few bytes on
+//!   the disk of the job would be any number of them in an archive.
 //!
 //! [`unpack_into`] is the restore half, the one call every restore in both
 //! runners goes through. The archive is unpacked beside the workspace, where no
@@ -45,6 +48,10 @@ pub struct WorkspaceArchive<W: Write> {
     workspace: PathBuf,
     #[cfg(unix)]
     root: held::Directory,
+    /// The files in the archive that have several names, by device and inode, and
+    /// the names they have in it, the first of which has the contents.
+    #[cfg(unix)]
+    linked: std::collections::HashMap<(u64, u64), Vec<PathBuf>>,
 }
 
 impl<W: Write> WorkspaceArchive<W> {
@@ -69,6 +76,8 @@ impl<W: Write> WorkspaceArchive<W> {
             workspace,
             #[cfg(unix)]
             root,
+            #[cfg(unix)]
+            linked: std::collections::HashMap::new(),
         })
     }
 
@@ -102,7 +111,7 @@ impl<W: Write> WorkspaceArchive<W> {
                 Ok(true)
             }
             Ok(held::Found::File(mut file)) => {
-                self.builder.append_file(relative, &mut file)?;
+                self.append_file(relative, &mut file)?;
                 Ok(true)
             }
             Ok(held::Found::Other) | Err(held::NotFound::Absent) => Ok(false),
@@ -116,6 +125,41 @@ impl<W: Write> WorkspaceArchive<W> {
                 format!("failed to resolve the declared path `{declared}`: {error}"),
             )),
         }
+    }
+
+    /// Add `file` under `path`: a link when it is in the archive under another
+    /// name, and nothing when it is there under this one.
+    #[cfg(unix)]
+    fn append_file(&mut self, path: &Path, file: &mut std::fs::File) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = file.metadata()?;
+        if metadata.nlink() < 2 {
+            return self.builder.append_file(path, file);
+        }
+        let path: PathBuf = path
+            .components()
+            .filter(|part| *part != Component::CurDir)
+            .collect();
+        let names = self
+            .linked
+            .entry((metadata.dev(), metadata.ino()))
+            .or_default();
+        if names.contains(&path) {
+            return Ok(());
+        }
+        match names.first() {
+            None => self.builder.append_file(&path, file)?,
+            Some(first) => {
+                let mut header = tar::Header::new_gnu();
+                header.set_metadata(&metadata);
+                header.set_entry_type(tar::EntryType::Link);
+                header.set_size(0);
+                self.builder.append_link(&mut header, &path, first)?;
+            }
+        }
+        names.push(path);
+        Ok(())
     }
 
     /// Add what `directory` holds under `path`. What is gone, or has become
@@ -136,6 +180,7 @@ impl<W: Write> WorkspaceArchive<W> {
         if level == held::MOST_LEVELS {
             return Err(failed(path, held::too_deep()));
         }
+        let _deep = held::wait_to_go_deep(level);
         if path != Path::new("") {
             let mut header = tar::Header::new_gnu();
             header.set_metadata(&directory.metadata()?);
@@ -166,7 +211,7 @@ impl<W: Write> WorkspaceArchive<W> {
                     self.builder.append_data(&mut header, &path, io::empty())?;
                 }
                 FileType::RegularFile => match directory.file(&name) {
-                    Ok(Some(mut file)) => self.builder.append_file(&path, &mut file)?,
+                    Ok(Some(mut file)) => self.append_file(&path, &mut file)?,
                     Ok(None) => {}
                     Err(error) if is_absent(&error) => {}
                     Err(error) => return Err(failed(&path, error)),
@@ -552,6 +597,52 @@ mod tests {
         };
         assert_eq!(contents("latest/report.txt"), b"report");
         assert_eq!(contents("plain.txt"), b"plain");
+    }
+
+    /// The store of a package manager is made of hard links. Packed as so many
+    /// files, a small workspace was an archive of any size (card_278a118aff5a).
+    #[test]
+    fn a_file_with_several_names_is_packed_once() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let fixture = fixture();
+        let store = fixture.workspace.join("store");
+        let modules = fixture.workspace.join("modules/deep");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&modules).unwrap();
+        let size = 256 * 1024;
+        std::fs::write(store.join("tool"), vec![7; size]).unwrap();
+        for number in 0..20 {
+            std::fs::hard_link(store.join("tool"), modules.join(format!("tool-{number}"))).unwrap();
+        }
+
+        // Declared twice over, as a directory and by the names in it.
+        let declared = [
+            "store",
+            "./store/tool",
+            "modules",
+            "modules/deep/tool-3",
+            "modules/deep",
+        ];
+        let bytes = pack(&fixture.workspace, &declared).unwrap();
+        assert!(bytes.len() < 2 * size, "{} bytes", bytes.len());
+
+        for over in [false, true] {
+            let restored = fixture.outside.join(format!("restored-{over}"));
+            if over {
+                std::fs::create_dir_all(restored.join("modules/deep")).unwrap();
+                std::fs::write(restored.join("modules/deep/tool-3"), "old").unwrap();
+            }
+            unpack_into(&bytes[..], &restored).unwrap();
+            let inode = std::fs::metadata(restored.join("store/tool"))
+                .unwrap()
+                .ino();
+            for number in 0..20 {
+                let tool = restored.join(format!("modules/deep/tool-{number}"));
+                assert_eq!(std::fs::read(&tool).unwrap(), vec![7; size]);
+                assert_eq!(std::fs::metadata(&tool).unwrap().ino(), inode);
+            }
+        }
     }
 
     fn hostile(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {

@@ -253,3 +253,28 @@ fn a_job_without_an_image_runs_on_the_host_by_default() {
     assert_eq!(end["status"], "success", "{end}");
     assert!(host.root.path().join("ran").exists());
 }
+
+/// card_278a118aff5a: a runner that cannot work in the directory of the jobs ends
+/// with what is wrong and what to do, and takes no job to fail it there. A file in
+/// the way stands for a directory of another account: it stops root as well.
+#[test]
+fn a_runner_that_cannot_work_in_the_jobs_directory_takes_no_job() {
+    let host = Host::new(job_on_the_host(serde_json::json!({})));
+    let in_the_way = host.root.path().join("tmp/plombir-git-runner");
+    std::fs::write(&in_the_way, "").unwrap();
+    let mut runner = host.start_runner(&IDENTITY);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let ended = loop {
+        if let Some(ended) = runner.0.try_wait().unwrap() {
+            break ended;
+        }
+        assert!(Instant::now() < deadline, "the runner goes on");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let said = std::fs::read_to_string(host.root.path().join("runner.log")).unwrap();
+    assert!(!ended.success(), "{said}");
+    assert!(said.contains(in_the_way.to_str().unwrap()), "{said}");
+    assert!(said.contains("TMPDIR"), "{said}");
+    assert!(host.asked.lock().unwrap().is_empty(), "{said}");
+}

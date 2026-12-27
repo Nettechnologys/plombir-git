@@ -98,15 +98,21 @@ fn tool_cache_ref(told: Option<&Option<String>>, variables: &[(String, String)])
 /// directory: `server` and the repository tell their refs apart.
 pub(crate) async fn tool_cache_of(
     server: &str,
+    repository_id: Option<i64>,
     told: Option<&Option<String>>,
     variables: &[(String, String)],
 ) -> Option<rg_process::tool_cache::ToolCache> {
     let reference = tool_cache_ref(told, variables)?;
-    let repository = variables
-        .iter()
-        .rev()
-        .find(|(name, _)| name == "CI_REPOSITORY")
-        .map_or("", |(_, value)| value);
+    // A repository that is made under the name of a deleted one is another one. No
+    // name is like a number: it has a slash.
+    let repository = match repository_id {
+        Some(id) => id.to_string(),
+        None => variables
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "CI_REPOSITORY")
+            .map_or_else(String::new, |(_, value)| value.clone()),
+    };
     let repository = format!("{server}\0{repository}");
     let root = cleanup_root().join(RUNNER_DIRECTORY);
     let opened = tokio::task::spawn_blocking(move || {
@@ -245,6 +251,31 @@ fn is_stale(metadata: &std::fs::Metadata, older_than: Duration) -> bool {
         .ok()
         .and_then(|modified| modified.elapsed().ok())
         .is_some_and(|age| age >= older_than)
+}
+
+/// Make the directory of the jobs and see that this runner may work in it.
+///
+/// Another account on the machine may have made it, in the `/tmp` they share, and
+/// every job would fail there with a permission error of its own.
+pub(crate) fn prepare_jobs_directory() -> anyhow::Result<()> {
+    prepare_jobs_directory_in(&std::env::temp_dir())
+}
+
+fn prepare_jobs_directory_in(temp_root: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let jobs = jobs_root_in(temp_root);
+    let probe = jobs.join(format!(".{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&jobs)
+        .and_then(|()| std::fs::create_dir(&probe))
+        .and_then(|()| std::fs::remove_dir(&probe))
+        .with_context(|| {
+            format!(
+                "this runner cannot work in `{}`. If a runner of another account on this machine \
+                 made that directory, set TMPDIR to a directory of its own for each of them",
+                jobs.display()
+            )
+        })
 }
 
 /// Where whoever cleans up after another runner looks for its jobs: the root
@@ -639,6 +670,33 @@ mod tests {
         for swept in [&processes, &workspace] {
             assert!(!swept.exists(), "{} was not retired", swept.display());
         }
+    }
+
+    /// card_278a118aff5a: two runners of two accounts share `/tmp`. The one that
+    /// may not work there says so before it takes a job.
+    #[cfg(unix)]
+    #[test]
+    fn a_runner_does_not_start_in_a_directory_of_another_account() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        super::prepare_jobs_directory_in(temp.path()).unwrap();
+        let jobs = super::jobs_root_in(temp.path());
+        assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0);
+
+        let may_write = |mode| {
+            std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        may_write(0o555);
+        if std::fs::write(jobs.join("probe"), "").is_ok() {
+            eprintln!("skipped: this account may write anywhere");
+            return;
+        }
+        let refused = super::prepare_jobs_directory_in(temp.path()).unwrap_err();
+        may_write(0o755);
+        let refused = format!("{refused:#}");
+        assert!(refused.contains(&jobs.display().to_string()), "{refused}");
+        assert!(refused.contains("TMPDIR"), "{refused}");
     }
 
     /// card_2db8bb951d6f: what is in the way of a directory goes away while the
