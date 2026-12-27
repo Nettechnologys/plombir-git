@@ -472,10 +472,18 @@ fn leave_containers(fixture: &Fixture, pipeline_id: i64) {
 }
 
 /// W5I-R2: a pipeline that was canceled after its server had died is not an
-/// unfinished one, so nobody came back for its containers.
+/// unfinished one, so nobody came back for its containers. Nor did anybody where
+/// jobs run on external runners by now (card_3f98140a84c1).
 #[tokio::test]
 async fn a_canceled_pipeline_with_containers_gets_a_runner_to_remove_them() {
-    let fixture = fixture("leftover-owner", "leftover-repo").await;
+    for external_runners in [false, true] {
+        a_runner_removes_the_containers_of_a_canceled_pipeline(external_runners).await;
+    }
+}
+
+async fn a_runner_removes_the_containers_of_a_canceled_pipeline(external_runners: bool) {
+    let mut fixture = fixture("leftover-owner", "leftover-repo").await;
+    fixture.state.external_runners = external_runners;
     let (pipeline_id, _executing, _waiting) = seed_pipeline(&fixture, "canceled").await;
     let runners = || fixture.ci_engine.resumed().len();
 

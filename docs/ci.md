@@ -538,7 +538,7 @@ known until the next reboot. One without an ID and an address is never taken for
 the same. If the containers are gone for good, delete the `.containers` file and
 the pipeline goes on. The containers of a pipeline that was canceled in the
 meantime are removed as well, at the start of the server or within a minute or
-so.
+so, also with `external_runners = true`.
 
 The workspace of a pipeline that has finished, `_ci_workspaces/<repository
 id>/<pipeline id>`, goes at the next start of the server if the one before was

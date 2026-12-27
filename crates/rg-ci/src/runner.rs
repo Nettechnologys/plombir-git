@@ -5858,6 +5858,19 @@ esac
         .expect("the runner did not end");
         let left = read().await;
         assert_eq!((left.status.as_str(), left.log), ("pending", None));
+
+        // card_3f98140a84c1: a container is no job, and a runner has to stop it
+        // though the pipeline has ended and nothing of it runs.
+        pipeline_ops::cancel_pipeline_chain(&db, runner.pipeline_id)
+            .await
+            .unwrap();
+        resume().await;
+        assert!(!at_work(), "nothing was left of an embedded runner");
+        let record = runner.containers_record_path();
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}").unwrap();
+        resume().await;
+        assert!(at_work(), "nobody stops the containers it left");
     }
 
     /// The container may run under a daemon this server does not talk to — the

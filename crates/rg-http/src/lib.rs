@@ -2039,13 +2039,13 @@ pub async fn recover_interrupted_pipelines(
 }
 
 async fn resume_interrupted_pipelines(state: &AppState, created_before: chrono::NaiveDateTime) {
+    remove_containers_of_finished_pipelines(state).await;
     if state.external_runners {
         // The producer exists here: a registered runner polls `pending` jobs and
         // will pick these up on its own. Re-spawning an embedded runner beside
         // it would be the double execution this sweep exists to avoid.
         return;
     }
-    remove_containers_of_finished_pipelines(state).await;
 
     let pipelines =
         match rg_db::ops::pipeline_ops::find_interrupted_pipelines(&state.db, created_before).await
@@ -2131,13 +2131,13 @@ pub async fn recover_abandoned_pipelines(
     state: &AppState,
     unclaimed_before: chrono::NaiveDateTime,
 ) {
+    remove_containers_of_finished_pipelines(state).await;
     if state.external_runners {
         // A registered runner polls `pending` and takes the reclaimed job on its
         // own. Spawning an embedded runner beside it is the double execution
         // this recovery exists to avoid.
         return;
     }
-    remove_containers_of_finished_pipelines(state).await;
 
     let pipelines =
         match rg_db::ops::pipeline_ops::find_interrupted_pipelines(&state.db, unclaimed_before)
@@ -2198,7 +2198,8 @@ pub async fn recover_abandoned_pipelines(
 /// unfinished one, so the recovery of those never reaches it. The record on disk
 /// is there for as long as a container may be: whoever has one gets a runner,
 /// which stops them and runs nothing. Docker may not answer yet, so the minute
-/// tick asks again.
+/// tick asks again. So it is where jobs run on external runners by now: those
+/// know nothing of the record.
 async fn remove_containers_of_finished_pipelines(state: &AppState) {
     let storage_root = state.repo_root.clone();
     let found = tokio::task::spawn_blocking(move || {
