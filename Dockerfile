@@ -43,7 +43,7 @@ RUN npm run build
 # already in the image; let the two differ and the install below downloads the
 # right one on every build. scripts/ci-image-pins-contract-check.mjs keeps them
 # equal, so a Dependabot bump of this line needs `rust-toolchain.toml` with it.
-FROM rust:1.99.1-slim-bookworm@sha256:86234e857a413004348b471d11a4ebe1aa92d2eae2b6b143cac68fd1ac3c48be AS builder
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS builder
 WORKDIR /build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
