@@ -6,7 +6,7 @@
   import { leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
   import { isUnavailable, optionalSection } from '#lib/optionalSection';
@@ -61,6 +61,10 @@
   const organizationRequests = new LatestRequestFence<string>();
   const templateRequests = new LatestRequestFence<string>();
   let accountGeneration = 0;
+  // Nothing is asked of a page that was left: what it derives is gone.
+  onDestroy(() => {
+    accountGeneration += 1;
+  });
   let creating = $state(false);
 
   $effect(() => {
@@ -119,7 +123,7 @@
   });
 
   function isCurrentAccount(expectedOwner: string, expectedAccount: number): boolean {
-    return owner === expectedOwner && accountGeneration === expectedAccount;
+    return accountGeneration === expectedAccount && owner === expectedOwner;
   }
 
   async function loadRepos(

@@ -796,19 +796,33 @@ impl<'a> LiveLogUpload<'a> {
 
 impl rg_process::live_log::LiveSink for LiveLogUpload<'_> {
     async fn send(&mut self, text: String) -> bool {
+        self.upload(text, false).await
+    }
+
+    async fn end(&mut self, why: String) {
+        self.upload(why, true).await;
+    }
+}
+
+impl LiveLogUpload<'_> {
+    /// `cut`: the text does not follow what was sent before it.
+    async fn upload(&mut self, text: String, cut: bool) -> bool {
         let url = format!(
             "{}/api/v1/runners/{}/jobs/{}/log",
             self.server, self.runner_id, self.job.id
         );
         let mut backoff = REPORT_RETRY_BACKOFF;
         for attempt in 1..=PROGRESS_ATTEMPTS {
-            let request = self
+            let mut request = self
                 .client
                 .post(&url)
                 .about(self.job, self.token)
                 .header(LIVE_LOG_SEQ_HEADER, self.seq.to_string())
                 .timeout(LOG_UPLOAD_TIMEOUT)
                 .body(text.clone());
+            if cut {
+                request = request.header(LIVE_LOG_CUT_HEADER, "true");
+            }
             match describe_send_failure(request).await {
                 None => {
                     self.seq += 1;
@@ -831,6 +845,10 @@ impl rg_process::live_log::LiveSink for LiveLogUpload<'_> {
 /// The header that numbers a piece of a live log; the server's twin is
 /// `rg_http::api::runners::LIVE_LOG_SEQ_HEADER`.
 pub const LIVE_LOG_SEQ_HEADER: &str = "x-job-log-seq";
+
+/// The header of a piece that does not follow the one before it; the server's
+/// twin is `rg_http::api::runners::LIVE_LOG_CUT_HEADER`.
+pub const LIVE_LOG_CUT_HEADER: &str = "x-job-log-cut";
 
 /// Tell the server one step of a job of steps started, or how it ended.
 ///
@@ -2641,10 +2659,10 @@ mod live_log_upload_tests {
     use rg_process::live_log::LiveSink as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{LiveLogUpload, LIVE_LOG_SEQ_HEADER};
+    use super::{LiveLogUpload, LIVE_LOG_CUT_HEADER, LIVE_LOG_SEQ_HEADER};
 
     /// Answers the first request `503` and every later one `200`, recording
-    /// each request's piece number and body.
+    /// each request's piece number, whether it says that the log was cut, and body.
     async fn flaky_server() -> (String, Arc<Mutex<Vec<(String, String)>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2679,6 +2697,8 @@ mod live_log_upload_tests {
                     .find_map(|line| line.strip_prefix(&format!("{LIVE_LOG_SEQ_HEADER}:")))
                     .map(|value| value.trim().to_string())
                     .unwrap_or_default();
+                let cut = head.contains(LIVE_LOG_CUT_HEADER);
+                let seq = if cut { format!("{seq}, cut") } else { seq };
                 let first = {
                     let mut seen = recorded.lock().unwrap();
                     seen.push((seq, body));
@@ -2713,6 +2733,8 @@ mod live_log_upload_tests {
         let mut upload = LiveLogUpload::new(&client, &server, 7, 11, "token");
         assert!(upload.send("first piece\n".into()).await);
         assert!(upload.send("second piece\n".into()).await);
+        // W18L-R6: nothing follows, and the server is told.
+        upload.end("why\n".into()).await;
         let seen = seen.lock().unwrap().clone();
         assert_eq!(
             seen,
@@ -2720,6 +2742,7 @@ mod live_log_upload_tests {
                 ("0".to_string(), "first piece\n".to_string()),
                 ("0".to_string(), "first piece\n".to_string()),
                 ("1".to_string(), "second piece\n".to_string()),
+                ("2, cut".to_string(), "why\n".to_string()),
             ]
         );
     }

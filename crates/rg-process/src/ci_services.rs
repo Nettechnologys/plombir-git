@@ -428,7 +428,7 @@ pub async fn remove_services_of(program: &OsStr, owner: &str) {
         }
         tokio::time::sleep(GONE_CHECK_INTERVAL).await;
     }
-    remove_network(program, owner).await;
+    remove_network(program, owner, GONE_PATIENCE).await;
 }
 
 /// How often [`remove_everything_of`] looks again whether a container is gone,
@@ -439,6 +439,10 @@ const GONE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// How long [`remove_services_of`] goes on when Docker refuses a removal: it
 /// does so while another one of the same container or network goes on.
 const GONE_PATIENCE: Duration = Duration::from_secs(5);
+
+/// The same for a network whose containers are shown to be gone. Who asked waits
+/// for that proof, and not for long when its runner is stopping.
+const EMPTY_NETWORK_PATIENCE: Duration = Duration::from_secs(1);
 
 /// Remove `containers`, by ID, and whatever else is named after the jobs
 /// `owners`, and make sure that all of it is gone.
@@ -485,7 +489,7 @@ pub async fn remove_everything_of(
         if left.is_empty() {
             // It may be all there is: it is created before the first container.
             for owner in owners {
-                remove_network(program, owner).await;
+                remove_network(program, owner, EMPTY_NETWORK_PATIENCE).await;
             }
             return Ok(());
         }
@@ -624,10 +628,10 @@ async fn daemon_address(program: &OsStr) -> Option<String> {
     }
 }
 
-async fn remove_network(program: &OsStr, owner: &str) {
+async fn remove_network(program: &OsStr, owner: &str, patience: Duration) {
     let network = network_name(owner);
     let filter = format!("label={OWNER_LABEL}={owner}");
-    let deadline = tokio::time::Instant::now() + GONE_PATIENCE;
+    let deadline = tokio::time::Instant::now() + patience;
     while bounded(cli(program).args(["network", "ls", "-q", "--filter", &filter]))
         .await
         .is_some_and(|stdout| !stdout.trim().is_empty())

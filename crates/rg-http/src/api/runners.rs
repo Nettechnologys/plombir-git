@@ -837,6 +837,8 @@ async fn after_job_settled(
     // retention sweep walks — retention reads rows — so a runner that died
     // between staging and publishing would otherwise leave one behind for good.
     crate::api::artifacts::discard_job_staging(state, job.id).await;
+    // So is its live log, and what masks one takes memory.
+    state.live_job_logs.forget(job.id);
 
     if let Some(pipeline) = transition.completed_pipeline {
         pipeline_finished(state, &pipeline, transition.pipeline_completed_now).await;
@@ -2707,6 +2709,7 @@ pub async fn job_status(
         ("id" = i64, Path, description = "Runner ID"),
         ("job_id" = i64, Path, description = "Job ID"),
         ("x-job-log-seq" = Option<u64>, Header, description = "The number of this piece of the live log, from 0; absent for a whole log or a legacy chunk"),
+        ("x-job-log-cut" = Option<String>, Header, description = "Unless it is `false`, this piece of the live log does not follow the one before it: the runner ends the log here and says why. The end of the text before it is dropped when it may be a part of a secret"),
         ("x-job-log-mode" = Option<String>, Header, description = "`replace` for the complete final log, which replaces the live one"),
         ("x-plombir-git-job-attempt" = Option<i64>, Header, description = "The attempt the poll handed out (runner protocol 9); another one answers 404"),
     ),
@@ -2715,10 +2718,10 @@ pub async fn job_status(
         description = "Log content (plain text), up to 8 MiB per request",
     ),
     responses(
-        (status = 200, description = "Log uploaded, or a live piece already taken (`status: duplicate`)", body = serde_json::Value),
+        (status = 200, description = "Log uploaded, or the last live piece taken, sent again (`status: duplicate`)", body = serde_json::Value),
         (status = 400, description = "`x-job-log-seq` is not a piece number", body = serde_json::Value),
         (status = 404, description = "Job not found", body = serde_json::Value),
-        (status = 409, description = "A live piece after the job's final log, or an attempt's log after the job ended", body = serde_json::Value),
+        (status = 409, description = "The live log takes no more of this attempt (its final log is there, it is at its limit of 8 MiB, or the piece does not follow the last one taken), or an attempt's log after the job ended", body = serde_json::Value),
         (status = 413, description = "Log above the 8 MiB per-request ceiling"),
         (status = 503, description = "Log write queue is full or unavailable; retry the upload"),
     ),
@@ -2735,7 +2738,8 @@ pub async fn upload_log(
     };
 
     if let Some(seq) = headers.get(LIVE_LOG_SEQ_HEADER) {
-        let Some(seq) = seq.to_str().ok().and_then(|seq| seq.parse::<u64>().ok()) else {
+        let seq = seq.to_str().ok().and_then(|seq| seq.parse::<i64>().ok());
+        let Some(seq) = seq.filter(|seq| (0..i64::MAX).contains(seq)) else {
             return AppError::bad_request("x-job-log-seq is the piece's number, from 0")
                 .into_response();
         };
@@ -2744,7 +2748,10 @@ pub async fn upload_log(
         if let Err(error) = refuse_settled_job(runner_id, &job) {
             return error.into_response();
         }
-        return upload_live_log_piece(&state, &job, seq, &body).await;
+        let cut = headers
+            .get(LIVE_LOG_CUT_HEADER)
+            .is_some_and(|value| value != "false");
+        return upload_live_log_piece(&state, &job, seq, cut, &body).await;
     }
 
     let replace = headers
@@ -2811,21 +2818,60 @@ pub async fn upload_log(
 /// (card_e925c7cedd46): its number, from 0.
 pub const LIVE_LOG_SEQ_HEADER: &str = "x-job-log-seq";
 
-/// Take piece `seq` of the live log of `job` (see `crate::live_job_log`).
+/// The header of a piece that does not follow the one before it, unless it is
+/// `false`: the live log was cut there. What is still held of it is not shown.
+pub const LIVE_LOG_CUT_HEADER: &str = "x-job-log-cut";
+
+/// What a live log ends with on a server that does not know what came before.
+const LIVE_LOG_WAS_LOST: &str =
+    "the live log cannot go on after an interruption; the job goes on, and its log is here when \
+     it ends";
+
+/// Take piece `seq` of the live log of `job` (see `crate::live_job_log`), which
+/// follows the one before it unless the log was `cut` there.
 async fn upload_live_log_piece(
     state: &AppState,
     job: &rg_db::entities::pipeline_job::Model,
-    seq: u64,
+    seq: i64,
+    cut: bool,
     text: &str,
 ) -> Response {
+    use crate::live_job_log::{LiveState, Place};
+    use rg_db::ops::pipeline_ops::{self, LiveLogPiece};
+
     let entry = state.live_job_logs.entry(job.id);
     let mut entry = entry.lock().await;
     if !entry.turn_to(job.attempt) {
         return AppError::conflict("the job is running again").into_response();
     }
+    let taken = || {
+        let body = serde_json::json!({"status": "duplicate"});
+        (StatusCode::OK, Json(body)).into_response()
+    };
+    let refused = || AppError::conflict("the live log does not go on with this piece");
+    match entry.place_of(seq) {
+        Place::Next => {}
+        Place::LastTaken => return taken(),
+        Place::Refused => return refused().into_response(),
+        Place::Lost => {
+            // Another server may have taken it, and its answer was lost.
+            return match pipeline_ops::live_log_goes_on_with(
+                &state.db,
+                job.id,
+                job.attempt,
+                seq + 1,
+            )
+            .await
+            {
+                Ok(true) => taken(),
+                Ok(false) => end_live_log(state, job, &mut entry, LIVE_LOG_WAS_LOST).await,
+                Err(error) => AppError::from(error).into_response(),
+            };
+        }
+    }
     // The job's secrets are read only for its first piece.
     let mask = match entry.state {
-        crate::live_job_log::LiveState::New => match job_mask_secrets(state, job).await {
+        LiveState::New => match job_mask_secrets(state, job).await {
             Ok(secrets) => Some(rg_core::auth::log_mask::LogMask::new(&secrets)),
             Err(response) => return response,
         },
@@ -2835,34 +2881,58 @@ async fn upload_live_log_piece(
         mask.unwrap_or_else(|| rg_core::auth::log_mask::LogMask::new(&[]))
             .stream()
     };
-    let (piece, stream) = entry.read(seq, text, start);
-    let emitted = match piece {
-        crate::live_job_log::Piece::Closed => {
-            return AppError::conflict("the job's log is complete").into_response()
-        }
-        crate::live_job_log::Piece::Duplicate => {
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({"status": "duplicate"})),
-            )
-                .into_response()
-        }
-        crate::live_job_log::Piece::Take(emitted) => emitted,
-    };
+    let (emitted, stream) = entry.read(text, cut, start);
     let emitted =
         rg_core::auth::ci_token::mask_job_tokens_in_log(&emitted, &state.jwt_secret, job.id);
-    if !emitted.is_empty() {
-        if let Err(error) = state.log_write_queue.stream(job.id, &emitted).await {
+    if entry.written() + emitted.len() > rg_core::ci::MAX_LIVE_LOG_BYTES {
+        return end_live_log(state, job, &mut entry, rg_core::ci::LIVE_LOG_IS_FULL).await;
+    }
+    let written = state
+        .log_write_queue
+        .stream(job.id, job.attempt, seq, &emitted)
+        .await;
+    match written {
+        Ok(LiveLogPiece::Written) => entry.take(seq, stream, emitted.len()),
+        // Everything before it was read here, so the stream is where it would be.
+        Ok(LiveLogPiece::WrittenBefore) => {
+            entry.take(seq, stream, emitted.len());
+            return taken();
+        }
+        Ok(LiveLogPiece::Refused) => return refused().into_response(),
+        Err(error) => {
             tracing::warn!(job_id = job.id, error = %format!("{error:#}"), "failed to persist a live log piece");
             return log_write_failure_response(error);
         }
     }
-    entry.commit(seq, stream.expect("a taken piece has its stream"));
     drop(entry);
     if !emitted.is_empty() {
         crate::ws::push_job_log(&state.notification_hub, job.id, &emitted).await;
     }
     (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))).into_response()
+}
+
+/// End the live log of `job` with a line that says why, unless it is over. The
+/// job goes on, and its whole log comes when it ends.
+async fn end_live_log(
+    state: &AppState,
+    job: &rg_db::entities::pipeline_job::Model,
+    entry: &mut crate::live_job_log::LiveEntry,
+    why: &str,
+) -> Response {
+    match state
+        .log_write_queue
+        .end_live(job.id, job.attempt, why)
+        .await
+    {
+        Ok(said) => {
+            entry.close();
+            if let Some(said) = said {
+                crate::ws::push_job_log(&state.notification_hub, job.id, &said).await;
+            }
+            AppError::conflict(why.to_owned()).into_response()
+        }
+        Err(error) => log_write_failure_response(error),
+    }
 }
 
 /// One step's report, as a runner sends it.
@@ -2968,9 +3038,33 @@ async fn sanitized_runner_log(
     job: &rg_db::entities::pipeline_job::Model,
     log: &str,
 ) -> Result<String, Response> {
-    let secrets = job_mask_secrets(state, job).await?;
-    let log = rg_core::auth::ci_token::mask_job_tokens_in_log(log, &state.jwt_secret, job.id);
-    Ok(rg_core::auth::encryption::mask_values(&log, &secrets))
+    Ok(RunnerLogMask::of(state, job).await?.mask(log))
+}
+
+/// What all that a runner sends of one job is masked with.
+struct RunnerLogMask<'a> {
+    secrets: rg_core::auth::log_mask::LogMask,
+    jwt_secret: &'a str,
+    job_id: i64,
+}
+
+impl<'a> RunnerLogMask<'a> {
+    async fn of(
+        state: &'a AppState,
+        job: &rg_db::entities::pipeline_job::Model,
+    ) -> Result<Self, Response> {
+        Ok(Self {
+            secrets: rg_core::auth::log_mask::LogMask::new(&job_mask_secrets(state, job).await?),
+            jwt_secret: &state.jwt_secret,
+            job_id: job.id,
+        })
+    }
+
+    fn mask(&self, text: &str) -> String {
+        let text =
+            rg_core::auth::ci_token::mask_job_tokens_in_log(text, self.jwt_secret, self.job_id);
+        self.secrets.mask(&text)
+    }
 }
 
 /// Every secret the job was issued and every secret it could read now: what a
@@ -3869,15 +3963,16 @@ pub async fn finish_job(
             ))
             .into_response();
         }
-        let mut masked = std::collections::BTreeMap::new();
-        for (name, value) in &req.outputs {
-            match sanitized_runner_log(&state, &job, value).await {
-                Ok(value) => {
-                    masked.insert(name.clone(), value);
-                }
-                Err(response) => return response,
-            }
-        }
+        // Made once: a mask of many secrets is large, and so may the outputs be many.
+        let mask = match RunnerLogMask::of(&state, &job).await {
+            Ok(mask) => mask,
+            Err(response) => return response,
+        };
+        let masked: std::collections::BTreeMap<_, _> = req
+            .outputs
+            .iter()
+            .map(|(name, value)| (name, mask.mask(value)))
+            .collect();
         let json = match serde_json::to_string(&masked) {
             Ok(json) => json,
             Err(error) => return AppError::internal(error.to_string()).into_response(),

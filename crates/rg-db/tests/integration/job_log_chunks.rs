@@ -2,6 +2,16 @@
 
 use rg_db::sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
+/// Write the piece the live log of the job goes on with.
+async fn stream_next(db: &rg_db::DatabaseConnection, id: i64, text: &str) -> anyhow::Result<()> {
+    use rg_db::ops::pipeline_ops::{get_job, stream_job_log, LiveLogPiece};
+
+    let job = get_job(db, id).await?.unwrap();
+    let written = stream_job_log(db, id, job.attempt, job.live_log_next, text).await?;
+    assert_eq!(written, LiveLogPiece::Written);
+    Ok(())
+}
+
 async fn job() -> (rg_db::DatabaseConnection, tempfile::TempDir, i64) {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("log.db").display());
@@ -170,9 +180,7 @@ async fn an_interrupted_attempt_keeps_its_log_when_the_job_runs_again() {
             .await
             .unwrap());
         let [live, build, tests] = written(attempt);
-        pipeline_ops::stream_job_log(&db, id, &format!("{live}\n"))
-            .await
-            .unwrap();
+        stream_next(&db, id, &format!("{live}\n")).await.unwrap();
         for (number, status, log) in [(1, "success", &build), (2, "failure", &tests)] {
             let recorded = pipeline_step_ops::report_job_step(
                 &db,
@@ -221,9 +229,7 @@ async fn an_interrupted_attempt_keeps_its_log_when_the_job_runs_again() {
     assert!(pipeline_ops::start_job_if_active(&db, id, None)
         .await
         .unwrap());
-    pipeline_ops::stream_job_log(&db, id, "live output 4\n")
-        .await
-        .unwrap();
+    stream_next(&db, id, "live output 4\n").await.unwrap();
     assert!(whole_log(&db, id).await.ends_with("live output 4\n"));
     // As both runners do: the external one uploads its log whole, more than
     // once when an answer was lost; the embedded one settles the job with it.
@@ -249,6 +255,57 @@ async fn an_interrupted_attempt_keeps_its_log_when_the_job_runs_again() {
     assert_eq!(whole_log(&db, id).await, format!("{kept}final log 4"));
 }
 
+/// card_55ccc94b2628: the live log shows what the steps print. A step it shows
+/// whole is not written again when the attempt is interrupted; one it does not,
+/// because the live view had ended, is.
+#[tokio::test]
+async fn a_step_the_live_log_shows_is_not_kept_twice() {
+    use rg_db::ops::{pipeline_ops, pipeline_step_ops};
+
+    let (db, _dir, id) = job().await;
+    pipeline_step_ops::create_job_steps(
+        &db,
+        id,
+        r#"[{"name":"Build","run":"make"},{"name":"Again","run":"make"},{"name":"Tests","run":"make test"}]"#,
+        &["Build".to_string(), "Again".to_string(), "Tests".to_string()],
+    )
+    .await
+    .unwrap();
+    assert!(pipeline_ops::start_job_if_active(&db, id, None)
+        .await
+        .unwrap());
+    // The streams of a step come as they were printed.
+    stream_next(
+        &db,
+        id,
+        "▶ step 1/3: Build\nwarning\nbuilt\n▶ step 2/3: Again\n",
+    )
+    .await
+    .unwrap();
+    for (number, log) in [(1, "built\nwarning\n"), (2, "built\n"), (3, "tested\n")] {
+        let report = pipeline_step_ops::StepReport {
+            number,
+            status: "success",
+            conclusion: Some("success"),
+            exit_code: Some(0),
+            log: Some(log),
+        };
+        assert!(pipeline_step_ops::report_job_step(&db, id, &report)
+            .await
+            .unwrap());
+    }
+    assert!(pipeline_ops::hand_back_active_job(&db, id).await.unwrap());
+
+    let log = whole_log(&db, id).await;
+    assert_eq!(log.matches("warning").count(), 1, "{log:?}");
+    assert!(!log.contains("step 1 (Build)"), "{log:?}");
+    assert!(log.contains("step 2 (Again), success:\nbuilt\n"), "{log:?}");
+    assert!(
+        log.contains("step 3 (Tests), success:\ntested\n"),
+        "{log:?}"
+    );
+}
+
 /// A pipeline that could not go on is settled as a whole, with the reason in
 /// the log of every job that was still waiting — beside what is there already.
 #[tokio::test]
@@ -269,7 +326,7 @@ async fn a_pipeline_that_fails_later_keeps_the_log_of_an_interrupted_attempt() {
     assert!(pipeline_ops::start_job_if_active(&db, id, None)
         .await
         .unwrap());
-    pipeline_ops::stream_job_log(&db, id, "first half of a deploy\n")
+    stream_next(&db, id, "first half of a deploy\n")
         .await
         .unwrap();
     assert!(pipeline_ops::hand_back_active_job(&db, id).await.unwrap());
@@ -310,9 +367,7 @@ async fn the_log_of_a_job_interrupted_over_and_over_stops_growing() {
         assert!(pipeline_ops::start_job_if_active(&db, id, None)
             .await
             .unwrap());
-        pipeline_ops::stream_job_log(&db, id, &printed)
-            .await
-            .unwrap();
+        stream_next(&db, id, &printed).await.unwrap();
         let recorded = pipeline_step_ops::report_job_step(
             &db,
             id,
@@ -358,9 +413,7 @@ async fn the_log_of_a_job_interrupted_over_and_over_stops_growing() {
     assert!(pipeline_ops::start_job_if_active(&db, id, None)
         .await
         .unwrap());
-    pipeline_ops::stream_job_log(&db, id, "live output 8\n")
-        .await
-        .unwrap();
+    stream_next(&db, id, "live output 8\n").await.unwrap();
     pipeline_ops::update_job_log(&db, id, "uploaded log 8")
         .await
         .unwrap();

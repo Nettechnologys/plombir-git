@@ -6,7 +6,7 @@
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
-  import { revealHash } from '#lib/htmlUrlTargets';
+  import { reveal, revealHash } from '#lib/htmlUrlTargets';
   import { findHeading, renderMarkdown, withHeadingIds, type TextHeading } from '#lib/utils/markdown';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
@@ -30,6 +30,8 @@
   let renderedHtml = $state('');
   let toc = $state<TextHeading[]>([]);
   let shownContent = $state<HTMLElement>();
+  // The address names a heading and the text was not there to look in.
+  let linkIsDue = false;
   // History
   let showHistory = $state(false);
   let revisions = $state<any[]>([]);
@@ -41,6 +43,7 @@
   // (card_3625a7b89abb); a reader keeps the page, its contents and its history.
   const permission = viewerPermission(() => owner, () => repo);
   let canWrite = $derived(permission.canWrite);
+  let showsText = $derived(!showHistory && !(editing && canWrite));
   const pageRequests = new LatestRepositoryResourceRequestFence<string>();
   const historyRequests = new LatestRepositoryResourceRequestFence<string>();
   const revisionRequests = new LatestRepositoryResourceRequestFence<string>();
@@ -69,15 +72,18 @@
     viewingRevision = null;
     requestedRevisionId = null;
     pageMutationBusy = false;
-    const expectedRoute = routeGeneration;
-    void loadPage(expectedOwner, expectedRepo, expectedTitle).then(() => {
-      if (routeGeneration === expectedRoute) void revealLinkedHeading();
-    });
+    linkIsDue = true;
+    void loadPage(expectedOwner, expectedRepo, expectedTitle);
+  });
+
+  $effect(() => {
+    if (shownContent && linkIsDue) void revealLinkedHeading();
   });
 
   /** The heading the address names. The words of a page find nothing outside it. */
   function revealLinkedHeading() {
-    return revealHash((id) => findHeading(shownContent, id));
+    linkIsDue = !shownContent;
+    return revealHash((id) => findHeading(shownContent, toc, id));
   }
 
   function isCurrentRoute(
@@ -202,7 +208,8 @@
   }
 
   function scrollToHeading(id: string) {
-    findHeading(shownContent, id)?.scrollIntoView({ behavior: 'smooth' });
+    const heading = findHeading(shownContent, toc, id);
+    if (heading) reveal(heading, { behavior: 'smooth' });
   }
 
   async function toggleHistory() {
@@ -327,7 +334,7 @@
           </nav>
         </div>
 
-        {#if toc.length > 0}
+        {#if showsText && toc.length > 0}
           <div class="sidebar-section">
             <h3>{t('wiki.toc', 'Table of Contents')}</h3>
             <nav class="toc-nav">
@@ -443,8 +450,10 @@
   /* ── Sidebar ── */
   .wiki-sidebar {
     position: sticky;
-    top: 24px;
+    top: calc(var(--nav-height) + 8px);
   }
+  /* In one column with the text it would stay over it. */
+  @media (max-width: 900px) { .wiki-sidebar { position: static; } }
   .sidebar-section {
     background: var(--bg-secondary);
     border: 1px solid var(--border);

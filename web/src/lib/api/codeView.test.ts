@@ -121,6 +121,17 @@ describe('the blob page', () => {
 		expect(lines[1].querySelector('.hljs-comment')?.textContent).toBe('   two');
 	});
 
+	it('counts the lines of a file that ends with a line break', async () => {
+		const content = 'one\ntwo\nthree\n';
+		repos.blob.mockResolvedValue({
+			path: 'src/main.rs', sha: 'b'.repeat(40), size: content.length, content, encoding: 'utf-8',
+			is_binary: false, name: 'main.rs',
+		});
+		const container = await open();
+		expect(container.querySelectorAll('.line-content')).toHaveLength(3);
+		expect(container.querySelector('.file-lines')?.textContent).toBe('Lines: 3');
+	});
+
 	it('gives every line an anchor, and selects the lines a link names', async () => {
 		const container = await open('#L2-L3');
 		const anchor = container.querySelector<HTMLAnchorElement>('a#L4');

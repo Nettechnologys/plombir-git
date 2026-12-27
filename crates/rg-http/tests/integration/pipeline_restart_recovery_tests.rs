@@ -229,9 +229,9 @@ async fn a_pipeline_interrupted_by_a_restart_is_handed_back_to_a_runner() {
     );
     assert_eq!(
         job_status(&fixture.db, executing).await,
-        "pending",
-        "the job the dead process was executing must be handed back — `run_stage` refuses to \
-         resume a job that is still `running`, so leaving it there resumes nothing"
+        "running",
+        "the job that was being executed may have a container at work: the runner puts it back \
+         in the queue once there is none"
     );
     assert_eq!(
         job_status(&fixture.db, waiting).await,
@@ -331,9 +331,9 @@ async fn a_pipeline_whose_runner_died_inside_this_process_is_handed_to_a_new_one
     );
     assert_eq!(
         job_status(&fixture.db, executing).await,
-        "pending",
-        "the job the dead runner held must be handed back — `run_stage` refuses to resume a job \
-         that is still `running`"
+        "running",
+        "the job that was being executed may have a container at work: the runner puts it back \
+         in the queue once there is none"
     );
     assert_eq!(
         job_status(&fixture.db, waiting).await,
@@ -457,7 +457,8 @@ async fn a_pipeline_another_server_is_executing_is_left_to_it() {
     drop(held);
     rg_http::recover_abandoned_pipelines(&fixture.state, now()).await;
     assert_eq!(fixture.ci_engine.resumed().len(), 1);
-    assert_eq!(job_status(&fixture.db, executing).await, "pending");
+    // The runner started for it puts it back, once its containers are gone.
+    assert_eq!(job_status(&fixture.db, executing).await, "running");
 }
 
 /// Write down containers of `pipeline_id` as its runner does before they start.
@@ -652,4 +653,75 @@ async fn a_workspace_that_cannot_be_deleted_does_not_keep_the_others() {
         std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     assert!(!next.exists(), "{} was left", next.display());
+}
+
+/// card_c81ec7f0461d: a job in the queue can be taken by a registered runner at
+/// once. One the embedded runner had begun is not put there while its container
+/// may be at work: a runner is asked to do it, also where jobs run on external
+/// runners by now.
+#[tokio::test]
+async fn a_job_an_embedded_runner_left_is_for_a_runner_to_put_back() {
+    for external_runners in [false, true] {
+        let mut fixture = fixture("left-owner", "left-repo").await;
+        fixture.state.external_runners = external_runners;
+        let (pipeline_id, executing, _waiting) = seed_pipeline(&fixture, "running").await;
+        leave_containers(&fixture, pipeline_id);
+        let mut hearing = rg_http::hearing::Hearing::default();
+        let mut at = std::time::Instant::now();
+        for _ in 0..62 {
+            at += std::time::Duration::from_secs(10);
+            hearing.listen(at, &fixture.db, &fixture.db).await;
+        }
+        let resumed = || fixture.ci_engine.resumed().len();
+        {
+            let _lease = rg_core::ci::embedded_runners::claim_embedded_runner(pipeline_id);
+            rg_http::sweep_stuck_jobs(&fixture.state, &hearing).await;
+        }
+        {
+            let _held = worked_on_elsewhere(&fixture.repo_root, pipeline_id);
+            rg_http::sweep_stuck_jobs(&fixture.state, &hearing).await;
+        }
+        assert_eq!(resumed(), 0, "somebody is still at work on it");
+
+        rg_http::sweep_stuck_jobs(&fixture.state, &hearing).await;
+        rg_http::recover_abandoned_pipelines(&fixture.state, now()).await;
+        assert_eq!(job_status(&fixture.db, executing).await, "running");
+        assert_eq!(resumed(), 1, "external runners: {external_runners}");
+    }
+}
+
+/// A registered runner may take a job on a server that also runs jobs itself. It
+/// goes on with it whatever becomes of the server, so its job is not given to
+/// anybody else.
+#[tokio::test]
+async fn a_job_of_a_registered_runner_is_not_taken_from_it_by_the_recovery() {
+    let fixture = fixture("registered-owner", "registered-repo").await;
+    let (_pipeline_id, _executing, waiting) = seed_pipeline(&fixture, "running").await;
+    let (runner, _token) = rg_db::ops::runner_ops::register_runner(
+        &fixture.db,
+        fixture.repo_id,
+        "builder",
+        "[]",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        rg_db::ops::pipeline_ops::assign_job(&fixture.db, waiting, runner.id)
+            .await
+            .unwrap()
+    );
+    for status in ["assigned", "running"] {
+        if status == "running" {
+            rg_db::ops::pipeline_ops::start_job_if_active(&fixture.db, waiting, None)
+                .await
+                .unwrap();
+        }
+        rg_http::recover_interrupted_pipelines(&fixture.state, now()).await;
+        rg_http::recover_abandoned_pipelines(&fixture.state, now()).await;
+        assert_eq!(job_status(&fixture.db, waiting).await, status);
+        assert!(fixture.ci_engine.resumed().is_empty(), "{status}");
+    }
 }

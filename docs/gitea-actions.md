@@ -1358,7 +1358,7 @@ the workspace, with what a GitHub runner gives an action:
 | `GITHUB_ACTION_PATH`, `GITHUB_ACTION_REPOSITORY`, `GITHUB_ACTION_REF`, `GITHUB_ACTION` | The action's directory, `owner/repo`, the ref the workflow named, the step's id. |
 | `GITHUB_REPOSITORY`, `GITHUB_REPOSITORY_OWNER`, `GITHUB_SHA`, `GITHUB_REF`, `GITHUB_REF_NAME`, `GITHUB_EVENT_NAME`, `GITHUB_RUN_ID`, `GITHUB_WORKSPACE`, `GITHUB_EVENT_PATH`, `RUNNER_OS`, `RUNNER_ARCH`, `RUNNER_TEMP` | Every step gets these, from the run's own `CI_*`. `$GITHUB_EVENT_PATH` is `{}`: no webhook payload is kept for a run. |
 | `RUNNER_TOOL_CACHE` | A directory that outlives the job, so a toolchain is downloaded once per branch: the jobs of a branch share one, and so do those of a pull request from a branch of the repository; no other job reads it. A job for a pull request from a fork, a tag or a merge group gets an empty one that is deleted with the job. One no job used for 14 days is deleted, and on the embedded runner also when its branch is. Mounted at `/plombir-git/toolcache` in a job container. |
-| `::add-mask::<value>` | Any step may print it, a JavaScript action's or a `run:`; the value is `***` in that step's log and every later one, the command's own line included. Other workflow commands (`::group::`, `::error::`, …) stay in the log as text. |
+| `::add-mask::<value>` | Any step may print it, a JavaScript action's or a `run:`; the value is `***` in that step's log and every later one, the command's own line included. `%0A`, `%0D` and `%25` in it stand for a line feed, a carriage return and `%`, as `core.setSecret` writes them, and each line of a value of several lines is masked on its own as well: [what is not](ci.md#the-job-log). Other workflow commands (`::group::`, `::error::`, …) stay in the log as text. |
 
 Node is the one on the runner's `PATH`, or in the job's `container:` image; a
 step that finds none fails saying so. `plombir-git-runner` runs JavaScript
@@ -1467,6 +1467,11 @@ contexts.
 | `matrix.NAME` | The variant's coordinate. |
 | `inputs.NAME` | The dispatch or call input; a name the workflow does not declare is refused. |
 | `github.event.inputs.NAME` | `${EVENT_INPUT_NAME}` — the `workflow_dispatch` input as text (`true`, not a boolean), empty in a run that was not dispatched. A name `workflow_dispatch` does not declare is refused, and so is a value holding `${{`, which would otherwise be read as an expression rather than as the text typed into the form. |
+
+`matrix.db` and `secrets.MATRIX_DB` are two values, and so are an input and a
+secret called `INPUT_<NAME>` or `EVENT_INPUT_<NAME>`: a job that names both reads
+each where it names it. A script's own `$MATRIX_DB` is the secret there, in the
+steps that name it, and nothing when nobody has set the secret.
 
 **Between steps**, the runner resolves `steps.*` and `needs.*` — see
 [Outputs](#outputs).
@@ -1605,10 +1610,12 @@ sets it — in an `env:` of any level or as a matrix key — or reads
 `env.PLOMBIR_GIT_DOLLAR` is refused, and so is one that does either with a name
 that starts with `PLOMBIR_GIT_WRITTEN_`, in which a script reads what a step
 wrote to `$GITHUB_ENV`, or with `PLOMBIR_GIT_GIVEN_`, in which it reads an
-expression whose variable the step's own `env:` covers. A new secret or repository variable cannot be called
+expression whose variable the step's own `env:` covers or shares its name with a
+secret of the job. A new secret or repository variable cannot be called
 `PLOMBIR_GIT_DOLLAR`, and one stored before the name was reserved does not
-replace it. In the `key`
-of `actions/cache` a `$` of an input, a `vars.*` value, a `matrix.*` value or a
+replace it. A new secret cannot have a name with one of the two prefixes either;
+one stored before can still be given a new value, for the native jobs that read
+it. In the `key` of `actions/cache` a `$` of an input, a `vars.*` value, a `matrix.*` value or a
 branch name is written `%24`, and a `%` is written `%25`, whether the key reads
 the value itself or through `env.*`.
 

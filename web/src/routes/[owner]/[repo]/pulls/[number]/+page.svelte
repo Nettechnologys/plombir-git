@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
@@ -11,16 +12,17 @@
   import Modal from '#lib/components/Modal.svelte';
   import ThreadSubscription from '#lib/components/ThreadSubscription.svelte';
   import { pulls, reviews } from '#lib/api/client.svelte';
-  import { getUser } from '#lib/stores/auth.svelte';
+  import { confirmUser, getUser } from '#lib/stores/auth.svelte';
   import { canModifyComment, isEdited } from '#lib/commentState';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { optionalSection, sectionOr } from '#lib/optionalSection';
-  import { isHeadMoved } from '#lib/api/error';
+  import { isGone, isHeadMoved, isSignedOut } from '#lib/api/error';
   import { hasLineCounts, omittedPatchNote } from '#lib/diffOmission';
   import type { DiffLine, MergeQueueEntry, PrDiff } from '#lib/api/pulls';
   import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
+  import { focusHold } from '#lib/focusHold';
   import { revealHash } from '#lib/htmlUrlTargets';
   import { renderMarkdown } from '#lib/utils/markdown';
 
@@ -47,6 +49,7 @@
   // approved or merged: `pr.head_sha` would be a commit nobody looked at.
   let seenHead = $derived<string | null>(diffData?.head_sha ?? null);
   let headMoved = $state(false);
+  let readFailed = $state(false);
   let diffUnavailable = $derived(unavailableSections.includes('diff'));
   let unavailableLabels = $derived(
     unavailableSections
@@ -58,7 +61,12 @@
   let timeline = $state<any[]>([]);
   let requestedReviewers = $state<Array<{ id: number; reviewer_id: number; username: string; requested_by_id: number; created_at: string }>>([]);
   let mergeQueue = $state<MergeQueueEntry[]>([]);
+  // Until a read has answered. What was read before stays on the screen, and an
+  // action that takes the place of the read leaves this set: it is still owed.
   let loading = $state(true);
+  let reads = $state(0);
+  // The comment of the address is gone to once, not after every read.
+  let linkIsDue = false;
   let mutationBusy = $state(false);
   let error = $state('');
   let activeTab = $state('conversation');
@@ -74,6 +82,7 @@
   let managingMergeQueue = $state(false);
   let autoMergeReason = $state('');
   let reviewBody = $state('');
+  let reviewField = $state<HTMLTextAreaElement>();
   let reviewVerdict = $state('comment');
   let reviewerUsername = $state('');
   let managingReviewer = $state(false);
@@ -104,7 +113,18 @@
   let reviewById = $derived(new Map<number, any>(reviewList.map((review) => [review.id, review])));
   let approvingCi = $state(false);
   const pullRequests = new LatestRepositoryResourceRequestFence<number>();
+  // The comments are also read on their own, so they have an order of their own.
+  // `readingComments` is, like `loading`, true while a read of them is owed.
+  const commentRequests = new LatestRepositoryResourceRequestFence<number>();
+  let readingComments = false;
+  const focus = focusHold();
   let routeGeneration = 0;
+  // Nothing is asked of a page that was left: what it derives is gone.
+  onDestroy(() => {
+    routeGeneration += 1;
+  });
+  // The session has ended: who is signed in is asked before the next read.
+  let viewerIsUnknown = false;
   // Review comment edit/delete (card_60961272e1ba): offered to the comment's
   // author and to repository administrators, the two the server lets through.
   // The pull request itself is deleted by an administrator, unless it is
@@ -121,6 +141,12 @@
   // (card_270a0a77fd79).
   let signedIn = $derived(Boolean(viewer));
   let editingCommentId = $state<number | null>(null);
+  // The one whose editor is shown.
+  let editedCommentId = $derived(
+    reviewComments.some((comment) => comment.id === editingCommentId && canModifyComment(comment, viewer, permission.current))
+      ? editingCommentId
+      : null,
+  );
   let editDraft = $state('');
   let editBusy = $state(false);
   let editError = $state('');
@@ -174,16 +200,7 @@
     deleteHeadBranch = false;
     headBranchOutcome = null;
     autoMergeReason = '';
-    reviewBody = '';
-    reviewVerdict = 'comment';
-    reviewerUsername = '';
-    commentTarget = null;
-    inlineCommentBody = '';
-    suggestingChange = false;
-    suggestedContent = '';
-    suggestionLineCount = 1;
-    dismissTargetId = null;
-    dismissMessage = '';
+    clearDrafts();
     mutationBusy = false;
     updatingDraft = false;
     approvingCi = false;
@@ -197,18 +214,54 @@
     managingAutoMerge = false;
     managingMergeQueue = false;
     dismissingReviewId = null;
-    editingCommentId = null;
-    editDraft = '';
     editBusy = false;
-    editError = '';
     pendingCommentDelete = null;
     commentDeleteBusy = false;
     commentDeleteError = '';
+    prDeleteOpen = false;
+    prDeleteBusy = false;
+    prDeleteError = '';
     error = '';
     headMoved = false;
+    readFailed = false;
+    readingComments = false;
     loading = true;
+    linkIsDue = true;
     void loadPR(expectedOwner, expectedRepo, expectedNumber, routeGeneration);
   });
+
+  // The editor is there as long as the reader may change the comment. While there
+  // is nothing on the screen, that is not known.
+  $effect(() => {
+    if (pr && editingCommentId !== null && editedCommentId === null) closeEditor();
+  });
+
+  // What is typed belongs to whoever typed it.
+  let viewerId = $derived(viewer?.id ?? null);
+  $effect(() => {
+    void viewerId;
+    clearDrafts();
+  });
+
+  function clearDrafts() {
+    reviewBody = '';
+    reviewVerdict = 'comment';
+    reviewerUsername = '';
+    commentTarget = null;
+    inlineCommentBody = '';
+    suggestingChange = false;
+    suggestedContent = '';
+    suggestionLineCount = 1;
+    dismissTargetId = null;
+    dismissMessage = '';
+    closeEditor();
+  }
+
+  function closeEditor() {
+    editingCommentId = null;
+    editDraft = '';
+    editError = '';
+  }
 
   function startEdit(comment: any) {
     editingCommentId = comment.id;
@@ -217,10 +270,7 @@
   }
 
   function cancelEdit() {
-    if (editBusy) return;
-    editingCommentId = null;
-    editDraft = '';
-    editError = '';
+    if (!editBusy) closeEditor();
   }
 
   async function saveEdit(comment: any) {
@@ -229,6 +279,7 @@
     const route = currentRoute();
     editBusy = true;
     editError = '';
+    commentRequests.begin(route.owner, route.repo, route.number);
     try {
       const updated = await reviews.editComment(route.owner, route.repo, route.number, comment.id, body);
       if (!isCurrentRoute(route)) return;
@@ -240,7 +291,10 @@
     } catch (e: any) {
       if (isCurrentRoute(route)) editError = e?.message || t('comments.edit_failed');
     } finally {
-      if (isCurrentRoute(route)) editBusy = false;
+      if (isCurrentRoute(route)) {
+        editBusy = false;
+        readCommentsAgainIfOwed(route);
+      }
     }
   }
 
@@ -261,6 +315,7 @@
     const route = currentRoute();
     commentDeleteBusy = true;
     commentDeleteError = '';
+    commentRequests.begin(route.owner, route.repo, route.number);
     try {
       await reviews.deleteComment(route.owner, route.repo, route.number, comment.id);
       if (!isCurrentRoute(route)) return;
@@ -272,7 +327,10 @@
       // 409: others replied to it — the server says so, and the dialog shows it.
       if (isCurrentRoute(route)) commentDeleteError = e?.message || t('comments.delete_failed');
     } finally {
-      if (isCurrentRoute(route)) commentDeleteBusy = false;
+      if (isCurrentRoute(route)) {
+        commentDeleteBusy = false;
+        readCommentsAgainIfOwed(route);
+      }
     }
   }
 
@@ -283,7 +341,7 @@
   }
 
   async function confirmDeletePr() {
-    if (prDeleteBusy) return;
+    if (prDeleteBusy || loading) return;
     const route = currentRoute();
     prDeleteBusy = true;
     prDeleteError = '';
@@ -320,6 +378,11 @@
     );
   }
 
+  /** A mutation that stands on what the page shows, so not while that is being read again. */
+  async function runOnWhatIsShown(...mutation: Parameters<typeof runMutation>) {
+    if (!loading) await runMutation(...mutation);
+  }
+
   async function runMutation(
     work: (route: PullRoute) => Promise<void>,
     setOperationBusy?: (busy: boolean) => void,
@@ -327,10 +390,12 @@
     if (mutationBusy) return;
     const route = currentRoute();
     pullRequests.begin(route.owner, route.repo, route.number);
+    focus.take(() => reviewField);
     mutationBusy = true;
     setOperationBusy?.(true);
     error = '';
     headMoved = false;
+    readFailed = false;
     try {
       await work(route);
     } catch (e: any) {
@@ -342,12 +407,55 @@
       if (isCurrentRoute(route)) {
         setOperationBusy?.(false);
         mutationBusy = false;
+        readAgainIfOwed(route);
+        void focus.giveBack();
       }
     }
   }
 
-  function reloadPR() {
-    void loadPR(owner, repo, number, routeGeneration);
+  /** A read that is under way may have been answered before the change that was just made. */
+  function readAgainIfOwed(route: PullRoute) {
+    if (loading) void loadPR(route.owner, route.repo, route.number, route.generation);
+  }
+
+  /** The same after a change to a comment, which may have overtaken a read of the comments alone. */
+  function readCommentsAgainIfOwed(route: PullRoute) {
+    // A failure leaves the comments that are shown.
+    if (!loading && readingComments) void reloadComments(route).catch(() => {});
+    readAgainIfOwed(route);
+  }
+
+  async function reloadComments(route: PullRoute) {
+    const claim = commentRequests.begin(route.owner, route.repo, route.number);
+    const isNewest = () => commentRequests.owns(claim, owner, repo, number) && isCurrentRoute(route);
+    readingComments = true;
+    try {
+      const list = await reviews.comments(route.owner, route.repo, route.number);
+      if (isNewest()) reviewComments = list;
+    } finally {
+      if (isNewest()) readingComments = false;
+    }
+  }
+
+  async function reloadPR() {
+    if (!(await loadPR(owner, repo, number, routeGeneration))) return;
+    error = '';
+    headMoved = false;
+  }
+
+  /** What is on the screen is not there for the reader any more. What they typed is kept. */
+  function forgetPR() {
+    pr = null;
+    diffData = null;
+    reviewList = [];
+    reviewComments = [];
+    timeline = [];
+    requestedReviewers = [];
+    mergeQueue = [];
+    unavailableSections = [];
+    headMoved = false;
+    pendingCommentDelete = null;
+    prDeleteOpen = false;
   }
 
   async function loadPR(
@@ -355,19 +463,25 @@
     expectedRepo = repo,
     expectedNumber = number,
     expectedRoute = routeGeneration,
-  ) {
+  ): Promise<boolean> {
     const route = {
       owner: expectedOwner,
       repo: expectedRepo,
       number: expectedNumber,
       generation: expectedRoute,
     };
-    if (!isCurrentRoute(route)) return;
+    if (!isCurrentRoute(route)) return false;
     const claim = pullRequests.begin(expectedOwner, expectedRepo, expectedNumber);
+    const commentClaim = commentRequests.begin(expectedOwner, expectedRepo, expectedNumber);
+    readingComments = true;
+    focus.take();
+    loading = true;
     try {
-      loading = true;
-      error = '';
-      headMoved = false;
+      if (viewerIsUnknown) {
+        await confirmUser();
+        if (!pullRequests.owns(claim, owner, repo, number) || !isCurrentRoute(route)) return false;
+        viewerIsUnknown = false;
+      }
       const [prData, diffResult, reviewResult, commentsResult, timelineResult, reviewersResult, queueResult] = await Promise.all([
         pulls.get(expectedOwner, expectedRepo, expectedNumber),
         optionalSection(pulls.diff(expectedOwner, expectedRepo, expectedNumber), 'the diff of this pull request'),
@@ -376,36 +490,53 @@
         optionalSection(reviews.timeline(expectedOwner, expectedRepo, expectedNumber), 'the timeline of this pull request'),
         optionalSection(reviews.requestedReviewers(expectedOwner, expectedRepo, expectedNumber), 'the requested reviewers of this pull request'),
         optionalSection(pulls.mergeQueue(expectedOwner, expectedRepo), 'the merge queue of this repository'),
+        // The first answer is the one the page has asked for by itself.
+        linkIsDue ? undefined : permission.refresh(),
       ]);
-      if (!pullRequests.owns(claim, owner, repo, number) || !isCurrentRoute(route)) return;
+      if (!pullRequests.owns(claim, owner, repo, number) || !isCurrentRoute(route)) return false;
       const missing: string[] = [];
       pr = prData;
+      reads += 1;
+      // A list that could not be read again stays as it was, and is named as one
+      // that is missing. The diff does not: it is what an approval stands on.
       diffData = sectionOr(diffResult, 'diff', null, missing);
-      reviewList = sectionOr(reviewResult, 'reviews', [], missing) || [];
-      reviewComments = sectionOr(commentsResult, 'comments', [], missing) || [];
-      timeline = sectionOr(timelineResult, 'timeline', [], missing) || [];
+      reviewList = sectionOr(reviewResult, 'reviews', reviewList, missing) || [];
+      const commentsRead = sectionOr(commentsResult, 'comments', reviewComments, missing) || [];
+      if (commentRequests.owns(commentClaim, owner, repo, number)) reviewComments = commentsRead;
+      timeline = sectionOr(timelineResult, 'timeline', timeline, missing) || [];
       selectedSuggestionIds = selectedSuggestionIds.filter((id) =>
         reviewComments.some((comment) => comment.id === id && !comment.suggestion_applied_at && comment.commit_named && comment.commit_id === prData.head_sha)
       );
-      requestedReviewers = sectionOr(reviewersResult, 'reviewers', [], missing) || [];
-      mergeQueue = sectionOr(queueResult, 'merge_queue', [], missing) || [];
+      requestedReviewers = sectionOr(reviewersResult, 'reviewers', requestedReviewers, missing) || [];
+      mergeQueue = sectionOr(queueResult, 'merge_queue', mergeQueue, missing) || [];
       unavailableSections = missing;
+      readFailed = false;
+      return true;
     } catch (e: any) {
+      if (isSignedOut(e)) viewerIsUnknown = true;
       if (pullRequests.owns(claim, owner, repo, number) && isCurrentRoute(route)) {
+        // Only the pull request itself can fail here, the rest is optional.
+        if (isGone(e)) forgetPR();
         error = e.message;
+        readFailed = true;
       }
+      return false;
     } finally {
       if (pullRequests.owns(claim, owner, repo, number) && isCurrentRoute(route)) {
         loading = false;
+        if (commentRequests.owns(commentClaim, owner, repo, number)) readingComments = false;
+        void focus.giveBack();
         // A review comment's `html_url` ends in `#review-comment-<id>`.
-        void revealHash();
+        if (pr && linkIsDue) {
+          linkIsDue = false;
+          void revealHash();
+        }
       }
     }
   }
 
-  async function toggleDraft() {
-    const nextDraft = !pr.is_draft;
-    await runMutation(
+  async function setDraft(nextDraft: boolean) {
+    await runOnWhatIsShown(
       async (route) => {
         const next = await pulls.update(route.owner, route.repo, route.number, { draft: nextDraft });
         if (isCurrentRoute(route)) pr = next;
@@ -419,7 +550,7 @@
     // has not seen.
     const reviewedHead = seenHead;
     if (!reviewedHead) return;
-    await runMutation(
+    await runOnWhatIsShown(
       async (route) => {
         await pulls.approveCi(route.owner, route.repo, route.number, reviewedHead);
         if (!isCurrentRoute(route)) return;
@@ -460,12 +591,11 @@
   }
 
   async function setThreadResolved(comment: any, resolved: boolean) {
-    await runMutation(
+    await runOnWhatIsShown(
       async (route) => {
         await reviews.setThreadResolved(route.owner, route.repo, route.number, comment.id, resolved);
         if (!isCurrentRoute(route)) return;
-        const nextComments = await reviews.comments(route.owner, route.repo, route.number);
-        if (isCurrentRoute(route)) reviewComments = nextComments;
+        await reloadComments(route);
       },
       (busy) => resolvingCommentId = busy ? comment.id : null,
     );
@@ -521,9 +651,8 @@
           suggestion: isSuggestion ? suggestion : undefined,
         });
         if (!isCurrentRoute(route)) return;
-        const nextComments = await reviews.comments(route.owner, route.repo, route.number);
+        await reloadComments(route);
         if (!isCurrentRoute(route)) return;
-        reviewComments = nextComments;
         commentTarget = null;
         inlineCommentBody = '';
         suggestingChange = false;
@@ -535,7 +664,7 @@
   }
 
   async function applySuggestion(comment: any) {
-    await runMutation(
+    await runOnWhatIsShown(
       async (route) => {
         await reviews.applySuggestion(route.owner, route.repo, route.number, comment.id);
         if (isCurrentRoute(route)) {
@@ -555,7 +684,7 @@
   async function applySelectedSuggestions() {
     if (selectedSuggestionIds.length === 0) return;
     const suggestionIds = [...selectedSuggestionIds];
-    await runMutation(
+    await runOnWhatIsShown(
       async (route) => {
         await reviews.applySuggestions(route.owner, route.repo, route.number, suggestionIds);
         if (!isCurrentRoute(route)) return;
@@ -572,7 +701,7 @@
     const branch = pr?.head_branch ?? '';
     const head = seenHead;
     if (!head) return;
-    await runMutation(
+    await runOnWhatIsShown(
       async (route) => {
         const outcome = await pulls.merge(route.owner, route.repo, route.number, strategy, head, {
           deleteHeadBranch: deleteBranch,
@@ -597,7 +726,7 @@
    * that it took place, so the pull request is read again either way.
    */
   async function settleMerge(state: 'open' | 'closed') {
-    await runMutation(
+    await runOnWhatIsShown(
       async (route) => {
         let refusal: unknown = null;
         try {
@@ -618,7 +747,7 @@
     const strategy = mergeStrategy;
     const head = seenHead;
     if (!head) return;
-    await runMutation(
+    await runOnWhatIsShown(
       async (route) => {
         const outcome = await pulls.enableAutoMerge(route.owner, route.repo, route.number, strategy, head);
         if (!isCurrentRoute(route)) return;
@@ -630,7 +759,7 @@
   }
 
   async function disableAutoMerge() {
-    await runMutation(
+    await runOnWhatIsShown(
       async (route) => {
         const next = await pulls.disableAutoMerge(route.owner, route.repo, route.number);
         if (!isCurrentRoute(route)) return;
@@ -645,7 +774,7 @@
     const strategy = mergeStrategy;
     const head = seenHead;
     if (!head) return;
-    await runMutation(
+    await runOnWhatIsShown(
       async (route) => {
         await pulls.enqueueMerge(route.owner, route.repo, route.number, strategy, head);
         if (isCurrentRoute(route)) {
@@ -657,7 +786,7 @@
   }
 
   async function cancelQueuedMerge() {
-    await runMutation(
+    await runOnWhatIsShown(
       async (route) => {
         await pulls.cancelQueuedMerge(route.owner, route.repo, route.number);
         if (isCurrentRoute(route)) {
@@ -688,7 +817,7 @@
    */
   async function dismissReview(reviewId: number) {
     const message = dismissMessage.trim();
-    await runMutation(
+    await runOnWhatIsShown(
       async (route) => {
         await reviews.dismiss(route.owner, route.repo, route.number, reviewId, message);
         if (!isCurrentRoute(route)) return;
@@ -704,6 +833,7 @@
     const verdict = reviewVerdict;
     const head = seenHead;
     if (verdict === 'approve' && !head) return;
+    if (verdict !== 'comment' && loading) return;
     await runMutation(async (route) => {
       await reviews.submit(route.owner, route.repo, route.number, body, verdict, head);
       if (!isCurrentRoute(route)) return;
@@ -722,6 +852,8 @@
   }
 </script>
 
+<svelte:window onhashchange={() => void revealHash()} />
+
 <svelte:head>
   <title>{t('pulls.page_title', { number })} · {owner}/{repo} · Plombir Git</title>
 </svelte:head>
@@ -730,17 +862,17 @@
   <RepoHeader {owner} {repo} activeTab="pulls" starsCount={0} />
 
   {#if error}
-    <ErrorBanner class={headMoved ? 'head-moved' : ''}>
+    <ErrorBanner class={headMoved ? 'head-moved' : ''} pinned>
       {error}
       {#if headMoved}
         <button class="btn btn-sm btn-outline" onclick={reloadPR} disabled={loading}>{t('pulls.head_moved_reload')}</button>
+      {:else if readFailed}
+        <button class="btn btn-sm btn-outline" onclick={reloadPR} disabled={loading}>{t('common.retry')}</button>
       {/if}
     </ErrorBanner>
   {/if}
 
-  {#if loading}
-    <p class="text-secondary">{t('common.loading')}</p>
-  {:else if pr}
+  {#if pr}
     <div class="pr-detail">
       <!--
         The parts of the page that did not answer, named. Without this the only
@@ -772,7 +904,7 @@
             <span class="branch-label">{pr.base_branch}</span>
           </span>
           {#if pr.state === 'open' && permission.canWrite}
-            <button class="btn-link" onclick={toggleDraft} disabled={mutationBusy || updatingDraft}>
+            <button class="btn-link" onclick={() => setDraft(!pr.is_draft)} disabled={mutationBusy || loading || updatingDraft}>
               {pr.is_draft ? t('pulls.mark_ready') : t('pulls.convert_draft')}
             </button>
           {/if}
@@ -806,7 +938,7 @@
       <!-- Conversation tab -->
       {#if activeTab === 'conversation'}
         <div class="conversation">
-          <ThreadSubscription {owner} {repo} kind="pulls" {number} />
+          <ThreadSubscription {owner} {repo} kind="pulls" {number} {reads} />
           <section class="reviewers-box">
             <h3>{t('pulls.reviewers.title')}</h3>
             {#if requestedReviewers.length === 0}
@@ -818,6 +950,7 @@
                     @{reviewer.username}
                     {#if permission.canWrite}
                       <button
+                        class="remove-reviewer"
                         aria-label={t('pulls.reviewers.remove', { username: reviewer.username })}
                         disabled={mutationBusy || managingReviewer}
                         onclick={() => removeReviewer(reviewer.username)}
@@ -851,7 +984,7 @@
                 <span>{ciHoldText.explanation}</span>
               </div>
               {#if permission.canWrite}
-                <button class="btn-secondary ci-approve" onclick={approveForkCi} disabled={mutationBusy || approvingCi || !seenHead}>
+                <button class="btn-secondary ci-approve" onclick={approveForkCi} disabled={mutationBusy || loading || approvingCi || !seenHead}>
                   {approvingCi ? t('pulls.fork_ci.approving') : t('pulls.fork_ci.approve')}
                 </button>
               {/if}
@@ -859,7 +992,7 @@
           {:else if hasApprovableForkHead && permission.canWrite}
             <div class="ci-reapproval">
               <p>{t('pulls.fork_ci.reapprove_explanation')}</p>
-              <button type="button" class="btn btn-outline ci-reapprove" onclick={approveForkCi} disabled={mutationBusy || approvingCi || !seenHead}>
+              <button type="button" class="btn btn-outline ci-reapprove" onclick={approveForkCi} disabled={mutationBusy || loading || approvingCi || !seenHead}>
                 {approvingCi ? t('pulls.fork_ci.approving') : t('pulls.fork_ci.reapprove')}
               </button>
             </div>
@@ -878,7 +1011,7 @@
             </div>
           {/if}
 
-          {#if pr.head_sha}<CommitStatuses {owner} {repo} sha={pr.head_sha} />{/if}
+          {#if pr.head_sha}<CommitStatuses {owner} {repo} sha={pr.head_sha} {reads} />{/if}
 
           <!-- Merge box -->
           {#if pr.state === 'merging'}
@@ -887,10 +1020,10 @@
               <p>{pr.merge_undecided ? t('pulls.unfinished.undecided') : t('pulls.unfinished.under_way')}</p>
               {#if pr.merge_undecided && permission.canWrite}
                 <div class="merge-row">
-                  <button type="button" class="btn-secondary merge-close" onclick={() => settleMerge('closed')} disabled={mutationBusy || settlingMerge}>
+                  <button type="button" class="btn-secondary merge-close" onclick={() => settleMerge('closed')} disabled={mutationBusy || loading || settlingMerge}>
                     {t('pulls.unfinished.close')}
                   </button>
-                  <button type="button" class="btn-secondary merge-reopen" onclick={() => settleMerge('open')} disabled={mutationBusy || settlingMerge}>
+                  <button type="button" class="btn-secondary merge-reopen" onclick={() => settleMerge('open')} disabled={mutationBusy || loading || settlingMerge}>
                     {t('pulls.unfinished.reopen')}
                   </button>
                 </div>
@@ -908,7 +1041,7 @@
                     <span>{t('pulls.merge.queue_waiting', { strategy: queuedEntry.strategy })}</span>
                   </div>
                   {#if permission.canWrite}
-                    <button class="btn-secondary" onclick={cancelQueuedMerge} disabled={mutationBusy || managingMergeQueue || queuedEntry.status === 'running'}>
+                    <button class="btn-secondary" onclick={cancelQueuedMerge} disabled={mutationBusy || loading || managingMergeQueue || queuedEntry.status === 'running'}>
                       {t('pulls.merge.leave_queue')}
                     </button>
                   {/if}
@@ -921,7 +1054,7 @@
                     {#if autoMergeReason}<small>{autoMergeReason}</small>{/if}
                   </div>
                   {#if permission.canWrite}
-                    <button class="btn-secondary" onclick={disableAutoMerge} disabled={mutationBusy || managingAutoMerge}>
+                    <button class="btn-secondary" onclick={disableAutoMerge} disabled={mutationBusy || loading || managingAutoMerge}>
                       {t('pulls.merge.disable_auto')}
                     </button>
                   {/if}
@@ -933,13 +1066,13 @@
                     <option value="squash">{t('pulls.merge.strategy.squash')}</option>
                     <option value="rebase">{t('pulls.merge.strategy.rebase')}</option>
                   </select>
-                  <button class="btn-merge" onclick={handleMerge} disabled={mutationBusy || merging || !seenHead}>
+                  <button class="btn-merge" onclick={handleMerge} disabled={mutationBusy || loading || merging || !seenHead}>
                     {merging ? t('pulls.merge.merging') : t('pulls.merge.button')}
                   </button>
-                  <button class="btn-secondary" onclick={enableAutoMerge} disabled={mutationBusy || managingAutoMerge || !seenHead}>
+                  <button class="btn-secondary" onclick={enableAutoMerge} disabled={mutationBusy || loading || managingAutoMerge || !seenHead}>
                     {managingAutoMerge ? t('pulls.merge.enabling_auto') : t('pulls.merge.enable_auto')}
                   </button>
-                  <button class="btn-secondary" onclick={enqueueMerge} disabled={mutationBusy || managingMergeQueue || !seenHead}>
+                  <button class="btn-secondary" onclick={enqueueMerge} disabled={mutationBusy || loading || managingMergeQueue || !seenHead}>
                     {managingMergeQueue ? t('pulls.merge.joining_queue') : t('pulls.merge.join_queue')}
                   </button>
                 </div>
@@ -993,7 +1126,7 @@
                           <input bind:value={dismissMessage} placeholder={t('pulls.review.dismiss_placeholder')} disabled={mutationBusy} />
                           <button
                             class="btn-secondary"
-                            disabled={mutationBusy || dismissingReviewId === verdict.id || !dismissMessage.trim()}
+                            disabled={mutationBusy || loading || dismissingReviewId === verdict.id || !dismissMessage.trim()}
                             onclick={() => dismissReview(verdict.id)}
                           >
                             {dismissingReviewId === verdict.id ? t('pulls.review.dismissing') : t('pulls.review.dismiss_confirm')}
@@ -1017,7 +1150,7 @@
               <span>{t('pulls.suggestion.batch_selected', { count: selectedSuggestionIds.length })}</span>
               <button
                 class="btn-primary"
-                disabled={mutationBusy || applyingSuggestions || selectedSuggestionIds.length === 0}
+                disabled={mutationBusy || loading || applyingSuggestions || selectedSuggestionIds.length === 0}
                 onclick={applySelectedSuggestions}
               >
                 {applyingSuggestions ? t('pulls.suggestion.applying_selected') : t('pulls.suggestion.apply_selected')}
@@ -1059,7 +1192,7 @@
                       {:else if !comment.commit_named}
                         <small>{t('pulls.suggestion.make_again')}</small>
                       {:else if permission.canWrite}
-                        <button class="btn-secondary" disabled={mutationBusy || applyingSuggestionId === comment.id} onclick={() => applySuggestion(comment)}>
+                        <button class="btn-secondary" disabled={mutationBusy || loading || applyingSuggestionId === comment.id} onclick={() => applySuggestion(comment)}>
                           {t('pulls.suggestion.apply')}
                         </button>
                       {/if}
@@ -1073,7 +1206,7 @@
                     <footer>
                       <button
                         class="btn-secondary"
-                        disabled={mutationBusy || resolvingCommentId === comment.id}
+                        disabled={mutationBusy || loading || resolvingCommentId === comment.id}
                         onclick={() => setThreadResolved(comment, !comment.resolved_at)}
                       >
                         {comment.resolved_at ? t('pulls.threads.reopen') : t('pulls.threads.resolve')}
@@ -1115,7 +1248,7 @@
                     <div class="diff-line" class:addition={line.kind === 'addition'} class:deletion={line.kind === 'deletion'} class:meta={line.kind === 'meta'}>
                       <span class="comment-gutter">
                         {#if target && signedIn}
-                          <button title={t('pulls.diff.add_comment')} aria-label={t('pulls.diff.add_comment')} onclick={() => startInlineComment(target, line.content)} disabled={mutationBusy}>+</button>
+                          <button class="add-line-comment" title={t('pulls.diff.add_comment')} aria-label={t('pulls.diff.add_comment_on', { line: target.line, file: target.path })} onclick={() => startInlineComment(target, line.content)} disabled={mutationBusy}>+</button>
                         {/if}
                       </span>
                       <span class="line-number">{line.old_line ?? ''}</span>
@@ -1138,7 +1271,7 @@
                             {:else if !comment.commit_named}
                               <small>{t('pulls.suggestion.make_again')}</small>
                             {:else if permission.canWrite}
-                              <button class="btn-secondary" disabled={mutationBusy || applyingSuggestionId === comment.id} onclick={() => applySuggestion(comment)}>
+                              <button class="btn-secondary" disabled={mutationBusy || loading || applyingSuggestionId === comment.id} onclick={() => applySuggestion(comment)}>
                                 {t('pulls.suggestion.apply')}
                               </button>
                             {/if}
@@ -1148,7 +1281,7 @@
                           <div class="inline-reply" data-inline-comment={reply.id}>{@render commentAuthor(reply)}<div class="markdown-body">{@html renderMarkdown(reply.body)}</div>{#if isEdited(reply)}<span class="edited-marker">{t('comments.edited')}</span>{/if}</div>
                         {/each}
                         {#if permission.canWrite}
-                          <button class="btn-link" disabled={mutationBusy || resolvingCommentId === comment.id} onclick={() => setThreadResolved(comment, !comment.resolved_at)}>
+                          <button class="btn-link" disabled={mutationBusy || loading || resolvingCommentId === comment.id} onclick={() => setThreadResolved(comment, !comment.resolved_at)}>
                             {comment.resolved_at ? t('pulls.threads.reopen') : t('pulls.threads.resolve')}
                           </button>
                         {/if}
@@ -1209,8 +1342,8 @@
           {#if reviewVerdict === 'approve' && !seenHead}
             {@render changesNotLoaded()}
           {/if}
-          <textarea bind:value={reviewBody} rows="4" placeholder={t('pulls.review.placeholder')} disabled={mutationBusy}></textarea>
-          <button class="btn-primary" onclick={handleSubmitReview} disabled={mutationBusy || !reviewBody.trim() || (reviewVerdict === 'approve' && !seenHead)}>
+          <textarea bind:this={reviewField} bind:value={reviewBody} rows="4" placeholder={t('pulls.review.placeholder')} disabled={mutationBusy}></textarea>
+          <button class="btn-primary" onclick={handleSubmitReview} disabled={mutationBusy || !reviewBody.trim() || (reviewVerdict !== 'comment' && loading) || (reviewVerdict === 'approve' && !seenHead)}>
             {t('pulls.review.submit')}
           </button>
         </div>
@@ -1226,6 +1359,8 @@
         </section>
       {/if}
     </div>
+  {:else if loading}
+    <p class="text-secondary">{t('common.loading')}</p>
   {/if}
 </div>
 
@@ -1244,7 +1379,7 @@
 
 {#snippet reviewComment(comment: any, isReply: boolean)}
   <div class="thread-comment" class:reply={isReply} id="review-comment-{comment.id}" data-review-comment={comment.id}>
-    {#if editingCommentId === comment.id}
+    {#if editedCommentId === comment.id}
       <textarea class="comment-edit-input" bind:value={editDraft} rows="3" disabled={editBusy} aria-label={t('comments.edit_label')}></textarea>
       {#if editError}
         <ErrorBanner class="comment-edit-error" message={editError} />
@@ -1295,7 +1430,7 @@
       <ErrorBanner class="pr-delete-error" message={prDeleteError} />
     {/if}
     <div class="comment-edit-actions">
-      <button class="btn-danger confirm-delete-pr" onclick={confirmDeletePr} disabled={prDeleteBusy}>
+      <button class="btn-danger confirm-delete-pr" onclick={confirmDeletePr} disabled={prDeleteBusy || loading}>
         {prDeleteBusy ? t('common.deleting') : t('pulls.delete.button')}
       </button>
       <button class="btn-secondary" onclick={closeDeletePr} disabled={prDeleteBusy} data-autofocus>{t('common.cancel')}</button>
@@ -1351,6 +1486,7 @@
   .state-badge.merged { background: var(--purple-bg); color: var(--purple-text); }
   .draft-badge { padding: 2px 8px; border: 1px solid var(--border); border-radius: 12px; color: var(--text-secondary); font-size: 12px; font-weight: 600; }
   .btn-link { padding: 0; border: none; background: none; color: var(--accent); cursor: pointer; }
+  .btn-link:disabled, .btn-danger:disabled, .add-line-comment:disabled, .remove-reviewer:disabled { opacity: 0.5; cursor: not-allowed; }
 
   .branch-pair {
     display: flex;
@@ -1497,10 +1633,10 @@
   .diff-line > code { padding: 0 10px; white-space: pre; border-left: 1px solid var(--border); }
   .line-number { padding: 0 6px; color: var(--text-secondary); text-align: right; user-select: none; border-left: 1px solid var(--border); }
   .comment-gutter { display: flex; align-items: center; justify-content: center; }
-  .comment-gutter button { width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: transparent; cursor: pointer; }
+  .comment-gutter button { --focus-offset: 0px; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: transparent; cursor: pointer; }
   /* Nothing hovers on a touch screen, and the keyboard brings focus alone. */
   @media (hover: none) {
-    .comment-gutter button { color: var(--accent); }
+    .comment-gutter button { width: 24px; height: 24px; color: var(--accent); }
   }
   .diff-line:hover .comment-gutter button,
   .comment-gutter button:focus-visible { color: var(--on-fill); background: var(--fill-accent-hover); }

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import RepositoryPage from '../../routes/[owner]/[repo]/+page.svelte';
 import CommitPage from '../../routes/[owner]/[repo]/commits/[sha]/+page.svelte';
@@ -343,6 +343,27 @@ describe('repository read and create state ownership', () => {
 		await settle();
 		expect(rendered.container.textContent).toContain('current-tag');
 		expect(rendered.container.textContent).not.toContain('stale-tag');
+	});
+
+	it('asks nothing of the page that a created release leaves', async () => {
+		const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		repos.branches.mockResolvedValue([{ name: 'main' }]);
+		repos.tags.mockResolvedValue([]);
+		releases.create.mockResolvedValue({});
+		setTestPage('/alice/demo/releases/new', { owner: 'alice', repo: 'demo' });
+		rendered = await renderComponent(NewReleasePage);
+		await input(element(rendered.container, '#tag-name'), 'v1');
+		await input(element(rendered.container, '#release-title'), 'One');
+		navigation.goto.mockImplementationOnce(async () => {
+			await rendered?.destroy();
+			rendered = undefined;
+			setTestPage('/alice/demo/releases', { owner: 'alice', repo: 'demo' });
+		});
+		await submit(element(rendered.container, 'form.release-form'));
+		await settle();
+		expect(rendered).toBeUndefined();
+		expect(warned.mock.calls.flat().join(' ')).not.toContain('derived_inert');
+		warned.mockRestore();
 	});
 
 	it('does not navigate or release current busy state from an old release create', async () => {

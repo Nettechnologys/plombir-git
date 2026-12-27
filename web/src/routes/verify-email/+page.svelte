@@ -74,7 +74,7 @@
 
 <style>
   .login-card {
-    width: 360px;
+    width: min(360px, 100%);
     background: var(--bg-secondary);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);

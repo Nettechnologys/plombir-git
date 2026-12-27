@@ -762,7 +762,7 @@
       "history": "History",
       "outline": "Outline"
     },
-    "lines_count": "{count} lines",
+    "lines_count": "Lines: {count}",
     "file_size": {
       "b": "B",
       "kb": "KB",
@@ -1090,15 +1090,23 @@
       "thread_resolved": "resolved a review thread",
       "reviewer_requested": "requested a review from {reviewer}",
       "auto_merge_enabled": "enabled auto-merge with {strategy}",
+      "merge_group_created": "built the commit of the merge queue and started its checks",
       "merge_queue_enqueued": "added this pull request to the merge queue with {strategy}",
       "merge_queue_merged": "merged this pull request from the merge queue",
       "merge_queue_failed": "marked the merge queue entry as failed",
       "merge_queue_canceled": "canceled the merge queue entry",
       "pull_request_merged": "merged this pull request",
-      "pull_request_closed": "closed this pull request"
+      "pull_request_closed": "closed this pull request",
+      "pull_request_reopened": "reopened this pull request",
+      "pull_request_converted_to_draft": "converted this pull request to a draft",
+      "pull_request_marked_ready": "marked this pull request as ready for review",
+      "reviewer_removed": "withdrew the review request for {reviewer}",
+      "auto_merge_disabled": "disabled auto-merge",
+      "thread_reopened": "reopened a review thread"
     },
     "diff": {
       "add_comment": "Add a comment on this line",
+      "add_comment_on": "Add a comment on line {line} of {file}",
       "comment_placeholder": "Leave an inline comment...",
       "submit_comment": "Submit comment",
       "unavailable": "The diff for this pull request could not be loaded."

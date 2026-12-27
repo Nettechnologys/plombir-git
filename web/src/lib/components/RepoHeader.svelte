@@ -821,7 +821,7 @@
     flex: 1;
     padding: 5px 8px;
     font-size: 12px;
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
     line-height: 20px;
     border: 1px solid var(--control-border);
     border-right: none;

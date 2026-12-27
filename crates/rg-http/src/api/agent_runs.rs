@@ -390,7 +390,10 @@ async fn cancel_as(
     ok: impl FnOnce() -> axum::response::Response,
 ) -> axum::response::Response {
     match rg_core::agent::run::cancel(&state.db_pools(), run_id, actor_id, repo_admin).await {
-        Ok(rg_core::agent::run::CancelOutcome::Cancelled) => ok(),
+        Ok(rg_core::agent::run::CancelOutcome::Cancelled) => {
+            crate::live_job_log::forget_ended(state).await;
+            ok()
+        }
         Ok(rg_core::agent::run::CancelOutcome::AlreadyEnded) => {
             AppError::conflict("the agent run has already ended").into_response()
         }

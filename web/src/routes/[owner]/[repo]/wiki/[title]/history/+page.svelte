@@ -229,7 +229,7 @@
   }
   .rev-id {
     color: var(--text-secondary);
-    font-family: monospace;
+    font-family: var(--font-mono);
     width: 3rem;
   }
   .rev-msg { max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

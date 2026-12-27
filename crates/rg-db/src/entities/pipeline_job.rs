@@ -51,6 +51,9 @@ pub struct Model {
     pub log_kept_bytes: i64,
     /// How many times the job was handed out to be run, this time included.
     pub attempt: i64,
+    /// The number of the piece this attempt's live log goes on with, from 0, or
+    /// `pipeline_ops::LIVE_LOG_IS_OVER`.
+    pub live_log_next: i64,
     pub started_at: Option<DateTime>,
     pub finished_at: Option<DateTime>,
     pub updated_at: Option<DateTime>,

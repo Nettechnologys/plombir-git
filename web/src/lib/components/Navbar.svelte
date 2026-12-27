@@ -16,6 +16,23 @@
     menuOpen = false;
   });
 
+  // It stays at the top of the window, over what is there: the page keeps that much
+  // free above what it scrolls to (`app.css`). The height depends on the rows.
+  let bar = $state<HTMLElement>();
+  $effect(() => {
+    if (!bar) return;
+    const nav = bar;
+    const { style } = document.documentElement;
+    const tell = () => style.setProperty('--nav-height', `${nav.offsetHeight}px`);
+    tell();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(tell);
+    observer?.observe(nav);
+    return () => {
+      observer?.disconnect();
+      style.removeProperty('--nav-height');
+    };
+  });
+
   const t = createT();
 
   // The unread badge follows whoever is signed in, and stops with them.
@@ -73,7 +90,7 @@
   }
 </script>
 
-<nav class="navbar" class:menu-open={menuOpen}>
+<nav class="navbar" class:menu-open={menuOpen} bind:this={bar}>
   <div class="navbar-inner">
     <div class="navbar-left">
       <a href="/" class="logo" aria-label={t('nav.home_label')}>

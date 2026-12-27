@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
@@ -26,13 +27,15 @@
     type Milestone,
     type RepoPermission,
   } from '#lib/api/client.svelte';
+  import { isGone, isSignedOut } from '#lib/api/error';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
-  import { getUser } from '#lib/stores/auth.svelte';
+  import { confirmUser, getUser } from '#lib/stores/auth.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { canModifyComment, isEdited } from '#lib/commentState';
   import { canWriteRepo, isRepoAdmin } from '#lib/repoPermission';
   import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
   import { renderMarkdown as renderMarkdownSafe } from '#lib/utils/markdown';
+  import { focusHold } from '#lib/focusHold';
   import { revealHash } from '#lib/htmlUrlTargets';
 
   const t = createT();
@@ -46,17 +49,35 @@
   let assigneeOptions = $state<Array<{ id: number; label: string }>>([]);
   /** The collaborators that are bots, which may be agents (ADR-0001 D7). */
   let botIds = $state<Set<number>>(new Set());
+  // Until a read has answered. What was read before stays on the screen, and an
+  // action that takes the place of the read leaves this set: it is still owed.
   let loading = $state(true);
+  let reads = $state(0);
+  // The comment of the address is gone to once, not after every read.
+  let linkIsDue = false;
   let mutationBusy = $state(false);
   let error = $state('');
+  let readFailed = $state(false);
   let newComment = $state('');
+  let commentField = $state<HTMLTextAreaElement>();
   let linkForm = $state<IssueLinksFormState>({ assigneeId: '', milestoneId: '' });
   let warnUntrustedAuthor = $derived(
     issue !== null &&
       agentReadsUntrustedAuthor(linkForm, issue.assignee_id, botIds, issue.author_can_write),
   );
   const issueRequests = new LatestRepositoryResourceRequestFence<number>();
+  // The comments are also read on their own, so they have an order of their own.
+  // `readingComments` is, like `loading`, true while a read of them is owed.
+  const commentRequests = new LatestRepositoryResourceRequestFence<number>();
+  let readingComments = false;
   let routeGeneration = 0;
+  // Nothing is asked of a page that was left: what it derives is gone.
+  onDestroy(() => {
+    routeGeneration += 1;
+  });
+  // The session has ended: who is signed in is asked before the next read.
+  let viewerIsUnknown = false;
+  const focus = focusHold();
 
   // Comment edit/delete and issue deletion (card_60961272e1ba): offered to a
   // comment's author and to repository administrators — the two the server
@@ -69,6 +90,12 @@
   // (card_270a0a77fd79).
   let canWrite = $derived(canWriteRepo(viewerPermission));
   let editingCommentId = $state<number | null>(null);
+  // The one whose editor is shown.
+  let editedCommentId = $derived(
+    commentList.some((comment) => comment.id === editingCommentId && canModifyComment(comment, viewer, viewerPermission))
+      ? editingCommentId
+      : null,
+  );
   let editDraft = $state('');
   let editBusy = $state(false);
   let editError = $state('');
@@ -107,14 +134,10 @@
     labelColors = new Map();
     assigneeOptions = [];
     botIds = new Set();
-    newComment = '';
-    linkForm = { assigneeId: '', milestoneId: '' };
+    clearDrafts();
     mutationBusy = false;
     viewerPermission = null;
-    editingCommentId = null;
-    editDraft = '';
     editBusy = false;
-    editError = '';
     pendingCommentDelete = null;
     commentDeleteBusy = false;
     commentDeleteError = '';
@@ -126,9 +149,38 @@
     cancellingRunId = null;
     runError = '';
     error = '';
+    readFailed = false;
+    readingComments = false;
     loading = true;
+    linkIsDue = true;
     void loadIssue(expectedOwner, expectedRepo, expectedNumber, routeGeneration);
   });
+
+  // The editor is there as long as the reader may change the comment. While there
+  // is nothing on the screen, that is not known.
+  $effect(() => {
+    if (issue && editingCommentId !== null && editedCommentId === null) closeEditor();
+  });
+
+  // What is typed belongs to whoever typed it.
+  let viewerId = $derived(viewer?.id ?? null);
+  $effect(() => {
+    void viewerId;
+    clearDrafts();
+  });
+
+  function clearDrafts() {
+    newComment = '';
+    const saved = untrack(() => issue);
+    linkForm = { assigneeId: choice(saved?.assignee_id), milestoneId: choice(saved?.milestone_id) };
+    closeEditor();
+  }
+
+  function closeEditor() {
+    editingCommentId = null;
+    editDraft = '';
+    editError = '';
+  }
 
   type IssueRoute = Readonly<{
     owner: string;
@@ -154,9 +206,43 @@
     if (mutationBusy) return null;
     const route = currentRoute();
     issueRequests.begin(route.owner, route.repo, route.number);
+    focus.take(() => commentField);
     mutationBusy = true;
     error = '';
+    readFailed = false;
     return route;
+  }
+
+  function endMutation(route: IssueRoute) {
+    if (!isCurrentRoute(route)) return;
+    mutationBusy = false;
+    readAgainIfOwed(route);
+    void focus.giveBack();
+  }
+
+  /** A read that is under way may have been answered before the change that was just made. */
+  function readAgainIfOwed(route: IssueRoute) {
+    if (loading) void loadIssue(route.owner, route.repo, route.number, route.generation);
+  }
+
+  /** The same after a change to a comment, which may have overtaken a read of the comments alone. */
+  function readCommentsAgainIfOwed(route: IssueRoute) {
+    if (!loading && readingComments) void reloadComments(route);
+    readAgainIfOwed(route);
+  }
+
+  async function reloadIssue() {
+    if (await loadIssue()) error = '';
+  }
+
+  /** What is on the screen is not there for the reader any more. What they typed is kept. */
+  function forgetIssue() {
+    issue = null;
+    commentList = [];
+    viewerPermission = null;
+    runList = [];
+    pendingCommentDelete = null;
+    issueDeleteOpen = false;
   }
 
   // The issue names its labels; their colours are the repository's label
@@ -170,7 +256,7 @@
         labelColors = new Map(list.map((label) => [label.name, label.color]));
       }
     } catch {
-      if (isCurrentRoute(route)) labelColors = new Map();
+      // The colours already shown stay.
     }
   }
 
@@ -200,11 +286,16 @@
   }
 
   async function reloadComments(route: IssueRoute) {
+    const claim = commentRequests.begin(route.owner, route.repo, route.number);
+    const isNewest = () => commentRequests.owns(claim, owner, repo, number) && isCurrentRoute(route);
+    readingComments = true;
     try {
       const list = await issues.comments(route.owner, route.repo, route.number);
-      if (isCurrentRoute(route)) commentList = list || [];
+      if (isNewest()) commentList = list || [];
     } catch {
       // The comments already shown stay; the next load reads them again.
+    } finally {
+      if (isNewest()) readingComments = false;
     }
   }
 
@@ -213,6 +304,8 @@
     const route = currentRoute();
     cancellingRunId = run.id;
     runError = '';
+    error = '';
+    readFailed = false;
     try {
       await agentRuns.cancel(route.owner, route.repo, run.id);
       if (!isCurrentRoute(route)) return;
@@ -227,27 +320,38 @@
     }
   }
 
+  const choice = (id: number | null | undefined) => (id == null ? '' : String(id));
+
   async function loadIssue(
     expectedOwner = owner,
     expectedRepo = repo,
     expectedNumber = number,
     expectedRoute = routeGeneration,
-  ) {
+  ): Promise<boolean> {
     const route = {
       owner: expectedOwner,
       repo: expectedRepo,
       number: expectedNumber,
       generation: expectedRoute,
     };
-    if (!isCurrentRoute(route)) return;
+    if (!isCurrentRoute(route)) return false;
     void loadLabelColors(route);
     void loadAgentRuns(route);
     const claim = issueRequests.begin(expectedOwner, expectedRepo, expectedNumber);
+    const commentClaim = commentRequests.begin(expectedOwner, expectedRepo, expectedNumber);
+    readingComments = true;
+    focus.take();
+    loading = true;
+    let itself: Promise<Issue> | undefined;
     try {
-      loading = true;
-      error = '';
+      if (viewerIsUnknown) {
+        await confirmUser();
+        if (!issueRequests.owns(claim, owner, repo, number) || !isCurrentRoute(route)) return false;
+        viewerIsUnknown = false;
+      }
+      itself = issues.get(expectedOwner, expectedRepo, expectedNumber);
       const [issueData, commentsData, milestoneData, { repoData, collaboratorData }] = await Promise.all([
-        issues.get(expectedOwner, expectedRepo, expectedNumber),
+        itself,
         issues.comments(expectedOwner, expectedRepo, expectedNumber),
         milestones.list(expectedOwner, expectedRepo),
         // Who has access is told to those who can write, and only they have an
@@ -259,14 +363,18 @@
             : [],
         })),
       ]);
-      if (!issueRequests.owns(claim, owner, repo, number) || !isCurrentRoute(route)) return;
+      if (!issueRequests.owns(claim, owner, repo, number) || !isCurrentRoute(route)) return false;
+      const before = issue;
       issue = issueData;
-      commentList = commentsData || [];
+      reads += 1;
+      if (commentRequests.owns(commentClaim, owner, repo, number)) commentList = commentsData || [];
       viewerPermission = repoData?.viewer_permission ?? null;
       milestoneList = milestoneData;
+      const kept = (picked: string, was: number | null | undefined, is: number | null) =>
+        before && picked !== choice(was) ? picked : choice(is);
       linkForm = {
-        assigneeId: issueData.assignee_id === null ? '' : String(issueData.assignee_id),
-        milestoneId: issueData.milestone_id === null ? '' : String(issueData.milestone_id),
+        assigneeId: kept(linkForm.assigneeId, before?.assignee_id, issueData.assignee_id),
+        milestoneId: kept(linkForm.milestoneId, before?.milestone_id, issueData.milestone_id),
       };
 
       // Everyone this issue can be assigned to, by name. The picker used to
@@ -297,15 +405,28 @@
       botIds = new Set(
         collaboratorData.filter((collaborator) => collaborator.is_bot).map((collaborator) => collaborator.user_id),
       );
+      readFailed = false;
+      return true;
     } catch (e: any) {
+      // Whichever request failed first: the answer about the issue decides.
+      const refusal = await Promise.resolve(itself).then(() => null, (reason: unknown) => reason);
+      if (isSignedOut(refusal) || isSignedOut(e)) viewerIsUnknown = true;
       if (issueRequests.owns(claim, owner, repo, number) && isCurrentRoute(route)) {
+        if (isGone(refusal)) forgetIssue();
         error = e.message;
+        readFailed = true;
       }
+      return false;
     } finally {
       if (issueRequests.owns(claim, owner, repo, number) && isCurrentRoute(route)) {
         loading = false;
+        if (commentRequests.owns(commentClaim, owner, repo, number)) readingComments = false;
+        void focus.giveBack();
         // A comment's `html_url` ends in `#comment-<id>`.
-        void revealHash();
+        if (issue && linkIsDue) {
+          linkIsDue = false;
+          void revealHash();
+        }
       }
     }
   }
@@ -323,15 +444,14 @@
     } catch (e: any) {
       if (isCurrentRoute(route)) error = e.message;
     } finally {
-      if (isCurrentRoute(route)) mutationBusy = false;
+      endMutation(route);
     }
   }
 
-  async function toggleState() {
-    if (!issue) return;
+  async function setIssueState(newState: 'open' | 'closed') {
+    if (loading) return;
     const route = beginMutation();
     if (!route) return;
-    const newState = issue.state === 'open' ? 'closed' : 'open';
     try {
       await issues.update(route.owner, route.repo, route.number, { state: newState });
       if (!isCurrentRoute(route)) return;
@@ -339,11 +459,13 @@
     } catch (e: any) {
       if (isCurrentRoute(route)) error = e.message;
     } finally {
-      if (isCurrentRoute(route)) mutationBusy = false;
+      endMutation(route);
     }
   }
 
   async function saveLinks() {
+    // It sends both, also the one the reader has not touched.
+    if (loading) return;
     const route = beginMutation();
     if (!route) return;
     const payload = buildIssueLinksPayload(linkForm);
@@ -351,10 +473,7 @@
       const nextIssue = await issues.update(route.owner, route.repo, route.number, payload);
       if (!isCurrentRoute(route)) return;
       issue = nextIssue;
-      linkForm = {
-        assigneeId: nextIssue.assignee_id === null ? '' : String(nextIssue.assignee_id),
-        milestoneId: nextIssue.milestone_id === null ? '' : String(nextIssue.milestone_id),
-      };
+      linkForm = { assigneeId: choice(nextIssue.assignee_id), milestoneId: choice(nextIssue.milestone_id) };
       // Assigning a bot may have started its run, and the bot has said so (or
       // why not) already: both show without a reload.
       void loadAgentRuns(route);
@@ -362,7 +481,7 @@
     } catch (e: any) {
       if (isCurrentRoute(route)) error = e.message;
     } finally {
-      if (isCurrentRoute(route)) mutationBusy = false;
+      endMutation(route);
     }
   }
 
@@ -373,10 +492,7 @@
   }
 
   function cancelEdit() {
-    if (editBusy) return;
-    editingCommentId = null;
-    editDraft = '';
-    editError = '';
+    if (!editBusy) closeEditor();
   }
 
   async function saveEdit(comment: IssueComment) {
@@ -385,6 +501,7 @@
     const route = currentRoute();
     editBusy = true;
     editError = '';
+    commentRequests.begin(route.owner, route.repo, route.number);
     try {
       const updated = await issues.editComment(route.owner, route.repo, comment.id, body);
       if (!isCurrentRoute(route)) return;
@@ -397,7 +514,10 @@
     } catch (e: any) {
       if (isCurrentRoute(route)) editError = e?.message || t('comments.edit_failed');
     } finally {
-      if (isCurrentRoute(route)) editBusy = false;
+      if (isCurrentRoute(route)) {
+        editBusy = false;
+        readCommentsAgainIfOwed(route);
+      }
     }
   }
 
@@ -418,6 +538,7 @@
     const route = currentRoute();
     commentDeleteBusy = true;
     commentDeleteError = '';
+    commentRequests.begin(route.owner, route.repo, route.number);
     try {
       await issues.deleteComment(route.owner, route.repo, comment.id);
       if (!isCurrentRoute(route)) return;
@@ -427,7 +548,10 @@
     } catch (e: any) {
       if (isCurrentRoute(route)) commentDeleteError = e?.message || t('comments.delete_failed');
     } finally {
-      if (isCurrentRoute(route)) commentDeleteBusy = false;
+      if (isCurrentRoute(route)) {
+        commentDeleteBusy = false;
+        readCommentsAgainIfOwed(route);
+      }
     }
   }
 
@@ -438,7 +562,7 @@
   }
 
   async function confirmDeleteIssue() {
-    if (issueDeleteBusy) return;
+    if (issueDeleteBusy || loading) return;
     const route = currentRoute();
     issueDeleteBusy = true;
     issueDeleteError = '';
@@ -460,6 +584,8 @@
   }
 </script>
 
+<svelte:window onhashchange={() => void revealHash()} />
+
 <svelte:head>
   <title>{issue?.title || `${t('issues.title')} #${number}`} · {owner}/{repo} · Plombir Git</title>
 </svelte:head>
@@ -468,12 +594,15 @@
   <RepoHeader {owner} {repo} activeTab="issues" starsCount={0} />
 
   {#if error}
-    <ErrorBanner message={error} />
+    <ErrorBanner pinned>
+      {error}
+      {#if readFailed}
+        <button type="button" class="btn btn-sm btn-outline" onclick={reloadIssue} disabled={loading}>{t('common.retry')}</button>
+      {/if}
+    </ErrorBanner>
   {/if}
 
-  {#if loading}
-    <p class="text-secondary">{t('common.loading')}</p>
-  {:else if issue}
+  {#if issue}
     <div class="issue-detail">
       <div class="issue-header">
         <div class="issue-title-row">
@@ -495,7 +624,7 @@
         </div>
       </div>
 
-      <ThreadSubscription {owner} {repo} kind="issues" {number} />
+      <ThreadSubscription {owner} {repo} kind="issues" {number} {reads} />
 
       <section class="issue-links">
         <h2>{t('issues.links')}</h2>
@@ -522,7 +651,7 @@
             <p class="agent-untrusted-author" role="note">{t('issues.agent_untrusted_author')}</p>
           {/if}
           {#if canWrite}
-            <button class="btn-primary save-links" type="button" onclick={saveLinks} disabled={mutationBusy}>
+            <button class="btn-primary save-links" type="button" onclick={saveLinks} disabled={mutationBusy || loading}>
               {mutationBusy ? t('common.loading') : t('issues.save_links')}
             </button>
           {/if}
@@ -603,14 +732,14 @@
                 <span class="edited-marker" title={formatDate(comment.updated_at)}>{t('comments.edited')}</span>
               {/if}
             </span>
-            {#if canModifyComment(comment, viewer, viewerPermission) && editingCommentId !== comment.id}
+            {#if canModifyComment(comment, viewer, viewerPermission) && editedCommentId !== comment.id}
               <span class="comment-actions">
                 <button type="button" class="btn-link edit-comment" onclick={() => startEdit(comment)} disabled={editBusy}>{t('common.edit')}</button>
                 <button type="button" class="btn-link danger delete-comment" onclick={() => askDeleteComment(comment)}>{t('common.delete')}</button>
               </span>
             {/if}
           </div>
-          {#if editingCommentId === comment.id}
+          {#if editedCommentId === comment.id}
             <div class="comment-edit">
               <textarea class="comment-edit-input" bind:value={editDraft} rows="4" disabled={editBusy} aria-label={t('comments.edit_label')}></textarea>
               {#if editError}
@@ -635,11 +764,11 @@
            to an authenticated caller — so either fact opens the form. -->
       {#if viewer || canWrite}
         <form onsubmit={handleComment} class="comment-form">
-          <textarea bind:value={newComment} rows="4" placeholder={t('issues.comment_placeholder')} disabled={mutationBusy}></textarea>
+          <textarea bind:this={commentField} bind:value={newComment} rows="4" placeholder={t('issues.comment_placeholder')} disabled={mutationBusy}></textarea>
           <div class="form-actions">
             <button type="submit" class="btn-primary" disabled={mutationBusy || !newComment.trim()}>{t('issues.comment')}</button>
             {#if canWrite}
-              <button type="button" class="btn-close" onclick={toggleState} disabled={mutationBusy}>
+              <button type="button" class="btn-close" onclick={() => setIssueState(issue?.state === 'open' ? 'closed' : 'open')} disabled={mutationBusy || loading}>
                 {issue.state === 'open' ? t('issues.close_issue') : t('issues.reopen_issue')}
               </button>
             {/if}
@@ -657,6 +786,8 @@
         </section>
       {/if}
     </div>
+  {:else if loading}
+    <p class="text-secondary">{t('common.loading')}</p>
   {/if}
 </div>
 
@@ -684,7 +815,7 @@
       <ErrorBanner class="issue-delete-error" message={issueDeleteError} />
     {/if}
     <div class="form-actions">
-      <button type="button" class="btn-danger confirm-delete-issue" onclick={confirmDeleteIssue} disabled={issueDeleteBusy}>
+      <button type="button" class="btn-danger confirm-delete-issue" onclick={confirmDeleteIssue} disabled={issueDeleteBusy || loading}>
         {issueDeleteBusy ? t('common.deleting') : t('issues.delete.button')}
       </button>
       <button type="button" class="btn-close" onclick={closeDeleteIssue} disabled={issueDeleteBusy} data-autofocus>{t('common.cancel')}</button>
@@ -849,7 +980,8 @@
     font-size: 14px;
     cursor: pointer;
   }
-  .btn-close:hover { background: var(--bg-hover); }
+  .btn-close:hover:not(:disabled) { background: var(--bg-hover); }
+  .btn-close:disabled { opacity: 0.5; cursor: not-allowed; }
 
   .comment-header {
     display: flex;

@@ -12,7 +12,7 @@ vi.mock('./api/_base.svelte', () => base);
 
 import PipelinesPage from '../routes/[owner]/[repo]/pipelines/+page.svelte';
 import ReleasesPage from '../routes/[owner]/[repo]/releases/+page.svelte';
-import { linkedId } from './htmlUrlTargets';
+import { linkedId, revealHash } from './htmlUrlTargets';
 import { setTestPage } from './test/app';
 import {
 	artifacts as routeArtifacts,
@@ -117,5 +117,48 @@ describe('release links', () => {
 		expect(routeReleases.list).toHaveBeenCalledWith('alice', 'demo', 1, 20);
 		expect(routeReleases.get).not.toHaveBeenCalled();
 		expect(rendered.container.textContent).toContain('v2.0.0');
+	});
+});
+
+describe('the element the address names', () => {
+	let shown: HTMLElement;
+
+	beforeEach(() => {
+		shown = document.createElement('div');
+		shown.innerHTML = '<div id="comment-41"></div><button id="act">Act</button>';
+		document.body.append(shown);
+	});
+
+	afterEach(() => {
+		shown.remove();
+		window.location.hash = '';
+	});
+
+	it('gets the focus with the view', async () => {
+		window.location.hash = '#comment-41';
+		await revealHash();
+		expect(document.activeElement?.id).toBe('comment-41');
+
+		window.location.hash = '#act';
+		await revealHash();
+		expect(document.activeElement?.id).toBe('act');
+		expect(document.activeElement?.hasAttribute('tabindex')).toBe(false);
+	});
+
+	it.each([
+		['somebody is typing', '<textarea></textarea>', 'textarea'],
+		['a text is edited in place', '<div contenteditable="true" tabindex="0"><b tabindex="0">a</b></div>', 'b'],
+		['a dialog has it', '<div role="dialog"><button>Cancel</button></div>', '[role="dialog"] button'],
+		['a dialog is open', '<div role="dialog" aria-modal="true"></div><a href="/a">a</a>', 'a'],
+	])('leaves the focus and the view where they are when %s', async (_when, markup, focused) => {
+		shown.insertAdjacentHTML('afterbegin', markup);
+		const held = shown.querySelector<HTMLElement>(focused)!;
+		held.focus();
+		const scrolled = vi.fn();
+		shown.querySelector('#comment-41')!.scrollIntoView = scrolled;
+		window.location.hash = '#comment-41';
+		await revealHash();
+		expect(document.activeElement).toBe(held);
+		expect(scrolled).not.toHaveBeenCalled();
 	});
 });

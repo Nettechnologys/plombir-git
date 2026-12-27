@@ -28,11 +28,14 @@ pub mod job_directory;
 #[cfg(all(test, unix))]
 mod job_directory_tests;
 pub mod job_environment;
+mod job_masks;
 pub mod leftover;
 pub mod live_log;
+pub mod log_cut;
 pub mod log_mask;
 #[cfg(all(test, unix))]
 mod node_step_tests;
+pub mod printed;
 mod retired_environment;
 mod shell_text;
 pub mod step_text;
@@ -401,11 +404,11 @@ impl std::error::Error for ProcessOutputError {
 /// than waiting for a process the job no longer owns.
 const ORPHANED_PIPE_GRACE: Duration = Duration::from_secs(5);
 
-/// How the log of a job that outran its time limit begins: both runners put
-/// [`job_timed_out_message`] in place of the job's log.
+/// How the last line of the log of a job that outran its time limit begins: both
+/// runners put [`job_timed_out_message`] after what the job had printed.
 pub const JOB_TIMED_OUT_PREFIX: &str = "Job timed out after ";
 
-/// The log of a job stopped at its `timeout_secs`.
+/// What the log of a job stopped at its `timeout_secs` ends with.
 pub fn job_timed_out_message(timeout_secs: u64) -> String {
     format!("{JOB_TIMED_OUT_PREFIX}{timeout_secs} seconds")
 }
@@ -425,18 +428,12 @@ pub const MAX_JOB_LOG_BYTES: usize = 2 * 1024 * 1024;
 /// a log that keeps only the last megabyte of a chatty build has none of it.
 const JOB_LOG_HEAD_BYTES: usize = MAX_JOB_LOG_BYTES / 2 / 4;
 
-/// Either side of a cut can bisect a secret, and the masker that runs over the
-/// finished log only recognises a secret whole. Drop enough bytes on both
-/// sides of the cut to cover the largest accepted CI secret (64 KiB), including
-/// its base64 representation and line wrapping, before either runner masks the
-/// log.
-const TRUNCATED_LOG_BOUNDARY_BYTES: usize = 128 * 1024;
-
 /// One output stream of a job: its first bytes, its last bytes, and how many
 /// fell between them.
 ///
 /// The pipe is drained to the end whatever it says, so a chatty job still
 /// finishes with its real exit status; only the middle is not kept.
+#[derive(Clone, Default)]
 pub struct CapturedStream {
     head: Vec<u8>,
     tail: std::collections::VecDeque<u8>,
@@ -484,12 +481,13 @@ impl CapturedStream {
     }
 
     /// The stream as the job log shows it, with the omitted middle marked
-    /// where it was.
-    fn visible(&self, stream: &str) -> String {
+    /// where it was. Neither end of it is inside of anything in `uncut`: who
+    /// masks the log may know more secrets than this runner does.
+    fn visible(&self, stream: &str, uncut: &log_cut::Uncut) -> String {
         let Some(whole) = self.bytes() else {
-            let head_end = self.head.len().saturating_sub(TRUNCATED_LOG_BOUNDARY_BYTES);
+            let head_end = uncut.end_of_head(&self.head);
             let tail: Vec<u8> = self.tail.iter().copied().collect();
-            let tail_start = TRUNCATED_LOG_BOUNDARY_BYTES.min(tail.len());
+            let tail_start = uncut.start_of_tail(&tail);
             let omitted = self.dropped + (self.head.len() - head_end + tail_start) as u64;
             return format!(
                 "{}\n[plombir-git-runner] {omitted} bytes of {stream} omitted here; the first \
@@ -507,20 +505,26 @@ pub struct CappedJobOutput {
     pub status: std::process::ExitStatus,
     pub stdout: CapturedStream,
     pub stderr: CapturedStream,
+    /// What no cut in them may go through.
+    uncut: log_cut::Uncut,
 }
 
 impl CappedJobOutput {
     pub fn log(&self) -> String {
-        let mut log = self.stdout.visible("stdout");
-        let stderr = self.stderr.visible("stderr");
-        if !stderr.is_empty() {
-            if !log.is_empty() {
-                log.push('\n');
-            }
-            log.push_str(&stderr);
-        }
-        log
+        log_of(&self.stdout, &self.stderr, &self.uncut)
     }
+}
+
+fn log_of(stdout: &CapturedStream, stderr: &CapturedStream, uncut: &log_cut::Uncut) -> String {
+    let mut log = stdout.visible("stdout", uncut);
+    let stderr = stderr.visible("stderr", uncut);
+    if !stderr.is_empty() {
+        if !log.is_empty() {
+            log.push('\n');
+        }
+        log.push_str(&stderr);
+    }
+    log
 }
 
 tokio::task_local! {
@@ -623,7 +627,8 @@ fn give_input_and_held_files(
 }
 
 /// Read CI process output incrementally with a fixed memory ceiling. This is
-/// used for local shells and Docker clients by both runner binaries.
+/// used for the Docker commands of both runner binaries that run nothing of the
+/// job's: a cut in the output keeps off none of its values.
 /// Dropping this future kills the direct child and its process tree.
 /// Completion is the direct child's exit, not pipe EOF: background processes
 /// in its group are killed, then pipes are drained for at most
@@ -632,32 +637,51 @@ fn give_input_and_held_files(
 pub async fn output_ci_job_in_process_tree(
     command: &mut tokio::process::Command,
 ) -> std::io::Result<CappedJobOutput> {
-    output_in_process_tree_with_capture_limit(command, MAX_JOB_LOG_BYTES / 2, None).await
+    let printed = printed::Printed::default();
+    output_in_process_tree_with_capture_limit(command, MAX_JOB_LOG_BYTES / 2, &printed, None).await
 }
 
 /// [`output_ci_job_in_process_tree`], also offering every read to `live`
-/// while the job runs ([`live_log`]). The captured output is the same either
-/// way; dropping `live` when this returns is what ends the live view.
+/// while the job runs ([`live_log`]) and keeping it in `live`'s
+/// [`printed`](live_log::LiveOutput::printed). The captured output is the same
+/// either way; dropping `live` when this returns is what ends the live view.
+///
+/// The log is masked by the server, which finds a secret only whole: a cut in it
+/// goes through nothing of `uncut`.
 pub async fn output_ci_job_in_process_tree_live(
     command: &mut tokio::process::Command,
     live: live_log::LiveOutput,
+    uncut: log_cut::Uncut,
 ) -> std::io::Result<CappedJobOutput> {
-    output_in_process_tree_with_capture_limit(command, MAX_JOB_LOG_BYTES / 2, Some(&live)).await
+    let printed = live.printed();
+    printed.job_begins(uncut);
+    output_in_process_tree_with_capture_limit(command, MAX_JOB_LOG_BYTES / 2, &printed, Some(&live))
+        .await
 }
 
 /// [`output_ci_job_in_process_tree`] for one step of a job of steps: half the
 /// budget, so a step's log travels to the server in one report and a job of
-/// several steps does not hold several job logs' worth in memory at once.
+/// several steps does not hold several job logs' worth in memory at once. What
+/// the step prints is offered to `live` and kept in its `printed`, as with
+/// [`output_ci_job_in_process_tree_live`].
 pub async fn output_ci_step_in_process_tree(
     command: &mut tokio::process::Command,
+    live: &live_log::LiveOutput,
 ) -> std::io::Result<CappedJobOutput> {
-    output_in_process_tree_with_capture_limit(command, MAX_JOB_LOG_BYTES / 4, None).await
+    output_in_process_tree_with_capture_limit(
+        command,
+        MAX_JOB_LOG_BYTES / 4,
+        &live.printed(),
+        Some(live),
+    )
+    .await
 }
 
 async fn read_to_capture_limit<R: tokio::io::AsyncRead + Unpin>(
     pipe: &mut R,
-    captured: &mut CapturedStream,
-    live: Option<(&live_log::LiveOutput, live_log::Stream)>,
+    stream: live_log::Stream,
+    printed: &printed::Printed,
+    live: Option<&live_log::LiveOutput>,
 ) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt as _;
 
@@ -670,9 +694,9 @@ async fn read_to_capture_limit<R: tokio::io::AsyncRead + Unpin>(
         if read == 0 {
             return Ok(());
         }
-        captured.push(&chunk[..read]);
-        if let Some((live, stream)) = live {
-            live.offer(stream, &chunk[..read]);
+        match live {
+            Some(live) => live.offer(stream, &chunk[..read]),
+            None => printed.push(stream, &chunk[..read]),
         }
     }
 }
@@ -680,8 +704,10 @@ async fn read_to_capture_limit<R: tokio::io::AsyncRead + Unpin>(
 async fn output_in_process_tree_with_capture_limit(
     command: &mut tokio::process::Command,
     limit: usize,
+    printed: &printed::Printed,
     live: Option<&live_log::LiveOutput>,
 ) -> std::io::Result<CappedJobOutput> {
+    printed.process_begins(limit);
     // Match `Command::output`: no inherited stdin, captured stdout/stderr. The
     // direct-child guard remains defense in depth if platform setup fails after
     // spawn but before the tree owner is returned.
@@ -703,23 +729,13 @@ async fn output_in_process_tree_with_capture_limit(
         .take()
         .ok_or_else(|| std::io::Error::other("stderr was not piped"))?;
 
-    let mut stdout = CapturedStream::new(limit);
-    let mut stderr = CapturedStream::new(limit);
     let status = {
         // The pipes are read while the child runs: a child that fills a pipe
         // buffer nobody drains blocks forever on its next write.
         let drain = async {
             tokio::try_join!(
-                read_to_capture_limit(
-                    &mut stdout_pipe,
-                    &mut stdout,
-                    live.map(|live| (live, live_log::Stream::Stdout)),
-                ),
-                read_to_capture_limit(
-                    &mut stderr_pipe,
-                    &mut stderr,
-                    live.map(|live| (live, live_log::Stream::Stderr)),
-                ),
+                read_to_capture_limit(&mut stdout_pipe, live_log::Stream::Stdout, printed, live,),
+                read_to_capture_limit(&mut stderr_pipe, live_log::Stream::Stderr, printed, live,),
             )
             .map(drop)
         };
@@ -755,10 +771,12 @@ async fn output_in_process_tree_with_capture_limit(
         status
     };
 
+    let (stdout, stderr, uncut) = printed.process_ended();
     Ok(CappedJobOutput {
         status,
         stdout,
         stderr,
+        uncut,
     })
 }
 
@@ -1744,7 +1762,7 @@ mod ci_job_output_tests {
         ]);
         let (live, mut receiver) = live_log::LiveOutput::channel();
         let job = tokio::spawn(async move {
-            output_ci_job_in_process_tree_live(&mut command, live)
+            output_ci_job_in_process_tree_live(&mut command, live, log_cut::Uncut::of_secrets(&[]))
                 .await
                 .expect("job completed")
         });
@@ -1752,14 +1770,17 @@ mod ci_job_output_tests {
             .await
             .expect("the first line arrives while the job waits")
             .expect("the live view is open");
-        assert_eq!(first.stream, live_log::Stream::Stdout);
-        assert_eq!(first.bytes, b"first-line\n");
+        let read = |stream, bytes: &[u8]| live_log::LivePiece::Read {
+            stream,
+            bytes: bytes.to_vec(),
+        };
+        assert_eq!(first, read(live_log::Stream::Stdout, b"first-line\n"));
         assert!(!job.is_finished(), "the job is still running");
         std::fs::write(&marker, b"").unwrap();
         let output = job.await.unwrap();
         std::fs::remove_file(&marker).expect("remove the marker");
         let last = receiver.recv().await.expect("the stderr line");
-        assert_eq!(last.stream, live_log::Stream::Stderr);
+        assert_eq!(last, read(live_log::Stream::Stderr, b"last-line\n"));
         assert!(
             receiver.recv().await.is_none(),
             "the view ends with the job"
@@ -1832,40 +1853,47 @@ mod ci_job_output_tests {
         assert!(log.ends_with("fatal: build failed\n"));
     }
 
-    /// The masker only recognises a secret whole, so neither the end of the
-    /// head nor the start of the tail may hand it a fragment.
+    /// W18L-R6: the server masks what this runner sends and finds a secret only
+    /// whole, so neither the end of the head nor the start of the tail may have a
+    /// part of one, wherever it stands. What a cut costs is no more than that.
     #[test]
     fn neither_side_of_the_cut_exposes_a_split_secret() {
+        let secret = log_mask::long_secret(log_mask::MAX_SECRET_BYTES);
         let limit = MAX_JOB_LOG_BYTES / 2;
-        let mut stream = CapturedStream::new(limit);
-        let head_limit = stream.head_limit;
-        let tail_limit = stream.tail_limit;
-        let secret = vec![b'S'; 64 * 1024];
-
-        let mut head = b"HEAD_START".to_vec();
-        head.resize(head_limit - secret.len(), b'x');
-        head.extend_from_slice(&secret);
-        stream.push(&head);
-        stream.push(&vec![b'x'; 3 * limit]);
-        let mut tail = secret.clone();
-        tail.resize(tail_limit - b"FINAL_ERROR".len(), b'x');
-        tail.extend_from_slice(b"FINAL_ERROR");
-        // In small writes, the way a pipe delivers it.
-        for chunk in tail.chunks(8192) {
-            stream.push(chunk);
+        let of_the_job = [("SECRET".to_string(), secret.clone())];
+        // Where in the secret the head ends, and the tail begins.
+        for part in [1, 100, 40_000, secret.len() - 1] {
+            let printed = printed::Printed::default();
+            printed.job_begins(log_cut::Uncut::of_variables(&of_the_job));
+            printed.process_begins(limit);
+            let mut output = b"HEAD_START\n".to_vec();
+            output.resize(JOB_LOG_HEAD_BYTES - part, b'x');
+            output.extend_from_slice(secret.as_bytes());
+            output.resize(3 * limit, b'x');
+            output.extend_from_slice(secret.as_bytes());
+            output.resize(output.len() + limit - JOB_LOG_HEAD_BYTES - part - 12, b'x');
+            output.extend_from_slice(b"\nFINAL_ERROR");
+            // In small writes, the way a pipe delivers it.
+            for chunk in output.chunks(8192) {
+                printed.push(live_log::Stream::Stdout, chunk);
+            }
+            let (stdout, stderr, uncut) = printed.process_ended();
+            let log = log_of(&stdout, &stderr, &uncut);
+            assert!(log.starts_with("HEAD_START"));
+            assert!(log.ends_with("FINAL_ERROR"));
+            for (n, _) in secret.bytes().enumerate().step_by(64) {
+                let end = secret.len().min(n + 12);
+                assert!(!log.contains(&secret[n..end]), "{part}: byte {n} is shown");
+            }
+            let notice = log.lines().nth(2).unwrap();
+            let omitted: usize = notice.split(' ').nth(1).unwrap().parse().unwrap();
+            let shown = log.len() - notice.len() - 2;
+            assert_eq!(omitted + shown, output.len(), "{notice}");
+            assert!(
+                omitted < output.len() - limit + 5 * secret.len(),
+                "{notice}"
+            );
         }
-
-        assert_eq!(stream.head.len(), head_limit);
-        assert_eq!(stream.tail.len(), tail_limit);
-        let log = stream.visible("stdout");
-        assert!(log.starts_with("HEAD_START"));
-        assert!(log.ends_with("FINAL_ERROR"));
-        assert!(!log.contains("SSSS"), "a secret fragment crossed the cut");
-        let omitted = (3 * limit + 2 * TRUNCATED_LOG_BOUNDARY_BYTES) as u64;
-        assert!(
-            log.contains(&format!("{omitted} bytes of stdout omitted here")),
-            "the notice must count every byte the log does not show"
-        );
     }
 
     #[test]

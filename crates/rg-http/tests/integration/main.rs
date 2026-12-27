@@ -283,6 +283,7 @@ mod runner_artifact_publication_tests;
 mod runner_auth_tests;
 mod runner_cancel_tests;
 mod runner_concurrency_group_tests;
+mod runner_job_log_tests;
 mod runner_lookup_failure_status_tests;
 mod runner_lost_job_tests;
 mod runner_matrix_tests;

@@ -1090,15 +1090,23 @@
       "thread_resolved": "解决了审查线程",
       "reviewer_requested": "请求 {reviewer} 进行审查",
       "auto_merge_enabled": "启用了 {strategy} 自动合并",
+      "merge_group_created": "创建了合并队列的提交并启动了检查",
       "merge_queue_enqueued": "使用 {strategy} 将此拉取请求加入合并队列",
       "merge_queue_merged": "通过合并队列合并了此拉取请求",
       "merge_queue_failed": "将合并队列条目标记为失败",
       "merge_queue_canceled": "取消了合并队列条目",
       "pull_request_merged": "合并了此拉取请求",
-      "pull_request_closed": "关闭了此拉取请求"
+      "pull_request_closed": "关闭了此拉取请求",
+      "pull_request_reopened": "重新打开了此拉取请求",
+      "pull_request_converted_to_draft": "将此拉取请求转为草稿",
+      "pull_request_marked_ready": "将此拉取请求标记为可供审查",
+      "reviewer_removed": "撤回了对 {reviewer} 的审查请求",
+      "auto_merge_disabled": "停用了自动合并",
+      "thread_reopened": "重新打开了审查线程"
     },
     "diff": {
       "add_comment": "在此行添加评论",
+      "add_comment_on": "在 {file} 第 {line} 行添加评论",
       "comment_placeholder": "留下行级评论...",
       "submit_comment": "提交评论",
       "unavailable": "无法加载此拉取请求的差异。"

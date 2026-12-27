@@ -946,6 +946,12 @@ written after the upgrade is lost with it, so take that backup immediately
 before the switch and keep the previous image tagged until the new one has
 proved itself.
 
+Jobs that were running when the backup was taken are shown as running again,
+also those the new version has finished since. Cancel their pipelines after the
+previous version has started and before you restart the external runners: a
+runner that starts again hands such a job back, and it runs a second time. Until
+its runner is restarted, the job stays shown as running.
+
 ### Ports
 | Port | Protocol |
 |------|----------|

@@ -461,7 +461,7 @@
               {/each}
             </select>
           </label>
-          <span class="arrow">→</span>
+          <span class="arrow" aria-hidden="true">→</span>
           <label>
             {t('pulls.create_form.into')}
             <select bind:value={newBase} required disabled={creating || branchesLoading || !!branchesError}>
@@ -592,6 +592,8 @@
     align-items: flex-end;
     gap: 12px;
   }
+  .branch-row label, .head-repo-row label { min-width: 0; max-width: 100%; }
+  .branch-row select, .head-repo-row select { max-width: 100%; }
   .arrow { font-size: 20px; color: var(--text-muted); margin-bottom: 8px; }
 
   .head-repo-row {

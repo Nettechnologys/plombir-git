@@ -586,7 +586,7 @@ fn from_zip(artifact: &PackageArtifact, place: Place) -> anyhow::Result<Option<V
     let mut listed = artifact.reader()?;
     listed.seek(SeekFrom::Start(list.at))?;
     // Not only as far as the end says: a reader may go from member to member.
-    let (members, namesakes) = count_listed(listed.take(list.end - list.at), &name)?;
+    let (members, namesakes) = count_listed(listed.take(list.end - list.at), &name, list.members)?;
     anyhow::ensure!(
         members == list.members,
         "the archive lists more than the {} files it says it has",
@@ -604,11 +604,16 @@ fn from_zip(artifact: &PackageArtifact, place: Place) -> anyhow::Result<Option<V
 /// How many members the list of a ZIP archive has, and how many of this name.
 ///
 /// [`zip::ZipArchive`] reads as many as the end of the archive says. Of two with
-/// one name it keeps the last, and does not say there were more.
-fn count_listed(mut list: std::io::Take<impl Read>, name: &[u8]) -> std::io::Result<(u64, u64)> {
+/// one name it keeps the last, and does not say there were more. No more are
+/// counted than one above `said`, which is enough to know that it is wrong.
+fn count_listed(
+    mut list: std::io::Take<impl Read>,
+    name: &[u8],
+    said: u64,
+) -> std::io::Result<(u64, u64)> {
     let (mut members, mut namesakes) = (0, 0);
     let mut header = [0_u8; 46];
-    while list.limit() >= header.len() as u64 {
+    while members <= said && list.limit() >= header.len() as u64 {
         list.read_exact(&mut header)?;
         if !header.starts_with(b"PK\x01\x02") {
             break;
@@ -872,8 +877,13 @@ mod tests {
         for between in [&b""[..], &[0; 100], b"PK\x05\x05\x02\0ab"] {
             assert_eq!(with(between).unwrap().as_deref(), Some(&b"own"[..]));
         }
-        let read = with(&[&other[..], &[0; 10]].concat());
-        assert!(read.is_err(), "{read:?}");
+        // One is enough: what comes after it, here a broken one, is not read.
+        let broken = [&b"PK\x01\x02"[..], &[0xff; 100]].concat();
+        for more in [&[0; 10][..], &broken] {
+            let error = with(&[&other[..], more].concat()).unwrap_err();
+            let says = "lists more than the 1 files";
+            assert!(error.to_string().contains(says), "{error:#}");
+        }
     }
 
     #[test]

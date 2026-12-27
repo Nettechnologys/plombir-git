@@ -126,6 +126,106 @@ describe('pipeline job steps', () => {
 		await vi.waitFor(() => expect(element(dialog, '.log-content').textContent).toBe('the final whole log'));
 	});
 
+	// card_ebbae18b176c: a step has a log of its own once it has ended.
+	it('shows what a running step prints, and goes on with it', async () => {
+		const pipeline = {
+			id: 1, status: 'running', commit_sha: 'abcdef1', commit_message: 'Pipeline 1',
+			ref_name: 'main', started_at: timestamp, finished_at: null,
+		};
+		const step = (number: number, name: string, status: string, has_log: boolean) => ({
+			number, name, status, conclusion: null, exit_code: null, has_log, started_at: timestamp, finished_at: null,
+		});
+		const job = {
+			id: 5, name: 'build', status: 'running', started_at: timestamp, finished_at: null,
+			steps: [step(1, 'Compile', 'success', true), step(2, 'Test', 'running', false), step(3, 'Pack', 'queued', false)],
+		};
+		pipelines.list.mockResolvedValue({ data: [pipeline], pagination: { total_pages: 1 } });
+		pipelines.get.mockResolvedValue({
+			pipeline,
+			stages: [{ id: 2, name: 'build', status: 'running', started_at: timestamp, finished_at: null, jobs: [job] }],
+		});
+		let stored = '▶ step 1/3: Compile\ncompiled\n▶ step 2/3: Test\nfirst\n';
+		pipelines.jobLog.mockImplementation(
+			async (_owner: string, _repo: string, _pipeline: number, _job: number, offset = 0) => ({
+				content: stored.slice(offset), offset, next_offset: stored.length, total_length: stored.length,
+			}),
+		);
+		pipelines.jobStepLog.mockResolvedValue({ number: 2, status: 'running', content: '' });
+		setTestPage('/alice/demo/pipelines', { owner: 'alice', repo: 'demo' });
+		rendered = await renderComponent(PipelinesPage);
+		await click(element(rendered.container, '.pipeline-item'));
+		const dialog = await openModalFrom(rendered.container, element<HTMLElement>(rendered.container, '.job-card'));
+		await vi.waitFor(() => expect(element(dialog, '.log-content').textContent).toContain('compiled'));
+
+		await click([...dialog.querySelectorAll<HTMLButtonElement>('.log-step')][2]);
+		await vi.waitFor(() => expect(element(dialog, '.log-content').textContent).toBe('first\n'));
+
+		const log = element<HTMLElement>(dialog, '.log-content');
+		Object.defineProperty(log, 'scrollHeight', { value: 1000 });
+		const onLog = connectJobLogWebSocket.mock.calls[0]?.[1] as (chunk: string, replaced: boolean) => void;
+		const print = async (text: string) => {
+			const asked = pipelines.jobLog.mock.calls.length;
+			stored += text;
+			onLog(text, false);
+			await vi.waitFor(() => expect(pipelines.jobLog.mock.calls.length).toBeGreaterThan(asked));
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		};
+		await print('second\n');
+		expect(log.textContent).toBe('first\nsecond\n');
+		expect(log.scrollTop).toBe(1000);
+
+		// The next step prints, and this one stays where it is read.
+		log.scrollTop = 5;
+		await print('▶ step 3/3: Pack\npacked\n');
+		expect(log.textContent).toBe('first\nsecond\n');
+		expect(log.scrollTop).toBe(5);
+	});
+
+	it('does not say in the log of one job that a step of another was not read', async () => {
+		const pipeline = {
+			id: 1, status: 'success', commit_sha: 'abcdef1', commit_message: 'Pipeline 1',
+			ref_name: 'main', started_at: timestamp, finished_at: timestamp,
+		};
+		const job = (id: number, name: string) => ({
+			id, name, status: 'success', started_at: timestamp, finished_at: timestamp,
+			steps: [{
+				number: 1, name: 'Compile', status: 'success', conclusion: 'success', exit_code: null,
+				has_log: true, started_at: timestamp, finished_at: timestamp,
+			}],
+		});
+		pipelines.list.mockResolvedValue({ data: [pipeline], pagination: { total_pages: 1 } });
+		pipelines.get.mockResolvedValue({
+			pipeline,
+			stages: [{
+				id: 2, name: 'build', status: 'success', started_at: timestamp, finished_at: timestamp,
+				jobs: [job(5, 'one'), job(6, 'other')],
+			}],
+		});
+		pipelines.jobLog.mockResolvedValue({ content: 'whole\n', offset: 0, next_offset: 6, total_length: 6 });
+		let fail = (_error: Error) => {};
+		pipelines.jobStepLog.mockImplementation((_owner: string, _repo: string, _pipeline: number, jobId: number) =>
+			jobId === 5
+				? new Promise((_, reject) => { fail = reject; })
+				: Promise.resolve({ number: 1, status: 'success', content: 'of the other\n' }));
+		setTestPage('/alice/demo/pipelines', { owner: 'alice', repo: 'demo' });
+		rendered = await renderComponent(PipelinesPage);
+		await click(element(rendered.container, '.pipeline-item'));
+		const cards = () => [...rendered!.container.querySelectorAll<HTMLElement>('.job-card')];
+		await vi.waitFor(() => expect(cards()).toHaveLength(2));
+		const step = (dialog: Element) => [...dialog.querySelectorAll<HTMLButtonElement>('.log-step')][1];
+
+		const first = await openModalFrom(rendered.container, cards()[0]);
+		await vi.waitFor(() => expect(step(first)).toBeTruthy());
+		await click(step(first));
+		await click(cards()[1]);
+		await vi.waitFor(() => expect(element(document, '.log-content').textContent).toBe('whole\n'));
+		await click(step(document.documentElement));
+		await vi.waitFor(() => expect(element(document, '.log-content').textContent).toBe('of the other\n'));
+		fail(new Error('gone'));
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(element(document, '.log-content').textContent).toBe('of the other\n');
+	});
+
 	it('shows no step list for a job that runs one script', async () => {
 		const pipeline = {
 			id: 1, status: 'success', commit_sha: 'abcdef1', commit_message: 'Pipeline 1',
