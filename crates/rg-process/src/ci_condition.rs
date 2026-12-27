@@ -965,6 +965,7 @@ fn evaluate(
         named_status: false,
         may_make: MAX_MADE_BYTES,
         may_read: MAX_READ_BYTES,
+        may_parse: MAX_PARSED_BYTES,
     };
     let value = parser.parse_or()?;
     if parser.peek() != &Token::End {
@@ -1271,6 +1272,10 @@ const MAX_MADE_BYTES: usize = 1024 * 1024;
 /// megabyte, and be read by every word of a long condition.
 const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
 
+/// How much JSON `fromJSON()` may read in one expression: a list of numbers takes
+/// tens of times its text.
+const MAX_PARSED_BYTES: usize = 4 * 1024 * 1024;
+
 /// Takes `bytes` off what is `left` of a limit before they are written.
 fn spend(left: &mut usize, bytes: usize, what: &str) -> Result<()> {
     match left.checked_sub(bytes) {
@@ -1311,9 +1316,11 @@ struct Parser<'a, F> {
     /// whose status functions have an answer.
     status: Option<Status>,
     named_status: bool,
-    /// What is left of [`MAX_MADE_BYTES`] and of [`MAX_READ_BYTES`].
+    /// What is left of [`MAX_MADE_BYTES`], [`MAX_READ_BYTES`] and
+    /// [`MAX_PARSED_BYTES`].
     may_make: usize,
     may_read: usize,
+    may_parse: usize,
 }
 impl<'a, F: Fn(&str) -> Option<Value>> Parser<'a, F> {
     /// Run `step` one nesting level deeper, refusing past [`MAX_NESTING`].
@@ -1595,6 +1602,8 @@ impl<'a, F: Fn(&str) -> Option<Value>> Parser<'a, F> {
                     }
                     bail!("fromJSON() was given an empty text");
                 }
+                let limit = "read at most 4 MiB of JSON with fromJSON()";
+                spend(&mut self.may_parse, json.len(), limit)?;
                 let read = serde_json::from_str(&json);
                 Value::from_json(read.context("fromJSON() was given a text that is not JSON")?)
             }
@@ -1740,6 +1749,18 @@ mod tests {
         assert_eq!(whole_expression(" ${{ '}}' }} "), Some("'}}'"));
         assert_eq!(whole_expression("${{ a }}-${{ b }}"), None);
         assert_eq!(whole_expression("${{ a }} b }}"), None);
+    }
+
+    /// W20CI-N3: what `fromJSON()` makes of a text takes many times the text.
+    #[test]
+    fn one_expression_reads_so_much_json() {
+        let big = format!("[1{}]", " ".repeat(MAX_PARSED_BYTES / 2 - 3));
+        let context = HashMap::from([("env.BIG".to_string(), big)]);
+        let read = "fromJSON(env.BIG)[0]";
+        let twice = format!("{read} == {read}");
+        assert_eq!(evaluate_text(&twice, &context).unwrap(), "true");
+        let error = evaluate_text(&format!("{twice} && {read}"), &context).unwrap_err();
+        assert!(format!("{error:#}").contains("4 MiB of JSON"), "{error:#}");
     }
 
     /// `&&` and `||` give back an operand, as on GitHub — the default of
