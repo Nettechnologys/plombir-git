@@ -420,6 +420,30 @@ impl PostPushContext {
         self.spawn_for_merged_refs(db, actor_id, merged);
     }
 
+    /// Let the merge queue go on after `pipeline` was canceled, if it is one of its
+    /// own. Detached, for whoever canceled it waits for no merge.
+    ///
+    /// For whoever cancels a pipeline that is somebody else's: a person, or a new
+    /// pipeline of its concurrency group. A pipeline that comes to its end by
+    /// itself is announced by its runner. The queue does not call this for what it
+    /// cancels in the middle of a pass, which goes on anyway.
+    pub fn spawn_queue_after_cancel(
+        &self,
+        db: &DatabaseConnection,
+        pipeline: &rg_db::entities::pipeline::Model,
+    ) {
+        if pipeline.trigger_type != rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER {
+            return;
+        }
+        let (context, db) = (self.clone(), db.clone());
+        let (repo_id, sha) = (pipeline.repo_id, pipeline.commit_sha.clone());
+        self.delivery_tracker.spawn(async move {
+            context
+                .evaluate_merges_and_spawn_hooks(&db, repo_id, &sha, None)
+                .await;
+        });
+    }
+
     /// Trigger the `pull_request` pipeline for a PR that just became current,
     /// detached through the delivery tracker.
     ///

@@ -156,6 +156,11 @@ pipeline of a merge group that has failed or that has left the queue; the API
 answers `409`. If the pipeline cannot be canceled, the entry stays until the
 next pass.
 
+A canceled pipeline fails the entry as well, and the queue goes on at once. It does
+not matter whether a person canceled it or a newer pipeline of the same
+`concurrency` group. A group name with `${{ github.ref }}` in it is each merge
+group's own.
+
 If somebody else changes the base branch while the queue is merging, the entry
 goes back to its place and is built again on the new tip.
 

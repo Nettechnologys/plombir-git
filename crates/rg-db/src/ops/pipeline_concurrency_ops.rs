@@ -233,8 +233,8 @@ pub async fn finished_ahead_of(
 }
 
 /// Make room in the queue of `group` for one more pipeline: cancel the ones
-/// that wait, and leave the one that holds the group alone. Answers the ids of
-/// the cancelled.
+/// that wait, and leave the one that holds the group alone. Answers the
+/// cancelled, as they were before.
 ///
 /// The caller holds the group's lock and adds its pipeline in the same
 /// transaction.
@@ -242,7 +242,7 @@ pub async fn take_place_in_queue(
     db: &impl ConnectionTrait,
     repo_id: i64,
     group: &str,
-) -> Result<Vec<i64>> {
+) -> Result<Vec<pipeline::Model>> {
     let mut active = pipeline_ops::find_active_pipelines_by_group(db, repo_id, group)
         .await?
         .into_iter();
@@ -270,7 +270,7 @@ pub async fn take_place_in_queue(
             .await
             .with_context(|| format!("db: cancel waiting pipeline {}", waiting.id))?
         {
-            replaced.push(waiting.id);
+            replaced.push(waiting);
         }
     }
     Ok(replaced)

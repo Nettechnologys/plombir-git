@@ -1411,7 +1411,9 @@ pub async fn cancel_pipeline(
     match rg_db::ops::pipeline_ops::cancel_pipeline_chain(&state.db, id).await {
         Ok(true) => {
             crate::live_job_log::forget_ended(&state).await;
-            state.spawn_queue_after_cancel(&pipeline);
+            state
+                .post_push_context()
+                .spawn_queue_after_cancel(&state.db, &pipeline);
             Json(serde_json::json!({"id": id, "status": "canceled"})).into_response()
         }
         // The pipeline finished on its own before the cancel landed. The

@@ -1086,6 +1086,8 @@ async fn trigger_pipeline_with_barrier_and_engine(
         .begin()
         .await
         .context("db: begin pipeline concurrency/publication transaction")?;
+    // Whose place in the group the new one takes.
+    let mut canceled = Vec::new();
     let pipeline_id = match async {
         // Before the group's lock, like every claim: two requests for one push
         // meet here and nowhere else.
@@ -1121,8 +1123,8 @@ async fn trigger_pipeline_with_barrier_and_engine(
                     // refused child update rolls the old graph back to active;
                     // a failed replacement cannot commit a canceled predecessor
                     // without the graph that was supposed to take its place.
-                    for pipeline in &active {
-                        rg_db::ops::pipeline_ops::cancel_pipeline_chain_in_transaction(
+                    for pipeline in active {
+                        if rg_db::ops::pipeline_ops::cancel_pipeline_chain_in_transaction(
                             &tx,
                             pipeline.id,
                         )
@@ -1133,19 +1135,21 @@ async fn trigger_pipeline_with_barrier_and_engine(
                                  the replacement pipeline was not started",
                                 pipeline.id, group
                             )
-                        })?;
+                        })? {
+                            canceled.push(pipeline);
+                        }
                     }
                 }
             } else {
                 // The new pipeline waits behind the one that holds the group,
                 // in the place of any that waited before it.
-                let replaced =
+                canceled =
                     rg_db::ops::pipeline_concurrency_ops::take_place_in_queue(&tx, repo_id, group)
                         .await?;
-                if !replaced.is_empty() {
+                if !canceled.is_empty() {
                     tracing::info!(
                         concurrency_group = %group,
-                        ?replaced,
+                        replaced = ?canceled.iter().map(|pipeline| pipeline.id).collect::<Vec<_>>(),
                         "a newer pipeline took the place of those waiting for the group"
                     );
                 }
@@ -1209,6 +1213,22 @@ async fn trigger_pipeline_with_barrier_and_engine(
     tx.commit()
         .await
         .context("db: commit pipeline creation transaction")?;
+
+    if !canceled.is_empty() {
+        let context = post_push_context(
+            repo_root,
+            docker_enabled,
+            external_runners,
+            allow_host_runner,
+            jwt_secret,
+            encryption_key,
+            external_url,
+            engine,
+        );
+        for pipeline in &canceled {
+            context.spawn_queue_after_cancel(db, pipeline);
+        }
+    }
 
     start_published_pipeline(PublishedPipeline {
         db,
