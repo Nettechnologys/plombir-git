@@ -1962,7 +1962,7 @@ async fn first_pending_job(
     runner_labels: &[String],
     accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
-    first_runnable(db, repo_id, runner_labels, 0, accept).await
+    first_runnable(db, repo_id, runner_labels, None, 0, accept).await
 }
 
 /// The first job after `after` — one the runner was just found unable to run —
@@ -1977,9 +1977,47 @@ pub async fn next_pending_job(
     after: i64,
     accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<Option<pipeline_job::Model>> {
-    Ok(first_runnable(db, repo_id, runner_labels, after, accept)
-        .await?
-        .0)
+    Ok(
+        first_runnable(db, repo_id, runner_labels, None, after, accept)
+            .await?
+            .0,
+    )
+}
+
+/// [`next_pending_job`] for a runner that runs jobs only in containers: one that
+/// names no image is passed over unread.
+pub async fn next_pending_container_job(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    runner_labels: &[String],
+    after: i64,
+    accept: impl FnMut(&pipeline_job::Model) -> bool,
+) -> Result<Option<pipeline_job::Model>> {
+    Ok(
+        first_runnable(db, repo_id, runner_labels, Some(true), after, accept)
+            .await?
+            .0,
+    )
+}
+
+/// The jobs [`next_pending_container_job`] passes over although `runner_labels`
+/// cover them, of the oldest `limit` without an image.
+pub async fn pending_jobs_without_an_image(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    runner_labels: &[String],
+    limit: u64,
+) -> Result<Vec<i64>> {
+    let jobs: Vec<QueuedJob> = pending_jobs_page_query(repo_id, Some(false), 0, limit)
+        .into_model::<QueuedJob>()
+        .all(db)
+        .await
+        .context("db: find the pending jobs without an image")?;
+    Ok(jobs
+        .into_iter()
+        .filter(|job| labels_cover(job, runner_labels))
+        .map(|job| job.id)
+        .collect())
 }
 
 /// Which of the repository's waiting jobs are agent runs', whether or not their
@@ -2035,7 +2073,8 @@ struct QueuedJob {
 
 /// The first pending job after `after`, in the order of the queue, that may run
 /// now, that `runner_labels` cover and `accept` takes, and the first such one it
-/// turned down.
+/// turned down. With `with_image` only jobs that name an image are looked at, or
+/// only those that name none.
 ///
 /// The queue is read a page at a time and to its end: a job is not missed
 /// because many that are not this runner's stand before it (card_50e3a84d1a54).
@@ -2043,6 +2082,7 @@ async fn first_runnable(
     db: &DatabaseConnection,
     repo_id: i64,
     runner_labels: &[String],
+    with_image: Option<bool>,
     mut after: i64,
     mut accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
@@ -2052,7 +2092,7 @@ async fn first_runnable(
     let mut whole = 1;
     let mut size = FIRST_PAGE;
     loop {
-        let page: Vec<QueuedJob> = pending_jobs_page_query(repo_id, after, size)
+        let page: Vec<QueuedJob> = pending_jobs_page_query(repo_id, with_image, after, size)
             .into_model::<QueuedJob>()
             .all(db)
             .await
@@ -2178,12 +2218,14 @@ pub(crate) fn pending_jobs_query(repo_id: i64) -> Select<pipeline_job::Entity> {
 }
 
 /// The first `size` jobs of [`pending_jobs_query`] after the job `after`, as
-/// [`QueuedJob`].
+/// [`QueuedJob`]; of those with an image or without one, if `with_image` says so.
 pub(crate) fn pending_jobs_page_query(
     repo_id: i64,
+    with_image: Option<bool>,
     after: i64,
     size: u64,
 ) -> Select<pipeline_job::Entity> {
+    let image = pipeline_job::Column::Image;
     pending_jobs_query(repo_id)
         .select_only()
         .columns([
@@ -2194,6 +2236,13 @@ pub(crate) fn pending_jobs_page_query(
             pipeline_job::Column::MatrixMaxParallel,
         ])
         .filter(pipeline_job::Column::Id.gt(after))
+        .apply_if(with_image, |query, with_image| {
+            query.filter(if with_image {
+                image.is_not_null()
+            } else {
+                image.is_null()
+            })
+        })
         .limit(size)
 }
 

@@ -495,7 +495,28 @@ pub struct RunCommand {
     pub job_memory: Option<String>,
     pub job_cpus: Option<String>,
     pub job_pids: Option<u64>,
+    /// `--containers-only`: run no job on this host.
+    pub containers_only: bool,
     pub config: String,
+}
+
+/// What the operator allows the jobs of this runner.
+#[derive(Debug, Clone, Default)]
+pub struct JobRules {
+    /// The ceiling of every job container.
+    pub limits: rg_process::docker_job::JobLimits,
+    /// Run no job on this host: one without an `image:` fails, and nothing of it
+    /// is run.
+    pub containers_only: bool,
+}
+
+impl From<rg_process::docker_job::JobLimits> for JobRules {
+    fn from(limits: rg_process::docker_job::JobLimits) -> Self {
+        Self {
+            limits,
+            containers_only: false,
+        }
+    }
 }
 
 pub async fn cmd_run(command: RunCommand) -> Result<()> {
@@ -512,6 +533,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
         job_memory,
         job_cpus,
         job_pids,
+        containers_only,
         config,
     } = command;
     // Resolve config: CLI args > config file > defaults.
@@ -530,6 +552,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
         name: resolved_name,
         labels: resolved_labels,
         job_limits,
+        containers_only,
     } = resolve_runner(
         RunnerCliArgs {
             server,
@@ -543,10 +566,14 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
             job_memory,
             job_cpus,
             job_pids,
+            containers_only,
         },
         cfg.as_ref(),
     )?;
     tracing::info!(%job_limits, "Job containers start under these limits");
+    if containers_only {
+        tracing::info!("This runner runs jobs only in containers: one without an image is refused");
+    }
     if let Some(host) = job_limits.cpus_beyond_this_host() {
         tracing::warn!(
             cpus = job_limits.cpus(),
@@ -658,7 +685,10 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
         resolved_server.to_string(),
         resolved_id,
         resolved_token,
-        job_limits,
+        JobRules {
+            limits: job_limits,
+            containers_only,
+        },
         shutdown_requested(),
     )
     .await;
@@ -783,6 +813,13 @@ fn forget_live_container(slot: &LiveContainer) -> Option<String> {
 /// What the log of a job says that a stop of its runner interrupted.
 const INTERRUPTED_NOTICE: &str = "[plombir-git-runner] This job was ended: its runner was stopped \
 while the job ran. How far the job got is unknown, so it is not run again by itself.";
+
+/// What the log of a job without an image says that a runner with
+/// `containers_only` was handed.
+const REFUSED_HOST_JOB: &str = "[plombir-git-runner] This job names no container image, and its \
+runner runs jobs only in containers (containers_only). Nothing of the job was run. Give it an \
+`image:` (`container:` in an Actions workflow), or send it with `tags:` (`runs-on:`) to a runner \
+that runs jobs on its own machine.";
 
 /// How far this runner is with the job it holds.
 enum Progress {
@@ -982,7 +1019,7 @@ pub async fn run_jobs_until_shutdown(
     server: String,
     runner_id: i64,
     token: String,
-    job_limits: rg_process::docker_job::JobLimits,
+    rules: impl Into<JobRules>,
     shutdown: impl std::future::Future<Output = ()>,
 ) {
     run_jobs_until_shutdown_checking_every(
@@ -990,7 +1027,7 @@ pub async fn run_jobs_until_shutdown(
         server,
         runner_id,
         token,
-        job_limits,
+        rules,
         shutdown,
         JOB_LIVENESS_INTERVAL,
     )
@@ -1005,7 +1042,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
     server: String,
     runner_id: i64,
     token: String,
-    job_limits: rg_process::docker_job::JobLimits,
+    rules: impl Into<JobRules>,
     shutdown: impl std::future::Future<Output = ()>,
     liveness_interval: std::time::Duration,
 ) {
@@ -1039,7 +1076,11 @@ pub async fn run_jobs_until_shutdown_checking_every(
     let server = server.as_str();
     let token = token.as_str();
     let live_container = &live_container;
-    let job_limits = &job_limits;
+    let JobRules {
+        limits,
+        containers_only,
+    } = rules.into();
+    let job_limits = &limits;
     let held = &*held;
     let mut shutdown = std::pin::pin!(shutdown);
 
@@ -1065,7 +1106,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
         // by the mark `stop_abandoned_jobs` finds both once the job is over.
         let container_is_gone = AtomicBool::new(true);
         let cycle = async {
-            match poll_job(client, server, runner_id, token).await {
+            match poll_job(client, server, runner_id, token, containers_only).await {
                 Ok(Some(job)) => {
                     let claimed = job.claimed();
                     held.take_on(claimed);
@@ -1100,6 +1141,18 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             "  ✗ the server did not confirm the start of job #{} — skipped",
                             job.job_id
                         );
+                        return;
+                    }
+
+                    // A server that knows the setting never hands such a job out.
+                    // Without an image everything of a job runs on this host:
+                    // its script, its steps and the JavaScript of its actions.
+                    if containers_only && job.image.is_none() {
+                        tracing::warn!(
+                            job_id = job.job_id,
+                            "refused a job without an image: this runner runs jobs only in containers"
+                        );
+                        end_job(REFUSED_HOST_JOB, JobEnd::failed()).await;
                         return;
                     }
 
@@ -1842,6 +1895,7 @@ mod redirect_tests {
                 job_memory: None,
                 job_cpus: None,
                 job_pids: None,
+                containers_only: false,
                 config: config.to_string_lossy().into_owned(),
             }),
         )

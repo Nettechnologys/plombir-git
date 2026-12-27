@@ -91,6 +91,33 @@ machine, as the runner's user, and can read all that this user can, the runner's
 token included. So never give a runner the server's `.env` or data directory:
 they hold the keys to the whole instance.
 
+#### Jobs only in containers
+
+By default a runner takes a job without an `image:` and runs it as a shell on its
+own machine. Whoever may push a workflow, or open a pull request whose workflow
+runs, decides what that shell does: it can read the files of the runner's user,
+use the network the machine is in, and leave processes and files behind for the
+next job.
+
+`containers_only = true` in `runner.toml`, or `--containers-only`, refuses such
+jobs. **Turn it on** wherever not everyone who may push a workflow may use the
+machine; that is nearly every runner with Docker. Leave it off for a runner that
+is itself the sandbox, such as the one in the compose files, or that has no Docker.
+
+- The server hands such a runner only jobs that name an image. One without an
+  image waits for a runner that takes it, and its log names the runner that did not
+  and what to change: give the job an `image:` (`container:` in an Actions
+  workflow), or start a runner that runs jobs on its own machine.
+- A server of v0.4.6 or older does not know the setting and hands the job out. The
+  runner fails it with the same advice in the log and runs nothing of it: not its
+  script or steps, no JavaScript action, no service.
+- A job with an image runs as before. Its cache, its artifact and its sources are
+  still packed by the runner itself, outside the container.
+
+A container started by the runner is confined ([`docs/ci.md`](ci.md#image)), but it
+shares the kernel of the machine, so keep nothing there that must not be lost with
+it.
+
 Stopping the runner is a first-class operation, not a kill: on `SIGTERM` (what
 `docker stop`, `docker compose down` and systemd send) or Ctrl-C it stops the job
 it is holding, removes that job's container, tells the server what became of the
@@ -258,6 +285,7 @@ labels = ["docker", "linux", "amd64"]
 job_memory = "2g"
 job_cpus = "2"
 job_pids = 512
+containers_only = false
 ```
 
 | Key | Flag | Meaning |
@@ -273,6 +301,7 @@ job_pids = 512
 | `job_memory` | `--job-memory` (`run`) | Memory ceiling of every job container, as `docker run --memory` takes it (default `2g`) |
 | `job_cpus` | `--job-cpus` (`run`) | CPU quota of every job container, as `docker run --cpus` takes it (default `2`) |
 | `job_pids` | `--job-pids` (`run`) | Process limit of every job container — the fork-bomb guard, never unlimited (default `512`) |
+| `containers_only` | `--containers-only` (`run`) | Refuse a job without an image instead of running it on this machine; `true` from either turns it on (default `false`, `true` recommended with Docker, see [above](#jobs-only-in-containers)) |
 
 Use `--label 'gpu,a100'` when a label contains a comma; repeated `--label`
 occurrences remain separate list elements. The old comma-separated `--labels`

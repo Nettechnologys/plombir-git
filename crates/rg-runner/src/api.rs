@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 pub use rg_process::claimed_job::ClaimedJob;
-use rg_process::claimed_job::{format_held_jobs, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER};
+use rg_process::claimed_job::{
+    format_held_jobs, CONTAINERS_ONLY_HEADER, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER,
+};
 
 use crate::workspace::{
     cache_archive_path, cache_download_spool_path, job_workspace_path,
@@ -68,14 +70,17 @@ pub async fn register_runner(
     Ok((runner_id, token))
 }
 
-/// Poll for a pending job (long-polling with 30s timeout).
+/// Poll for a pending job (long-polling with 30s timeout). With
+/// `containers_only` for one that names an image; a server that does not know the
+/// header may still answer with another.
 pub async fn poll_job(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
     token: &str,
+    containers_only: bool,
 ) -> Result<Option<PollJobResponse>> {
-    let resp = client
+    let mut request = client
         .get(format!(
             "{}/api/v1/runners/{}/jobs/poll?timeout=30",
             server, runner_id
@@ -88,9 +93,11 @@ pub async fn poll_job(
             rg_process::ci_steps::RUNNER_PROTOCOL.to_string(),
         )
         // It runs one job at a time and asks for the next when that one is over.
-        .header(HELD_JOBS_HEADER, format_held_jobs(&[]))
-        .send()
-        .await?;
+        .header(HELD_JOBS_HEADER, format_held_jobs(&[]));
+    if containers_only {
+        request = request.header(CONTAINERS_ONLY_HEADER, "true");
+    }
+    let resp = request.send().await?;
 
     match resp.status() {
         s if s == reqwest::StatusCode::NO_CONTENT => Ok(None),

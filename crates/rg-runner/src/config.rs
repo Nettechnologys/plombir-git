@@ -27,6 +27,8 @@ pub(crate) struct RunnerConfig {
     pub(crate) job_memory: Option<String>,
     pub(crate) job_cpus: Option<String>,
     pub(crate) job_pids: Option<u64>,
+    /// Run no job on this host: one without an `image:` is refused.
+    pub(crate) containers_only: Option<bool>,
 }
 
 /// Built-in default for `--server`.
@@ -69,6 +71,7 @@ pub(crate) struct RunnerCliArgs {
     pub(crate) job_memory: Option<String>,
     pub(crate) job_cpus: Option<String>,
     pub(crate) job_pids: Option<u64>,
+    pub(crate) containers_only: bool,
 }
 
 /// How the runner identifies itself to the server.
@@ -93,6 +96,7 @@ pub(crate) struct ResolvedRunner {
     pub(crate) name: String,
     pub(crate) labels: Vec<String>,
     pub(crate) job_limits: rg_process::docker_job::JobLimits,
+    pub(crate) containers_only: bool,
 }
 
 /// Split a legacy `--labels` value: comma-separated, trimmed, empty entries dropped so
@@ -193,6 +197,12 @@ pub(crate) fn resolve_runner(
             .or_else(|| cfg.and_then(|c| c.labels.clone()))
             .unwrap_or_default(),
         job_limits: resolve_job_limits(&cli.job_memory, &cli.job_cpus, cli.job_pids, cfg)?,
+        // Like the opt-in above: either source turns it on, and a flag that was
+        // not passed cannot turn it off.
+        containers_only: cli.containers_only
+            || cfg
+                .and_then(|config| config.containers_only)
+                .unwrap_or(false),
     })
 }
 
@@ -573,6 +583,7 @@ mod tests {
             job_memory: Some("8g".to_string()),
             job_cpus: Some("4".to_string()),
             job_pids: Some(2048),
+            containers_only: Some(false),
         }
     }
 
@@ -1050,6 +1061,7 @@ labels = ["linux", "docker"]
                 name: "builder-1".to_string(),
                 labels: vec!["linux".to_string()],
                 job_limits: limits("8g", "4", 2048),
+                containers_only: false,
             }
         );
     }
@@ -1149,6 +1161,7 @@ labels = ["linux", "docker"]
             job_memory: Some("12g".to_string()),
             job_cpus: Some("8".to_string()),
             job_pids: Some(4096),
+            containers_only: true,
         };
 
         let resolved = resolve_runner(cli, Some(&sample_config())).unwrap();
@@ -1167,6 +1180,7 @@ labels = ["linux", "docker"]
                 name: "from-flag".to_string(),
                 labels: vec!["docker".to_string(), "amd64".to_string()],
                 job_limits: limits("12g", "8", 4096),
+                containers_only: true,
             }
         );
     }
@@ -1192,6 +1206,33 @@ labels = ["linux", "docker"]
                 .unwrap()
                 .allow_insecure_http
         );
+    }
+
+    /// Off unless somebody turns it on, and neither source turns off what the
+    /// other one did.
+    #[test]
+    fn containers_only_can_come_from_the_config_or_the_cli() {
+        for (file, flag, expected) in [
+            (None, false, false),
+            (Some(false), false, false),
+            (Some(true), false, true),
+            (None, true, true),
+            (Some(false), true, true),
+        ] {
+            let cfg = RunnerConfig {
+                containers_only: file,
+                ..sample_config()
+            };
+            let cli = RunnerCliArgs {
+                containers_only: flag,
+                ..RunnerCliArgs::default()
+            };
+            assert_eq!(
+                resolve_runner(cli, Some(&cfg)).unwrap().containers_only,
+                expected,
+                "file: {file:?}, flag: {flag}"
+            );
+        }
     }
 
     /// The genuine first-start case: nothing on the CLI, no config file yet.

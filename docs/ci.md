@@ -216,10 +216,13 @@ runnable at all, and both refuse loudly rather than falling back:
   `ci.external_runners`, see [`tags`](#tags)), or have the operator enable host
   execution on a trusted instance.
 
-**An external runner has no such setting.** It runs a job without an `image` as a
-shell on its own host, as the user the runner runs as, so whoever may push a
-workflow may run code there. Give a runner its own user and a machine, or a
-virtual machine, that holds nothing the authors of its jobs may not read.
+**An external runner runs such a job unless it is told not to:** as a shell on its
+own host, as the user the runner runs as, so whoever may push a workflow may run
+code there. Turn `containers_only` on in its `runner.toml`
+([Jobs only in containers](runner.md#jobs-only-in-containers)) if it has Docker:
+then the job waits for a runner that takes it, and its log says why. Otherwise give
+the runner its own user and a machine, or a virtual machine, that holds nothing
+the authors of its jobs may not read.
 
 So a default instance — Docker execution off, host execution off, no external
 runners — runs no job at all. The operator turns one of the three on first; with

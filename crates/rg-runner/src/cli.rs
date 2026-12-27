@@ -64,6 +64,7 @@ pub(crate) enum Commands {
     ///
     /// A job without a container image runs as a shell on this host, as the user
     /// that runs this command: whoever may push a workflow may run code here.
+    /// `--containers-only` refuses such jobs.
     ///
     /// Settings that also exist as a `--config` key resolve in the order
     /// CLI arg > config file > built-in default.
@@ -123,6 +124,12 @@ pub(crate) enum Commands {
         /// Process limit of every job container [config: job_pids] [default: 512]
         #[arg(long)]
         job_pids: Option<u64>,
+
+        /// Run jobs only in containers: a job without an image is not run on
+        /// this host. Recommended wherever not everyone who may push a workflow
+        /// may use this machine [config: containers_only]
+        #[arg(long)]
+        containers_only: bool,
 
         /// Path to config file
         #[arg(long, default_value = "~/.plombir-git/runner.toml")]
