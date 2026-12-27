@@ -239,6 +239,15 @@ pub fn forbidden(message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(Forbidden::new(message))
 }
 
+/// `error`, with a write that was refused because its author does not administer
+/// the repository or the organization any more as the [`Forbidden`] it is.
+pub fn administration_refusal(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<rg_db::ops::administration_ops::NotAdministrator>() {
+        Some(refusal) => forbidden(refusal.to_string()),
+        None => error,
+    }
+}
+
 /// A request body was decoded successfully, but the represented resource is
 /// larger than the business API permits.
 ///

@@ -960,26 +960,15 @@ pub async fn held_without_a_grant<C: sea_orm::ConnectionTrait>(
     repo: &rg_db::entities::repository::Model,
     user_id: i64,
 ) -> Result<Option<&'static str>> {
-    use rg_db::ops::org_ops;
-
     if owns_personally(repo, user_id) {
         return Ok(Some("admin"));
     }
-    let Some(org_id) = repo.org_id else {
-        return Ok(None);
-    };
-    let Some(member) = org_ops::find_org_member(db, org_id, user_id).await? else {
-        return Ok(None);
-    };
-    if matches!(member.role.as_str(), "owner" | "admin")
-        || org_ops::is_member_of_admin_team(db, org_id, user_id).await?
-    {
-        return Ok(Some("admin"));
+    match repo.org_id {
+        Some(org_id) => {
+            rg_db::ops::org_ops::level_through_org(db, org_id, user_id, Default::default()).await
+        }
+        None => Ok(None),
     }
-    if org_ops::is_member_of_write_team(db, org_id, user_id).await? {
-        return Ok(Some("write"));
-    }
-    Ok(Some("read"))
 }
 
 /// Whether `actor_id` may dispose of `repo` itself — delete it, or transfer it
@@ -10945,7 +10934,7 @@ mod permission_matrix_tests {
         let write_team = org_ops::create_team(&db, org.id, "writers", None, "write")
             .await
             .unwrap();
-        org_ops::add_team_member(&db, write_team.id, team_writer, "member")
+        org_ops::add_team_member(&db, write_team.id, team_writer, "member", None)
             .await
             .unwrap();
         assert!(can_write_repo(&db, &repo, Some(team_writer)).await.unwrap());
@@ -10959,7 +10948,7 @@ mod permission_matrix_tests {
         let admin_team = org_ops::create_team(&db, org.id, "admins", None, "admin")
             .await
             .unwrap();
-        org_ops::add_team_member(&db, admin_team.id, team_admin, "member")
+        org_ops::add_team_member(&db, admin_team.id, team_admin, "member", None)
             .await
             .unwrap();
         assert!(can_admin_repo(&db, &repo, Some(team_admin)).await.unwrap());
@@ -11059,7 +11048,7 @@ mod permission_matrix_tests {
                 let team = org_ops::create_team(&db, org.id, permission, None, permission)
                     .await
                     .unwrap();
-                org_ops::add_team_member(&db, team.id, user, "member")
+                org_ops::add_team_member(&db, team.id, user, "member", None)
                     .await
                     .unwrap();
             }
@@ -11199,7 +11188,7 @@ mod permission_matrix_tests {
         let team = org_ops::create_team(&read, org.id, "writers", None, "write")
             .await
             .unwrap();
-        org_ops::add_team_member(&read, team.id, member, "member")
+        org_ops::add_team_member(&read, team.id, member, "member", None)
             .await
             .unwrap();
         assert!(can_read_repo(&read, &org_repo, Some(member)).await.unwrap());

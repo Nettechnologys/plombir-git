@@ -19,14 +19,14 @@
 
 | | |
 |---|---|
-| Router routes (with declared `Access`) | 489 |
-| Reachable from the browser | 335 (69%) |
+| Router routes (with declared `Access`) | 492 |
+| Reachable from the browser | 338 (69%) |
 | Layout modules | 3 |
 | Pages | 76 |
 | Interactive controls | 1166 |
 | Controls calling an API | 399 |
 | Controls from shared components | 489 |
-| Browser sweep: scenarios / inventory entries / routes | 55 / 204 / 194 |
+| Browser sweep: scenarios / inventory entries / routes | 55 / 206 / 196 |
 | **UI routes without a web/smoke/browser test** | **9** |
 | UI routes without corpus or browser coverage | 0 |
 
@@ -36,12 +36,12 @@
 |---|---:|---:|---:|---:|
 | `RepoRead` | 122 | 76 | 4 | 1 |
 | `RepoWrite` | 90 | 64 | 0 | 6 |
-| `User` | 66 | 55 | 3 | 0 |
+| `User` | 67 | 56 | 3 | 0 |
 | `RepoAdmin` | 55 | 50 | 0 | 4 |
 | `InstanceAdmin` | 33 | 28 | 0 | 1 |
 | `Public` | 25 | 10 | 2 | 0 |
 | `RepoAuthRead` | 23 | 23 | 0 | 0 |
-| `OrgAdmin` | 21 | 16 | 0 | 3 |
+| `OrgAdmin` | 23 | 18 | 0 | 3 |
 | `Foreign:oci.rs` | 14 | 0 | 0 | 0 |
 | `Foreign:RUNNER_AUTH_LAYER` | 14 | 0 | 0 | 0 |
 | `Foreign:git_http.rs` | 6 | 0 | 0 | 0 |
@@ -975,14 +975,16 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:settings.collaborators.user_identifier | :244 | `POST /api/v1/repos/{owner}/{name}/collaborators` | `RepoAdmin` | rust+web+smoke+browser |
-| i18n:settings.collaborators.user_identifier | :244 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web+browser |
-| i18n:common.save | :316 | `PATCH /api/v1/repos/{owner}/{name}/collaborators/{id}` | `RepoAdmin` | rust+web+browser |
-| i18n:common.save | :316 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
-| i18n:common.delete | :324 | `GET /api/v1/repos/{owner}/{name}/collaborators/{id}/left-access` | `RepoAdmin` | web+browser |
-| i18n:common.delete | :324 | `DELETE /api/v1/repos/{owner}/{name}/collaborators/{id}` | `RepoAdmin` | rust+web |
-| i18n:common.delete | :324 | `DELETE /api/v1/repos/{owner}/{name}/collaborators/{id}` | `RepoAdmin` | rust+web+browser |
-| i18n:common.delete | :324 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
+| i18n:settings.collaborators.user_identifier | :271 | `POST /api/v1/repos/{owner}/{name}/collaborators` | `RepoAdmin` | rust+web+smoke+browser |
+| i18n:settings.collaborators.user_identifier | :271 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web+browser |
+| i18n:common.save | :343 | `GET /api/v1/repos/{owner}/{name}/collaborators/{id}/left-access` | `RepoAdmin` | web |
+| i18n:common.save | :343 | `PATCH /api/v1/repos/{owner}/{name}/collaborators/{id}` | `RepoAdmin` | rust+web |
+| i18n:common.save | :343 | `PATCH /api/v1/repos/{owner}/{name}/collaborators/{id}` | `RepoAdmin` | rust+web+browser |
+| i18n:common.save | :343 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
+| i18n:common.delete | :351 | `GET /api/v1/repos/{owner}/{name}/collaborators/{id}/left-access` | `RepoAdmin` | web+browser |
+| i18n:common.delete | :351 | `DELETE /api/v1/repos/{owner}/{name}/collaborators/{id}` | `RepoAdmin` | rust+web |
+| i18n:common.delete | :351 | `DELETE /api/v1/repos/{owner}/{name}/collaborators/{id}` | `RepoAdmin` | rust+web+browser |
+| i18n:common.delete | :351 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
 
 ### `/[owner]/[repo]/settings/deploy-keys`
 
@@ -1350,31 +1352,39 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:common.loading | :670 | `DELETE /api/v1/orgs/{name}` | `OrgAdmin` | rust+web+smoke+browser |
-| editingOrg = false} disabled= > | :681 | `PATCH /api/v1/orgs/{name}` | `OrgAdmin` | rust+web+smoke+browser |
-| i18n:common.loading | :747 | `POST /api/v1/repos` | `User` | rust+web+smoke |
-| i18n:common.loading | :747 | `GET /api/v1/repos/{owner}` | `PublicFiltered` | rust+web |
-| i18n:orgs.new_team | :784 | `POST /api/v1/orgs/{name}/teams` | `OrgAdmin` | rust+browser |
-| i18n:orgs.new_team | :784 | `GET /api/v1/orgs/{name}/teams` | `OrgRead` | rust+web |
-| i18n:orgs.hide_team_members | :809 | `GET /api/v1/orgs/{name}/teams/{team_id}/members` | `OrgRead` | rust+web |
-| ` ? t('common.loading') : t('common.delete')} | :813 | `DELETE /api/v1/orgs/{name}/teams/{team_id}` | `OrgAdmin` | rust+web+smoke+browser |
-| ` ? t('common.loading') : t('common.delete')} | :813 | `GET /api/v1/orgs/{name}/teams` | `OrgRead` | rust+web |
-| ` ? t('common.loading') : t('common.add')} | :824 | `POST /api/v1/orgs/{name}/teams/{team_id}/members` | `OrgAdmin` | rust+web+browser |
-| ` ? t('common.loading') : t('common.add')} | :824 | `GET /api/v1/orgs/{name}/teams/{team_id}/members` | `OrgRead` | rust+web |
-| -$ ` ? t('common.loading') : t('common.delete')} | :852 | `DELETE /api/v1/orgs/{name}/teams/{team_id}/members/{user_id}` | `OrgAdmin` | rust+web+browser |
-| -$ ` ? t('common.loading') : t('common.delete')} | :852 | `GET /api/v1/orgs/{name}/teams/{team_id}/members` | `OrgRead` | rust+web |
-| i18n:orgs.member_placeholder | :877 | `POST /api/v1/orgs/{name}/members` | `OrgAdmin` | rust+web+smoke+browser |
-| i18n:orgs.member_placeholder | :877 | `GET /api/v1/orgs/{name}/members` | `OrgRead` | rust+web |
-| i18n:orgs.role_member | :904 | `PATCH /api/v1/orgs/{name}/members/{user_id}` | `OrgAdmin` | rust+web+smoke+browser |
-| i18n:orgs.role_member | :904 | `GET /api/v1/orgs/{name}` | `OrgRead` | rust+web+smoke |
-| i18n:orgs.role_member | :904 | `GET /api/v1/orgs/{name}/members` | `OrgRead` | rust+web |
-| i18n:orgs.role_member | :904 | `GET /api/v1/orgs/{name}/teams` | `OrgRead` | rust+web |
-| i18n:orgs.role_member | :904 | `GET /api/v1/repos/{owner}` | `PublicFiltered` | rust+web |
-| i18n:common.loading | :922 | `DELETE /api/v1/orgs/{name}/membership` | `User` | web |
-| ` ? t('common.loading') : t('common.delete')} | :932 | `GET /api/v1/orgs/{name}/members/{user_id}/left-access` | `OrgAdmin` | web+browser |
-| ` ? t('common.loading') : t('common.delete')} | :932 | `DELETE /api/v1/orgs/{name}/members/{user_id}` | `OrgAdmin` | rust+web+smoke |
-| ` ? t('common.loading') : t('common.delete')} | :932 | `DELETE /api/v1/orgs/{name}/members/{user_id}` | `OrgAdmin` | rust+web+smoke+browser |
-| ` ? t('common.loading') : t('common.delete')} | :932 | `GET /api/v1/orgs/{name}/members` | `OrgRead` | rust+web |
+| i18n:common.loading | :716 | `DELETE /api/v1/orgs/{name}` | `OrgAdmin` | rust+web+smoke+browser |
+| editingOrg = false} disabled= > | :727 | `PATCH /api/v1/orgs/{name}` | `OrgAdmin` | rust+web+smoke+browser |
+| i18n:common.loading | :793 | `POST /api/v1/repos` | `User` | rust+web+smoke |
+| i18n:common.loading | :793 | `GET /api/v1/repos/{owner}` | `PublicFiltered` | rust+web |
+| i18n:orgs.new_team | :830 | `POST /api/v1/orgs/{name}/teams` | `OrgAdmin` | rust+browser |
+| i18n:orgs.new_team | :830 | `GET /api/v1/orgs/{name}/teams` | `OrgRead` | rust+web |
+| i18n:orgs.hide_team_members | :855 | `GET /api/v1/orgs/{name}/teams/{team_id}/members` | `OrgRead` | rust+web |
+| ` ? t('common.loading') : t('common.delete')} | :859 | `GET /api/v1/orgs/{name}/teams/{team_id}/left-access` | `OrgAdmin` | web+browser |
+| ` ? t('common.loading') : t('common.delete')} | :859 | `DELETE /api/v1/orgs/{name}/teams/{team_id}` | `OrgAdmin` | rust+web+smoke |
+| ` ? t('common.loading') : t('common.delete')} | :859 | `DELETE /api/v1/orgs/{name}/teams/{team_id}` | `OrgAdmin` | rust+web+smoke+browser |
+| ` ? t('common.loading') : t('common.delete')} | :859 | `GET /api/v1/orgs/{name}/teams` | `OrgRead` | rust+web |
+| ` ? t('common.loading') : t('common.add')} | :870 | `POST /api/v1/orgs/{name}/teams/{team_id}/members` | `OrgAdmin` | rust+web+browser |
+| ` ? t('common.loading') : t('common.add')} | :870 | `GET /api/v1/orgs/{name}/teams/{team_id}/members` | `OrgRead` | rust+web |
+| -$ ` ? t('common.loading') : t('common.delete')} | :898 | `GET /api/v1/orgs/{name}/teams/{team_id}/members/{user_id}/left-access` | `OrgAdmin` | web+browser |
+| -$ ` ? t('common.loading') : t('common.delete')} | :898 | `DELETE /api/v1/orgs/{name}/teams/{team_id}/members/{user_id}` | `OrgAdmin` | rust+web+smoke |
+| -$ ` ? t('common.loading') : t('common.delete')} | :898 | `DELETE /api/v1/orgs/{name}/teams/{team_id}/members/{user_id}` | `OrgAdmin` | rust+web+smoke+browser |
+| -$ ` ? t('common.loading') : t('common.delete')} | :898 | `GET /api/v1/orgs/{name}/teams/{team_id}/members` | `OrgRead` | rust+web |
+| i18n:orgs.member_placeholder | :923 | `POST /api/v1/orgs/{name}/members` | `OrgAdmin` | rust+web+smoke+browser |
+| i18n:orgs.member_placeholder | :923 | `GET /api/v1/orgs/{name}/members` | `OrgRead` | rust+web |
+| i18n:orgs.role_member | :950 | `GET /api/v1/orgs/{name}/members/{user_id}/left-access` | `OrgAdmin` | web |
+| i18n:orgs.role_member | :950 | `PATCH /api/v1/orgs/{name}/members/{user_id}` | `OrgAdmin` | rust+web+smoke |
+| i18n:orgs.role_member | :950 | `PATCH /api/v1/orgs/{name}/members/{user_id}` | `OrgAdmin` | rust+web+smoke+browser |
+| i18n:orgs.role_member | :950 | `GET /api/v1/orgs/{name}` | `OrgRead` | rust+web+smoke |
+| i18n:orgs.role_member | :950 | `GET /api/v1/orgs/{name}/members` | `OrgRead` | rust+web |
+| i18n:orgs.role_member | :950 | `GET /api/v1/orgs/{name}/teams` | `OrgRead` | rust+web |
+| i18n:orgs.role_member | :950 | `GET /api/v1/repos/{owner}` | `PublicFiltered` | rust+web |
+| i18n:common.loading | :968 | `GET /api/v1/orgs/{name}/membership/left-access` | `User` | rust+web |
+| i18n:common.loading | :968 | `DELETE /api/v1/orgs/{name}/membership` | `User` | web |
+| i18n:common.loading | :968 | `DELETE /api/v1/orgs/{name}/membership` | `User` | web |
+| ` ? t('common.loading') : t('common.delete')} | :978 | `GET /api/v1/orgs/{name}/members/{user_id}/left-access` | `OrgAdmin` | web+browser |
+| ` ? t('common.loading') : t('common.delete')} | :978 | `DELETE /api/v1/orgs/{name}/members/{user_id}` | `OrgAdmin` | rust+web+smoke |
+| ` ? t('common.loading') : t('common.delete')} | :978 | `DELETE /api/v1/orgs/{name}/members/{user_id}` | `OrgAdmin` | rust+web+smoke+browser |
+| ` ? t('common.loading') : t('common.delete')} | :978 | `GET /api/v1/orgs/{name}/members` | `OrgRead` | rust+web |
 
 ### `/orgs/[name]/hooks`
 

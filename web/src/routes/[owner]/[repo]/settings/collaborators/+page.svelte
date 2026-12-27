@@ -7,7 +7,7 @@
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { focusHold } from '#lib/focusHold';
-  import { askingAboutLeftAccess, stillStopping } from '#lib/leftAccess';
+  import { askingAboutLeftAccess, askingOnlyAboutLeftAccess, stillStopping } from '#lib/leftAccess';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -155,16 +155,43 @@
     const expectedRoute = routeGeneration;
     const expectedPermission = picked[collaborator.id] ?? collaborator.permission;
     const key = rowKey(collaborator.id);
+    const level = (value: string) => permissionOptions.findIndex((option) => option.value === value);
+    let withLeftAccess = false;
+    // A higher permission leaves nothing behind.
+    if (level(expectedPermission) < level(collaborator.permission)) {
+      const question = await askingOnlyAboutLeftAccess(
+        t,
+        {
+          title: t('settings.collaborators.change_confirm_title'),
+          message: t('settings.collaborators.change_confirm', {
+            user: collaboratorName(collaborator),
+            permission: permissionOptions[level(expectedPermission)].label,
+          }),
+          confirmLabel: t('settings.collaborators.change_confirm_title'),
+        },
+        () => collaborators.leftAccess(expectedOwner, expectedRepo, collaborator.user_id, expectedPermission),
+      );
+      if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
+      if (question && !(await confirmer.ask(question))) return;
+      withLeftAccess = question !== null && confirmer.optionChecked;
+    }
     if (!claimMutation(key)) return;
     try {
       error = '';
       success = '';
-      const answer = await collaborators.updatePermission(
-        expectedOwner,
-        expectedRepo,
-        collaborator.id,
-        expectedPermission,
-      );
+      const answer = withLeftAccess
+        ? await collaborators.updatePermissionWithLeftAccess(
+            expectedOwner,
+            expectedRepo,
+            collaborator.id,
+            expectedPermission,
+          )
+        : await collaborators.updatePermission(
+            expectedOwner,
+            expectedRepo,
+            collaborator.id,
+            expectedPermission,
+          );
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
       collaboratorList = collaboratorList.map((row) =>
         row.id === collaborator.id ? { ...row, permission: expectedPermission } : row,

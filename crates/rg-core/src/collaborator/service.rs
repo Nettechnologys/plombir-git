@@ -7,27 +7,28 @@ use sea_orm::{DatabaseConnection, Set};
 use rg_db::entities::repo_collaborator::{self, Model as RepoCollaborator};
 use rg_db::ops::repo_collaborator_ops;
 
-/// Add a collaborator to a repo.
+/// Refuse a permission there is not, as the caller's fault.
+pub fn check_permission(permission: &str) -> Result<()> {
+    match permission {
+        "read" | "write" | "admin" => Ok(()),
+        _ => Err(crate::error::invalid_request(format!(
+            "invalid permission: {permission}, must be read/write/admin"
+        ))),
+    }
+}
+
+/// Add a collaborator to a repo, on behalf of `by`, who has to administer it when
+/// the grant is written. `None` is the server's own word.
 pub async fn add_collaborator(
     db: &DatabaseConnection,
     owner: &str,
     repo_name: &str,
     user_id: i64,
     permission: String,
+    by: Option<i64>,
 ) -> Result<RepoCollaborator> {
     let repo = resolve_repo(db, owner, repo_name).await?;
-
-    // Validate permission. Typed like its sibling in `update_permission`: only
-    // these two outcomes are the caller's fault, and only they may answer 400 —
-    // the `resolve_repo` above and the insert below are ours.
-    match permission.as_str() {
-        "read" | "write" | "admin" => {}
-        _ => {
-            return Err(crate::error::invalid_request(format!(
-                "invalid permission: {permission}, must be read/write/admin"
-            )));
-        }
-    }
+    check_permission(&permission)?;
 
     // Check if already a collaborator.
     //
@@ -48,7 +49,7 @@ pub async fn add_collaborator(
         created_at: Set(Utc::now()),
     };
 
-    let created = match repo_collaborator_ops::create(db, model).await {
+    let created = match repo_collaborator_ops::create_for(db, model, by).await {
         Ok(created) => created,
         // Losing the `idx_repo_collaborators_repo_user` race is the same
         // outcome the read above reports, reached a moment later: someone else
@@ -73,7 +74,7 @@ pub async fn add_collaborator(
             };
             return Err(already_a_collaborator(user_id, permission));
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(crate::error::administration_refusal(error)),
     };
     crate::repo::service::invalidate_perm_cache_user(db, repo.id, user_id);
     Ok(created)
@@ -240,14 +241,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    match permission.as_str() {
-        "read" | "write" | "admin" => {}
-        _ => {
-            return Err(crate::error::invalid_request(format!(
-                "invalid permission: {permission}, must be read/write/admin"
-            )));
-        }
-    }
+    check_permission(&permission)?;
 
     let collab = repo_collaborator_ops::find_by_id(db, collaborator_id)
         .await?

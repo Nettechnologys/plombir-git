@@ -459,6 +459,8 @@
     "add_team_member_failed": "Failed to add the team member",
     "remove_team_member_failed": "Failed to remove the team member",
     "role_of": "Role of {user}",
+    "change_role_confirm": "Change the role of {user} to {role}?",
+    "change_role_confirm_title": "Change the role",
     "change_role_failed": "Failed to change the role",
     "leave": "Leave organization",
     "leave_confirm": "Leave the organization {name}? You lose its private repositories and your teams; only an administrator of the organization can bring you back.",
@@ -472,15 +474,20 @@
   "left_access": {
     "runs_stopping": "An agent run started with that access is still going. It stops within a minute.",
     "title": "These were set up by this person and will keep working:",
+    "title_self": "You set these up, and they will keep working:",
+    "title_team": "These were set up by members of the team and will keep working:",
     "revoke": "Also take these away",
-    "unknown": "What this person set up could not be checked. If the box below is ticked, whatever is found is taken away.",
+    "unknown": "What would keep working could not be checked. If the box below is ticked, whatever is found is taken away.",
     "unattributed": "There are also keys, webhooks or mirrors without a recorded author. They will stay; review them in the settings.",
     "deploy_key": "Deploy key {name}",
     "webhook": "Webhook to {name}",
     "push_mirror": "Push mirror to {name}",
     "pull_mirror": "Mirror of {name}",
     "bot": "Bot {name}",
-    "collaborator": "Direct access of {name}"
+    "collaborator": "Direct access of {name}",
+    "left_by": "set up by {user}",
+    "stays": "stays: only an administrator can delete it",
+    "stays_bot": "stays: the bot is itself a member of the organization"
   },
   "repo": {
     "branches": {
@@ -1628,6 +1635,8 @@
       "added": "Collaborator added.",
       "updated": "Permission updated.",
       "removed": "Collaborator removed.",
+      "change_confirm": "Change the permission of {user} to {permission}?",
+      "change_confirm_title": "Change the permission",
       "remove_confirm": "Remove {user} from this repository?",
       "remove_confirm_title": "Remove collaborator",
       "bot_of": "bot of {user}",

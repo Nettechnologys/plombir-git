@@ -531,3 +531,105 @@ async fn a_handover_and_an_account_deletion_wait_for_each_other_on_a_server() {
         .unwrap()
         .is_some());
 }
+
+/// A deploy key that comes while the right to it is being taken away waits for the
+/// outcome and is refused; one written before is there for the withdrawal to find
+/// (card_ac4c407823df).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn a_key_waits_for_the_loss_of_the_right_to_it_on_a_server() {
+    use rg_db::entities::deploy_key;
+    use rg_db::ops::administration_ops::NotAdministrator;
+    use rg_db::ops::{deploy_key_ops, left_access_ops, repo_collaborator_ops};
+
+    /// Long enough for a statement that is not waiting to have finished.
+    const SETTLED: std::time::Duration = std::time::Duration::from_millis(700);
+
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    let (_small, _temp, suffix) = setup().await;
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 5)
+        .await
+        .expect("connect to the server database");
+    let owner = user(&db, &format!("rko{suffix}")).await;
+    let org = org_ops::create_org(&db, &format!("rkorg{suffix}"), None, None, owner, "private")
+        .await
+        .expect("create organization")
+        .id;
+    let repo = repository_row(owner, Some(org), &format!("rkrepo{suffix}"))
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+    let key = |by: i64, name: &str| deploy_key::ActiveModel {
+        repo_id: Set(repo),
+        created_by_id: Set(Some(by)),
+        title: Set(name.to_string()),
+        public_key: Set("key".into()),
+        fingerprint: Set(format!("SHA256:{name}{suffix}")),
+        read_only: Set(false),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    };
+
+    // Through the organization and through a grant of their own.
+    for through_org in [true, false] {
+        let name = if through_org { "rkm" } else { "rkg" };
+        let person = user(&db, &format!("{name}{suffix}")).await;
+        if through_org {
+            org_ops::add_org_member(&db, org, person, "admin")
+                .await
+                .unwrap();
+        } else {
+            let grant = rg_db::entities::repo_collaborator::ActiveModel {
+                repo_id: Set(repo),
+                user_id: Set(person),
+                permission: Set("admin".into()),
+                created_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            };
+            repo_collaborator_ops::create(&db, grant).await.unwrap();
+        }
+        let withdraw = |db: DatabaseConnection| async move {
+            let txn = db.begin().await.unwrap();
+            if through_org {
+                org_ops::lock_org(&txn, org).await.unwrap();
+                org_ops::remove_org_member_in(&txn, org, person, owner)
+                    .await
+                    .unwrap();
+            } else {
+                repo_collaborator_ops::delete_in(&txn, repo, person)
+                    .await
+                    .unwrap();
+            }
+            txn
+        };
+
+        let written = deploy_key_ops::create(&db, key(person, &format!("{name}-first")))
+            .await
+            .expect("the right is still there");
+
+        // A withdrawal under way, not committed when the next key comes.
+        let withdrawal = withdraw(db.clone()).await;
+        let (writing_db, model) = (db.clone(), key(person, &format!("{name}-late")));
+        let writing = tokio::spawn(async move { deploy_key_ops::create(&writing_db, model).await });
+        tokio::time::sleep(SETTLED).await;
+        assert!(
+            !writing.is_finished(),
+            "a key was written without waiting for the right to it to be settled"
+        );
+        withdrawal.commit().await.unwrap();
+        let refused = writing.await.unwrap().expect_err("the right was gone");
+        assert_eq!(
+            refused.downcast_ref::<NotAdministrator>(),
+            Some(&NotAdministrator::Repository),
+            "{refused:?}"
+        );
+        let place = left_access_ops::Place::Repository(repo);
+        let left = left_access_ops::configured_by(&db, place, Some(person))
+            .await
+            .unwrap();
+        assert_eq!(left.deploy_keys.len(), 1, "only the first one is left");
+        assert_eq!(left.deploy_keys[0].id, written.id);
+    }
+}

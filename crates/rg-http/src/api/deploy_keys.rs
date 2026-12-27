@@ -193,7 +193,7 @@ pub async fn create_deploy_key(
         Err(error) if rg_db::is_unique_violation_anyhow(&error) => {
             AppError::conflict("this SSH key is already registered").into_response()
         }
-        Err(error) => AppError::from(error).into_response(),
+        Err(error) => AppError::from(rg_core::error::administration_refusal(error)).into_response(),
     }
 }
 

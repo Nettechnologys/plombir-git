@@ -68,7 +68,8 @@ pub fn may_reuse_addresses(role: &str) -> bool {
     matches!(role, "owner" | "admin")
 }
 
-fn check_org_role(role: &str) -> Result<()> {
+/// Refuse a role there is not, as the caller's fault.
+pub fn check_org_role(role: &str) -> Result<()> {
     if matches!(role, "owner" | "admin" | "member") {
         Ok(())
     } else {
@@ -567,7 +568,35 @@ pub(crate) fn role_needed_refusal(needed: org_ops::RoleNeeded) -> anyhow::Error 
     })
 }
 
-/// Add a member to an organization.
+/// Whether `role` is one there is, and one `user_id` can be given.
+pub(crate) async fn check_new_role(
+    db: &DatabaseConnection,
+    user_id: i64,
+    role: &str,
+) -> Result<()> {
+    check_org_role(role)?;
+    if role == "owner" && is_bot(db, user_id).await? {
+        return Err(bot_owner_refusal());
+    }
+    Ok(())
+}
+
+/// Why a role was not changed.
+pub(crate) fn role_change_refusal(outcome: org_ops::ChangeOrgMemberRoleOutcome) -> anyhow::Error {
+    use org_ops::ChangeOrgMemberRoleOutcome as Outcome;
+    match outcome {
+        Outcome::NotMember => crate::error::not_found("organization member"),
+        Outcome::LastOwner => last_owner_refusal(),
+        Outcome::NotAllowed(needed) => role_needed_refusal(needed),
+        Outcome::Stale => crate::error::conflict(
+            "the member's role has just been changed by someone else; look again",
+        ),
+        Outcome::Changed(_) => anyhow::anyhow!("the role was changed, which is no refusal"),
+    }
+}
+
+/// Add a member to an organization, on behalf of `by`, whose role has to allow it
+/// when the member is added.
 ///
 /// Somebody already in it is a conflict that changes nothing: a role is
 /// changed by [`change_org_member_role`], not by adding the member again.
@@ -576,15 +605,15 @@ pub async fn add_org_member(
     org_id: i64,
     user_id: i64,
     role: &str,
+    by: i64,
 ) -> Result<rg_db::entities::organization_member::Model> {
-    check_org_role(role)?;
-    if role == "owner" && is_bot(db, user_id).await? {
-        return Err(bot_owner_refusal());
-    }
-    let member = org_ops::add_org_member(db, org_id, user_id, role)
+    check_new_role(db, user_id, role).await?;
+    let member = org_ops::add_org_member_for(db, org_id, user_id, role, Some(by))
         .await
         .map_err(|error| {
-            if rg_db::is_unique_violation_anyhow(&error) {
+            if let Some(needed) = error.downcast_ref::<org_ops::RoleNeeded>() {
+                role_needed_refusal(*needed)
+            } else if rg_db::is_unique_violation_anyhow(&error) {
                 crate::error::conflict("this user is already a member of the organization")
             } else {
                 error
@@ -609,24 +638,10 @@ pub async fn change_org_member_role(
     to: &str,
     by: i64,
 ) -> Result<rg_db::entities::organization_member::Model> {
-    check_org_role(to)?;
-    if to == "owner" && is_bot(db, user_id).await? {
-        return Err(bot_owner_refusal());
-    }
+    check_new_role(db, user_id, to).await?;
     let member = match org_ops::change_org_member_role(db, org_id, user_id, from, to, by).await? {
         org_ops::ChangeOrgMemberRoleOutcome::Changed(member) => member,
-        org_ops::ChangeOrgMemberRoleOutcome::NotMember => {
-            return Err(crate::error::not_found("organization member"));
-        }
-        org_ops::ChangeOrgMemberRoleOutcome::LastOwner => return Err(last_owner_refusal()),
-        org_ops::ChangeOrgMemberRoleOutcome::NotAllowed(needed) => {
-            return Err(role_needed_refusal(needed));
-        }
-        org_ops::ChangeOrgMemberRoleOutcome::Stale => {
-            return Err(crate::error::conflict(
-                "the member's role has just been changed by someone else; look again",
-            ));
-        }
+        refused => return Err(role_change_refusal(refused)),
     };
     crate::repo::service::invalidate_perm_cache_all(db);
     Ok(member)
@@ -751,13 +766,14 @@ pub async fn add_team_member(
     team_id: i64,
     user_id: i64,
     role: &str,
+    by: i64,
 ) -> Result<rg_db::entities::team_member::Model> {
     if role != "member" && role != "maintainer" {
         return Err(crate::error::invalid_request(
             "role must be 'member' or 'maintainer'",
         ));
     }
-    let member = org_ops::add_team_member(db, team_id, user_id, role)
+    let member = org_ops::add_team_member(db, team_id, user_id, role, Some(by))
         .await
         .map_err(
             |error| match error.downcast_ref::<org_ops::TeamAdmissionError>() {
@@ -770,7 +786,10 @@ pub async fn add_team_member(
                 None if rg_db::is_unique_violation_anyhow(&error) => {
                     crate::error::conflict("this user is already a member of the team")
                 }
-                None => error,
+                None => match error.downcast_ref::<org_ops::RoleNeeded>() {
+                    Some(needed) => role_needed_refusal(*needed),
+                    None => error,
+                },
             },
         )?;
     // Team membership can grant repo access — flush perm cache.

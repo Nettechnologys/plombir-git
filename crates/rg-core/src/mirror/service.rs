@@ -225,7 +225,7 @@ pub async fn create_mirror(
     match rg_db::ops::mirror_ops::create(db, model).await {
         Ok(mirror) => Ok(mirror),
         Err(error) if rg_db::is_unique_violation_anyhow(&error) => Err(mirror_already_exists()),
-        Err(error) => Err(error),
+        Err(error) => Err(crate::error::administration_refusal(error)),
     }
 }
 

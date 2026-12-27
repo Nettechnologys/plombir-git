@@ -459,6 +459,8 @@
     "add_team_member_failed": "添加团队成员失败",
     "remove_team_member_failed": "移除团队成员失败",
     "role_of": "{user} 的角色",
+    "change_role_confirm": "将 {user} 的角色更改为“{role}”？",
+    "change_role_confirm_title": "更改角色",
     "change_role_failed": "更改角色失败",
     "leave": "退出组织",
     "leave_confirm": "退出组织 {name}？您将失去对其私有仓库和所在团队的访问权限；只有组织管理员才能重新添加您。",
@@ -471,16 +473,21 @@
   },
   "left_access": {
     "runs_stopping": "依靠该权限启动的代理运行仍在进行，将在一分钟内停止。",
-    "title": "以下内容由此人设置，移除后仍会继续生效：",
+    "title": "以下内容由此人设置，之后仍会继续生效：",
+    "title_self": "以下内容由您设置，之后仍会继续生效：",
+    "title_team": "以下内容由团队成员设置，之后仍会继续生效：",
     "revoke": "同时撤销这些内容",
-    "unknown": "无法检查此人设置了哪些内容。如果勾选下方选项，找到的内容都会被撤销。",
+    "unknown": "无法检查哪些内容会继续生效。如果勾选下方选项，找到的内容都会被撤销。",
     "unattributed": "此处还有未记录创建者的密钥、Webhook 或镜像。它们会保留，请在设置中检查。",
     "deploy_key": "部署密钥 {name}",
     "webhook": "发往 {name} 的 Webhook",
     "push_mirror": "推送到 {name} 的镜像",
     "pull_mirror": "来自 {name} 的镜像",
     "bot": "机器人 {name}",
-    "collaborator": "{name} 的直接访问权限"
+    "collaborator": "{name} 的直接访问权限",
+    "left_by": "由 {user} 设置",
+    "stays": "将保留：只有管理员可以删除",
+    "stays_bot": "将保留：该机器人本身是组织成员"
   },
   "repo": {
     "branches": {
@@ -1628,6 +1635,8 @@
       "added": "协作者已添加。",
       "updated": "权限已更新。",
       "removed": "协作者已移除。",
+      "change_confirm": "将 {user} 的权限更改为“{permission}”？",
+      "change_confirm_title": "更改权限",
       "remove_confirm": "从此仓库移除 {user}？",
       "remove_confirm_title": "移除协作者",
       "bot_of": "{user} 的机器人",

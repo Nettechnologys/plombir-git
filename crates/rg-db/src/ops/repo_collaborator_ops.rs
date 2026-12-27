@@ -128,14 +128,31 @@ pub async fn get_permission(
     Ok(collab.map(|c| c.permission))
 }
 
-/// Create a new collaborator.
+/// Create a new collaborator on the server's own word.
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<RepoCollaborator> {
-    crate::contention::retry_transaction("add a collaborator", || create_once(db, model.clone()))
-        .await
+    create_for(db, model, None).await
 }
 
-async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<RepoCollaborator> {
-    let transaction = db.begin().await?;
+/// Create a new collaborator for `by`, who has to administer the repository when
+/// the grant is written ([`super::administration_ops`]).
+pub async fn create_for(
+    db: &DatabaseConnection,
+    model: ActiveModel,
+    by: Option<i64>,
+) -> Result<RepoCollaborator> {
+    crate::contention::retry_transaction("add a collaborator", || {
+        create_once(db, model.clone(), by)
+    })
+    .await
+}
+
+async fn create_once(
+    db: &DatabaseConnection,
+    model: ActiveModel,
+    by: Option<i64>,
+) -> Result<RepoCollaborator> {
+    let repo_id = *model.repo_id.as_ref();
+    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
     let created = model
         .insert(&transaction)
         .await
@@ -186,6 +203,17 @@ async fn update_permission_once(
     permission: String,
 ) -> Result<Option<PermissionUpdate>> {
     let transaction = db.begin().await?;
+    let updated = update_permission_in(&transaction, id, permission).await?;
+    transaction.commit().await?;
+    Ok(updated)
+}
+
+/// [`update_permission`] as a step of the caller's transaction.
+pub async fn update_permission_in(
+    transaction: &DatabaseTransaction,
+    id: i64,
+    permission: String,
+) -> Result<Option<PermissionUpdate>> {
     let result = CollabEntity::update_many()
         .col_expr(
             repo_collaborator::Column::Permission,
@@ -193,15 +221,15 @@ async fn update_permission_once(
         )
         .filter(repo_collaborator::Column::Id.eq(id))
         .filter(repo_collaborator::Column::Permission.ne(permission))
-        .exec(&transaction)
+        .exec(transaction)
         .await
         .context("db: update collaborator")?;
 
-    let collaborator = CollabEntity::find_by_id(id).one(&transaction).await?;
+    let collaborator = CollabEntity::find_by_id(id).one(transaction).await?;
     if result.rows_affected == 1 {
         if let Some(ref collaborator) = collaborator {
             super::security_notification_ops::repo_event(
-                &transaction,
+                transaction,
                 collaborator.repo_id,
                 crate::notification::Event::RepositoryAccessChanged,
                 "collaborator_permission_changed",
@@ -210,7 +238,6 @@ async fn update_permission_once(
             .await?;
         }
     }
-    transaction.commit().await?;
     Ok(collaborator.map(|collaborator| PermissionUpdate {
         collaborator,
         changed: result.rows_affected == 1,

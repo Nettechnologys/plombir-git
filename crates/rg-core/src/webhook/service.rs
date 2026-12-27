@@ -469,7 +469,9 @@ pub async fn create_scoped_webhook(
         created_at: sea_orm::Set(now),
         updated_at: sea_orm::Set(now),
     };
-    webhook_ops::create_webhook(db, model).await
+    webhook_ops::create_webhook(db, model)
+        .await
+        .map_err(crate::error::administration_refusal)
 }
 
 /// List all webhooks for a repository.

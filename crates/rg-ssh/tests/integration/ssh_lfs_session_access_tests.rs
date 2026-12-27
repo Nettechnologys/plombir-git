@@ -65,9 +65,16 @@ async fn harness() -> Harness {
     let repo = rg_core::repo::service::create_repo(&db, ids[0], REPO, None, true, &repo_root, None)
         .await
         .unwrap();
-    rg_core::collaborator::service::add_collaborator(&db, OWNER, REPO, ids[1], "write".into())
-        .await
-        .unwrap();
+    rg_core::collaborator::service::add_collaborator(
+        &db,
+        OWNER,
+        REPO,
+        ids[1],
+        "write".into(),
+        None,
+    )
+    .await
+    .unwrap();
     let server = common::spawn_ssh_server(rg_ssh::SshServerConfig {
         host_key_path: dir.path().join("host_ed25519"),
         listen_addr: "127.0.0.1:0".to_string(),

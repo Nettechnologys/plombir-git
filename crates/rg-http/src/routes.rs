@@ -2643,6 +2643,11 @@ pub(crate) fn build_all_routes(
             api::orgs::org_member_leftovers,
         )
         .delete(User, "/orgs/{name}/membership", api::orgs::leave_org)
+        .get(
+            User,
+            "/orgs/{name}/membership/left-access",
+            api::orgs::own_leftovers,
+        )
         .get(OrgRead, "/orgs/{name}/teams", api::orgs::list_org_teams)
         .post(OrgAdmin, "/orgs/{name}/teams", api::orgs::create_team)
         .get(OrgRead, "/orgs/{name}/teams/{team_id}", api::orgs::get_team)
@@ -2650,6 +2655,11 @@ pub(crate) fn build_all_routes(
             OrgAdmin,
             "/orgs/{name}/teams/{team_id}",
             api::orgs::delete_team,
+        )
+        .get(
+            OrgAdmin,
+            "/orgs/{name}/teams/{team_id}/left-access",
+            api::orgs::team_leftovers,
         )
         .get(
             OrgRead,
@@ -2665,6 +2675,11 @@ pub(crate) fn build_all_routes(
             OrgAdmin,
             "/orgs/{name}/teams/{team_id}/members/{user_id}",
             api::orgs::remove_team_member,
+        )
+        .get(
+            OrgAdmin,
+            "/orgs/{name}/teams/{team_id}/members/{user_id}/left-access",
+            api::orgs::team_member_leftovers,
         )
         // ── Notifications ──────────────────────────────────────────────────
         .get(
