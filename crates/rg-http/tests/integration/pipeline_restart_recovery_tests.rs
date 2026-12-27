@@ -663,6 +663,33 @@ async fn a_workspace_that_cannot_be_deleted_does_not_keep_the_others() {
     assert!(!next.exists(), "{} was left", next.display());
 }
 
+/// card_2db8bb951d6f: what kept a workspace on the disk goes away while the server
+/// runs, so it is deleted without a restart. The server speaks of each one that is
+/// in the way once.
+#[tokio::test]
+async fn a_workspace_that_could_not_be_deleted_is_tried_again() {
+    let fixture = fixture("again-owner", "again-repo").await;
+    let (first, ..) = seed_pipeline(&fixture, "canceled").await;
+    let (second, ..) = seed_pipeline(&fixture, "canceled").await;
+    let pass = || rg_http::remove_workspaces_of_finished_pipelines(&fixture.state);
+    let workspace = leave_workspace(&fixture, fixture.repo_id, first);
+    let held = worked_on_elsewhere(&fixture.repo_root, first);
+
+    assert_eq!(pass().await, 1);
+    assert_eq!(pass().await, 0, "it was said before");
+    let other = leave_workspace(&fixture, fixture.repo_id, second);
+    let other_held = worked_on_elsewhere(&fixture.repo_root, second);
+    assert_eq!(pass().await, 1, "one of the two is new");
+
+    drop((held, other_held));
+    assert_eq!(pass().await, 0);
+    assert!(!workspace.exists() && !other.exists());
+
+    leave_workspace(&fixture, fixture.repo_id, first);
+    let _held = worked_on_elsewhere(&fixture.repo_root, first);
+    assert_eq!(pass().await, 1, "it was gone in between");
+}
+
 /// card_c81ec7f0461d: a job in the queue can be taken by a registered runner at
 /// once. One the embedded runner had begun is not put there while its container
 /// may be at work: a runner is asked to do it, also where jobs run on external

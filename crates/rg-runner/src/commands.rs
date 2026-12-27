@@ -25,7 +25,8 @@ use crate::executor::{
 };
 use crate::job_mark::{retire_job, stop_abandoned_jobs, JobMark};
 use crate::workspace::{
-    job_artifact_path, sweep_stale_job_entries, MAX_EXTERNAL_JOB_TIMEOUT_SECS, STALE_JOB_ENTRY_AGE,
+    job_artifact_path, keep_sweeping_stale_job_entries, sweep_stale_job_entries, Unremoved,
+    MAX_EXTERNAL_JOB_TIMEOUT_SECS, STALE_JOB_ENTRY_AGE,
 };
 
 /// Connect timeout (TCP + TLS handshake only) for the runner's HTTP client.
@@ -605,15 +606,8 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
     // this process survives. A previous SIGKILL, OOM kill or container restart
     // ran none of those cleanups, so reclaim entries old enough that no valid
     // externally-run job can still own them before this process takes work.
-    let sweep = sweep_stale_job_entries(STALE_JOB_ENTRY_AGE).await;
-    if sweep != crate::workspace::SweepReport::default() {
-        tracing::info!(
-            removed = sweep.removed,
-            retained = sweep.retained,
-            failed = sweep.failed,
-            "swept runner job files left behind by a previous run"
-        );
-    }
+    let mut unremoved = Unremoved::default();
+    sweep_stale_job_entries(STALE_JOB_ENTRY_AGE, &mut unremoved).await;
     // The same for the Docker side: a steps container is started detached and
     // does nothing on its own, so one a killed runner left keeps its memory
     // and the job's workspace mount until something removes it.
@@ -680,7 +674,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
 
     // The poll-and-execute loop is the runner's whole working life; it returns
     // when the operator asks this process to stop.
-    run_jobs_until_shutdown(
+    let jobs = run_jobs_until_shutdown(
         client,
         resolved_server.to_string(),
         resolved_id,
@@ -690,8 +684,11 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
             containers_only,
         },
         shutdown_requested(),
-    )
-    .await;
+    );
+    tokio::select! {
+        () = jobs => {}
+        () = keep_sweeping_stale_job_entries(unremoved) => {}
+    }
 
     Ok(())
 }

@@ -207,6 +207,9 @@ question for a job. If the container is gone for good, delete the job's
 - anything on a file system without file locks. The runner warns about it when
   the job starts.
 
+Files of a job that were left behind and are two days old are deleted when a runner starts and every six hours while it runs. What
+it cannot delete, such as files a container wrote as root, it says once in its log.
+
 A runner also removes, when it starts and before each job in Docker, the
 containers of jobs that a reboot of its machine ended. It knows its machine by the
 host name and `/etc/machine-id`, because several machines may share one Docker

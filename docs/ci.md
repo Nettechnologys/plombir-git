@@ -543,9 +543,9 @@ so, also with `external_runners = true`.
 
 The workspace of a pipeline that has finished, `_ci_workspaces/<repository
 id>/<pipeline id>`, goes at the next start of the server if the one before was
-killed. It stays while the lock is held, while a process works in it, and while
+killed, and a running server tries again every six hours. It stays while the lock is held, while a process works in it, and while
 its `.containers` file is there. What cannot be deleted, such as files a
-container wrote as root, is one line in the server's log.
+container wrote as root, is said once in the server's log.
 
 On a file system without file locks only one server may run, and a pipeline
 interrupted there is not continued: cancel it and start it again.

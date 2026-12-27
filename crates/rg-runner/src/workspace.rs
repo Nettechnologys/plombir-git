@@ -7,6 +7,7 @@
 //! to a live job. Keeping the producers and the sweep's recognisers here is
 //! deliberate: a new filename must not silently land outside recovery.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,11 +46,15 @@ pub(crate) const MAX_EXTERNAL_JOB_TIMEOUT_SECS: i64 = 86_400;
 pub(crate) const STALE_JOB_ENTRY_AGE: Duration =
     Duration::from_secs(2 * MAX_EXTERNAL_JOB_TIMEOUT_SECS as u64);
 
-/// What one startup pass did.
+/// How often a running runner tries again what its first pass left.
+const STALE_JOB_ENTRIES_ASKED_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// What one pass did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SweepReport {
     pub(crate) removed: usize,
     pub(crate) retained: usize,
+    /// Could not be removed, and that was not said before.
     pub(crate) failed: usize,
 }
 
@@ -248,12 +253,44 @@ pub(crate) fn cleanup_root() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// Retire runner-owned job entries left by a process that could not clean up.
-pub(crate) async fn sweep_stale_job_entries(older_than: Duration) -> SweepReport {
-    sweep_stale_job_entries_in(&cleanup_root(), older_than).await
+/// The entries a runner has said it cannot remove. Those are the same ones each
+/// time, such as what a container wrote as root, and are said once.
+#[derive(Default)]
+pub(crate) struct Unremoved(BTreeSet<PathBuf>);
+
+/// Retire runner-owned job entries left by a process that could not clean up, and
+/// those this one could not remove at the end of a job.
+pub(crate) async fn sweep_stale_job_entries(
+    older_than: Duration,
+    unremoved: &mut Unremoved,
+) -> SweepReport {
+    let report = sweep_stale_job_entries_in(&cleanup_root(), older_than, unremoved).await;
+    if report.removed > 0 || report.failed > 0 {
+        tracing::info!(
+            removed = report.removed,
+            retained = report.retained,
+            failed = report.failed,
+            "swept runner job files left behind"
+        );
+    }
+    report
 }
 
-async fn sweep_stale_job_entries_in(temp_root: &Path, older_than: Duration) -> SweepReport {
+/// [`sweep_stale_job_entries`] every few hours, for as long as this is polled: a
+/// runner may go on for months, and nothing else comes back for these files.
+pub(crate) async fn keep_sweeping_stale_job_entries(mut unremoved: Unremoved) {
+    loop {
+        tokio::time::sleep(STALE_JOB_ENTRIES_ASKED_EVERY).await;
+        sweep_stale_job_entries(STALE_JOB_ENTRY_AGE, &mut unremoved).await;
+    }
+}
+
+async fn sweep_stale_job_entries_in(
+    temp_root: &Path,
+    older_than: Duration,
+    unremoved: &mut Unremoved,
+) -> SweepReport {
+    let said = std::mem::take(&mut unremoved.0);
     let jobs_root = jobs_root_in(temp_root);
     let mut report = SweepReport::default();
     let mut entries = match tokio::fs::read_dir(&jobs_root).await {
@@ -329,8 +366,11 @@ async fn sweep_stale_job_entries_in(temp_root: &Path, older_than: Duration) -> S
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "failed to remove abandoned runner job work");
-                report.failed += 1;
+                if !said.contains(&path) {
+                    tracing::warn!(path = %path.display(), %error, "failed to remove abandoned runner job work");
+                    report.failed += 1;
+                }
+                unremoved.0.insert(path);
             }
         }
     }
@@ -343,7 +383,7 @@ mod tests {
     use super::{
         cache_archive_path, cache_download_spool_path, job_artifact_path, job_mark_path,
         job_processes_path, job_workspace_path_in, sweep_stale_job_entries_in, sweep_tool_caches,
-        workspace_download_spool_path, SweepReport, SHARED_TOOL_CACHE_DIRECTORY,
+        workspace_download_spool_path, SweepReport, Unremoved, SHARED_TOOL_CACHE_DIRECTORY,
         STALE_JOB_ENTRY_AGE, TOOL_CACHES_DIRECTORY,
     };
     use std::path::Path;
@@ -381,7 +421,9 @@ mod tests {
 
         tokio::fs::remove_dir_all(&first).await.unwrap();
         assert_eq!(std::fs::read(second.join("checkout")).unwrap(), b"second");
-        let report = sweep_stale_job_entries_in(temp_root.path(), Duration::from_secs(0)).await;
+        let report =
+            sweep_stale_job_entries_in(temp_root.path(), Duration::ZERO, &mut Unremoved::default())
+                .await;
         assert_eq!(report.removed, 1);
         assert!(!second.exists());
     }
@@ -521,7 +563,12 @@ mod tests {
             true,
         );
 
-        let report = sweep_stale_job_entries_in(temp_root.path(), STALE_JOB_ENTRY_AGE).await;
+        let report = sweep_stale_job_entries_in(
+            temp_root.path(),
+            STALE_JOB_ENTRY_AGE,
+            &mut Unremoved::default(),
+        )
+        .await;
 
         assert_eq!(
             report,
@@ -571,17 +618,62 @@ mod tests {
         age(&mark, old, false);
         age(&processes, old, false);
 
-        sweep_stale_job_entries_in(temp_root.path(), STALE_JOB_ENTRY_AGE).await;
+        sweep_stale_job_entries_in(
+            temp_root.path(),
+            STALE_JOB_ENTRY_AGE,
+            &mut Unremoved::default(),
+        )
+        .await;
         for kept in [&mark, &processes, &workspace] {
             assert!(kept.exists(), "{} was removed", kept.display());
         }
 
         // Without the mark the rest is as old as anything else.
         std::fs::remove_file(&mark).expect("remove the mark");
-        sweep_stale_job_entries_in(temp_root.path(), STALE_JOB_ENTRY_AGE).await;
+        sweep_stale_job_entries_in(
+            temp_root.path(),
+            STALE_JOB_ENTRY_AGE,
+            &mut Unremoved::default(),
+        )
+        .await;
         for swept in [&processes, &workspace] {
             assert!(!swept.exists(), "{} was not retired", swept.display());
         }
+    }
+
+    /// card_2db8bb951d6f: what is in the way of a directory goes away while the
+    /// runner runs. Each one is said once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_entry_that_could_not_be_removed_is_tried_again() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp_root = tempfile::tempdir().expect("temporary root");
+        let workspace = job_workspace_path_in(temp_root.path(), 1);
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let jobs = workspace.parent().unwrap().to_path_buf();
+        let may_write = |mode| {
+            std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        may_write(0o500);
+        if std::fs::write(jobs.join("probe"), "").is_ok() {
+            eprintln!("skipped: this account may write anywhere");
+            return;
+        }
+
+        let mut unremoved = Unremoved::default();
+        let mut failed = Vec::new();
+        for _ in 0..2 {
+            let report =
+                sweep_stale_job_entries_in(temp_root.path(), Duration::ZERO, &mut unremoved).await;
+            failed.push(report.failed);
+        }
+        may_write(0o700);
+        assert_eq!(failed, [1, 0]);
+        let report =
+            sweep_stale_job_entries_in(temp_root.path(), Duration::ZERO, &mut unremoved).await;
+        assert_eq!((report.removed, report.failed), (1, 0));
+        assert!(!workspace.exists());
     }
 
     #[test]
@@ -601,6 +693,6 @@ mod tests {
         assert!(api_code.contains("cache_download_spool_path(workspace)"));
         assert!(api_code.contains("cache_archive_path(workspace)"));
         assert!(commands_code.contains("job_artifact_path(workspace)"));
-        assert!(commands_code.contains("sweep_stale_job_entries(STALE_JOB_ENTRY_AGE)"));
+        assert!(commands_code.contains("sweep_stale_job_entries(STALE_JOB_ENTRY_AGE, "));
     }
 }

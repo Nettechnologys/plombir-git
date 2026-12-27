@@ -1933,6 +1933,7 @@ async fn run_runner_watchdog(state: AppState, mut shutdown_rx: tokio::sync::watc
 
     let mut unsettled = api::runners::UnsettledJobs::new();
     let mut heard = hearing::Hearing::default();
+    let mut workspaces_asked = std::time::Instant::now();
     loop {
         // Check every 60 seconds
         for _ in 0..6 {
@@ -1981,6 +1982,13 @@ async fn run_runner_watchdog(state: AppState, mut shutdown_rx: tokio::sync::watc
         // 4. Imports whose worker is gone: one that panicked here, or another
         // server's that has stopped since.
         recover_abandoned_imports(&state).await;
+
+        // 5. Workspaces that could not be deleted. Not every minute: it reads
+        // every one there is, and most of what is in the way stays there.
+        if workspaces_asked.elapsed() >= WORKSPACES_ASKED_EVERY {
+            remove_workspaces_of_finished_pipelines(&state).await;
+            workspaces_asked = std::time::Instant::now();
+        }
     }
 }
 
@@ -2275,15 +2283,24 @@ async fn path_of_finished(state: &AppState, repo_id: i64) -> Result<std::path::P
     })
 }
 
-/// Delete the workspaces a killed server left of pipelines that are not going
-/// on.
+/// How often a running server tries again to delete the workspaces of finished
+/// pipelines.
+const WORKSPACES_ASKED_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// The workspaces this process has said it cannot delete.
+static UNDELETED_WORKSPACES: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Delete the workspaces of pipelines that are not going on: those a killed
+/// server left, and those a runner could not delete. How many could not be
+/// deleted that this process has not spoken of yet.
 ///
 /// The recovery reaches a finished pipeline by its containers, and a job on the
 /// host has none. A workspace left behind costs disk space and nothing else, so
-/// this is done once, at the start, one after another, and what could not be
-/// deleted is one line in the log: where containers write as root there can be
-/// many of those, the same ones at every start.
-async fn remove_workspaces_of_finished_pipelines(state: &AppState) {
+/// this is done at the start and every few hours, one after another. What could
+/// not be deleted is one line in the log, and none when it has been said: where
+/// containers write as root there can be many of those, the same ones each time.
+pub async fn remove_workspaces_of_finished_pipelines(state: &AppState) -> usize {
     let storage_root = state.repo_root.clone();
     let found = tokio::task::spawn_blocking(move || {
         rg_core::ci::workspaces::pipelines_with_a_workspace_alone(&storage_root)
@@ -2298,54 +2315,83 @@ async fn remove_workspaces_of_finished_pipelines(state: &AppState) {
                 error = %format!("{error:#}"),
                 "CI recovery: failed to look for workspaces of finished pipelines"
             );
-            return;
+            return 0;
         }
     };
     let mut removed = 0usize;
-    let mut left = 0usize;
+    let mut left = std::collections::BTreeSet::new();
+    let mut news = 0usize;
     let mut reason = String::new();
+    let said = |workspace: &std::path::PathBuf| {
+        UNDELETED_WORKSPACES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(workspace)
+    };
     for (repo_id, pipeline_id) in found {
         match remove_workspace_of(state, repo_id, pipeline_id).await {
             Ok(true) => removed += 1,
             Ok(false) => {}
             Err(error) => {
-                left += 1;
-                if left == 1 {
-                    reason = format!("pipeline {pipeline_id}: {error:#}");
+                let workspace =
+                    rg_core::ci::workspaces::workspace(&state.repo_root, repo_id, pipeline_id);
+                if !said(&workspace) {
+                    news += 1;
+                    if news == 1 {
+                        reason = format!("pipeline {pipeline_id}: {error:#}");
+                    }
                 }
+                left.insert(workspace);
             }
         }
     }
     if removed > 0 {
         tracing::info!(
             removed,
-            "CI recovery: deleted the workspaces of finished pipelines a killed server had left"
+            "CI recovery: deleted workspaces that were left of finished pipelines"
         );
     }
-    if left > 0 {
+    if news > 0 {
         tracing::warn!(
-            left,
+            news,
+            left = left.len(),
             first = %reason,
-            "CI recovery: some workspaces of finished pipelines were not deleted; the next start \
-             tries again"
+            "CI recovery: some workspaces of finished pipelines were not deleted; the server tries \
+             again every few hours and says no more about these"
         );
     }
+    let mut undeleted = UNDELETED_WORKSPACES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // One that is gone, and is there again later, is news.
+    undeleted.retain(|workspace| !workspace.starts_with(state.repo_root.as_path()));
+    undeleted.extend(left);
+    news
 }
 
 /// Delete the workspace of `pipeline_id`. `false` when the pipeline is not over,
 /// an error when somebody may be at work in the workspace.
 async fn remove_workspace_of(state: &AppState, repo_id: i64, pipeline_id: i64) -> Result<bool> {
-    let over = rg_db::ops::pipeline_ops::get_pipeline(&state.db, pipeline_id)
-        .await
-        .context("read a pipeline that has a workspace")?
-        .is_none_or(|row| rg_db::ops::pipeline_ops::is_finished_pipeline_work(&row.status));
-    if !over || rg_core::ci::embedded_runners::has_embedded_runner(pipeline_id) {
+    let is_over = async || {
+        let row = rg_db::ops::pipeline_ops::get_pipeline(&state.db, pipeline_id)
+            .await
+            .context("read a pipeline that has a workspace")?;
+        anyhow::Ok(
+            row.is_none_or(|row| rg_db::ops::pipeline_ops::is_finished_pipeline_work(&row.status))
+                && !rg_core::ci::embedded_runners::has_embedded_runner(pipeline_id),
+        )
+    };
+    if !is_over().await? {
         return Ok(false);
     }
     let lock = rg_core::ci::embedded_runners::take_left_over(&state.repo_root, pipeline_id)
         .await
         .context("ask whether somebody is still at work on the pipeline")?
         .context("somebody is still at work on it")?;
+    // The answer is older than the lock.
+    if !is_over().await? {
+        return Ok(false);
+    }
     let repo_path = path_of_finished(state, repo_id).await?;
     let storage_root = state.repo_root.clone();
     tokio::task::spawn_blocking(move || {
