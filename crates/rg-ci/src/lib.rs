@@ -1575,10 +1575,52 @@ impl PipelineGraph<'_> {
     }
 }
 
-/// The matrix of a job that reads what a needed job leaves.
+/// The matrix of a job that reads what a needed job leaves. One of a call that
+/// is refused has nothing to wait for: no job of that call runs, and this one is
+/// written without its matrix ([`expand_matrix`]), to fail as they do.
 fn waiting_matrix(job_config: &config::JobConfig) -> Option<&matrix::MatrixSpec> {
     let spec = job_config.actions_matrix.as_ref()?;
-    (!spec.needs_outputs().is_empty()).then_some(spec)
+    let refused = job_config.calls.iter().any(|call| call.refused.is_some());
+    (!refused && reads_needs(spec)).then_some(spec)
+}
+
+fn reads_needs(spec: &matrix::MatrixSpec) -> bool {
+    !spec.needs_outputs().is_empty()
+}
+
+/// Write an empty text for each input and matrix value a service reads that this
+/// variant does not have: a runner leaves the name of a variable it does not
+/// find in place. A secret of such a name is the runner's to fill in. A service whose image comes out empty is not started, as on
+/// GitHub, whose documentation makes a service conditional that way.
+fn read_unset_as_empty(context: &mut rg_process::ci_steps::JobContext, variant: &MatrixVariant) {
+    let secrets = context.secrets.as_ref();
+    let secret = |name: &str| secrets.is_some_and(|secrets| secrets.contains(name));
+    let services = &mut context.services;
+    let read = |text: &str, value: &dyn Fn(&str) -> Option<String>| {
+        rg_process::ci_steps::replace_placeholders(text, |name| {
+            let of_the_run = ["INPUT_", "EVENT_INPUT_", "MATRIX_"]
+                .iter()
+                .any(|context| name.starts_with(context));
+            let empty = variant.variables.get(name).is_none_or(String::is_empty);
+            if of_the_run && empty && !secret(name) {
+                return String::new();
+            }
+            value(name).unwrap_or_else(|| format!("${{{name}}}"))
+        })
+    };
+    for service in services.iter_mut() {
+        let credentials = service.credentials.iter_mut();
+        let fields = std::iter::once(&mut service.image)
+            .chain(service.env.values_mut())
+            .chain(credentials.flat_map(|login| [&mut login.username, &mut login.password]));
+        for field in fields {
+            *field = read(field, &|_| None);
+        }
+    }
+    services.retain(|service| {
+        let image = read(&service.image, &|name| variant.text(name));
+        !image.trim().is_empty()
+    });
 }
 
 /// What every job row of one pipeline is written against.
@@ -1619,7 +1661,7 @@ async fn create_variant_jobs(
         let (of_the_variant, mut built_in_actions) =
             with_actions_of_variant(rows, written_for_all, &variant)?;
         let job_config = of_the_variant.as_ref().unwrap_or(written_for_all);
-        let fields = resolve_action_job_fields(
+        let mut fields = resolve_action_job_fields(
             job_name,
             job_config,
             &variant,
@@ -1628,15 +1670,30 @@ async fn create_variant_jobs(
             commit_sha,
             repository,
         )?;
+        // Why the job must not start: a field that needs a value has none.
+        let mut field_refused = fields.refused.clone();
+        if built_in_actions.settled.is_none() {
+            field_refused = field_refused.or_else(|| fields.artifact_refused.clone());
+        }
         // Both executors refuse a value that is not an image reference
         // before it reaches `docker run`, but by then the pipeline is
         // published and the job just fails. Checked here, after a
         // matrix value has been rendered into it, the author gets the
         // rule back when the file is read (card_857c0d4ab7a6).
-        if let Some(image) = fields.image.as_deref() {
-            rg_process::image_reference::validate_image_reference(image).map_err(|rule| {
-                rg_core::error::invalid_request(format!("job '{}': {rule}", variant.name))
-            })?;
+        if let Some(Err(rule)) = fields
+            .image
+            .as_deref()
+            .map(rg_process::image_reference::validate_image_reference)
+        {
+            if fields.image_unset.is_empty() {
+                return Err(rg_core::error::invalid_request(format!(
+                    "job '{}': {rule}",
+                    variant.name
+                )));
+            }
+            let problem = format!("`container.image` is no image: {rule}");
+            field_refused.get_or_insert_with(|| fields.image_unset.refusal(&problem));
+            fields.image = None;
         }
         // A name a process cannot carry is never delivered, and
         // `PATH=/tmp` would be read as `PATH`: that is the file being
@@ -1706,7 +1763,10 @@ async fn create_variant_jobs(
         let context = match &job_config.job_context {
             Some(context) => {
                 let mut context = data.context(context);
-                built_in_actions.store_in(&mut context, rows, job_config, &variant)?;
+                read_unset_as_empty(&mut context, &variant);
+                let refused =
+                    built_in_actions.store_in(&mut context, rows, job_config, &variant)?;
+                field_refused = field_refused.or(refused);
                 let context = serde_json::to_string(&context).context("serialize job context")?;
                 let context = paid(context)?;
                 data.settled();
@@ -1732,7 +1792,12 @@ async fn create_variant_jobs(
                 .cloned()
                 .enumerate()
                 .map(|(index, mut step)| {
-                    step.name = step_label(&step.name, &context);
+                    let label = step_label(&step.name, &context);
+                    step.name = if label.trim().is_empty() {
+                        gitea_actions::unnamed_step(&step.run)
+                    } else {
+                        label
+                    };
                     if let Some(condition) = &mut step.condition {
                         *condition = gitea_actions::matrix_in_condition(condition, &variant);
                     }
@@ -1774,10 +1839,24 @@ async fn create_variant_jobs(
         // refusal back until the first deploy that actually needed the
         // approval.
         let environment = match fields.environment.as_deref() {
-            Some(environment_name) => Some((
-                paid(environment_name.to_owned())?,
-                resolve_job_environment(tx, repo_id, &variant.name, environment_name).await?,
-            )),
+            Some(environment_name) => {
+                match resolve_job_environment(tx, repo_id, &variant.name, environment_name).await {
+                    Ok(found) => Some((paid(environment_name.to_owned())?, found)),
+                    // What is left of the name is no name the author wrote.
+                    Err(error)
+                        if !fields.environment_unset.is_empty()
+                            && error
+                                .downcast_ref::<rg_core::error::InvalidRequest>()
+                                .is_some() =>
+                    {
+                        let problem = format!("`environment` names none: {error:#}");
+                        field_refused
+                            .get_or_insert_with(|| fields.environment_unset.refusal(&problem));
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             None => None,
         };
         // The job's own `if:` and that of every call it came through, each
@@ -1788,8 +1867,13 @@ async fn create_variant_jobs(
             &condition_variables(rows, job_config, &variant)?,
             &variant.in_conditions(),
         );
+        let mut unanswered = None;
         let own =
-            condition_when_written(job_config.condition.as_deref(), &needs, &condition_context)?;
+            condition_when_written(job_config.condition.as_deref(), &needs, &condition_context)
+                .unwrap_or_else(|reason| {
+                    unanswered = Some(reason);
+                    Some(true)
+                });
         let call_context = job_condition_context(rows, &Default::default(), &Default::default());
         let mut should_run = true;
         // What stands behind a call that cannot be made decides nothing.
@@ -1797,7 +1881,11 @@ async fn create_variant_jobs(
         let mut calls = Vec::with_capacity(job_config.calls.len());
         for call in &job_config.calls {
             let answer =
-                condition_when_written(call.condition.as_deref(), &call.needs, &call_context)?;
+                condition_when_written(call.condition.as_deref(), &call.needs, &call_context)
+                    .unwrap_or_else(|reason| {
+                        unanswered = Some(reason);
+                        Some(true)
+                    });
             should_run &= call_refused || answer != Some(false);
             call_refused |= call.refused.is_some();
             calls.push(config::CallGate {
@@ -1806,6 +1894,7 @@ async fn create_variant_jobs(
             });
         }
         should_run &= call_refused || own != Some(false);
+        refused = unanswered.or(field_refused).or(refused);
         let must_not_start = call_refused || refused.is_some();
         let start = if should_run && (waits_for_a_job(job_config) || must_not_start) {
             // Held until its stage is reached: then it runs, or is skipped
@@ -1861,7 +1950,7 @@ async fn create_variant_jobs(
             cache_paths: paid_if(cache_paths)?,
             artifacts: paid_if(artifacts)?,
             // A `continue-on-error` is about what the job runs.
-            allow_failure: !call_refused
+            allow_failure: !must_not_start
                 && fields
                     .allow_failure
                     .or(job_config.allow_failure)
@@ -2597,11 +2686,14 @@ fn shown_condition(job_config: &config::JobConfig) -> Option<String> {
 /// Every condition decided with the graph is decided here, so nothing but
 /// `needs` can put one off. Without `needs` nobody failed, which is the answer
 /// of every status function (card_9f2355c9bdf0).
+///
+/// `Err` says why there is no answer, for the log of the job that fails for it:
+/// only a value can spoil a condition by now, `fromJSON(github.ref_name)`.
 fn condition_when_written(
     condition: Option<&str>,
     needs: &std::collections::BTreeMap<String, String>,
     context: &std::collections::HashMap<String, String>,
-) -> Result<Option<bool>> {
+) -> std::result::Result<Option<bool>, String> {
     let Some(condition) = condition else {
         return Ok(Some(true));
     };
@@ -2610,14 +2702,9 @@ fn condition_when_written(
     {
         return Ok(None);
     }
-    // Only a value can spoil it by now, `fromJSON(github.ref_name)`.
     condition::evaluate_condition(condition, context)
         .map(Some)
-        .map_err(|error| {
-            rg_core::error::invalid_request(format!(
-                "`if: {condition}` could not be evaluated: {error:#}"
-            ))
-        })
+        .map_err(|error| format!("`if: {condition}` could not be evaluated: {error:#}\n"))
 }
 
 /// Whether a job waits for another one of its workflow, by its own `needs:` or
@@ -3470,15 +3557,24 @@ fn validate_execution_semantics(config: &CiConfig) -> Result<()> {
             let templates = job.action_templates.as_ref();
             let name_template = templates.and_then(|templates| templates.artifact_name.as_ref());
             let path_templates = templates.and_then(|templates| templates.artifact_paths.as_ref());
+            // One a variable left empty fails the job, not the file.
+            let unnamed = artifacts.name.as_deref() == Some("");
+            let pathless = artifacts.paths.iter().all(String::is_empty);
+            let of_actions = job.steps.is_some();
             let shaped;
-            let artifacts = if name_template.is_some() || path_templates.is_some() {
+            let artifacts = if name_template.is_some()
+                || path_templates.is_some()
+                || (of_actions && (unnamed || pathless))
+            {
                 shaped = config::ArtifactsConfig {
                     name: match name_template {
                         Some(_) => Some("artifact".to_owned()),
+                        None if of_actions && unnamed => Some("artifact".to_owned()),
                         None => artifacts.name.clone(),
                     },
                     paths: match path_templates {
                         Some(paths) => paths.iter().map(config::ActionTemplate::shape).collect(),
+                        None if of_actions && pathless => vec!["artifact".to_owned()],
                         None => artifacts.paths.clone(),
                     },
                 };
@@ -3635,6 +3731,9 @@ fn artifact_of_variant(
     let Some(artifacts) = &job_config.artifacts else {
         return Ok(None);
     };
+    if fields.artifact_refused.is_some() {
+        return Ok(None);
+    }
     let artifacts = config::ArtifactsConfig {
         name: fields
             .artifact_name
@@ -3754,7 +3853,8 @@ impl ActionsOfVariant {
         variant: &MatrixVariant,
     ) -> Result<Option<(String, Vec<String>)>> {
         let artifact = artifact_of_variant(job_config, fields, variant);
-        if artifact.is_ok() || self.settled.is_none() {
+        let unusable = artifact.is_err() || fields.artifact_refused.is_some();
+        if !unusable || self.settled.is_none() {
             return artifact;
         }
         for action in &mut self.at_run_time {
@@ -3765,14 +3865,16 @@ impl ActionsOfVariant {
         Ok(None)
     }
 
-    /// Fill in what the context of the job says of its built-in actions.
+    /// Fill in what the context of the job says of its built-in actions. The
+    /// answer is why the job cannot start, when one of them cannot be taken.
     fn store_in(
         mut self,
         context: &mut rg_process::ci_steps::JobContext,
         rows: &JobRowContext<'_>,
         job_config: &config::JobConfig,
         variant: &MatrixVariant,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
+        let mut refused = None;
         if let Some(job) = self.settled.take() {
             let fields = resolve_action_job_fields(
                 &variant.name,
@@ -3787,9 +3889,10 @@ impl ActionsOfVariant {
                 cache: cache_of_variant(&job, &fields, &JobData::of(rows, &job, variant)?),
                 artifact: artifact_of_variant(&job, &fields, variant)?,
             });
+            refused = fields.artifact_refused;
         }
         context.actions = self.stored(rows, job_config, variant)?;
-        Ok(())
+        Ok(refused)
     }
 
     /// [`JobContext::actions`](rg_process::ci_steps::JobContext::actions). The
@@ -4232,9 +4335,19 @@ struct MatrixVariant {
     budget: Budget,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct ResolvedActionJobFields {
+    /// Why the job must not start: a field that needs a value has none in this
+    /// run.
+    refused: Option<String>,
+    /// The same of its `actions/upload-artifact`, unless a step may still write
+    /// what that reads.
+    artifact_refused: Option<String>,
     image: Option<String>,
+    /// What `image` and `environment` read that has no value: a name such as
+    /// `deploy-` is no mistake of the file then.
+    image_unset: Unset,
+    environment_unset: Unset,
     tags: Option<Vec<String>>,
     environment: Option<String>,
     /// The rendered `actions/upload-artifact` name, when it was a template.
@@ -4290,6 +4403,10 @@ impl MatrixVariant {
     }
 }
 
+/// The text of `expression` in this variant. An input or a value of the matrix
+/// there is none of is empty, as GitHub reads a property a context does not
+/// have; an input nobody declares was refused with the file
+/// (`resolve_condition_inputs`).
 fn action_expression_value(
     expression: &config::ActionExpression,
     context: &ActionTemplateContext<'_, '_>,
@@ -4308,16 +4425,21 @@ fn action_expression_value(
         config::ActionExpression::GithubRepositoryOwner => {
             Some(context.repository.owner.to_owned())
         }
-        config::ActionExpression::Matrix(name) => {
-            named(&context.variant.coordinates, name).cloned()
+        config::ActionExpression::Matrix(name) => Some(
+            named(&context.variant.coordinates, name)
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        config::ActionExpression::Input(name) => {
+            let name = format!("INPUT_{}", name.to_ascii_uppercase().replace('-', "_"));
+            Some(context.variant.text(&name).unwrap_or_default())
         }
-        config::ActionExpression::Input(name) => context.variant.text(&format!(
-            "INPUT_{}",
-            name.to_ascii_uppercase().replace('-', "_")
-        )),
-        config::ActionExpression::EventInput(name) => context
-            .variant
-            .text(&gitea_actions::event_input_environment_name(name)),
+        config::ActionExpression::EventInput(name) => Some(
+            context
+                .variant
+                .text(&gitea_actions::event_input_environment_name(name))
+                .unwrap_or_default(),
+        ),
         config::ActionExpression::Unsupported(_) => None,
     }?;
     context.variant.budget.fits(value)
@@ -4355,6 +4477,37 @@ fn step_label(name: &str, context: &ActionTemplateContext<'_, '_>) -> String {
     }
 }
 
+/// What a run has no value for in one field of a job, by the names the workflow
+/// gives it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Unset(Vec<String>);
+
+impl Unset {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Why the job fails instead of running: `problem`, which these make.
+    fn refusal(&self, problem: &str) -> String {
+        let names = self.0.iter().map(|name| format!("`{name}`"));
+        let names = names.collect::<Vec<_>>().join(", ");
+        let why = if names.is_empty() {
+            String::new()
+        } else {
+            format!(" No value in this run: {names}.")
+        };
+        format!("The job was not started: {problem}.{why}\n")
+    }
+}
+
+/// The fields of one variant that hold an expression, rendered.
+///
+/// A value this run does not have costs only the job it is read in. One GitHub
+/// does without — a name, an environment — the job does not have either. One it
+/// cannot do without is [`ResolvedActionJobFields::refused`], and so is a
+/// container without an image: GitHub runs that job on its virtual machine, and
+/// here it would be the runner's own host, which a script written for a
+/// container is not to reach by an empty value.
 fn resolve_action_job_fields(
     job_name: &str,
     config: &config::JobConfig,
@@ -4364,18 +4517,16 @@ fn resolve_action_job_fields(
     sha: &str,
     repository: RepositoryName<'_>,
 ) -> Result<ResolvedActionJobFields> {
-    let Some(templates) = &config.action_templates else {
+    if config.action_templates.is_none() && config.steps.is_none() {
         return Ok(ResolvedActionJobFields {
             image: config.image.clone(),
             tags: config.tags.clone(),
             environment: config.environment.clone(),
-            artifact_name: None,
-            artifact_paths: None,
-            cache_paths: None,
-            display_name: None,
-            allow_failure: None,
+            ..Default::default()
         });
-    };
+    }
+    let none = config::ActionJobTemplates::default();
+    let templates = config.action_templates.as_ref().unwrap_or(&none);
     let context = ActionTemplateContext {
         variant,
         ref_name,
@@ -4384,13 +4535,36 @@ fn resolve_action_job_fields(
         repository,
     };
 
+    let unset = |field: &str, templates_of_field: &[config::ActionTemplate]| {
+        let read = templates_of_field
+            .iter()
+            .flat_map(config::ActionTemplate::expressions)
+            .filter(|expression| {
+                action_expression_value(expression, &context).is_some_and(|value| value.is_empty())
+            })
+            .map(config::ActionExpression::source_name);
+        let vars = templates.empty_vars.get(field).into_iter().flatten();
+        Unset(read.chain(vars.cloned()).collect())
+    };
+    let mut refused = None;
+
     let image = templates
         .image
         .as_ref()
         .map(|template| render_action_template(job_name, "container.image", template, &context))
         .transpose()?
         .or_else(|| config.image.clone());
-    let tags = templates
+    let image = if image.as_ref().is_some_and(|image| image.trim().is_empty()) {
+        let unset = unset("container.image", templates.image.as_slice());
+        refused = Some(unset.refusal(
+            "`container.image` is empty, and a job written for a container does not run on the \
+             runner's host",
+        ));
+        None
+    } else {
+        image
+    };
+    let mut tags = templates
         .tags
         .as_ref()
         .map(|templates| {
@@ -4401,16 +4575,27 @@ fn resolve_action_job_fields(
         })
         .transpose()?
         .or_else(|| config.tags.clone());
+    if let Some(tags) = &mut tags {
+        let labels = tags.len();
+        tags.retain(|label| !label.trim().is_empty());
+        if tags.len() < labels {
+            let unset = unset("runs-on", templates.tags.as_deref().unwrap_or_default());
+            let problem = "a label of `runs-on` is empty, and no runner has it";
+            refused.get_or_insert_with(|| unset.refusal(problem));
+        }
+    }
     let environment = templates
         .environment
         .as_ref()
         .map(|template| render_action_template(job_name, "environment.name", template, &context))
         .transpose()?
-        .or_else(|| config.environment.clone());
+        .or_else(|| config.environment.clone())
+        .filter(|environment| !environment.is_empty());
 
-    if environment.as_ref().is_some_and(|name| {
-        name.is_empty() || name.len() > 255 || name.chars().any(char::is_control)
-    }) {
+    if environment
+        .as_ref()
+        .is_some_and(|name| name.len() > 255 || name.chars().any(char::is_control))
+    {
         return Err(rg_core::error::invalid_request(format!(
             "job '{job_name}' has an invalid environment name"
         )));
@@ -4437,6 +4622,22 @@ fn resolve_action_job_fields(
     };
     let artifact_paths = render_paths("artifact path", &templates.artifact_paths)?;
     let cache_paths = render_paths("cache path", &templates.cache_paths)?;
+    let mut artifact_refused = None;
+    if let Some(artifacts) = &config.artifacts {
+        let name = artifact_name.as_ref().or(artifacts.name.as_ref());
+        let paths = artifact_paths.as_ref().unwrap_or(&artifacts.paths);
+        let name_template = templates.artifact_name.as_slice();
+        let path_templates = templates.artifact_paths.as_deref().unwrap_or_default();
+        for (field, empty, templates) in [
+            ("name", name.is_some_and(String::is_empty), name_template),
+            ("path", paths.iter().all(String::is_empty), path_templates),
+        ] {
+            if empty && artifact_refused.is_none() {
+                let problem = format!("the `{field}` of actions/upload-artifact is empty");
+                artifact_refused = Some(unset(field, templates).refusal(&problem));
+            }
+        }
+    }
 
     let display_name = templates
         .display_name
@@ -4462,6 +4663,12 @@ fn resolve_action_job_fields(
             match rendered.trim() {
                 "true" => Ok(true),
                 "false" => Ok(false),
+                "" => {
+                    let unset = unset("continue-on-error", std::slice::from_ref(template));
+                    let problem = "`continue-on-error` is empty, and must be true or false";
+                    refused.get_or_insert_with(|| unset.refusal(problem));
+                    Ok(false)
+                }
                 other => Err(rg_core::error::invalid_request(format!(
                     "job '{job_name}' continue-on-error must be true or false, and `{}` \
                      renders to `{other}`",
@@ -4472,6 +4679,10 @@ fn resolve_action_job_fields(
         .transpose()?;
 
     Ok(ResolvedActionJobFields {
+        image_unset: unset("container.image", templates.image.as_slice()),
+        environment_unset: unset("environment", templates.environment.as_slice()),
+        refused,
+        artifact_refused,
         image,
         tags,
         environment,
@@ -4501,7 +4712,11 @@ fn expand_matrix(
     // `anyhow` became a sanitized 500 that named neither the job nor the limit.
     let refused =
         |reason: String| rg_core::error::invalid_request(format!("job '{job_name}' {reason}"));
-    let combinations = if let Some(spec) = &config.actions_matrix {
+    let of_a_refused_call =
+        waiting_matrix(config).is_none() && config.actions_matrix.as_ref().is_some_and(reads_needs);
+    let combinations = if of_a_refused_call {
+        None
+    } else if let Some(spec) = &config.actions_matrix {
         let matrix = spec.resolve(|_| None).map_err(refused)?;
         Some(matrix::combinations(&matrix, budget).map_err(refused)?)
     } else if let Some(matrix) = &config.matrix {
@@ -19388,6 +19603,77 @@ jobs:
         }
     }
 
+    /// W17C-N4: a job whose matrix waits for another job of the refused call has
+    /// no variants to fail: it fails itself, with the reason of the call.
+    #[tokio::test]
+    async fn a_waiting_matrix_of_a_refused_call_fails_with_the_call() {
+        for written in ["", "    if: always()\n    continue-on-error: true\n"] {
+            let called = format!("on:\n  workflow_call:\n    inputs:\n      count:\n        type: number\njobs:\n  prep:\n    outputs:\n      list: ${{{{ steps.make.outputs.list }}}}\n    steps:\n      - id: make\n        run: echo 'list=[1,2]' >> \"$GITHUB_OUTPUT\"\n  work:\n    needs: prep\n{written}    strategy:\n      matrix:\n        n: ${{{{ fromJSON(needs.prep.outputs.list) }}}}\n    steps:\n      - run: echo \"n=${{{{ matrix.n }}}}\"\n");
+            let caller = "on:\n  push:\n  workflow_dispatch:\n    inputs:\n      count:\n        type: number\njobs:\n  call:\n    uses: ./.gitea/workflows/called.yml\n    with:\n      count: ${{ inputs.count }}\n";
+            let files = [("build.yml", caller), ("called.yml", called.as_str())];
+            let (jobs, pipeline, _db, _temp) =
+                run_workflows_for(&files, TestEvent::on("push", None)).await;
+            assert_eq!(pipeline.status, "failed", "{written}");
+            for name in ["build/call/prep", "build/call/work"] {
+                let job = &jobs[name];
+                let log = job.log.clone().unwrap_or_default();
+                assert_eq!(job.status, "failed", "{written} {name}: {log}");
+                assert!(log.contains("`inputs.count`"), "{written} {name}: {log}");
+                assert!(!job.allow_failure, "{written} {name}");
+            }
+
+            let (jobs, pipeline, _db, _temp) = run_workflows_for(
+                &files,
+                TestEvent::on(
+                    rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    Some(&[("count", "2")]),
+                ),
+            )
+            .await;
+            assert_eq!(pipeline.status, "success", "{written}");
+            assert_eq!(jobs.len(), 3, "{written}: {:?}", jobs.keys());
+        }
+    }
+
+    /// W17C-N5: one name may be an input of `workflow_dispatch` and of
+    /// `workflow_call`, of two types. What a call hands in is of the call's.
+    #[tokio::test]
+    async fn an_input_is_read_in_the_type_of_the_event_that_gave_it() {
+        let last = "on:\n  workflow_call:\n    inputs:\n      n:\n        type: number\njobs:\n  ship:\n    steps:\n      - run: echo \"n=[${{ inputs.n }}]\"\n";
+        for dispatched in ["x", "X"] {
+            let middle = format!("on:\n  workflow_dispatch:\n    inputs:\n      {dispatched}:\n        type: number\n  workflow_call:\n    inputs:\n      x:\n        type: string\njobs:\n  on:\n    uses: ./.gitea/workflows/last.yml\n    with:\n      n: ${{{{ inputs.x }}}}\n");
+            let first = "on: push\njobs:\n  call:\n    uses: ./.gitea/workflows/middle.yml\n    with:\n      x: '5'\n";
+            let error = publish_workflows_for(
+                &[
+                    ("first.yml", first),
+                    ("middle.yml", &middle),
+                    ("last.yml", last),
+                ],
+                &[],
+                TestEvent::on("push", None),
+            )
+            .await
+            .map(|_| ())
+            .expect_err("a text for a number");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("input 'n' must have type number"),
+                "{message}"
+            );
+
+            let (jobs, _pipeline, _db, _temp) = run_workflows_for(
+                &[("middle.yml", &middle), ("last.yml", last)],
+                TestEvent::on(
+                    rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    Some(&[(dispatched, "5")]),
+                ),
+            )
+            .await;
+            let log = jobs["middle/on/ship"].log.clone().unwrap_or_default();
+            assert!(log.contains("n=[5]"), "{dispatched}: {log}");
+        }
+    }
+
     /// An input the calling workflow does not declare is refused by name on any
     /// event, as it is in an `if:`.
     #[tokio::test]
@@ -19407,6 +19693,583 @@ jobs:
             message.contains("undeclared caller input 'tarqet'"),
             "{message}"
         );
+    }
+
+    /// The jobs of a push over a file whose `probe:` job is `job`, with a `test`
+    /// job beside it. `x` is an input of `workflow_dispatch` only.
+    async fn run_beside(
+        job: &str,
+        event: TestEvent<'_>,
+    ) -> (
+        std::collections::HashMap<String, rg_db::entities::pipeline_job::Model>,
+        rg_db::entities::pipeline::Model,
+        rg_db::DatabaseConnection,
+        tempfile::TempDir,
+    ) {
+        let called = "on:\n  workflow_call:\n    inputs:\n      text:\n        type: string\njobs:\n  ship:\n    steps:\n      - run: echo \"text=[${{ inputs.text }}]\"\n";
+        let caller = format!("on:\n  push:\n  workflow_dispatch:\n    inputs:\n      x:\n        type: string\njobs:\n  test:\n    steps:\n      - run: echo test\n  probe:\n{job}");
+        run_workflows_for(&[("build.yml", &caller), ("called.yml", called)], event).await
+    }
+
+    /// What `x` may be read as, each empty in a push.
+    const EMPTY_IN_A_PUSH: [&str; 3] = ["inputs.x", "github.event.inputs.x", "vars.NOBODY_SET"];
+
+    /// card_ee2fac248dc5: a value a push does not have is an empty text, and
+    /// where the job is no other without the field, it does without: its name is
+    /// the default one, and it has no environment.
+    #[tokio::test]
+    async fn a_field_left_empty_is_a_field_the_job_does_not_have() {
+        for expression in EMPTY_IN_A_PUSH {
+            for field in [
+                "    name: ${{ EXPR }}\n",
+                "    environment: ${{ EXPR }}\n",
+                "    environment:\n      name: ${{ EXPR }}\n",
+            ] {
+                let job = format!("{field}    steps:\n      - run: echo ran\n");
+                let job = job.replace("EXPR", expression);
+                let (jobs, pipeline, _db, _temp) =
+                    run_beside(&job, TestEvent::on("push", None)).await;
+                let probe = &jobs["build/probe"];
+                assert_eq!(probe.status, "success", "{job}: {:?}", probe.log);
+                assert_eq!(probe.display_name, None, "{job}");
+                assert_eq!(probe.environment_name, None, "{job}");
+                assert_eq!(probe.environment_id, None, "{job}");
+                assert_eq!(pipeline.status, "success", "{job}");
+            }
+        }
+    }
+
+    /// Where a field cannot be empty, or what is left of it is no value, the
+    /// job fails with the reason and never waits for a runner. The rest of the
+    /// file runs, and a job its own `if:` leaves out is skipped.
+    #[tokio::test]
+    async fn a_field_that_cannot_be_empty_fails_its_job_alone() {
+        let steps = "    steps:\n      - run: echo ran\n";
+        let upload = "    steps:\n      - run: echo a > a\n      - uses: actions/upload-artifact@v4\n        with:\n          name: NAME\n          path: PATH\n";
+        for expression in EMPTY_IN_A_PUSH {
+            for (field, job) in [
+                (
+                    "`runs-on`",
+                    format!("    runs-on: ${{{{ EXPR }}}}\n{steps}"),
+                ),
+                (
+                    "`runs-on`",
+                    format!("    runs-on: [linux, \"${{{{ EXPR }}}}\"]\n{steps}"),
+                ),
+                // On this runner a job without an image runs on the host.
+                (
+                    "`container.image`",
+                    format!("    container:\n      image: ${{{{ EXPR }}}}\n{steps}"),
+                ),
+                (
+                    "`container.image`",
+                    format!("    container:\n      image: node:${{{{ EXPR }}}}\n{steps}"),
+                ),
+                (
+                    "`container.image`",
+                    format!("    container: ${{{{ EXPR }}}}\n{steps}"),
+                ),
+                (
+                    "`container.image`",
+                    format!("    container: node:${{{{ EXPR }}}}\n{steps}"),
+                ),
+                (
+                    "`environment`",
+                    format!("    environment: deploy-${{{{ EXPR }}}}\n{steps}"),
+                ),
+                (
+                    "`continue-on-error`",
+                    format!("    continue-on-error: ${{{{ EXPR }}}}\n{steps}"),
+                ),
+                (
+                    "actions/upload-artifact",
+                    upload.replace("NAME", "${{ EXPR }}").replace("PATH", "a"),
+                ),
+                (
+                    "actions/upload-artifact",
+                    upload.replace("NAME", "a").replace("PATH", "${{ EXPR }}"),
+                ),
+            ] {
+                // `vars` are not read there on any event.
+                if field == "`continue-on-error`" && expression.starts_with("vars.") {
+                    continue;
+                }
+                let job = job.replace("EXPR", expression);
+                let (jobs, pipeline, _db, _temp) =
+                    run_beside(&job, TestEvent::on("push", None)).await;
+                let probe = &jobs["build/probe"];
+                let log = probe.log.clone().unwrap_or_default();
+                assert_eq!(probe.status, "failed", "{job}: {log}");
+                assert!(log.contains(field), "{job}: {log}");
+                assert!(log.contains(expression), "{job}: {log}");
+                assert!(!log.contains("ran\n"), "{job}: {log}");
+                assert_eq!(probe.artifacts, None, "{job}");
+                assert_eq!(jobs["build/test"].status, "success", "{job}");
+                assert_eq!(pipeline.status, "failed", "{job}");
+
+                let by_hand = format!("    if: github.event_name == 'workflow_dispatch'\n{job}");
+                let (jobs, pipeline, _db, _temp) =
+                    run_beside(&by_hand, TestEvent::on("push", None)).await;
+                assert_eq!(jobs["build/probe"].status, "skipped", "{job}");
+                assert_eq!(pipeline.status, "success", "{job}");
+            }
+        }
+    }
+
+    /// `fromJSON` of nothing is no answer to an `if:`: it is asked of the job, or
+    /// of the step, which fails for it, and not of the file.
+    #[tokio::test]
+    async fn a_condition_of_an_empty_value_fails_only_what_asks_it() {
+        for expression in EMPTY_IN_A_PUSH {
+            for (job, reached) in [
+                (
+                    "    if: fromJSON(EXPR) == 1\n    steps:\n      - run: echo ran\n",
+                    false,
+                ),
+                (
+                    "    needs: test\n    if: fromJSON(EXPR) == 1\n    steps:\n      - run: echo ran\n",
+                    false,
+                ),
+                (
+                    "    steps:\n      - run: echo ran\n      - run: echo asked\n        if: fromJSON(EXPR) == 1\n",
+                    true,
+                ),
+            ] {
+                let job = job.replace("EXPR", expression);
+                let (jobs, pipeline, _db, _temp) =
+                    run_beside(&job, TestEvent::on("push", None)).await;
+                let probe = &jobs["build/probe"];
+                let log = probe.log.clone().unwrap_or_default();
+                assert_eq!(probe.status, "failed", "{job}: {log}");
+                assert!(log.contains("fromJSON"), "{job}: {log}");
+                assert_eq!(log.contains("ran\n"), reached, "{job}: {log}");
+                assert_eq!(jobs["build/test"].status, "success", "{job}");
+                assert_eq!(pipeline.status, "failed", "{job}");
+            }
+        }
+    }
+
+    /// An image written empty is no more a leave to run on the host than one that
+    /// came out empty: a variant that was given none.
+    #[tokio::test]
+    async fn a_job_written_for_a_container_never_runs_on_the_host() {
+        for (container, matrix) in [
+            ("    container:\n      image: ''\n", ""),
+            ("    container: ''\n", ""),
+            (
+                "    container: ${{ matrix.image }}\n",
+                "    strategy:\n      matrix:\n        image: ['']\n",
+            ),
+            ("    container:\n      image: ' '\n", ""),
+            (
+                "    container:\n      image: ''\n      env: { OF_THE_CONTAINER: x }\n    continue-on-error: true\n",
+                "",
+            ),
+            (
+                "    container:\n      image: ${{ matrix.image }}\n",
+                "    strategy:\n      matrix:\n        image: ['']\n",
+            ),
+            (
+                "    container:\n      image: ${{ matrix.image }}\n",
+                "    strategy:\n      matrix:\n        n: [1]\n",
+            ),
+        ] {
+            let job = format!("{matrix}{container}    steps:\n      - run: echo ran\n");
+            let (jobs, pipeline, _db, _temp) = run_beside(&job, TestEvent::on("push", None)).await;
+            let (_, probe) = jobs
+                .iter()
+                .find(|(name, _)| name.starts_with("build/probe"))
+                .unwrap();
+            let log = probe.log.clone().unwrap_or_default();
+            assert_eq!(probe.status, "failed", "{job}: {log}");
+            assert!(log.contains("`container.image` is empty"), "{job}: {log}");
+            assert!(!log.contains("ran\n"), "{job}: {log}");
+            assert_eq!(jobs["build/test"].status, "success", "{job}");
+            assert_eq!(pipeline.status, "failed", "{job}");
+        }
+    }
+
+    /// card_b83687929502: `container: node:20` and a service given as its image
+    /// alone are what the mapping with that `image` is.
+    #[tokio::test]
+    async fn an_image_alone_is_the_mapping_with_that_image() {
+        for (written, image) in [
+            ("node:20", "node:20"),
+            ("registry.example.com:5000/a/b@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "registry.example.com:5000/a/b@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            ("${{ matrix.image }}", "node:22"),
+            ("node:${{ inputs.x }}", "node:18"),
+            ("${{ vars.IMAGE }}", "node:16"),
+        ] {
+            let mut of_a_form = Vec::new();
+            for (container, service) in [
+                (format!(" {written}"), format!(" {written}")),
+                (
+                    format!("\n      image: {written}"),
+                    format!("\n          image: {written}"),
+                ),
+            ] {
+                let workflow = format!("on:\n  workflow_dispatch:\n    inputs:\n      x:\n        type: string\njobs:\n  build:\n    strategy:\n      matrix:\n        image: ['node:22']\n    container:{container}\n    services:\n      db:{service}\n    steps:\n      - run: echo ran\n");
+                let (db, pipeline_id, _, _temp) = publish_pipeline_for(
+                    &workflow,
+                    &[],
+                    TestEvent {
+                        vars: &[("IMAGE", "node:16")],
+                        ..TestEvent::on(
+                            rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                            Some(&[("x", "18")]),
+                        )
+                    },
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{written}: {error:#}"));
+                let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                    .await
+                    .unwrap();
+                assert_eq!(jobs[0].image.as_deref(), Some(image), "{written}");
+                let context = jobs[0].job_context.as_deref().unwrap();
+                let context: serde_json::Value = serde_json::from_str(context).unwrap();
+                of_a_form.push(context["services"].clone());
+            }
+            assert_eq!(of_a_form[0][0]["key"], "db", "{written}");
+            assert_eq!(of_a_form[0], of_a_form[1], "{written}");
+        }
+    }
+
+    /// GitHub: "If `jobs.<job_id>.services.<service_id>.image` is assigned an empty
+    /// string, the service will not start." The job runs without it, and needs no
+    /// Docker for its sake.
+    #[tokio::test]
+    async fn a_service_whose_image_comes_out_empty_is_not_started() {
+        let matrix = "    strategy:\n      matrix:\n        image: ['']\n";
+        let expressions = EMPTY_IN_A_PUSH
+            .iter()
+            .copied()
+            .chain(["matrix.image", "matrix.none"]);
+        for expression in expressions {
+            for service in ["db: ${{ EXPR }}", "db:\n        image: ${{ EXPR }}"] {
+                let service = service.replace("EXPR", expression);
+                let job = format!(
+                    "{matrix}    services:\n      {service}\n    steps:\n      - run: echo ran\n"
+                );
+                let (jobs, pipeline, _db, _temp) =
+                    run_beside(&job, TestEvent::on("push", None)).await;
+                let (_, probe) = jobs
+                    .iter()
+                    .find(|(name, _)| name.starts_with("build/probe"))
+                    .unwrap();
+                assert_eq!(probe.status, "success", "{job}: {:?}", probe.log);
+                assert_eq!(pipeline.status, "success", "{job}");
+            }
+        }
+        // One written empty is a mistake of the file, on GitHub too.
+        for service in ["db: ''", "db:\n        image: ''"] {
+            let workflow = format!("on: push\njobs:\n  a:\n    services:\n      {service}\n    steps:\n      - run: echo ran\n");
+            let error = publish_pipeline_for(&workflow, &[], TestEvent::on("push", None))
+                .await
+                .map(|_| ())
+                .expect_err(service);
+            let message = format!("{error:#}");
+            assert!(message.contains("services.db.image is empty"), "{message}");
+        }
+    }
+
+    /// The other fields of a service read a value the run does not have as empty
+    /// too, and what is left of its image is for its own job to fail for.
+    #[tokio::test]
+    async fn a_service_reads_a_value_a_run_does_not_have_as_empty() {
+        for expression in EMPTY_IN_A_PUSH {
+            let job = "    services:\n      db:\n        image: postgres:16\n        env:\n          NAME: a[${{ EXPR }}]\n          KEY: ${{ secrets.MATRIX_TOKEN }}\n      cache:\n        image: redis:${{ EXPR }}\n        credentials:\n          username: ${{ EXPR }}\n          password: b[${{ EXPR }}]\n    steps:\n      - run: echo ran\n";
+            let job = job.replace("EXPR", expression);
+            let (jobs, _pipeline, _db, _temp) = run_beside(&job, TestEvent::on("push", None)).await;
+            assert_eq!(jobs["build/test"].status, "success", "{job}");
+            let context = jobs["build/probe"].job_context.as_deref().unwrap();
+            let context: serde_json::Value = serde_json::from_str(context).unwrap();
+            let services = context["services"].as_array().unwrap();
+            let service = |key: &str| {
+                services
+                    .iter()
+                    .find(|service| service["key"] == key)
+                    .unwrap()
+            };
+            assert_eq!(service("db")["env"]["NAME"], "a[]", "{job}");
+            assert_eq!(service("db")["env"]["KEY"], "${MATRIX_TOKEN}", "{job}");
+            assert_eq!(service("cache")["image"], "redis:", "{job}");
+            assert_eq!(service("cache")["credentials"]["username"], "", "{job}");
+            assert_eq!(service("cache")["credentials"]["password"], "b[]", "{job}");
+        }
+    }
+
+    /// W18E-R2: a job that never ran has nothing a `continue-on-error` could be
+    /// about. Whether its `if:` has no answer as the graph is written or once the
+    /// job it needs is over, or its matrix cannot be made, the pipeline is red,
+    /// and a branch that asks for a green one takes no merge.
+    #[tokio::test]
+    async fn a_job_that_could_not_be_started_lets_nothing_be_merged() {
+        use sea_orm::ActiveValue::{NotSet, Set};
+
+        let steps = "    continue-on-error: true\n    steps:\n";
+        for (job, merges) in [
+            (
+                format!("    if: fromJSON(inputs.x) == 1\n{steps}      - run: echo ran\n"),
+                false,
+            ),
+            (
+                format!("    needs: test\n    if: fromJSON(inputs.x) == 1\n{steps}      - run: echo ran\n"),
+                false,
+            ),
+            (
+                format!("    needs: test\n    strategy:\n      matrix:\n        n: ${{{{ fromJSON(needs.test.outputs.none) }}}}\n{steps}      - run: echo ran\n"),
+                false,
+            ),
+            // Only the end of the job it needs says that this one has no answer.
+            (
+                format!("    needs: test\n    if: fromJSON(needs.test.outputs.none) == 1\n{steps}      - run: echo ran\n"),
+                false,
+            ),
+            // One that ran and failed is what `continue-on-error` is for.
+            (format!("{steps}      - run: exit 3\n"), true),
+        ] {
+            let (jobs, pipeline, db, temp) = run_beside(&job, TestEvent::on("push", None)).await;
+            let probe = &jobs["build/probe"];
+            let log = probe.log.clone().unwrap_or_default();
+            assert_eq!(probe.status, "failed", "{job}: {log}");
+            assert!(!log.contains("ran\n"), "{job}: {log}");
+            assert_eq!(probe.allow_failure, merges, "{job}: {log}");
+            let expected = if merges { "success" } else { "failed" };
+            assert_eq!(pipeline.status, expected, "{job}: {log}");
+
+            let owner = rg_db::ops::user_ops::find_by_username(&db, "step-owner")
+                .await
+                .unwrap()
+                .unwrap();
+            let now = chrono::Utc::now();
+            let pr = rg_db::ops::pull_request_ops::create(
+                &db,
+                rg_db::entities::pull_request::ActiveModel {
+                    repo_id: Set(pipeline.repo_id),
+                    number: Set(1),
+                    title: Set("one".into()),
+                    state: Set("open".into()),
+                    is_draft: Set(false),
+                    auto_merge_enabled: Set(false),
+                    author_id: Set(owner.id),
+                    head_branch: Set("main".into()),
+                    base_branch: Set("release".into()),
+                    head_sha: Set(Some(pipeline.commit_sha.clone())),
+                    head_is_external: Set(false),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            rg_db::ops::protected_branch_ops::create_with_push_grants(
+                &db,
+                rg_db::entities::protected_branch::ActiveModel {
+                    id: NotSet,
+                    repo_id: Set(pipeline.repo_id),
+                    branch_name: Set("release".into()),
+                    require_pr: Set(true),
+                    require_status_check: Set(true),
+                    required_status_checks: Set(None),
+                    require_approval: Set(false),
+                    required_approvals: Set(None),
+                    allow_force_push: Set(false),
+                    require_signed_commits: Set(false),
+                    allowed_push_user_ids: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            let verdict = rg_core::branch_protection::service::check_merge_allowed(
+                &db,
+                temp.path(),
+                pipeline.repo_id,
+                "release",
+                pr.id,
+            )
+            .await;
+            assert_eq!(verdict.is_ok(), merges, "{job}: {:?}", verdict.err());
+        }
+    }
+
+    /// A variant of a matrix without the value its label is made of fails; the
+    /// other variants run.
+    #[tokio::test]
+    async fn a_variant_without_a_label_fails_alone() {
+        let job = "    strategy:\n      fail-fast: false\n      matrix:\n        include:\n          - name: a\n            os: ubuntu-latest\n          - name: b\n    runs-on: ${{ matrix.os }}\n    steps:\n      - run: echo ran\n";
+        let (jobs, _pipeline, _db, _temp) = run_beside(job, TestEvent::on("push", None)).await;
+        let of = |variant: &str| {
+            let (_, job) = jobs
+                .iter()
+                .find(|(name, _)| name.contains(variant))
+                .unwrap_or_else(|| panic!("{variant}: {:?}", jobs.keys()));
+            (job.status.clone(), job.log.clone().unwrap_or_default())
+        };
+        assert_eq!(of("name=a").0, "success");
+        let (status, log) = of("name=b");
+        assert_eq!(status, "failed", "{log}");
+        assert!(
+            log.contains("`runs-on`") && log.contains("matrix.os"),
+            "{log}"
+        );
+        assert_eq!(jobs["build/test"].status, "success");
+    }
+
+    /// W18E-R3: under `strategy.fail-fast` a variant that could not be started
+    /// cancels the others like one that ran and failed, wherever it stands in the
+    /// matrix and whatever `continue-on-error` says.
+    #[tokio::test]
+    async fn a_variant_that_could_not_be_started_cancels_the_others() {
+        let label = "    runs-on: ${{ matrix.v }}\n";
+        let held = "    needs: test\n    continue-on-error: true\n    if: matrix.v == 'b' || fromJSON(needs.test.outputs.none) == 1\n";
+        for (fields, values, broken) in [
+            (label, "['', ubuntu-latest]", "[v=]"),
+            (label, "[ubuntu-latest, '']", "[v=]"),
+            (held, "[a, b]", "[v=a]"),
+            (held, "[b, a]", "[v=a]"),
+        ] {
+            for (fail_fast, other) in [("true", "canceled"), ("false", "success")] {
+                let job = format!("{fields}    strategy:\n      fail-fast: {fail_fast}\n      matrix:\n        v: {values}\n    steps:\n      - run: echo ran\n");
+                let (jobs, pipeline, _db, _temp) =
+                    run_beside(&job, TestEvent::on("push", None)).await;
+                let variants = jobs.iter().filter(|(name, _)| name.contains("probe ["));
+                let (failed, others): (Vec<_>, Vec<_>) =
+                    variants.partition(|(name, _)| name.ends_with(broken));
+                let ([(name, failed)], [(_, neighbour)]) = (&failed[..], &others[..]) else {
+                    panic!("{job}: {:?}", jobs.keys())
+                };
+                assert_eq!(failed.status, "failed", "{job}: {:?}", failed.log);
+                let log = neighbour.log.clone().unwrap_or_default();
+                assert_eq!(neighbour.status, other, "{job}: {log}");
+                assert_eq!(
+                    log.contains(&format!(
+                        "`{name}` failed, and the matrix job's strategy.fail-fast is on"
+                    )),
+                    other == "canceled",
+                    "{job}: {log}"
+                );
+                assert_eq!(pipeline.status, "failed", "{job}");
+            }
+        }
+    }
+
+    /// An environment left empty is none: the job waits for nobody, and has
+    /// neither the secrets of an environment nor its row. One that is named is
+    /// gated as ever.
+    #[tokio::test]
+    async fn an_empty_environment_opens_nothing() {
+        let job = "    environment: ${{ inputs.x }}\n    steps:\n      - run: echo deploy\n";
+        let caller = format!("on:\n  push:\n  workflow_dispatch:\n    inputs:\n      x:\n        type: string\njobs:\n  probe:\n{job}");
+        for (event, inputs, environment, status) in [
+            ("push", None, None, "pending"),
+            (
+                rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                Some(&[("x", "")][..]),
+                None,
+                "pending",
+            ),
+            (
+                rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                Some(&[("x", "production")][..]),
+                Some("production"),
+                "waiting_approval",
+            ),
+        ] {
+            let (db, pipeline_id, repo_id, _temp) = publish_pipeline_for(
+                &caller,
+                &[("production", true)],
+                TestEvent::on(event, inputs),
+            )
+            .await
+            .expect("published");
+            let production =
+                rg_db::ops::ci_environment_ops::find_by_name(&db, repo_id, "production")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            for (scope, name) in [(None, "SHARED"), (Some(production.id), "DEPLOY_KEY")] {
+                rg_db::ops::ci_secret_ops::upsert(&db, repo_id, scope, name, "sealed", 1)
+                    .await
+                    .unwrap();
+            }
+            let job = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(job.status, status, "{event} {inputs:?}");
+            assert_eq!(
+                job.environment_name.as_deref(),
+                environment,
+                "{event} {inputs:?}"
+            );
+            assert_eq!(
+                job.environment_id,
+                environment.map(|_| production.id),
+                "{event} {inputs:?}"
+            );
+            let mut secrets =
+                rg_db::ops::ci_secret_ops::list_for_job(&db, repo_id, job.environment_id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|secret| secret.name)
+                    .collect::<Vec<_>>();
+            secrets.sort();
+            let expected: &[&str] = match environment {
+                Some(_) => &["DEPLOY_KEY", "SHARED"],
+                None => &["SHARED"],
+            };
+            assert_eq!(secrets, expected, "{event} {inputs:?}");
+        }
+    }
+
+    /// `github.event.inputs.x` is handed on to a called workflow as `inputs.x`
+    /// is: as the text of the dispatch, and empty in a push.
+    #[tokio::test]
+    async fn a_dispatch_input_of_the_event_is_handed_on() {
+        let job = "    uses: ./.gitea/workflows/called.yml\n    with:\n      text: ${{ github.event.inputs.X }}\n";
+        for (event, inputs, line) in [
+            ("push", None, "text=[]"),
+            (
+                rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                Some(&[("x", "typed")][..]),
+                "text=[typed]",
+            ),
+        ] {
+            let (jobs, pipeline, _db, _temp) = run_beside(job, TestEvent::on(event, inputs)).await;
+            let log = jobs["build/probe/ship"].log.clone().unwrap_or_default();
+            assert!(log.contains(line), "{event}: {log}");
+            assert_eq!(pipeline.status, "success", "{event}");
+        }
+    }
+
+    /// A name the workflow does not declare is a mistake of the file, not a
+    /// value this run is without: it is refused wherever it stands.
+    #[tokio::test]
+    async fn an_undeclared_input_in_a_job_field_refuses_the_file() {
+        for field in [
+            "name: ${{ inputs.typo }}",
+            "runs-on: ${{ inputs.typo }}",
+            "environment: ${{ inputs.typo }}",
+            "continue-on-error: ${{ inputs.typo }}",
+            "continue-on-error: ${{ github.event.inputs.typo }}",
+        ] {
+            let caller = format!("on:\n  push:\n  workflow_dispatch:\n    inputs:\n      x:\n        type: string\njobs:\n  probe:\n    {field}\n    steps:\n      - run: echo ran\n");
+            let error = publish_pipeline_for(&caller, &[], TestEvent::on("push", None))
+                .await
+                .map(|_| ())
+                .expect_err(field);
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("inputs.typo") && message.contains("declare"),
+                "{field}: {message}"
+            );
+        }
     }
 
     /// The condition of a calling job is judged like any other: a name it
@@ -21037,6 +21900,7 @@ jobs:
                 token_permissions: _,
                 calls: _,
                 needs_of_caller: _,
+                empty_vars: _,
                 input_variables: _,
                 // "the outputs of a call" below.
                 needed_calls: _,

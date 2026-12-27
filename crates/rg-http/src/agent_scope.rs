@@ -43,6 +43,7 @@ use axum::response::{IntoResponse, Response};
 use sea_orm::DatabaseConnection;
 
 use crate::error::AppError;
+use crate::log_redaction::redact_path;
 use crate::route_table::Access;
 
 /// The one REST route a tool-confined token may call directly.
@@ -366,7 +367,7 @@ pub(crate) async fn enforce(
                 "reason": "mcp_route",
                 "tool": call.tool,
                 "method": req.method().as_str(),
-                "path": req.uri().path(),
+                "path": redact_path(req.uri().path()),
                 "route": &*route,
             });
             let refusal = match &grant {
@@ -389,7 +390,7 @@ pub(crate) async fn enforce(
     }
 
     let method = req.method().to_string();
-    let path = req.uri().path().to_string();
+    let path = redact_path(req.uri().path()).into_owned();
     let (mut parts, body) = req.into_parts();
 
     // A repository-level route is about one repository, and so is a route of a
@@ -453,7 +454,7 @@ pub(crate) async fn enforce(
     // An unknown repository and one outside the allow-list get the same answer,
     // so the confinement is not an existence oracle the account did not have.
     let target = match (&owner, &name) {
-        (Some(owner), Some(name)) => format!("{owner}/{name}"),
+        (Some(owner), Some(name)) => redact_path(&format!("{owner}/{name}")).into_owned(),
         _ => path.clone(),
     };
     grant

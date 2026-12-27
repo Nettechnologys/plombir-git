@@ -18,6 +18,7 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Markdown from '#lib/components/Markdown.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -292,7 +293,7 @@
               </span>
             </div>
             {#if milestone.description}
-              <p>{milestone.description}</p>
+              <div class="milestone-description"><Markdown text={milestone.description} /></div>
             {/if}
             <div class="milestone-meta">
               {milestone.due_date
@@ -338,7 +339,7 @@
   .milestone-main { min-width: 0; }
   .milestone-title-row { display: flex; align-items: center; gap: 8px; }
   .milestone h2 { margin: 0; font-size: 16px; }
-  .milestone p { margin: 8px 0; color: var(--text-secondary); white-space: pre-wrap; }
+  .milestone-description { margin: 8px 0; color: var(--text-secondary); }
   .milestone-meta { font-size: 12px; color: var(--text-muted); }
   .state-badge { border-radius: 10px; padding: 2px 8px; font-size: 11px; background: var(--success-bg); color: var(--success-text); }
   .state-badge.closed { background: var(--neutral-bg); color: var(--text-secondary); }

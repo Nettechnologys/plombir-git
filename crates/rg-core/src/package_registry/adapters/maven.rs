@@ -722,7 +722,7 @@ mod bundle_tests {
         );
         let refused = coordinates(bundle(2 * 1024 * 1024)).expect_err("a name of 2 MiB is held");
         assert!(
-            format!("{refused:#}").contains("unpacks to more"),
+            format!("{refused:#}").contains("before its content"),
             "{refused:#}"
         );
     }

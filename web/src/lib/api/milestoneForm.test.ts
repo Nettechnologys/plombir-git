@@ -66,6 +66,21 @@ describe('milestone form payloads', () => {
     expect(dueDateForInput('2030-01-01T00:00:00Z')).toBe('2030-01-01');
   });
 
+	it('shows the description as Markdown, and nothing in it that runs', async () => {
+		milestones.list.mockResolvedValue([
+			{ ...milestone, description: '- [x] price\n- [ ] stock\n\n<b onclick="alert(1)">bold</b> [x](javascript:alert(1))' },
+		]);
+		rendered = await renderComponent(MilestonesPage);
+		const description = element(rendered.container, '.milestone .markdown-body');
+		const boxes = Array.from(description.querySelectorAll('input'));
+		expect(boxes.map((box) => [box.type, box.disabled, box.checked])).toEqual([
+			['checkbox', true, true],
+			['checkbox', true, false],
+		]);
+		expect(description.querySelector('[onclick], [href]')).toBeNull();
+		expect(description.textContent).toContain('bold');
+	});
+
 	it('submits explicit clears from the rendered milestone editor', async () => {
 		rendered = await renderComponent(MilestonesPage);
 		await click(button(rendered.container, 'Edit'));

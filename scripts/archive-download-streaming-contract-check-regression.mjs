@@ -84,22 +84,33 @@ pub async fn download_archive(
     source: GitStreamSource,
 ) -> Body {
     tokio::spawn(async move {
-        let ended = pump_child_stdout(&mut stdout, &tx, head, idle, idle_secs, &source).await;
-        if ended == PumpEnd::Eof {
-            drop(tx.send(Err(std::io::Error::other("git exited non-zero mid-response"))).await);
+        let pumped = pump_child_stdout(&mut stdout, &outlet, head, idle_secs, &source).await;
+        let status = child.wait().await;
+        match (pumped, status) {
+            (Ok(()), Ok(status)) if status.success() => outlet.finish(),
+            _ => outlet.fail(std::io::Error::other("git exited non-zero mid-response")),
         }
     });
-    Body::new(http_body_util::StreamBody::new(frame_stream))
+    outflow.into_body()
+}
+
+impl futures::Stream for Outflow {
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(match end {
+            Some(Ok(())) => None,
+            Some(Err(error)) => Some(Err(error)),
+            None => Some(Err(std::io::Error::other("the response was cut short"))),
+        })
+    }
 }
 
 async fn pump_child_stdout<R>(
     stdout: &mut R,
-    tx: &tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>,
-    head: axum::body::Bytes,
-    idle: Option<std::time::Duration>,
+    outlet: &Outlet,
+    head: Bytes,
     idle_secs: u64,
     source: &GitStreamSource,
-) -> PumpEnd
+) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -108,8 +119,8 @@ where
             Some(dur) => tokio::time::timeout(dur, stdout.read(&mut buf)).await,
             None => stdout.read(&mut buf).await,
         };
-        if !send_chunk(tx, chunk, idle, idle_secs).await {
-            return PumpEnd::Aborted;
+        if !outlet.send_chunk(chunk, idle_secs).await {
+            return Err(gone());
         }
     }
 }
@@ -248,11 +259,11 @@ expect(
   'the send idle bound is dropped, so a stalled client is unbounded',
   {
     [HTTP_STREAM]: BASELINE[HTTP_STREAM].replace(
-      `        if !send_chunk(tx, chunk, idle, idle_secs).await {
-            return PumpEnd::Aborted;
+      `        if !outlet.send_chunk(chunk, idle_secs).await {
+            return Err(gone());
         }`,
-      `        if tx.send(Ok(chunk)).await.is_err() {
-            return PumpEnd::Aborted;
+      `        if outlet.chunks.send(chunk).await.is_err() {
+            return Err(gone());
         }`,
     ),
   },
@@ -263,13 +274,34 @@ expect(
   'a late git failure ends the body cleanly again',
   {
     [HTTP_STREAM]: BASELINE[HTTP_STREAM].replace(
-      `        if ended == PumpEnd::Eof {
-            drop(tx.send(Err(std::io::Error::other("git exited non-zero mid-response"))).await);
-        }`,
-      '        tracing::warn!("git exited non-zero after the response had begun");',
+      `            _ => outlet.fail(std::io::Error::other("git exited non-zero mid-response")),`,
+      '            _ => outlet.finish(),',
     ),
   },
   { red: true, mentions: ['never yields an error into the body'] },
+);
+
+expect(
+  'the body is called whole before git has exited',
+  {
+    [HTTP_STREAM]: BASELINE[HTTP_STREAM].replace(
+      '        let status = child.wait().await;',
+      `        outlet.finish();
+        let status = child.wait().await;`,
+    ),
+  },
+  { red: true, mentions: ['never yields an error into the body'] },
+);
+
+expect(
+  'a producer that is gone without a word ends the body cleanly',
+  {
+    [HTTP_STREAM]: BASELINE[HTTP_STREAM].replace(
+      '            None => Some(Err(std::io::Error::other("the response was cut short"))),',
+      '            None => None,',
+    ),
+  },
+  { red: true, mentions: ['cut short'] },
 );
 
 // ── Parse floors: an unreadable subject must go red, not vacuously green ────

@@ -216,8 +216,10 @@ pub(crate) async fn roll_up(
 
 /// Fail a placeholder whose matrix has no expansion — what the needed job
 /// left is not a matrix, or one past the cap — with `log` saying why, and roll
-/// its stage and pipeline up. `Some(pipeline)` when that finished the
-/// pipeline, for the caller's completion hooks.
+/// its stage and pipeline up, `continue-on-error` or not: no variant ran, and
+/// `fail-fast` has none to cancel, for the placeholder is there instead of them.
+/// `Some(pipeline)` when that finished the pipeline, for the caller's completion
+/// hooks.
 pub async fn fail_deferred_job(
     db: &DatabaseConnection,
     placeholder: &pipeline_job::Model,
@@ -259,6 +261,7 @@ pub async fn fail_deferred_job(
             }
             pipeline_job::Entity::update_many()
                 .filter(pipeline_job::Column::Id.eq(placeholder.id))
+                .col_expr(pipeline_job::Column::AllowFailure, Expr::value(false))
                 .col_expr(
                     pipeline_job::Column::DeferredMatrix,
                     Expr::value(Option::<String>::None),

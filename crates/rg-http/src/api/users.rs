@@ -701,7 +701,7 @@ pub async fn login(
             if let Err(log_error) = rg_db::ops::login_log_ops::log_attempt(
                 &state.db,
                 user.as_ref().map(|user| user.id),
-                &body.login,
+                rg_core::auth::access_token::name_to_log(&body.login),
                 auth_provider,
                 ip_address.as_deref(),
                 user_agent.as_deref(),

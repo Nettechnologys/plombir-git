@@ -1,4 +1,5 @@
 import type { RepoTreeEntry } from '#lib/api/repos';
+import { elementsBelow, htmlTagName, parseBody } from '#lib/utils/untrustedDom';
 
 /**
  * Where a repository's README is, looked for the way the forges a repository
@@ -102,14 +103,16 @@ export interface RepositoryLinkTargets {
  *  `docs/guide.md` from `.github/README.md` is `.github/docs/guide.md`. Every
  *  other address is left as it is. */
 export function resolveRepositoryLinks(html: string, targets: RepositoryLinkTargets): string {
-	const doc = new DOMParser().parseFromString(html, 'text/html');
-	for (const link of Array.from(doc.body.querySelectorAll('a[href]'))) {
-		const target = repositoryLinkTarget(targets.directory, link.getAttribute('href') ?? '');
-		if (target) link.setAttribute('href', targets.page(target.path, target.isDirectory) + target.fragment);
+	const body = parseBody(html);
+	for (const element of elementsBelow(body)) {
+		const name = htmlTagName(element);
+		if (name === 'a') {
+			const target = repositoryLinkTarget(targets.directory, element.getAttribute('href') ?? '');
+			if (target) element.setAttribute('href', targets.page(target.path, target.isDirectory) + target.fragment);
+		} else if (name === 'img') {
+			const target = repositoryLinkTarget(targets.directory, element.getAttribute('src') ?? '');
+			if (target && !target.isDirectory) element.setAttribute('src', targets.image(target.path));
+		}
 	}
-	for (const image of Array.from(doc.body.querySelectorAll('img[src]'))) {
-		const target = repositoryLinkTarget(targets.directory, image.getAttribute('src') ?? '');
-		if (target && !target.isDirectory) image.setAttribute('src', targets.image(target.path));
-	}
-	return doc.body.innerHTML;
+	return body.innerHTML;
 }

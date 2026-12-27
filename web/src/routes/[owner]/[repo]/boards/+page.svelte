@@ -26,6 +26,7 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Markdown from '#lib/components/Markdown.svelte';
 
   const t = createT();
   const ISSUE_OPTIONS = 100;
@@ -661,7 +662,11 @@
                 {#each (col.cards || []) as card, cardIndex (card.id)}
                   <div class="card">
                     <div class="card-header">
-                      <span>{card.note || card.issue?.title || `#${card.issue_id}`}</span>
+                      {#if card.note}
+                        <div class="card-note"><Markdown text={card.note} /></div>
+                      {:else}
+                        <span>{card.issue?.title || `#${card.issue_id}`}</span>
+                      {/if}
                       {#if canWrite}
                       <div class="card-actions">
                         <button
@@ -757,7 +762,8 @@
 
   .card { background:var(--bg-primary); border:1px solid var(--border-color); border-radius:6px; padding:8px 10px; font-size:13px; }
   .card-header { display:flex; justify-content:space-between; align-items:flex-start; gap:4px; }
-  .card-actions { display:flex; gap:2px; }
+  .card-note { flex:1; min-width:0; }
+  .card-actions { display:flex; flex-shrink:0; gap:2px; }
   .card-link { display:block; font-size:12px; color:var(--link-color); text-decoration:none; margin-top:4px; }
   .card-link:hover { text-decoration:underline; }
   .card-move { margin-top:6px; width:100%; font-size:11px; padding:2px 4px; border:1px solid var(--border-color); border-radius:4px; }

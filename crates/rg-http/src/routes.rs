@@ -375,8 +375,8 @@ fn build_router(
 ///
 /// Both log layers print this span's fields on every event emitted inside it
 /// and the OTLP layer exports them, so what goes in here goes everywhere. The
-/// URI is therefore split: the path is recorded as it is, and the query only
-/// after [`crate::log_redaction::redact_query`] has replaced every credential
+/// URI is therefore split: the path is recorded without the tokens in it, and the
+/// query only after [`crate::log_redaction::redact_query`] has replaced every credential
 /// in it — the SSO callback's `code` and `state`, a reset `token`, a presigned
 /// signature — with a marker. Before the split the whole URI was recorded and
 /// every such secret was copied into each log line the request wrote. A
@@ -390,13 +390,13 @@ pub(crate) fn request_span(request: &axum::http::Request<axum::body::Body>) -> t
     let span = tracing::info_span!(
         "http_request",
         method = %request.method(),
-        path = %request.uri().path(),
+        path = %crate::log_redaction::redact_path(request.uri().path()),
         query = tracing::field::Empty,
         status = tracing::field::Empty,
         request_id = %request_id,
     );
     if let Some(query) = request.uri().query() {
-        span.record("query", crate::log_redaction::redact_query(query).as_str());
+        span.record("query", &*crate::log_redaction::redact_query(query));
     }
     span
 }

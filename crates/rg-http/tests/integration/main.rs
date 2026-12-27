@@ -38,6 +38,7 @@ mod commit_diff_tests;
 mod common;
 mod compare_and_fork_head_tests;
 mod credential_change_link_tests;
+mod credential_log_tests;
 mod link_preview_tests;
 mod notification_browser_tests;
 mod notification_delivery_settings_tests;

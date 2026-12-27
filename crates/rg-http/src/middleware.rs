@@ -180,11 +180,11 @@ pub async fn transport_access_log_middleware(request: Request, next: Next) -> Re
     };
     let started = Instant::now();
     let method = request.method().clone();
-    let path = request.uri().path().to_string();
+    let path = crate::log_redaction::redact_path(request.uri().path()).into_owned();
     let query = request
         .uri()
         .query()
-        .map(crate::log_redaction::redact_query)
+        .map(|query| crate::log_redaction::redact_query(query).into_owned())
         .unwrap_or_default();
     let client_ip = request
         .extensions()

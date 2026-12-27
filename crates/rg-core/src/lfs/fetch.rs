@@ -156,8 +156,10 @@ pub struct LfsFetcher<'a> {
 
 /// The batch endpoint the git-lfs client derives from `remote_url`.
 pub(crate) fn batch_endpoint(remote_url: &str) -> Result<reqwest::Url> {
-    let mut url = reqwest::Url::parse(remote_url.trim())
-        .with_context(|| format!("the remote URL `{remote_url}` is not a URL"))?;
+    let mut url = reqwest::Url::parse(remote_url.trim()).with_context(|| {
+        let shown = crate::net::mask_url_credentials(remote_url);
+        format!("the remote URL `{shown}` is not a URL")
+    })?;
     if !matches!(url.scheme(), "http" | "https") {
         anyhow::bail!("LFS objects can only be fetched over HTTP(S)");
     }

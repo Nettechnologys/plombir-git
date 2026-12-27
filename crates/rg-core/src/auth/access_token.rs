@@ -65,6 +65,44 @@ pub fn generate_access_token() -> String {
     format!("{ACCESS_TOKEN_PREFIX}{}", hex::encode(bytes))
 }
 
+/// What stands in a log where a token was.
+pub const REDACTED: &str = "[redacted]";
+
+/// Whether there is an access token or a JWT anywhere in `text`.
+///
+/// A JWT is found by its first two parts: both are JSON objects, which `eyJ`
+/// begins in Base64. Every request is asked this, so it copies nothing.
+pub fn looks_like_a_token(text: &str) -> bool {
+    let holds_an_access_token = text
+        .split(ACCESS_TOKEN_PREFIX)
+        .skip(1)
+        .any(|rest| rest.bytes().take(32).filter(u8::is_ascii_hexdigit).count() == 32);
+    holds_an_access_token || text.contains("eyJ") && holds_a_jwt(text)
+}
+
+fn holds_a_jwt(text: &str) -> bool {
+    let of_a_jwt = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    text.split(|c| !of_a_jwt(c)).any(|word| {
+        let mut parts = word.split('.');
+        let (mut header, mut payload) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        parts.any(|signature| {
+            let found =
+                header.contains("eyJ") && payload.starts_with("eyJ") && !signature.is_empty();
+            (header, payload) = (payload, signature);
+            found
+        })
+    })
+}
+
+/// The name somebody signed in with, for a log: a client may put its token there.
+pub fn name_to_log(name: &str) -> &str {
+    if looks_like_a_token(name) {
+        REDACTED
+    } else {
+        name
+    }
+}
+
 /// Mint a token and store the row that authenticates it, with its repository
 /// confinement, in one transaction.
 ///
@@ -250,6 +288,41 @@ mod tests {
             "an access token must carry the {ACCESS_TOKEN_PREFIX} prefix: {token}"
         );
         assert_eq!(token.len(), 68, "unexpected token length: {token}");
+    }
+
+    #[test]
+    fn a_token_is_told_from_a_name() {
+        let jwt = "eyJhbGci.eyJzdWIi.c2-n_";
+        for token in [generate_access_token().as_str(), jwt] {
+            for secret in [
+                token.to_string(),
+                format!("Bearer {token}"),
+                format!("me:{token}"),
+                format!("me.{token}"),
+                format!(" {token} "),
+                format!("{token}.git"),
+                format!("{token}=1"),
+                format!("repository:{token}/app:pull"),
+                format!("https://me:{token}@example.com/a.git"),
+            ] {
+                assert_eq!(name_to_log(&secret), REDACTED, "{secret}");
+            }
+        }
+        for name in [
+            "alice",
+            "ifp_tools",
+            "ifp_0123456789abcdef",
+            "a@example.com",
+            "eyJ",
+            "eyJ.eyJ",
+            "eyJhbGci.eyJzdWIi",
+            "eyJhbGci..c2-n_",
+            "monkeyJungle.controller.component",
+            "v1.2.3",
+            "",
+        ] {
+            assert_eq!(name_to_log(name), name);
+        }
     }
 
     #[test]

@@ -178,13 +178,27 @@ if (httpStream !== null) {
     // body must break. Ending it cleanly hands the client a well-formed,
     // complete-looking, truncated archive — worse than the buffering this
     // replaced, because it fails silently.
-    if (!builder.includes('tx.send(Err(')) {
+    //
+    // The body is whole only if `Outlet::finish` says so, so what matters is
+    // where it is said: after git's exit status is known, next to the branch
+    // that fails the body instead.
+    const reaped = builder.indexOf('child.wait()');
+    const finished = builder.indexOf('.finish()');
+    if (reaped < 0 || finished < reaped || !builder.slice(reaped).includes('.fail(')) {
       failures.push(
         `${HTTP_STREAM}: \`git_child_body_with_idle\` never yields an error into the body, so a `
           + 'git that exits non-zero mid-response ends the stream as if the payload were '
           + 'complete — a truncated archive that looks like a whole download',
       );
     }
+  }
+
+  // An outlet dropped without a word — an idle trip, a panic — is an error too.
+  if (!productionRustSource(httpStream).includes('"the response was cut short"')) {
+    failures.push(
+      `${HTTP_STREAM}: a body whose producer is gone without \`Outlet::finish\` no longer ends in `
+        + 'an error, so a download cut short looks like a whole one',
+    );
   }
 
   const pump = fnBody(httpStream, 'pump_child_stdout');

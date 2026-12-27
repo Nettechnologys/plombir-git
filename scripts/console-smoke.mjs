@@ -258,7 +258,7 @@ try {
     chromeArgs: ['--headless=new', '--disable-gpu', '--no-sandbox', 'about:blank'],
     cdpPort: process.env.CDP_PORT,
     profilePrefix: 'cdp-smoke-',
-    startupTimeoutMs: 10_000,
+    startupTimeoutMs: 60_000,
   });
   cdpRoot = browser.cdpRoot;
   console.log(`cdp: ${cdpRoot}`);

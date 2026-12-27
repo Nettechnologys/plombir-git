@@ -197,8 +197,8 @@ async fn oci_blob_read_separates_a_missing_blob_from_an_unreachable_store() {
     assert_eq!(body["errors"][0]["code"], "UNKNOWN");
     let message = body["errors"][0]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains(&occupied.display().to_string()),
-        "the 500 must name the path it could not read: {message}"
+        message.contains("storage") && !message.contains(repo_root.to_str().unwrap()),
+        "the 500 must say what it could not read, and not where: {message}"
     );
 }
 
@@ -326,9 +326,8 @@ async fn a_finalize_over_a_vanished_staging_file_is_not_the_client_s_digest() {
         "a staging file the registry lost is the registry's failure, not a bad digest: {body}"
     );
     assert!(
-        body.contains(&payload.len().to_string()),
-        "the failure must name what the session recorded, or the next occurrence is \
-         unreadable again: {body}"
+        body.contains("is missing") && !body.contains(oci_root.to_str().unwrap()),
+        "the failure must say that the bytes are gone, and not from where: {body}"
     );
 }
 

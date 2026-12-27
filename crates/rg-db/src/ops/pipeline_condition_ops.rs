@@ -174,7 +174,10 @@ where
 /// and roll its stage and pipeline up: `skipped` for a held job whose `if:` is
 /// false or one of whose needed jobs was skipped, or a matrix placeholder whose
 /// needed job was; `failed` for a condition that has no answer. Both holds are
-/// cleared: a finished row is never expanded or decided again.
+/// cleared: a finished row is never expanded or decided again. A failed one is
+/// no longer allowed to fail: `continue-on-error` is about what a job runs, and
+/// this one never ran. It cancels the other variants of its matrix like one that
+/// ran and failed.
 /// `Some(pipeline)` when that finished the pipeline, for the caller's
 /// completion hooks.
 pub async fn settle_held_job(
@@ -218,8 +221,11 @@ pub async fn settle_held_job(
             {
                 return Ok(None);
             }
+            let mut ended = job.clone();
+            ended.allow_failure &= outcome != "failed";
             pipeline_job::Entity::update_many()
                 .filter(pipeline_job::Column::Id.eq(job.id))
+                .col_expr(pipeline_job::Column::AllowFailure, Expr::value(ended.allow_failure))
                 .col_expr(
                     pipeline_job::Column::DeferredCondition,
                     Expr::value(Option::<String>::None),
@@ -231,6 +237,7 @@ pub async fn settle_held_job(
                 .exec(&tx)
                 .await
                 .context("db: clear the finished job's hold")?;
+            super::pipeline_matrix_ops::cancel_fail_fast_siblings(&tx, &ended, outcome).await?;
             super::pipeline_matrix_ops::roll_up(&tx, &stage).await
         }
         .await;

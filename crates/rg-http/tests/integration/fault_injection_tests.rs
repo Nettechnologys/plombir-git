@@ -129,8 +129,8 @@ async fn a_blob_row_that_was_not_written_fails_the_push() {
     assert_eq!(body["errors"][0]["code"], "UNKNOWN");
     let message = body["errors"][0]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains(&digest),
-        "the 500 must name the blob it failed to record: {message}"
+        message.contains("database"),
+        "the 500 must say what failed: {message}"
     );
 
     // Control: the identical sequence answers 201 once the row can be written,

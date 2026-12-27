@@ -256,7 +256,7 @@ pub(crate) async fn pat_auth_middleware(
                 serde_json::json!({
                     "reason": "mcp_only",
                     "method": req.method().as_str(),
-                    "path": path,
+                    "path": crate::log_redaction::redact_path(&path),
                 }),
             )
             .await

@@ -21,13 +21,14 @@ use rg_core::auth::oci_token::{
 };
 use rg_core::package_registry::oci::{
     acquire_publication_lease, error_codes, is_client_digest_fault, media_types, publish_blob,
-    release_publication_lease, BlobSource, ErrorDetail, ErrorResponse, OciPublicationBusy,
-    ParsedManifest, PublicationLease, Reference, ReferenceError, StoredManifest, TagListResponse,
-    API_VERSION,
+    release_publication_lease, BlobSource, DigestMismatch, ErrorDetail, ErrorResponse,
+    InvalidDigest, OciPublicationBusy, ParsedManifest, PublicationLease, Reference, ReferenceError,
+    StoredManifest, TagListResponse, API_VERSION,
 };
 
 use crate::api::repo_access;
 use crate::error::AppError;
+use crate::failure_words::{failure_in_words, refusal_in_words};
 use crate::rate_limit::PasswordBudget;
 use crate::stored_file::{self, Asked, Packing, StoredFile};
 use crate::AppState;
@@ -78,13 +79,18 @@ pub(crate) const MANIFEST_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Build an OCI `{errors:[{code,message}]}` envelope.
 ///
-/// `message` is the only diagnostic a `docker push` / `pull` ever prints, and
-/// this path does not go through `AppError`, so nothing else logs the cause.
-/// Callers must therefore pass `&format!("{e:#}")`, never `&e.to_string()` —
-/// the latter prints the outermost `.context(...)` alone and drops the io /
-/// digest / db error underneath it (card_a997f30c142c).
+/// `message` is the only diagnostic a `docker push` / `pull` ever prints. For a
+/// request that failed on our side it comes from [`oci_failure`], which logs the
+/// cause too: nothing else does, because this path does not go through `AppError`.
+/// A `503` says when to come back.
 fn oci_err(status: StatusCode, code: &str, message: &str) -> Response {
-    (status, oci_error_body(code, message)).into_response()
+    let mut response = (status, oci_error_body(code, message)).into_response();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, crate::error::TRY_AGAIN_AFTER_SECS);
+    }
+    response
 }
 
 /// Build an OCI-envelope refusal from a caller that lives outside `oci.rs` —
@@ -174,11 +180,7 @@ fn oci_body_error(error: anyhow::Error) -> Response {
             "OCI upload exceeds the configured request-body limit",
         )
     } else {
-        oci_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "UNKNOWN",
-            &format!("{error:#}"),
-        )
+        oci_failure(error)
     }
 }
 
@@ -253,15 +255,26 @@ fn blob_digest_refusal(digest: &str) -> Option<Response> {
 ///
 /// `is_client_digest_fault` is the predicate `complete_upload` classifies on, so
 /// the four blob endpoints blame the same party for the same error.
-fn oci_blob_storage_error(error: &anyhow::Error) -> Response {
-    if is_client_digest_fault(error) {
-        return oci_err(
-            StatusCode::BAD_REQUEST,
-            error_codes::DIGEST_INVALID,
-            &format!("{error:#}"),
-        );
+fn oci_blob_storage_error(error: anyhow::Error) -> Response {
+    if is_client_digest_fault(&error) {
+        return oci_digest_fault(&error);
     }
-    oci_err(oci_status_for(error), "UNKNOWN", &format!("{error:#}"))
+    oci_failure(error)
+}
+
+/// The refusal of a digest [`is_client_digest_fault`] blames, in its own words and
+/// without those of whoever handed it on.
+fn oci_digest_fault(error: &anyhow::Error) -> Response {
+    let mismatch = error.downcast_ref::<DigestMismatch>();
+    let invalid = error.downcast_ref::<InvalidDigest>();
+    let said = mismatch
+        .map(ToString::to_string)
+        .or_else(|| invalid.map(ToString::to_string));
+    oci_err(
+        StatusCode::BAD_REQUEST,
+        error_codes::DIGEST_INVALID,
+        said.as_deref().unwrap_or("invalid digest"),
+    )
 }
 
 /// The envelope on its own, for the responses that carry a header of their own
@@ -299,17 +312,12 @@ pub(crate) fn route_not_found() -> Response {
 /// One actionable line for a filesystem failure on a local OCI blob.
 ///
 /// `OciStorage::blob_local_path` derives the file from the digest inside the
-/// storage backend, so neither the request nor the OCI error envelope ever
-/// names it — a `docker pull` against a repo_root whose bind-mount lost its
-/// permissions reports `failed to stat blob`, or a bare errno, and the operator
-/// has no file to go and look at.
-fn blob_path_error(what: &str, path: &std::path::Path, error: &std::io::Error) -> String {
-    rg_core::platform::fs::describe_path_error(
-        what,
-        path,
-        error,
-        rg_core::platform::fs::BLOB_STORAGE_HINT,
-    )
+/// storage backend, so nothing but this names it — with a repo_root whose
+/// bind-mount lost its permissions the log would hold a bare errno, and the
+/// operator no file to go and look at.
+fn blob_path_error(what: &str, path: &std::path::Path, error: &std::io::Error) -> anyhow::Error {
+    let hint = rg_core::platform::fs::BLOB_STORAGE_HINT;
+    rg_core::platform::fs::path_error(what, path, error, hint)
 }
 
 /// Classify a DB-layer error into the HTTP status for an OCI response, while
@@ -667,7 +675,7 @@ async fn require_access(
         }
         // The gate's own status (503 on a database outage, 500 otherwise)
         // inside the OCI envelope docker expects.
-        Err(e) => Err(oci_err(e.status(), "UNKNOWN", &e.to_string())),
+        Err(e) => Err(oci_refused(&e)),
     }
 }
 
@@ -918,7 +926,8 @@ async fn authenticate_basic(
 
     // A personal access token may arrive in either field: `docker login -u me
     // -p <token>` puts it in the password, and some clients carry it as the
-    // username. Same two candidates, same order, as git-over-HTTP.
+    // username. Same two candidates, same order, as git-over-HTTP. So no error
+    // below repeats `user`: it ends in the log.
     for candidate in [pass, user] {
         if candidate.is_empty() {
             continue;
@@ -926,7 +935,7 @@ async fn authenticate_basic(
         let Some((token, owner)) =
             crate::pat_auth::resolve_pat(db, db_write, agents_enabled, candidate)
                 .await
-                .with_context(|| format!("registry basic auth: resolving a token for '{user}'"))?
+                .context("registry basic auth: resolving a token")?
         else {
             continue;
         };
@@ -970,7 +979,7 @@ async fn authenticate_basic(
     // database is either up for every account or down for all of them.)
     let found = rg_db::ops::user_ops::find_by_username(db, user)
         .await
-        .with_context(|| format!("registry basic auth: looking up '{user}'"))?;
+        .context("registry basic auth: looking up the account")?;
     //
     // The source is the address the server resolved against its trusted
     // proxies, so one client flooding `/v2/auth/token` with wrong passwords
@@ -983,7 +992,13 @@ async fn authenticate_basic(
         crate::client_ip::from_headers(headers),
     )
     .await
-    .with_context(|| format!("registry basic auth: verifying the password of '{user}'"))?;
+    .with_context(|| match &found {
+        Some(user) => format!(
+            "registry basic auth: verifying the password of user {}",
+            user.id
+        ),
+        None => "registry basic auth: verifying the password of an unknown user".to_string(),
+    })?;
 
     // Settled after the hash, so neither a deactivated nor a locked account is
     // distinguishable from a wrong password by how fast the registry says no.
@@ -1233,7 +1248,7 @@ pub async fn get_token(
     let user_id = issued_to.map(|issued_to| issued_to.user_id);
     let granted_scope = match resolve_granted_scopes(&state, &scopes, user_id).await {
         Ok(scopes) => scopes.join(" "),
-        Err(e) => return oci_err(e.status(), "UNKNOWN", &e.to_string()),
+        Err(e) => return oci_refused(&e),
     };
 
     // Generate token (TTL: 300s for normal, 60s for anonymous)
@@ -1276,7 +1291,7 @@ pub async fn list_tags(
     let (oci_repo, _) = match find_oci_repo(&state.db, &owner, &repo).await {
         Ok(Some(found)) => found,
         Ok(None) => return oci_not_found(error_codes::NAME_UNKNOWN, "repository not found"),
-        Err(e) => return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}")),
+        Err(e) => return oci_failure(e),
     };
 
     let limit = match params.get("n") {
@@ -1304,7 +1319,7 @@ pub async fn list_tags(
     let tags = match rg_db::ops::oci_ops::list_tags(&state.db, oci_repo.id, last, fetch_limit).await
     {
         Ok(t) => t,
-        Err(e) => return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}")),
+        Err(e) => return oci_failure(e),
     };
 
     // `n=0` asks for an empty page, and the surplus row read for it is not a
@@ -1382,7 +1397,7 @@ pub async fn delete_manifest(
     let oci_repo = match find_oci_repo(&state.db, &owner, &repo).await {
         Ok(Some((repo, _))) => repo,
         Ok(None) => return oci_not_found(error_codes::NAME_UNKNOWN, "repository not found"),
-        Err(error) => return oci_err(oci_status_for(&error), "UNKNOWN", &format!("{error:#}")),
+        Err(error) => return oci_failure(error),
     };
     let reference = match Reference::parse(&reference) {
         Ok(reference) => reference,
@@ -1410,17 +1425,13 @@ pub async fn delete_manifest(
             error_codes::DENIED,
             "manifest is referenced by an image index",
         ),
-        Err(ManifestRetireError::Lease(error)) => {
-            oci_err(oci_status_for(&error), "UNKNOWN", &format!("{error:#}"))
-        }
+        Err(ManifestRetireError::Lease(error)) => oci_failure(error),
         Err(ManifestRetireError::LeaseRecovered) => oci_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "UNKNOWN",
             "OCI metadata lease was recovered; retry deletion",
         ),
-        Err(ManifestRetireError::Store(error)) => {
-            oci_err(oci_status_for(&error), "UNKNOWN", &format!("{error:#}"))
-        }
+        Err(ManifestRetireError::Store(error)) => oci_failure(error),
     }
 }
 
@@ -1518,7 +1529,7 @@ async fn get_manifest_impl(
     let (oci_repo, _) = match find_oci_repo(&state.db, &owner, &repo).await {
         Ok(Some(found)) => found,
         Ok(None) => return oci_not_found(error_codes::NAME_UNKNOWN, "repository not found"),
-        Err(e) => return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}")),
+        Err(e) => return oci_failure(e),
     };
 
     let rf = match Reference::parse(&reference) {
@@ -1539,7 +1550,7 @@ async fn get_manifest_impl(
     let manifest = match manifest {
         Ok(Some(m)) => m,
         Ok(None) => return oci_not_found(error_codes::MANIFEST_UNKNOWN, "manifest not found"),
-        Err(e) => return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}")),
+        Err(e) => return oci_failure(e),
     };
 
     // Compute digest in Docker format
@@ -1624,7 +1635,7 @@ pub async fn put_manifest(
     let (oci_repo, storage_namespace) = match find_oci_repo(&state.db, &owner, &repo).await {
         Ok(Some(found)) => found,
         Ok(None) => return oci_not_found(error_codes::NAME_UNKNOWN, "repository not found"),
-        Err(e) => return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}")),
+        Err(e) => return oci_failure(e),
     };
 
     // The address the push is claiming, decided before anything is stored: a
@@ -1707,7 +1718,7 @@ pub async fn put_manifest(
     // until the manifest and its row are written.
     let (lock, storage_namespace) = match keep_for_upload(&state, storage_namespace.repo_id).await {
         Ok(kept) => kept,
-        Err(error) => return oci_not_kept(&error),
+        Err(error) => return oci_not_kept(error),
     };
     let stored = async {
         let referenced_blobs = parsed.referenced_blobs();
@@ -1725,11 +1736,7 @@ pub async fn put_manifest(
             {
                 Ok(exists) => exists,
                 Err(error) => {
-                    return oci_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "UNKNOWN",
-                        &format!("{error:#}"),
-                    );
+                    return oci_blob_storage_error(error);
                 }
             };
             if !exists {
@@ -1753,7 +1760,7 @@ pub async fn put_manifest(
             {
                 Ok(Some(_)) => None,
                 Ok(None) => budget_refusal(&state, oci_repo.repo_id, body.len() as i64).await,
-                Err(error) => Some(oci_internal(
+                Err(error) => Some(oci_failure(
                     anyhow::Error::new(error)
                         .context("failed to look the manifest up before the storage budget check"),
                 )),
@@ -1777,11 +1784,7 @@ pub async fn put_manifest(
         ) {
             Ok(key) => key,
             Err(e) => {
-                return oci_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "UNKNOWN",
-                    &format!("{e:#}"),
-                );
+                return oci_failure(e);
             }
         };
         // Serialize metadata publication with DELETE and the repository collector.
@@ -1790,7 +1793,7 @@ pub async fn put_manifest(
         let metadata_key = format!("oci/metadata/{}", oci_repo.id);
         let metadata_lease = match acquire_publication_lease(&state.db, &metadata_key).await {
             Ok(lease) => lease,
-            Err(e) => return oci_failure(&e),
+            Err(e) => return oci_failure(e),
         };
         if !metadata_lease.exclusive() {
             release_publication_lease(&state.db, &metadata_lease).await;
@@ -1818,7 +1821,7 @@ pub async fn put_manifest(
             Ok(kept) => kept,
             Err(e) => {
                 release_publication_lease(&state.db, &metadata_lease).await;
-                return oci_failure(&e);
+                return oci_failure(e);
             }
         };
         let work = lease.scope(put_manifest_under_lease(
@@ -1900,8 +1903,7 @@ async fn check_manifest_descriptors(
     oci_repo_id: i64,
     parsed: &ParsedManifest,
 ) -> Result<(), Response> {
-    let lookup_failed =
-        |error: sea_orm::DbErr| oci_err(oci_status_for(&error), "UNKNOWN", &format!("{error:#}"));
+    let lookup_failed = |error: sea_orm::DbErr| oci_failure(error);
     let blob_descriptors = parsed.manifest.config.iter().chain(&parsed.manifest.layers);
     for descriptor in blob_descriptors {
         let stored = rg_db::ops::oci_ops::find_blob(&state.db, oci_repo_id, &descriptor.digest)
@@ -1981,11 +1983,7 @@ async fn put_manifest_under_lease(
     {
         Ok(stored) => stored,
         Err(e) => {
-            return oci_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                &format!("{e:#}"),
-            );
+            return oci_failure(e);
         }
     };
 
@@ -2270,7 +2268,7 @@ pub async fn head_blob(
         Ok(Some(found)) => found,
         Ok(None) => return oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found"),
         Err(error) => {
-            return oci_err(oci_status_for(&error), "UNKNOWN", &format!("{error:#}"));
+            return oci_failure(error);
         }
     };
     let exists = match state
@@ -2284,7 +2282,7 @@ pub async fn head_blob(
         .await
     {
         Ok(exists) => exists,
-        Err(error) => return oci_blob_storage_error(&error),
+        Err(error) => return oci_blob_storage_error(error),
     };
     if !exists {
         return oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found");
@@ -2338,7 +2336,7 @@ pub async fn get_blob(
         Ok(Some((namespace, row))) => (namespace, row.map(|blob| blob.storage_path)),
         Ok(None) => return oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found"),
         Err(error) => {
-            return oci_err(oci_status_for(&error), "UNKNOWN", &format!("{error:#}"));
+            return oci_failure(error);
         }
     };
     let (storage_owner, storage_repo) = (&storage_namespace.owner, &storage_namespace.repo);
@@ -2364,13 +2362,7 @@ pub async fn get_blob(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found")
                 }
-                Err(error) => {
-                    let message = blob_path_error("OCI blob", &path, &error);
-                    // This handler keeps the OCI error envelope and so does not
-                    // route through `AppError` — nothing else logs it.
-                    tracing::error!(error = %message, "failed to send OCI blob");
-                    oci_err(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", &message)
-                }
+                Err(error) => oci_failure(blob_path_error("OCI blob", &path, &error)),
             }
         }
         Ok(None) => match state
@@ -2390,11 +2382,7 @@ pub async fn get_blob(
                 );
                 match sent {
                     Ok(response) => blob_download(response, &digest),
-                    Err(error) => oci_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "UNKNOWN",
-                        &error.to_string(),
-                    ),
+                    Err(error) => oci_failure(error),
                 }
             }
             // Only a blob the registry genuinely does not have is BLOB_UNKNOWN.
@@ -2405,9 +2393,9 @@ pub async fn get_blob(
             Err(error) if error.downcast_ref::<rg_core::error::NotFound>().is_some() => {
                 oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found")
             }
-            Err(error) => oci_err(oci_status_for(&error), "UNKNOWN", &format!("{error:#}")),
+            Err(error) => oci_failure(error),
         },
-        Err(error) => oci_blob_storage_error(&error),
+        Err(error) => oci_blob_storage_error(error),
     }
 }
 
@@ -2495,7 +2483,7 @@ pub async fn start_upload(
             )
                 .into_response()
         }
-        Err(error) => oci_not_kept(&error),
+        Err(error) => oci_not_kept(error),
     }
 }
 
@@ -2528,7 +2516,7 @@ async fn handle_mount(
     match check_access(state, headers, from_owner, from_repo, "pull").await {
         Ok((true, _)) => {}
         Ok((false, _)) => return None,
-        Err(e) => return Some(oci_err(e.status(), "UNKNOWN", &e.to_string())),
+        Err(e) => return Some(oci_refused(&e)),
     }
 
     // Check source blob exists. A backend that cannot answer is not the same as
@@ -2540,13 +2528,7 @@ async fn handle_mount(
     let source_namespace = match resolve_storage_namespace(&state.db, from_owner, from_repo).await {
         Ok(Some((namespace, _))) => namespace,
         Ok(None) => return None,
-        Err(error) => {
-            return Some(oci_err(
-                oci_status_for(&error),
-                "UNKNOWN",
-                &format!("{error:#}"),
-            ))
-        }
+        Err(error) => return Some(oci_failure(error)),
     };
     match state
         .oci_storage
@@ -2559,7 +2541,7 @@ async fn handle_mount(
     {
         Ok(true) => {}
         Ok(false) => return None,
-        Err(error) => return Some(oci_blob_storage_error(&error)),
+        Err(error) => return Some(oci_blob_storage_error(error)),
     }
 
     // The row that owns the mounted blob must exist before bytes are copied.
@@ -2568,13 +2550,7 @@ async fn handle_mount(
     let (oci_repo, storage_namespace) = match find_or_create_oci_repo(&state.db, owner, repo).await
     {
         Ok(found) => found,
-        Err(error) => {
-            return Some(oci_err(
-                oci_status_for(&error),
-                "UNKNOWN",
-                &format!("{error:#}"),
-            ))
-        }
+        Err(error) => return Some(oci_failure(error)),
     };
 
     // A mount is a write to the destination like an upload is: the blob gets
@@ -2634,7 +2610,7 @@ async fn handle_mount(
         // both the registry's fault, but a database outage and a key another
         // push is still holding are retryable and a flat `500` says they are
         // not — ask the error which.
-        Err(error) => oci_not_kept(&error),
+        Err(error) => oci_not_kept(error),
     })
 }
 
@@ -2666,7 +2642,7 @@ async fn mount_budget(
         Ok(Some(_)) => return MountBudget::Fits,
         Ok(None) => {}
         Err(error) => {
-            return MountBudget::Refused(oci_internal(
+            return MountBudget::Refused(oci_failure(
                 anyhow::Error::new(error)
                     .context("failed to look the mounted blob up in its destination"),
             ))
@@ -2675,7 +2651,7 @@ async fn mount_budget(
     let source = match find_oci_repo(&state.db, from_owner, from_repo).await {
         Ok(Some((source, _))) => source,
         Ok(None) => return MountBudget::NoSource,
-        Err(error) => return MountBudget::Refused(oci_internal(error)),
+        Err(error) => return MountBudget::Refused(oci_failure(error)),
     };
     match rg_db::ops::oci_ops::find_blob(&state.db, source.id, digest).await {
         Ok(Some(blob)) => match budget_refusal(state, oci_repo.repo_id, blob.size).await {
@@ -2683,7 +2659,7 @@ async fn mount_budget(
             None => MountBudget::Fits,
         },
         Ok(None) => MountBudget::NoSource,
-        Err(error) => MountBudget::Refused(oci_internal(
+        Err(error) => MountBudget::Refused(oci_failure(
             anyhow::Error::new(error).context("failed to look the mount source blob up"),
         )),
     }
@@ -2720,7 +2696,7 @@ async fn upload_in_repo(
     let (oci_repo, storage_namespace) = match find_oci_repo(&state.db, owner, repo).await {
         Ok(Some(found)) => found,
         Ok(None) => return Err(unknown()),
-        Err(e) => return Err(oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}"))),
+        Err(e) => return Err(oci_failure(e)),
     };
 
     match rg_db::ops::oci_ops::find_upload(&state.db, uuid).await {
@@ -2731,7 +2707,7 @@ async fn upload_in_repo(
             Ok((upload, storage_namespace))
         }
         Ok(_) => Err(unknown()),
-        Err(e) => Err(oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}"))),
+        Err(e) => Err(oci_failure(e)),
     }
 }
 
@@ -2764,11 +2740,7 @@ pub async fn get_upload_status(
     let _upload_guard = match acquire_upload_file_lock(&file_path).await {
         Ok(guard) => guard,
         Err(error) => {
-            return oci_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                &format!("{error:#}"),
-            );
+            return oci_failure(error);
         }
     };
     let upload = match upload_in_repo(&state, &owner, &repo, &uuid).await {
@@ -2778,24 +2750,11 @@ pub async fn get_upload_status(
     let staged_size = match staged_upload_size(&file_path).await {
         Ok(size) => size,
         Err(error) => {
-            return oci_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                &format!("{error:#}"),
-            );
+            return oci_failure(error);
         }
     };
     if staged_size != upload.bytes_uploaded {
-        return oci_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "UNKNOWN",
-            &format!(
-                "the staged upload does not match this session: it recorded {} byte(s), but {} \
-                 holds {staged_size} byte(s)",
-                upload.bytes_uploaded,
-                file_path.display()
-            ),
-        );
+        return staging_out_of_step(&file_path, upload.bytes_uploaded, staged_size);
     }
 
     upload_progress_response(
@@ -2833,11 +2792,7 @@ pub async fn chunk_upload(
     let upload_guard = match acquire_upload_file_lock(&file_path).await {
         Ok(guard) => guard,
         Err(error) => {
-            return oci_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                &format!("{error:#}"),
-            );
+            return oci_failure(error);
         }
     };
     // A retry may have waited behind the request whose response it lost. The
@@ -2876,24 +2831,12 @@ pub async fn chunk_upload(
     let staged_size = match staged_upload_size(&file_path).await {
         Ok(size) => size,
         Err(error) => {
-            return oci_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                &format!("{error:#}"),
-            );
+            return oci_failure(error);
         }
     };
     let recorded_size = upload.bytes_uploaded;
     if staged_size != recorded_size {
-        return oci_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "UNKNOWN",
-            &format!(
-                "the staged upload does not match this session: it recorded {recorded_size} \
-                 byte(s), but {} holds {staged_size} byte(s)",
-                file_path.display()
-            ),
-        );
+        return staging_out_of_step(&file_path, recorded_size, staged_size);
     }
 
     match requested_range {
@@ -3010,10 +2953,9 @@ pub async fn chunk_upload(
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    let refusal = oci_err(
-                        oci_status_for(&e),
-                        "UNKNOWN",
-                        &format!("failed to record upload progress for session {uuid}: {e}"),
+                    let refusal = oci_failure(
+                        anyhow::Error::from(e)
+                            .context(format!("record the progress of upload session {uuid}")),
                     );
                     return refuse_after_append(&upload_guard, recorded_size, refusal).await;
                 }
@@ -3143,13 +3085,31 @@ async fn acquire_upload_file_lock(file_path: &std::path::Path) -> anyhow::Result
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             Err(std::fs::TryLockError::Error(error)) => {
-                return Err(anyhow::anyhow!(
-                    "failed to lock OCI upload file {} for an upload operation: {error}",
+                return Err(anyhow::Error::new(error).context(format!(
+                    "failed to lock OCI upload file {} for an upload operation",
                     file_path.display()
-                ));
+                )));
             }
         }
     }
+}
+
+/// The answer to a request whose staging file is not what its session recorded.
+fn staging_out_of_step(path: &std::path::Path, recorded: i64, staged: i64) -> Response {
+    tracing::error!(
+        path = %path.display(),
+        recorded,
+        staged,
+        "an OCI staging file does not match its upload session"
+    );
+    oci_err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "UNKNOWN",
+        &format!(
+            "the staged upload does not match this session: it recorded {recorded} byte(s), but \
+             {staged} byte(s) are staged"
+        ),
+    )
 }
 
 async fn staged_upload_size(file_path: &std::path::Path) -> anyhow::Result<i64> {
@@ -3256,15 +3216,10 @@ pub async fn complete_upload(
     let upload_guard = match acquire_upload_file_lock(&file_path).await {
         Ok(guard) => guard,
         Err(error) => {
-            return oci_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                &format!(
-                    "upload session recorded {} byte(s), but its staging file could not be \
-                     locked: {error:#}",
-                    upload_before_lock.bytes_uploaded
-                ),
-            );
+            return oci_failure(error.context(format!(
+                "upload session recorded {} byte(s), but its staging file could not be locked",
+                upload_before_lock.bytes_uploaded
+            )));
         }
     };
     // A PATCH may have completed while this PUT waited for the staging file.
@@ -3300,23 +3255,11 @@ pub async fn complete_upload(
     let staged_size = match staged_upload_size(&file_path).await {
         Ok(size) => size,
         Err(error) => {
-            return oci_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                &format!("{error:#}"),
-            );
+            return oci_failure(error);
         }
     };
     if staged_size != recorded {
-        return oci_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "UNKNOWN",
-            &format!(
-                "the staged upload does not match this session: it recorded {recorded} \
-                 byte(s), but {} holds {staged_size} byte(s)",
-                file_path.display()
-            ),
-        );
+        return staging_out_of_step(&file_path, recorded, staged_size);
     }
 
     let staged = match requested_range {
@@ -3420,7 +3363,7 @@ pub async fn complete_upload(
         match keep_for_publication(&state, storage_namespace.repo_id).await {
             Ok(kept) => kept,
             Err(error) => {
-                return refuse_after_append(&upload_guard, recorded, oci_not_kept(&error)).await;
+                return refuse_after_append(&upload_guard, recorded, oci_not_kept(error)).await;
             }
         };
     let file_path =
@@ -3462,10 +3405,9 @@ pub async fn complete_upload(
                 session_budget_refusal(&state, upload.oci_repository_id, staged.total - recorded)
                     .await
             }
-            Err(error) => Some(oci_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                &format!("failed to look the blob up before the storage budget check: {error:#}"),
+            Err(error) => Some(oci_failure(
+                anyhow::Error::from(error)
+                    .context("failed to look the blob up before the storage budget check"),
             )),
         };
         if let Some(refusal) = refusal {
@@ -3564,7 +3506,7 @@ pub async fn complete_upload(
                 &format!(
                     "the staged upload does not match this session: it recorded {recorded} \
                      byte(s), this request appended {}, and the staging file {} {} byte(s). \
-                     The digest cannot be blamed for bytes that changed behind the session: {e:#}",
+                     The digest cannot be blamed for bytes that changed behind the session",
                     staged.written,
                     if staged.existed {
                         "held"
@@ -3589,11 +3531,7 @@ pub async fn complete_upload(
         // client retrying with the right digest meets a session that no
         // longer matches its row.
         Err(e) if is_client_digest_fault(&e) => {
-            let refusal = oci_err(
-                StatusCode::BAD_REQUEST,
-                error_codes::DIGEST_INVALID,
-                &format!("{e:#}"),
-            );
+            let refusal = oci_digest_fault(&e);
             if staged.written > 0 {
                 refuse_after_append(&upload_guard, recorded, refusal).await
             } else {
@@ -3603,7 +3541,7 @@ pub async fn complete_upload(
         // The same goes for a failure of ours, and more so: this is the one the
         // client tries again.
         Err(e) => {
-            let refusal = oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}"));
+            let refusal = oci_failure(e);
             if staged.written > 0 {
                 refuse_after_append(&upload_guard, recorded, refusal).await
             } else {
@@ -3800,12 +3738,12 @@ async fn session_budget_refusal(
     {
         Ok(Some(row)) => row.repo_id,
         Ok(None) => {
-            return Some(oci_internal(anyhow::anyhow!(
+            return Some(oci_failure(anyhow::anyhow!(
                 "OCI repository {oci_repository_id} of an upload session is missing"
             )))
         }
         Err(error) => {
-            return Some(oci_internal(anyhow::Error::new(error).context(
+            return Some(oci_failure(anyhow::Error::new(error).context(
                 "failed to resolve the repository of an OCI upload session",
             )))
         }
@@ -3831,16 +3769,8 @@ async fn budget_refusal(state: &AppState, repo_id: i64, incoming: i64) -> Option
             error_codes::SIZE_INVALID,
             &exceeded.message,
         )),
-        Err(rg_core::storage_quota::QuotaError::Db(error)) => Some(oci_internal(error)),
+        Err(rg_core::storage_quota::QuotaError::Db(error)) => Some(oci_failure(error)),
     }
-}
-
-fn oci_internal(error: anyhow::Error) -> Response {
-    oci_err(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "UNKNOWN",
-        &format!("{error:#}"),
-    )
 }
 
 /// Answer `refusal` for a request whose bytes are already in staging, after
@@ -3862,15 +3792,9 @@ async fn refuse_after_append(
     .await;
     match truncated {
         Ok(()) => refusal,
-        Err(error) => oci_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "UNKNOWN",
-            &format!(
-                "refused an OCI upload but could not cut its staging back to {acknowledged} \
-                 byte(s): {:#}",
-                upload_file_error(&staging.path, &error)
-            ),
-        ),
+        Err(error) => oci_failure(upload_file_error(&staging.path, &error).context(format!(
+            "refused an OCI upload but could not cut its staging back to {acknowledged} byte(s)"
+        ))),
     }
 }
 
@@ -3937,35 +3861,52 @@ fn is_gone(error: &anyhow::Error) -> bool {
 /// The answer to an upload that [`keep_for_upload`] or what came after it
 /// refused. A repository that was deleted since the request began is no failure
 /// of the registry.
-fn oci_not_kept(error: &anyhow::Error) -> Response {
-    if is_gone(error) {
+fn oci_not_kept(error: anyhow::Error) -> Response {
+    if is_gone(&error) {
         return oci_not_found(error_codes::NAME_UNKNOWN, "repository not found");
     }
     oci_failure(error)
 }
 
-/// The answer to a request that failed on our side, with the time to come back
-/// at when somebody else only has to finish first. An error that has words for
-/// the client says those, and what is behind them goes to the log.
-fn oci_failure(error: &anyhow::Error) -> Response {
+/// The answer to a request that failed on our side. It says what failed, and where
+/// goes to the log.
+fn oci_failure(error: impl Into<anyhow::Error>) -> Response {
+    let error = error.into();
     let chain = format!("{error:#}");
-    let message = match rg_core::error::client_facing_message(error) {
+    let status = oci_status_for(&error);
+    let refusal = rg_core::error::client_facing_message(&error)
+        .filter(|_| status == StatusCode::SERVICE_UNAVAILABLE);
+    let message = match refusal {
         Some(message) => {
             tracing::warn!(error = %chain, "a request to the registry was refused");
             message
         }
-        None => chain,
+        None => {
+            tracing::error!(error = %chain, "a request to the registry failed");
+            failure_in_words(&error).to_string()
+        }
     };
-    let mut refusal = oci_err(oci_status_for(error), "UNKNOWN", &message);
-    if error.is::<rg_core::operation_lock::RepositoryInUse>()
-        || error.is::<rg_core::error::TryAgain>()
-        || error.is::<OciPublicationBusy>()
-    {
-        refusal
-            .headers_mut()
-            .insert(header::RETRY_AFTER, crate::error::TRY_AGAIN_AFTER_SECS);
+    oci_err(status, "UNKNOWN", &message)
+}
+
+/// The status of a gate shared with the API, in the registry's envelope.
+fn oci_refused(error: &AppError) -> Response {
+    let status = error.status();
+    if status.is_server_error() {
+        tracing::error!(%status, %error, "a request to the registry could not be checked");
     }
-    refusal
+    let mut refusal = oci_err(status, "UNKNOWN", &refusal_in_words(error));
+    match error {
+        AppError::Maintenance(_) => crate::middleware::with_maintenance_retry_after(refusal),
+        AppError::Busy(_) => {
+            refusal.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from_static(crate::git_http::GIT_SESSION_RETRY_AFTER_SECS),
+            );
+            refusal
+        }
+        _ => refusal,
+    }
 }
 
 /// The [`StorageNamespace`] of `owner/repo` when a repository answers there,
@@ -4246,17 +4187,15 @@ mod upload_body_error_tests {
 mod blob_path_error_tests {
     use super::*;
 
-    /// `docker pull` prints the OCI envelope message and nothing else, and this
-    /// handler does not route through `AppError`, so a blob whose file is
-    /// unreadable used to reach the operator as `failed to stat blob` — no
-    /// path, no errno — or as an errno with the path stripped off.
+    /// The operator reads this in the log. It used to say `failed to stat blob` —
+    /// no path, no errno — or an errno with the path stripped off.
     #[test]
     fn blob_failure_names_the_file_and_the_remedy() {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("blobs").join("sha256").join("deadbeef");
         let error = std::fs::File::open(&missing).unwrap_err();
 
-        let rendered = blob_path_error("OCI blob", &missing, &error);
+        let rendered = blob_path_error("OCI blob", &missing, &error).to_string();
 
         assert!(
             rendered.contains(&missing.display().to_string()),
@@ -4327,12 +4266,12 @@ mod repository_in_use_tests {
     fn a_push_into_a_repository_in_use_is_told_when_to_come_back() {
         let in_use = anyhow::Error::new(rg_core::operation_lock::RepositoryInUse)
             .context("keep the repository in place");
-        let refused = oci_not_kept(&in_use);
+        let refused = oci_not_kept(in_use);
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
 
         let collecting = rg_core::error::try_again("objects are being cleaned up");
-        let refused = oci_not_kept(&collecting.context("keep the objects"));
+        let refused = oci_not_kept(collecting.context("keep the objects"));
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
 
@@ -4342,13 +4281,46 @@ mod repository_in_use_tests {
             waited_seconds: 30,
         })
         .context("publish the blob");
-        let refused = oci_not_kept(&busy);
+        let refused = oci_not_kept(busy);
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
 
-        let broken = oci_not_kept(&anyhow::anyhow!("the disk is gone"));
+        let broken = oci_not_kept(anyhow::anyhow!("the disk is gone"));
         assert_eq!(broken.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(!broken.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    /// Every `503` of the registry says when to come back, as the API does.
+    #[test]
+    fn a_gate_that_is_shut_for_now_says_when_to_come_back() {
+        for (error, seconds) in [
+            (AppError::TryAgain("later".to_string()), "60"),
+            (AppError::ServiceUnavailable("db".to_string()), "60"),
+            (AppError::Busy("full".to_string()), "5"),
+            (AppError::Maintenance("closed".to_string()), "120"),
+        ] {
+            let refused = oci_refused(&error);
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE, "{error}");
+            assert_eq!(
+                refused.headers().get(header::RETRY_AFTER).unwrap(),
+                seconds,
+                "{error}"
+            );
+        }
+        let refused = oci_refused(&AppError::Forbidden("no".to_string()));
+        assert!(!refused.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    /// The words of a refusal go with its status, not with a `500`.
+    #[tokio::test]
+    async fn a_failure_does_not_borrow_the_words_of_a_refusal() {
+        let body = oci_failure(rg_core::error::conflict("the tag is taken")).into_body();
+        let body = axum::body::to_bytes(body, 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body["errors"][0]["message"],
+            "the server could not do this; its log says why"
+        );
     }
 
     /// card_033274aa098f: where the server keeps its locks is for its log.
@@ -4361,10 +4333,48 @@ mod repository_in_use_tests {
                 message: message.to_string(),
             })
             .context("keep the objects");
-        let body = oci_not_kept(&failed).into_body();
+        let body = oci_not_kept(failed).into_body();
         let body = axum::body::to_bytes(body, 4096).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["errors"][0]["message"], message);
+    }
+
+    /// card_9a9460eaaa32: a failure of the server says what failed, and where is
+    /// for the log.
+    #[tokio::test]
+    async fn a_failure_names_its_cause_and_no_place_on_the_server() {
+        use rg_core::blob_storage::BlobStorageError;
+        use std::io::{Error, ErrorKind};
+
+        let place = std::path::Path::new("/srv/repos/oci/alice/demo/blobs/1");
+        let on_disk = |kind: ErrorKind| {
+            rg_core::platform::fs::path_error("OCI upload file", place, &Error::from(kind), "")
+        };
+        let not_ours = BlobStorageError::io("blob", place, ErrorKind::PermissionDenied.into());
+        let database = sea_orm::DbErr::Custom("no such table in /srv/repos/git.db".to_string());
+        let failures = [
+            (on_disk(ErrorKind::StorageFull), "is full"),
+            (on_disk(ErrorKind::ReadOnlyFilesystem), "read-only"),
+            (on_disk(ErrorKind::NotFound), "is missing"),
+            (anyhow::Error::new(not_ours), "not allowed"),
+            (anyhow::Error::new(database), "database"),
+            (
+                anyhow::Error::new(Error::other("no locks available"))
+                    .context("failed to lock /srv/repos/.locks/repository-7.lock"),
+                "storage",
+            ),
+            (anyhow::anyhow!("/srv/repos/oci is not itself"), "log"),
+        ];
+        for (error, cause) in failures {
+            let error = error.context("publish /srv/repos/oci/alice/demo");
+            let chain = format!("{error:#}");
+            let response = oci_not_kept(error);
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await;
+            let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+            assert!(body.contains(cause), "{chain}: {body}");
+            assert!(!body.contains("/srv"), "{body}");
+        }
     }
 }
 

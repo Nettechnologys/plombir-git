@@ -62,6 +62,9 @@ pub(crate) enum Commands {
 
     /// Start the runner (register if needed, then poll and execute jobs)
     ///
+    /// A job without a container image runs as a shell on this host, as the user
+    /// that runs this command: whoever may push a workflow may run code here.
+    ///
     /// Settings that also exist as a `--config` key resolve in the order
     /// CLI arg > config file > built-in default.
     // Hence `--server` is an `Option` with no clap `default_value`: a clap

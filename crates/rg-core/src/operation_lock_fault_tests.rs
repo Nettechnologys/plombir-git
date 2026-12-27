@@ -269,6 +269,35 @@ async fn a_failure_to_lock_refuses_the_operation_before_it_begins() {
     }
 }
 
+/// card_9a9460eaaa32: an upload and a merge ask for one of these before anything
+/// else, and were told that the server is broken.
+#[tokio::test]
+async fn an_upload_and_a_merge_come_back_when_the_lock_could_not_be_asked_for() {
+    let root = tempfile::tempdir().unwrap();
+    for errno in FAILURES {
+        faults::refuse(root.path(), errno);
+        let began = std::time::Instant::now();
+        let upload = operation_lock::share_for_upload(root.path(), 7).await;
+        let merge = operation_lock::take(root.path(), Subject::Merge(7)).await;
+        let rename = operation_lock::take(root.path(), Subject::Repository(7)).await;
+        faults::clear(root.path());
+        // Nobody waits for a lock that fails.
+        assert!(began.elapsed() < Duration::from_secs(5));
+        for (what, ended) in [("upload", upload), ("merge", merge)] {
+            let error = ended.err().expect("it went on without a lock");
+            assert!(
+                error.is::<crate::error::TryAgain>(),
+                "{what}, error {errno}: {error:#}"
+            );
+            assert!(operation_lock::is_busy(&error), "{what}: {error:#}");
+            let told = crate::error::client_facing_message(&error).unwrap();
+            assert!(!told.contains(root.path().to_str().unwrap()), "{told}");
+        }
+        let error = rename.err().expect("it went on without a lock");
+        assert!(!operation_lock::is_busy(&error), "{error:#}");
+    }
+}
+
 /// Recovery works under a lock or not at all, also on the one server that a
 /// SQLite database has.
 #[tokio::test]

@@ -119,9 +119,29 @@ This project records user-facing changes here. The format follows
 - A request a token is not allowed to make is in the audit log even when the
   client has closed the connection, and a registration or a confirmed e-mail
   address is there even when the first sign-in fails.
-- A NuGet, Composer or Python wheel package whose ZIP list of files takes more
-  than 32 MiB to read is refused with `400`. The list is held in memory at about
-  eight times its size, and only the upload limit bounded it before.
+- A NuGet, Composer or Python wheel package is refused with `400` when its ZIP
+  list of files is longer than 32 MiB, or when the end of the archive
+  contradicts itself: claims more or fewer files than the list has, claims more
+  than the file holds, names two lists, or points somewhere else.
+- Unpacking a CI workspace, a cache or the files of an action takes a limited
+  amount of memory: an archive that says more than 8 MiB about one file before
+  its content is refused, and the log says why.
+- Downloading an archive of a repository with LFS files no longer reads a
+  symbolic link of any length into memory: the download breaks off at a link
+  longer than 1 MiB.
+- A token given where a user name belongs no longer reaches the server log or
+  the login history: sign-in errors name the account by its id, and the request
+  log replaces a token in the path or the query with `[redacted]`. Logs and
+  login history written before the upgrade are not changed: look for `ifp_` in
+  them, and revoke a token you find there.
+- The headings of a wiki page get ids of their own (`user-content-…`), so a
+  heading can no longer stand for a dialog title or a field of the page.
+- `continue-on-error` no longer turns a pipeline green for a job that could not
+  be started: one whose `if:` has no answer, whose matrix cannot be made, or
+  that is refused a value it needs. A branch that requires a green pipeline
+  takes no merge then, and under `fail-fast` such a matrix variant cancels the
+  others. A job whose `container.image` comes out empty fails instead of running
+  on the runner's host.
 
 ### Added
 
@@ -673,6 +693,9 @@ This project records user-facing changes here. The format follows
   mirror under way does not hold up the others, nor a long import another one of
   the same owner. Canceling an import, or stopping the server, ends its git at
   once: a mirror goes on after the next start, an import is shown as interrupted.
+- A download that is cut short on the server (a clone, an archive, a file or the
+  files of a job) now always breaks the connection, however slowly the client
+  reads. It no longer ends like a whole one.
 - The archive of a repository with LFS files no longer breaks off at its very end
   when git is still writing the padding of its last block.
 - A mirror whose fetch breaks off no longer keeps the unfinished pack on disk;
@@ -837,6 +860,36 @@ This project records user-facing changes here. The format follows
   when the keyboard brings focus to it.
 - The branches of a new pull request stay inside its form on a narrow screen.
 - A pull request with one changed file says "Files changed: 1", not "1 files".
+- The container registry says what failed on the server (storage, database, a
+  lock) without showing paths or database messages, and an upload or a merge
+  whose lock cannot be taken is asked to try again (`503`) instead of being told
+  the server is broken.
+- The container registry answers `400 DIGEST_INVALID` to a manifest that names a
+  blob by a malformed digest, and every `503` it sends says when to come back.
+- Actions: an input a run was not given, a variable nobody set or a matrix key a
+  variant does not have no longer refuses the whole workflow. A job with an
+  empty `name` or `environment` does without it; one with an empty `runs-on`,
+  `container.image`, `continue-on-error` or artifact name fails alone, with the
+  reason in its log, and no longer waits for a runner.
+- Actions: `container: node:20` and a service written as its image alone,
+  `cache: redis:7`, are read as the mapping with that `image`. A service whose
+  image comes out empty is not started, and the job runs without it.
+- Actions: `with:` of a reusable workflow accepts `${{ github.event.inputs.NAME
+  }}`.
+- Actions: a job whose matrix waits for another job of a refused call fails with
+  the reason of the call instead of being skipped.
+- A comment, README or release note can no longer freeze or break the page it is
+  shown on: text that cannot be rendered is shown as typed. The boxes of a task
+  list have names for screen readers, tables, quotes and code are styled
+  wherever Markdown is shown, and wiki heading anchors no longer touch the rest
+  of the text.
+- A link to a heading of a wiki page works when the page opens, headings that
+  read the same and headings in Russian can be linked to, and the table of
+  contents no longer lists comments from code blocks.
+- Release notes, milestone descriptions and board card notes are shown as
+  Markdown, release notes are no longer cut after 200 characters, and task lists
+  show their checkboxes. A single line break in them is now a space, as in a
+  pull request.
 
 ## [0.4.6] - 2026-12-25
 

@@ -21,7 +21,7 @@ real request per cell, so a number here is what the server answers.
 | job | `CI_JOB_TOKEN` of a running job | As the row says |
 | ssh-lfs | What `git-lfs-authenticate` hands out over SSH, here to a deploy key | `Authorization: SshLfsGrant …` |
 | registry | What `/v2/auth/token` hands out to a container client | As the row says |
-| metrics | `[metrics].token` | As the row says |
+| metrics | `[observability].metrics_token`; without it `/metrics` is open to anyone | As the row says |
 
 An account password is not a column: it is taken by the sign-in form, by
 `/v2/auth/token` and over SSH, and by the last two only from an account without

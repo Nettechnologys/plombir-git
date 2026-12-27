@@ -20,7 +20,11 @@
 //! [`reader_body_with_idle`] — the archive is never held in memory, and a
 //! digest mismatch is a `500` decided before the first byte of body leaves.
 
-use axum::body::Body;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+
+use axum::body::{Body, Bytes};
 
 /// Slice size for streaming a buffered response body to the client.
 pub(crate) const RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
@@ -30,6 +34,117 @@ pub(crate) const RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
 /// back to the producer as a blocked `send`, so a shallow queue makes the idle
 /// timeout bite promptly instead of after several megabytes have been enqueued.
 const RESPONSE_CHANNEL_DEPTH: usize = 4;
+
+/// Where the producer of a body puts its chunks, while a client takes them out
+/// of the [`Outflow`] at its own pace.
+///
+/// The body is whole only if the producer says so, with [`Outlet::finish`]. One
+/// that ends in any other way, be it an error, a client given up on or a panic,
+/// ends in an error, which hyper turns into a broken connection. So nothing has
+/// to be sent to say that something went wrong: there may be no room for it, and
+/// a client that has stopped reading would be waited for.
+pub(crate) struct Outlet {
+    chunks: tokio::sync::mpsc::Sender<Bytes>,
+    end: Arc<Mutex<Option<std::io::Result<()>>>>,
+}
+
+/// The other side of an [`Outlet`].
+pub(crate) struct Outflow {
+    chunks: tokio::sync::mpsc::Receiver<Bytes>,
+    /// `None` once it has been told.
+    end: Option<Arc<Mutex<Option<std::io::Result<()>>>>>,
+}
+
+/// The two sides, with room for `depth` chunks between them.
+pub(crate) fn outlet(depth: usize) -> (Outlet, Outflow) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(depth);
+    let end = Arc::default();
+    let outflow = Outflow {
+        chunks: receiver,
+        end: Some(Arc::clone(&end)),
+    };
+    let outlet = Outlet {
+        chunks: sender,
+        end,
+    };
+    (outlet, outflow)
+}
+
+impl Outlet {
+    /// The body is whole.
+    pub(crate) fn finish(self) {
+        self.end_with(Ok(()));
+    }
+
+    /// The body breaks off here, for this reason.
+    pub(crate) fn fail(self, error: std::io::Error) {
+        self.end_with(Err(error));
+    }
+
+    fn end_with(self, end: std::io::Result<()>) {
+        *self.end.lock().unwrap_or_else(PoisonError::into_inner) = Some(end);
+    }
+
+    /// Whether the client is gone.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.chunks.is_closed()
+    }
+
+    /// Hand over a chunk from a thread that may wait. An error means that the
+    /// client is gone.
+    pub(crate) fn blocking_send(&self, chunk: Bytes) -> std::io::Result<()> {
+        self.chunks.blocking_send(chunk).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the client stopped reading")
+        })
+    }
+
+    /// Hand over a chunk, and wait for a client that is behind no longer than
+    /// `idle_secs`; 0 is for ever. `false` means that there is nobody to go on for.
+    async fn send_chunk(&self, chunk: Bytes, idle_secs: u64) -> bool {
+        let send = self.chunks.send(chunk);
+        if idle_secs == 0 {
+            return send.await.is_ok();
+        }
+        let idle = std::time::Duration::from_secs(idle_secs);
+        match tokio::time::timeout(idle, send).await {
+            Ok(sent) => sent.is_ok(),
+            Err(_elapsed) => {
+                tracing::warn!(
+                    idle_secs,
+                    "response idle timeout — slow client stopped reading, dropped the rest"
+                );
+                false
+            }
+        }
+    }
+}
+
+impl futures::Stream for Outflow {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(chunk) = std::task::ready!(self.chunks.poll_recv(context)) {
+            return Poll::Ready(Some(Ok(chunk)));
+        }
+        // Whoever had the outlet is through with it.
+        let Some(end) = self.end.take() else {
+            return Poll::Ready(None);
+        };
+        let end = end.lock().unwrap_or_else(PoisonError::into_inner).take();
+        Poll::Ready(match end {
+            Some(Ok(())) => None,
+            Some(Err(error)) => Some(Err(error)),
+            None => Some(Err(std::io::Error::other("the response was cut short"))),
+        })
+    }
+}
+
+impl Outflow {
+    fn into_body(self) -> Body {
+        let frames = futures::StreamExt::map(self, |chunk| chunk.map(http_body::Frame::data));
+        Body::new(http_body_util::StreamBody::new(frames))
+    }
+}
 
 /// Deliver an already-buffered response as a **backpressure-sensitive,
 /// idle-guarded** stream instead of a single in-memory frame.
@@ -60,8 +175,7 @@ const RESPONSE_CHANNEL_DEPTH: usize = 4;
 /// in hand), so there is no correctness/quality regression: it only changes how
 /// the finished bytes are handed to the socket. Callers that know the length
 /// (they always do — the buffer is complete) should still set a `Content-Length`
-/// header so clients can detect a truncated download; an idle abort then ends
-/// the stream short of that length, which the client sees as a broken transfer.
+/// header. An idle abort breaks the connection with or without one.
 ///
 /// `idle_secs == 0` disables the bound (plain, unbounded streaming).
 pub(crate) fn buffered_body_with_idle(
@@ -69,44 +183,20 @@ pub(crate) fn buffered_body_with_idle(
     idle_secs: u64,
 ) -> Body {
     let mut buf = output.into();
-    let (tx, rx) =
-        tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(RESPONSE_CHANNEL_DEPTH);
-    let idle = (idle_secs > 0).then(|| std::time::Duration::from_secs(idle_secs));
-
+    let (outlet, outflow) = outlet(RESPONSE_CHANNEL_DEPTH);
     tokio::spawn(async move {
         while !buf.is_empty() {
             let take = buf.len().min(RESPONSE_CHUNK_BYTES);
             // `split_to` moves the head out and shrinks `buf`, so the unsent
-            // remainder is all that is retained between iterations.
-            let chunk = buf.split_to(take);
-            let send = tx.send(Ok(chunk));
-            let sent = match idle {
-                Some(dur) => match tokio::time::timeout(dur, send).await {
-                    Ok(res) => res,
-                    // Idle stall: the client stopped draining. Returning drops
-                    // `buf` (the unsent tail) and `tx`, which tears down the
-                    // response stream and frees the buffered memory.
-                    Err(_elapsed) => {
-                        tracing::warn!(
-                            idle_secs,
-                            "response idle timeout — slow client stopped reading, dropped buffered payload"
-                        );
-                        return;
-                    }
-                },
-                None => send.await,
-            };
-            // Receiver gone (client disconnected / response dropped): nothing
-            // left to feed, so stop and release the remainder.
-            if sent.is_err() {
+            // remainder is all that is retained between iterations. On an idle
+            // stall it is dropped, and the response breaks off.
+            if !outlet.send_chunk(buf.split_to(take), idle_secs).await {
                 return;
             }
         }
+        outlet.finish();
     });
-
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let frame_stream = futures::StreamExt::map(stream, |item| item.map(http_body::Frame::data));
-    Body::new(http_body_util::StreamBody::new(frame_stream))
+    outflow.into_body()
 }
 
 /// Stream a still-running producer's output as the response body, under the
@@ -148,76 +238,37 @@ where
 {
     use tokio::io::AsyncReadExt as _;
 
-    let (tx, rx) =
-        tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(RESPONSE_CHANNEL_DEPTH);
-    let idle = (idle_secs > 0).then(|| std::time::Duration::from_secs(idle_secs));
-
+    let (outlet, outflow) = outlet(RESPONSE_CHANNEL_DEPTH);
     tokio::spawn(async move {
         let mut reader = reader;
         let mut chunk = head;
 
         loop {
-            if !chunk.is_empty() && !send_chunk(&tx, chunk, idle, idle_secs).await {
+            if !chunk.is_empty() && !outlet.send_chunk(chunk, idle_secs).await {
                 return;
             }
 
             let mut buf = vec![0u8; RESPONSE_CHUNK_BYTES];
             let read = tokio::select! {
                 read = reader.read(&mut buf) => read,
-                () = tx.closed() => return,
+                () = outlet.chunks.closed() => return,
             };
             match read {
                 Ok(0) => break,
                 Ok(read) => {
                     buf.truncate(read);
-                    chunk = axum::body::Bytes::from(buf);
+                    chunk = Bytes::from(buf);
                 }
-                Err(error) => {
-                    // Breaking the body is the only signal left; the receiver
-                    // being gone already means the client stopped listening.
-                    drop(tx.send(Err(error)).await);
-                    return;
-                }
+                Err(error) => return outlet.fail(error),
             }
         }
 
-        if let Err(error) = completion.await {
-            drop(tx.send(Err(error)).await);
+        match completion.await {
+            Ok(()) => outlet.finish(),
+            Err(error) => outlet.fail(error),
         }
     });
-
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let frame_stream = futures::StreamExt::map(stream, |item| item.map(http_body::Frame::data));
-    Body::new(http_body_util::StreamBody::new(frame_stream))
-}
-
-/// Hand one chunk to the response stream under the idle bound, reporting
-/// whether the stream is still worth feeding.
-///
-/// `false` means stop: either the client stalled past `idle` (the coupling
-/// point described on [`buffered_body_with_idle`] — hyper stops draining, the
-/// channel fills, `send` blocks) or the receiver is gone entirely.
-async fn send_chunk(
-    tx: &tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>,
-    chunk: axum::body::Bytes,
-    idle: Option<std::time::Duration>,
-    idle_secs: u64,
-) -> bool {
-    let send = tx.send(Ok(chunk));
-    let sent = match idle {
-        Some(dur) => match tokio::time::timeout(dur, send).await {
-            Ok(res) => res,
-            Err(_elapsed) => {
-                tracing::warn!(
-                    idle_secs,
-                    "response idle timeout — slow client stopped reading, dropped streamed payload"
-                );
-                return false;
-            }
-        },
-        None => send.await,
-    };
-    sent.is_ok()
+    outflow.into_body()
 }
 
 /// Where a streamed git subprocess came from, for the log line a failure
@@ -305,18 +356,6 @@ pub(crate) fn split_git_child(mut child: tokio::process::Child) -> std::io::Resu
     })
 }
 
-/// Why the stdout pump stopped, which decides how git is reaped.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PumpEnd {
-    /// git closed stdout: everything it meant to write has been forwarded, and
-    /// its exit status is the verdict on whether that was the whole payload.
-    Eof,
-    /// The stream was torn down early — an idle trip, a read error, or a client
-    /// that stopped listening. git is ours to kill, and its status afterwards
-    /// says nothing.
-    Aborted,
-}
-
 /// Stream a spawned git child's stdout as an idle-guarded response body.
 ///
 /// Instead of collecting git's output into a `Vec` sized by the repository, the
@@ -344,10 +383,7 @@ pub(crate) fn git_child_body_with_idle(
     idle_secs: u64,
     source: GitStreamSource,
 ) -> Body {
-    let (tx, rx) =
-        tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(RESPONSE_CHANNEL_DEPTH);
-    let idle = (idle_secs > 0).then(|| std::time::Duration::from_secs(idle_secs));
-
+    let (outlet, outflow) = outlet(RESPONSE_CHANNEL_DEPTH);
     tokio::spawn(async move {
         let GitChildStream {
             mut child,
@@ -359,19 +395,23 @@ pub(crate) fn git_child_body_with_idle(
             refs: _refs,
         } = stream;
 
-        let ended = pump_child_stdout(&mut stdout, &tx, head, idle, idle_secs, &source).await;
-
         // Only kill what we interrupted: on a clean EOF git has already written
         // everything and is exiting, and a `start_kill` racing that exit turns a
-        // complete archive into a signalled — that is, failed — status.
-        if ended == PumpEnd::Aborted {
-            if let Err(error) = child.start_kill() {
-                tracing::debug!(%error, "git process already exited before kill");
+        // complete archive into a signalled — that is, failed — status. Until it
+        // has exited, the outlet is kept: its status says whether that was all.
+        let outlet = match pump_child_stdout(&mut stdout, &outlet, head, idle_secs, &source).await {
+            Ok(()) => Some(outlet),
+            Err(error) => {
+                outlet.fail(error);
+                if let Err(error) = child.start_kill() {
+                    tracing::debug!(%error, "git process already exited before kill");
+                }
+                None
             }
-        }
+        };
 
-        match child.wait().await {
-            Ok(status) if status.success() => {}
+        let failed = match child.wait().await {
+            Ok(status) if status.success() => None,
             Ok(status) => {
                 let drained = stderr.await.unwrap_or_default();
                 tracing::warn!(
@@ -383,14 +423,7 @@ pub(crate) fn git_child_body_with_idle(
                     "git exited non-zero after the response had begun — breaking the body so the \
                      client cannot read a truncated payload as a complete one"
                 );
-                if ended == PumpEnd::Eof {
-                    drop(
-                        tx.send(Err(std::io::Error::other(
-                            "git exited non-zero mid-response",
-                        )))
-                        .await,
-                    );
-                }
+                Some("git exited non-zero mid-response")
             }
             Err(error) => {
                 tracing::warn!(
@@ -400,42 +433,37 @@ pub(crate) fn git_child_body_with_idle(
                     what = source.what,
                     "could not reap the git process that produced this response"
                 );
+                Some("how git ended is not known")
             }
+        };
+        match (outlet, failed) {
+            (None, _) => {}
+            (Some(outlet), None) => outlet.finish(),
+            (Some(outlet), Some(why)) => outlet.fail(std::io::Error::other(why)),
         }
     });
-
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
-    let frame_stream = futures::StreamExt::map(stream, |item| item.map(http_body::Frame::data));
-    Body::new(http_body_util::StreamBody::new(frame_stream))
-}
-
-/// Yield an error into the body, so hyper aborts the transfer instead of
-/// ending it with a terminating chunk.
-///
-/// `try_send`: the channel may be full because the client stopped reading, and
-/// then nobody is left to tell — but a reader that is still there must not see
-/// a clean end of a payload that was cut short.
-fn break_body(tx: &tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>, why: &str) {
-    drop(tx.try_send(Err(std::io::Error::other(why.to_string()))));
+    outflow.into_body()
 }
 
 /// Forward `head`, then everything left on `stdout`, chunk by chunk under the
-/// idle bound — reporting whether git closed the stream or we tore it down.
+/// idle bound. An error is why the body has to break off: git did not come to the
+/// end of what it had to say, or nobody listens.
 async fn pump_child_stdout<R>(
     stdout: &mut R,
-    tx: &tokio::sync::mpsc::Sender<std::io::Result<axum::body::Bytes>>,
-    head: axum::body::Bytes,
-    idle: Option<std::time::Duration>,
+    outlet: &Outlet,
+    head: Bytes,
     idle_secs: u64,
     source: &GitStreamSource,
-) -> PumpEnd
+) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt as _;
 
-    if !head.is_empty() && !send_chunk(tx, head, idle, idle_secs).await {
-        return PumpEnd::Aborted;
+    let idle = (idle_secs > 0).then(|| std::time::Duration::from_secs(idle_secs));
+    let gone = || std::io::Error::other("the client stopped reading");
+    if !head.is_empty() && !outlet.send_chunk(head, idle_secs).await {
+        return Err(gone());
     }
 
     let mut buf = vec![0u8; RESPONSE_CHUNK_BYTES];
@@ -452,17 +480,15 @@ where
                         idle_secs,
                         "git read idle timeout — killing git"
                     );
-                    // The payload is cut short on our side, so the body must
-                    // break: ending it would hand over a truncated download
-                    // that reads as complete.
-                    break_body(tx, "git produced nothing within the idle window");
-                    return PumpEnd::Aborted;
+                    return Err(std::io::Error::other(
+                        "git produced nothing within the idle window",
+                    ));
                 }
             },
             None => stdout.read(&mut buf).await,
         };
         let n = match read {
-            Ok(0) => return PumpEnd::Eof,
+            Ok(0) => return Ok(()),
             Ok(n) => n,
             Err(error) => {
                 tracing::warn!(
@@ -472,21 +498,18 @@ where
                     what = source.what,
                     "git stdout read failed — the payload is truncated"
                 );
-                break_body(tx, "the payload could not be read to its end");
-                return PumpEnd::Aborted;
+                return Err(std::io::Error::other(
+                    "the payload could not be read to its end",
+                ));
             }
         };
         // Send, bounded by the idle window (catches a stalled client: hyper
         // stops draining the stream → the channel fills → `send` blocks).
-        if !send_chunk(
-            tx,
-            axum::body::Bytes::copy_from_slice(&buf[..n]),
-            idle,
-            idle_secs,
-        )
-        .await
+        if !outlet
+            .send_chunk(Bytes::copy_from_slice(&buf[..n]), idle_secs)
+            .await
         {
-            return PumpEnd::Aborted;
+            return Err(gone());
         }
     }
 }
@@ -804,13 +827,19 @@ mod tests {
         }
 
         // Now drain only the few chunks that were buffered before the trip; the
-        // stream must end (None) well before the full buffer is delivered.
+        // stream must break well before the full buffer is delivered.
         let mut received = 0usize;
+        let mut broken = false;
         while let Some(frame) = body.frame().await {
-            if let Ok(data) = frame.expect("frame error").into_data() {
-                received += data.len();
+            match frame {
+                Ok(frame) => received += frame.into_data().unwrap().len(),
+                Err(_) => broken = true,
             }
         }
+        assert!(
+            broken,
+            "a client that reads on is told that this is not all"
+        );
         assert!(
             received < total,
             "stalled reader must not receive the whole buffer: got {received} of {total}"
@@ -914,11 +943,17 @@ mod tests {
         }
 
         let mut received = 0usize;
+        let mut broken = false;
         while let Some(frame) = body.frame().await {
-            if let Ok(data) = frame.expect("frame error").into_data() {
-                received += data.len();
+            match frame {
+                Ok(frame) => received += frame.into_data().unwrap().len(),
+                Err(_) => broken = true,
             }
         }
+        assert!(
+            broken,
+            "a client that reads on is told that this is not all"
+        );
         assert!(
             received < total,
             "stalled reader must not receive the whole stream: got {received} of {total}"
@@ -1043,11 +1078,7 @@ mod tests {
 #[cfg(test)]
 mod git_child_stream_tests {
     use super::*;
-    use axum::body::Bytes;
     use http_body_util::BodyExt;
-    use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll};
     use tokio::io::{AsyncRead, ReadBuf};
 
     #[derive(Clone, Default)]
@@ -1096,6 +1127,74 @@ mod git_child_stream_tests {
             self.yielded = true;
             buf.put_slice(b"partial tar");
             Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A producer that is gone without a word has not produced it all.
+    #[tokio::test]
+    async fn a_body_is_whole_only_if_its_producer_says_so() {
+        type End = fn(Outlet);
+        let ends: [(End, Option<&str>); 3] = [
+            (Outlet::finish, None),
+            (
+                |outlet| outlet.fail(std::io::Error::other("a reason")),
+                Some("a reason"),
+            ),
+            (drop, Some("cut short")),
+        ];
+        for (end, says) in ends {
+            let (outlet, outflow) = outlet(1);
+            assert!(outlet.send_chunk(Bytes::from_static(b"chunk"), 1).await);
+            end(outlet);
+            let read = outflow.into_body().collect().await;
+            match (read, says) {
+                (Ok(all), None) => assert_eq!(all.to_bytes(), "chunk"),
+                (Err(error), Some(says)) => assert!(format!("{error}").contains(says), "{error}"),
+                (read, says) => panic!("{read:?} for {says:?}"),
+            }
+        }
+    }
+
+    /// As many full chunks as wait for a client, and then a failure.
+    struct FailsWithAFullChannel {
+        left: usize,
+    }
+
+    impl AsyncRead for FailsWithAFullChannel {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.left == 0 {
+                return Poll::Ready(Err(std::io::Error::other("no more of it")));
+            }
+            self.left -= 1;
+            buf.put_slice(&[7; RESPONSE_CHUNK_BYTES]);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A failure while the client is behind has no room among the chunks that wait
+    /// for it, and reaches it all the same.
+    #[tokio::test]
+    async fn a_failure_is_not_lost_on_a_client_that_is_behind() {
+        let repo = std::path::Path::new("/repos/acme/widgets.git");
+        for idle_secs in [0, 30] {
+            let child = gw().spawn_async(&["version"], None).await.unwrap();
+            let mut stream = split_git_child(child).unwrap();
+            stream.stdout = Box::new(FailsWithAFullChannel {
+                left: RESPONSE_CHANNEL_DEPTH,
+            });
+            let mut body = git_child_body_with_idle(stream, idle_secs, source(repo));
+            // Nobody reads while it fails.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            for _ in 0..RESPONSE_CHANNEL_DEPTH {
+                let chunk = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                assert_eq!(chunk.len(), RESPONSE_CHUNK_BYTES);
+            }
+            let end = body.frame().await;
+            assert!(matches!(end, Some(Err(_))), "it ends as if that were all");
         }
     }
 
@@ -1215,33 +1314,29 @@ mod git_child_stream_tests {
         let _guard = tracing::subscriber::set_default(subscriber);
         let repo_path = std::path::Path::new("/repos/acme/widgets.git");
 
-        for idle in [None, Some(std::time::Duration::from_secs(30))] {
+        for idle_secs in [0, 30] {
             let mut stdout = FailsAfterPartialChunk { yielded: false };
-            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let (outlet, outflow) = outlet(4);
 
             let source = GitStreamSource {
                 job_id: Some(42),
                 repo_path: repo_path.to_path_buf(),
                 what: "workspace tar",
             };
-            let ended = pump_child_stdout(&mut stdout, &tx, Bytes::new(), idle, 30, &source).await;
-            assert!(
-                ended == PumpEnd::Aborted,
-                "a failed read must not read as a clean end of stream"
-            );
-            drop(tx);
+            let failed = pump_child_stdout(&mut stdout, &outlet, Bytes::new(), idle_secs, &source)
+                .await
+                .expect_err("a failed read must not read as a clean end of stream");
+            outlet.fail(failed);
 
-            assert_eq!(
-                rx.recv().await.unwrap().unwrap(),
-                Bytes::from_static(b"partial tar")
-            );
+            let mut read: Vec<_> = futures::StreamExt::collect(outflow).await;
             // The body breaks rather than ends: a client must not read the
             // partial tar as the whole of it.
             assert!(
-                matches!(rx.recv().await, Some(Err(_))),
+                matches!(read.pop(), Some(Err(_))),
                 "a failed read must break the body, not end it"
             );
-            assert!(rx.recv().await.is_none(), "the failed reader must stop");
+            assert_eq!(read.pop().unwrap().unwrap(), "partial tar");
+            assert!(read.is_empty());
         }
 
         let rendered = logs.text();

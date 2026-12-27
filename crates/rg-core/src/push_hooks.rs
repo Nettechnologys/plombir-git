@@ -1511,7 +1511,11 @@ async fn synchronize_open_pr_heads(
         if is_way_back && !moved.values().any(|was| *was == head_before) {
             return Ok(OpenPrHeadSync::default());
         }
-        let is_wanted = |pr_id| !is_way_back || moved.get(&pr_id) == Some(&head_before);
+        let is_wanted = |pr: &rg_db::entities::pull_request::Model| {
+            !is_way_back
+                || (moved.get(&pr.id) == Some(&head_before)
+                    && pr.head_sha.as_deref() == Some(update.new_sha.as_str()))
+        };
         let new_head = head_before.as_deref();
         let refreshed = crate::pull_request::fork_source::refresh_open_heads(
             params.db,
@@ -1519,7 +1523,7 @@ async fn synchronize_open_pr_heads(
             branch_name,
             head_before.as_deref(),
             |pr| async move {
-                if !is_wanted(pr.id) {
+                if !is_wanted(&pr) {
                     return Ok(crate::pull_request::HeadConsent::Superseded);
                 }
                 let consent =
@@ -1542,11 +1546,11 @@ async fn synchronize_open_pr_heads(
             })
             .await?;
         if superseded(&head_after) {
+            let is_from_there = |pr_id| moved.get(pr_id) == Some(&head_after);
             let is_left_behind = refreshed.open_prs.iter().any(|pr| {
-                moved.get(&pr.id) == Some(&head_after)
-                    && pr.head_sha.as_deref() == Some(update.new_sha.as_str())
+                is_from_there(&pr.id) && pr.head_sha.as_deref() == Some(update.new_sha.as_str())
             });
-            if is_left_behind {
+            if is_left_behind || refreshed.unheld.iter().any(is_from_there) {
                 continue;
             }
             return Ok(OpenPrHeadSync::default());
@@ -4368,6 +4372,82 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A catch-up has moved both pull requests when the branch is taken back to where
+    /// they were. `on_move` is called right before each move of a row, with its number.
+    async fn taken_back_after_both_moved(lag: &Lag, on_move: &(dyn Fn(usize) + Sync)) {
+        let server = lag.server();
+        let moves = std::sync::atomic::AtomicUsize::new(0);
+        synchronize_open_pr_heads(
+            &lag.params(&server),
+            &lag.target,
+            "feature",
+            &branch_move(&lag.recorded, &lag.tip),
+            HeadMover::Unknown,
+            &|| {
+                let number = moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if number == 2 {
+                    let back = ["update-ref", "refs/heads/feature", &lag.recorded];
+                    git(&back, Some(&lag.target.path));
+                }
+                on_move(number);
+            },
+        )
+        .await
+        .expect("synchronize");
+    }
+
+    /// The hooks of another push have moved the first row on by the time it could be
+    /// taken back. It is theirs then.
+    #[tokio::test]
+    async fn a_catch_up_takes_back_no_row_that_others_moved_since() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let theirs = "7".repeat(40);
+        lag.db
+            .execute_unprepared(&format!(
+                "CREATE TRIGGER moved_on AFTER UPDATE OF head_sha ON pull_requests \
+                 WHEN NEW.number = 1 AND NEW.head_sha = '{}' \
+                 BEGIN UPDATE pull_requests SET head_sha = '{theirs}' WHERE id = NEW.id; END",
+                lag.tip
+            ))
+            .await
+            .expect("move the row on");
+
+        taken_back_after_both_moved(&lag, &|_| {}).await;
+
+        assert_eq!(
+            lag.heads().await,
+            [Some(theirs), Some(lag.recorded.clone())]
+        );
+    }
+
+    /// The head a row is taken back to could not be held at first.
+    #[tokio::test]
+    async fn a_row_that_could_not_be_taken_back_is_tried_again() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let first = rg_db::entities::pull_request::Entity::find()
+            .filter(rg_db::entities::pull_request::Column::Number.eq(1))
+            .one(&lag.db)
+            .await
+            .expect("read")
+            .expect("the first pull request");
+        let lock = lag
+            .target
+            .path
+            .join(format!("refs/plombir/pr/{}/head.lock", first.id));
+
+        // The third move is that of the other row back.
+        taken_back_after_both_moved(&lag, &|number| match number {
+            2 => std::fs::write(&lock, "").expect("lock the ref"),
+            3 => std::fs::remove_file(&lock).expect("unlock the ref"),
+            _ => {}
+        })
+        .await;
+
+        assert!(!lock.exists(), "nothing was taken back while it was locked");
+        let recorded = Some(lag.recorded.clone());
+        assert_eq!(lag.heads().await, [recorded.clone(), recorded]);
     }
 
     /// The hooks of a push read the branch, and then its pull requests. In between

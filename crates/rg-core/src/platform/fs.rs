@@ -143,7 +143,19 @@ pub const LFS_STORAGE_HINT: &str =
 /// carries the errno — so every caller that computes its path internally has to
 /// re-attach it. This is that one line.
 pub fn path_error(what: &str, path: &Path, error: &std::io::Error, remedy: &str) -> anyhow::Error {
-    anyhow::anyhow!("{}", describe_path_error(what, path, error, remedy))
+    anyhow::Error::new(PathError {
+        message: describe_path_error(what, path, error, remedy),
+        kind: error.kind(),
+    })
+}
+
+/// The error of [`path_error`]. Its text names the path, so it is for the log; who
+/// has to answer a client goes by the kind.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct PathError {
+    message: String,
+    pub kind: std::io::ErrorKind,
 }
 
 /// Refuse a file that grants access by itself and that another local account

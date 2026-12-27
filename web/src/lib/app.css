@@ -568,4 +568,50 @@ main > .reset-page {
   width: max-content;
   max-width: 100%;
   overflow: auto;
+  border-collapse: collapse;
+  margin: 0 0 12px;
+}
+.markdown-body th,
+.markdown-body td {
+  border: 1px solid var(--border);
+  padding: 6px 10px;
+}
+.markdown-body blockquote {
+  border-left: 3px solid var(--border);
+  padding-left: 12px;
+  margin: 0 0 12px;
+  color: var(--text-secondary);
+}
+.markdown-body hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 12px 0;
+}
+.markdown-body code {
+  background: var(--bg-tertiary);
+  border-radius: 3px;
+  padding: 1px 5px;
+}
+.markdown-body pre code {
+  background: none;
+  padding: 0;
+}
+.markdown-body ul,
+.markdown-body ol {
+  padding-left: 24px;
+}
+.markdown-body input[type='checkbox'] {
+  margin: 0 4px 0 0;
+  padding: 0;
+  width: 14px;
+  height: 14px;
+  vertical-align: -2px;
+}
+/* The box of a task list stands where the bullet would. */
+.markdown-body li:has(> input[type='checkbox'], > p:first-child > input[type='checkbox']) {
+  list-style: none;
+}
+.markdown-body li > input[type='checkbox'],
+.markdown-body li > p:first-child > input[type='checkbox'] {
+  margin-left: -20px;
 }

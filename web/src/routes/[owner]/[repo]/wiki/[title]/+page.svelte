@@ -6,7 +6,8 @@
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
-  import { renderMarkdown } from '#lib/utils/markdown';
+  import { revealHash } from '#lib/htmlUrlTargets';
+  import { findHeading, renderMarkdown, withHeadingIds, type TextHeading } from '#lib/utils/markdown';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
@@ -27,7 +28,8 @@
   let editVersion = $state<number | undefined>(undefined);
   let conflict = $state<any>(null);
   let renderedHtml = $state('');
-  let toc = $state<{ id: string; text: string; level: number }[]>([]);
+  let toc = $state<TextHeading[]>([]);
+  let shownContent = $state<HTMLElement>();
   // History
   let showHistory = $state(false);
   let revisions = $state<any[]>([]);
@@ -67,8 +69,16 @@
     viewingRevision = null;
     requestedRevisionId = null;
     pageMutationBusy = false;
-    void loadPage(expectedOwner, expectedRepo, expectedTitle);
+    const expectedRoute = routeGeneration;
+    void loadPage(expectedOwner, expectedRepo, expectedTitle).then(() => {
+      if (routeGeneration === expectedRoute) void revealLinkedHeading();
+    });
   });
+
+  /** The heading the address names. The words of a page find nothing outside it. */
+  function revealLinkedHeading() {
+    return revealHash((id) => findHeading(shownContent, id));
+  }
 
   function isCurrentRoute(
     expectedOwner: string,
@@ -103,29 +113,9 @@
   }
 
   function renderContent(content: string) {
-    if (!content) { renderedHtml = ''; toc = []; return; }
-
-    // Extract headings for TOC before rendering
-    const headingRegex = /^(#{1,6})\s+(.+)$/gm;
-    const headings: { id: string; text: string; level: number }[] = [];
-    let match;
-    while ((match = headingRegex.exec(content)) !== null) {
-      const text = match[2].trim();
-      const id = text.toLowerCase().replace(/[^\w\u4e00-\u9fff]+/g, '-').replace(/^-|-$/g, '');
-      headings.push({ id, text, level: match[1].length });
-    }
+    const { html, headings } = withHeadingIds(renderMarkdown(content));
+    renderedHtml = html;
     toc = headings;
-
-    // Add IDs to headings in rendered HTML
-    const html = renderMarkdown(content);
-    // Inject IDs into heading tags
-    let idIndex = 0;
-    renderedHtml = html.replace(/<(h[1-6])>(.*?)<\/h[1-6]>/g, (_match, tag, text) => {
-      const plainText = text.replace(/<[^>]*>/g, '');
-      const id = headings[idIndex]?.id || plainText.toLowerCase().replace(/[^\w]+/g, '-');
-      idIndex++;
-      return `<${tag} id="${id}">${text}</${tag}>`;
-    });
   }
 
   async function handleSave() {
@@ -212,8 +202,7 @@
   }
 
   function scrollToHeading(id: string) {
-    const el = document.getElementById(id);
-    if (el) el.scrollIntoView({ behavior: 'smooth' });
+    findHeading(shownContent, id)?.scrollIntoView({ behavior: 'smooth' });
   }
 
   async function toggleHistory() {
@@ -306,6 +295,8 @@
     }
   }
 </script>
+
+<svelte:window onhashchange={revealLinkedHeading} />
 
 <svelte:head>
   <title>{title} · {t('wiki.repo_wiki', { repo: `${owner}/${repo}` })} · Plombir Git</title>
@@ -420,7 +411,7 @@
             </div>
           </div>
         {:else}
-          <div class="wiki-content markdown-body">
+          <div class="wiki-content markdown-body" bind:this={shownContent}>
             {@html renderedHtml}
           </div>
         {/if}

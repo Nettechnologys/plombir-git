@@ -2602,6 +2602,36 @@ mod archive_download_tests {
             "the download spool must not stay on the runner's disk"
         );
     }
+
+    /// A cache is whatever a job packed. One that takes too much memory to unpack
+    /// is not restored, and the error the runner logs says why.
+    #[tokio::test]
+    async fn a_cache_with_a_name_of_megabytes_is_not_unpacked() {
+        let mut said = tar::Header::new_gnu();
+        said.set_entry_type(tar::EntryType::GNULongName);
+        said.set_size(32 * 1024 * 1024);
+        said.set_cksum();
+        let mut archive = said.as_bytes().to_vec();
+        archive.resize(archive.len() + 32 * 1024 * 1024, b'a');
+        let url = spawn_payload_download_server(archive).await;
+        let workspace_root = tempfile::tempdir().unwrap();
+        let workspace = workspace_root.path().join("job-42");
+
+        let error = restore_cache(
+            &reqwest::Client::new(),
+            &url,
+            /* runner_id */ 3,
+            /* job_id */ 42,
+            "token",
+            "deps-v1",
+            &workspace,
+        )
+        .await
+        .expect_err("a name of megabytes");
+        let error = format!("{error:#}");
+        assert!(error.contains("before its content"), "{error}");
+        assert!(!crate::workspace::cache_download_spool_path(&workspace).exists());
+    }
 }
 
 #[cfg(test)]

@@ -282,6 +282,9 @@ pub(crate) struct ActionJobTemplates {
     /// `false`. The job's `allow_failure` is `false` until it does.
     #[serde(default)]
     pub(crate) allow_failure: Option<ActionTemplate>,
+    /// The `vars.*` with no value that a field reads, by the field.
+    #[serde(default)]
+    pub(crate) empty_vars: BTreeMap<String, Vec<String>>,
     /// The built-in actions only some of the variants, or of the runs, may take,
     /// in the order of their steps. One whose condition holds replaces what the
     /// job has.
@@ -359,6 +362,7 @@ impl ActionJobTemplates {
             && self.cache_paths.is_none()
             && self.display_name.is_none()
             && self.allow_failure.is_none()
+            && self.empty_vars.is_empty()
             && self.variant_actions.is_empty()
             && self.decided_actions.is_empty()
     }
@@ -376,6 +380,13 @@ impl ActionTemplate {
 
     pub(crate) fn literal(value: String) -> Self {
         Self::new(vec![ActionTemplatePart::Literal(value)])
+    }
+
+    pub(crate) fn expressions(&self) -> impl Iterator<Item = &ActionExpression> {
+        self.parts.iter().filter_map(|part| match part {
+            ActionTemplatePart::Expression(expression) => Some(expression),
+            ActionTemplatePart::Literal(_) => None,
+        })
     }
 
     pub(crate) fn unsupported_expressions(&self) -> Vec<String> {

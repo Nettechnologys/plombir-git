@@ -481,22 +481,23 @@ fn could_not_lock(path: &Path, error: io::Error) -> anyhow::Error {
     anyhow::Error::new(error).context(format!("failed to lock {}", path.display()))
 }
 
-/// [`could_not_lock`], in words for whoever only wants to write to a repository:
-/// every push and every edit asks for the lock on its objects, and it can be there
-/// again by the next one.
+/// [`could_not_lock`], in words for whoever writes to a repository or merges: they
+/// ask for one of these locks before anything else, and it can be there again by
+/// the next time.
 fn no_answer(path: &Path, subject: Subject, sharing: Sharing, error: io::Error) -> anyhow::Error {
     let error = could_not_lock(path, error);
-    if !matches!(subject, Subject::Objects(_)) || sharing == Sharing::Alone {
-        return error;
-    }
+    let what = match (subject, sharing) {
+        (Subject::Objects(_), Sharing::Together) => "the objects of this repository",
+        (Subject::Repository(_), Sharing::Together) => "this repository",
+        (Subject::Merge(_), Sharing::Alone) => "this pull request",
+        _ => return error,
+    };
     tracing::warn!(
         error = %format!("{error:#}"),
-        "nothing can be written to a repository whose objects cannot be locked"
+        "nothing is written to a repository, and nothing merged, whose lock cannot be asked for"
     );
-    let message = "the objects of this repository could not be locked right now; try again in a \
-                   minute";
     let refusal = crate::error::TryAgain {
-        message: message.to_string(),
+        message: format!("{what} could not be locked right now; try again in a minute"),
     };
     error.context(refusal).context(Busy)
 }
@@ -527,7 +528,7 @@ pub(crate) async fn share_for_upload(
 ) -> anyhow::Result<OperationLock> {
     let shared = wait_to_share(repo_root, Subject::Repository(repo_id), PATIENCE).await;
     shared.map_err(|error| {
-        if is_busy(&error) {
+        if is_busy(&error) && !error.is::<io::Error>() {
             anyhow::Error::new(Busy).context(RepositoryInUse)
         } else {
             error

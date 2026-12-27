@@ -135,7 +135,7 @@ const checks = [
   },
   {
     name: 'standalone board page renders card note instead of absent title',
-    ok: /card\.note \|\| card\.issue\?\.title/.test(source.boardsPage) && !/<span>\{card\.title\}<\/span>/.test(source.boardsPage),
+    ok: /<Markdown text=\{card\.note\} \/>/.test(source.boardsPage) && /<span>\{card\.issue\?\.title \|\|/.test(source.boardsPage) && !/<span>\{card\.title\}<\/span>/.test(source.boardsPage),
   },
   {
     name: 'backend board response enriches cards with issue metadata',
