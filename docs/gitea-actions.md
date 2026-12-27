@@ -571,13 +571,13 @@ See [Values are text](#values-are-text).
 | `needs` | string or list of strings | Jobs that must finish first. |
 | `if` | string | Condition evaluated before the job is scheduled — for a job with `needs:`, once they have finished. See [`if:`](#if). |
 | `env` | map string→string | Variables for this job, overriding the workflow's. |
-| `container` | block | See [Containers](#containers). |
-| `services` | map key→block | Containers the job's steps talk to, in Docker mode. See [Services](#services). |
+| `container` | string or block | See [Containers](#containers). |
+| `services` | map key→string or block | Containers the job's steps talk to, in Docker mode. See [Services](#services). |
 | `defaults` | block | `run:` defaults for this job. See [Defaults](#defaults). |
 | `strategy` | block | `matrix`, `fail-fast` and `max-parallel`. See [Matrix](#matrix). |
 | `environment` | string or `{ name: … }` | A deployment environment **the repository already has**; a protected one holds the job for approval, and only jobs that declare it read its [secrets](ci.md#secrets-and-workload-identity). |
 | `timeout-minutes` | integer | Per-job timeout. Converted to seconds, and the result must land in `1`–`86400` — so `1`–`1440` minutes. |
-| `continue-on-error` | bool or expression | A failure of this job does not fail the pipeline. An expression is rendered for each matrix variant and must come out `true` or `false`. See [`fail-fast` and `max-parallel`](#fail-fast-and-max-parallel). |
+| `continue-on-error` | bool or expression | A failure of this job does not fail the pipeline. One that could not be started, because its `if:` has no answer, its matrix cannot be made or a field needs a value, still does. An expression is rendered for each matrix variant and must come out `true` or `false`; an empty one [fails the job](#a-value-a-run-does-not-have). See [`fail-fast` and `max-parallel`](#fail-fast-and-max-parallel). |
 | `outputs` | map string→string | What the job leaves for the jobs that need it, read from its steps after the last one. See [Outputs](#outputs). |
 | `permissions` | `read-all`, `write-all` or map scope→level | What this job's `CI_JOB_TOKEN` may do, instead of the workflow's. See [Permissions](#permissions). |
 | `uses` / `with` / `secrets` | — | Reusable workflow invocation. See [Reusable workflows](#reusable-workflows). |
@@ -651,8 +651,8 @@ The expression language of GitHub, which the [native format](ci.md#if) uses too:
 `if: always() && !contains(needs.*.result, 'failure')` and
 `if: contains(fromJSON('["push", "schedule"]'), github.event_name)` read as on
 GitHub. What is not chosen is not evaluated: `fromJSON` of an empty output does no
-harm behind a false `&&`. Where it has a say, it is an error, and so is a
-condition of `case` that is neither `true` nor `false`.
+harm behind a false `&&`. Where it has a say, it is an error that fails the job
+or the step, and so is a condition of `case` that is neither `true` nor `false`.
 
 `toJSON` and `hashFiles` are refused by name when the workflow is read: the first
 takes a context as a whole, the second the files of a workspace that is not there
@@ -1479,6 +1479,38 @@ inputs also read `env.NAME`, as text. `secrets.`, and `env.` in the other
 fields, have no value at that boundary; they are refused there by field and
 expression rather than left in the configuration as literal `${{ … }}`.
 
+### A value a run does not have
+
+An input is empty in a run that was not given it — a `push` of a workflow that
+declares it for `workflow_dispatch` — and so are a variable nobody set and a key
+the variant's matrix does not have. The workflow still runs, and an empty value
+costs at most the job it stands in:
+
+| Where it is empty | What becomes of the job |
+|-------------------|-------------------------|
+| `name` | It is shown under its id. |
+| `environment` | It has none: it reads no secret of an environment and waits for no approval. |
+| `container`, or its `image` | It fails. GitHub runs it without a container; here that is the host of the runner, which a job written for a container does not reach by an empty value. |
+| `runs-on`, or one label of the list | It fails; it does not wait for a runner. |
+| `continue-on-error` | It fails. |
+| the `name` or the whole `path` of `actions/upload-artifact` | It fails before its first step, where GitHub fails the upload. When what an earlier step does decides the upload, the steps run, nothing is published, and the log says why. |
+| `fromJSON` of it, in an `if:` | The job, or the step, that asks it fails. |
+
+A service whose `image` comes out empty is not started and the job runs without
+it, so `image: ${{ matrix.database }}` makes a service conditional; an `image`
+written empty in the file is refused. Its `env` and `credentials` read an empty
+text.
+
+A part of a value is no value either: `node:${{ inputs.tag }}` and
+`environment: deploy-${{ inputs.target }}` fail the job when what is left names
+no image or no environment of the repository. The log of a job that failed this
+way gives the field and the expressions without a value, and `continue-on-error`
+does not excuse it. A job whose `if:` leaves it out is skipped as usual, so
+`if: github.event_name == 'workflow_dispatch'` keeps one that needs its inputs
+out of every other run. A deployment with `environment: ${{ inputs.target }}`
+wants that `if:`: without it the job also runs on a push, with no approval to
+wait for and with the secrets of the repository and its `CI_JOB_TOKEN`.
+
 `vars.NAME` is read everywhere a workflow can write an expression — see
 [Variables](#variables-vars). It is never `env.NAME`: a variable and an
 environment variable of the same name are two different contexts.
@@ -1622,7 +1654,7 @@ jobs:
 ```
 
 - in text — `run:`, `env:`, `with:`, `runs-on`, `container`, `services` — the
-  value as written; a name nobody set is empty, and a `${NAME}` in the value is
+  value as written; a name nobody set [is empty](#a-value-a-run-does-not-have), and a `${NAME}` in the value is
   no reference to a variable or a secret of the job
   (see [Values are text](#values-are-text));
 - inside an expression or an `if:` — a string literal, so a value never becomes
@@ -1732,6 +1764,8 @@ jobs:
       - run: cargo build
 ```
 
+`container: rust:1.75` is the same as a mapping with that `image` alone.
+
 `image` is the image the job runs in, and `env` becomes the container's
 environment — job and workflow `env:` override it, which is the precedence
 Actions uses. `options` is refused. A `HEALTHCHECK` of the image is not run.
@@ -1765,7 +1799,8 @@ jobs:
 ```
 
 Every key under `services:` is a container the runner starts before the job's
-first step and removes after its last one. The job gets a Docker network of its
+first step and removes after its last one. `cache: redis:7` is the same as a
+mapping with that `image` alone. The job gets a Docker network of its
 own; each service joins it under its key, and a job in `container:` joins it
 too, so `postgres:5432` reaches the service above. A job that runs on the host
 reaches a service through `ports:` instead, at `localhost:<port>`:
@@ -1940,7 +1975,8 @@ there is nothing to make them of, and the job is skipped.
 - `fail-fast` — `true` unless the workflow says `false`, as on GitHub: once a
   variant fails, the variants of the same job that have not finished are
   canceled, with a line in their log saying which one failed. A variant that
-  fails under the job's `continue-on-error: true` does not trigger it.
+  fails under the job's `continue-on-error: true` does not trigger it; one that
+  could not be started does, whatever `continue-on-error` says.
 
 The job's `continue-on-error` may read the variant, as in GitHub's own example:
 an experimental leg that is allowed to fail without failing the pipeline or
@@ -2111,7 +2147,9 @@ The rules:
   to a `number` as well as to a `string`; GitHub, for which it is a text, refuses
   the first. An input of any other type is a text here too, whatever it spells.
 - `with: target: ${{ inputs.target }}` hands on an input of the caller, its name in
-  any case. In a run that has no such input — a `push` of a workflow that declares
+  any case, and `${{ github.event.inputs.target }}` one of the dispatch that started
+  the run, as text; what was typed for a `number` may be given to a `number` from
+  either. In a run that has no such input — a `push` of a workflow that declares
   it for `workflow_dispatch` — it is empty, and a `string` gets the empty text, not
   its `default`. A `number` or a `boolean` cannot be given one, and GitHub refuses
   the call: here every job of that call fails with the reason in its log, and the

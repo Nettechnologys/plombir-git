@@ -471,12 +471,11 @@ fn valid_matrix_key(key: &str) -> bool {
 /// Accept the condition of a job that needs no other, or name what it cannot
 /// read.
 pub fn validate_condition(input: &str) -> Result<()> {
-    evaluate_with(
+    validate_with(
         input,
         |name| known_context_name(name).then_some(Value::Unknown),
         Some(Status::Job(JobStatus::NOTHING_NEEDED)),
     )
-    .map(|_| ())
 }
 
 /// [`validate_condition`] for a job that lists `needs:`: it may read what the
@@ -489,7 +488,7 @@ pub fn validate_condition(input: &str) -> Result<()> {
 /// nothing more, so a job asking to run after a cancellation would never run.
 /// `!cancelled()` — GitHub's "after success or failure" — is honoured.
 pub fn validate_job_condition(input: &str) -> Result<()> {
-    evaluate_with(
+    validate_with(
         input,
         |name| (known_context_name(name) || needs_key(name)).then_some(Value::Unknown),
         Some(Status::Job(JobStatus::default())),
@@ -756,7 +755,7 @@ pub fn is_filter(name: &str) -> bool {
 /// `needs.<job>.outputs.<name>` and `needs.<job>.result`. Whether each one
 /// names a step or a job that exists is the workflow reader's question.
 pub fn validate_step_condition(input: &str) -> Result<()> {
-    evaluate_with(
+    validate_with(
         input,
         |name| {
             (known_context_name(name)
@@ -766,7 +765,6 @@ pub fn validate_step_condition(input: &str) -> Result<()> {
         },
         Some(Status::Step(StepStatus::default())),
     )
-    .map(|_| ())
 }
 
 fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
@@ -819,7 +817,7 @@ fn filtered(context: &HashMap<String, String>, name: &str) -> Value {
 /// cannot answer from one whose answer is empty.
 pub fn evaluate_text(input: &str, context: &HashMap<String, String>) -> Result<String> {
     let resolver = |name: &str| context.get(name).cloned().map(Value::String);
-    let (value, _) = evaluate(input, &resolver, None)?;
+    let (value, _) = evaluate(input, &resolver, None, false)?;
     Ok(value.text())
 }
 
@@ -891,11 +889,22 @@ fn evaluate_with(
     resolver: impl Fn(&str) -> Option<Value>,
     status: Option<Status>,
 ) -> Result<Outcome> {
-    let (value, named_status) = evaluate(input, &resolver, status)?;
+    let (value, named_status) = evaluate(input, &resolver, status, false)?;
     Ok(Outcome {
         value: value.truthy(),
         named_status,
     })
+}
+
+/// [`evaluate_with`] for a condition nobody asks yet. A value it holds already,
+/// an input written into it, is not judged: the job or the step that asks fails
+/// for it, not the workflow.
+fn validate_with(
+    input: &str,
+    resolver: impl Fn(&str) -> Option<Value>,
+    status: Option<Status>,
+) -> Result<()> {
+    evaluate(input, &resolver, status, true).map(|_| ())
 }
 
 /// The value of an expression, and whether it called a status function.
@@ -903,6 +912,7 @@ fn evaluate(
     input: &str,
     resolver: &impl Fn(&str) -> Option<Value>,
     status: Option<Status>,
+    validating: bool,
 ) -> Result<(Value, bool)> {
     let mut parser = Parser {
         tokens: tokenize(unwrap_expression(input)?)?,
@@ -910,6 +920,7 @@ fn evaluate(
         resolver,
         depth: 0,
         skipping: false,
+        validating,
         status,
         named_status: false,
         may_make: MAX_MADE_BYTES,
@@ -1178,6 +1189,8 @@ struct Parser<'a, F> {
     /// The part being read has no say — what is behind a true `||`, say — and
     /// what is wrong with its values is nobody's mistake.
     skipping: bool,
+    /// Nobody asks yet ([`validate_with`]).
+    validating: bool,
     /// `Some` for a step condition and for that of a job that lists `needs:`,
     /// whose status functions have an answer.
     status: Option<Status>,
@@ -1461,6 +1474,9 @@ impl<'a, F: Fn(&str) -> Option<Value>> Parser<'a, F> {
             (_, [json, ..]) => {
                 let json = json.text();
                 if json.trim().is_empty() {
+                    if self.validating {
+                        return Ok(Value::Unknown);
+                    }
                     bail!("fromJSON() was given an empty text");
                 }
                 let read = serde_json::from_str(&json);
@@ -2255,7 +2271,6 @@ mod tests {
             "steps.*.nothing",
             "needs['a b'].result == ''",
             "fromJSON('x')",
-            "fromJSON('')",
             "fromJSON()",
             "format()",
             "format('{1}', 'a')",
@@ -2276,6 +2291,8 @@ mod tests {
         // What only its value can spoil is found when there is one.
         for spoiled in [
             "fromJSON(env.NOBODY)",
+            // An input this run does not have, as it is written in.
+            "fromJSON('')",
             "fromJSON(github.ref_name)",
             "case(github.ref_name, 1, 2)",
         ] {

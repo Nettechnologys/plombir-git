@@ -383,8 +383,9 @@ async fn verify_local_login(
     //
     // The `?` is the point: a hash the verifier cannot use is *our* breakage,
     // and it leaves here as an error carrying `UnusablePasswordHash` rather
-    // than as the "invalid credentials" below. The account name rides along in
-    // the context so the operator log says which row to go and look at.
+    // than as the "invalid credentials" below. The account's id rides along in
+    // the context so the operator log says which row to go and look at — the id,
+    // because what was typed for a name may be a secret.
     //
     // `source` is the address the server resolved, so one client cannot take
     // every place in the process-wide password limiter (card_a0f0cc7aed3a).
@@ -394,7 +395,10 @@ async fn verify_local_login(
         source,
     )
     .await
-    .with_context(|| format!("cannot verify the password of '{username_or_email}'"))?;
+    .with_context(|| match &user {
+        Some(user) => format!("cannot verify the password of user {}", user.id),
+        None => "cannot verify the password of an unknown user".to_string(),
+    })?;
 
     let Some(user) = user else {
         bail!("invalid credentials");

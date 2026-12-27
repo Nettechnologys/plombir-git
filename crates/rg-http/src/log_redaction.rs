@@ -13,11 +13,14 @@
 //! still says which page was asked for and what was searched. A key is matched
 //! after percent-decoding and case-folding, so `%74oken` and `TOKEN` hide
 //! nothing from it.
+//!
+//! A token of this server is replaced wherever it stands: `docker login` repeats
+//! the name it was given as `account`, and `npm logout` names the token in the
+//! path, which [`redact_path`] is for.
 
 use std::borrow::Cow;
 
-/// What a redacted value is printed as.
-pub(crate) const REDACTED: &str = "[redacted]";
+use rg_core::auth::access_token::{looks_like_a_token, REDACTED};
 
 /// Keys whose value is a credential or a one-time secret wherever they appear.
 const SENSITIVE_KEYS: &[&str] = &[
@@ -46,45 +49,193 @@ const SENSITIVE_KEYS: &[&str] = &[
 /// `_key` — the spellings OAuth-style and API-key-style parameters settle on.
 pub(crate) fn is_sensitive_key(key: &str) -> bool {
     let decoded = percent_decode_lossy(key);
-    let key = decoded.to_ascii_lowercase();
-    SENSITIVE_KEYS.contains(&key.as_str())
-        || key.starts_with("x-amz-")
-        || key.ends_with("_token")
-        || key.ends_with("_secret")
-        || key.ends_with("_key")
+    let key = decoded.as_bytes();
+    let starts = |with: &str| {
+        key.get(..with.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(with.as_bytes()))
+    };
+    let ends = |with: &str| {
+        key.len()
+            .checked_sub(with.len())
+            .is_some_and(|at| key[at..].eq_ignore_ascii_case(with.as_bytes()))
+    };
+    SENSITIVE_KEYS
+        .iter()
+        .any(|name| decoded.eq_ignore_ascii_case(name))
+        || starts("x-amz-")
+        || ends("_token")
+        || ends("_secret")
+        || ends("_key")
 }
 
-/// `query` with every sensitive value replaced by [`REDACTED`].
+/// `query` with every sensitive value replaced by [`REDACTED`], and the whole
+/// pair when the token is in its key.
 ///
 /// Pairs are split on `&` and at the first `=`; the key keeps its original
 /// spelling and order, so the output still reads as the query that was sent.
 /// A sensitive key with no `=` at all carries no value and is left as it is.
-pub(crate) fn redact_query(query: &str) -> String {
-    if query.is_empty() {
-        return String::new();
-    }
-    query
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((key, _)) if is_sensitive_key(key) => Cow::Owned(format!("{key}={REDACTED}")),
-            _ => Cow::Borrowed(pair),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+pub(crate) fn redact_query(query: &str) -> Cow<'_, str> {
+    replace_parts(query, '&', |pair| {
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (pair, None),
+        };
+        if holds_a_token(key) {
+            return Some(REDACTED.to_string());
+        }
+        value
+            .filter(|value| is_sensitive_key(key) || holds_a_token(value))
+            .map(|_| format!("{key}={REDACTED}"))
+    })
 }
 
-/// Percent-decode `raw`, keeping it as it was when it is not valid UTF-8 — a
-/// key that cannot be decoded is compared as spelled rather than dropped.
+/// `path` with every segment that a token is in replaced by [`REDACTED`].
+pub(crate) fn redact_path(path: &str) -> Cow<'_, str> {
+    replace_parts(path, '/', |segment| {
+        holds_a_token(segment).then(|| REDACTED.to_string())
+    })
+}
+
+fn holds_a_token(raw: &str) -> bool {
+    looks_like_a_token(&percent_decode_lossy(raw))
+}
+
+/// `text` with each of its parts that `replace` answers for replaced. Nothing is
+/// copied when there is none, which is so for nearly every request.
+fn replace_parts(
+    text: &str,
+    separator: char,
+    replace: impl Fn(&str) -> Option<String>,
+) -> Cow<'_, str> {
+    let mut replaced = String::new();
+    let (mut at, mut copied) = (0, 0);
+    for part in text.split(separator) {
+        if let Some(replacement) = replace(part) {
+            replaced.push_str(&text[copied..at]);
+            replaced.push_str(&replacement);
+            copied = at + part.len();
+        }
+        at += part.len() + separator.len_utf8();
+    }
+    if replaced.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    replaced.push_str(&text[copied..]);
+    Cow::Owned(replaced)
+}
+
+/// Percent-decode `raw`, byte by byte: one that is no UTF-8 is replaced and
+/// hides nothing of what stands beside it.
 fn percent_decode_lossy(raw: &str) -> Cow<'_, str> {
     if !raw.contains('%') {
         return Cow::Borrowed(raw);
     }
-    urlencoding::decode(raw).unwrap_or(Cow::Borrowed(raw))
+    let decoded = urlencoding::decode_binary(raw.as_bytes());
+    Cow::Owned(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_query, REDACTED};
+    use super::{redact_path, redact_query, Cow, REDACTED};
+
+    /// Both kinds of a token, as sent and with some of it percent-encoded.
+    fn tokens() -> [String; 4] {
+        let access = rg_core::auth::access_token::generate_access_token();
+        let session = "eyJhbGci.eyJzdWI.c2ln";
+        [
+            access.replace("ifp_", "%69fp%5f"),
+            access,
+            session.replace("eyJ", "%65yJ"),
+            session.to_string(),
+        ]
+    }
+
+    #[test]
+    fn a_token_in_the_path_is_replaced_with_its_segment() {
+        for token in tokens() {
+            for segment in [
+                token.clone(),
+                format!("{token}.git"),
+                format!("me:{token}"),
+                format!("Bearer%20{token}"),
+                format!("alice%2F{token}"),
+                // One byte that is no UTF-8 hides nothing.
+                format!("{token}%FF"),
+                format!("%FF{token}"),
+                format!("%C3{token}%"),
+            ] {
+                assert_eq!(
+                    redact_path(&format!("/npm/-/{segment}/info/refs")),
+                    format!("/npm/-/{REDACTED}/info/refs"),
+                    "{segment}"
+                );
+                assert_eq!(redact_path(&segment), REDACTED);
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_in_the_query_is_replaced_in_a_value_and_in_a_key() {
+        for token in tokens() {
+            for value in [
+                token.clone(),
+                format!("Bearer%20{token}"),
+                format!("Bearer+{token}"),
+                format!("repository:{token}/app:pull"),
+                format!("{token}%FF"),
+            ] {
+                assert_eq!(
+                    redact_query(&format!("account={value}&service=registry")),
+                    format!("account={REDACTED}&service=registry"),
+                    "{value}"
+                );
+            }
+            for pair in [
+                token.clone(),
+                format!("{token}=1"),
+                format!("{token}={token}"),
+                format!("{token}_token=1"),
+                format!("{token}%FF=1"),
+            ] {
+                assert_eq!(
+                    redact_query(&format!("a=1&{pair}&b=2")),
+                    format!("a=1&{REDACTED}&b=2"),
+                    "{pair}"
+                );
+            }
+        }
+    }
+
+    /// Nor is an ordinary address copied to find that out.
+    #[test]
+    fn an_ordinary_address_is_left_as_it_is() {
+        for path in [
+            "",
+            "/",
+            "//",
+            "/api/v1/repos/alice/app/pulls/12/",
+            "/alice/ifp_tools/monkeyJungle.controller.component.git",
+            "/alice/app/blob/main/caf%C3%A9%20%FF.txt",
+            "/alice/app/commit/0123456789abcdef0123456789abcdef01234567",
+            "/alice/app/-/eyJ.min.js",
+        ] {
+            let shown = redact_path(path);
+            assert_eq!(shown, path);
+            assert!(matches!(shown, Cow::Borrowed(_)), "{path}");
+        }
+        for query in [
+            "",
+            "&",
+            "a",
+            "a=1&b=2",
+            "q=hello%20%FF&sort=asc",
+            "ref=v1.2.3",
+        ] {
+            let shown = redact_query(query);
+            assert_eq!(shown, query);
+            assert!(matches!(shown, Cow::Borrowed(_)), "{query}");
+        }
+    }
 
     #[test]
     fn a_plain_query_is_left_alone() {

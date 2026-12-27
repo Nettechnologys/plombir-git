@@ -8,13 +8,12 @@
 //! belongs to something the package carries — a fixture, a bundled dependency,
 //! a subchart — and does not count, wherever in the archive it comes.
 
-use std::cell::Cell;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
-use std::rc::Rc;
 
 use anyhow::Context as _;
 use flate2::read::MultiGzDecoder;
+use rg_process::tar_headers::{self, Limited};
 
 use super::artifact::{read_manifest, PackageArtifact};
 
@@ -235,28 +234,6 @@ pub(crate) fn unpacked_budget(artifact: &PackageArtifact) -> u64 {
 /// a long link target and the extended attributes, each held in memory.
 const MAX_MEMBER_HEADERS: u64 = 1024 * 1024;
 
-/// A reader that stops at a position its owner moves.
-struct UpTo<R> {
-    inner: R,
-    at: u64,
-    end: Rc<Cell<u64>>,
-}
-
-impl<R: Read> Read for UpTo<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.end.get().saturating_sub(self.at);
-        if left == 0 && !buffer.is_empty() {
-            return Err(std::io::Error::other(
-                "the archive unpacks to more than the registry reads of a package its size",
-            ));
-        }
-        let most = usize::try_from(left).map_or(buffer.len(), |left| left.min(buffer.len()));
-        let read = self.inner.read(&mut buffer[..most])?;
-        self.at += read as u64;
-        Ok(read)
-    }
-}
-
 /// Show `visit` the members of a gzipped tarball in turn, with their paths,
 /// until it has seen enough or `budget` bytes are unpacked.
 ///
@@ -277,31 +254,15 @@ pub(crate) fn visit_tar_gz(
 fn visit_tar<R: Read>(
     reader: R,
     budget: u64,
-    mut visit: impl FnMut(&str, &mut tar::Entry<'_, UpTo<R>>) -> anyhow::Result<ControlFlow<()>>,
+    mut visit: impl FnMut(&str, &mut tar::Entry<'_, Limited<R>>) -> anyhow::Result<ControlFlow<()>>,
 ) -> anyhow::Result<()> {
-    let end = Rc::new(Cell::new(budget.min(MAX_MEMBER_HEADERS)));
-    let mut archive = tar::Archive::new(UpTo {
-        inner: reader,
-        at: 0,
-        end: end.clone(),
-    });
+    let (reader, headers) = tar_headers::limited(reader, MAX_MEMBER_HEADERS, budget);
+    let mut archive = tar::Archive::new(reader);
     // Some clients read on past the marker that ends an archive.
     archive.set_ignore_zeros(true);
     for entry in archive.entries().context("the archive cannot be read")? {
         let mut entry = entry.context("the archive cannot be read")?;
-        // A sparse file is larger than what the archive holds of it.
-        let held = if entry.header().entry_type().is_gnu_sparse() {
-            entry.header().entry_size()?
-        } else {
-            entry.size()
-        };
-        end.set(
-            entry
-                .raw_file_position()
-                .saturating_add(held)
-                .saturating_add(MAX_MEMBER_HEADERS)
-                .min(budget),
-        );
+        headers.allow(&mut entry)?;
         let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
         if visit(&path, &mut entry)?.is_break() {
             break;
@@ -354,6 +315,8 @@ struct MemberList {
     at: u64,
     size: u64,
     members: u64,
+    /// Where the end of the archive begins. It may come later than the list ends.
+    end: u64,
 }
 
 /// Find the list of members by the end of the archive, and hold it to what the
@@ -439,6 +402,7 @@ fn list_by_end(
             at: list_end,
             size,
             members: 0,
+            end: list_end,
         }));
     }
     let mut lists_at = |at: u64| {
@@ -489,6 +453,7 @@ fn list_by_end(
         at,
         size,
         members,
+        end: list_end,
     }))
 }
 
@@ -620,7 +585,14 @@ fn from_zip(artifact: &PackageArtifact, place: Place) -> anyhow::Result<Option<V
     let (index, name) = manifest.content;
     let mut listed = artifact.reader()?;
     listed.seek(SeekFrom::Start(list.at))?;
-    if is_listed_twice(listed.take(list.size), &name)? {
+    // Not only as far as the end says: a reader may go from member to member.
+    let (members, namesakes) = count_listed(listed.take(list.end - list.at), &name)?;
+    anyhow::ensure!(
+        members == list.members,
+        "the archive lists more than the {} files it says it has",
+        list.members
+    );
+    if namesakes > 1 {
         return Err(AmbiguousManifest::Several(manifest.path.clone(), manifest.path).into());
     }
     let mut entry = archive
@@ -629,11 +601,12 @@ fn from_zip(artifact: &PackageArtifact, place: Place) -> anyhow::Result<Option<V
     read_manifest(&mut entry, place.name()).map(Some)
 }
 
-/// Whether two members of a ZIP archive have this very name.
+/// How many members the list of a ZIP archive has, and how many of this name.
 ///
-/// [`zip::ZipArchive`] keeps the last of them and does not say there were more.
-fn is_listed_twice(mut list: std::io::Take<impl Read>, name: &[u8]) -> std::io::Result<bool> {
-    let mut listed_before = false;
+/// [`zip::ZipArchive`] reads as many as the end of the archive says. Of two with
+/// one name it keeps the last, and does not say there were more.
+fn count_listed(mut list: std::io::Take<impl Read>, name: &[u8]) -> std::io::Result<(u64, u64)> {
+    let (mut members, mut namesakes) = (0, 0);
     let mut header = [0_u8; 46];
     while list.limit() >= header.len() as u64 {
         list.read_exact(&mut header)?;
@@ -642,17 +615,13 @@ fn is_listed_twice(mut list: std::io::Take<impl Read>, name: &[u8]) -> std::io::
         }
         let mut listed = vec![0_u8; number(&header, 28, 2) as usize];
         list.read_exact(&mut listed)?;
-        if listed == name {
-            if listed_before {
-                return Ok(true);
-            }
-            listed_before = true;
-        }
+        members += 1;
+        namesakes += u64::from(listed == name);
         // The extra field and the comment.
         let rest = number(&header, 30, 2) + number(&header, 32, 2);
         std::io::copy(&mut list.by_ref().take(rest), &mut std::io::sink())?;
     }
-    Ok(false)
+    Ok((members, namesakes))
 }
 
 #[cfg(test)]
@@ -884,6 +853,27 @@ mod tests {
             let read = from_zip(&PackageArtifact::from_bytes(archive), PLACE);
             assert!(read.is_err(), "{what}: {read:?}");
         }
+    }
+
+    /// A reader that goes from member to member may not stop where the end says.
+    #[test]
+    fn a_member_behind_the_end_of_the_list_counts() {
+        let (archive, list) = members_and_list("metadata.gz");
+        let (_, other) = members_and_list("other");
+        let other = members_and_list("other").0.split_off(other);
+        let size = (archive.len() - list) as u32;
+        let with = |between: &[u8]| {
+            let end = end(0, 1, size, list as u32);
+            from_zip(
+                &PackageArtifact::from_bytes([&archive, between, &end].concat()),
+                PLACE,
+            )
+        };
+        for between in [&b""[..], &[0; 100], b"PK\x05\x05\x02\0ab"] {
+            assert_eq!(with(between).unwrap().as_deref(), Some(&b"own"[..]));
+        }
+        let read = with(&[&other[..], &[0; 10]].concat());
+        assert!(read.is_err(), "{read:?}");
     }
 
     #[test]

@@ -969,6 +969,99 @@ async fn a_pipeline_ends_without_a_poll_after_the_last_finish_failed_to_settle_i
     assert_eq!(pipeline_status(&db, &seeded).await, "failed");
 }
 
+/// card_ee2fac248dc5: no runner has the label a push leaves empty, so none may
+/// ever ask for that job. It fails without one, and its neighbour still waits
+/// for a runner of its own; the other variant of its matrix is canceled under
+/// `strategy.fail-fast` (W18E-R3) before a runner takes it.
+#[tokio::test]
+async fn a_job_whose_label_is_empty_does_not_wait_for_a_runner() {
+    use rg_http::api::runners::{
+        settle_jobs_without_a_poll, UnsettledJobs, UNSETTLED_JOB_DEADLINE,
+    };
+
+    const WORKFLOW: &str = "on:
+  push:
+  workflow_dispatch:
+    inputs:
+      where:
+        type: string
+jobs:
+  probe:
+    runs-on: ${{ inputs.where }}
+    steps:
+      - run: echo ran
+  shard:
+    strategy:
+      matrix:
+        where: [ubuntu-latest, '']
+    runs-on: ${{ matrix.where }}
+    steps:
+      - run: echo ran
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ran
+";
+    let (db, dir) = crate::common::setup_test_db().await;
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let mut state = crate::common::build_test_app_state_with(
+        db.clone(),
+        repo_root,
+        StateOverrides {
+            ci_engine: Some(std::sync::Arc::new(rg_ci::CiEngine::new())),
+            ..StateOverrides::default()
+        },
+    );
+    state.external_runners = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = rg_http::create_router_for_test(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (token, _) = register_full(&base, "ran", "ran@example.com").await;
+    for (path, body) in [
+        ("", serde_json::json!({ "name": "ci" })),
+        (
+            "/ran/ci/contents/.gitea/workflows/ci.yml",
+            serde_json::json!({ "branch": "main", "content": WORKFLOW, "message": "ci" }),
+        ),
+    ] {
+        let answered = reqwest::Client::new()
+            .post(format!("{base}/api/v1/repos{path}"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(answered.status().is_success(), "{path}: {answered:?}");
+    }
+
+    use rg_db::entities::pipeline_job;
+    use sea_orm::EntityTrait;
+    // The hook that writes the pipeline outlives the answer to the push.
+    let started = std::time::Instant::now();
+    while pipeline_job::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty()
+    {
+        assert!(started.elapsed().as_secs() < 60, "no pipeline");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    settle_jobs_without_a_poll(&state, &mut UnsettledJobs::new(), UNSETTLED_JOB_DEADLINE).await;
+
+    let jobs = pipeline_job::Entity::find().all(&db).await.unwrap();
+    let job = |name: &str| jobs.iter().find(|job| job.name == name).unwrap();
+    let log = crate::runner_lost_job_tests::job_log(&db, job("ci/probe").id).await;
+    assert_eq!(job("ci/probe").status, "failed", "{log}");
+    assert!(log.contains("`runs-on`"), "{log}");
+    assert!(log.contains("`inputs.where`"), "{log}");
+    assert_eq!(job("ci/test").status, "pending");
+    assert_eq!(job("ci/shard [where=]").status, "failed");
+    assert_eq!(job("ci/shard [where=ubuntu-latest]").status, "canceled");
+}
+
 /// The other half of card_5f0a65b5ef3e: a job that can never be decided fails
 /// with the reason once its time is over, and not before.
 #[tokio::test]

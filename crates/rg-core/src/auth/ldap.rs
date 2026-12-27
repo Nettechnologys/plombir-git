@@ -291,7 +291,8 @@ pub async fn authenticate(config: &LdapConfig, username: &str, password: &str) -
         .directory_call("the LDAP directory refused the search")?;
 
     if results.is_empty() {
-        anyhow::bail!("user '{}' not found in LDAP directory", username);
+        // Not the name: what was typed for one may be a secret.
+        anyhow::bail!("the LDAP directory has no such user");
     }
     if results.len() != 1 {
         anyhow::bail!("LDAP user filter returned multiple entries");

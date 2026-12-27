@@ -41,6 +41,7 @@ use axum::http::HeaderMap;
 use rg_db::ops::repo_redirect_ops::{self, Namespace};
 
 use crate::error::AppError;
+use crate::log_redaction::redact_path;
 use crate::AppState;
 
 /// Resolve a repository from its route owner/name pair.
@@ -1032,7 +1033,8 @@ where
             .filter(|grant| grant.is_repo_restricted())
             .cloned()
             .map(|grant| {
-                let refused = (req.method().to_string(), req.uri().path().to_string());
+                let path = redact_path(req.uri().path()).into_owned();
+                let refused = (req.method().to_string(), path);
                 (grant, refused, req.headers().clone())
             });
 
@@ -1383,7 +1385,7 @@ where
         let (owner, name) = route_repo(&mut parts, state).await?;
         let base = resolve_repo(state, &owner, &name).await?;
         let headers = parts.headers.clone();
-        let parts_path = parts.uri.path().to_string();
+        let parts_path = redact_path(parts.uri.path()).into_owned();
         let grant = parts
             .extensions
             .get::<crate::agent_scope::TokenGrant>()

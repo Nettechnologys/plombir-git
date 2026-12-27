@@ -36,6 +36,7 @@ mod node_step_tests;
 mod retired_environment;
 mod shell_text;
 pub mod step_text;
+pub mod tar_headers;
 pub mod tool_cache;
 pub mod work_lock;
 pub mod workspace_archive;

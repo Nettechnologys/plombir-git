@@ -111,7 +111,7 @@ pub struct AccountLocked {
 #[derive(Debug, Clone, Copy)]
 pub struct AttemptOrigin<'a> {
     /// The login exactly as the client presented it — recorded even, and
-    /// especially, when it matches no account.
+    /// especially, when it matches no account, unless it is a token.
     pub login: &'a str,
     /// The door the password arrived at: `"ssh"`, `"registry"`. Stored in
     /// `login_log.auth_provider` (truncated at 20 chars by the op), so that a
@@ -293,7 +293,7 @@ async fn settle(
     if let Err(error) = login_log_ops::log_attempt(
         db,
         user.map(|user| user.id),
-        origin.login,
+        super::access_token::name_to_log(origin.login),
         origin.channel,
         origin.ip_address,
         origin.user_agent,
@@ -313,7 +313,7 @@ async fn settle(
     .await
     {
         tracing::warn!(
-            login = origin.login,
+            user_id = ?user.map(|user| user.id),
             channel = origin.channel,
             error = %format!("{error:#}"),
             "failed to record a rejected password attempt in the login log"

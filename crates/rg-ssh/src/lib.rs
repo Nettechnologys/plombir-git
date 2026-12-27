@@ -2322,7 +2322,7 @@ impl SshHandler {
                 // password lands here too, and a strike for it would let the
                 // flood lock them out.
                 tracing::warn!(
-                    username,
+                    user_id = ?found.as_ref().map(|user| user.id),
                     peer = ?self.peer,
                     error = %format!("{error:#}"),
                     "SSH password auth shed: password verification is at capacity"
@@ -2337,9 +2337,9 @@ impl SshHandler {
                 // client only ever learns accept or reject. So the log line is
                 // the whole remedy, and it has to name the account: without it a
                 // hash broken by a migration is indistinguishable from a user
-                // who keeps mistyping their password.
+                // who keeps mistyping their password. By its id: the name a
+                // client sent may be a token.
                 tracing::error!(
-                    username,
                     user_id = ?found.as_ref().map(|user| user.id),
                     error = %format!("{error:#}"),
                     "cannot verify SSH password"

@@ -10,6 +10,7 @@
   } from '#lib/api/client.svelte';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import Markdown from '#lib/components/Markdown.svelte';
   import {
     LatestRepositoryResourceRequestFence,
     type RepositoryResourceRequestClaim,
@@ -516,7 +517,7 @@
     </div>
   {:else}
     <div class="release-list">
-      {#each releaseList as release}
+      {#each releaseList as release (release.id)}
         <div class="release-card">
           <div class="release-header">
             <div class="tag-section">
@@ -536,7 +537,7 @@
           <h2 class="release-title">{release.title}</h2>
 
           {#if release.body}
-            <p class="release-body">{release.body.slice(0, 200)}{release.body.length > 200 ? '...' : ''}</p>
+            <div class="release-body"><Markdown text={release.body} /></div>
           {/if}
 
           <div class="release-meta">
@@ -890,9 +891,7 @@
   .release-body {
     font-size: 14px;
     color: var(--text-secondary);
-    line-height: 1.6;
     margin-bottom: 12px;
-    white-space: pre-wrap;
   }
 
   .release-meta {

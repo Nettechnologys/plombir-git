@@ -12,7 +12,9 @@ use std::io::Read as _;
 use futures::StreamExt as _;
 use sha2::{Digest, Sha256};
 
-use crate::common::{register_full, spawn_test_app_with_db_and_repo_root};
+use crate::common::{
+    register_full, spawn_test_app_with_db_and_repo_root, spawn_test_app_with_state,
+};
 
 #[allow(dead_code)]
 mod repeated_tree {
@@ -98,6 +100,15 @@ async fn upload_object(base: &str, token: &str, repo: &str, payload: &[u8]) {
 
 /// Commit `files` as `main` of the bare repository, through a scratch clone.
 fn commit_files(bare: &std::path::Path, files: &[(&str, Vec<u8>)]) -> String {
+    commit_with_a_link(bare, files, None)
+}
+
+/// The same, with a symbolic link: its name, and where it leads.
+fn commit_with_a_link(
+    bare: &std::path::Path,
+    files: &[(&str, Vec<u8>)],
+    link: Option<(&str, &[u8])>,
+) -> String {
     let work = tempfile::tempdir().unwrap();
     let path = work.path();
     git(&["init", "-q", "--initial-branch=main"], Some(path));
@@ -112,6 +123,18 @@ fn commit_files(bare: &std::path::Path, files: &[(&str, Vec<u8>)]) -> String {
         std::fs::write(file, data).unwrap();
     }
     git(&["add", "."], Some(path));
+    if let Some((name, target)) = link {
+        // No system would make one of any length, and git takes it.
+        let blob = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(blob.path(), target).unwrap();
+        let blob = blob.path().to_string_lossy();
+        let blob = git(&["hash-object", "-w", "--no-filters", &blob], Some(path));
+        let entry = format!("120000,{blob},{name}");
+        git(
+            &["update-index", "--add", "--cacheinfo", &entry],
+            Some(path),
+        );
+    }
     git(&["commit", "-q", "-m", "assets"], Some(path));
     let bare = bare.to_string_lossy();
     git(&["push", "-q", "-f", &bare, "main"], Some(path));
@@ -365,4 +388,66 @@ async fn a_tree_of_too_many_files_is_refused_before_the_archive_begins() {
     assert!(!download(&base, "million", &format!("{first}.zip"))
         .await
         .is_empty());
+}
+
+/// An archive that breaks off while the client is still busy with what came
+/// before breaks the connection. A proper end would make a file of it that looks
+/// whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_client_is_told_that_an_archive_broke_off() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (base, _db, state) = spawn_test_app_with_state().await;
+    let (token, _) = register_full(&base, OWNER, &format!("{OWNER}@example.com")).await;
+    create_repo(&base, &token, "broken").await;
+    let model = noise(3 * 1024 * 1024, 5);
+    upload_object(&base, &token, "broken", &model).await;
+    commit_with_a_link(
+        &state.repo_root.join(format!("{OWNER}/broken.git")),
+        &[("model.bin", pointer(&model).into_bytes())],
+        Some(("z-link", &vec![b'a'; 2 * 1024 * 1024])),
+    );
+
+    // The system takes in megabytes for a client on the same machine, and the
+    // server would never wait for it. This one holds little, as on a network.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_send_buffer_size(32 * 1024).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(16).unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = rg_http::create_router_for_test(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let slowly = |archive: &'static str| async move {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(32 * 1024).unwrap();
+        let mut stream = socket.connect(address).await.unwrap();
+        let asked = format!(
+            "GET /api/v1/repos/{OWNER}/broken/archive/{archive} HTTP/1.1\r\nHost: test\r\n\
+             Connection: close\r\n\r\n"
+        );
+        stream.write_all(asked.as_bytes()).await.unwrap();
+        // All that waits for a client fills up.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let mut answer = Vec::new();
+        let mut piece = vec![0; 32 * 1024];
+        // Closed or reset, the connection is over.
+        while let Ok(read @ 1..) = stream.read(&mut piece).await {
+            answer.extend_from_slice(&piece[..read]);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(answer.starts_with(b"HTTP/1.1 200"), "{archive}");
+        assert!(
+            answer.len() > 2 * 1024 * 1024,
+            "{archive}: {}",
+            answer.len()
+        );
+        (archive, answer.ends_with(b"\r\n0\r\n\r\n"))
+    };
+    let ended = tokio::join!(slowly("main.tar.gz"), slowly("main.zip"));
+    assert_eq!(
+        ended,
+        (("main.tar.gz", false), ("main.zip", false)),
+        "a proper end of what is not the whole archive"
+    );
 }

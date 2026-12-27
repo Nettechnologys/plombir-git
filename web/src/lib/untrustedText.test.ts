@@ -82,11 +82,32 @@ describe('text somebody else wrote', () => {
 		const heading = element(rendered.container, '.wiki-content h1');
 		expect(heading.textContent).toContain('onclick="alert(1)"');
 		expect(heading.getAttributeNames()).toEqual(['id']);
-		expect(heading.id).toBe('one-onclick-alert-1-x');
+		expect(heading.id).toBe('user-content-one-onclick-alert-1-x');
 		expect(active(rendered.container)).toEqual([]);
 	});
 
-	it('is the title, the tag and the body of a release', async () => {
+	it('is the title of a link on a wiki page that has headings', async () => {
+		// Browsers wrote `<` as it is into the value of an attribute until 2025.
+		const written = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML')!.get!;
+		vi.spyOn(Element.prototype, 'innerHTML', 'get').mockImplementation(function (this: Element) {
+			return written.call(this).replace(/="[^"]*"/g, (value: string) =>
+				value.replaceAll('&lt;', '<').replaceAll('&gt;', '>'));
+		});
+		wiki.get.mockResolvedValue({
+			title: 'Home', version: 1, updated_at: timestamp,
+			content: '# One\n\n[x](https://example.com "<h2><img src=x onerror=alert(1)></h2>")\n\n## Two *2*',
+		});
+		setTestPage('/alice/demo/wiki/Home', { owner: 'alice', repo: 'demo', title: 'Home' });
+		rendered = await renderComponent(WikiPage);
+		vi.restoreAllMocks();
+		const shown = element(rendered.container, '.wiki-content');
+		expect(active(shown)).toEqual([]);
+		expect(element<HTMLAnchorElement>(shown, 'a').title).toBe('<h2><img src=x onerror=alert(1)></h2>');
+		const headings = Array.from(shown.querySelectorAll('h1, h2'));
+		expect(headings.map((heading) => heading.id)).toEqual(['user-content-one', 'user-content-two-2']);
+	});
+
+	it('is the title and the tag of a release, and its notes are inert Markdown', async () => {
 		const release = {
 			id: 7, tag_name: TEXT, title: TEXT, body: TEXT, is_draft: false, is_prerelease: false,
 			created_at: timestamp,
@@ -96,7 +117,13 @@ describe('text somebody else wrote', () => {
 		setTestPage('/alice/demo/releases', { owner: 'alice', repo: 'demo' });
 		rendered = await renderComponent(ReleasesPage);
 		await vi.waitFor(() => element(rendered!.container, '.release-body'));
-		expect(element(rendered.container, '.release-body').textContent).toBe(TEXT);
+		// Notes are Markdown (card_f8c746de6a6f): a picture is a picture, without
+		// what it wanted to run, and a script is no more than its words.
+		const notes = element(rendered.container, '.release-body');
+		expect(notes.textContent).toContain('"quoted" alert(1)');
+		const picture = element(notes, 'img');
+		expect(picture.getAttributeNames()).toEqual(['src']);
+		picture.removeAttribute('src');
 		expect(element(rendered.container, '.release-title').textContent).toBe(TEXT);
 		expect(element(rendered.container, '.tag-badge').textContent).toContain(TEXT);
 		expect(active(rendered.container)).toEqual([]);
@@ -157,6 +184,7 @@ describe('text somebody else wrote', () => {
 		walk(src);
 		expect(found).toEqual({
 			'lib/components/FileEditor.svelte': ['highlightedContent', 'renderedPreview'],
+			'lib/components/Markdown.svelte': ['renderMarkdown'],
 			'routes/[owner]/[repo]/+page.svelte': ['renderedReadme'],
 			'routes/[owner]/[repo]/blob/[...path]/+page.svelte': ['highlightedLines', 'renderedMarkdown'],
 			'routes/[owner]/[repo]/issues/[number]/+page.svelte': ['renderMarkdown'],

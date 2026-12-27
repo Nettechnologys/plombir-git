@@ -28,7 +28,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use crate::http_stream::{
-    buffered_body_with_idle, reader_body_with_idle, sha256_verified_stream, RESPONSE_CHUNK_BYTES,
+    buffered_body_with_idle, outlet, reader_body_with_idle, sha256_verified_stream, Outlet,
+    RESPONSE_CHUNK_BYTES,
 };
 
 /// How many files are remembered as checked.
@@ -189,14 +190,12 @@ impl Opened {
             }
             Packing::Zstd => {
                 let handle = handle.into_std().await;
-                let (tx, rx) = tokio::sync::mpsc::channel(4);
-                tokio::task::spawn_blocking(move || {
-                    if let Err(error) = unpack(handle, start, len, &tx) {
-                        // Nobody to tell if the client is gone.
-                        drop(tx.blocking_send(Err(error)));
-                    }
+                let (outlet, outflow) = outlet(4);
+                tokio::task::spawn_blocking(move || match unpack(handle, start, len, &outlet) {
+                    Ok(()) => outlet.finish(),
+                    Err(error) => outlet.fail(error),
                 });
-                tokio_stream::wrappers::ReceiverStream::new(rx).boxed()
+                outflow.boxed()
             }
         };
         // Once the answer has begun, the log is the only one to be told why it
@@ -220,19 +219,14 @@ impl Opened {
 
 /// Send `len` bytes of the content packed in `file`, from `start` on. A packed
 /// content can only be read from its beginning.
-fn unpack(
-    mut file: std::fs::File,
-    start: u64,
-    len: u64,
-    tx: &tokio::sync::mpsc::Sender<io::Result<Bytes>>,
-) -> io::Result<()> {
+fn unpack(mut file: std::fs::File, start: u64, len: u64, outlet: &Outlet) -> io::Result<()> {
     use std::io::{Read as _, Seek as _};
 
     file.seek(io::SeekFrom::Start(0))?;
     let mut content = zstd::stream::Decoder::new(file)?;
     let mut buffer = vec![0u8; RESPONSE_CHUNK_BYTES];
     let (mut skip, mut left) = (start, len);
-    while left > 0 && !tx.is_closed() {
+    while left > 0 && !outlet.is_closed() {
         let read = content.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -243,9 +237,7 @@ fn unpack(
         left -= to - from;
         if to > from {
             let piece = Bytes::copy_from_slice(&buffer[from as usize..to as usize]);
-            if tx.blocking_send(Ok(piece)).is_err() {
-                break;
-            }
+            outlet.blocking_send(piece)?;
         }
     }
     Ok(())

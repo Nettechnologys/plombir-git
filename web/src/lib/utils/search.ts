@@ -24,7 +24,7 @@ export function highlightText(text: string, query: string): string {
     .join('');
 }
 
-function escapeHtml(str: string): string {
+export function escapeHtml(str: string): string {
   return str
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')

@@ -22,7 +22,11 @@
 //! archive ends with [`MISSING_NOTE`] naming every such path — the reader of the
 //! archive learns it from the archive, not from a header nobody sees.
 
+use std::cell::Cell;
 use std::io::{self, Read, Seek as _, Write};
+use std::rc::Rc;
+
+use crate::http_stream::{outlet, Outlet};
 
 /// The name of the note appended when some LFS objects could not be included.
 pub(crate) const MISSING_NOTE: &str = "LFS-OBJECTS-MISSING.txt";
@@ -66,6 +70,11 @@ where
     W: Write,
     O: LfsObjects,
 {
+    let revoked = Rc::new(Cell::new(false));
+    let output = Revocable {
+        inner: output,
+        revoked: Rc::clone(&revoked),
+    };
     let mut sink = match format {
         ArchiveFormat::TarGz => Sink::Tar(tar::Builder::new(flate2::write::GzEncoder::new(
             output,
@@ -73,12 +82,49 @@ where
         ))),
         ArchiveFormat::Zip => Sink::Zip(StreamingZip::new(output, scratch)),
     };
+    let copied = copy_archive(input, &mut sink, objects);
+    // The encoders end what they write when they are dropped.
+    revoked.set(copied.is_err());
+    copied?;
+    Ok(sink.finish()?.inner)
+}
+
+/// An output that takes nothing any more once it is revoked.
+struct Revocable<W> {
+    inner: W,
+    revoked: Rc<Cell<bool>>,
+}
+
+impl<W: Write> Write for Revocable<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.revoked.get() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.inner.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.revoked.get() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.inner.flush()
+    }
+}
+
+/// Everything of [`rewrite_archive`] but the end of the archive.
+fn copy_archive<W: Write>(
+    input: impl Read,
+    sink: &mut Sink<W>,
+    objects: &mut impl LfsObjects,
+) -> io::Result<()> {
     let mut missing = MissingObjects::default();
+    let (input, headers) = rg_core::tar_headers::limited(input, MOST_HEADERS, u64::MAX);
     let mut archive = tar::Archive::new(input);
     let mut last_mtime = 0;
 
     for entry in archive.entries()? {
         let mut entry = entry?;
+        headers.allow(&mut entry)?;
         let header = entry.header().clone();
         let kind = header.entry_type();
 
@@ -86,7 +132,13 @@ where
             // `git archive` records the commit here (`comment=<oid>`), which is
             // what `git get-tar-commit-id` reads back. Small by construction,
             // and a header with no file fields of its own: its mode and mtime
-            // are not read.
+            // are not read. It is an entry of its own, so what is said about a file
+            // does not limit it.
+            if entry.size() > MOST_HEADERS {
+                return Err(io::Error::other(format!(
+                    "the tar says more than {MOST_HEADERS} bytes about itself"
+                )));
+            }
             let mut data = Vec::new();
             entry.read_to_end(&mut data)?;
             sink.global_header(&header, &data)?;
@@ -157,8 +209,12 @@ where
             &mut note.as_bytes(),
         )?;
     }
-    sink.finish()
+    Ok(())
 }
+
+/// How much git may say about a file before its content: a path, and where a link
+/// leads. Both are held in memory, and no system takes either of this length.
+const MOST_HEADERS: u64 = 1024 * 1024;
 
 /// How much may follow the end of the tar. Git fills up a block of 10 KiB.
 const MOST_AFTER_THE_END: u64 = 64 * 1024;
@@ -457,10 +513,9 @@ pub(crate) fn rewrite_git_tar(
     mut objects: StoredLfsObjects,
     scratch: std::path::PathBuf,
 ) -> crate::http_stream::GitChildStream {
-    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<axum::body::Bytes>>(4);
-    let rewritten =
-        tokio_util::io::StreamReader::new(tokio_stream::wrappers::ReceiverStream::new(rx));
-    let git_tar = std::mem::replace(&mut stream.stdout, Box::new(rewritten));
+    let (outlet, rewritten) = outlet(4);
+    let rewritten = Box::new(tokio_util::io::StreamReader::new(rewritten));
+    let git_tar = std::mem::replace(&mut stream.stdout, rewritten);
     let head = std::mem::take(&mut stream.head);
     let input = io::Cursor::new(head).chain(BlockingRead {
         runtime: objects.runtime.clone(),
@@ -468,15 +523,15 @@ pub(crate) fn rewrite_git_tar(
     });
     tokio::task::spawn_blocking(move || {
         let repository = format!("{}/{}", objects.owner, objects.name);
-        rewrite_into(tx, input, format, &mut objects, &scratch, &repository);
+        rewrite_into(outlet, input, format, &mut objects, &scratch, &repository);
     });
     stream
 }
 
 /// The work of [`rewrite_git_tar`]: the archive of `repository`, or the error it
-/// broke off with, into `tx`.
+/// broke off with, into `outlet`.
 fn rewrite_into(
-    tx: tokio::sync::mpsc::Sender<io::Result<axum::body::Bytes>>,
+    outlet: Outlet,
     input: impl Read,
     format: ArchiveFormat,
     objects: &mut impl LfsObjects,
@@ -484,27 +539,29 @@ fn rewrite_into(
     repository: &str,
 ) {
     let out = ChannelWriter {
-        tx: tx.clone(),
+        outlet: &outlet,
         buf: Vec::with_capacity(crate::http_stream::RESPONSE_CHUNK_BYTES),
     };
     let written = std::fs::create_dir_all(scratch)
         .and_then(|()| rewrite_archive(input, out, format, objects, scratch))
         .and_then(|mut out| out.flush());
-    if let Err(error) = written {
-        if tx.is_closed() {
+    match written {
+        Ok(()) => outlet.finish(),
+        Err(error) if outlet.is_closed() => {
             tracing::debug!(
                 repo = %repository,
                 error = %error,
                 "nobody reads a repository archive any more"
             );
-            return;
         }
-        tracing::warn!(
-            repo = %repository,
-            error = %error,
-            "repository archive could not be rewritten with its LFS objects — breaking the body"
-        );
-        drop(tx.blocking_send(Err(error)));
+        Err(error) => {
+            tracing::warn!(
+                repo = %repository,
+                error = %error,
+                "repository archive could not be rewritten with its LFS objects — breaking the body"
+            );
+            outlet.fail(error);
+        }
     }
 }
 
@@ -522,12 +579,12 @@ impl Read for BlockingRead {
 }
 
 /// The rewritten archive, out to the body in response-sized chunks.
-struct ChannelWriter {
-    tx: tokio::sync::mpsc::Sender<io::Result<axum::body::Bytes>>,
+struct ChannelWriter<'a> {
+    outlet: &'a Outlet,
     buf: Vec<u8>,
 }
 
-impl ChannelWriter {
+impl ChannelWriter<'_> {
     fn send(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
             return Ok(());
@@ -536,13 +593,11 @@ impl ChannelWriter {
             &mut self.buf,
             Vec::with_capacity(crate::http_stream::RESPONSE_CHUNK_BYTES),
         ));
-        self.tx
-            .blocking_send(Ok(chunk))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the client stopped reading"))
+        self.outlet.blocking_send(chunk)
     }
 }
 
-impl Write for ChannelWriter {
+impl Write for ChannelWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let room = crate::http_stream::RESPONSE_CHUNK_BYTES - self.buf.len();
         let taken = data.len().min(room);
@@ -992,6 +1047,103 @@ mod tests {
         }
     }
 
+    /// A link in a repository leads wherever its blob says, and git writes that
+    /// ahead of the link, however long it is.
+    #[test]
+    fn a_link_is_only_so_long() {
+        const LONG: u64 = 64 * 1024 * 1024;
+        for format in [ArchiveFormat::Zip, ArchiveFormat::TarGz] {
+            let (_, mut store, _) = fixture();
+            let mut said = tar::Header::new_ustar();
+            said.set_entry_type(tar::EntryType::XHeader);
+            said.set_size(LONG);
+            said.set_cksum();
+            let mut target = io::repeat(b'a').take(LONG);
+            let input = said.as_bytes().chain(&mut target);
+            let error =
+                rewrite_archive(input, Vec::new(), format, &mut store, &std::env::temp_dir())
+                    .expect_err("a link of megabytes")
+                    .to_string();
+            let read = LONG - target.limit();
+            assert!(read < 4 * 1024 * 1024, "{format:?}: {read} bytes were read");
+            assert!(error.contains("before its content"), "{format:?}: {error}");
+        }
+    }
+
+    /// The encoders end what they write when they are dropped. An archive that
+    /// broke off must not get an end that way.
+    #[test]
+    fn an_archive_that_breaks_off_has_no_end() {
+        #[derive(Clone, Default)]
+        struct Written(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+        impl Write for Written {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().write(data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (mut tar, mut store, _) = fixture();
+        // Between two files, where a tar can end.
+        tar.truncate(tar.len() - 1024);
+        tar.extend([b'?'; 512]);
+        let written = Written::default();
+        let out = written.clone();
+        let format = ArchiveFormat::TarGz;
+        rewrite_archive(
+            tar.as_slice(),
+            out,
+            format,
+            &mut store,
+            &std::env::temp_dir(),
+        )
+        .map(drop)
+        .unwrap_err();
+        let written = written.0.take();
+        let mut unpacked = Vec::new();
+        let read = flate2::read::GzDecoder::new(written.as_slice()).read_to_end(&mut unpacked);
+        assert!(read.is_err(), "{} bytes and a proper end", unpacked.len());
+    }
+
+    /// Only what is said about a file is limited, not the file.
+    #[test]
+    fn files_of_megabytes_are_archived_whole() {
+        let (_, mut store, _) = fixture();
+        let large = vec![7; 3 * 1024 * 1024];
+        let tar = git_like_tar(&[("one", &large, 0o664), ("two", &large, 0o664)]);
+        let format = ArchiveFormat::TarGz;
+        let scratch = std::env::temp_dir();
+        let out = rewrite_archive(tar.as_slice(), Vec::new(), format, &mut store, &scratch);
+        let files = untar_gz(&out.unwrap());
+        assert!(files["one"].1 == large && files["two"].1 == large);
+        assert!(files.contains_key("latest"));
+    }
+
+    /// What is said about the whole archive is held in memory as well.
+    #[test]
+    fn a_tar_says_only_so_much_about_itself() {
+        const LONG: u64 = 64 * 1024 * 1024;
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::XGlobalHeader);
+        header.set_size(LONG);
+        header.set_cksum();
+        for format in [ArchiveFormat::Zip, ArchiveFormat::TarGz] {
+            let (_, mut store, _) = fixture();
+            let mut said = io::repeat(b'a').take(LONG);
+            let input = header.as_bytes().chain(&mut said);
+            let written =
+                rewrite_archive(input, Vec::new(), format, &mut store, &std::env::temp_dir());
+            assert!(written.is_err(), "{format:?}");
+            let read = LONG - said.limit();
+            assert!(
+                read < 2 * MOST_HEADERS,
+                "{format:?}: {read} bytes were read"
+            );
+        }
+    }
+
     /// The last block of git is 10 KiB. What goes on and on is no such block, and
     /// the thread that reads it is not to be had for good.
     #[test]
@@ -1024,10 +1176,8 @@ mod tests {
         }
 
         let (tar, ..) = fixture();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        if !client_reads {
-            rx.close();
-        }
+        let (outlet, outflow) = outlet(64);
+        let client = client_reads.then_some(outflow);
         let logs = Logs::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -1037,7 +1187,7 @@ mod tests {
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             rewrite_into(
-                tx,
+                outlet,
                 tar.as_slice(),
                 ArchiveFormat::TarGz,
                 &mut objects,
@@ -1045,15 +1195,13 @@ mod tests {
                 "alice/site",
             );
         });
-        let mut last = None;
-        while let Ok(chunk) = rx.try_recv() {
-            last = Some(chunk);
+        if let Some(client) = client {
+            let read: Vec<_> = futures::executor::block_on_stream(client).collect();
+            assert!(
+                matches!(read.last(), Some(Err(_))),
+                "a client that reads learns that the archive is not whole"
+            );
         }
-        assert_eq!(
-            last.is_some_and(|chunk| chunk.is_err()),
-            client_reads,
-            "a client that reads learns that the archive is not whole"
-        );
         let logged = logs.0.lock().unwrap().clone();
         String::from_utf8(logged).unwrap()
     }

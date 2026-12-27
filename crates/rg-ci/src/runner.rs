@@ -6292,6 +6292,44 @@ esac
         );
     }
 
+    /// The server unpacks a cache for its own runner, and a separate runner may
+    /// have sent it.
+    #[tokio::test]
+    async fn a_cache_with_a_name_of_megabytes_is_not_unpacked() {
+        use sea_orm::EntityTrait as _;
+        let temp = tempfile::tempdir().unwrap();
+        let runner = cache_runner(temp.path()).await;
+        save_workspace_cache(&runner, "deps", "cached")
+            .await
+            .unwrap();
+        let mut said = tar::Header::new_gnu();
+        said.set_entry_type(tar::EntryType::GNULongName);
+        said.set_size(32 * 1024 * 1024);
+        said.set_cksum();
+        let mut archive = said.as_bytes().to_vec();
+        archive.resize(archive.len() + 32 * 1024 * 1024, b'a');
+        let stored = std::fs::read_dir(runner.cache_archive_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "tar"))
+            .unwrap();
+        std::fs::write(&stored, archive).unwrap();
+        // As if it had come that way.
+        let digest = hash_archive(&stored).unwrap();
+        rg_db::entities::ci_cache_entry::Entity::update_many()
+            .col_expr(
+                rg_db::entities::ci_cache_entry::Column::Sha256,
+                sea_orm::sea_query::Expr::value(digest),
+            )
+            .exec(&runner.db)
+            .await
+            .unwrap();
+
+        let error = runner.restore_cache("deps").await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("before its content"), "{error}");
+    }
+
     /// The embedded runner publishes without a route in front of it, so the
     /// repository budget has to hold here as it does on the runner routes: a
     /// cache or an artifact past it is refused and leaves no row behind, and

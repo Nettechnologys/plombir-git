@@ -25,11 +25,12 @@
 //!
 //! [`unpack_into`] is the restore half, the one call every restore in both
 //! runners goes through. The archive is unpacked beside the workspace, where no
-//! job writes, and laid over it from there. `tar::Archive::unpack` refuses
+//! job writes, and laid over it from there. `tar::Entry::unpack_in` refuses
 //! entries that escape the destination (`..` components, writes through a
 //! symlink unpacked earlier, hard links to outside files), and the second half
 //! follows only the links that stay in the workspace.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -247,7 +248,7 @@ pub fn unpack_into<R: Read>(reader: R, destination: &Path) -> io::Result<()> {
     let unpacked = crate::job_directory::unpacked_beside(&destination);
     crate::job_directory::remove(&unpacked)?;
     std::fs::create_dir(&unpacked)?;
-    let laid = tar::Archive::new(reader).unpack(&unpacked).and_then(|()| {
+    let laid = unpack_tar(reader, &unpacked, MOST_CLOSED).and_then(|()| {
         held::lay_over(
             &held::Directory::open(&unpacked)?,
             &held::Directory::open(&destination)?,
@@ -262,7 +263,70 @@ pub fn unpack_into<R: Read>(reader: R, destination: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 pub fn unpack_into<R: Read>(reader: R, destination: &Path) -> io::Result<()> {
-    tar::Archive::new(reader).unpack(destination)
+    std::fs::create_dir_all(destination)?;
+    unpack_tar(reader, &destination.canonicalize()?, MOST_CLOSED)
+}
+
+/// The most an archive may say about a file before its content. A path has some
+/// four kilobytes and an extended attribute up to 64, but a file with holes also
+/// comes with a list of its parts, 24 bytes for each: that of the largest cache,
+/// a gigabyte in pieces of a block, takes over six megabytes.
+const MOST_HEADERS: u64 = 8 * 1024 * 1024;
+
+/// The most memory for the directories that wait to be closed. There is room for
+/// a hundred thousand of them, more than the module cache of a large Go project
+/// has, which is made of directories nobody may write to.
+const MOST_CLOSED: usize = 256 * 1024 * 1024;
+
+/// [`tar::Archive::unpack`] within the memory it is given: that one keeps what
+/// the archive says about each directory until the end, and any length of it.
+///
+/// Only a directory its owner may not write to has to wait, for what is to be
+/// put into it. `destination` is there, and is its own canonical path.
+fn unpack_tar(reader: impl Read, destination: &Path, most_closed: usize) -> io::Result<()> {
+    const OPEN: u32 = 0o700;
+    let (reader, headers) = crate::tar_headers::limited(reader, MOST_HEADERS, u64::MAX);
+    let mut archive = tar::Archive::new(reader);
+    // By their paths, so that the inner ones come after the outer.
+    let mut closed = BTreeMap::new();
+    let mut held = 0;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let said = headers.allow(&mut entry)?;
+        let header = entry.header();
+        if !header.entry_type().is_dir() {
+            entry.unpack_in(destination)?;
+            continue;
+        }
+        let waits = header.mode().is_ok_and(|mode| mode & OPEN != OPEN);
+        let path: PathBuf = entry
+            .path()?
+            .components()
+            .filter(|part| !matches!(part, Component::CurDir | Component::RootDir))
+            .collect();
+        // Of two entries for one directory the later one holds.
+        if let Some((_, size)) = closed.remove(&path) {
+            held -= size;
+        }
+        if !waits {
+            entry.unpack_in(destination)?;
+            continue;
+        }
+        let size = size_of_val(&entry) + path.as_os_str().len() + said as usize;
+        held += size;
+        if held > most_closed {
+            return Err(io::Error::other(format!(
+                "the archive has too many directories that nobody may write to: they take \
+                 more than {most_closed} bytes of memory"
+            )));
+        }
+        closed.insert(path, (entry, size));
+    }
+    // The inner ones first: they cannot be made in a closed one either.
+    for (mut directory, _) in closed.into_values().rev() {
+        directory.unpack_in(destination)?;
+    }
+    Ok(())
 }
 
 fn is_absent(error: &io::Error) -> bool {
@@ -569,6 +633,212 @@ mod tests {
             SECRET,
             "an archive wrote through a link the destination already held (unpack: {outcome:?})"
         );
+    }
+
+    /// What an archive says about the next member under one of the headers made
+    /// for it: `length` bytes of the letter `a`, none of them held here.
+    fn said(kind: tar::EntryType, length: u64) -> impl Read {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(length);
+        header.set_cksum();
+        io::Cursor::new(header.as_bytes().to_vec()).chain(io::repeat(b'a').take(length))
+    }
+
+    /// `outcome` of an archive of which `left` was not read: refused, and early.
+    fn assert_refused_early(what: &str, outcome: io::Result<()>, left: u64) {
+        const MOST: u64 = 16 * 1024 * 1024;
+        let error = outcome.expect_err(what).to_string();
+        assert!(LONG - left < MOST, "{what}: read {} bytes", LONG - left);
+        assert!(error.contains("before its content"), "{what}: {error}");
+    }
+
+    const LONG: u64 = 256 * 1024 * 1024;
+
+    fn directory_entry(builder: &mut tar::Builder<Vec<u8>>, path: &str, mode: u32) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(mode);
+        builder.append_data(&mut header, path, io::empty()).unwrap();
+    }
+
+    const BLOCK: u64 = 512;
+
+    /// A file of so many blocks with a hole after each, as GNU tar stores it: the
+    /// list of the pieces goes on after the header.
+    fn in_pieces(path: &str, count: u64) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::GNUSparse);
+        header.set_path(path).unwrap();
+        header.set_mode(0o644);
+        header.set_size(count * BLOCK);
+        let mut pieces = (0..count).map(|nth| nth * 2 * BLOCK).peekable();
+        let gnu = header.as_gnu_mut().unwrap();
+        gnu.set_real_size((count * 2 - 1) * BLOCK);
+        for (place, at) in gnu.sparse.iter_mut().zip(pieces.by_ref()) {
+            place.set_offset(at);
+            place.set_length(BLOCK);
+        }
+        gnu.set_is_extended(true);
+        header.set_cksum();
+        let mut file = header.as_bytes().to_vec();
+        while pieces.peek().is_some() {
+            let mut list = tar::GnuExtSparseHeader::new();
+            for place in &mut list.sparse {
+                let Some(at) = pieces.next() else { break };
+                place.set_offset(at);
+                place.set_length(BLOCK);
+            }
+            list.set_is_extended(pieces.peek().is_some());
+            file.extend(list.as_bytes());
+        }
+        file.resize(file.len() + (count * BLOCK) as usize, b'p');
+        file
+    }
+
+    /// Each file has the whole of what may be said about one, whatever was said
+    /// about the file before.
+    #[test]
+    fn a_long_list_of_pieces_is_not_held_against_the_next_file() {
+        // Some six megabytes of list, and some three.
+        let files = [("first", 250_000), ("second", 130_000)];
+        let mut archive = Vec::new();
+        for (path, count) in files {
+            archive.extend(in_pieces(path, count));
+        }
+        archive.extend(hostile(|builder| file_entry(builder, "last", b"last")));
+        let restored = tempfile::tempdir().unwrap();
+        unpack_into(archive.as_slice(), restored.path()).unwrap();
+        for (path, count) in files {
+            let length = std::fs::metadata(restored.path().join(path)).unwrap().len();
+            assert_eq!(length, (count * 2 - 1) * BLOCK, "{path}");
+        }
+        assert_eq!(
+            std::fs::read(restored.path().join("last")).unwrap(),
+            b"last"
+        );
+    }
+
+    /// Of two entries for one directory the later one holds.
+    #[test]
+    fn a_directory_named_again_is_as_it_was_said_last() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (modes, last) in [
+            ([0o555, 0o755], 0o755),
+            ([0o755, 0o555], 0o555),
+            ([0o500, 0o555], 0o555),
+        ] {
+            let archive = hostile(|builder| {
+                directory_entry(builder, "twice/", modes[0]);
+                file_entry(builder, "twice/file", b"within");
+                directory_entry(builder, "./twice", modes[1]);
+            });
+            let restored = tempfile::tempdir().unwrap();
+            unpack_into(archive.as_slice(), restored.path()).unwrap();
+            let path = restored.path().join("twice");
+            let is = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(is, last, "{modes:?}");
+            assert_eq!(std::fs::read(path.join("file")).unwrap(), b"within");
+        }
+    }
+
+    /// What honest archives say: paths as long as a system takes, attributes of
+    /// tens of kilobytes, and a file in more pieces than a short list has.
+    #[test]
+    fn an_archive_may_say_what_a_real_one_does() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const PIECES: u64 = 60_000;
+        let long = vec!["d".repeat(200); 15].join("/");
+        let mut archive = hostile(|builder| {
+            directory_entry(builder, "closed", 0o555);
+            directory_entry(builder, "closed/inner", 0o500);
+            builder
+                .append_pax_extensions([(
+                    "SCHILY.xattr.user.note",
+                    vec![b'a'; 64 * 1024].as_slice(),
+                )])
+                .unwrap();
+            file_entry(builder, "closed/inner/file", b"within");
+            for nth in 0..3 {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(4);
+                header.set_mode(0o644);
+                let path = format!("{long}/file-{nth}");
+                builder
+                    .append_data(&mut header, path, &b"long"[..])
+                    .unwrap();
+            }
+        });
+        archive.truncate(archive.len() - 1024);
+        archive.extend(in_pieces("pieces", PIECES));
+        let last = hostile(|builder| file_entry(builder, "last", b"last"));
+        archive.extend(last);
+
+        let restored = tempfile::tempdir().unwrap();
+        unpack_into(archive.as_slice(), restored.path()).unwrap();
+        let read = |path: &str| std::fs::read(restored.path().join(path)).unwrap();
+        assert_eq!(read(&format!("{long}/file-2")), b"long");
+        assert_eq!(read("last"), b"last");
+        let pieces = read("pieces");
+        assert_eq!(pieces.len() as u64, (PIECES * 2 - 1) * BLOCK);
+        assert!(pieces.ends_with(&[b'p'; BLOCK as usize]));
+        assert_eq!(
+            pieces.iter().filter(|byte| **byte == b'p').count() as u64,
+            PIECES * BLOCK
+        );
+        assert_eq!(read("closed/inner/file"), b"within");
+        for (path, mode) in [("closed", 0o555), ("closed/inner", 0o500)] {
+            let path = restored.path().join(path);
+            let is = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(is & 0o777, mode, "{}", path.display());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// A directory nobody may write to waits in memory until everything is in it.
+    /// Any other is made at once.
+    #[test]
+    fn only_so_many_directories_wait_to_be_closed() {
+        const ROOM: usize = 256 * 1024;
+        let unpacked = |mode, directories: usize, note: usize| {
+            let archive = hostile(|builder| {
+                for nth in 0..directories {
+                    let note = vec![b'a'; note];
+                    builder
+                        .append_pax_extensions([("comment", note.as_slice())])
+                        .unwrap();
+                    directory_entry(builder, &format!("directory-{nth}"), mode);
+                }
+            });
+            let restored = tempfile::tempdir().unwrap();
+            unpack_tar(archive.as_slice(), restored.path(), ROOM)?;
+            io::Result::Ok(std::fs::read_dir(restored.path())?.count())
+        };
+        assert_eq!(unpacked(0o755, 1000, 1).unwrap(), 1000);
+        assert_eq!(unpacked(0o755, 10, 64 * 1024).unwrap(), 10);
+        assert_eq!(unpacked(0o555, 10, 1).unwrap(), 10);
+        for (directories, note) in [(1000, 1), (10, 64 * 1024)] {
+            let error = unpacked(0o555, directories, note).unwrap_err().to_string();
+            assert!(error.contains("too many directories"), "{error}");
+        }
+    }
+
+    /// A long name, a long link and the extended attributes are held in memory
+    /// before anything can be made of them.
+    #[test]
+    fn an_archive_says_only_so_much_about_a_file() {
+        for kind in [
+            tar::EntryType::GNULongName,
+            tar::EntryType::GNULongLink,
+            tar::EntryType::XHeader,
+        ] {
+            let restored = tempfile::tempdir().unwrap();
+            let mut archive = said(kind, LONG).take(LONG);
+            let outcome = unpack_into(&mut archive, restored.path());
+            assert_refused_early(&format!("{kind:?}"), outcome, archive.limit());
+        }
     }
 
     /// Reading a FIFO waits for whoever writes to it, and nobody does: the

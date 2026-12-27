@@ -509,6 +509,10 @@ async fn db_outage_in_oci_handler_returns_503_with_oci_envelope() {
         json.get("error").is_none(),
         "response must NOT be the AppError JSON body (`error` object): {json}"
     );
+    // What the driver said is for the log.
+    let message = json["errors"][0]["message"].as_str().unwrap();
+    assert!(!message.contains("db:"), "{message}");
+    assert!(!message.to_lowercase().contains("pool"), "{message}");
 }
 
 // ── Permission checks (card_23f4c3795212) ────────────────────────────────

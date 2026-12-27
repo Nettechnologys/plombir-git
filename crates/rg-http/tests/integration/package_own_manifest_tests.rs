@@ -394,6 +394,29 @@ async fn a_zip_with_two_manifests_of_its_own_is_refused() {
     }
 }
 
+/// The end of an archive says how many members it lists. Some clients go by
+/// that, and others read the list for as long as it is.
+#[tokio::test]
+async fn a_zip_lists_as_many_members_as_it_says() {
+    let (base, token) = registry().await;
+    let registry = Registry { base, token };
+    for (format, second) in ZIPS.iter().zip([
+        "two/composer.json",
+        "Other.nuspec",
+        "other-1.0.0.dist-info/METADATA",
+    ]) {
+        let mut archive = zip_archive(&[(format.manifest, format.own), (second, format.foreign)]);
+        let end = archive.len() - 22;
+        for count in [end + 8, end + 10] {
+            assert_eq!(archive[count..count + 2], [2, 0]);
+            archive[count] = 1;
+        }
+        registry
+            .refuses(format, "one of two members", archive, "lists more than")
+            .await;
+    }
+}
+
 /// The list of members is held in memory whole, and it can be all there is to
 /// an archive.
 #[tokio::test]

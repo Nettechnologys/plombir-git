@@ -85,6 +85,31 @@ describe('board edit payloads', () => {
     expect(buildColumnUpdatePayload(' In review ')).toEqual({ name: 'In review' });
   });
 
+	it('shows a note as Markdown and the title of an issue as text', async () => {
+		const [{ column, cards }] = boardResponse.columns;
+		const title = '- [x] <b>not markup</b>';
+		boards.get.mockResolvedValue({
+			board,
+			columns: [{
+				column,
+				cards: [
+					{ ...cards[0], note: '- [x] price\n- [ ] stock <b onclick="alert(1)">now</b>' },
+					{ ...cards[0], id: 10, note: null, issue: { ...issue, title } },
+				],
+			}],
+		});
+		rendered = await renderComponent(BoardPage);
+		const [note, linked] = Array.from(rendered.container.querySelectorAll('.card-header'));
+		const boxes = Array.from(note.querySelectorAll('input'));
+		expect(boxes.map((box) => [box.type, box.disabled, box.checked])).toEqual([
+			['checkbox', true, true],
+			['checkbox', true, false],
+		]);
+		expect(note.querySelector('[onclick]')).toBeNull();
+		expect(linked.querySelector('span')?.textContent).toBe(title);
+		expect(linked.querySelector('input, b')).toBeNull();
+	});
+
 	it('submits all three rendered editors through their canonical builders', async () => {
 		rendered = await renderComponent(BoardPage);
 

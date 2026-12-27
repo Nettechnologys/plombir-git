@@ -45,6 +45,7 @@ pub mod ci_cache;
 pub mod import;
 pub mod mirror;
 pub mod package_registry;
+pub use rg_process::tar_headers; // For the server, which reads what git archives
 pub mod release;
 
 // ── Infrastructure ──────────────────────────────────

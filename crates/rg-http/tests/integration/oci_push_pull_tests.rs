@@ -1791,6 +1791,46 @@ async fn manifest_status(base: &str, token: &str, path: &str) -> u16 {
         .as_u16()
 }
 
+/// card_9a9460eaaa32: a manifest that names a blob by something that is no digest
+/// is the client's mistake, and it used to answer `500`.
+#[tokio::test]
+async fn a_manifest_that_names_a_blob_by_no_digest_is_refused() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "oci_no_digest", "oci_no_digest@example.com").await;
+    create_repo(&base, &token, "images").await;
+    let config = br#"{"architecture":"arm64","os":"linux"}"#;
+    let config_digest = push_blob(&base, &token, "oci_no_digest", "images", config).await;
+    let descriptor = |digest: &str| {
+        serde_json::json!({
+            "mediaType": DOCKER_CONFIG_V1, "size": config.len(), "digest": digest,
+        })
+    };
+    for (config, layers) in [
+        (descriptor("not-a-digest"), vec![]),
+        (descriptor(&config_digest), vec![descriptor("sha256:zz")]),
+    ] {
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST_V1,
+            "config": config,
+            "layers": layers,
+        })
+        .to_string();
+        assert_eq!(
+            put_manifest_code(
+                &base,
+                &token,
+                "oci_no_digest/images/manifests/latest",
+                OCI_MANIFEST_V1,
+                &manifest,
+            )
+            .await,
+            (400, Some("DIGEST_INVALID".to_string())),
+            "{manifest}"
+        );
+    }
+}
+
 /// card_07eb4e912aa3 (PR #15, item 1): the `Content-Type` a manifest is pushed
 /// under is what gets stored and served, and pullers pick their parser by it.
 /// Nothing compared it with the body, so a document could be published as a

@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { renderMarkdown, sanitizeHtml } from './markdown';
+import { renderMarkdown, sanitizeHtml, withHeadingIds } from './markdown';
 
 // The tags `sanitizeHtml` is allowed to emit, restated here on purpose. If the
 // test imported the allowlist from the module it would assert "the sanitizer
@@ -21,6 +21,7 @@ const ALLOWED_TAGS = new Set([
 	'h6',
 	'hr',
 	'img',
+	'input',
 	'li',
 	'ol',
 	'p',
@@ -58,12 +59,22 @@ function expectInertTree(root: Element, label: string) {
 			expect(name.startsWith('on'), `attribute ${name} survived in ${label}`).toBe(false);
 			expect(name, `attribute ${name} survived in ${label}`).not.toBe('style');
 
+			if (tagName === 'input') {
+				expect(['type', 'disabled', 'checked', 'aria-label'], `input ${name} survived in ${label}`).toContain(name);
+			}
+
 			if (name === 'href' || name === 'src') {
 				const resolved = new URL(attr.value, 'https://plombir-git.local');
 				expect(SAFE_SCHEMES, `${name}="${attr.value}" survived in ${label}`).toContain(
 					resolved.protocol
 				);
 			}
+		}
+
+		// The one form control there is shows a state and takes no input.
+		if (tagName === 'input') {
+			expect(element.getAttribute('type'), `an input survived in ${label}`).toBe('checkbox');
+			expect(element.hasAttribute('disabled'), `a live checkbox survived in ${label}`).toBe(true);
 		}
 	}
 }
@@ -239,6 +250,271 @@ describe('sanitizeHtml survives markup that reinterprets itself (mXSS)', () => {
 	}
 });
 
+describe('sanitizeHtml keeps the checkboxes of a task list, and no other input', () => {
+	const DONE = '<input type="checkbox" disabled="" checked="">';
+	const OPEN = '<input type="checkbox" disabled="">';
+
+	it('shows what is done and what is not (card_01d6c94e1543)', () => {
+		const out = renderMarkdown('- [x] price\n- [ ] stock');
+		expectInertMarkup(out);
+		expectStable(out);
+		const host = document.createElement('div');
+		host.innerHTML = out;
+		const items = Array.from(host.querySelectorAll('li'));
+		expect(items.map((item) => item.textContent?.trim())).toEqual(['price', 'stock']);
+		expect(items.map((item) => item.querySelector('input')?.checked)).toEqual([true, false]);
+	});
+
+	it('names a box after what stands beside it', () => {
+		const named: Record<string, (string | null)[]> = {
+			'- [x] the **new** `price`\n- [ ] a [link](/x)': ['the new price', 'a link'],
+			'- [ ] with its parts\n  - [x] one\n  - [ ] two': ['with its parts', 'one', 'two'],
+			'- [ ] in a paragraph\n\n  and another\n\n- [x] done': ['in a paragraph', 'done'],
+			'- [ ] over<br>two  lines': ['over two lines'],
+			'<p><input type="checkbox"> a <input type="checkbox"> b</p>': ['a', 'b'],
+			'- [ ] "x" &lt;b onclick="alert(1)"&gt;': ['"x" <b onclick="alert(1)">'],
+			'<p>a <input type="checkbox" aria-label="b" aria-hidden="true"></p>': [null],
+		};
+		for (const [text, names] of Object.entries(named)) {
+			const out = renderMarkdown(text);
+			expectInertMarkup(out);
+			expectStable(out);
+			const host = document.createElement('div');
+			host.innerHTML = out;
+			const boxes = Array.from(host.querySelectorAll('input'));
+			expect(boxes.map((box) => box.getAttribute('aria-label')), text).toEqual(names);
+		}
+	});
+
+	it('does so in a file of a repository too, whose links are resolved first', () => {
+		const out = renderMarkdown('- [x] [guide](guide.md)\n\n- [ ] later', {
+			directory: 'docs',
+			page: (path) => `/alice/demo/blob/main/${path}`,
+			image: (path) => `/raw/${path}`,
+		});
+		expectInertMarkup(out);
+		expect(out).toContain('<input type="checkbox" disabled="" checked="" aria-label="guide">');
+		expect(out).toContain('<input type="checkbox" disabled="" aria-label="later">');
+		expect(out).toContain('href="/alice/demo/blob/main/docs/guide.md"');
+	});
+
+	// Whatever a checkbox brings along is taken off it.
+	const boxes: Record<string, [string, string]> = {
+		live: ['<input type="checkbox">', OPEN],
+		'mixed case': ['<INPUT TYPE="CheckBox" CHECKED>', DONE],
+		handlers: ['<input type="checkbox" checked onclick="alert(1)" onfocus="alert(1)" autofocus>', DONE],
+		'a field of a form': [
+			'<input type="checkbox" name="a" value="b" form="f" formaction="javascript:alert(1)" required>',
+			OPEN,
+		],
+		looks: ['<input type="checkbox" style="position:fixed;inset:0" class="x" id="y" title="z">', OPEN],
+		'a value where none belongs': ['<input type="checkbox" checked="javascript:alert(1)">', DONE],
+		'two types, of which the first counts': ['<input type="checkbox" type="image" src="/x">', OPEN],
+	};
+
+	for (const [name, [payload, box]] of Object.entries(boxes)) {
+		it(`leaves a checkbox its state alone: ${name}`, () => {
+			expect(sanitized(`<p>${payload}</p>`)).toBe(`<p>${box}</p>`);
+		});
+	}
+
+	const others: Record<string, string> = {
+		'no type': '<input>',
+		'an empty type': '<input type="">',
+		'an unknown type, which is a text field': '<input type="checkbox2">',
+		'a type with a space, which is a text field': '<input type=" checkbox">',
+		text: '<input type="text" onfocus="alert(1)" autofocus>',
+		password: '<input type="password" name="password">',
+		image: '<input type="image" src="x" onerror="alert(1)">',
+		'image with a script': '<input type="image" src="javascript:alert(1)">',
+		submit: '<input type="submit" formaction="javascript:alert(1)">',
+		button: '<input type="button" onclick="alert(1)" value="x">',
+		radio: '<input type="radio" checked disabled>',
+		hidden: '<input type="hidden" name="x" value="y">',
+		file: '<input type="file">',
+		'two types, of which the first counts': '<input type="image" type="checkbox" src="x">',
+	};
+
+	for (const [name, payload] of Object.entries(others)) {
+		it(`drops the input: ${name}`, () => {
+			expect(sanitized(`<p>a${payload}b</p>`)).toBe('<p>ab</p>');
+		});
+	}
+
+	const nested: Record<string, string> = {
+		svg: '<svg><input type="checkbox"><img src=x onerror=alert(1)></svg>',
+		'svg style': '<svg><style><input type="checkbox" title="</style><img src=x onerror=alert(1)>"></svg>',
+		math: '<math><mtext><input type="checkbox" onclick="alert(1)"><input type="text"></math>',
+		select: '<select><input type="checkbox" onclick="alert(1)"></select>',
+		table: '<table><input type="checkbox" onclick="alert(1)"><tr><td>x</td></tr></table>',
+		form: '<form action="javascript:alert(1)"><input type="checkbox"><button>go</button></form>',
+	};
+
+	for (const [name, payload] of Object.entries(nested)) {
+		it(`stays inert inside ${name}`, () => {
+			sanitized(payload);
+		});
+	}
+});
+
+/**
+ * A form answers with its fields, and a document with its pictures and forms,
+ * before either answers with its own properties. jsdom does not do that, so this
+ * parser puts the names where a browser would find them.
+ */
+class NamingParser extends DOMParser {
+	parseFromString(html: string, type: DOMParserSupportedType): Document {
+		const doc = super.parseFromString(html, type);
+		const body = doc.body;
+		const answerWith = (owner: object, called: (name: string) => Element[], names: Iterable<string>) => {
+			for (const name of names) {
+				const own = Object.getOwnPropertyDescriptor(owner, name);
+				if (!name || (own && !own.configurable)) continue;
+				Object.defineProperty(owner, name, {
+					configurable: true,
+					get() {
+						const found = called(name);
+						if (found.length === 0) return Reflect.get(Object.getPrototypeOf(owner), name, owner);
+						return found.length === 1 ? found[0] : found;
+					},
+				});
+			}
+		};
+		const read = (node: Element, attribute: string): string =>
+			Element.prototype.getAttribute.call(node, attribute) ?? '';
+		const labels = (nodes: Element[]) =>
+			new Set(nodes.flatMap((node) => [read(node, 'name'), read(node, 'id')]));
+		const is = (name: string) => (node: Element) => read(node, 'name') === name || read(node, 'id') === name;
+		const all = (selector: string) => Array.from(body.querySelectorAll(selector));
+		for (const form of all('form')) {
+			const id = read(form, 'id');
+			const mine = () => [
+				...Array.from(Element.prototype.querySelectorAll.call(form, 'input, button, img')),
+				...(id ? all('input, button').filter((field) => read(field, 'form') === id) : []),
+			];
+			answerWith(form, (name) => mine().filter(is(name)), labels(mine()));
+		}
+		const known = () => all('img, form, embed, iframe, object');
+		answerWith(doc, (name) => known().filter(is(name)), labels(known()));
+		return doc;
+	}
+}
+
+describe('sanitizeHtml reads a tree whose elements are named like its properties', () => {
+	const OK = '<strong>ok</strong>';
+
+	beforeEach(() => vi.stubGlobal('DOMParser', NamingParser));
+	afterEach(() => vi.unstubAllGlobals());
+
+	it('is asked by a parser that names like a browser', () => {
+		const doc = new DOMParser().parseFromString(
+			'<form id="f"><input name="parentNode"></form><input name="firstChild" form="f"><img name="body">',
+			'text/html',
+		);
+		const form = doc.querySelector('form')!;
+		expect((form.parentNode as Element).localName).toBe('input');
+		expect((form.firstChild as Element).getAttribute('name')).toBe('firstChild');
+		expect(doc.body.localName).toBe('img');
+	});
+
+	function propertiesOf(...prototypes: object[]): string[] {
+		const names = new Set<string>();
+		for (let prototype of prototypes) {
+			for (; prototype && prototype !== Object.prototype; prototype = Object.getPrototypeOf(prototype)) {
+				for (const name of Object.getOwnPropertyNames(prototype)) {
+					if (!/^on|constructor/.test(name)) names.add(name);
+				}
+			}
+		}
+		return [...names];
+	}
+
+	it('knows the properties a browser has', () => {
+		expect(propertiesOf(Element.prototype)).toEqual(
+			expect.arrayContaining(['firstChild', 'parentNode', 'attributes', 'tagName', 'insertBefore']),
+		);
+		expect(propertiesOf(Document.prototype)).toEqual(
+			expect.arrayContaining(['body', 'createTreeWalker', 'querySelectorAll']),
+		);
+	});
+
+	/** `names` by the handful, each of them once and then twice: of two elements
+	 *  with one name the answer is a list. */
+	function handfuls(names: string[]): string[][] {
+		const all: string[][] = [];
+		for (let at = 0; at < names.length; at += 8) {
+			const some = names.slice(at, at + 8);
+			all.push(some, [...some, ...some]);
+		}
+		return all;
+	}
+
+	it('takes a form apart whatever its fields are called', () => {
+		for (const names of handfuls(propertiesOf(Element.prototype))) {
+			const fields = names.map((name) => `<input name="${name}">`).join('');
+			expect(sanitizeHtml(`<form>${fields}${OK}</form>`), names.join()).toBe(OK);
+		}
+	});
+
+	it('takes a document whatever its pictures and forms are called', () => {
+		const links = {
+			directory: '',
+			page: (path: string) => `/blob/${path}`,
+			image: (path: string) => `/raw/${path}`,
+		};
+		for (const names of handfuls(propertiesOf(Document.prototype))) {
+			const all = names.map((name) => `<form name="${name}"></form><img name="${name}">`).join('');
+			const out = renderMarkdown(`${all}<a href="x.md">x</a>`, links);
+			expect(out.replaceAll('<img>', ''), names.join()).toMatch(/^<a href="\/blob\/x\.md"[^>]*>x<\/a>$/);
+		}
+	});
+
+	// Apart from the rest: where this fails it does so by never ending, and no
+	// time limit of a test stops that.
+	it('comes to an end when a field stands outside its form', () => {
+		for (const name of ['firstChild', 'parentNode', 'nextSibling']) {
+			expect(sanitized(`<form id="f"></form><input name="${name}" form="f">${OK}`)).toBe(OK);
+		}
+	});
+});
+
+describe('renderMarkdown shows a text it cannot render as it was typed', () => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	it('escaped, line by line', () => {
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		class Broken {
+			parseFromString(): Document {
+				throw new TypeError('no such thing');
+			}
+		}
+		vi.stubGlobal('DOMParser', Broken);
+		const out = renderMarkdown('**a** <img src=x onerror="alert(1)">\n& <b>');
+		vi.unstubAllGlobals();
+		expect(out).toBe(
+			'<p>**a** &lt;img src=x onerror=&quot;alert(1)&quot;&gt;<br>&amp; &lt;b&gt;</p>',
+		);
+		expect(console.error).toHaveBeenCalledOnce();
+		vi.restoreAllMocks();
+	});
+});
+
+describe('withHeadingIds', () => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	it('leaves a text it cannot read as it is', () => {
+		class Broken {
+			parseFromString(): Document {
+				throw new TypeError('no such thing');
+			}
+		}
+		vi.stubGlobal('DOMParser', Broken);
+		vi.spyOn(console, 'error').mockImplementation(() => {});
+		expect(withHeadingIds('<h1>One</h1>')).toEqual({ html: '<h1>One</h1>', headings: [] });
+		vi.restoreAllMocks();
+	});
+});
+
 describe('sanitizeHtml keeps legitimate markup', () => {
 	it('keeps a safe link and marks it up', () => {
 		const out = sanitized('<a href="https://example.com" title="t">safe</a>');
@@ -256,6 +532,7 @@ describe('sanitizeHtml keeps legitimate markup', () => {
 
 	it('keeps images, code classes and table alignment', () => {
 		expect(sanitized('<p><img src="/logo.png" alt="logo"></p>')).toContain('src="/logo.png"');
+		expect(sanitized('<p><img src="mailto:a@b.example" alt="logo"></p>')).toBe('<p><img alt="logo"></p>');
 		expect(sanitized('<pre><code class="language-rust">fn main(){}</code></pre>')).toContain(
 			'class="language-rust"'
 		);

@@ -15,22 +15,29 @@ export function linkedId(raw: string | null): number | null {
   return Number.isSafeInteger(id) ? id : null;
 }
 
+/** The id a fragment such as `#comment-41` names, if it names one. */
+export function fragmentId(hash: string): string | null {
+  try {
+    return decodeURIComponent(hash.slice(1)) || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Scroll to the element the URL fragment names, once the page has rendered it.
  *
  * A comment's `html_url` is `…/issues/3#comment-41`, and a browser only scrolls
  * to a fragment that exists when the document loads — a comment fetched
- * afterwards is never reached. A page calls this after its data has arrived.
+ * afterwards is never reached. A page calls this after its data has arrived,
+ * with a `find` of its own when only a part of it is meant.
  */
-export async function revealHash(): Promise<void> {
+export async function revealHash(
+  find: (id: string) => Element | null = (id) => document.getElementById(id),
+): Promise<void> {
   if (typeof window === 'undefined') return;
-  let id: string;
-  try {
-    id = decodeURIComponent(window.location.hash.slice(1));
-  } catch {
-    return;
-  }
+  const id = fragmentId(window.location.hash);
   if (!id) return;
   await tick();
-  document.getElementById(id)?.scrollIntoView?.({ block: 'start' });
+  find(id)?.scrollIntoView?.({ block: 'start' });
 }

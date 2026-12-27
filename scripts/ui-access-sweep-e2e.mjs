@@ -26,7 +26,7 @@ import { buildInventory } from './ui-inventory.mjs';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const UI_WAIT_MS = positiveMilliseconds('UI_ACCESS_SWEEP_WAIT_MS', 20_000);
 const CDP_COMMAND_MS = positiveMilliseconds('UI_ACCESS_SWEEP_CDP_COMMAND_MS', 10_000);
-const CHROME_STARTUP_MS = positiveMilliseconds('UI_ACCESS_SWEEP_CHROME_STARTUP_MS', 20_000);
+const CHROME_STARTUP_MS = positiveMilliseconds('UI_ACCESS_SWEEP_CHROME_STARTUP_MS', 60_000);
 const CHROME = process.env.CHROME || '/usr/bin/google-chrome';
 
 const USER = {

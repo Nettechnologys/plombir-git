@@ -9620,6 +9620,59 @@ async fn held_jobs_are_portable() {
         .await
         .unwrap());
 
+    // One that cannot be started fails its pipeline though its row was allowed
+    // to fail, and cancels the other variants of its matrix.
+    let pipeline = pipeline_ops::create_pipeline(
+        &db,
+        repo.id,
+        "2123456789012345678901234567890123456789",
+        "refs/heads/main",
+        "push",
+        None,
+    )
+    .await
+    .unwrap();
+    let stage = pipeline_ops::create_stage(&db, pipeline.id, "shards", 0)
+        .await
+        .unwrap();
+    let mut shards = Vec::new();
+    for name in ["shard [n=1]", "shard [n=2]"] {
+        let shard = pipeline_ops::create_job(
+            &db, stage.id, name, "echo ok", None, None, None, None, None, None, true, None, None,
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+        rg_db::ops::pipeline_matrix_ops::set_matrix_membership(&db, shard, "shard", true, None)
+            .await
+            .unwrap();
+        shards.push(shard);
+    }
+    pipeline_condition_ops::set_deferred_condition(&db, shards[0], "{}")
+        .await
+        .unwrap();
+    let broken = pipeline_ops::get_job(&db, shards[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let finished = pipeline_condition_ops::settle_held_job(&db, &broken, "failed", "No answer\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        finished.map(|pipeline| pipeline.status).as_deref(),
+        Some("failed")
+    );
+    let mut ended = Vec::new();
+    for shard in shards {
+        let shard = pipeline_ops::get_job(&db, shard).await.unwrap().unwrap();
+        ended.push((shard.status, shard.allow_failure));
+    }
+    assert_eq!(
+        ended,
+        [("failed".to_owned(), false), ("canceled".to_owned(), true)]
+    );
+
     // An older runner passes over the jobs of agent runs, which their pipeline
     // tells and not their row: all that wait, and no other job.
     let mut waiting = Vec::new();

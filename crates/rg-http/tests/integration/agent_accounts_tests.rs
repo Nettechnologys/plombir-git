@@ -1893,6 +1893,37 @@ async fn an_inner_call_is_held_to_its_tools_routes_without_the_escaping() {
     assert_eq!(issue.title, "Control");
 }
 
+/// card_9a9460eaaa32: what a confined token was refused is recorded, but not a
+/// token that stood in the address.
+#[tokio::test]
+async fn a_token_in_the_address_of_a_refused_request_is_not_recorded() {
+    let f = fixture(StateOverrides::default()).await;
+    let to_a_repository = f
+        .bot_token(serde_json::json!({ "name": "one", "repositories": ["alice/app"] }))
+        .await;
+    let to_a_tool = f
+        .bot_token(serde_json::json!({ "name": "two", "mcp_tools": ["get_issue"] }))
+        .await;
+
+    for (token, reason) in [
+        (&to_a_repository, "repository_not_allowed"),
+        (&to_a_tool, "mcp_only"),
+    ] {
+        assert!(f
+            .get(token, &format!("/repos/alice/{token}"))
+            .await
+            .is_client_error());
+        let recorded = f.denials(reason).await;
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        let path = recorded[0]["path"].as_str().unwrap();
+        assert!(path.ends_with("/repos/alice/[redacted]"), "{path}");
+        assert!(
+            !recorded[0].to_string().contains(token.as_str()),
+            "{recorded:?}"
+        );
+    }
+}
+
 /// A resource read reads what one tool reads, and is held to that tool. Before
 /// card_5b6ce4ccc0a7 its inner calls carried no marker at all: the endpoint
 /// checked a tool only for `tools/call`, so a token confined to `get_issue`

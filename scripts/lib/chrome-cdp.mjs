@@ -184,7 +184,7 @@ export async function launchChromeCdp({
   chromeArgs = [],
   cdpPort,
   profilePrefix = 'plombir-git-browser-smoke-',
-  startupTimeoutMs = 12_000,
+  startupTimeoutMs = 60_000,
 }) {
   const requestedPort = requestedCdpPort(cdpPort);
   if (!Number.isFinite(startupTimeoutMs) || startupTimeoutMs <= 0) {

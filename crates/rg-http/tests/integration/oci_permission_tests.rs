@@ -730,8 +730,8 @@ async fn a_failed_finalize_separates_a_wrong_digest_from_a_broken_registry() {
 
     // 2. Same request, correct digest, correct bytes — but the blob store the
     //    verified upload gets published into cannot host it. That is the
-    //    registry's own failure: `500`, and the body has to name the path so
-    //    the operator can fix the thing that is actually broken.
+    //    registry's own failure: `500`, and the body says what broke. Where is
+    //    for the log of the server (card_9a9460eaaa32).
     let (location, uuid) =
         staged_upload(&base, &token, "oci_blame_owner", "blamed-image", payload).await;
     let occupied = repo_root.join("oci");
@@ -751,11 +751,7 @@ async fn a_failed_finalize_separates_a_wrong_digest_from_a_broken_registry() {
     );
     let body: serde_json::Value = ours.json().await.unwrap();
     assert_eq!(body["errors"][0]["code"], "UNKNOWN");
-    let message = body["errors"][0]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains(&occupied.display().to_string()),
-        "the 500 must name the blob path it could not write: {message}"
-    );
+    assert_blames_the_storage(&body, &repo_root);
     std::fs::remove_file(&occupied).unwrap();
 
     // 3. And the staging file itself, which the registry owns just as much:
@@ -788,11 +784,36 @@ async fn a_failed_finalize_separates_a_wrong_digest_from_a_broken_registry() {
     );
     let body: serde_json::Value = staging.json().await.unwrap();
     assert_eq!(body["errors"][0]["code"], "UNKNOWN");
-    let message = body["errors"][0]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains(&staged.display().to_string()),
-        "the 500 must name the staging path: {message}"
-    );
+    assert_blames_the_storage(&body, &oci_root);
+
+    // 4. So does every other question about that session.
+    let url = format!("{base}{location}");
+    for request in [client.get(&url), client.patch(&url).body("more")] {
+        let answer = request.bearer_auth(&token).send().await.unwrap();
+        assert_eq!(answer.status(), 500);
+        let body = answer.json().await.unwrap();
+        assert_blames_the_storage(&body, &oci_root);
+    }
+
+    // 5. A staging file that is not what the session recorded.
+    std::fs::remove_dir(&staged).unwrap();
+    std::fs::write(&staged, b"short").unwrap();
+    let put = client.put(&url).query(&[("digest", digest.as_str())]);
+    for request in [client.get(&url), client.patch(&url).body("more"), put] {
+        let answer = request.bearer_auth(&token).send().await.unwrap();
+        assert_eq!(answer.status(), 500);
+        let body: serde_json::Value = answer.json().await.unwrap();
+        let message = body["errors"][0]["message"].as_str().unwrap();
+        assert!(message.contains("does not match"), "{message}");
+        assert!(!message.contains(oci_root.to_str().unwrap()), "{message}");
+    }
+}
+
+/// A registry failure names the storage, and not where the server keeps it.
+fn assert_blames_the_storage(body: &serde_json::Value, root: &std::path::Path) {
+    let message = body["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains("storage"), "{message}");
+    assert!(!message.contains(root.to_str().unwrap()), "{message}");
 }
 
 // ── A scoped token outliving the access it was minted for ────────────────

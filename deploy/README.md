@@ -702,7 +702,11 @@ with the id from the log, and delete the account or organization once more.
    one does not see it.
 3. Back up the database, the repository storage, the configuration and the keys.
    v0.4.6 does not start on a database the new version has migrated, so this
-   backup is the [way back](#rolling-back-across-a-migration).
+   backup is the [way back](#rolling-back-across-a-migration). The server is
+   stopped by now: on SQLite put `docker compose run --rm` in place of
+   `docker compose exec` in the command under
+   [Taking one by hand](#taking-one-by-hand), and run it before you change the
+   image.
 4. Start one server of the new version, or run
    `plombir-git migrate --config /app/plombir-git.toml`, and wait for it. A
    migration that is interrupted goes on at the next start.
@@ -758,7 +762,10 @@ or newer, so not in the image; the other ways to merge always do. When
 running the binary outside the image, check `git --version` — Debian 12 and
 Ubuntu 24.04 are fine, Ubuntu 22.04 (2.34) is not without the `git-core` PPA.
 The runner does not need git at all: it receives workspaces from the server as
-archives.
+archives. It runs a job without a container image as a shell on its own host, as
+the user it runs as, and has no setting that refuses such a job
+(`ci.allow_host_runner` is about the server's own runner): give it a user and a
+machine that hold nothing the authors of its jobs may not read.
 
 ### SQLite Backup / Restore
 
