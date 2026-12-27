@@ -7671,9 +7671,7 @@ esac
     /// `spawn_internal_runner` used a bare `tokio::spawn` and the runner had no
     /// signal to observe, so `SIGTERM` severed the pipeline wherever it stood
     /// and left the `pipeline_jobs` row `running` until the stuck-job sweep
-    /// reclaimed it. This test never runs that sweep — `find_stuck_jobs` is not
-    /// called here and could not fire anyway, its cutoff being ten minutes older
-    /// than this fixture — so the only thing that can turn the row `pending` is
+    /// reclaimed it. This test never runs that sweep, so the only thing that can turn the row `pending` is
     /// the stop path itself.
     #[tokio::test]
     async fn a_stopping_server_hands_the_running_ci_job_straight_back() {
@@ -7794,7 +7792,7 @@ esac
 
         // And nothing was left behind for the sweep to find.
         assert!(
-            rg_db::ops::pipeline_ops::find_stuck_jobs(&db, 0)
+            rg_db::ops::pipeline_ops::last_words_of_jobs(&db)
                 .await
                 .unwrap()
                 .is_empty(),

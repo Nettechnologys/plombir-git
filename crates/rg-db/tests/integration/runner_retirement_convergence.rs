@@ -2,7 +2,7 @@
 //!
 //! Retiring an unreachable runner is two writes that are only correct together:
 //! its jobs go back to the queue, and it goes `offline`. The watchdog made them
-//! separately, status first, and `find_offline_runners` selects on
+//! separately, status first, and `runner_ops::last_words` selects on
 //! `status IN ('online', 'busy')` — so a reset that failed after the status
 //! landed left the jobs pinned to a runner that branch would never look at
 //! again. The loop had written the row out of its own selection, and the rows
@@ -143,11 +143,13 @@ async fn unreachable_runner_holding_a_job(db: &DatabaseConnection, label: &str) 
 }
 
 async fn offline_candidates(db: &DatabaseConnection) -> Vec<i64> {
-    rg_db::ops::pipeline_ops::find_offline_runners(db, 90)
+    let long_ago = chrono::Utc::now() - chrono::Duration::seconds(90);
+    rg_db::ops::runner_ops::last_words(db)
         .await
-        .expect("find offline runners")
+        .expect("read the last words of the runners")
         .into_iter()
-        .map(|runner| runner.id)
+        .filter(|(_, heard)| *heard < long_ago)
+        .map(|(runner, _)| runner)
         .collect()
 }
 

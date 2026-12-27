@@ -7,29 +7,21 @@
 //! `{"error": "<message>", "code": "<code>"}`, whichever layer it came from.
 
 use axum::body::Body;
-use axum::extract::Request;
 use axum::http::{header, HeaderValue};
-use axum::middleware::Next;
 use axum::response::Response;
 
 /// More than any envelope of this server.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Give npm the message of a refusal as the string it prints.
-///
-/// Not for a browser, which says so in `Sec-Fetch-Site`: the web interface
-/// reads the packument too, and takes refusals apart like the rest of the API.
-pub(crate) async fn explain_refusals_to_npm(request: Request, next: Next) -> Response {
-    let for_npm = crate::registry_challenge::is_npm_registry_path(request.uri().path())
-        && !request.headers().contains_key("sec-fetch-site");
-    let response = next.run(request).await;
+pub(crate) async fn explain_refusal_to_npm(response: Response) -> Response {
     let status = response.status();
     let is_json = response
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("application/json"));
-    if !for_npm || !is_json || !(status.is_client_error() || status.is_server_error()) {
+    if !is_json || !(status.is_client_error() || status.is_server_error()) {
         return response;
     }
     let (mut parts, body) = response.into_parts();

@@ -7,8 +7,10 @@ pub mod abandoned;
 mod answers;
 pub mod github_client;
 pub mod gitlab_client;
+mod importer;
 mod names;
 mod objects;
+pub(crate) mod patience;
 mod pull_heads;
 pub mod reattribution;
 pub mod receipt;
@@ -64,44 +66,90 @@ fn rate_limited(
     )))
 }
 
-/// The error for `response`, which is not a success: [`source_api_refusal`],
+/// Whether `response` refuses a request for being one too many and says when to
+/// ask again, so that asking sooner is of no use.
+pub(crate) fn names_its_time(response: &reqwest::Response) -> bool {
+    response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+        && ["retry-after", "x-ratelimit-reset"]
+            .iter()
+            .any(|header| response.headers().contains_key(*header))
+}
+
+/// An answer that is not a success.
+pub(crate) struct Refusal {
+    pub(crate) error: anyhow::Error,
+    /// For a spent quota, when the source says that it answers again: any time
+    /// at all, one that has passed included.
+    pub(crate) back: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// What `response`, which is not a success, says: [`source_api_refusal`],
 /// except that a spent quota is told apart from a refused token. GitHub answers
 /// `403` to both, and says which one it is in the headers or in the message.
-pub(crate) async fn refused_answer(platform: &str, response: reqwest::Response) -> anyhow::Error {
+pub(crate) async fn refused_answer(platform: &str, response: reqwest::Response) -> Refusal {
     let status = response.status();
-    let header = |name: &str| {
-        response
-            .headers()
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<i64>().ok())
+    let now = chrono::Utc::now();
+    let text = |name: &str| {
+        let value = response.headers().get(name)?.to_str().ok()?;
+        Some(value.trim())
     };
-    let spent = header("x-ratelimit-remaining") == Some(0);
-    let delay = header("retry-after");
-    let reset = header("x-ratelimit-reset").filter(|_| spent);
+    let number = |name: &str| text(name)?.parse::<i64>().ok();
+    let spent = number("x-ratelimit-remaining") == Some(0);
+    // Seconds from now, which cannot be fewer than none, or a date.
+    let delay = number("retry-after")
+        .filter(|seconds| *seconds >= 0)
+        .map(|seconds| now.timestamp().saturating_add(seconds))
+        .or_else(|| {
+            let date = chrono::DateTime::parse_from_rfc2822(text("retry-after")?);
+            Some(date.ok()?.timestamp())
+        });
+    let reset = number("x-ratelimit-reset").filter(|_| spent);
     let body = answers::beginning_of(response).await;
 
     let over_quota = status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || (status == reqwest::StatusCode::FORBIDDEN
             && (spent || delay.is_some() || body.to_ascii_lowercase().contains("rate limit")));
     if !over_quota {
-        return source_api_refusal(platform, status, &body);
+        return Refusal {
+            error: source_api_refusal(platform, status, &body),
+            back: None,
+        };
     }
+    let back = delay
+        .max(reset)
+        .and_then(|at| chrono::DateTime::from_timestamp(at, 0));
     // A time the source names is repeated only when it can be a quota's.
-    let now = chrono::Utc::now();
-    let until = delay
-        .map(|seconds| now.timestamp().saturating_add(seconds))
-        .into_iter()
-        .chain(reset)
-        .max()
-        .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+    let until = back
         .filter(|at| *at > now && *at < now + chrono::Duration::days(1))
         // Shown to the minute, so rounded up to be true.
         .map(|at| at + chrono::Duration::minutes(1));
-    rate_limited(
-        anyhow::anyhow!("{platform} API error ({status}): {body}"),
-        until,
-    )
+    let detail = anyhow::anyhow!("{platform} API error ({status}): {body}");
+    Refusal {
+        error: rate_limited(detail, until),
+        back,
+    }
+}
+
+#[cfg(test)]
+mod refused_answer_tests {
+    use super::refused_answer;
+
+    /// A refused token is not a spent quota because of a number of seconds
+    /// nobody can wait.
+    #[tokio::test]
+    async fn a_refusal_that_names_fewer_seconds_than_none_is_not_waited_for() {
+        for (seconds, quota) in [("-10", false), ("0", true), ("10", true)] {
+            let response = http::Response::builder()
+                .status(403)
+                .header("Retry-After", seconds)
+                .body("Bad credentials")
+                .unwrap();
+            let refusal = refused_answer("the source", response.into()).await;
+            assert_eq!(refusal.back.is_some(), quota, "Retry-After: {seconds}");
+            let error = format!("{:#}", refusal.error);
+            assert_eq!(error.contains("import token"), !quota, "{error}");
+        }
+    }
 }
 
 /// A raw-socket HTTP server for the pagination tests of both clients.

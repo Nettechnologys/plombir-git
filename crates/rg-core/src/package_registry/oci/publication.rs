@@ -36,10 +36,9 @@ use super::storage::{FinalizedBlob, OciStorage};
 /// How long a publication lease stays valid before another request may take it
 /// over.
 ///
-/// The ceiling has to clear the longest legitimate hold — hashing a staged
-/// layer, publishing it, and one row insert — because taking the lease off a
-/// holder that is merely slow, rather than dead, is precisely the case where
-/// two requests both believe they own the same bytes.
+/// A publication renews it for as long as it goes on, so only the lease of a
+/// holder that is dead runs out. Taking it off one that is merely slow is
+/// precisely the case where two requests both believe they own the same bytes.
 ///
 /// The cost of erring high is that a request killed *while holding* the lease
 /// keeps its key locked for this long, and pushes of that one digest answer
@@ -142,18 +141,18 @@ pub async fn publish_blob(
 ) -> Result<FinalizedBlob> {
     let key = storage.blob_storage_key(owner, repo, digest)?;
     let lease = acquire_publication_lease(db, &key).await?;
-    let published = lease
-        .scope(publish_blob_under_lease(
-            db,
-            storage,
-            oci_repo_id,
-            owner,
-            repo,
-            digest,
-            source,
-            &lease,
-        ))
-        .await;
+    let work = publish_blob_under_lease(
+        db,
+        storage,
+        oci_repo_id,
+        owner,
+        repo,
+        digest,
+        source,
+        &lease,
+    );
+    let renew = || still_held(db, &lease);
+    let published = lease.hold.scope_renewed(renew, work).await;
     release_publication_lease(db, &lease).await;
     published
 }
@@ -222,7 +221,7 @@ async fn publish_blob_under_lease(
 
 /// Roll back bytes no row will ever point at.
 ///
-/// Three things have to hold before the delete is safe, and each of them is a
+/// Four things have to hold before the delete is safe, and each of them is a
 /// way this code could lose live data:
 ///
 /// * the bytes were published by *this* request, not adopted from an earlier
@@ -230,9 +229,11 @@ async fn publish_blob_under_lease(
 ///   back;
 /// * the lease was granted, not taken over — a taken-over lease means another
 ///   process may still be publishing under the same key;
+/// * nobody took the lease over since: they may have found these bytes and be
+///   about to record them (card_695cbb087758);
 /// * no `oci_blobs` row currently points at the digest.
 ///
-/// Anything short of all three leaves the bytes in place. An orphaned layer
+/// Anything short of all four leaves the bytes in place. An orphaned layer
 /// costs disk and stays collectable; deleting a layer a live row points at
 /// turns a failed push into somebody else's unpullable image, which is not
 /// recoverable at all. The caller still has to report the failure that got us
@@ -256,9 +257,24 @@ async fn discard_unrecorded_blob(
         );
         return;
     }
-    match rg_db::ops::oci_ops::find_blob(db, oci_repo_id, &blob.digest).await {
-        Ok(None) => {}
-        Ok(Some(_)) => {
+    // Renewed rather than looked at, so that it lasts until the bytes are gone.
+    let state = async {
+        let held = still_held(db, lease).await?;
+        let row = rg_db::ops::oci_ops::find_blob(db, oci_repo_id, &blob.digest).await?;
+        anyhow::Ok((held, row.is_some()))
+    };
+    match state.await {
+        Ok((true, false)) => {}
+        Ok((false, false)) => {
+            tracing::warn!(
+                digest = %blob.digest,
+                oci_repository_id = oci_repo_id,
+                storage_path = %blob.storage_path,
+                "kept the OCI blob after a failed row write: another push took the lease over, and may be about to rely on these bytes"
+            );
+            return;
+        }
+        Ok((_, true)) => {
             tracing::warn!(
                 digest = %blob.digest,
                 oci_repository_id = oci_repo_id,
@@ -272,7 +288,7 @@ async fn discard_unrecorded_blob(
                 digest = %blob.digest,
                 oci_repository_id = oci_repo_id,
                 storage_path = %blob.storage_path,
-                error = %error,
+                error = %format!("{error:#}"),
                 "orphaned OCI blob: the rollback could not read the blob row to check for a live push, so the layer stays in storage"
             );
             return;
@@ -363,15 +379,19 @@ pub async fn renew_publication_lease(
     db: &DatabaseConnection,
     lease: &PublicationLease,
 ) -> Result<()> {
-    let renewed = rg_db::ops::oci_ops::renew_publication_lease(db, &lease.key, &lease.token)
-        .await
-        .context("db: renew OCI publication lease")?;
     anyhow::ensure!(
-        renewed,
+        still_held(db, lease).await?,
         "the lease on {} ran out and was taken over",
         lease.key
     );
     Ok(())
+}
+
+/// Let the lease run its full time from now on again, unless somebody else has it.
+async fn still_held(db: &DatabaseConnection, lease: &PublicationLease) -> Result<bool> {
+    rg_db::ops::oci_ops::renew_publication_lease(db, &lease.key, &lease.token)
+        .await
+        .context("db: renew OCI publication lease")
 }
 
 /// Give the lease back. A release that finds nothing to release means the lease
@@ -482,6 +502,11 @@ mod tests {
             db: DatabaseConnection,
             digest: String,
         },
+        /// Stand in for a push that waited until the lease ran out and took it
+        /// over.
+        TakeOver {
+            db: DatabaseConnection,
+        },
     }
 
     impl PutHook {
@@ -504,6 +529,14 @@ mod tests {
                     .await
                     .expect("the stand-in finalizer records its row");
                     set_blob_rows(db, false).await;
+                }
+                PutHook::TakeOver { db } => {
+                    use rg_db::ops::oci_ops::{bid_for_publication_lease, PublicationLeaseBid};
+                    let run_out = chrono::Utc::now() + chrono::Duration::hours(1);
+                    let bid = bid_for_publication_lease(db, key.as_str(), "another", run_out)
+                        .await
+                        .unwrap();
+                    assert_eq!(bid, PublicationLeaseBid::TakenOver);
                 }
             }
         }
@@ -832,6 +865,99 @@ mod tests {
             payload,
             "the rollback deleted a layer a live row points at"
         );
+    }
+
+    /// A push slower than its lease finds out that somebody else has the key
+    /// before it takes anything back: the bytes it wrote are the ones the other
+    /// push found and is about to record (card_695cbb087758).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rollback_keeps_the_bytes_once_the_lease_is_another_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = pooled_db(dir.path()).await;
+        oci_repo(&db).await;
+        fail_blob_rows(&db).await;
+
+        let payload = b"published by one push and found by another";
+        let digest = digest_of(payload);
+        let storage = storage_with(
+            &dir.path().join("remote"),
+            PutHook::TakeOver { db: db.clone() },
+        );
+        let upload = staged_upload(&storage, payload).await;
+        publish_blob(
+            &db,
+            &storage,
+            OCI_REPO_ID,
+            OWNER,
+            REPO,
+            &digest,
+            BlobSource::Upload { uuid: &upload },
+        )
+        .await
+        .expect_err("the injected row failure must reach the caller");
+
+        assert_eq!(
+            leases_held(&db).await,
+            1,
+            "the lease of whoever has it now is not given back"
+        );
+        assert_eq!(
+            storage
+                .read_blob(OWNER, REPO, &digest)
+                .await
+                .expect("a push without a lease deleted the bytes the holder of it relies on"),
+            payload
+        );
+    }
+
+    /// A push to a slow store outlives the time its lease is given for, and
+    /// keeps it all the same (card_695cbb087758).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publication_that_goes_on_keeps_its_lease() {
+        use sea_orm::EntityTrait;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = pooled_db(dir.path()).await;
+        oci_repo(&db).await;
+
+        let payload = b"many gigabytes over a slow line";
+        let digest = digest_of(payload);
+        let gate = Gate::new();
+        let storage = storage_with(&dir.path().join("remote"), PutHook::Park(gate.clone()));
+        let upload = staged_upload(&storage, payload).await;
+        let publication = publish_blob(
+            &db,
+            &storage,
+            OCI_REPO_ID,
+            OWNER,
+            REPO,
+            &digest,
+            BlobSource::Upload { uuid: &upload },
+        );
+        let watcher = async {
+            assert!(gate.await_arrival().await, "the bytes are on their way");
+            db.execute_unprepared(
+                "UPDATE oci_publication_lease SET since = '2020-01-01T00:00:00Z'",
+            )
+            .await
+            .unwrap();
+            let renewed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+                while rg_db::entities::oci_publication_lease::Entity::find()
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .is_none_or(|lease| lease.since < hour_ago)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            gate.release();
+            renewed.expect("the lease of a push under way ran out");
+        };
+        let (published, ()) = tokio::join!(publication, watcher);
+        published.expect("the push");
     }
 
     /// The lone push whose row fails still cleans up after itself: nothing else

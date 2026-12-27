@@ -23,6 +23,8 @@ pub struct Model {
     pub failure_reason: Option<String>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
+    /// When the merge of a `running` entry began. In a `queued` one, when a merge
+    /// of it began that was cut short.
     pub started_at: Option<DateTimeUtc>,
     pub finished_at: Option<DateTimeUtc>,
     pub merge_group_sha: Option<String>,
@@ -31,6 +33,8 @@ pub struct Model {
     pub merge_group_pipeline_id: Option<i64>,
     /// When processing this entry first failed for a reason that may pass, if it
     /// has done nothing else since. Forgotten with a new head and a new attempt.
+    /// In a `running` one, when the merge before this one began, if it was cut
+    /// short.
     pub failing_since: Option<DateTimeUtc>,
 }
 

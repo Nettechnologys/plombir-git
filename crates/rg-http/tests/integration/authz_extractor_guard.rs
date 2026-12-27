@@ -311,6 +311,13 @@ const ORG_MEMBERSHIP_SIGNED_OFF: &[(&str, &str)] = &[];
 /// Only the function named may ask, not its neighbors.
 const ORG_MEMBERSHIP_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
     (
+        "rg-core/src/import/importer.rs",
+        "may_write",
+        "asks again whether the member an import writes for may still create repositories, which is \
+         what the route's gate let them in for; the import goes on long after the request, where \
+         no gate can reach",
+    ),
+    (
         "rg-core/src/notification/dispatch.rs",
         "prepare",
         "filters queued owner notices against the recipient's current membership and owner role; \
@@ -409,6 +416,12 @@ const WORKSPACE_SIGNED_OFF: &[(&str, &str)] = &[
 /// mutation boundary must therefore re-read current write access itself, which
 /// [`every_merge_asks_who_is_merging`] holds it to.
 const WORKSPACE_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
+    (
+        "rg-core/src/import/importer.rs",
+        "may_write",
+        "asks again whether the account an import writes for still may; the import goes on long after \
+         the request that a gate let in, and also starts from the command line",
+    ),
     (
         "rg-core/src/notification/dispatch.rs",
         "prepare",

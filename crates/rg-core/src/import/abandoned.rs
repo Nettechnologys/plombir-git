@@ -19,6 +19,7 @@ use anyhow::Result;
 use rg_db::ops::import_task_ops;
 use sea_orm::DatabaseConnection;
 
+use super::patience::before_the_wait;
 use crate::operation_lock::{self, OperationLock, Subject};
 
 /// How long an import has to be silent before anybody asks after it. It covers
@@ -54,8 +55,10 @@ pub async fn fail_abandoned(db: &DatabaseConnection, repo_root: &Path) -> Result
                 continue;
             }
         };
+        // One that waited for its source does not wait any more.
+        let stage = task.stage.as_deref().and_then(before_the_wait);
         // It may have ended between the listing and the lock.
-        match import_task_ops::fail_stuck(db, task.id, GRACE_SECONDS, INTERRUPTED).await {
+        match import_task_ops::fail_stuck(db, task.id, GRACE_SECONDS, INTERRUPTED, stage).await {
             Ok(true) => tracing::warn!(
                 import_task_id = task.id,
                 status = %task.status,
@@ -71,4 +74,20 @@ pub async fn fail_abandoned(db: &DatabaseConnection, repo_root: &Path) -> Result
         drop(lock);
     }
     Ok(())
+}
+
+/// What an import ends with that somebody else stopped.
+const STOPPED: &str =
+    "an administrator of the target repository or of this server stopped this import; what was \
+     imported before that stays";
+
+/// Declare the import `task_id` over, whose worker somebody other than its
+/// importer has cancelled. `false` if it had ended by itself. Its row stays, for
+/// the importer to see what became of it.
+pub async fn declare_stopped(db: &DatabaseConnection, task_id: i64) -> Result<bool> {
+    let Some(task) = import_task_ops::find_by_id(db, task_id).await? else {
+        return Ok(false);
+    };
+    let stage = task.stage.as_deref().and_then(before_the_wait);
+    import_task_ops::mark_stopped(db, task_id, STOPPED, stage).await
 }

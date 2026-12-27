@@ -1,6 +1,6 @@
 //! Repository-scoped FIFO merge queue.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,6 +13,7 @@ use rg_db::ops::{merge_queue_ops, pull_request_ops, repo_ops};
 
 use super::ci::PipelineCi;
 use super::service::{self, MergeStrategy};
+use crate::operation_lock::{self, Subject};
 
 #[derive(Debug, serde::Serialize)]
 pub struct MergeQueueProcessResult {
@@ -341,15 +342,18 @@ pub(super) async fn after_cancel(
 
 /// Put `entry` back whose merge did not take place and may be tried again.
 /// `false` if it does not wait any more: `pr` got a head meanwhile that nobody
-/// agreed to merge, or somebody else has settled the entry.
+/// agreed to merge, or somebody else has settled the entry. `cut_short` is that
+/// of [`merge_queue_ops::release`].
 async fn give_back(
     db: &DatabaseConnection,
     repo_root: &Path,
     repository: &repository::Model,
     pr: &pull_request::Model,
     entry: &merge_queue_entry::Model,
+    cut_short: bool,
 ) -> Result<bool> {
-    let canceled = match merge_queue_ops::release(db, entry.id, entry.attempt_number).await? {
+    let released = merge_queue_ops::release(db, entry.id, entry.attempt_number, cut_short);
+    let canceled = match released.await? {
         merge_queue_ops::Released::Queued => return Ok(true),
         merge_queue_ops::Released::NotHeld => return Ok(false),
         merge_queue_ops::Released::Canceled(canceled) => canceled,
@@ -937,9 +941,9 @@ async fn process_repository_into(
     result: &mut MergeQueueProcessResult,
 ) -> Result<()> {
     let namespace = service::repository_namespace(db, repository).await?;
-    // Each interrupted merge is looked at once in a pass. One that is still, or
-    // again, `merging` after that is somebody else's or the next pass's.
-    let mut settled = HashSet::new();
+    let mut tried = Tried::default();
+    // The entry looked at last, as it was then.
+    let mut before = None;
 
     // Entries that broke in this pass. Each is tried once in it.
     let mut broken = HashSet::new();
@@ -956,16 +960,23 @@ async fn process_repository_into(
             .one(db)
             .await?;
         let head_sha = pr.as_ref().and_then(|pr| pr.head_sha.clone());
+        // What should have moved it on wrote nothing, and would not do so now. A
+        // merge that lost the base branch may leave the rows as they were too.
+        let lost = tried.lost_the_base.get(&entry.id).copied();
+        let now = Some((entry.clone(), pr.clone(), lost));
+        if now == before {
+            tracing::warn!(
+                entry_id = entry.id,
+                pr_id = entry.pr_id,
+                repo_id = repository.id,
+                status = %entry.status,
+                "an entry of the merge queue stays as it was; the next pass comes back to it"
+            );
+            break;
+        }
+        before = now;
         let step = process_entry(
-            db,
-            repo_root,
-            repository,
-            &namespace,
-            &entry,
-            pr,
-            ci,
-            &mut settled,
-            result,
+            db, repo_root, repository, &namespace, &entry, pr, ci, &mut tried, result,
         )
         .await;
         match step {
@@ -1021,6 +1032,26 @@ const GIVE_UP_AFTER: Duration = Duration::hours(1);
 const GIVEN_UP_REASON: &str = "the server could not process this entry of the merge queue for an \
      hour; an operator has the details. Enqueue the pull request again to retry";
 
+const UNSAVED_MERGE_REASON: &str =
+    "the pull request was merged, but the server could not record that yet; it tries again";
+
+/// How often one pass makes a merge again that lost the base branch to somebody
+/// else. The other repositories wait for the pass.
+const LOST_BASE_RETRIES: u32 = 5;
+
+const BUSY_BASE_REASON: &str =
+    "the base branch keeps moving while the pull request is merged; the server tries again";
+
+/// What one pass has tried already.
+#[derive(Default)]
+struct Tried {
+    /// Each interrupted merge is looked at once in a pass. One that is still, or
+    /// again, `merging` after that is somebody else's or the next pass's.
+    settled: HashSet<i64>,
+    /// How often the merge of an entry lost the base branch.
+    lost_the_base: HashMap<i64, u32>,
+}
+
 /// What the pass does after an entry it has looked at.
 enum Step {
     /// The entry was settled or changed: look at the queue again.
@@ -1040,29 +1071,11 @@ async fn process_entry(
     entry: &merge_queue_entry::Model,
     pr: Option<pull_request::Model>,
     ci: &PipelineCi<'_>,
-    settled: &mut HashSet<i64>,
+    tried: &mut Tried,
     result: &mut MergeQueueProcessResult,
 ) -> Result<Step> {
     if entry.status == "running" {
-        let stale = entry
-            .started_at
-            .is_some_and(|started| started < Utc::now() - Duration::minutes(30));
-        if stale {
-            if finish_entry(
-                db,
-                repo_root,
-                entry,
-                "failed",
-                Some("merge-queue worker lease expired".into()),
-            )
-            .await?
-            {
-                result.failed.push(entry.pr_id);
-            }
-            return Ok(Step::Next);
-        }
-        result.waiting_reason = Some("merge-queue worker is already processing the head".into());
-        return Ok(Step::Stop);
+        return settle_running_entry(db, repo_root, repository, entry, ci, result).await;
     }
 
     let Some(pr) = pr else {
@@ -1086,7 +1099,7 @@ async fn process_entry(
         return Ok(Step::Next);
     }
     if pr.state == "merging" {
-        if !settled.insert(pr.id) {
+        if !tried.settled.insert(pr.id) {
             result.waiting_reason = Some("another merge of the pull request is under way".into());
             return Ok(Step::Stop);
         }
@@ -1099,11 +1112,7 @@ async fn process_entry(
             }
             service::QueuedMerge::Settled(moved) => result.merged_ref_updates.extend(moved),
             service::QueuedMerge::Unsaved => {
-                result.waiting_reason = Some(
-                    "the pull request was merged, but the server could not record that yet; \
-                         it tries again"
-                        .into(),
-                );
+                result.waiting_reason = Some(UNSAVED_MERGE_REASON.into());
                 return Ok(Step::Stop);
             }
             service::QueuedMerge::Unknown => {
@@ -1198,6 +1207,17 @@ async fn process_entry(
         MergeGroupState::Abandoned => return Ok(Step::Next),
     };
     let strategy = MergeStrategy::parse(&entry.strategy)?;
+    // Held from before the claim until the entry is settled or given back, so an
+    // entry that is `running` while nobody holds this has lost its server.
+    let lock = match operation_lock::take(repo_root, Subject::Merge(pr.id)).await {
+        Ok(lock) => lock,
+        // A merge by hand is under way, or the server cannot look at it yet.
+        Err(error) if operation_lock::is_busy(&error) => {
+            result.waiting_reason = crate::error::client_facing_message(&error);
+            return Ok(Step::Stop);
+        }
+        Err(error) => return Err(error),
+    };
     if !merge_queue_ops::claim(db, entry.id, entry.attempt_number).await? {
         result.waiting_reason = Some("merge-queue head was claimed concurrently".into());
         return Ok(Step::Stop);
@@ -1205,9 +1225,9 @@ async fn process_entry(
 
     // The queue worker is a background loop, not a request path: the merge
     // announcement goes to the process-global delivery tracker. The stored
-    // enqueuer is durable provenance, not a durable grant: `merge_pr`
+    // enqueuer is durable provenance, not a durable grant: `merge_queued_pr`
     // revalidates that actor's standing and current write permission.
-    match service::merge_pr(
+    match service::merge_queued_pr(
         &crate::db::Db::new(db.clone(), ci.write_pool.unwrap_or(db).clone()),
         repo_root,
         namespace,
@@ -1221,9 +1241,9 @@ async fn process_entry(
         // merge re-fetches the fork's current tip, so that window is a fetch
         // wide. Pinning the verified commit makes a moved head a `Conflict`
         // the next pass rebuilds the group on (card_758aa42d9d22).
-        Some(verified_head_sha.as_str()),
-        None,
+        &verified_head_sha,
         &ci.storage_limits,
+        &lock,
     )
     .await
     {
@@ -1246,7 +1266,13 @@ async fn process_entry(
         // Somebody else's change of the base branch came first. The group is
         // built again on the new tip.
         Err(error) if service::lost_the_base(&error) => {
-            if give_back(db, repo_root, repository, &pr, entry).await? {
+            if give_back(db, repo_root, repository, &pr, entry, false).await? {
+                let lost = tried.lost_the_base.entry(entry.id).or_insert(0);
+                *lost += 1;
+                if *lost > LOST_BASE_RETRIES {
+                    result.waiting_reason = Some(BUSY_BASE_REASON.into());
+                    return Ok(Step::Stop);
+                }
                 tracing::info!(
                     entry_id = entry.id,
                     pr_id = pr.id,
@@ -1255,9 +1281,9 @@ async fn process_entry(
                 );
             }
         }
-        // A merge by hand is under way, or the server cannot look at it yet.
-        Err(error) if crate::operation_lock::is_busy(&error) => {
-            if give_back(db, repo_root, repository, &pr, entry).await? {
+        // The repository is being moved or deleted.
+        Err(error) if operation_lock::is_busy(&error) => {
+            if give_back(db, repo_root, repository, &pr, entry, false).await? {
                 result.waiting_reason = crate::error::client_facing_message(&error);
                 return Ok(Step::Stop);
             }
@@ -1287,6 +1313,89 @@ async fn process_entry(
                 result.failed.push(pr.id);
             }
         }
+    }
+    Ok(Step::Next)
+}
+
+/// What the queue tells the author about an entry whose merge was cut short
+/// twice. The merge itself may be what the server stopped for.
+const CUT_SHORT_TWICE_REASON: &str = "the server stopped twice while it merged this pull request, \
+     so the merge queue does not try again; enqueue it again to retry";
+
+/// Bring an entry on that a pass has claimed: it is that pass's for as long as it
+/// holds the lock of the merge, however long it takes. If nobody holds that, the
+/// server of the pass is gone, and the pull request says how far it got. Where
+/// there are no file locks the pass has half an hour instead.
+async fn settle_running_entry(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repository: &repository::Model,
+    entry: &merge_queue_entry::Model,
+    ci: &PipelineCi<'_>,
+    result: &mut MergeQueueProcessResult,
+) -> Result<Step> {
+    let lock = match operation_lock::take(repo_root, Subject::Merge(entry.pr_id)).await {
+        Ok(lock) => lock,
+        Err(error) if operation_lock::is_busy(&error) => {
+            result.waiting_reason =
+                Some("merge-queue worker is already processing the head".into());
+            return Ok(Step::Stop);
+        }
+        Err(error) => return Err(error),
+    };
+    // It may have come to its end before the lock was free.
+    let entry = match merge_queue_ops::find_by_pr(db, entry.pr_id).await? {
+        Some(now) if now.status == "running" && now.attempt_number == entry.attempt_number => now,
+        _ => return Ok(Step::Next),
+    };
+    // Without a file the lock says nothing of another server.
+    let long_ago = Utc::now() - Duration::minutes(30);
+    if lock.file().is_none() && entry.started_at.is_none_or(|started| started >= long_ago) {
+        result.waiting_reason = Some("merge-queue worker is already processing the head".into());
+        return Ok(Step::Stop);
+    }
+    let pools = crate::db::Db::new(db.clone(), ci.write_pool.unwrap_or(db).clone());
+    let mut failure = None;
+    match service::settle_queued_merge_under(&pools, repo_root, entry.pr_id, &lock).await? {
+        service::QueuedMerge::Settled(moved) => result.merged_ref_updates.extend(moved),
+        // Nobody is at work: the lock is held here.
+        service::QueuedMerge::Unsaved | service::QueuedMerge::AtWork => {
+            result.waiting_reason = Some(UNSAVED_MERGE_REASON.into());
+            return Ok(Step::Stop);
+        }
+        service::QueuedMerge::Unknown => failure = Some(service::UNKNOWN_MERGE.to_string()),
+    }
+    let pr = pull_request::Entity::find_by_id(entry.pr_id)
+        .one(db)
+        .await?;
+    let Some(pr) = pr else {
+        let reason = Some("pull request not found".to_string());
+        if finish_entry(db, repo_root, &entry, "failed", reason).await? {
+            result.failed.push(entry.pr_id);
+        }
+        return Ok(Step::Next);
+    };
+    if pr.was_merged() {
+        if finish_entry(db, repo_root, &entry, "merged", None).await? {
+            result.merged.push(pr.id);
+        }
+        return Ok(Step::Next);
+    }
+    // Without the consent to merge it is canceled, whatever else became of it.
+    if entry.failing_since.is_some() && entry.failure_reason.is_none() {
+        failure.get_or_insert_with(|| CUT_SHORT_TWICE_REASON.to_string());
+    }
+    if let Some(reason) = failure {
+        if finish_entry(db, repo_root, &entry, "failed", Some(reason)).await? {
+            result.failed.push(pr.id);
+        }
+    } else if give_back(db, repo_root, repository, &pr, &entry, true).await? {
+        tracing::warn!(
+            entry_id = entry.id,
+            pr_id = pr.id,
+            repo_id = repository.id,
+            "the server that was merging a queued pull request is gone; the merge is made again"
+        );
     }
     Ok(Step::Next)
 }
@@ -2443,6 +2552,25 @@ async fn process_for_head_commit_into(
 /// caller — the log line is the only channel an operator has, and these tests
 /// hold every failure branch to producing one (card_75646d7b017b).
 #[cfg(test)]
+mod bounded {
+    use super::*;
+
+    /// A pass that must end: one that goes round in circles fails its test
+    /// instead of keeping a processor busy until somebody looks.
+    pub(super) async fn process_repository_with_ci(
+        db: &DatabaseConnection,
+        repo_root: &Path,
+        repository: &repository::Model,
+        ci: &PipelineCi<'_>,
+    ) -> MergeQueueRun<MergeQueueProcessResult> {
+        let pass = super::process_repository_with_ci(db, repo_root, repository, ci);
+        tokio::time::timeout(std::time::Duration::from_secs(30), pass)
+            .await
+            .expect("the pass goes round in circles")
+    }
+}
+
+#[cfg(test)]
 mod merge_group_ref_cleanup_tests {
     use super::*;
     use sea_orm::{ActiveModelTrait, ConnectionTrait, NotSet};
@@ -3006,6 +3134,7 @@ mod merge_group_ref_cleanup_tests {
 /// point can show they no longer do.
 #[cfg(test)]
 mod merge_group_config_refusal_tests {
+    use super::bounded::process_repository_with_ci;
     use super::merge_group_ref_cleanup_tests::{completed, fixture, git, Fixture};
     use super::*;
     use crate::ci::CiTrigger;
@@ -3476,6 +3605,7 @@ mod enqueue_state_refusal_tests {
 /// git's own account of either to the operator log (card_3b467917ce10, H-05).
 #[cfg(test)]
 mod merge_group_conflict_reason_tests {
+    use super::bounded::process_repository_with_ci;
     use super::merge_group_ref_cleanup_tests::{
         capture_warnings, completed, fixture, git, Fixture,
     };
@@ -3988,6 +4118,7 @@ mod merge_group_conflict_reason_tests {
 /// chain in the operator log (card_ff19d8130b49, H-05).
 #[cfg(test)]
 mod merge_failure_reason_tests {
+    use super::bounded::process_repository_with_ci;
     use super::merge_group_config_refusal_tests::{ci, make_mergeable, repo_path};
     use super::merge_group_ref_cleanup_tests::{capture_warnings, completed, fixture};
     use super::*;
@@ -4268,6 +4399,7 @@ mod merge_failure_reason_tests {
 /// anybody who can see the pull request (card_af2abe7904bd, H-05).
 #[cfg(test)]
 mod branch_protection_check_failure_tests {
+    use super::bounded::process_repository_with_ci;
     use super::merge_group_config_refusal_tests::{ci, make_mergeable};
     use super::merge_group_ref_cleanup_tests::{completed, fixture};
     use super::*;
@@ -4484,6 +4616,7 @@ mod branch_protection_check_failure_tests {
 /// either way, and no pipeline, webhook or watcher was ever told.
 #[cfg(test)]
 mod merged_ref_survives_entry_settlement_tests {
+    use super::bounded::process_repository_with_ci;
     use super::merge_group_config_refusal_tests::ci;
     use super::merge_group_ref_cleanup_tests::{fixture, git, Fixture};
     use super::*;
@@ -4726,6 +4859,7 @@ mod merged_ref_survives_entry_settlement_tests {
 /// (card_bf23c7da81e9).
 #[cfg(test)]
 mod unsaved_merge_tests {
+    use super::bounded::process_repository_with_ci;
     use super::merge_group_config_refusal_tests::ci;
     use super::merge_group_ref_cleanup_tests::{fixture, git, Fixture};
     use super::merged_ref_survives_entry_settlement_tests::{
@@ -4769,7 +4903,7 @@ mod unsaved_merge_tests {
         assert_eq!(state(fixture, pr.id).await, "merging");
     }
 
-    async fn state(fixture: &Fixture, pr_id: i64) -> String {
+    pub(super) async fn state(fixture: &Fixture, pr_id: i64) -> String {
         pull_request::Entity::find_by_id(pr_id)
             .one(&fixture.db)
             .await
@@ -4788,19 +4922,58 @@ mod unsaved_merge_tests {
             .expect("count the events")
     }
 
-    /// One pass, which has to come to an end by itself.
-    async fn pass(fixture: &Fixture) -> MergeQueueProcessResult {
-        let run = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            process_repository_with_ci(
-                &fixture.db,
-                &fixture.repo_root,
-                &fixture.repository,
-                &ci(&NoCiConfig),
-            ),
+    /// Another pull request into `main`, whose tip is `base`, behind the first.
+    pub(super) async fn queue_a_second(fixture: &Fixture, base: &str) -> pull_request::Model {
+        let commit = git()
+            .run_with_env(
+                &["commit-tree", "main^{tree}", "-p", base, "-m", "second"],
+                Some(&repo_path(fixture)),
+                &[
+                    ("GIT_AUTHOR_NAME", "Queue"),
+                    ("GIT_AUTHOR_EMAIL", "queue@example.invalid"),
+                    ("GIT_COMMITTER_NAME", "Queue"),
+                    ("GIT_COMMITTER_EMAIL", "queue@example.invalid"),
+                ],
+            )
+            .expect("commit-tree");
+        commit.ensure_success().expect("commit-tree");
+        let head = commit.stdout_str().trim().to_string();
+        git()
+            .run(
+                &["update-ref", "refs/heads/second", &head],
+                Some(&repo_path(fixture)),
+            )
+            .expect("publish the second branch")
+            .ensure_success()
+            .expect("publish the second branch");
+        let mut second: pull_request::ActiveModel = fixture.pr.clone().into();
+        second.id = NotSet;
+        second.number = Set(2);
+        second.head_branch = Set("second".into());
+        second.head_sha = Set(Some(head));
+        let second = second.insert(&fixture.db).await.expect("open a second one");
+        merge_queue_ops::enqueue(
+            &fixture.db,
+            fixture.repository.id,
+            second.id,
+            fixture.owner.id,
+            "merge",
         )
         .await
-        .expect("the pass goes round in circles");
+        .expect("enqueue")
+        .expect("the pull request is there");
+        second
+    }
+
+    /// One pass, which has to come to an end by itself.
+    pub(super) async fn pass(fixture: &Fixture) -> MergeQueueProcessResult {
+        let run = process_repository_with_ci(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.repository,
+            &ci(&NoCiConfig),
+        )
+        .await;
         if let Some(error) = run.error {
             panic!("the pass failed: {error:#}");
         }
@@ -4856,44 +5029,7 @@ mod unsaved_merge_tests {
     async fn what_the_pass_merged_before_it_is_handed_back() {
         let fixture = fixture("queue-unsaved-after-merged").await;
         let base = make_mergeable(&fixture).await;
-        let commit = git()
-            .run_with_env(
-                &["commit-tree", "main^{tree}", "-p", &base, "-m", "second"],
-                Some(&repo_path(&fixture)),
-                &[
-                    ("GIT_AUTHOR_NAME", "Queue"),
-                    ("GIT_AUTHOR_EMAIL", "queue@example.invalid"),
-                    ("GIT_COMMITTER_NAME", "Queue"),
-                    ("GIT_COMMITTER_EMAIL", "queue@example.invalid"),
-                ],
-            )
-            .expect("commit-tree");
-        commit.ensure_success().expect("commit-tree");
-        let head = commit.stdout_str().trim().to_string();
-        git()
-            .run(
-                &["update-ref", "refs/heads/second", &head],
-                Some(&repo_path(&fixture)),
-            )
-            .expect("publish the second branch")
-            .ensure_success()
-            .expect("publish the second branch");
-        let mut second: pull_request::ActiveModel = fixture.pr.clone().into();
-        second.id = NotSet;
-        second.number = Set(2);
-        second.head_branch = Set("second".into());
-        second.head_sha = Set(Some(head));
-        let second = second.insert(&fixture.db).await.expect("open a second one");
-        merge_queue_ops::enqueue(
-            &fixture.db,
-            fixture.repository.id,
-            second.id,
-            fixture.owner.id,
-            "merge",
-        )
-        .await
-        .expect("enqueue")
-        .expect("the pull request is there");
+        let second = queue_a_second(&fixture, &base).await;
         merge_unsaved(&fixture, &second).await;
         let before = rev_parse(&fixture, "refs/heads/main");
 
@@ -4922,6 +5058,7 @@ mod unsaved_merge_tests {
 /// (card_64dd8532326d).
 #[cfg(test)]
 mod merge_group_unreadable_repository_tests {
+    use super::bounded::process_repository_with_ci;
     use super::merge_group_config_refusal_tests::ci;
     use super::merge_group_ref_cleanup_tests::fixture;
     use super::merged_ref_survives_entry_settlement_tests::{make_mergeable, rev_parse};
@@ -5023,6 +5160,7 @@ mod merge_group_unreadable_repository_tests {
 /// (card_1a416b30dc15).
 #[cfg(test)]
 mod merge_group_strategy_fidelity_tests {
+    use super::bounded::process_repository_with_ci;
     use super::merge_group_ref_cleanup_tests::{fixture, git, Fixture};
     use super::*;
     use crate::ci::CiTrigger;
@@ -5436,6 +5574,7 @@ mod merge_group_strategy_fidelity_tests {
 /// re-fetched the fork's current tip (card_758aa42d9d22).
 #[cfg(test)]
 mod merge_group_head_pinning_tests {
+    use super::bounded::process_repository_with_ci;
     use super::merge_group_config_refusal_tests::ci;
     use super::merge_group_ref_cleanup_tests::{fixture, git, Fixture};
     use super::merged_ref_survives_entry_settlement_tests::{
@@ -5707,6 +5846,7 @@ mod merge_group_head_pinning_tests {
 /// only execution of the pipeline itself is replaced with a pending fixture.
 #[cfg(test)]
 mod fork_merge_group_approval_tests {
+    use super::bounded::process_repository_with_ci;
     use super::merge_group_config_refusal_tests::ci;
     use super::merge_group_ref_cleanup_tests::{fixture, git, Fixture};
     use super::merged_ref_survives_entry_settlement_tests::{make_mergeable, rev_parse};
@@ -6348,6 +6488,7 @@ mod fork_merge_group_approval_tests {
 /// used to stand at the head of it until a person took it out.
 #[cfg(test)]
 mod stuck_entry_tests {
+    use super::bounded::process_repository_with_ci;
     use super::fork_merge_group_approval_tests::PendingCi;
     use super::merge_group_config_refusal_tests::ci;
     use super::merge_group_ref_cleanup_tests::{fixture, git, Fixture};
@@ -6408,17 +6549,13 @@ mod stuck_entry_tests {
     }
 
     async fn pass(fixture: &Fixture) -> MergeQueueRun<MergeQueueProcessResult> {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            process_repository_with_ci(
-                &fixture.db,
-                &fixture.repo_root,
-                &fixture.repository,
-                &ci(&NoCiConfig),
-            ),
+        process_repository_with_ci(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.repository,
+            &ci(&NoCiConfig),
         )
         .await
-        .expect("the pass goes round in circles")
     }
 
     async fn execute(fixture: &Fixture, sql: &str) {
@@ -6993,6 +7130,7 @@ mod stuck_entry_tests {
 #[cfg(test)]
 mod consent_of_a_running_entry_tests {
     use super::super::{fork_source, HeadConsent, UnconsentedHeadMove};
+    use super::bounded::process_repository_with_ci;
     use super::merge_group_config_refusal_tests::ci;
     use super::merge_group_ref_cleanup_tests::{fixture, Fixture};
     use super::merged_ref_survives_entry_settlement_tests::{make_mergeable, NoCiConfig};
@@ -7030,7 +7168,7 @@ mod consent_of_a_running_entry_tests {
         assert_eq!(moved.open_prs.len(), 1);
         assert_eq!(entry(&fixture).await.status, "running");
 
-        merge_queue_ops::release(&fixture.db, taken.id, taken.attempt_number)
+        merge_queue_ops::release(&fixture.db, taken.id, taken.attempt_number, false)
             .await
             .expect("release");
         entry(&fixture).await.status
@@ -7053,26 +7191,22 @@ mod consent_of_a_running_entry_tests {
         );
     }
 
-    /// The pass that finds the merge taken by somebody else gives its entry back.
+    /// A pass whose merge does not take place gives its entry back, unless the
+    /// consent went meanwhile.
     #[tokio::test]
     async fn a_pass_tells_that_the_entry_it_gives_back_is_canceled() {
         let fixture = fixture("queue-told").await;
         make_mergeable(&fixture).await;
-        // The withdrawal comes right after the claim.
+        // The withdrawal comes right after the claim, and the server that made it
+        // is gone before the merge.
         fixture
             .db
             .execute_unprepared(
-                "CREATE TRIGGER withdraw AFTER UPDATE OF status ON merge_queue_entries \
-                 WHEN NEW.status = 'running' BEGIN \
-                 UPDATE merge_queue_entries SET failure_reason = '{\"reason\":\"agent_push\"}' \
-                 WHERE id = NEW.id; END",
+                "UPDATE merge_queue_entries SET status = 'running', \
+                 failure_reason = '{\"reason\":\"agent_push\"}'",
             )
             .await
-            .expect("create the trigger");
-        let subject = crate::operation_lock::Subject::Merge(fixture.pr.id);
-        let _merging = crate::operation_lock::take(&fixture.repo_root, subject)
-            .await
-            .expect("merge by hand");
+            .expect("take the entry");
 
         let run = process_repository_with_ci(
             &fixture.db,
@@ -7096,5 +7230,292 @@ mod consent_of_a_running_entry_tests {
             format!("{:?}", canceled[0]).contains("agent_push"),
             "{canceled:?}"
         );
+    }
+}
+
+/// card_2078a701b329: a server that dies while it merges leaves its entry
+/// `running`. Whether a merge is under way is what its file lock says: the kernel
+/// takes that from a dead server at once, and leaves it to a slow one for as long
+/// as it works.
+#[cfg(test)]
+mod cut_short_merge_tests {
+    use super::bounded::process_repository_with_ci;
+    use super::merge_group_config_refusal_tests::ci;
+    use super::merge_group_ref_cleanup_tests::{fixture, Fixture};
+    use super::merged_ref_survives_entry_settlement_tests::{
+        make_mergeable, rev_parse, NoCiConfig,
+    };
+    use super::unsaved_merge_tests::{pass, queue_a_second, state};
+    use super::*;
+    use sea_orm::ConnectionTrait;
+
+    /// What is left of a server that died after it had claimed the entry.
+    async fn die_after_the_claim(fixture: &Fixture) {
+        let entry = entry(fixture).await;
+        let claimed = merge_queue_ops::claim(&fixture.db, entry.id, entry.attempt_number).await;
+        assert!(claimed.expect("claim"), "{entry:?}");
+    }
+
+    async fn entry(fixture: &Fixture) -> merge_queue_entry::Model {
+        merge_queue_ops::find_by_pr(&fixture.db, fixture.pr.id)
+            .await
+            .expect("read the entry")
+            .expect("the entry stays")
+    }
+
+    async fn merge(fixture: &Fixture) {
+        service::merge_pr(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.owner.username,
+            &fixture.repository.name,
+            fixture.pr.number,
+            fixture.owner.id,
+            MergeStrategy::Merge,
+            None,
+            None,
+            &Default::default(),
+        )
+        .await
+        .expect("merge");
+    }
+
+    async fn queue_events(fixture: &Fixture) -> Vec<String> {
+        rg_db::ops::pr_event_ops::list_by_pr(&fixture.db, fixture.pr.id)
+            .await
+            .expect("read the timeline")
+            .into_iter()
+            .map(|event| event.event_type)
+            .filter(|event| event.starts_with("merge_queue_"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_entry_whose_merge_took_place_is_merged_and_the_next_one_goes_on() {
+        let fixture = fixture("queue-died-merged").await;
+        let base = make_mergeable(&fixture).await;
+        let second = queue_a_second(&fixture, &base).await;
+        die_after_the_claim(&fixture).await;
+        merge(&fixture).await;
+
+        let done = pass(&fixture).await;
+        assert_eq!(done.merged, vec![fixture.pr.id, second.id], "{done:?}");
+        assert_eq!(entry(&fixture).await.status, "merged");
+        assert_eq!(queue_events(&fixture).await, ["merge_queue_merged"]);
+        assert_eq!(state(&fixture, second.id).await, "merged");
+    }
+
+    /// The branch moved, and the server died before it wrote that down.
+    #[tokio::test]
+    async fn an_entry_whose_merge_nobody_wrote_down_is_settled_with_its_hooks() {
+        let fixture = fixture("queue-died-unsaved").await;
+        let base = make_mergeable(&fixture).await;
+        die_after_the_claim(&fixture).await;
+        fixture
+            .db
+            .execute_unprepared(
+                "CREATE TRIGGER merged_row_fault BEFORE UPDATE ON pull_requests \
+                 WHEN new.state = 'merged' \
+                 BEGIN SELECT RAISE(ABORT, 'the row cannot be written'); END;",
+            )
+            .await
+            .expect("install the row fault");
+        merge(&fixture).await;
+        assert_eq!(state(&fixture, fixture.pr.id).await, "merging");
+
+        let done = pass(&fixture).await;
+        assert!(done.waiting_reason.is_some(), "{done:?}");
+        assert_eq!(entry(&fixture).await.status, "running", "{done:?}");
+
+        fixture
+            .db
+            .execute_unprepared("DROP TRIGGER merged_row_fault;")
+            .await
+            .expect("lift the row fault");
+        let done = pass(&fixture).await;
+        assert_eq!(done.merged, vec![fixture.pr.id], "{done:?}");
+        let [moved] = done.merged_ref_updates.as_slice() else {
+            panic!("one move is owed to the hooks: {done:?}");
+        };
+        assert_eq!(moved.update.old_sha, base);
+        assert_eq!(moved.update.new_sha, rev_parse(&fixture, "refs/heads/main"));
+        assert_eq!(queue_events(&fixture).await, ["merge_queue_merged"]);
+    }
+
+    #[tokio::test]
+    async fn a_merge_that_did_not_take_place_is_made_again() {
+        let fixture = fixture("queue-died-open").await;
+        make_mergeable(&fixture).await;
+        die_after_the_claim(&fixture).await;
+
+        let done = pass(&fixture).await;
+        assert_eq!(done.merged, vec![fixture.pr.id], "{done:?}");
+        assert_eq!(state(&fixture, fixture.pr.id).await, "merged");
+        assert_eq!(queue_events(&fixture).await, ["merge_queue_merged"]);
+    }
+
+    /// The merge itself may be what the server dies of. So it is not begun a third
+    /// time, and what was built for the entry goes with it.
+    #[tokio::test]
+    async fn an_entry_a_server_died_of_twice_fails_and_says_why() {
+        let fixture = fixture("queue-died-twice").await;
+        make_mergeable(&fixture).await;
+        die_after_the_claim(&fixture).await;
+
+        // Its group is built again, and the server dies of that merge as well.
+        let run = process_repository_with_ci(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.repository,
+            &ci(&super::fork_merge_group_approval_tests::PendingCi),
+        )
+        .await;
+        assert!(run.error.is_none(), "{:?}", run.error);
+        let again = entry(&fixture).await;
+        assert_eq!(again.status, "queued", "{:?}", run.done);
+        let pipeline = again
+            .merge_group_pipeline_id
+            .expect("its group has a pipeline");
+        die_after_the_claim(&fixture).await;
+
+        let done = pass(&fixture).await;
+        assert_eq!(done.failed, vec![fixture.pr.id], "{done:?}");
+        assert_eq!(state(&fixture, fixture.pr.id).await, "open");
+        let failed = entry(&fixture).await;
+        assert_eq!(failed.status, "failed");
+        let reason = failed.failure_reason.unwrap_or_default();
+        assert!(reason.contains("stopped twice"), "{reason:?}");
+        let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&fixture.db, pipeline)
+            .await
+            .unwrap()
+            .expect("the pipeline stays");
+        assert_eq!(pipeline.status, "canceled");
+        assert_eq!(queue_events(&fixture).await, ["merge_queue_failed"]);
+    }
+
+    /// The pass ends, whatever it wanted to write, and the next one that can
+    /// write goes on from there.
+    #[tokio::test]
+    async fn an_entry_that_takes_no_write_is_left_to_the_next_pass() {
+        for (name, status) in [
+            ("merged", "merged"),
+            ("open", "merged"),
+            ("twice", "failed"),
+            ("closed", "failed"),
+        ] {
+            let fixture = fixture(&format!("queue-no-write-{name}")).await;
+            make_mergeable(&fixture).await;
+            if name != "closed" {
+                die_after_the_claim(&fixture).await;
+            }
+            let execute = async |sql: &str| fixture.db.execute_unprepared(sql).await.expect(sql);
+            match name {
+                "merged" => merge(&fixture).await,
+                "twice" => {
+                    execute("UPDATE merge_queue_entries SET failing_since = started_at").await;
+                }
+                "closed" => {
+                    execute("UPDATE pull_requests SET state = 'closed'").await;
+                }
+                _ => {}
+            }
+            execute(
+                "CREATE TRIGGER no_write BEFORE UPDATE ON merge_queue_entries \
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .await;
+            let before = entry(&fixture).await;
+
+            let done = pass(&fixture).await;
+            assert!(done.merged.is_empty(), "{name}: {done:?}");
+            assert!(done.failed.is_empty(), "{name}: {done:?}");
+            assert_eq!(entry(&fixture).await, before, "{name}");
+
+            execute("DROP TRIGGER no_write").await;
+            pass(&fixture).await;
+            assert_eq!(entry(&fixture).await.status, status, "{name}");
+        }
+    }
+
+    /// Where there are no file locks nobody can tell whether another server is at
+    /// work, so its merge gets half an hour (review W16Q-R1).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_file_locks_a_merge_under_way_has_half_an_hour() {
+        let fixture = fixture("queue-no-locks").await;
+        make_mergeable(&fixture).await;
+        die_after_the_claim(&fixture).await;
+        crate::operation_lock::faults::refuse(&fixture.repo_root, libc::EOPNOTSUPP);
+        let begun = async |minutes: i64| {
+            let begun = Utc::now() - Duration::minutes(minutes);
+            merge_queue_entry::Entity::update_many()
+                .col_expr(
+                    merge_queue_entry::Column::StartedAt,
+                    sea_orm::sea_query::Expr::value(begun),
+                )
+                .exec(&fixture.db)
+                .await
+                .unwrap();
+        };
+        begun(29).await;
+        let before = entry(&fixture).await;
+        let done = pass(&fixture).await;
+        assert!(done.waiting_reason.is_some(), "{done:?}");
+        assert_eq!(entry(&fixture).await, before, "{done:?}");
+        assert_eq!(state(&fixture, fixture.pr.id).await, "open");
+
+        begun(31).await;
+        let done = pass(&fixture).await;
+        crate::operation_lock::faults::clear(&fixture.repo_root);
+        assert_eq!(done.merged, vec![fixture.pr.id], "{done:?}");
+    }
+
+    /// Another server merges, however long it takes. Its lock is on the open file,
+    /// so one taken here stands for it.
+    #[tokio::test]
+    async fn a_merge_under_way_is_left_alone_for_as_long_as_it_takes() {
+        let fixture = fixture("queue-slow-merge").await;
+        make_mergeable(&fixture).await;
+        die_after_the_claim(&fixture).await;
+        fixture
+            .db
+            .execute_unprepared(
+                "UPDATE merge_queue_entries SET started_at = '2024-01-01T00:00:00+00:00'",
+            )
+            .await
+            .unwrap();
+        let before = entry(&fixture).await;
+        let subject = crate::operation_lock::Subject::Merge(fixture.pr.id);
+        let merging = crate::operation_lock::take(&fixture.repo_root, subject)
+            .await
+            .expect("the other server merges");
+
+        let done = pass(&fixture).await;
+        assert!(done.waiting_reason.is_some(), "{done:?}");
+        assert!(done.failed.is_empty() && done.merged.is_empty(), "{done:?}");
+        assert_eq!(entry(&fixture).await, before);
+        drop(merging);
+
+        // A merge by hand keeps the queue from taking an entry at all.
+        let queued = fixture.db.execute_unprepared(
+            "UPDATE merge_queue_entries SET status = 'queued', started_at = NULL",
+        );
+        queued.await.unwrap();
+        let before = entry(&fixture).await;
+        let merging = crate::operation_lock::take(&fixture.repo_root, subject)
+            .await
+            .expect("merge by hand");
+        let run = process_repository_with_ci(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.repository,
+            &ci(&NoCiConfig),
+        )
+        .await;
+        assert!(run.error.is_none(), "{:?}", run.error);
+        assert!(run.done.waiting_reason.is_some(), "{:?}", run.done);
+        assert_eq!(entry(&fixture).await.started_at, before.started_at);
+        assert_eq!(entry(&fixture).await.status, "queued");
+        drop(merging);
     }
 }

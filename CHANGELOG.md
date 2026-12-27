@@ -406,6 +406,12 @@ This project records user-facing changes here. The format follows
   the pipelines page names the others.
 - Status checks of a pull request go by the pipeline of its own branch before
   those of other refs at the same commit.
+- An import waits for a source that refuses requests for a while, LFS objects
+  included: up to about an hour at a time and twelve hours altogether. Its stage
+  says until when. Importing again into the same repository also brings the LFS
+  objects that are still missing.
+- Saving or deleting a file and applying a suggestion in the web interface start
+  two git processes fewer.
 
 ### Fixed
 
@@ -780,6 +786,15 @@ This project records user-facing changes here. The format follows
 - The merge queue no longer waits for an approval in a merge group that has
   already failed: the entry fails and the next pull request is taken. A waiting
   job of such a group can no longer be approved or started and answers `409`.
+- When the server stops in the middle of a queued merge, the next pass of the
+  merge queue finishes or repeats the merge instead of failing the entry after
+  half an hour. A merge that another server is making is left alone. A merge that
+  lost its base branch is repeated at most five times in one pass.
+- Time in which the server could not reach its database no longer counts as the
+  silence of a runner, so running jobs outlive the outage.
+- An LFS object or an image layer that takes longer than fifteen minutes to store
+  keeps its lease, and an upload that failed after losing it no longer deletes
+  bytes that another upload relies on.
 
 ## [0.4.6] - 2026-12-25
 

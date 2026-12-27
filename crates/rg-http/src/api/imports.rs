@@ -15,7 +15,7 @@ use serde::Deserialize;
 use utoipa::ToSchema;
 
 use crate::api::auth::AuthUser;
-use crate::api::repo_access::{NamespaceWrite, TargetNamespace, TargetOwner};
+use crate::api::repo_access::{administers, NamespaceWrite, TargetNamespace, TargetOwner};
 use crate::error::AppError;
 use crate::AppState;
 use rg_core::import::service::NewTargetVisibility;
@@ -273,7 +273,9 @@ pub async fn list_imports(
 
 /// DELETE /api/v1/imports/{id}
 ///
-/// Cancel and delete an import task.
+/// Cancel and delete an import task of your own. An import under way can also be
+/// canceled by whoever administers the repository it writes to, or this server;
+/// its task then stays, as failed, for the account that started it.
 #[utoipa::path(
     delete,
     path = "/imports/{id}",
@@ -282,7 +284,7 @@ pub async fn list_imports(
         ("id" = i64, Path, description = "Import task ID"),
     ),
     responses(
-        (status = 204, description = "Deleted"),
+        (status = 204, description = "Canceled, and deleted if it was your own"),
         (status = 409, description = "Import is still running on another worker", body = serde_json::Value),
         (status = 404, description = "Not found", body = serde_json::Value),
     ),
@@ -292,7 +294,7 @@ pub async fn delete_import(
     AuthUser(user_id): AuthUser,
     Path(id): Path<i64>,
 ) -> impl IntoResponse {
-    if let Err(e) = import_task_of_user(&state, user_id, id).await {
+    if let Err(e) = import_task_to_cancel(&state, user_id, id).await {
         return e.into_response();
     }
     // The row is the worker's progress channel, so it must outlive the future
@@ -308,7 +310,7 @@ pub async fn delete_import(
         // it would recreate the original bug across process boundaries. Read
         // after the cancellation attempt to distinguish that case from a
         // worker which just completed and unregistered itself.
-        let task = match import_task_of_user(&state, user_id, id).await {
+        let task = match import_task_to_cancel(&state, user_id, id).await {
             Ok(task) => task,
             Err(e) => return e.into_response(),
         };
@@ -318,6 +320,17 @@ pub async fn delete_import(
             )
             .into_response();
         }
+    }
+    // Somebody else's import is only stopped: its record is for its importer.
+    match import_task_of_user(&state, user_id, id).await {
+        Ok(_) => {}
+        Err(AppError::NotFound(_)) => {
+            return match rg_core::import::abandoned::declare_stopped(&state.db, id).await {
+                Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                Err(e) => AppError::from(e).into_response(),
+            };
+        }
+        Err(e) => return e.into_response(),
     }
     // That lookup and this `DELETE` are two statements, so a concurrent delete
     // can land in between; the 204 therefore comes from `rows_affected` rather
@@ -351,5 +364,51 @@ async fn import_task_of_user(
         Ok(Some(task)) if task.user_id == user_id => Ok(task),
         Ok(_) => Err(AppError::not_found("import task not found")),
         Err(e) => Err(AppError::from(e)),
+    }
+}
+
+/// The import task `task_id`, if `user_id` may cancel it: their own, or one
+/// that is under way in a repository they administer, or on a server they do.
+///
+/// An import has its repository to itself, for hours if its source makes it
+/// wait, and whoever wants to move or delete the repository is told its id. To
+/// everybody else, and once it is over, it is as absent as in
+/// [`import_task_of_user`].
+async fn import_task_to_cancel(
+    state: &AppState,
+    user_id: i64,
+    task_id: i64,
+) -> Result<rg_db::entities::import_task::Model, AppError> {
+    let not_theirs = match import_task_of_user(state, user_id, task_id).await {
+        Err(AppError::NotFound(message)) => AppError::NotFound(message),
+        found => return found,
+    };
+    let task = rg_db::ops::import_task_ops::find_by_id(&state.db, task_id)
+        .await?
+        .filter(|task| {
+            rg_db::ops::import_task_ops::RUNNING_STATUSES.contains(&task.status.as_str())
+        });
+    let Some(task) = task else {
+        return Err(not_theirs);
+    };
+    let account = rg_db::ops::user_ops::find_by_id(&state.db, user_id).await?;
+    if account.is_some_and(|account| account.is_admin) {
+        return Ok(task);
+    }
+    // One that has not come to its repository yet names it only by its address.
+    let repo = match task.repo_id {
+        Some(repo_id) => rg_db::ops::repo_ops::find_by_id(&state.db, repo_id).await?,
+        None => {
+            rg_core::repo::service::find_repo_by_owner_name(
+                &state.db,
+                &task.target_owner,
+                &task.target_name,
+            )
+            .await?
+        }
+    };
+    match repo {
+        Some(repo) if administers(state, &repo, user_id).await? => Ok(task),
+        _ => Err(not_theirs),
     }
 }

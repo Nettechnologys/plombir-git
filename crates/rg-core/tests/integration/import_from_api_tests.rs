@@ -2,7 +2,7 @@
 //! API calls and serves the source's Git repository as plain files, which `git
 //! clone` reads over HTTP as well (card_60559aae16ba, card_e0da85bcaa76).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -36,9 +36,13 @@ struct Source {
     origin: String,
     directory: tempfile::TempDir,
     answers: Arc<Mutex<HashMap<String, Answer>>>,
+    /// What a path is answered first, one answer a time.
+    refusals: Refusals,
     asked: Arc<Mutex<Vec<String>>>,
     disables: Arc<Mutex<Option<Disables>>>,
 }
+
+type Refusals = Arc<Mutex<HashMap<String, VecDeque<Answer>>>>;
 
 /// An account that is disabled while the source answers for `path`: what the
 /// import reads there, it reads for nobody.
@@ -72,11 +76,12 @@ impl Source {
             origin,
             directory,
             answers: Arc::default(),
+            refusals: Arc::default(),
             asked: Arc::default(),
             disables: Arc::default(),
         };
         let (answers, asked) = (source.answers.clone(), source.asked.clone());
-        let disables = source.disables.clone();
+        let (refusals, disables) = (source.refusals.clone(), source.disables.clone());
         let files = source.directory.path().to_path_buf();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -84,6 +89,7 @@ impl Source {
                     stream,
                     files.clone(),
                     answers.clone(),
+                    refusals.clone(),
                     asked.clone(),
                     disables.clone(),
                 ));
@@ -151,6 +157,33 @@ impl Source {
         self.answer(path, ("200 OK", String::new(), body.to_string()));
     }
 
+    /// Refuse the next request for `path` for being one too many, with
+    /// `headers`.
+    fn refuse_once(&self, path: &str, status: &'static str, headers: &str) {
+        let body = r#"{"message":"You have exceeded a secondary rate limit"}"#.to_string();
+        self.refusals
+            .lock()
+            .unwrap()
+            .entry(path.to_string())
+            .or_default()
+            .push_back((status, headers.to_string(), body));
+    }
+
+    /// Give `content` as an LFS object, and answer the pointer to it.
+    fn serve_lfs(&self, content: &str) -> String {
+        use sha2::Digest as _;
+        let (oid, size) = (hex::encode(sha2::Sha256::digest(content)), content.len());
+        std::fs::write(self.directory.path().join("texture"), content).unwrap();
+        self.list(
+            LFS_BATCH,
+            serde_json::json!({"transfer": "basic", "objects": [{
+                "oid": oid, "size": size,
+                "actions": {"download": {"href": format!("{}/texture", self.origin)}}
+            }]}),
+        );
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n")
+    }
+
     /// The paths asked for since the last call.
     fn take_asked(&self) -> Vec<String> {
         std::mem::take(&mut *self.asked.lock().unwrap())
@@ -163,6 +196,7 @@ async fn answer_one(
     mut stream: tokio::net::TcpStream,
     files: PathBuf,
     answers: Arc<Mutex<HashMap<String, Answer>>>,
+    refusals: Refusals,
     asked: Arc<Mutex<Vec<String>>>,
     disables: Arc<Mutex<Option<Disables>>>,
 ) {
@@ -185,7 +219,12 @@ async fn answer_one(
             .expect("disable the importer");
     }
 
-    let set = answers.lock().unwrap().get(&path).cloned();
+    let refusal = refusals
+        .lock()
+        .unwrap()
+        .get_mut(&path)
+        .and_then(VecDeque::pop_front);
+    let set = refusal.or_else(|| answers.lock().unwrap().get(&path).cloned());
     let (status, headers, body) = match set {
         Some((status, headers, body)) => (status, headers, body.into_bytes()),
         None if path.starts_with("/api/") => ("200 OK", String::new(), b"[]".to_vec()),
@@ -261,6 +300,17 @@ impl Target {
         source: &Source,
         platform: &str,
     ) -> anyhow::Result<ImportStats> {
+        self.import_for("importer", repo_id, source, platform).await
+    }
+
+    /// [`Self::import_into`] a repository of `owner`.
+    async fn import_for(
+        &self,
+        owner: &str,
+        repo_id: Option<i64>,
+        source: &Source,
+        platform: &str,
+    ) -> anyhow::Result<ImportStats> {
         let now = chrono::Utc::now();
         let task = rg_db::ops::import_task_ops::create(
             &self.db,
@@ -270,7 +320,7 @@ impl Target {
                 repo_id: Set(repo_id),
                 platform: Set(platform.to_string()),
                 source_url: Set(format!("{}/team/widgets", source.origin)),
-                target_owner: Set("importer".to_string()),
+                target_owner: Set(owner.to_string()),
                 target_name: Set("widgets".to_string()),
                 status: Set("pending".to_string()),
                 progress: Set(0),
@@ -294,6 +344,7 @@ impl Target {
         run_import(
             &self.db,
             &task,
+            self.importer.into(),
             &self.repo_root(),
             None,
             Default::default(),
@@ -307,11 +358,34 @@ impl Target {
     /// Ask for everything `source` has, as the import page does, and wait for
     /// the worker to finish.
     async fn ask_for(&self, source: &Source, platform: &str) -> import_task::Model {
+        let task = self.start(&Default::default(), source, platform).await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let task = rg_db::ops::import_task_ops::find_by_id(&self.db, task.id)
+                    .await
+                    .unwrap()
+                    .expect("the import task");
+                if matches!(task.status.as_str(), "completed" | "failed") {
+                    return task;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the import finishes")
+    }
+
+    /// Ask for everything `source` has and leave it to a worker of `workers`.
+    async fn start(
+        &self,
+        workers: &rg_core::import::service::ImportWorkerRegistry,
+        source: &Source,
+        platform: &str,
+    ) -> import_task::Model {
         let origin = std::slice::from_ref(&source.origin);
-        let workers = Default::default();
-        let task = start_import(
+        start_import(
             &self.db,
-            &workers,
+            workers,
             self.importer,
             platform.to_string(),
             format!("{}/team/widgets", source.origin),
@@ -332,21 +406,7 @@ impl Target {
             Default::default(),
         )
         .await
-        .expect("the import is accepted");
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            loop {
-                let task = rg_db::ops::import_task_ops::find_by_id(&self.db, task.id)
-                    .await
-                    .unwrap()
-                    .expect("the import task");
-                if matches!(task.status.as_str(), "completed" | "failed") {
-                    return task;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("the import finishes")
+        .expect("the import is accepted")
     }
 
     async fn pull_request(&self, number: i64) -> pull_request::Model {
@@ -382,6 +442,7 @@ impl Target {
 }
 
 const GITHUB: &str = "/api/v3/repos/team/widgets";
+const LFS_BATCH: &str = "/team/widgets.git/info/lfs/objects/batch";
 const GITEA: &str = "/api/v1/repos/team/widgets";
 const GITLAB: &str = "/api/v4/projects/team%2Fwidgets";
 
@@ -1348,6 +1409,348 @@ async fn a_release_with_a_title_too_long_is_not_lost() {
         assert_eq!(release.title, format!("{}…", "t".repeat(254)));
         assert_eq!(release.body, Some(notes), "{tag}");
     }
+}
+
+/// A source that refuses for a second — a page, a single object, a release's
+/// file — is asked again after it, and the import brings everything
+/// (card_88c9369d31bd).
+#[tokio::test]
+async fn a_short_limit_of_the_source_is_waited_out() {
+    for (platform, api, object) in [
+        ("github", GITHUB, GITHUB.to_string()),
+        ("gitea", GITEA, GITEA.to_string()),
+        ("gitlab", GITLAB, GITLAB.to_string()),
+    ] {
+        let source = Source::start().await;
+        let file = format!("{api}/releases/assets/5");
+        let issues = if platform == "gitlab" {
+            source.list(
+                &format!("{api}/issues"),
+                serde_json::json!([{
+                    "id": 101, "iid": 1, "title": "issue 1", "description": "text",
+                    "state": "opened", "labels": [], "milestone": null, "author": null,
+                    "assignees": [], "created_at": "2024-01-01T00:00:00Z",
+                    "updated_at": "2024-01-01T00:00:00Z", "closed_at": null,
+                    "user_notes_count": 0
+                }]),
+            );
+            format!("{api}/issues")
+        } else {
+            source.list(
+                &format!("{api}/issues"),
+                serde_json::json!([an_issue(1, 0)]),
+            );
+            source.list(
+                &format!("{api}/releases"),
+                serde_json::json!([{
+                    "id": 1, "tag_name": "v1", "name": "First", "body": null, "prerelease": false,
+                    "draft": false, "created_at": "2024-01-07T00:00:00Z",
+                    "published_at": "2024-01-07T00:00:00Z", "assets": [{
+                        "id": 5, "name": "tool.bin", "content_type": "application/octet-stream",
+                        "size": 4, "download_count": 0,
+                        "browser_download_url": format!("{}{file}", source.origin),
+                        "created_at": "2024-01-07T00:00:00Z"
+                    }]
+                }]),
+            );
+            source.answer(&file, ("200 OK", String::new(), "tool".to_string()));
+            source.refuse_once(&file, "429 Too Many Requests", "Retry-After: 1\r\n");
+            format!("{api}/issues")
+        };
+        source.refuse_once(&object, "429 Too Many Requests", "Retry-After: 1\r\n");
+        let reset = chrono::Utc::now().timestamp() + 1;
+        source.refuse_once(
+            &issues,
+            "403 Forbidden",
+            &format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n"),
+        );
+
+        let target = Target::new().await;
+        let stats = target
+            .import(&source, platform)
+            .await
+            .unwrap_or_else(|error| panic!("{platform}: {error:#}"));
+        assert_eq!(stats.issues_imported, 1, "{platform}: {stats:?}");
+        assert!(
+            stats.release_assets_failed.is_empty(),
+            "{platform}: {stats:?}"
+        );
+        let files = usize::from(platform != "gitlab");
+        assert_eq!(
+            release_asset::Entity::find()
+                .all(&target.db)
+                .await
+                .unwrap()
+                .len(),
+            files,
+            "{platform}"
+        );
+    }
+}
+
+/// An import that waits for its source says so and until when, is not taken for
+/// an abandoned one, and ends at once when it is cancelled or its server stops
+/// (card_88c9369d31bd).
+#[tokio::test]
+async fn an_import_that_waits_for_its_source_says_so_and_can_be_stopped() {
+    const SOON: std::time::Duration = std::time::Duration::from_secs(20);
+    for stopped_with_the_server in [false, true] {
+        let source = Source::start().await;
+        let issues = format!("{GITHUB}/issues");
+        source.refuse_once(&issues, "429 Too Many Requests", "Retry-After: 900\r\n");
+        let target = Target::new().await;
+        let workers = rg_core::import::service::ImportWorkerRegistry::default();
+        let before = chrono::Utc::now();
+        let task = target.start(&workers, &source, "github").await;
+        let find = || async {
+            rg_db::ops::import_task_ops::find_by_id(&target.db, task.id)
+                .await
+                .unwrap()
+                .expect("the import task")
+        };
+        let waiting = tokio::time::timeout(SOON, async {
+            loop {
+                let task = find().await;
+                assert_ne!(task.status, "failed", "{task:?}");
+                if task
+                    .stage
+                    .as_deref()
+                    .is_some_and(|stage| stage.contains("limit"))
+                {
+                    return task;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the import says that it waits");
+        let stage = waiting.stage.clone().unwrap();
+        let until = [15, 16, 17].map(|minutes| {
+            (before + chrono::Duration::minutes(minutes))
+                .format("%Y-%m-%d %H:%M UTC")
+                .to_string()
+        });
+        assert!(until.iter().any(|at| stage.contains(at)), "{stage:?}");
+
+        rg_core::import::abandoned::fail_abandoned(&target.db, &target.repo_root())
+            .await
+            .expect("the pass over the abandoned imports");
+        assert_eq!(find().await.status, waiting.status, "it is at work");
+
+        if stopped_with_the_server {
+            tokio::time::timeout(SOON, workers.stop())
+                .await
+                .expect("the server does not wait for the source");
+            // The next server ends it, and then it does not wait any more.
+            target
+                .db
+                .execute_unprepared("UPDATE import_tasks SET updated_at = '2024-01-01 00:00:00'")
+                .await
+                .unwrap();
+            rg_core::import::abandoned::fail_abandoned(&target.db, &target.repo_root())
+                .await
+                .expect("the pass over the abandoned imports");
+            let ended = find().await;
+            assert_eq!(ended.status, "failed");
+            let stage = ended.stage.unwrap_or_default();
+            assert!(!stage.contains("limit"), "{stage:?}");
+        } else {
+            let cancelled = tokio::time::timeout(SOON, workers.cancel_and_wait(task.id))
+                .await
+                .expect("a cancellation does not wait for the source");
+            assert!(cancelled.expect("it is cancelled"));
+        }
+        let asked = source.take_asked();
+        assert_eq!(asked.iter().filter(|path| **path == issues).count(), 1);
+    }
+}
+
+/// A source that says when it answers again is not asked for a file before that
+/// (card_88c9369d31bd).
+#[tokio::test]
+async fn a_file_is_not_asked_for_again_before_the_time_the_source_names() {
+    for (headers, asked) in [("Retry-After: 7200\r\n", 1), ("", 2)] {
+        let source = Source::start().await;
+        let file = format!("{GITHUB}/releases/assets/5");
+        source.list(
+            &format!("{GITHUB}/releases"),
+            serde_json::json!([{
+                "id": 1, "tag_name": "v1", "name": "First", "body": null, "prerelease": false,
+                "draft": false, "created_at": "2024-01-07T00:00:00Z",
+                "published_at": "2024-01-07T00:00:00Z", "assets": [{
+                    "id": 5, "name": "tool.bin", "content_type": "application/octet-stream",
+                    "size": 4, "download_count": 0,
+                    "browser_download_url": format!("{}{file}", source.origin),
+                    "created_at": "2024-01-07T00:00:00Z"
+                }]
+            }]),
+        );
+        source.answer(&file, ("200 OK", String::new(), "tool".to_string()));
+        source.refuse_once(&file, "429 Too Many Requests", headers);
+        let target = Target::new().await;
+        let stats = target.import(&source, "github").await.expect("the import");
+        let requests = source.take_asked();
+        assert_eq!(
+            requests.iter().filter(|path| **path == file).count(),
+            asked,
+            "{headers:?}: {stats:?}"
+        );
+        assert_eq!(stats.release_assets_imported, asked - 1, "{headers:?}");
+    }
+}
+
+/// A source that refuses LFS requests for a while is waited for as it is on
+/// every other request: the list of a batch and the object itself. What it names
+/// too long a time for is asked for once and named as missing
+/// (card_5f2b3cbff5f9).
+#[tokio::test]
+async fn an_import_waits_for_its_source_on_lfs_objects_too() {
+    for refused in [LFS_BATCH, "/texture"] {
+        for (status, wait, brought) in [
+            ("429 Too Many Requests", "Retry-After: 1\r\n", 1),
+            ("403 Forbidden", "Retry-After: 1\r\n", 1),
+            ("429 Too Many Requests", "Retry-After: 7200\r\n", 0),
+        ] {
+            let source = Source::start().await;
+            let pointer = source.serve_lfs("a texture");
+            source.commit("texture.bin", &pointer, "refs/heads/main");
+            source.refuse_once(refused, status, wait);
+            // The quick tries of a transfer do not outlast a limit.
+            for _ in 0..2 * brought {
+                source.refuse_once(refused, status, wait);
+            }
+            let target = Target::new().await;
+            let shown = async {
+                loop {
+                    let task = rg_db::ops::import_task_ops::find_by_id(&target.db, 1).await;
+                    let stage = task
+                        .unwrap()
+                        .and_then(|task| task.stage)
+                        .unwrap_or_default();
+                    if stage.contains("LFS") && stage.contains("request limit until") {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            };
+            let (mut waited, import) = (false, target.import(&source, "github"));
+            tokio::pin!(import, shown);
+            let stats = loop {
+                tokio::select! {
+                    stats = &mut import => break stats.expect("the import"),
+                    () = &mut shown, if !waited => waited = true,
+                }
+            };
+
+            let case = format!("{refused} {status} {wait:?}: {stats:?}");
+            assert_eq!(stats.lfs_objects_imported, brought, "{case}");
+            assert_eq!(stats.lfs_objects_failed.len(), 1 - brought, "{case}");
+            assert_eq!(waited, brought == 1, "{case}");
+            let asked = source.take_asked();
+            let asked = asked.iter().filter(|path| **path == refused).count();
+            assert_eq!(asked, if brought == 1 { 4 } else { 1 }, "{case}");
+        }
+    }
+}
+
+/// The right to create a repository admits an import into one it creates. One
+/// that somebody else created under the name since the import was asked for is
+/// theirs (card_88c9369d31bd, review W16I-N4).
+#[tokio::test]
+async fn the_right_to_create_a_repository_opens_none_that_is_there() {
+    let source = Source::start().await;
+    let target = Target::new().await;
+    let boss =
+        rg_db::ops::user_ops::create_user(&target.db, "boss", "boss@example.invalid", "", "Boss")
+            .await
+            .expect("the owner of the organization");
+    let crew = rg_db::ops::org_ops::create_org(&target.db, "crew", None, None, boss.id, "public")
+        .await
+        .expect("the organization");
+    rg_db::ops::org_ops::add_org_member(&target.db, crew.id, target.importer, "member")
+        .await
+        .expect("its member");
+    rg_db::ops::org_ops::update_org(&target.db, crew.id, None, None, None, Some(true))
+        .await
+        .expect("members may create repositories");
+    let made = rg_core::repo::service::create_repo(
+        &target.db,
+        boss.id,
+        "widgets",
+        None,
+        true,
+        &target.repo_root(),
+        Some(crew.id),
+    )
+    .await
+    .expect("a repository the member may not write to");
+
+    let refused = target
+        .import_for("crew", None, &source, "git")
+        .await
+        .expect_err("the member may not write to it");
+    assert!(refused.to_string().contains("write"), "{refused:#}");
+    let bare = target.repo_root().join("crew/widgets.git");
+    assert_eq!(git(&bare, &["for-each-ref"]), "", "it was filled");
+    assert_eq!(source.take_asked(), [""; 0], "the source was asked");
+
+    rg_db::ops::repo_ops::delete_by_id(&target.db, made.id)
+        .await
+        .expect("the name is free again");
+    std::fs::remove_dir_all(&bare).unwrap();
+    target
+        .import_for("crew", None, &source, "git")
+        .await
+        .expect("a repository of its own");
+    assert_ne!(git(&bare, &["for-each-ref"]), "");
+}
+
+/// LFS objects the source did not give are asked for again by the next import of
+/// it, which finds the repository cloned. A repository that came from somewhere
+/// else does not tell a source what it lacks (card_5f2b3cbff5f9).
+#[tokio::test]
+async fn the_next_import_brings_the_lfs_objects_that_are_missing() {
+    let source = Source::start().await;
+    let pointer = source.serve_lfs("a texture");
+    source.commit("texture.bin", &pointer, "refs/heads/main");
+    source.refuse_once(LFS_BATCH, "403 Forbidden", "");
+    let target = Target::new().await;
+    let first = target.import(&source, "github").await.expect("the clone");
+    assert_eq!(first.lfs_objects_failed.len(), 1, "{first:?}");
+
+    let other = Source::start().await;
+    other.serve_lfs("a texture");
+    target.import(&other, "github").await.expect("another one");
+    let asked = other.take_asked();
+    assert!(!asked.iter().any(|path| path == LFS_BATCH), "{asked:?}");
+
+    let second = target.import(&source, "github").await.expect("the rest");
+    assert!(!second.repo_cloned, "{second:?}");
+    assert_eq!(second.lfs_objects_imported, 1, "{second:?}");
+    assert!(second.lfs_objects_failed.is_empty(), "{second:?}");
+
+    source.take_asked();
+    let third = target.import(&source, "github").await.expect("nothing new");
+    assert_eq!(third.lfs_objects_imported, 0, "{third:?}");
+    let asked = source.take_asked();
+    assert!(!asked.iter().any(|path| path == LFS_BATCH), "{asked:?}");
+}
+
+/// A limit that ends too late to wait for ends the import with the time, as it
+/// did before anything was waited for (card_88c9369d31bd).
+#[tokio::test]
+async fn a_long_limit_of_the_source_ends_the_import_with_its_time() {
+    let source = Source::start().await;
+    source.refuse_once(
+        &format!("{GITHUB}/issues"),
+        "429 Too Many Requests",
+        "Retry-After: 7200\r\n",
+    );
+    let target = Target::new().await;
+    let task = target.ask_for(&source, "github").await;
+    assert_eq!(task.status, "failed", "{task:?}");
+    let error = task.error.unwrap_or_default();
+    assert!(error.contains("start it again after 2"), "{error:?}");
 }
 
 /// Two imports into one repository take turns, so the second one finds what the

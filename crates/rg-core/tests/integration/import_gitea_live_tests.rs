@@ -80,6 +80,7 @@ async fn a_gitea_repository_imports_with_its_history() {
     let stats = rg_core::import::service::run_import(
         &db,
         &task,
+        task.user_id.into(),
         &repo_root,
         Some(&token),
         Default::default(),

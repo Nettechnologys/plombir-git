@@ -5741,18 +5741,17 @@ pub async fn merge_pr(
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     storage_limits: &crate::storage_quota::StorageLimits,
 ) -> Result<MergeResult> {
-    let pools = db.owned();
-    let db = pools.read();
-    let pr = get_pr(db, owner, repo_name, number).await?;
+    let db = db.owned();
+    let pr = get_pr(db.read(), owner, repo_name, number).await?;
 
-    refuse_who_may_not_merge(db, owner, repo_name, actor_id).await?;
+    refuse_who_may_not_merge(db.read(), owner, repo_name, actor_id).await?;
 
     // Held from before the claim until the row is settled, by the thread that
     // moves the branch too: a merge is somebody else's to look after only when
     // nobody holds this.
     let lock = operation_lock::take(repo_root, Subject::Merge(pr.id)).await?;
     lock.scope(merge_under_lock(
-        &pools,
+        &db,
         repo_root,
         owner,
         repo_name,
@@ -5763,6 +5762,38 @@ pub async fn merge_pr(
         delivery_tracker,
         storage_limits,
         &lock,
+    ))
+    .await
+}
+
+/// [`merge_pr`] for the merge queue, which holds `lock`, the one of this merge,
+/// for as long as it has the entry.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn merge_queued_pr(
+    db: &crate::db::Db,
+    repo_root: &std::path::Path,
+    owner: &str,
+    repo_name: &str,
+    number: i64,
+    actor_id: i64,
+    strategy: MergeStrategy,
+    expected_head_sha: &str,
+    storage_limits: &crate::storage_quota::StorageLimits,
+    lock: &OperationLock,
+) -> Result<MergeResult> {
+    refuse_who_may_not_merge(db.read(), owner, repo_name, actor_id).await?;
+    lock.scope(merge_under_lock(
+        db,
+        repo_root,
+        owner,
+        repo_name,
+        number,
+        actor_id,
+        strategy,
+        Some(expected_head_sha),
+        None,
+        storage_limits,
+        lock,
     ))
     .await
 }
@@ -6194,8 +6225,18 @@ pub(super) async fn settle_queued_merge(
         Err(error) if operation_lock::is_busy(&error) => return Ok(QueuedMerge::AtWork),
         Err(error) => return Err(error),
     };
+    settle_queued_merge_under(pools, repo_root, pr_id, &lock).await
+}
+
+/// [`settle_queued_merge`] for the holder of `lock`, the one of its merge.
+pub(super) async fn settle_queued_merge_under(
+    pools: &crate::db::Db,
+    repo_root: &std::path::Path,
+    pr_id: i64,
+    lock: &OperationLock,
+) -> Result<QueuedMerge> {
     let settled = lock
-        .scope(settle_under_lock(pools, repo_root, pr_id, None, &lock))
+        .scope(settle_under_lock(pools, repo_root, pr_id, None, lock))
         .await?;
     Ok(match settled {
         Some(Interrupted::Merged(merged)) => QueuedMerge::Settled(merged.base_ref_update),

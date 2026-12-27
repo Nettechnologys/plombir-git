@@ -121,11 +121,13 @@ async fn age_job(db: &DatabaseConnection, job_id: i64) {
 }
 
 async fn stuck_ids(db: &DatabaseConnection) -> Vec<i64> {
-    rg_db::ops::pipeline_ops::find_stuck_jobs(db, 600)
+    let long_ago = chrono::Utc::now().naive_utc() - chrono::Duration::minutes(10);
+    rg_db::ops::pipeline_ops::last_words_of_jobs(db)
         .await
-        .expect("find stuck jobs")
+        .expect("read the last words about the jobs")
         .into_iter()
-        .map(|job| job.id)
+        .filter(|(_, (_, heard))| *heard < long_ago)
+        .map(|(job, _)| job)
         .collect()
 }
 

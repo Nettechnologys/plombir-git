@@ -12,7 +12,10 @@ use axum::http::StatusCode;
 use rg_db::entities::runner_job_stop;
 use sea_orm::{ConnectionTrait, EntityTrait};
 
+use rg_http::hearing::Hearing;
+
 use super::runner_lost_job_tests::{seed, Seeded};
+
 use crate::common::spawn_test_app_with_db;
 
 /// The pipelines of `jobs` are of one group, in this order.
@@ -156,14 +159,14 @@ async fn a_hold_that_is_over_leaves_no_row() {
             .len()
     };
 
-    rg_http::sweep_stuck_jobs(&state).await;
+    rg_http::sweep_stuck_jobs(&state, &Hearing::default()).await;
     assert_eq!(holds().await, 1, "a hold that is not over was forgotten");
     assert!(waits_for(&db, &next).await.is_some());
 
     db.execute_unprepared("UPDATE runner_job_stops SET held_until = '2026-01-01T00:00:00+00:00'")
         .await
         .unwrap();
-    rg_http::sweep_stuck_jobs(&state).await;
+    rg_http::sweep_stuck_jobs(&state, &Hearing::default()).await;
     assert_eq!(holds().await, 0, "a hold that is over was kept");
 }
 

@@ -19,6 +19,7 @@ use reqwest::header::HeaderMap;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
+use super::patience::Patience;
 use crate::clone_budget::CloneBudget;
 
 const MIB: u64 = 1024 * 1024;
@@ -57,6 +58,9 @@ pub(super) struct Answers {
     /// ends up on the same disk.
     budget: CloneBudget,
     read: AtomicU64,
+    /// How long a source that refuses for a while is waited for; without it,
+    /// not at all.
+    patience: Option<Patience>,
 }
 
 impl Answers {
@@ -66,23 +70,57 @@ impl Answers {
             limits: Limits::default(),
             budget,
             read: AtomicU64::new(0),
+            patience: None,
         }
     }
 
-    /// The JSON of `response`, and how many bytes it was. One that is not a
-    /// success is an error ([`super::refused_answer`]).
+    pub(super) fn wait_with(&mut self, patience: Patience) {
+        self.patience = Some(patience);
+    }
+
+    pub(super) fn patience(&self) -> Option<&Patience> {
+        self.patience.as_ref()
+    }
+
+    /// What `url` answers: its headers, its JSON and how many bytes that was.
+    /// An answer that is not a success is an error ([`super::refused_answer`]),
+    /// unless the source only refuses for a while: then it is asked again.
+    pub(super) async fn get<T: DeserializeOwned>(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+    ) -> Result<(HeaderMap, T, u64)> {
+        let mut refused = 0;
+        loop {
+            let response = http
+                .get(url)
+                .send()
+                .await
+                .with_context(|| format!("ask {}", self.platform))?;
+            if response.status().is_success() {
+                let headers = response.headers().clone();
+                let (value, bytes) = self.read(response).await?;
+                return Ok((headers, value, bytes));
+            }
+            let refusal = super::refused_answer(self.platform, response).await;
+            let waited = match &self.patience {
+                Some(patience) => patience.wait_out(refusal.back, refused).await?,
+                None => false,
+            };
+            if !waited {
+                return Err(refusal.error);
+            }
+            refused += 1;
+        }
+    }
+
+    /// The JSON of `response`, and how many bytes it was.
     ///
     /// The error of an answer that cannot be read says where and why, and
     /// leaves out the value it stopped at: that is the text of somebody's issue
     /// as often as not, and the error goes to the server's log.
-    pub(super) async fn read<T: DeserializeOwned>(
-        &self,
-        response: reqwest::Response,
-    ) -> Result<(T, u64)> {
+    async fn read<T: DeserializeOwned>(&self, response: reqwest::Response) -> Result<(T, u64)> {
         let platform = self.platform;
-        if !response.status().is_success() {
-            return Err(super::refused_answer(platform, response).await);
-        }
         let body = self.body(response).await?;
         let value = serde_json::from_slice(&body).map_err(|error| {
             let error = error.to_string();
@@ -217,9 +255,7 @@ impl<'a, T: DeserializeOwned> Pages<'a, T> {
                 answers.limits.list_pages
             )));
         }
-        let response = self.api.http().get(&url).send().await?;
-        let headers = response.headers().clone();
-        let (page, bytes): (Vec<T>, u64) = answers.read(response).await?;
+        let (headers, page, bytes): (_, Vec<T>, _) = answers.get(self.api.http(), &url).await?;
         self.items += page.len();
         self.bytes = self.bytes.saturating_add(bytes);
         if self.at_most.is_none() {

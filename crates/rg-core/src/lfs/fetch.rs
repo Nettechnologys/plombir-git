@@ -54,6 +54,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::blob_storage::BlobStorage;
+use crate::import::patience::Patience;
 use crate::lfs::pointer::PointerInHistory;
 use crate::lfs::service::{LfsRepository, LFS_OBJECT_MAX_BYTES};
 use crate::net::HttpOrigin;
@@ -148,6 +149,9 @@ pub struct LfsFetcher<'a> {
     /// mirror's or the import's clone budget. Unlimited unless the caller
     /// hands one over ([`Self::with_pass_allowance`]).
     pass_allowance: crate::clone_budget::PassAllowance,
+    /// What waits for a source that refuses requests for a while. Without it
+    /// such a refusal is the reason an object did not arrive.
+    patience: Option<&'a Patience>,
 }
 
 /// The batch endpoint the git-lfs client derives from `remote_url`.
@@ -204,7 +208,15 @@ impl<'a> LfsFetcher<'a> {
             batch: LfsBatchClient::new("the source", remote_url, credentials, guard)?,
             limits,
             pass_allowance: crate::clone_budget::PassAllowance::unlimited(),
+            patience: None,
         })
+    }
+
+    /// Wait for a source that refuses requests for a while, as `patience` has it
+    /// (card_5f2b3cbff5f9). A mirror does not: its next pass asks again.
+    pub(crate) fn waiting(mut self, patience: &'a Patience) -> Self {
+        self.patience = Some(patience);
+        self
     }
 
     /// Pay for every object out of `allowance`: an object it has no room for
@@ -238,21 +250,38 @@ impl<'a> LfsFetcher<'a> {
         }
 
         for chunk in wanted.chunks(BATCH_SIZE) {
-            let answer = match self.batch.request("download", chunk).await {
+            self.fetch_batch(chunk, &mut outcome).await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Fetch what one batch request may ask for.
+    async fn fetch_batch(
+        &mut self,
+        mut left: &[&PointerInHistory],
+        outcome: &mut LfsFetchOutcome,
+    ) -> Result<()> {
+        // How often in a row the source refused the download of the first one.
+        let mut refused = 0;
+        'batch: while !left.is_empty() {
+            let batch = self.batch.request("download", left, self.patience);
+            let answer = match batch.await? {
                 Ok(answer) => answer,
                 Err(reason) => {
-                    outcome
-                        .failed
-                        .extend(chunk.iter().map(|entry| failure(entry, reason.clone())));
-                    continue;
+                    let lost = left.iter().map(|entry| failure(entry, reason.clone()));
+                    outcome.failed.extend(lost);
+                    return Ok(());
                 }
             };
-            for entry in chunk {
-                match self
-                    .fetch_one(entry, answer.get(&entry.pointer.oid))
-                    .await?
-                {
-                    Ok(()) => outcome.fetched += 1,
+            while let Some((entry, later)) = left.split_first() {
+                let answer = answer.get(&entry.pointer.oid);
+                match self.fetch_one(entry, answer, refused).await? {
+                    Ok(Fetched::Stored) => outcome.fetched += 1,
+                    // The addresses of the answer may have run out meanwhile.
+                    Ok(Fetched::Waited) => {
+                        refused += 1;
+                        continue 'batch;
+                    }
                     Err(reason) => {
                         tracing::warn!(
                             oid = %entry.pointer.oid,
@@ -264,18 +293,22 @@ impl<'a> LfsFetcher<'a> {
                         outcome.failed.push(failure(entry, reason));
                     }
                 }
+                refused = 0;
+                left = later;
             }
         }
-        Ok(outcome)
+        Ok(())
     }
 
-    /// Download and publish one object. The outer `Err` is this server's; the
-    /// inner one is the object's reason for not arriving.
+    /// Download and publish one object, whose download the source has refused
+    /// `refused` times in a row for being one too many. The outer `Err` is this
+    /// server's; the inner one is the object's reason for not arriving.
     async fn fetch_one(
         &mut self,
         entry: &PointerInHistory,
         answer: Option<&BatchObject>,
-    ) -> Result<std::result::Result<(), String>> {
+        refused: u32,
+    ) -> Result<std::result::Result<Fetched, String>> {
         let Some(answer) = answer else {
             return Ok(Err(
                 "the source's batch answer did not mention this object".to_string()
@@ -330,27 +363,36 @@ impl<'a> LfsFetcher<'a> {
             Ok(request) => request,
             Err(reason) => return Ok(Err(reason)),
         };
-        let response =
-            match send_with_retry(|| request.build(reqwest::Method::GET, self.batch.credentials()))
-                .await
-            {
-                Ok(response) => response,
-                Err(error) => {
-                    tracing::warn!(
-                        oid = %entry.pointer.oid,
-                        error = %format!("{error:#}"),
-                        "an LFS download from the source could not be started"
-                    );
-                    return Ok(Err(
-                        "the source's download address could not be reached".to_string()
-                    ));
+        // Another host the source sends the download to has limits of its own.
+        let patience = self.patience.filter(|_| request.same_origin);
+        let waited_for = |response: &reqwest::Response| {
+            patience.is_some() && crate::import::names_its_time(response)
+        };
+        let sent = send_with_retry_unless(waited_for, || {
+            request.build(reqwest::Method::GET, self.batch.credentials())
+        });
+        let response = match sent.await {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(
+                    oid = %entry.pointer.oid,
+                    error = %format!("{error:#}"),
+                    "an LFS download from the source could not be started"
+                );
+                return Ok(Err(
+                    "the source's download address could not be reached".to_string()
+                ));
+            }
+        };
+        let status = response.status();
+        if status != reqwest::StatusCode::OK {
+            if let Some(patience) = patience {
+                let refusal = crate::import::refused_answer("the source", response).await;
+                if patience.wait_out(refusal.back, refused).await? {
+                    return Ok(Ok(Fetched::Waited));
                 }
-            };
-        if response.status() != reqwest::StatusCode::OK {
-            return Ok(Err(format!(
-                "the source answered {} to the download",
-                response.status()
-            )));
+            }
+            return Ok(Err(format!("the source answered {status} to the download")));
         }
         if response
             .content_length()
@@ -394,7 +436,7 @@ impl<'a> LfsFetcher<'a> {
             )
         })?;
         self.pass_allowance.charge(entry.pointer.size);
-        Ok(Ok(()))
+        Ok(Ok(Fetched::Stored))
     }
 
     fn spool_path(&self, oid: &str) -> std::path::PathBuf {
@@ -408,6 +450,13 @@ impl<'a> LfsFetcher<'a> {
             uuid::Uuid::new_v4(),
         ))
     }
+}
+
+/// What came of an object that nothing speaks against.
+enum Fetched {
+    Stored,
+    /// The source refused the download for a while, and that is over now.
+    Waited,
 }
 
 /// One remote's LFS batch API and the clients its actions are sent through —
@@ -467,13 +516,44 @@ impl<'a> LfsBatchClient<'a> {
     }
 
     /// Ask the remote for `operation` (`download` or `upload`) actions for
-    /// `chunk`. `Err` is the reason the whole batch failed, for every object
-    /// in it.
+    /// `chunk`, and again once it does not refuse for a while, as far as
+    /// `patience` goes. The inner `Err` is the reason the whole batch failed, for
+    /// every object in it; the outer one ends the work of whoever waits.
     pub(crate) async fn request(
         &self,
         operation: &str,
         chunk: &[&PointerInHistory],
-    ) -> std::result::Result<HashMap<String, BatchObject>, String> {
+        patience: Option<&Patience>,
+    ) -> Result<std::result::Result<HashMap<String, BatchObject>, String>> {
+        let mut refused = 0;
+        loop {
+            let response = match self.send_batch(operation, chunk, patience.is_some()).await {
+                Ok(response) => response,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let status = response.status();
+            if status.is_success() {
+                return Ok(self.read_batch(response).await);
+            }
+            if let Some(patience) = patience {
+                let refusal = crate::import::refused_answer(self.party, response).await;
+                if patience.wait_out(refusal.back, refused).await? {
+                    refused += 1;
+                    continue;
+                }
+            }
+            return Ok(Err(self.batch_refused(status)));
+        }
+    }
+
+    /// Send one batch request. A refusal that names its time is not asked again
+    /// at once if somebody `waits` for that.
+    async fn send_batch(
+        &self,
+        operation: &str,
+        chunk: &[&PointerInHistory],
+        waits: bool,
+    ) -> std::result::Result<reqwest::Response, String> {
         let party = self.party;
         let body = serde_json::json!({
             "operation": operation,
@@ -488,7 +568,9 @@ impl<'a> LfsBatchClient<'a> {
         })
         .to_string();
 
-        let response = send_with_retry(|| {
+        let waited_for =
+            |response: &reqwest::Response| waits && crate::import::names_its_time(response);
+        send_with_retry_unless(waited_for, || {
             let request = self
                 .batch_client
                 .post(self.endpoint.clone())
@@ -511,24 +593,32 @@ impl<'a> LfsBatchClient<'a> {
                 "{party}'s LFS batch API could not be reached"
             );
             format!("{party}'s LFS batch API could not be reached")
-        })?;
+        })
+    }
 
-        let status = response.status();
-        if !status.is_success() {
-            return Err(match status {
-                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
-                    format!("{party} refused this server's credential for its LFS API ({status})")
-                }
-                reqwest::StatusCode::NOT_FOUND => {
-                    format!("{party} has no LFS batch API for this repository ({status})")
-                }
-                reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                    format!("{party} rate-limited the LFS batch request ({status})")
-                }
-                _ => format!("{party}'s LFS batch API answered {status}"),
-            });
+    /// Why the batch request answered with `status` gave nothing.
+    fn batch_refused(&self, status: reqwest::StatusCode) -> String {
+        let party = self.party;
+        match status {
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                format!("{party} refused this server's credential for its LFS API ({status})")
+            }
+            reqwest::StatusCode::NOT_FOUND => {
+                format!("{party} has no LFS batch API for this repository ({status})")
+            }
+            reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                format!("{party} rate-limited the LFS batch request ({status})")
+            }
+            _ => format!("{party}'s LFS batch API answered {status}"),
         }
+    }
 
+    /// The actions a batch answer gives, by oid.
+    async fn read_batch(
+        &self,
+        response: reqwest::Response,
+    ) -> std::result::Result<HashMap<String, BatchObject>, String> {
+        let party = self.party;
         let bytes = read_bounded(response, BATCH_RESPONSE_MAX_BYTES)
             .await
             .map_err(|error| {
@@ -615,6 +705,7 @@ impl<'a> LfsBatchClient<'a> {
             client,
             href,
             headers,
+            same_origin,
             may_carry_credentials: same_origin && !names_authorization,
         })
     }
@@ -631,6 +722,8 @@ pub(crate) struct ActionRequest {
     client: reqwest::Client,
     href: reqwest::Url,
     headers: reqwest::header::HeaderMap,
+    /// Whether the batch endpoint is where it goes to, too.
+    same_origin: bool,
     /// Whether the remote's credential may go to this `href`.
     may_carry_credentials: bool,
 }
@@ -678,6 +771,15 @@ pub(crate) fn failure(entry: &PointerInHistory, reason: String) -> LfsFetchFailu
 pub(crate) async fn send_with_retry(
     build: impl Fn() -> reqwest::RequestBuilder,
 ) -> reqwest::Result<reqwest::Response> {
+    send_with_retry_unless(|_| false, build).await
+}
+
+/// [`send_with_retry`], except that an answer `for_caller` picks is the
+/// caller's to deal with, and is not asked for again here.
+pub(crate) async fn send_with_retry_unless(
+    for_caller: impl Fn(&reqwest::Response) -> bool,
+    build: impl Fn() -> reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
     let mut backoff = RETRY_BACKOFF;
     let mut attempt = 1;
     loop {
@@ -685,7 +787,8 @@ pub(crate) async fn send_with_retry(
         let transient = match &result {
             Ok(response) => {
                 let status = response.status();
-                status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+                (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                    && !for_caller(response)
             }
             Err(error) => error.is_connect() || error.is_timeout(),
         };

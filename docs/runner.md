@@ -141,6 +141,13 @@ a job is never run a second time on a guess:
 | The server was down when the job ended | The runner repeats the result for up to an hour, and takes no other job meanwhile |
 | The server did not confirm the start | The runner asks again for up to five minutes and runs nothing until it is confirmed |
 
+Time in which the server could not write to its database does not count, nor does
+the time before it was started: a runner is not taken for silent, nor its job for
+lost, over what the server could not hear. A job that was lost meanwhile ends that
+much later, and none does while every other write fails. Of several servers on one
+database each goes by its own time: a runner that only reaches a server cut off
+from the database is silent to the others.
+
 Once the server has ended a job as lost, a result that arrives after all is
 refused, and it does not change what the server knows about the runner.
 

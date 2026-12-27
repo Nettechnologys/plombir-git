@@ -25,6 +25,7 @@ pub mod build_info;
 pub mod client_ip;
 pub mod error;
 pub mod git_v2;
+pub mod hearing;
 pub mod instance;
 pub mod live_job_log;
 pub mod metrics;
@@ -1758,122 +1759,134 @@ async fn keep_pull_request_commits(state: &AppState) {
 /// an external runner had started one, end it: that runner may have run it.
 ///
 /// This converges on its own: a job whose reset fails keeps both the status and
-/// the stale `updated_at` that `find_stuck_jobs` selects on, so the next tick
-/// picks it up again sixty seconds later.
+/// its last word, which `heard` goes by, so the next tick picks it up again sixty
+/// seconds later.
 ///
 /// The concurrency groups that waited for a runner to stop its job, longer than
 /// they do, are forgotten on the way.
-pub async fn sweep_stuck_jobs(state: &AppState) {
+///
+/// Ten minutes in which something could be `heard` of the job, that is.
+pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
     if let Err(e) = rg_db::ops::pipeline_concurrency_ops::forget_overdue_stops(&state.db).await {
         tracing::warn!(error = %format!("{e:#}"), "Runner watchdog: overdue holds of concurrency groups stay for the next tick");
     }
-    match rg_db::ops::pipeline_ops::find_stuck_jobs(&state.db, 600).await {
-        Ok(stuck) => {
-            for job in &stuck {
-                let job_id = job.id;
-                if job.status == "running" && job.runner_id.is_some() {
-                    crate::api::runners::end_stuck_runner_job(state, job).await;
-                    continue;
-                }
-                tracing::warn!(
-                    job_id,
-                    status = %job.status,
-                    "Runner watchdog: resetting stuck job"
-                );
-                // A runner may have started the job since it was listed: then it
-                // is left alone, or it would run twice.
-                let reset = if job.runner_id.is_some() {
-                    rg_db::ops::pipeline_ops::hand_back_unstarted_job(&state.db, job)
-                        .await
-                        .map(|_| ())
-                } else {
-                    rg_db::ops::pipeline_ops::reset_stuck_job(&state.db, job_id).await
-                };
-                if let Err(e) = reset {
-                    tracing::error!(job_id, error = %format!("{e:#}"), "Failed to reset stuck job");
-                } else if job.status == "running" {
-                    // Count the attempt's outcome. The job goes back to
-                    // `pending` and will be attempted again, so this is one
-                    // attempt that ended in a timeout, not one job that
-                    // ended — which is what `ci_jobs_total` counts.
-                    //
-                    // It used to also decrement the running gauge, which
-                    // was wrong in both directions: the embedded runner
-                    // never incremented, so this walked the gauge below
-                    // zero, and the jobs handed back with their runner are
-                    // not itemised, so they were never settled
-                    // at all. The gauge is sampled from the rows now
-                    // (card_e309fbb5a3fd), so neither asymmetry can reach
-                    // it.
-                    crate::metrics::recorder::ci_job_finished("timeout", None);
-                }
-            }
-            if !stuck.is_empty() {
-                tracing::info!(
-                    count = stuck.len(),
-                    "Runner watchdog: reset {} stuck jobs",
-                    stuck.len()
-                );
+    let mut stuck = Vec::new();
+    for (job_id, word) in heard.silent_jobs(hearing::JOB_SILENCE) {
+        match rg_db::ops::pipeline_ops::get_job(&state.db, job_id).await {
+            // Something may have been said since.
+            Ok(job) => stuck.extend(job.filter(|job| {
+                matches!(job.status.as_str(), "assigned" | "running")
+                    && job.updated_at.map(|at| (job.attempt, at)) == Some(word)
+            })),
+            Err(error) => {
+                tracing::error!(job_id, error = %format!("{error:#}"), "Runner watchdog: failed to read a stuck job");
             }
         }
-        Err(e) => {
-            tracing::error!(error = %format!("{e:#}"), "Runner watchdog: failed to find stuck jobs");
+    }
+    for job in &stuck {
+        let job_id = job.id;
+        if job.status == "running" && job.runner_id.is_some() {
+            crate::api::runners::end_stuck_runner_job(state, job).await;
+            continue;
         }
+        tracing::warn!(
+            job_id,
+            status = %job.status,
+            "Runner watchdog: resetting stuck job"
+        );
+        // A runner may have started the job since it was listed: then it
+        // is left alone, or it would run twice.
+        let reset = if job.runner_id.is_some() {
+            rg_db::ops::pipeline_ops::hand_back_unstarted_job(&state.db, job)
+                .await
+                .map(|_| ())
+        } else {
+            rg_db::ops::pipeline_ops::reset_stuck_job(&state.db, job_id).await
+        };
+        if let Err(e) = reset {
+            tracing::error!(job_id, error = %format!("{e:#}"), "Failed to reset stuck job");
+        } else if job.status == "running" {
+            // Count the attempt's outcome. The job goes back to
+            // `pending` and will be attempted again, so this is one
+            // attempt that ended in a timeout, not one job that
+            // ended — which is what `ci_jobs_total` counts.
+            //
+            // It used to also decrement the running gauge, which
+            // was wrong in both directions: the embedded runner
+            // never incremented, so this walked the gauge below
+            // zero, and the jobs handed back with their runner are
+            // not itemised, so they were never settled
+            // at all. The gauge is sampled from the rows now
+            // (card_e309fbb5a3fd), so neither asymmetry can reach
+            // it.
+            crate::metrics::recorder::ci_job_finished("timeout", None);
+        }
+    }
+    if !stuck.is_empty() {
+        tracing::info!(
+            count = stuck.len(),
+            "Runner watchdog: reset {} stuck jobs",
+            stuck.len()
+        );
     }
 }
 
 /// Take the runners without a heartbeat for 90 seconds out of rotation: what they
 /// had started ends with the reason, what they had not goes back to the queue.
-pub async fn retire_silent_runners(state: &AppState) {
-    match rg_db::ops::pipeline_ops::find_offline_runners(&state.db, 90).await {
-        Ok(offline) => {
-            let mut retired = 0usize;
-            for runner in &offline {
-                tracing::warn!(
-                    runner_id = runner.id,
-                    name = %runner.name,
-                    "Runner watchdog: marking runner as offline"
-                );
-                // First what it had started. A job that could not be ended, or
-                // was heard of just now, leaves the runner to the next tick.
-                if !crate::api::runners::end_jobs_of_silent_runner(state, runner.id).await {
-                    continue;
-                }
-                // Releasing the jobs and marking the runner offline are one
-                // write, not two. Done separately — status first — a failed
-                // reset left the jobs pinned to a runner that
-                // `find_offline_runners` no longer selects, so this branch
-                // never retried it and the rows waited on the ten-minute
-                // stuck-job sweep above instead (card_4d1d8b9fba56). Now
-                // either both land or neither does, and a runner whose
-                // retirement failed is still `online`/`busy` for the next
-                // tick, sixty seconds later.
-                match rg_db::ops::runner_ops::retire_unreachable_runner(&state.db, runner.id).await
-                {
-                    Ok(_) => retired += 1,
-                    Err(e) => tracing::error!(
-                        runner_id = runner.id,
-                        error = %format!("{e:#}"),
-                        "Failed to retire an unreachable runner — it keeps its status and \
-                         its jobs, and the next watchdog tick will try again"
-                    ),
-                }
-            }
-            // The runners actually retired, not the ones the query offered:
-            // the whole point of the pair above is that a failure leaves the
-            // runner where it was, and a summary counting the candidates
-            // would report that as work done.
-            if retired > 0 {
-                tracing::info!(
-                    count = retired,
-                    candidates = offline.len(),
-                    "Runner watchdog: marked {retired} runners offline"
-                );
+/// Those are 90 seconds in which one could be `heard`.
+pub async fn retire_silent_runners(state: &AppState, heard: &hearing::Hearing) {
+    let mut offline = Vec::new();
+    for (runner_id, word) in heard.silent_runners(hearing::RUNNER_SILENCE) {
+        match rg_db::ops::runner_ops::find_by_id(&state.db, runner_id).await {
+            // It may have said something since.
+            Ok(runner) => offline.extend(
+                runner.filter(|runner| runner.status != "offline" && runner.last_seen_at == word),
+            ),
+            Err(error) => {
+                tracing::error!(runner_id, error = %format!("{error:#}"), "Runner watchdog: failed to read a silent runner");
             }
         }
-        Err(e) => {
-            tracing::error!(error = %format!("{e:#}"), "Runner watchdog: failed to find offline runners");
+    }
+    let mut retired = 0usize;
+    for runner in &offline {
+        tracing::warn!(
+            runner_id = runner.id,
+            name = %runner.name,
+            "Runner watchdog: marking runner as offline"
+        );
+        // First what it had started. A job that could not be ended, or
+        // was heard of just now, leaves the runner to the next tick.
+        if !crate::api::runners::end_jobs_of_silent_runner(state, runner.id).await {
+            continue;
         }
+        // Releasing the jobs and marking the runner offline are one
+        // write, not two. Done separately — status first — a failed
+        // reset left the jobs pinned to a runner that the watchdog no longer
+        // looks at, so this branch never retried it and the rows waited on
+        // the ten-minute stuck-job sweep above instead (card_4d1d8b9fba56).
+        // Now either both land or neither does, and a runner whose
+        // retirement failed is still `online`/`busy` for the next tick,
+        // sixty seconds later.
+        match rg_db::ops::runner_ops::retire_unreachable_runner(&state.db, runner.id).await {
+            Ok(_) => retired += 1,
+            Err(e) => tracing::error!(
+                runner_id = runner.id,
+                error = %format!("{e:#}"),
+                "Failed to retire an unreachable runner — it keeps its status and \
+                 its jobs, and the next watchdog tick will try again"
+            ),
+        }
+    }
+    // The runners actually retired, not the ones the query offered:
+    // the whole point of the pair above is that a failure leaves the
+    // runner where it was, and a summary counting the candidates
+    // would report that as work done.
+    if retired > 0 {
+        tracing::info!(
+            count = retired,
+            candidates = offline.len(),
+            "Runner watchdog: marked {retired} runners offline"
+        );
     }
 }
 
@@ -1892,19 +1905,25 @@ async fn run_runner_watchdog(state: AppState, mut shutdown_rx: tokio::sync::watc
     }
 
     let mut unsettled = api::runners::UnsettledJobs::new();
+    let mut heard = hearing::Hearing::default();
     loop {
         // Check every 60 seconds
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
-            _ = shutdown_rx.changed() => {
-                tracing::info!("runner watchdog received shutdown, stopping");
-                break;
+        for _ in 0..6 {
+            tokio::select! {
+                _ = tokio::time::sleep(hearing::LISTEN_EVERY) => {}
+                _ = shutdown_rx.changed() => {
+                    tracing::info!("runner watchdog received shutdown, stopping");
+                    return;
+                }
             }
+            heard
+                .listen(std::time::Instant::now(), &state.db, &state.db_write)
+                .await;
         }
 
         // 1. Stuck jobs (assigned/running > 10 min), 2. silent runners (> 90 s).
-        sweep_stuck_jobs(&state).await;
-        retire_silent_runners(&state).await;
+        sweep_stuck_jobs(&state, &heard).await;
+        retire_silent_runners(&state, &heard).await;
 
         // 2b. An agent run's job is never handed back: the two sweeps above
         // failed it instead, and the run ends now, its token with it

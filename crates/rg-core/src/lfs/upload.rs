@@ -89,7 +89,7 @@ impl<'a> LfsUploader<'a> {
         let mut outcome = LfsUploadOutcome::default();
         for chunk in pointers.chunks(BATCH_SIZE) {
             let entries = chunk.iter().collect::<Vec<_>>();
-            let answer = match self.batch.request("upload", &entries).await {
+            let answer = match self.batch.request("upload", &entries, None).await? {
                 Ok(answer) => answer,
                 Err(reason) => {
                     outcome

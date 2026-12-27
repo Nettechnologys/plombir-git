@@ -91,10 +91,12 @@ use crate::import::gitlab_client::{
     GitLabApproval, GitLabClient, GitLabDiscussion, GitLabIssue, GitLabLabel, GitLabMR,
     GitLabMilestone, GitLabNote, GitLabNotePosition, GitLabRelease,
 };
+pub use crate::import::importer::Importer;
 use crate::import::names::{self, Titled};
 use crate::import::objects::{
     self, Brought, NewIssue, NewLineComment, NewPullRequest, NewRelease, PartRefused,
 };
+use crate::import::patience::Patience;
 use crate::import::pull_heads::{Heads, KeptHeads, SourceHead};
 use crate::import::source_refs::{self, SourceRefs};
 use crate::operation_lock::{self, OperationLock};
@@ -575,7 +577,7 @@ mod release_import_tests {
         let count = import_github_releases(
             &db,
             1,
-            2,
+            Importer::for_operator(2),
             &SourceOrigin::github_com(),
             // Newest first, as the source lists them: the release with the
             // byline is the oldest, so it is the one created.
@@ -679,7 +681,7 @@ mod release_import_tests {
         import_github_releases(
             &db,
             1,
-            2,
+            Importer::for_operator(2),
             &SourceOrigin::github_com(),
             &[release],
             &mut assets,
@@ -773,7 +775,7 @@ mod release_import_tests {
         import_github_releases(
             &db,
             1,
-            2,
+            Importer::for_operator(2),
             &SourceOrigin::github_com(),
             &[
                 GitHubRelease {
@@ -831,7 +833,7 @@ mod release_import_tests {
         let count = import_gitlab_releases(
             &db,
             1,
-            2,
+            Importer::for_operator(2),
             &SourceOrigin::gitlab_com(),
             &[
                 GitLabRelease {
@@ -909,7 +911,7 @@ mod release_import_tests {
         import_gitlab_releases(
             &db,
             1,
-            2,
+            Importer::for_operator(2),
             &SourceOrigin::gitlab_com(),
             &[release],
             &mut assets,
@@ -980,7 +982,7 @@ mod release_import_tests {
         let count = import_gitlab_releases(
             &db,
             1,
-            2,
+            Importer::for_operator(2),
             &SourceOrigin::gitlab_com(),
             &[gitlab_release("v2"), gitlab_release("v2")],
             &mut assets,
@@ -1435,6 +1437,8 @@ pub enum NewTargetVisibility {
 
 /// Run a full import pipeline and update the import task as it progresses.
 ///
+/// `importer` is the account `task` names, with what it was admitted by.
+///
 /// `auth_token` is the source platform's credential as the user supplied it.
 /// It is a parameter rather than a column of `task` on purpose — see the module
 /// note. `new_target_visibility` reaches the worker the same way: it is read
@@ -1443,6 +1447,7 @@ pub enum NewTargetVisibility {
 pub async fn run_import(
     db: &DatabaseConnection,
     task: &ImportTask,
+    importer: Importer,
     repo_root: &Path,
     auth_token: Option<&str>,
     new_target_visibility: NewTargetVisibility,
@@ -1466,13 +1471,14 @@ pub async fn run_import(
     trusted_origins.check_url_static(&task.source_url)?;
 
     let auth_token = auth_token.unwrap_or("");
-    importer_stands(db, task.user_id).await?;
+    importer_stands(db, importer, task.repo_id).await?;
 
     match task.platform.as_str() {
         "github" => {
             run_github_import(
                 db,
                 task,
+                importer,
                 repo_root,
                 auth_token,
                 new_target_visibility,
@@ -1489,6 +1495,7 @@ pub async fn run_import(
             run_github_import(
                 db,
                 task,
+                importer,
                 repo_root,
                 auth_token,
                 new_target_visibility,
@@ -1503,6 +1510,7 @@ pub async fn run_import(
             run_gitlab_import(
                 db,
                 task,
+                importer,
                 repo_root,
                 auth_token,
                 new_target_visibility,
@@ -1516,6 +1524,7 @@ pub async fn run_import(
             run_git_import(
                 db,
                 task,
+                importer,
                 repo_root,
                 auth_token,
                 new_target_visibility,
@@ -1573,6 +1582,7 @@ pub async fn run_import(
 async fn clone_into_target(
     db: &DatabaseConnection,
     task: &ImportTask,
+    patience: &Patience,
     repo_id: i64,
     clone_url: &str,
     trusted_origins: &crate::import::trust::TrustedImportOrigins,
@@ -1585,6 +1595,7 @@ async fn clone_into_target(
     let outcome = clone_into_target_with_destination(
         db,
         task,
+        patience.importer(),
         repo_id,
         trusted_origins.git_destination(clone_url),
         repo_root,
@@ -1594,27 +1605,39 @@ async fn clone_into_target(
     )
     .await?;
 
-    // Only a clone that ran brought the source's pointers. A skipped one left
-    // the target's own history in place, and its objects are not the
-    // source's to give.
-    if outcome == CloneOutcome::Cloned {
-        let repo_path = repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name));
-        // The clone is this import's alone, so all of it is what the git half of
+    let repo_path = repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name));
+    // A clone that was skipped left the target's own history in place. What its
+    // LFS objects lack is the source's to give if that is where git cloned it
+    // from: an import before this one did not get them (card_5f2b3cbff5f9).
+    // Anybody else is not told what the repository lacks.
+    let cloned = outcome == CloneOutcome::Cloned;
+    let of_source = cloned || {
+        let (repo_path, clone_url) = (repo_path.clone(), clone_url.to_owned());
+        crate::blocking::run_blocking_git("import source of the repository", move || {
+            was_cloned_from(&repo_path, &clone_url)
+        })
+        .await
+        .context("failed to read where the repository was cloned from")?
+    };
+    if of_source {
+        // A clone is this import's alone, so all of it is what the git half of
         // the pass wrote: the LFS objects get what that left of the same budget
         // (card_798531f99932).
         let (pointers, git_written) =
             crate::blocking::run_blocking_git("import LFS pointer scan", move || {
                 let pointers = crate::lfs::pointer::objects_in_history(&repo_path)?;
-                Ok((
-                    pointers,
-                    crate::clone_budget::CloneBudget::measure(&repo_path),
-                ))
+                let written = match cloned {
+                    true => crate::clone_budget::CloneBudget::measure(&repo_path),
+                    false => 0,
+                };
+                Ok((pointers, written))
             })
             .await
             .context("failed to read the LFS pointers of the imported repository")?;
         fetch_lfs_objects(
             db,
             task,
+            patience,
             repo_id,
             clone_url,
             trusted_origins,
@@ -1628,6 +1651,75 @@ async fn clone_into_target(
         .await?;
     }
     Ok(())
+}
+
+/// Whether `git clone` made the repository at `repo_path` from `clone_url`, as
+/// it noted there itself.
+fn was_cloned_from(repo_path: &Path, clone_url: &str) -> Result<bool> {
+    let git = global_gateway()
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let noted = git.run(
+        &["config", "--local", "--get", "remote.origin.url"],
+        Some(repo_path),
+    )?;
+    // What git answers when there is no such note.
+    if noted.status.code() == Some(1) {
+        return Ok(false);
+    }
+    noted.ensure_success()?;
+    Ok(source_address(&noted.stdout_str()) == source_address(clone_url))
+}
+
+/// `url` as every spelling of it comes out: without a login, a default port, a
+/// `.git` at the end, or capitals in the name of the host.
+fn source_address(url: &str) -> String {
+    let url = url.trim();
+    let mut address = url.to_owned();
+    if let Ok(mut parsed) = reqwest::Url::parse(url) {
+        if parsed.set_username("").is_ok() && parsed.set_password(None).is_ok() {
+            address = parsed.to_string();
+        }
+    }
+    let address = address.trim_end_matches('/');
+    address.strip_suffix(".git").unwrap_or(address).to_owned()
+}
+
+#[cfg(test)]
+mod cloned_from_tests {
+    use super::was_cloned_from;
+
+    /// One source has several spellings, and a note that cannot be read is no
+    /// note of another source (card_5f2b3cbff5f9, review W16I-N6).
+    #[test]
+    fn a_source_is_known_again_by_its_address_and_not_by_its_spelling() {
+        let directory = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+            let output = gateway.run(args, Some(directory.path())).unwrap();
+            output.ensure_success().unwrap();
+        };
+        git(&["init", "-q", "--bare"]);
+        let asked = "https://git.example/Team/widgets";
+        assert!(!was_cloned_from(directory.path(), asked).unwrap());
+        for (noted, same) in [
+            ("https://git.example/Team/widgets", true),
+            ("https://git.example/Team/widgets.git/", true),
+            ("https://alice@git.example/Team/widgets.git", true),
+            ("HTTPS://Git.Example:443/Team/widgets", true),
+            ("http://git.example/Team/widgets", false),
+            ("https://git.example:8443/Team/widgets", false),
+            ("https://git.example/team/widgets", false),
+            ("https://other.example/Team/widgets", false),
+            ("/srv/git/widgets", false),
+        ] {
+            git(&["config", "remote.origin.url", noted]);
+            let known = was_cloned_from(directory.path(), asked).unwrap();
+            assert_eq!(known, same, "{noted}");
+        }
+        std::fs::write(directory.path().join("config"), "[remote \"origin\"\n").unwrap();
+        was_cloned_from(directory.path(), asked).expect_err("the note cannot be read");
+    }
 }
 
 /// Give the repository the LFS objects that the history this import brought
@@ -1645,6 +1737,7 @@ async fn clone_into_target(
 async fn fetch_lfs_objects(
     db: &DatabaseConnection,
     task: &ImportTask,
+    patience: &Patience,
     repo_id: i64,
     clone_url: &str,
     trusted_origins: &crate::import::trust::TrustedImportOrigins,
@@ -1684,11 +1777,12 @@ async fn fetch_lfs_objects(
         trusted_origins,
         storage_limits,
     )?
-    .with_pass_allowance(trusted_origins.clone_budget().remaining_after(git_written));
+    .with_pass_allowance(trusted_origins.clone_budget().remaining_after(git_written))
+    .waiting(patience);
     let mut outcome = crate::lfs::fetch::LfsFetchOutcome::default();
     let mut done = 0;
     for chunk in pointers.chunks(crate::lfs::fetch::BATCH_SIZE) {
-        importer_stands(db, task.user_id).await?;
+        importer_stands(db, patience.importer(), Some(repo_id)).await?;
         outcome.absorb(fetcher.fetch(chunk).await?);
         done += chunk.len();
         update_stage(
@@ -1728,6 +1822,7 @@ async fn clone_into_target_for_test(
     clone_into_target_with_destination(
         db,
         task,
+        Importer::from(task.user_id),
         repo_id,
         std::future::ready(Ok(crate::net::GuardedGitRemote::unbound_for_test(
             clone_url,
@@ -1745,6 +1840,7 @@ async fn clone_into_target_for_test(
 async fn clone_into_target_with_destination(
     db: &DatabaseConnection,
     task: &ImportTask,
+    importer: Importer,
     repo_id: i64,
     destination: impl Future<Output = Result<crate::net::GuardedGitRemote>>,
     repo_root: &Path,
@@ -1780,7 +1876,7 @@ async fn clone_into_target_with_destination(
         &task.target_name,
         source_credentials(&task.platform, &task.source_url, token),
         SourcePullHeads::for_task(task),
-        importer_stands(db, task.user_id),
+        importer_stands(db, importer, Some(repo_id)),
     ))
     .await?;
     stats.inventory.refs = source_refs;
@@ -1996,6 +2092,7 @@ async fn adopt_cloned_default_branch_locked(
 async fn run_git_import(
     db: &DatabaseConnection,
     task: &ImportTask,
+    importer: Importer,
     repo_root: &Path,
     auth_token: &str,
     new_target_visibility: NewTargetVisibility,
@@ -2003,15 +2100,9 @@ async fn run_git_import(
     trusted_origins: &crate::import::trust::TrustedImportOrigins,
     storage_limits: crate::storage_quota::StorageLimits,
 ) -> Result<()> {
-    let repo_id = resolve_or_create_target_repo(
-        db,
-        task.repo_id,
-        &task.target_owner,
-        &task.target_name,
-        repo_root,
-        new_target_visibility,
-    )
-    .await?;
+    let (repo_id, importer) =
+        target_of_import(db, task, importer, repo_root, new_target_visibility).await?;
+    let patience = Patience::of_import(db, task.id, importer);
     link_to_target(db, task.id, repo_id).await?;
     stats.inventory.repo_id = Some(repo_id);
 
@@ -2021,6 +2112,7 @@ async fn run_git_import(
         let cloning = clone_into_target(
             db,
             task,
+            &patience,
             repo_id,
             &task.source_url,
             trusted_origins,
@@ -2309,6 +2401,7 @@ impl GitHubSource<'_> {
 async fn run_github_import(
     db: &DatabaseConnection,
     task: &ImportTask,
+    importer: Importer,
     repo_root: &Path,
     token: &str,
     new_target_visibility: NewTargetVisibility,
@@ -2337,23 +2430,18 @@ async fn run_github_import(
         ApiDialect::GitHub => GitHubClient::new(token.to_string(), api_destination)?,
         ApiDialect::Gitea => GitHubClient::new_gitea(token.to_string(), api_destination)?,
     };
+    let repo_path = repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name));
+
+    // Resolve (or create) the target repo in Plombir Git DB
+    let (repo_id, importer) =
+        target_of_import(db, task, importer, repo_root, new_target_visibility).await?;
+    let patience = Patience::of_import(db, task.id, importer);
+    let client = client.waiting(patience.clone());
     let source = GitHubSource {
         client: &client,
         owner: &gh_owner,
         repo: &gh_repo,
     };
-    let repo_path = repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name));
-
-    // Resolve (or create) the target repo in Plombir Git DB
-    let repo_id = resolve_or_create_target_repo(
-        db,
-        task.repo_id,
-        &task.target_owner,
-        &task.target_name,
-        repo_root,
-        new_target_visibility,
-    )
-    .await?;
 
     // Update task with repo_id
     link_to_target(db, task.id, repo_id).await?;
@@ -2366,6 +2454,7 @@ async fn run_github_import(
         let cloning = clone_into_target(
             db,
             task,
+            &patience,
             repo_id,
             &task.source_url,
             trusted_origins,
@@ -2390,7 +2479,7 @@ async fn run_github_import(
             .listed(SourceFeature::LabelsAndMilestones, labels, stats)
             .await?;
         stats.inventory.labels = Some(labels.iter().map(|label| label.name.clone()).collect());
-        importer_stands(db, task.user_id).await?;
+        importer_stands(db, importer, Some(repo_id)).await?;
         stats.labels_imported = import_github_labels(db, repo_id, &labels, stats).await?;
         update_stage(
             db,
@@ -2421,7 +2510,7 @@ async fn run_github_import(
                 .map(|milestone| milestone.title.clone())
                 .collect(),
         );
-        importer_stands(db, task.user_id).await?;
+        importer_stands(db, importer, Some(repo_id)).await?;
         stats.milestones_imported =
             import_github_milestones(db, repo_id, &milestones, &mut milestone_map, stats).await?;
         update_stage(
@@ -2456,7 +2545,7 @@ async fn run_github_import(
             // GitHub lists pull requests as issues too; they are read as what
             // they are.
             page.retain(|issue| issue.pull_request.is_none() && listed.is_new(issue.number));
-            importer_stands(db, task.user_id).await?;
+            importer_stands(db, importer, Some(repo_id)).await?;
             if let Some(label_map) = &mut label_map {
                 let carried = page.iter().flat_map(|issue| &issue.labels).collect();
                 import_unlisted_labels(db, repo_id, carried, label_map, stats).await?;
@@ -2483,7 +2572,7 @@ async fn run_github_import(
                     .list_issue_comments(&gh_owner, &gh_repo, issue.number)
                     .await?;
                 *stats.inventory.comments.get_or_insert(0) += comments.len();
-                importer_stands(db, task.user_id).await?;
+                importer_stands(db, importer, Some(repo_id)).await?;
                 import_github_issue(
                     db,
                     repo_id,
@@ -2527,7 +2616,7 @@ async fn run_github_import(
                 .await?;
             let Some(mut page) = page else { break };
             page.retain(|pr| listed.is_new(pr.number));
-            importer_stands(db, task.user_id).await?;
+            importer_stands(db, importer, Some(repo_id)).await?;
             if let Some(label_map) = &mut label_map {
                 let carried = page.iter().flat_map(|pr| &pr.labels).collect();
                 import_unlisted_labels(db, repo_id, carried, label_map, stats).await?;
@@ -2540,6 +2629,7 @@ async fn run_github_import(
                 .extend(numbers);
             bring_new_pull_heads(
                 task,
+                &patience,
                 task.source_url.as_str(),
                 page.iter()
                     .filter(|pr| here.get(&pr.number.to_string()).is_none())
@@ -2594,7 +2684,7 @@ async fn run_github_import(
                             .is_some_and(|review| drafts.contains(&review))
                     })
                     .count();
-                importer_stands(db, task.user_id).await?;
+                importer_stands(db, importer, Some(repo_id)).await?;
                 // Last before the row: the head as it is here, not as the source
                 // names it.
                 let head = heads.place(SourceHead::from(pr)).await?;
@@ -2711,11 +2801,12 @@ async fn run_github_import(
             trusted_origins,
             storage_limits,
             trusted_origins.clone_budget().remaining_after(git_written),
-        )?;
+        )?
+        .waiting(client.patience());
         let imported = import_github_releases(
             db,
             repo_id,
-            task.user_id,
+            importer,
             &origin,
             &releases,
             &mut assets,
@@ -2742,7 +2833,7 @@ async fn run_github_import(
             trusted_origins,
             wiki_staging_dir(repo_root, &task.target_owner, &task.target_name),
             source_credentials(&task.platform, &task.source_url, token),
-            Some(task.user_id),
+            Some(importer),
         )
         .await?;
         update_stage(
@@ -2766,6 +2857,7 @@ async fn run_github_import(
 async fn run_gitlab_import(
     db: &DatabaseConnection,
     task: &ImportTask,
+    importer: Importer,
     repo_root: &Path,
     token: &str,
     new_target_visibility: NewTargetVisibility,
@@ -2786,15 +2878,10 @@ async fn run_gitlab_import(
     let repo_path = repo_root.join(format!("{}/{}.git", task.target_owner, task.target_name));
 
     // Resolve (or create) the target repo in Plombir Git DB
-    let repo_id = resolve_or_create_target_repo(
-        db,
-        task.repo_id,
-        &task.target_owner,
-        &task.target_name,
-        repo_root,
-        new_target_visibility,
-    )
-    .await?;
+    let (repo_id, importer) =
+        target_of_import(db, task, importer, repo_root, new_target_visibility).await?;
+    let patience = Patience::of_import(db, task.id, importer);
+    let client = client.waiting(patience.clone());
 
     link_to_target(db, task.id, repo_id).await?;
     stats.inventory.repo_id = Some(repo_id);
@@ -2817,6 +2904,7 @@ async fn run_gitlab_import(
         let cloning = clone_into_target(
             db,
             task,
+            &patience,
             repo_id,
             clone_url,
             trusted_origins,
@@ -2838,7 +2926,7 @@ async fn run_gitlab_import(
         update_stage(db, task.id, "importing", 15, "Importing labels...").await?;
         let labels = client.list_labels(&project_path).await?;
         stats.inventory.labels = Some(labels.iter().map(|label| label.name.clone()).collect());
-        importer_stands(db, task.user_id).await?;
+        importer_stands(db, importer, Some(repo_id)).await?;
         stats.labels_imported = import_gitlab_labels(db, repo_id, &labels, stats).await?;
         update_stage(
             db,
@@ -2866,7 +2954,7 @@ async fn run_gitlab_import(
                 .map(|milestone| milestone.title.clone())
                 .collect(),
         );
-        importer_stands(db, task.user_id).await?;
+        importer_stands(db, importer, Some(repo_id)).await?;
         stats.milestones_imported =
             import_gitlab_milestones(db, repo_id, &milestones, &mut milestone_map, stats).await?;
         update_stage(
@@ -2916,7 +3004,7 @@ async fn run_gitlab_import(
                 }
                 let notes = client.list_issue_notes(&project_path, issue.iid).await?;
                 *stats.inventory.comments.get_or_insert(0) += notes.len();
-                importer_stands(db, task.user_id).await?;
+                importer_stands(db, importer, Some(repo_id)).await?;
                 import_gitlab_issue(
                     db,
                     repo_id,
@@ -2964,6 +3052,7 @@ async fn run_gitlab_import(
             if let Some(clone_url) = &clone_url {
                 bring_new_pull_heads(
                     task,
+                    &patience,
                     clone_url,
                     page.iter()
                         .filter(|mr| here.get(&mr.iid.to_string()).is_none())
@@ -2997,7 +3086,7 @@ async fn run_gitlab_import(
                     .await?
                     .approved_by;
                 *stats.inventory.reviews.get_or_insert(0) += approvals.len();
-                importer_stands(db, task.user_id).await?;
+                importer_stands(db, importer, Some(repo_id)).await?;
                 // Last before the row: the head as it is here, not as the source
                 // names it.
                 let head = heads.place(SourceHead::from(mr)).await?;
@@ -3099,11 +3188,12 @@ async fn run_gitlab_import(
             trusted_origins,
             storage_limits,
             trusted_origins.clone_budget().remaining_after(git_written),
-        )?;
+        )?
+        .waiting(client.patience());
         let imported = import_gitlab_releases(
             db,
             repo_id,
-            task.user_id,
+            importer,
             &origin,
             &releases,
             &mut assets,
@@ -3134,7 +3224,7 @@ async fn run_gitlab_import(
             trusted_origins,
             wiki_staging_dir(repo_root, &task.target_owner, &task.target_name),
             source_credentials(&task.platform, &task.source_url, token),
-            Some(task.user_id),
+            Some(importer),
         )
         .await?;
         update_stage(
@@ -3155,7 +3245,8 @@ async fn run_gitlab_import(
 // ═══════════════════════════════════════════════════════════════════════
 
 /// Find the target repo in Plombir Git DB, or create it if it doesn't exist.
-/// Returns the repo_id for use in all subsequent import operations.
+/// Returns the repo_id for use in all subsequent import operations, and whether
+/// the repository was created here.
 ///
 /// `anchored_repo_id` is the repository the import was accepted for, recorded
 /// by [`start_import`] when it already existed. It makes "the target is gone"
@@ -3172,13 +3263,13 @@ async fn resolve_or_create_target_repo(
     target_name: &str,
     repo_root: &Path,
     new_target_visibility: NewTargetVisibility,
-) -> Result<i64> {
+) -> Result<(i64, bool)> {
     if let Some(repo_id) = anchored_repo_id {
         return match rg_db::ops::repo_ops::find_by_id(db, repo_id)
             .await
             .context("failed to re-read the target repository this import was accepted for")?
         {
-            Some(repo) => Ok(repo.id),
+            Some(repo) => Ok((repo.id, false)),
             None => anyhow::bail!(
                 "the target repository '{target_owner}/{target_name}' was deleted after this \
                  import started; nothing was cloned"
@@ -3192,7 +3283,7 @@ async fn resolve_or_create_target_repo(
         .context("failed to look up existing target repository")?
     {
         tracing::info!(repo_id = repo.id, "Found existing target repo");
-        return Ok(repo.id);
+        return Ok((repo.id, false));
     }
 
     // Resolve owner: try user first, then org
@@ -3221,7 +3312,31 @@ async fn resolve_or_create_target_repo(
     .await?;
 
     tracing::info!(repo_id = repo.id, "Created target repo for import");
-    Ok(repo.id)
+    Ok((repo.id, true))
+}
+
+/// The repository `task` is imported into, and its importer with the right that
+/// admits them there: that to create one, if it was created for this import, and
+/// otherwise that to write to it, whenever it appeared.
+async fn target_of_import(
+    db: &DatabaseConnection,
+    task: &ImportTask,
+    importer: Importer,
+    repo_root: &Path,
+    new_target_visibility: NewTargetVisibility,
+) -> Result<(i64, Importer)> {
+    let (repo_id, created) = resolve_or_create_target_repo(
+        db,
+        task.repo_id,
+        &task.target_owner,
+        &task.target_name,
+        repo_root,
+        new_target_visibility,
+    )
+    .await?;
+    let importer = importer.into_a_new_repository(created);
+    importer_stands(db, importer, Some(repo_id)).await?;
+    Ok((repo_id, importer))
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -3821,6 +3936,7 @@ pub(crate) const IMPORTED_PULL_HEADS_PREFIX: &str = "refs/imported-pulls/";
 #[allow(clippy::too_many_arguments)]
 async fn bring_new_pull_heads(
     task: &ImportTask,
+    patience: &Patience,
     clone_url: &str,
     new: Vec<SourceHead>,
     heads: &mut Heads<'_>,
@@ -3848,7 +3964,7 @@ async fn bring_new_pull_heads(
     let held_before = heads.kept.held_before;
     let credentials = source_credentials(&task.platform, &task.source_url, token);
     let remote = trusted_origins.git_destination(clone_url).await?;
-    importer_stands(db, task.user_id).await?;
+    importer_stands(db, patience.importer(), Some(repo_id)).await?;
     let fetch = crate::blocking::change_repository("import pull request heads", move || {
         crate::import::trust::ImportTransportPolicy::require_confidential_transport(remote.url())?;
         let git = global_gateway()
@@ -3902,6 +4018,7 @@ async fn bring_new_pull_heads(
     let fetch = fetch_lfs_objects(
         db,
         task,
+        patience,
         repo_id,
         clone_url,
         trusted_origins,
@@ -4468,14 +4585,14 @@ async fn import_wiki_pages(
     trusted_origins: &crate::import::trust::TrustedImportOrigins,
     staging: PathBuf,
     credentials: Option<GitCredentials>,
-    author_id: Option<i64>,
+    importer: Option<Importer>,
 ) -> Result<usize> {
     // A missing wiki is normally a non-fatal clone failure. Transport policy is
     // different: it must fail closed, before that compatibility path can turn a
     // refused plaintext transport into a successful zero-page import.
     crate::import::trust::ImportTransportPolicy::require_confidential_transport(&wiki_url)?;
     let remote = trusted_origins.git_destination(&wiki_url).await?;
-    import_wiki_pages_from_destination(db, repo_id, remote, staging, credentials, author_id).await
+    import_wiki_pages_from_destination(db, repo_id, remote, staging, credentials, importer).await
 }
 
 /// Import a wiki from an explicit local path for the filesystem integration
@@ -4490,7 +4607,8 @@ pub async fn import_wiki_pages_from_local_path(
     author_id: Option<i64>,
 ) -> Result<usize> {
     let remote = crate::net::GuardedGitRemote::local_path(wiki_path)?;
-    import_wiki_pages_from_destination(db, repo_id, remote, staging, credentials, author_id).await
+    let importer = author_id.map(Importer::from);
+    import_wiki_pages_from_destination(db, repo_id, remote, staging, credentials, importer).await
 }
 
 async fn import_wiki_pages_from_destination(
@@ -4499,7 +4617,7 @@ async fn import_wiki_pages_from_destination(
     remote: crate::net::GuardedGitRemote,
     staging: PathBuf,
     credentials: Option<GitCredentials>,
-    author_id: Option<i64>,
+    importer: Option<Importer>,
 ) -> Result<usize> {
     enum WikiCloneOutcome {
         CloneFailed(anyhow::Error),
@@ -4605,8 +4723,8 @@ async fn import_wiki_pages_from_destination(
             );
             continue;
         }
-        if let Some(author_id) = author_id {
-            importer_stands(db, author_id).await?;
+        if let Some(importer) = importer {
+            importer_stands(db, importer, Some(repo_id)).await?;
         }
         match crate::wiki::service::create_page(
             db,
@@ -4614,7 +4732,7 @@ async fn import_wiki_pages_from_destination(
             &page.title,
             &page.content,
             Some("Imported from the source wiki"),
-            author_id,
+            importer.map(Importer::account_id),
         )
         .await
         {
@@ -6089,7 +6207,7 @@ async fn write_release(
 async fn import_github_releases(
     db: &DatabaseConnection,
     repo_id: i64,
-    importer_id: i64,
+    importer: Importer,
     origin: &SourceOrigin,
     releases: &[GitHubRelease],
     assets: &mut crate::import::release_assets::ReleaseAssetFetcher<'_>,
@@ -6110,7 +6228,7 @@ async fn import_github_releases(
         )
     });
     for (published_at, release) in releases {
-        importer_stands(db, importer_id).await?;
+        importer_stands(db, importer, Some(repo_id)).await?;
         let title = release_title(release.name.as_deref(), &release.tag_name);
         let is_draft = release.draft;
         let is_prerelease = release.prerelease;
@@ -6139,7 +6257,7 @@ async fn import_github_releases(
                 let titled = Titled::release(title, release.body.as_deref());
                 let row = crate::release::service::release_row(
                     repo_id,
-                    importer_id,
+                    importer.account_id(),
                     &release.tag_name,
                     &titled.title,
                     titled.text.as_deref(),
@@ -6751,7 +6869,7 @@ async fn import_gitlab_mr(
 async fn import_gitlab_releases(
     db: &DatabaseConnection,
     repo_id: i64,
-    importer_id: i64,
+    importer: Importer,
     origin: &SourceOrigin,
     releases: &[GitLabRelease],
     assets: &mut crate::import::release_assets::ReleaseAssetFetcher<'_>,
@@ -6772,7 +6890,7 @@ async fn import_gitlab_releases(
         )
     });
     for (published_at, release) in releases {
-        importer_stands(db, importer_id).await?;
+        importer_stands(db, importer, Some(repo_id)).await?;
         let title = release_title(release.name.as_deref(), &release.tag_name);
         // `assets.sources` are the archives GitLab builds from the tag; this
         // server builds its own. `assets.links` are what the author attached.
@@ -6808,7 +6926,7 @@ async fn import_gitlab_releases(
                 let titled = Titled::release(title, body.as_deref());
                 let row = crate::release::service::release_row(
                     repo_id,
-                    importer_id,
+                    importer.account_id(),
                     &release.tag_name,
                     &titled.title,
                     titled.text.as_deref(),
@@ -6879,26 +6997,23 @@ async fn link_to_target(db: &DatabaseConnection, task_id: i64, repo_id: i64) -> 
     still_running(written)
 }
 
-/// Stop an import whose importer can no longer act: they were disabled or
-/// deleted since it began, or are a bot whose owner was.
+/// Stop an import whose importer can no longer act, or not in the repository
+/// `repo_id` it writes to ([`Importer::refusal`]).
 ///
 /// An import reads for minutes and writes in the importer's name, so this is
 /// asked right before each thing it writes, after the source has answered. What
 /// is there already stays; started again, the import goes on from it.
-async fn importer_stands(db: &DatabaseConnection, importer_id: i64) -> Result<()> {
-    let importer = user_ops::finalize_standing_credential_owner(db, importer_id).await?;
-    if importer.is_some_and(|importer| importer.is_usable()) {
-        return Ok(());
-    }
-    Err(crate::error::forbidden(
-        "the account that started this import is no longer active; what was imported before that \
-         stays, and nothing was written after it",
-    ))
+async fn importer_stands(
+    db: &DatabaseConnection,
+    importer: Importer,
+    repo_id: Option<i64>,
+) -> Result<()> {
+    importer.refusal(db, repo_id).await?.map_or(Ok(()), Err)
 }
 
 /// Stop an import whose row says that it is over: its repository may be deleted
 /// from that moment on.
-fn still_running(written: bool) -> Result<()> {
+pub(super) fn still_running(written: bool) -> Result<()> {
     anyhow::ensure!(
         written,
         "this import was declared over, or its record deleted, while it was at work"
@@ -6970,7 +7085,7 @@ fn mask_source_credentials(message: &str, auth_token: Option<&str>) -> String {
 pub async fn start_import(
     db: &DatabaseConnection,
     workers: &ImportWorkerRegistry,
-    user_id: i64,
+    importer: impl Into<Importer>,
     platform: String,
     source_url: String,
     target_owner: String,
@@ -7001,6 +7116,7 @@ pub async fn start_import(
         ))
     })?;
 
+    let importer = importer.into();
     let now = Utc::now();
     // Everything but a plain Git source answers an API (card_e0da85bcaa76).
     let supports_metadata = matches!(platform.as_str(), "github" | "gitlab" | "gitea");
@@ -7045,7 +7161,7 @@ pub async fn start_import(
             .context("failed to look up the import target repository")?;
 
     let model = import_task::ActiveModel {
-        user_id: Set(user_id),
+        user_id: Set(importer.account_id()),
         repo_id: Set(existing_target.map(|repo| repo.id)),
         platform: Set(platform),
         source_url: Set(source_url),
@@ -7086,6 +7202,7 @@ pub async fn start_import(
         match run_import(
             &db_clone,
             &task_clone,
+            importer,
             &repo_root_clone,
             auth_token.as_deref(),
             new_target_visibility,
@@ -10462,6 +10579,7 @@ mod import_target_lifecycle_tests {
         let error = run_import(
             &db,
             &task,
+            Importer::from(1),
             &repo_root,
             None,
             Default::default(),
@@ -10543,6 +10661,7 @@ mod import_target_lifecycle_tests {
         let error = clone_into_target(
             &db,
             &task,
+            &Patience::of_import(&db, task.id, Importer::from(1)),
             1,
             "https://example.invalid/importer/imported.git",
             &trusted_origins,
@@ -10706,7 +10825,7 @@ mod import_target_lifecycle_tests {
         let db = lifecycle_db().await;
         let repo_root = tempfile::tempdir().expect("temporary repository root");
 
-        let repo_id = resolve_or_create_target_repo(
+        let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
             "importer",
@@ -11278,7 +11397,7 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "fresh").await;
 
-        let repo_id = resolve_or_create_target_repo(
+        let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
             "importer",
@@ -11347,7 +11466,7 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "occupied").await;
 
-        let repo_id = resolve_or_create_target_repo(
+        let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
             "importer",
@@ -11539,7 +11658,7 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "legacy").await;
 
-        let repo_id = resolve_or_create_target_repo(
+        let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
             "importer",
@@ -11596,7 +11715,7 @@ mod clone_effect_tests {
     async fn prove_import_adoption_waits_for_settings(db: DatabaseConnection, owner: String) {
         let directory = tempfile::tempdir().expect("tempdir");
         let repo_root = directory.path().join("repo_root");
-        let repo_id = resolve_or_create_target_repo(
+        let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
             &owner,
@@ -11696,7 +11815,7 @@ mod clone_effect_tests {
         let sha = upstream_with_a_commit_on(&upstream, "master");
         std::fs::write(upstream.join("HEAD"), format!("{sha}\n")).expect("detach HEAD");
         let db = importing_user().await;
-        let repo_id = resolve_or_create_target_repo(
+        let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
             "importer",
@@ -11733,7 +11852,7 @@ mod clone_effect_tests {
         upstream_with_a_commit_on(&upstream, "master");
         std::fs::write(upstream.join("HEAD"), "not a ref at all\n").expect("corrupt HEAD");
         let db = importing_user().await;
-        let repo_id = resolve_or_create_target_repo(
+        let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
             "importer",
@@ -11785,7 +11904,7 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "desynced").await;
 
-        let repo_id = resolve_or_create_target_repo(
+        let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
             "importer",
@@ -11857,7 +11976,7 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "pristine").await;
 
-        let repo_id = resolve_or_create_target_repo(
+        let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
             "importer",
@@ -11913,7 +12032,7 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let task = task_for(&db, &source_url, "occupied").await;
 
-        let repo_id = resolve_or_create_target_repo(
+        let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
             "importer",
@@ -12465,7 +12584,7 @@ mod failure_reason_tests {
 
         let db = super::clone_effect_tests::importing_user().await;
         let task = super::clone_effect_tests::task_for(&db, &source_url, "target").await;
-        let repo_id = resolve_or_create_target_repo(
+        let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
             "importer",

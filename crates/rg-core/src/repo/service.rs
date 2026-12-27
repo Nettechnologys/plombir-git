@@ -2710,6 +2710,67 @@ pub(crate) fn retire_repository_filesystem_directories(
     cleanup_error.map_or(Ok(()), Err)
 }
 
+/// The refusal of whoever wants to move or delete a repository that is being
+/// imported into, if it is.
+///
+/// It names the imports and whose they are. Everybody who may move or delete a
+/// repository administers it, or the server, and so may stop them too.
+async fn import_in_the_way(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<anyhow::Error>> {
+    let imports = rg_db::ops::import_task_ops::active_for_target(db, repo_id, namespace, name)
+        .await
+        .context("failed to check for imports in flight into a repository")?;
+    if imports.is_empty() {
+        return Ok(None);
+    }
+    let mut named = Vec::new();
+    for import in &imports {
+        let importer = rg_db::ops::user_ops::find_by_id(db, import.user_id).await?;
+        named.push(match importer {
+            Some(importer) => format!("import {} of '{}'", import.id, importer.username),
+            None => format!("import {}", import.id),
+        });
+    }
+    Ok(Some(crate::error::conflict(format!(
+        "repository '{namespace}/{name}' is being imported into ({}); cancel that with `DELETE \
+         /api/v1/imports/{{id}}`, or wait for it to finish, before the repository is moved or \
+         deleted",
+        named.join(", ")
+    ))))
+}
+
+/// `error`, with the imports it is about if it says that `repo` is taken and
+/// they are who has it.
+async fn naming_the_import(
+    db: &DatabaseConnection,
+    repo: &rg_db::entities::repository::Model,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if !operation_lock::is_busy(&error) {
+        return error;
+    }
+    let import = async {
+        let namespace = repository_namespace_name(db, repo.owner_id, repo.org_id).await?;
+        import_in_the_way(db, repo.id, &namespace, &repo.name).await
+    };
+    match import.await {
+        Ok(Some(refusal)) => operation_lock::refused_as(error, || refusal),
+        Ok(None) => error,
+        Err(unread) => {
+            tracing::warn!(
+                repo_id = repo.id,
+                error = %format!("{unread:#}"),
+                "could not tell whether an import has a repository somebody wants to move or delete"
+            );
+            error
+        }
+    }
+}
+
 async fn ensure_repository_deletion_is_quiescent(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -2763,15 +2824,8 @@ async fn ensure_repository_deletion_is_quiescent(
     //
     // Retryable on the same terms as the two checks above: the import ends by
     // itself, and `delete_repo` restores everything it staged before returning.
-    let imports =
-        rg_db::ops::import_task_ops::count_active_for_target(db, repo_id, namespace, name)
-            .await
-            .context("failed to check for imports in flight before repository deletion")?;
-    if imports > 0 {
-        return Err(crate::error::conflict(format!(
-            "repository has {imports} import(s) in flight; cancel them or wait for them to finish \
-             before deleting the repository"
-        )));
+    if let Some(refusal) = import_in_the_way(db, repo_id, namespace, name).await? {
+        return Err(refusal);
     }
 
     // And the fourth: a mirror pass, which owns `<repo_root>/<repo_id>.mirror`
@@ -2885,7 +2939,10 @@ async fn delete_under_locks(
     repo: &rg_db::entities::repository::Model,
     audit: Option<&AuditEvent>,
 ) -> Result<()> {
-    let lock = operation_lock::take(repo_root, Subject::Repository(repo.id)).await?;
+    let lock = match operation_lock::take(repo_root, Subject::Repository(repo.id)).await {
+        Ok(lock) => lock,
+        Err(error) => return Err(naming_the_import(db, repo, error).await),
+    };
     lock.scope(async {
         // The lease `ensure_repository_deletion_is_quiescent` asks for is given
         // away once its server is dead. A git of that server can still be at work.
@@ -4852,7 +4909,10 @@ where
     let repo = find_repo_by_owner_name(db, owner, repo_name)
         .await?
         .ok_or_else(|| crate::error::not_found("repository"))?;
-    let lock = operation_lock::take(repo_root, Subject::Repository(repo.id)).await?;
+    let lock = match operation_lock::take(repo_root, Subject::Repository(repo.id)).await {
+        Ok(lock) => lock,
+        Err(error) => return Err(naming_the_import(db, &repo, error).await),
+    };
     lock.scope(rebind_locked_repository(
         db,
         repo.id,
@@ -6208,31 +6268,47 @@ fn commit_staged(
     author_name: &str,
     author_email: &str,
 ) -> Result<String> {
-    let staged = gateway.run(&["diff", "--cached", "--quiet"], Some(worktree))?;
-    match staged.status.code() {
-        Some(0) => {
-            return Err(crate::error::conflict(
-                "the edit does not change the file, so there is nothing to commit",
-            ));
-        }
-        Some(1) => {}
-        _ => staged.ensure_success()?,
-    }
-
     // The caller's message has been checked. Git's own idea of an empty one
     // takes in a message of sign-offs alone.
     let identity = git_identity_env(author_name, author_email);
-    gateway
+    let committed = gateway
         .run_with_env(
             &["commit", "--allow-empty-message", "-m", message],
             Some(worktree),
             &identity,
         )
-        .context("git commit failed")?
-        .ensure_success()?;
-    let commit_sha = gateway.run(&["rev-parse", "HEAD"], Some(worktree))?;
-    commit_sha.ensure_success()?;
-    Ok(commit_sha.stdout_str().trim().to_string())
+        .context("git commit failed")?;
+    if !committed.success() {
+        if refused_for_no_change(gateway, worktree, &committed)? {
+            return Err(crate::error::conflict(
+                "the edit does not change the file, so there is nothing to commit",
+            ));
+        }
+        committed.ensure_success()?;
+    }
+    let repo =
+        rg_git::repository::open(worktree).context("failed to open the working tree of an edit")?;
+    let head = repo
+        .head_id()
+        .context("failed to read the commit of an edit")?;
+    Ok(head.to_string())
+}
+
+/// Whether git made no commit because nothing staged differs from the parent.
+///
+/// It says so with the status 1, and so do other refusals, hence the look at the
+/// index. That look alone is not enough either: a commit that failed after it
+/// moved `HEAD` leaves no difference behind, and ends with another status.
+fn refused_for_no_change(
+    gateway: &rg_git::cli_gateway::GitCommandGateway,
+    worktree: &std::path::Path,
+    refused: &rg_git::cli_gateway::GitOutput,
+) -> Result<bool> {
+    if refused.status.code() != Some(1) {
+        return Ok(false);
+    }
+    let staged = gateway.run(&["diff", "--cached", "--quiet"], Some(worktree))?;
+    Ok(staged.success())
 }
 
 /// Make `worktree` a repository in which one edit of `start` can be committed:
@@ -6466,6 +6542,70 @@ mod staged_commit_tests {
             git(&["log", "-1", "--format=%H|%an|%ae|%cn|%ce|%s"]),
             format!("{commit}|--amend|--reset-author|--amend|--reset-author|--dry-run")
         );
+    }
+
+    /// A repository with one commit and nothing staged beyond it.
+    fn committed() -> tempfile::TempDir {
+        let worktree = tempfile::tempdir().unwrap();
+        for args in [&["init", "--quiet"][..], &["add", "."]] {
+            std::fs::write(worktree.path().join("README.md"), "text\n").unwrap();
+            run(&worktree, args);
+        }
+        commit(&worktree).unwrap();
+        worktree
+    }
+
+    fn run(worktree: &tempfile::TempDir, args: &[&str]) -> String {
+        let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let output = gateway.run(args, Some(worktree.path())).unwrap();
+        assert!(output.success(), "git {args:?}: {}", output.stderr_str());
+        output.stdout_str().trim().to_string()
+    }
+
+    fn commit(worktree: &tempfile::TempDir) -> Result<String> {
+        let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        commit_staged(gateway, worktree.path(), "edit", "A", "a@example.com")
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_is_a_conflict() {
+        let worktree = committed();
+        let head = run(&worktree, &["rev-parse", "HEAD"]);
+
+        let error = commit(&worktree).unwrap_err();
+
+        assert!(error.is::<crate::error::Conflict>(), "{error:#}");
+        assert_eq!(
+            error.to_string(),
+            "the edit does not change the file, so there is nothing to commit"
+        );
+        assert_eq!(run(&worktree, &["rev-parse", "HEAD"]), head);
+    }
+
+    /// Git refuses a commit for other reasons too, and the caller would believe
+    /// that the edit is there already. With nothing staged as well: a commit
+    /// that failed after it moved `HEAD` looks just like that.
+    #[test]
+    fn a_commit_git_could_not_make_is_no_edit_without_a_change() {
+        for changed in [true, false] {
+            let worktree = committed();
+            if changed {
+                std::fs::write(worktree.path().join("README.md"), "other\n").unwrap();
+                run(&worktree, &["add", "."]);
+            }
+            std::fs::write(worktree.path().join(".git/index.lock"), "").unwrap();
+
+            let error = commit(&worktree).unwrap_err();
+
+            assert!(
+                !error.is::<crate::error::Conflict>(),
+                "{changed}: {error:#}"
+            );
+            assert!(
+                format!("{error:#}").contains("index.lock"),
+                "{changed}: {error:#}"
+            );
+        }
     }
 }
 

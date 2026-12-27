@@ -363,12 +363,22 @@ impl GitLabClient {
         Self::with_builder(token, base_url, builder, answers)
     }
 
+    /// Wait for a source that refuses requests for a while, as `patience` has
+    /// it, instead of failing.
+    pub(super) fn waiting(mut self, patience: super::patience::Patience) -> Self {
+        self.answers.wait_with(patience);
+        self
+    }
+
+    pub(super) fn patience(&self) -> Option<&super::patience::Patience> {
+        self.answers.patience()
+    }
+
     /// Get project metadata.
     pub async fn get_project(&self, project_id: &str) -> Result<GitLabProject> {
         // project_id can be integer ID or URL-encoded path (e.g., "group%2Fproject")
         let url = format!("{}/projects/{}", self.base_url, urlencoding(project_id));
-        let resp = self.client.get(&url).send().await.context("get project")?;
-        Ok(self.answers.read(resp).await?.0)
+        Ok(self.answers.get(&self.client, &url).await?.1)
     }
 
     /// List labels for a project.
@@ -466,13 +476,7 @@ impl GitLabClient {
             urlencoding(project_id),
             mr_iid
         );
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .context("get merge request approvals")?;
-        Ok(self.answers.read(resp).await?.0)
+        Ok(self.answers.get(&self.client, &url).await?.1)
     }
 
     /// List releases for a project.
