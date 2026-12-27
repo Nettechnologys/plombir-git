@@ -700,3 +700,75 @@ async fn mixed_accounts_are_rejected_on_git_websocket_and_public_page_requests()
             .contains("different accounts"));
     }
 }
+
+/// What is done for package clients surrounds the session gate, and each part
+/// has its place: the key of a NuGet client is a credential before the gate
+/// looks for one, the challenge goes on what the gate refuses, and npm gets its
+/// words last. A revoked session, refused by the gate itself, shows all three.
+#[tokio::test]
+async fn a_package_client_understands_the_refusal_of_the_session_gate() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let (jwt, user_id) = register_full(&base, "std_pkg", "std_pkg@example.test").await;
+    rg_db::ops::user_ops::invalidate_sessions(&db, user_id)
+        .await
+        .expect("revoke the session");
+    let bearer = format!("Bearer {jwt}");
+    let basic = "Basic realm=\"Plombir Git\"".to_string();
+    let cargo = format!("Cargo login_url=\"{base}/settings/tokens\"");
+    let packages = "/api/v1/repos/std_pkg/lib/packages";
+    let ask = |path: String, header: &'static str, value: String, by_browser: bool| {
+        let request = reqwest::Client::new()
+            .get(format!("{base}{path}"))
+            .header(header, value);
+        let request = if by_browser {
+            request.header("sec-fetch-site", "same-origin")
+        } else {
+            request
+        };
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            let challenge = response
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .map(|value| value.to_str().unwrap().to_owned());
+            (
+                challenge,
+                response.json::<serde_json::Value>().await.unwrap(),
+            )
+        }
+    };
+
+    for (path, header, value, challenge) in [
+        ("/nuget/publish/", "x-nuget-apikey", &jwt, &basic),
+        ("/nuget/publish", "x-nuget-apikey", &jwt, &basic),
+        ("/nuget/index.json", "authorization", &bearer, &basic),
+        ("/cargo/index/config.json", "authorization", &jwt, &cargo),
+    ] {
+        for by_browser in [false, true] {
+            let path = format!("{packages}{path}");
+            let (asked, body) = ask(path.clone(), header, value.clone(), by_browser).await;
+            assert_eq!(body["error"]["reason"], "session_revoked", "{path}: {body}");
+            let expected = (!by_browser).then(|| challenge.clone());
+            assert_eq!(asked, expected, "{path}, by a browser: {by_browser}");
+        }
+    }
+
+    let npm = format!("{packages}/npm/left-pad");
+    let (asked, body) = ask(npm.clone(), "authorization", bearer.clone(), false).await;
+    assert_eq!(asked.as_deref(), Some(&*basic));
+    assert_eq!(body["code"], "UNAUTHORIZED", "{body}");
+    assert!(body["error"].is_string(), "{body}");
+    let (asked, body) = ask(npm, "authorization", bearer.clone(), true).await;
+    assert_eq!(asked, None);
+    assert_eq!(body["error"]["reason"], "session_revoked", "{body}");
+
+    // Elsewhere the key is no credential, and nobody is asked to sign in.
+    let me = "/api/v1/users/me".to_string();
+    let (asked, body) = ask(me.clone(), "x-nuget-apikey", jwt.clone(), false).await;
+    assert_eq!(asked, None);
+    assert_eq!(body["error"]["reason"], serde_json::Value::Null, "{body}");
+    let (asked, body) = ask(me, "authorization", bearer, false).await;
+    assert_eq!(asked, None);
+    assert_eq!(body["error"]["reason"], "session_revoked", "{body}");
+}

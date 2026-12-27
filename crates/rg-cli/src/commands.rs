@@ -1076,7 +1076,8 @@ pub(crate) async fn cmd_import(
     let task = rg_core::import::service::start_import(
         db.connection(),
         &import_workers,
-        1, // user_id — in CLI mode, default to admin (ID 1)
+        // In CLI mode the import is the first account's, by default an administrator.
+        rg_core::import::service::Importer::for_operator(1),
         platform,
         source_url,
         target_owner.clone(),

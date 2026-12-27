@@ -415,19 +415,11 @@ fn apply_middleware(
             state.clone(),
             api::auth::session_standing_middleware,
         ))
-        // Outside the session gate, which reads the header this one fills in.
-        .layer(axum::middleware::from_fn(
-            crate::registry_challenge::accept_nuget_api_key,
-        ))
-        // Around the session gate, whose own refusals a package client has to
-        // understand too.
+        // Around the session gate: it fills in a header the gate reads, and a
+        // package client has to understand the gate's own refusals too.
         .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            crate::registry_challenge::challenge_registry_clients,
-        ))
-        // Around both, so that it sees their refusals too.
-        .layer(axum::middleware::from_fn(
-            crate::npm_errors::explain_refusals_to_npm,
+            std::sync::Arc::new(state.clone()),
+            crate::registry_challenge::serve_package_clients,
         ))
         // Inside the request id, so the refusal names one, and inside CORS, so
         // a documented cross-origin frontend reads it; before the session is

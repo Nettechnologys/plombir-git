@@ -326,9 +326,9 @@ async fn auto_merge_does_not_merge_a_head_it_was_not_woken_for() {
     );
 }
 
-/// Somebody else's merge reaches the base branch of `fixture` while the next
-/// rebase is pushed onto it, once. Returns that other merge.
-fn lose_the_base_once(fixture: &Fixture) -> String {
+/// Somebody else moves the base branch of `fixture` while a rebase is pushed onto
+/// it, the next `times`. Returns where they move it the first time.
+fn lose_the_base(fixture: &Fixture, times: usize) -> String {
     use std::os::unix::fs::PermissionsExt;
 
     let path = fixture.worktree.path();
@@ -338,18 +338,26 @@ fn lose_the_base_once(fixture: &Fixture) -> String {
     git(&["commit", "-qm", "somebody else's merge"], Some(path));
     git(&["push", "-q", "origin", "other"], Some(path));
     let other = rev_parse(path, "HEAD");
+    let base = rev_parse(path, "main");
     let hook = bare_path(fixture).join("hooks/pre-receive");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::write(
         &hook,
         format!(
             "#!/bin/sh\ncat >/dev/null\ncd \"${{GIT_DIR:-.}}\" || exit 1\n\
-             [ -e lost-once ] && exit 0\n: >lost-once\necho {other} >refs/heads/main\nexit 1\n"
+             [ \"$(cat lost 2>/dev/null | wc -l)\" -ge {times} ] && exit 0\necho >>lost\n\
+             if grep -q {other} refs/heads/main; then tip={base}; else tip={other}; fi\n\
+             echo $tip >refs/heads/main\nexit 1\n"
         ),
     )
     .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     other
+}
+
+fn times_lost(fixture: &Fixture) -> usize {
+    let lost = std::fs::read(bare_path(fixture).join("lost")).expect("nothing was lost");
+    lost.len()
 }
 
 /// Nothing wakes an auto-merge a second time when somebody else's merge gets to
@@ -358,7 +366,7 @@ fn lose_the_base_once(fixture: &Fixture) -> String {
 async fn an_auto_merge_that_lost_the_base_branch_goes_onto_the_new_tip() {
     let fixture = fixture("pin-lost-base").await;
     let bare = bare_path(&fixture);
-    let other = lose_the_base_once(&fixture);
+    let other = lose_the_base(&fixture, 1);
     rg_core::pull_request::enable_auto_merge(
         &fixture.db,
         &fixture.owner.username,
@@ -373,7 +381,7 @@ async fn an_auto_merge_that_lost_the_base_branch_goes_onto_the_new_tip() {
 
     let outcome = try_auto_merge(&fixture).await.expect("the second attempt");
 
-    assert!(bare.join("lost-once").exists(), "nothing was lost");
+    assert_eq!(times_lost(&fixture), 1);
     assert_eq!(outcome.status, "merged", "{:?}", outcome.reason);
     assert_eq!(rev_parse(&bare, "refs/heads/main^"), other);
 }
@@ -445,13 +453,7 @@ impl rg_core::ci::CiTrigger for NoCi {
     }
 }
 
-/// card_8b3d6710eaa7: losing that race is not a fault of the pull request, so its
-/// queue entry is not failed for it either.
-#[tokio::test]
-async fn a_queued_merge_that_lost_the_base_branch_goes_onto_the_new_tip() {
-    let fixture = fixture("pin-lost-queue").await;
-    let bare = bare_path(&fixture);
-    let other = lose_the_base_once(&fixture);
+async fn enqueue_a_rebase(fixture: &Fixture) {
     rg_db::ops::merge_queue_ops::enqueue(
         &fixture.db,
         fixture.repo.id,
@@ -462,30 +464,71 @@ async fn a_queued_merge_that_lost_the_base_branch_goes_onto_the_new_tip() {
     .await
     .expect("enqueue")
     .expect("the pull request is there");
+}
 
-    let run = rg_core::pull_request::process_repository_with_ci(
+/// One pass over the queue, which must end.
+async fn queue_pass(
+    fixture: &Fixture,
+) -> rg_core::pull_request::MergeQueueRun<rg_core::pull_request::MergeQueueProcessResult> {
+    let ci = rg_core::pull_request::ci::PipelineCi {
+        trigger: &NoCi,
+        write_pool: None,
+        docker_enabled: false,
+        external_runners: false,
+        allow_host_runner: false,
+        jwt_secret: None,
+        encryption_key: None,
+        external_url: None,
+        notifier: None,
+        storage_limits: Default::default(),
+    };
+    let pass = rg_core::pull_request::process_repository_with_ci(
         &fixture.db,
         &fixture.repo_root,
         &fixture.repo,
-        &rg_core::pull_request::ci::PipelineCi {
-            trigger: &NoCi,
-            write_pool: None,
-            docker_enabled: false,
-            external_runners: false,
-            allow_host_runner: false,
-            jwt_secret: None,
-            encryption_key: None,
-            external_url: None,
-            notifier: None,
-            storage_limits: Default::default(),
-        },
-    )
-    .await;
+        &ci,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(30), pass)
+        .await
+        .expect("the pass goes round in circles")
+}
+
+/// card_8b3d6710eaa7: losing that race is not a fault of the pull request, so its
+/// queue entry is not failed for it either.
+#[tokio::test]
+async fn a_queued_merge_that_lost_the_base_branch_goes_onto_the_new_tip() {
+    let fixture = fixture("pin-lost-queue").await;
+    let bare = bare_path(&fixture);
+    let other = lose_the_base(&fixture, 1);
+    enqueue_a_rebase(&fixture).await;
+
+    let run = queue_pass(&fixture).await;
 
     assert!(run.error.is_none(), "{:?}", run.error);
-    assert!(bare.join("lost-once").exists(), "nothing was lost");
+    assert_eq!(times_lost(&fixture), 1);
     assert_eq!(run.done.merged, vec![1], "{:?}", run.done);
     assert_eq!(rev_parse(&bare, "refs/heads/main^"), other);
+}
+
+/// A base branch that never stands still does not keep a pass from the other
+/// repositories: it comes back to the entry the next time (review W16Q-N5).
+#[tokio::test]
+async fn a_queued_merge_that_keeps_losing_the_base_branch_waits_for_the_next_pass() {
+    let fixture = fixture("pin-lost-often").await;
+    lose_the_base(&fixture, 20);
+    enqueue_a_rebase(&fixture).await;
+
+    let run = queue_pass(&fixture).await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(times_lost(&fixture), 6, "{:?}", run.done);
+    assert!(run.done.waiting_reason.is_some(), "{:?}", run.done);
+    let entry = rg_db::ops::merge_queue_ops::find_by_pr(&fixture.db, 1);
+    let entry = entry.await.unwrap().expect("the entry stays");
+    assert_eq!(entry.status, "queued");
+
+    std::fs::remove_file(bare_path(&fixture).join("hooks/pre-receive")).unwrap();
+    let run = queue_pass(&fixture).await;
+    assert_eq!(run.done.merged, vec![1], "{:?}", run.done);
 }
 
 /// The gate's verdict, with the caller's pin removed from the picture: the REST

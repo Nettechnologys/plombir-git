@@ -95,12 +95,13 @@ impl LeaseHold {
     }
 }
 
-/// How often work that may take longer than its lease says that it goes on. The
-/// leases last hours, so a database that is away for one is no harm.
+/// How often work that may take longer than its lease says that it goes on: a
+/// third of the shortest lease there is, the quarter of an hour of a publication,
+/// so that one renewal may fail.
 const RENEW_EVERY: Duration = if cfg!(test) {
     Duration::from_millis(100)
 } else {
-    Duration::from_secs(10 * 60)
+    Duration::from_secs(5 * 60)
 };
 
 impl LeaseHold {

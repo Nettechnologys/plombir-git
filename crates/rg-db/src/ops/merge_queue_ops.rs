@@ -394,7 +394,8 @@ pub async fn clear_merge_group(
 }
 
 /// Take a queued entry for its merge. It got that far, so it does not count as
-/// failing any more.
+/// failing any more, unless its last merge was cut short ([`release`]): then
+/// `failing_since` says when that one began.
 pub async fn claim(db: &DatabaseConnection, entry_id: i64, attempt_number: i64) -> Result<bool> {
     let now = Utc::now();
     let result = QueueEntity::update_many()
@@ -402,9 +403,10 @@ pub async fn claim(db: &DatabaseConnection, entry_id: i64, attempt_number: i64) 
             merge_queue_entry::Column::Status,
             sea_orm::sea_query::Expr::value("running"),
         )
+        // In this order: MySQL reads the columns as they are by then.
         .col_expr(
             merge_queue_entry::Column::FailingSince,
-            sea_orm::sea_query::Expr::value(Option::<DateTime<Utc>>::None),
+            sea_orm::sea_query::Expr::col(merge_queue_entry::Column::StartedAt).into(),
         )
         .col_expr(
             merge_queue_entry::Column::StartedAt,
@@ -438,10 +440,14 @@ pub enum Released {
 
 /// Give back an entry that was claimed for a merge which did not take place and
 /// may be tried again: to the queue, unless [`withdraw_in_transaction`] came by.
+///
+/// If the merge was `cut_short`, because the server that made it is gone, the
+/// entry keeps its `started_at`, for the next [`claim`] to remember it by.
 pub async fn release(
     db: &DatabaseConnection,
     entry_id: i64,
     attempt_number: i64,
+    cut_short: bool,
 ) -> Result<Released> {
     let held = |update: UpdateMany<QueueEntity>| {
         update
@@ -449,25 +455,26 @@ pub async fn release(
             .filter(merge_queue_entry::Column::AttemptNumber.eq(attempt_number))
             .filter(merge_queue_entry::Column::Status.eq("running"))
     };
-    let queued = held(
-        QueueEntity::update_many()
-            .col_expr(
-                merge_queue_entry::Column::Status,
-                sea_orm::sea_query::Expr::value("queued"),
-            )
-            .col_expr(
-                merge_queue_entry::Column::StartedAt,
-                sea_orm::sea_query::Expr::value(Option::<DateTime<Utc>>::None),
-            )
-            .col_expr(
-                merge_queue_entry::Column::UpdatedAt,
-                sea_orm::sea_query::Expr::value(Utc::now()),
-            ),
-    )
-    .filter(merge_queue_entry::Column::FailureReason.is_null())
-    .exec(db)
-    .await
-    .context("db: release merge-queue entry")?;
+    let mut queued = failing_since(None)
+        .col_expr(
+            merge_queue_entry::Column::Status,
+            sea_orm::sea_query::Expr::value("queued"),
+        )
+        .col_expr(
+            merge_queue_entry::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(Utc::now()),
+        );
+    if !cut_short {
+        queued = queued.col_expr(
+            merge_queue_entry::Column::StartedAt,
+            sea_orm::sea_query::Expr::value(Option::<DateTime<Utc>>::None),
+        );
+    }
+    let queued = held(queued)
+        .filter(merge_queue_entry::Column::FailureReason.is_null())
+        .exec(db)
+        .await
+        .context("db: release merge-queue entry")?;
     if queued.rows_affected == 1 {
         return Ok(Released::Queued);
     }

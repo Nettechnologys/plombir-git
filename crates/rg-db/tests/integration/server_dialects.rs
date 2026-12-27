@@ -7,9 +7,9 @@
 //! file.
 
 use rg_db::entities::{
-    access_token, audit_log, ci_environment, commit_status, milestone, mirror, mirror_sync_lease,
-    notification, oauth_account, protected_branch, protected_tag, pull_request, push_mirror,
-    release, repository, wiki_page,
+    access_token, audit_log, ci_environment, commit_status, lfs_object, milestone, mirror,
+    mirror_sync_lease, notification, oauth_account, oci_publication_lease, protected_branch,
+    protected_tag, pull_request, push_mirror, release, repository, wiki_page,
 };
 use rg_db::ops::ci_schedule_ops::{self, TickClaim};
 use rg_db::ops::imported_object_ops::{self, ObjectKind, SourceRepository};
@@ -18,11 +18,11 @@ use rg_db::ops::oci_ops::{self, ManifestInsertOutcome};
 use rg_db::ops::sso_provider_ops::{self, SsoProviderInput, SsoProviderUpdate};
 use rg_db::ops::{
     artifact_ops, audit_log_ops, branch_push_ops, ci_environment_ops, commit_status_ops,
-    email_confirmation_ops, login_log_ops, mirror_ops, notification_ops, npm_dist_tag_ops,
-    oauth_account_ops, org_ops, package_file_ops, package_ops, package_registry_ops,
-    package_version_ops, pipeline_matrix_ops, pipeline_ops, protected_branch_ops,
-    protected_tag_ops, pull_request_ops, push_mirror_ops, release_ops, runner_ops,
-    thread_subscription_ops, user_ops, wiki_page_ops,
+    email_confirmation_ops, lfs_object_ops, login_log_ops, mirror_ops, notification_ops,
+    npm_dist_tag_ops, oauth_account_ops, org_ops, package_file_ops, package_ops,
+    package_registry_ops, package_version_ops, pipeline_matrix_ops, pipeline_ops,
+    protected_branch_ops, protected_tag_ops, pull_request_ops, push_mirror_ops, release_ops,
+    runner_ops, thread_subscription_ops, user_ops, wiki_page_ops,
 };
 use rg_db::sea_orm::sea_query::Expr;
 use rg_db::sea_orm::{
@@ -256,6 +256,93 @@ async fn an_insert_that_yields_says_so_on_every_backend() {
         .expect("insert the manifest");
         assert_eq!(outcome, expected);
     }
+}
+
+/// card_695cbb087758: a publication says that it goes on, and nobody can say it
+/// for another. An update that finds the row says so also when the time in it
+/// is the one it writes.
+#[tokio::test]
+async fn a_publication_renews_its_own_lease_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let now = chrono::Utc::now();
+    let object = lfs_object_ops::create(
+        db,
+        lfs_object::ActiveModel {
+            repo_id: Set(fixture.repo_id),
+            oid: Set(format!("{:0>64}", uuid::Uuid::new_v4().simple())),
+            size: Set(1),
+            uploaded: Set(false),
+            created_at: Set(now),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("register an LFS object");
+    let key = format!("oci/{}", uuid::Uuid::new_v4().simple());
+
+    let run_out = |minutes| chrono::Utc::now() - chrono::Duration::minutes(minutes);
+    let bid = |token: &'static str, minutes| {
+        let (key, id) = (key.clone(), object.id);
+        async move {
+            let object = lfs_object_ops::bid_for_publication_lease(db, id, token, run_out(minutes))
+                .await
+                .expect("bid for the object");
+            let blob = oci_ops::bid_for_publication_lease(db, &key, token, run_out(minutes))
+                .await
+                .expect("bid for the key");
+            (object, blob)
+        }
+    };
+    let renew = |token: &'static str| {
+        let (key, id) = (key.clone(), object.id);
+        async move {
+            let object = lfs_object_ops::renew_publication_lease(db, id, token)
+                .await
+                .expect("renew the lease of the object");
+            let blob = oci_ops::renew_publication_lease(db, &key, token)
+                .await
+                .expect("renew the lease of the key");
+            (object, blob)
+        }
+    };
+    use lfs_object_ops::PublicationLeaseBid as ObjectBid;
+    use oci_ops::PublicationLeaseBid as BlobBid;
+
+    assert_eq!(
+        bid("a-push", 15).await,
+        (ObjectBid::Granted, BlobBid::Granted)
+    );
+    lfs_object::Entity::update_many()
+        .col_expr(lfs_object::Column::PublisherSince, Expr::value(run_out(16)))
+        .filter(lfs_object::Column::Id.eq(object.id))
+        .exec(db)
+        .await
+        .expect("age the lease of the object");
+    oci_publication_lease::Entity::update_many()
+        .col_expr(
+            oci_publication_lease::Column::Since,
+            Expr::value(run_out(16)),
+        )
+        .filter(oci_publication_lease::Column::StorageKey.eq(key.as_str()))
+        .exec(db)
+        .await
+        .expect("age the lease of the key");
+
+    assert_eq!(renew("another-push").await, (false, false));
+    assert_eq!(renew("a-push").await, (true, true));
+    assert_eq!(renew("a-push").await, (true, true), "in the same second");
+    assert_eq!(
+        bid("another-push", 15).await,
+        (ObjectBid::Busy, BlobBid::Busy)
+    );
+
+    // Whoever took it over has it, and the first one is told.
+    assert_eq!(
+        bid("another-push", -1).await,
+        (ObjectBid::TakenOver, BlobBid::TakenOver)
+    );
+    assert_eq!(renew("a-push").await, (false, false));
 }
 
 /// A job prints whatever its commands print. PostgreSQL has no NUL in its text,

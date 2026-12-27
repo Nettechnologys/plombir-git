@@ -20,6 +20,8 @@ use axum::http::{Method, StatusCode};
 use sea_orm::{ConnectionTrait, EntityTrait};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use rg_http::hearing::Hearing;
+
 use crate::common::{create_initialised_repo, register_full, spawn_test_app_with_db};
 
 const PROTOCOL: &str = "x-plombir-git-runner-protocol";
@@ -293,6 +295,44 @@ impl Seeded {
     }
 }
 
+/// What the runner watchdog hears, without the time it takes.
+struct Watchdog {
+    hearing: Hearing,
+    now: std::time::Instant,
+}
+
+impl Watchdog {
+    fn new() -> Self {
+        Self {
+            hearing: Hearing::default(),
+            now: std::time::Instant::now(),
+        }
+    }
+
+    /// Listen once more, ten seconds later, while runners speak to `write`.
+    async fn listens(&mut self, db: &rg_db::DatabaseConnection, write: &rg_db::DatabaseConnection) {
+        self.now += Duration::from_secs(10);
+        self.hearing.listen(self.now, db, write).await;
+    }
+
+    async fn listens_through(
+        &mut self,
+        db: &rg_db::DatabaseConnection,
+        write: &rg_db::DatabaseConnection,
+        minutes: u32,
+    ) {
+        for _ in 0..minutes * 6 {
+            self.listens(db, write).await;
+        }
+    }
+
+    /// Hear for `minutes` whatever is said, and that after a first look.
+    async fn listens_for(&mut self, db: &rg_db::DatabaseConnection, minutes: u32) {
+        self.listens(db, db).await;
+        self.listens_through(db, db, minutes).await;
+    }
+}
+
 pub(crate) async fn job_log(db: &rg_db::DatabaseConnection, job_id: i64) -> String {
     rg_db::ops::pipeline_ops::get_job_log_slice(db, job_id, 0, 100_000)
         .await
@@ -551,10 +591,12 @@ async fn a_runner_that_names_no_jobs_and_asks_for_work_has_let_go_of_its_job() {
     assert_eq!(started.status(), StatusCode::OK);
 
     // A question about the job is a word about it, whoever else asks for work.
+    let mut watchdog = Watchdog::new();
     lost.silent_for(&db, 11).await;
+    watchdog.listens_for(&db, 11).await;
     let status = ask(Method::GET, about(&lost, "status")).await.unwrap();
     assert_eq!(status.status(), StatusCode::OK);
-    rg_http::sweep_stuck_jobs(&state).await;
+    rg_http::sweep_stuck_jobs(&state, &watchdog.hearing).await;
     assert_eq!(lost.job(&db).await.status, "running");
 
     // It asks for work, and is alive, and says nothing about the job.
@@ -570,9 +612,10 @@ async fn a_runner_that_names_no_jobs_and_asks_for_work_has_let_go_of_its_job() {
     let started = ask(Method::POST, about(&next, "start")).await.unwrap();
     assert_eq!(started.status(), StatusCode::OK);
     next.job_unheard_of(&db).await;
+    watchdog.listens_for(&db, 11).await;
     assert_eq!(beat().await.unwrap().status(), StatusCode::OK);
 
-    rg_http::sweep_stuck_jobs(&state).await;
+    rg_http::sweep_stuck_jobs(&state, &watchdog.hearing).await;
     assert_eq!(lost.job(&db).await.status, "failed");
     assert_eq!(lost.pipeline_status(&db).await, "failed");
     let log = job_log(&db, lost.job_id).await;
@@ -620,9 +663,11 @@ async fn what_a_runner_says_about_a_job_keeps_it_alive_whatever_else_the_runner_
         let beat = ask(Method::POST, "heartbeat".to_string()).send().await;
         assert_eq!(beat.unwrap().status(), StatusCode::OK);
         held.job_unheard_of_for(&db, 11).await;
+        let mut watchdog = Watchdog::new();
+        watchdog.listens_for(&db, 11).await;
 
         assert_eq!(word.send().await.unwrap().status(), StatusCode::OK);
-        rg_http::sweep_stuck_jobs(&state).await;
+        rg_http::sweep_stuck_jobs(&state, &watchdog.hearing).await;
         let kept = held.job(&db).await;
         assert_eq!(kept.status, "running", "{what}");
         let minute_ago = chrono::Utc::now().naive_utc() - chrono::Duration::minutes(1);
@@ -1066,6 +1111,14 @@ async fn an_unreadable_list_of_jobs_is_refused_and_ends_nothing() {
 
 impl Seeded {
     /// Nothing has been heard of the runner, or of its job, for `minutes`.
+    async fn is_offline(&self, db: &rg_db::DatabaseConnection) {
+        let sql = format!(
+            "UPDATE runners SET status = 'offline' WHERE id = {}",
+            self.runner_id
+        );
+        db.execute_unprepared(&sql).await.unwrap();
+    }
+
     async fn silent_for(&self, db: &rg_db::DatabaseConnection, minutes: i64) {
         let then = (chrono::Utc::now().naive_utc() - chrono::Duration::minutes(minutes))
             .format("%Y-%m-%d %H:%M:%S");
@@ -1109,7 +1162,9 @@ async fn a_silent_runner_loses_what_it_started_and_gives_back_what_it_did_not() 
     unstarted.silent_for(&db, 3).await;
     started.silent_for(&db, 3).await;
 
-    rg_http::retire_silent_runners(&state).await;
+    let mut watchdog = Watchdog::new();
+    watchdog.listens_for(&db, 3).await;
+    rg_http::retire_silent_runners(&state, &watchdog.hearing).await;
 
     assert_eq!(unstarted.job(&db).await.status, "pending");
     assert_eq!(unstarted.runner_status(&db).await, "offline");
@@ -1133,6 +1188,72 @@ async fn a_silent_runner_loses_what_it_started_and_gives_back_what_it_did_not() 
     );
 }
 
+/// card_cb86a7397c58: while the database takes no heartbeat, every runner looks
+/// silent. That time is not theirs, and one that is there says so once it can.
+/// One that is not loses its job after its whole time.
+#[tokio::test]
+async fn what_the_server_could_not_hear_is_no_silence_of_a_runner() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let scratch = tempfile::tempdir().unwrap();
+    let state = crate::common::build_test_app_state(db.clone(), scratch.path().to_path_buf());
+    // A database without tables takes no heartbeat.
+    let broken = rg_db::sea_orm::Database::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    for (name, heard_before) in [("outage", 1), ("outage-at-the-start", 0)] {
+        let here = seed(&base, &db, &format!("{name}-here"), "echo deploy").await;
+        let gone = seed(&base, &db, &format!("{name}-gone"), "echo deploy").await;
+        let stopped = seed(&base, &db, &format!("{name}-stopped"), "echo deploy").await;
+        for seeded in [&here, &gone, &stopped] {
+            seeded.begin(&base).await;
+            seeded.silent_for(&db, 30).await;
+        }
+        // Its job is all that is left to look at.
+        stopped.is_offline(&db).await;
+        let ended = async || {
+            let mut ended = Vec::new();
+            for (who, seeded) in [("here", &here), ("gone", &gone), ("stopped", &stopped)] {
+                match seeded.job(&db).await.status.as_str() {
+                    "running" => {}
+                    "failed" => ended.push(who),
+                    other => panic!("{name}, {who}: {other}"),
+                }
+            }
+            ended
+        };
+        let mut watchdog = Watchdog::new();
+        let sweep = async |watchdog: &Watchdog| {
+            rg_http::sweep_stuck_jobs(&state, &watchdog.hearing).await;
+            rg_http::retire_silent_runners(&state, &watchdog.hearing).await;
+        };
+        watchdog.listens_for(&db, heard_before).await;
+        watchdog.listens_through(&db, &broken, 30).await;
+        watchdog.listens(&db, &db).await;
+        sweep(&watchdog).await;
+        assert_eq!(
+            ended().await,
+            [""; 0],
+            "{name}: nobody could say a word yet"
+        );
+
+        // Any other time than before is another word.
+        here.silent_for(&db, 20).await;
+        watchdog.listens_for(&db, 2).await;
+        here.silent_for(&db, 15).await;
+        sweep(&watchdog).await;
+        assert_eq!(ended().await, ["gone"], "{name}");
+        assert_eq!(gone.runner_status(&db).await, "offline", "{name}");
+        assert_eq!(here.runner_status(&db).await, "busy", "{name}");
+
+        watchdog.listens_for(&db, 8).await;
+        here.silent_for(&db, 10).await;
+        sweep(&watchdog).await;
+        assert_eq!(ended().await, ["gone", "stopped"], "{name}");
+        // Of no use to the next round.
+        here.is_offline(&db).await;
+    }
+}
+
 /// A runner that is stopped before the server took the end of its job is
 /// `offline`, so only the sweep of stuck jobs still looks at that one.
 #[tokio::test]
@@ -1150,8 +1271,9 @@ async fn a_started_job_nobody_reports_is_ended_by_the_sweep_and_not_requeued() {
         .await;
     assert_eq!(seeded.job(&db).await.status, "running");
 
-    seeded.silent_for(&db, 11).await;
-    rg_http::sweep_stuck_jobs(&state).await;
+    let mut watchdog = Watchdog::new();
+    watchdog.listens_for(&db, 11).await;
+    rg_http::sweep_stuck_jobs(&state, &watchdog.hearing).await;
     assert_eq!(seeded.job(&db).await.status, "failed");
     assert_eq!(seeded.pipeline_status(&db).await, "failed");
 }
@@ -1412,8 +1534,9 @@ async fn a_late_finish_does_not_bring_an_offline_runner_back() {
     let state = crate::common::build_test_app_state(db.clone(), scratch.path().to_path_buf());
     let seeded = seed(&base, &db, "late-offline", "echo deploy").await;
     let attempt = seeded.begin(&base).await;
-    seeded.silent_for(&db, 3).await;
-    rg_http::retire_silent_runners(&state).await;
+    let mut watchdog = Watchdog::new();
+    watchdog.listens_for(&db, 3).await;
+    rg_http::retire_silent_runners(&state, &watchdog.hearing).await;
     assert_eq!(seeded.job(&db).await.status, "failed");
     assert_eq!(seeded.runner_status(&db).await, "offline");
 

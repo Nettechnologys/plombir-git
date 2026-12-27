@@ -15,6 +15,8 @@
 //! this module says which addresses it applies to and puts the challenge on
 //! every `401` that leaves them, whichever layer produced it.
 
+use std::sync::Arc;
+
 use axum::extract::{OriginalUri, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -79,7 +81,7 @@ pub(crate) fn is_registry_path(path: &str) -> bool {
 }
 
 /// Whether the npm client reads or writes at this address.
-pub(crate) fn is_npm_registry_path(path: &str) -> bool {
+fn is_npm_registry_path(path: &str) -> bool {
     is_registry_path(path) && path.split('/').nth(7) == Some("npm")
 }
 
@@ -93,31 +95,45 @@ pub(crate) fn addresses_a_registry(parts: &Parts) -> bool {
     is_registry_path(uri.path())
 }
 
-/// Put the challenge on a `401` leaving a registry address.
+/// Everything a package client needs beyond the rest of the API, in one layer
+/// around the session gate and the token bridge, because a revoked session and a
+/// dead token are refused there, before any handler. One layer and not three:
+/// every request of the server pays for it, and few come from a package client.
 ///
-/// Around the session gate and the token bridge, because a revoked session and
-/// a dead token are refused there, before any handler.
+/// The order is part of it. The key of a NuGet client is put where the gate looks
+/// for a credential before the gate runs. The challenge goes on what comes back,
+/// and npm's words are chosen last, for whatever is refused by then.
 ///
-/// Not for a browser, which says so in `Sec-Fetch-Site`: a `Basic` challenge
-/// makes it open a password window of its own over the page, and the web
-/// interface reads some of these addresses with its session.
-pub(crate) async fn challenge_registry_clients(
-    State(state): State<AppState>,
-    request: Request,
+/// Neither of the last two is for a browser, which says so in `Sec-Fetch-Site`. A
+/// `Basic` challenge makes it open a password window of its own over the page,
+/// and the web interface reads some of these addresses with its session and takes
+/// refusals apart like the rest of the API.
+pub(crate) async fn serve_package_clients(
+    State(state): State<Arc<AppState>>,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let scheme = scheme_of(request.uri().path())
-        .filter(|_| !request.headers().contains_key("sec-fetch-site"));
-    let Some(scheme) = scheme else {
+    let path = request.uri().path();
+    let Some(scheme) = scheme_of(path) else {
         return next.run(request).await;
     };
-    let challenge = challenge(scheme, &state, request.headers());
+    let by_browser = request.headers().contains_key("sec-fetch-site");
+    let for_npm = !by_browser && is_npm_registry_path(path);
+    let challenge = (!by_browser).then(|| challenge(scheme, &state, request.headers()));
+    if publishes_to_nuget(path) {
+        accept_nuget_api_key(request.headers_mut());
+    }
+
     let mut response = next.run(request).await;
-    if response.status() == StatusCode::UNAUTHORIZED {
+
+    if let Some(challenge) = challenge.filter(|_| response.status() == StatusCode::UNAUTHORIZED) {
         response
             .headers_mut()
             .entry(header::WWW_AUTHENTICATE)
             .or_insert(challenge);
+    }
+    if for_npm {
+        response = crate::npm_errors::explain_refusal_to_npm(response).await;
     }
     response
 }
@@ -130,25 +146,23 @@ pub(crate) async fn challenge_registry_clients(
 /// the server looks for one, and is checked there. An `Authorization` that is
 /// already present is kept: a source with a stored password needs no key, and
 /// its users are told to put any word there.
-pub(crate) async fn accept_nuget_api_key(mut request: Request, next: Next) -> Response {
-    if publishes_to_nuget(request.uri().path())
-        && !request.headers().contains_key(header::AUTHORIZATION)
-    {
-        let bearer = request
-            .headers()
-            .get("x-nuget-apikey")
-            .and_then(|key| key.to_str().ok())
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .and_then(|key| HeaderValue::from_str(&format!("Bearer {key}")).ok());
-        if let Some(mut bearer) = bearer {
-            bearer.set_sensitive(true);
-            request.headers_mut().insert(header::AUTHORIZATION, bearer);
-        }
+fn accept_nuget_api_key(headers: &mut HeaderMap) {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return;
     }
-    next.run(request).await
+    let bearer = headers
+        .get("x-nuget-apikey")
+        .and_then(|key| key.to_str().ok())
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .and_then(|key| HeaderValue::from_str(&format!("Bearer {key}")).ok());
+    if let Some(mut bearer) = bearer {
+        bearer.set_sensitive(true);
+        headers.insert(header::AUTHORIZATION, bearer);
+    }
 }
 
+/// Every such address is one of [`is_registry_path`] too.
 fn publishes_to_nuget(path: &str) -> bool {
     let Some(tail) = path.strip_prefix("/api/v1/repos/") else {
         return false;

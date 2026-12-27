@@ -267,8 +267,9 @@ const ANCHORED: &[AnchoredFile] = &[
         "api/imports.rs",
         &[
             // The owner plays the part the repository plays elsewhere: an
-            // import task is scoped to the account that started it.
-            ("id", &["import_task_of_user"]),
+            // import task is scoped to the account that started it. Canceling
+            // one also asks who administers the repository it writes to.
+            ("id", &["import_task_of_user", "import_task_to_cancel"]),
         ],
     ),
     (

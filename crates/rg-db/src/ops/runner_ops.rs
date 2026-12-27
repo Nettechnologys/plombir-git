@@ -102,6 +102,32 @@ async fn register_runner_once(
     Ok((runner, token))
 }
 
+/// Whether a heartbeat could be written now: an error says why not. It is one of
+/// no runner, and changes nothing.
+pub async fn take_a_write(db: &DatabaseConnection) -> Result<()> {
+    RunnerEntity::update_many()
+        .col_expr(Column::LastSeenAt, Expr::value(Utc::now()))
+        .filter(Column::Id.eq(0))
+        .exec(db)
+        .await
+        .context("db: write the heartbeat of no runner")?;
+    Ok(())
+}
+
+/// When every runner was last heard of that is to say something now and then: one
+/// that is not `offline`.
+pub async fn last_words(db: &DatabaseConnection) -> Result<Vec<(i64, chrono::DateTime<Utc>)>> {
+    RunnerEntity::find()
+        .select_only()
+        .column(Column::Id)
+        .column(Column::LastSeenAt)
+        .filter(Column::Status.is_in(["online", "busy"]))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: read the last heartbeats of runners")
+}
+
 /// Update runner heartbeat and the liveness of its executing job atomically.
 ///
 /// Runner authentication refreshes this on `/heartbeat`, which the external
@@ -337,7 +363,7 @@ pub async fn mark_busy_runner_online(db: &impl ConnectionTrait, runner_id: i64) 
 ///
 /// The two writes are only correct together, and the watchdog used to make them
 /// separately, in the order that disarms its own retry: `status = 'offline'`
-/// first, then the job reset. `find_offline_runners` selects on
+/// first, then the job reset. [`last_words`] selects on
 /// `status IN ('online', 'busy')`, so a reset that failed after the status
 /// landed left jobs pinned to a runner that branch would never look at again —
 /// the loop had written the row out of its own selection (card_4d1d8b9fba56).

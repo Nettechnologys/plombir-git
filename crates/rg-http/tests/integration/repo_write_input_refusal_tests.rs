@@ -154,7 +154,10 @@ async fn saving_a_file_without_a_change_says_there_is_none() {
             )
             .await;
         assert_eq!(status, 409, "{content:?}: {body}");
-        assert!(message(&body).contains("does not change"), "{body}");
+        assert_eq!(
+            message(&body),
+            "the edit does not change the file, so there is nothing to commit"
+        );
     }
     assert_eq!(fixture.head(), head, "a refused edit commits nothing");
 }

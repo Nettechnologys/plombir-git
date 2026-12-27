@@ -38,7 +38,8 @@ use tokio::io::AsyncWriteExt;
 
 use crate::import::github_client::{ApiDialect, GitHubAsset};
 use crate::import::gitlab_client::GitLabReleaseLink;
-use crate::lfs::fetch::{send_with_retry, LfsSourceGuard};
+use crate::import::patience::Patience;
+use crate::lfs::fetch::{send_with_retry_unless, LfsSourceGuard};
 use crate::net::HttpOrigin;
 
 /// The API the release list came from, which decides where a file's bytes are
@@ -133,6 +134,7 @@ pub(crate) struct ReleaseAssetFetcher<'a> {
     limits: crate::storage_quota::StorageLimits,
     pass_allowance: crate::clone_budget::PassAllowance,
     clients: HashMap<HttpOrigin, reqwest::Client>,
+    patience: Option<&'a Patience>,
 }
 
 impl<'a> ReleaseAssetFetcher<'a> {
@@ -179,7 +181,15 @@ impl<'a> ReleaseAssetFetcher<'a> {
             limits,
             pass_allowance,
             clients: HashMap::new(),
+            patience: None,
         })
+    }
+
+    /// Wait for a source that refuses requests for a while, as `patience` has
+    /// it, instead of leaving the file out.
+    pub(super) fn waiting(mut self, patience: Option<&'a Patience>) -> Self {
+        self.patience = patience;
+        self
     }
 
     /// Store every asset of the release `release_id` (tagged `tag_name`),
@@ -330,7 +340,7 @@ impl<'a> ReleaseAssetFetcher<'a> {
             }
         }
 
-        let response = match self.open(wanted.url, wanted.accept).await {
+        let response = match self.open(wanted.url, wanted.accept).await? {
             Ok(response) => response,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -429,9 +439,44 @@ impl<'a> ReleaseAssetFetcher<'a> {
         Ok(Ok(()))
     }
 
-    /// The source's answer to a GET of `url`, following its redirects one hop
-    /// at a time, or why the download cannot be had.
+    /// What [`Self::ask`] answers once the source does not refuse for a while,
+    /// as long as that is waited for.
     async fn open(
+        &mut self,
+        url: reqwest::Url,
+        accept: &'static str,
+    ) -> Result<std::result::Result<reqwest::Response, String>> {
+        let mut refused = 0;
+        loop {
+            let response = match self.ask(url.clone(), accept).await {
+                Ok(response) => response,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            let status = response.status();
+            if status == reqwest::StatusCode::OK {
+                return Ok(Ok(response));
+            }
+            // Another host the source sent the download to has limits of its
+            // own.
+            let of_source = HttpOrigin::from_url(response.url())
+                .is_some_and(|origin| origin == self.source_origin);
+            let waited = match self.patience.filter(|_| of_source) {
+                Some(patience) => {
+                    let refusal = crate::import::refused_answer("the source", response).await;
+                    patience.wait_out(refusal.back, refused).await?
+                }
+                None => false,
+            };
+            if !waited {
+                return Ok(Err(format!("the source answered {status} to the download")));
+            }
+            refused += 1;
+        }
+    }
+
+    /// The source's answer to a GET of `url`, following its redirects one hop
+    /// at a time, or why there is none.
+    async fn ask(
         &mut self,
         mut url: reqwest::Url,
         accept: &'static str,
@@ -448,7 +493,11 @@ impl<'a> ReleaseAssetFetcher<'a> {
             }
             let client = self.client_for(&url, origin)?;
             let credential = self.credential.clone().filter(|_| same_origin);
-            let response = send_with_retry(|| {
+            // The source says when it answers again, which `open` waits for.
+            let waited_for = |response: &reqwest::Response| {
+                same_origin && self.patience.is_some() && crate::import::names_its_time(response)
+            };
+            let response = send_with_retry_unless(waited_for, || {
                 let request = client.get(url.clone()).header(ACCEPT, accept);
                 match &credential {
                     Some((name, value)) => request.header(name.clone(), value.clone()),
@@ -477,9 +526,6 @@ impl<'a> ReleaseAssetFetcher<'a> {
                     })?;
                 url = next;
                 continue;
-            }
-            if status != reqwest::StatusCode::OK {
-                return Err(format!("the source answered {status} to the download"));
             }
             return Ok(response);
         }

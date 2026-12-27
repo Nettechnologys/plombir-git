@@ -504,11 +504,21 @@ impl GitHubClient {
         Self::new_gitea(token, destination)
     }
 
+    /// Wait for a source that refuses requests for a while, as `patience` has
+    /// it, instead of failing.
+    pub(super) fn waiting(mut self, patience: super::patience::Patience) -> Self {
+        self.answers.wait_with(patience);
+        self
+    }
+
+    pub(super) fn patience(&self) -> Option<&super::patience::Patience> {
+        self.answers.patience()
+    }
+
     /// Get repository metadata.
     pub async fn get_repo(&self, owner: &str, repo: &str) -> Result<GitHubRepo> {
         let url = format!("{}/repos/{}/{}", self.base_url, owner, repo);
-        let resp = self.client.get(&url).send().await.context("get repo")?;
-        Ok(self.answers.read(resp).await?.0)
+        Ok(self.answers.get(&self.client, &url).await?.1)
     }
 
     /// List all labels for a repository.

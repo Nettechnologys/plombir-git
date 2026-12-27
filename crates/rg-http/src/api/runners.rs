@@ -4137,8 +4137,8 @@ pub enum HeartbeatRefresh {
 /// on SQLite, a turn on the instance's one write lock — so N idle runners used
 /// to cost N writes every poll interval for a fact nothing reads at that
 /// resolution (card_c6dd2bed5613). Its readers are coarse: a runner goes
-/// offline after 90 s without a refresh (`find_offline_runners`) and a running
-/// job is reclaimed after 600 s without one (`find_stuck_jobs`), and the
+/// offline after 90 s without a refresh ([`crate::hearing::RUNNER_SILENCE`]) and a running
+/// job is reclaimed after 600 s without one ([`crate::hearing::JOB_SILENCE`]), and the
 /// runner's own `/heartbeat` — which always writes — comes every 30 s. Fifteen
 /// seconds of staleness moves neither deadline.
 const OPPORTUNISTIC_REFRESH_WINDOW: chrono::Duration = chrono::Duration::seconds(15);

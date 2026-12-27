@@ -2473,23 +2473,26 @@ mod job_tag_matching_tests {
     }
 }
 
-/// Find stuck jobs: "assigned"/"running" but not updated within timeout.
-pub async fn find_stuck_jobs(
+/// When every job at work was last heard of, `assigned` or `running`, with its
+/// attempt.
+pub async fn last_words_of_jobs(
     db: &DatabaseConnection,
-    timeout_secs: i64,
-) -> Result<Vec<pipeline_job::Model>> {
-    let cutoff = chrono::Utc::now().naive_utc() - chrono::Duration::seconds(timeout_secs);
-
-    pipeline_job::Entity::find()
+) -> Result<Vec<(i64, (i64, chrono::NaiveDateTime))>> {
+    let words: Vec<(i64, i64, chrono::NaiveDateTime)> = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .column(pipeline_job::Column::Attempt)
+        .column(pipeline_job::Column::UpdatedAt)
         .filter(pipeline_job::Column::Status.is_in(["assigned", "running"]))
-        .filter(
-            pipeline_job::Column::UpdatedAt
-                .is_not_null()
-                .and(pipeline_job::Column::UpdatedAt.lte(cutoff)),
-        )
+        .filter(pipeline_job::Column::UpdatedAt.is_not_null())
+        .into_tuple()
         .all(db)
         .await
-        .context("db: find stuck jobs")
+        .context("db: read when the jobs at work were last heard of")?;
+    Ok(words
+        .into_iter()
+        .map(|(id, attempt, at)| (id, (attempt, at)))
+        .collect())
 }
 
 /// Pipelines that were still unfinished when a *previous* process stopped.
@@ -2941,21 +2944,6 @@ pub(super) fn same_attempt(job: &pipeline_job::Model) -> Condition {
 
 fn status_is(status: &str) -> SimpleExpr {
     pipeline_job::Column::Status.eq(status)
-}
-
-/// Find offline runners: online/busy but no heartbeat within threshold.
-pub async fn find_offline_runners(
-    db: &DatabaseConnection,
-    heartbeat_timeout_secs: i64,
-) -> Result<Vec<crate::entities::runner::Model>> {
-    let cutoff = chrono::Utc::now() - chrono::Duration::seconds(heartbeat_timeout_secs);
-    use crate::entities::runner;
-    runner::Entity::find()
-        .filter(runner::Column::Status.is_in(["online", "busy"]))
-        .filter(runner::Column::LastSeenAt.lt(cutoff))
-        .all(db)
-        .await
-        .context("db: find offline runners")
 }
 
 /// Why a runner takes no part in its jobs any more.

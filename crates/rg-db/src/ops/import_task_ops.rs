@@ -86,6 +86,23 @@ pub async fn mark_failed(db: &DatabaseConnection, id: i64, error: &str) -> Resul
     write_running(db, id, "db: mark import failed", change).await
 }
 
+/// End an import in progress as failed because somebody stopped it, with the
+/// `stage` it had come to; see [`write_running`].
+pub async fn mark_stopped(
+    db: &DatabaseConnection,
+    id: i64,
+    error: &str,
+    stage: Option<&str>,
+) -> Result<bool> {
+    let change = ActiveModel {
+        status: Set("failed".to_string()),
+        error: Set(Some(error.to_string())),
+        stage: Set(stage.map(ToString::to_string)),
+        ..Default::default()
+    };
+    write_running(db, id, "db: mark import stopped", change).await
+}
+
 /// End an import in progress as completed, with its final stats and the `stage`
 /// line it ends on; see [`write_running`].
 pub async fn mark_completed(
@@ -126,7 +143,7 @@ pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
     Ok(result.rows_affected > 0)
 }
 
-/// Count the imports still in flight against one repository.
+/// The imports still in flight against one repository, the oldest first.
 ///
 /// An import names its target in two ways and a gate needs both. A worker that
 /// has reached [`set_repo_id`] is linked to the row by `repo_id`; one that has
@@ -138,13 +155,13 @@ pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
 /// import is a detached `tokio::spawn` that clones the whole upstream into
 /// `<owner>/<name>.git`, so a deletion that slips past it leaves bytes under a
 /// canonical name nothing owns (card_a3ce6a2363a7).
-pub async fn count_active_for_target(
+pub async fn active_for_target(
     db: &DatabaseConnection,
     repo_id: i64,
     target_owner: &str,
     target_name: &str,
-) -> Result<usize> {
-    let count = ImportTaskEntity::find()
+) -> Result<Vec<Model>> {
+    ImportTaskEntity::find()
         .filter(import_task::Column::Status.is_in(RUNNING_STATUSES))
         .filter(
             Condition::any()
@@ -155,10 +172,10 @@ pub async fn count_active_for_target(
                         .add(import_task::Column::TargetName.eq(target_name)),
                 ),
         )
-        .count(db)
+        .order_by_asc(import_task::Column::Id)
+        .all(db)
         .await
-        .context("db: count active import tasks for a repository")? as usize;
-    Ok(count)
+        .context("db: list the active import tasks of a repository")
 }
 
 /// Import tasks in progress that nothing was written to for `older_than_secs`:
@@ -181,16 +198,20 @@ pub async fn find_stuck(db: &DatabaseConnection, older_than_secs: i64) -> Result
 /// avoids a race with the owning task legitimately finishing (or a concurrent
 /// `update_progress`) between `find_stuck` and this call — a task that just
 /// completed is left untouched. Returns `true` when a row was actually failed.
+///
+/// `stage` is what the row says of how far it got.
 pub async fn fail_stuck(
     db: &DatabaseConnection,
     id: i64,
     older_than_secs: i64,
     error: &str,
+    stage: Option<&str>,
 ) -> Result<bool> {
     let cutoff = Utc::now() - chrono::Duration::seconds(older_than_secs);
     let res = ImportTaskEntity::update_many()
         .col_expr(import_task::Column::Status, Expr::value("failed"))
         .col_expr(import_task::Column::Error, Expr::value(error))
+        .col_expr(import_task::Column::Stage, Expr::value(stage))
         .col_expr(import_task::Column::UpdatedAt, Expr::value(Utc::now()))
         .filter(import_task::Column::Id.eq(id))
         .filter(import_task::Column::Status.is_in(RUNNING_STATUSES))
@@ -277,13 +298,15 @@ mod tests {
         let task = insert_task(&db, "cloning", old).await;
 
         // First call fails it and reports the write.
-        assert!(fail_stuck(&db, task.id, 600, "interrupted").await.unwrap());
+        assert!(fail_stuck(&db, task.id, 600, "interrupted", None)
+            .await
+            .unwrap());
         let after = find_by_id(&db, task.id).await.unwrap().unwrap();
         assert_eq!(after.status, "failed");
         assert_eq!(after.error.as_deref(), Some("interrupted"));
 
         // Second call is a no-op: the task is no longer in a running status.
-        assert!(!fail_stuck(&db, task.id, 600, "again").await.unwrap());
+        assert!(!fail_stuck(&db, task.id, 600, "again", None).await.unwrap());
         let after2 = find_by_id(&db, task.id).await.unwrap().unwrap();
         assert_eq!(
             after2.error.as_deref(),
@@ -298,7 +321,9 @@ mod tests {
         // and fail_stuck: a running task updated just now must not be failed.
         let db = setup_test_db().await;
         let task = insert_task(&db, "importing", Utc::now()).await;
-        assert!(!fail_stuck(&db, task.id, 600, "interrupted").await.unwrap());
+        assert!(!fail_stuck(&db, task.id, 600, "interrupted", None)
+            .await
+            .unwrap());
         let after = find_by_id(&db, task.id).await.unwrap().unwrap();
         assert_eq!(after.status, "importing");
     }
@@ -311,7 +336,7 @@ mod tests {
         let db = setup_test_db().await;
         let old = Utc::now() - Duration::seconds(3600);
         let failed = insert_task(&db, "importing", old).await;
-        assert!(fail_stuck(&db, failed.id, 600, "interrupted")
+        assert!(fail_stuck(&db, failed.id, 600, "interrupted", None)
             .await
             .unwrap());
         let completed = insert_task(&db, "importing", old).await;
@@ -325,6 +350,7 @@ mod tests {
                 update_progress(&db, id, "importing", 40, Some("late")).await,
                 mark_completed(&db, id, "{\"late\":1}", "late").await,
                 mark_failed(&db, id, "late").await,
+                mark_stopped(&db, id, "late", None).await,
                 set_repo_id(&db, id, 1).await,
             ] {
                 assert!(!written.unwrap(), "the worker is told that it is over");

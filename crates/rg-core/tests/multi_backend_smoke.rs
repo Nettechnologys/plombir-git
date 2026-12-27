@@ -888,6 +888,17 @@ async fn exercise_lost_runner_job_contract(db: &DatabaseConnection, repo_id: i64
             .await
             .expect("start the job")
     );
+    runner_ops::take_a_write(db)
+        .await
+        .expect("the heartbeat of no runner");
+    let runners = runner_ops::last_words(db).await.expect("the last words");
+    assert!(runners.iter().any(|(id, _)| *id == runner_id));
+    let jobs = pipeline_ops::last_words_of_jobs(db)
+        .await
+        .expect("the last words about jobs");
+    assert!(jobs
+        .iter()
+        .any(|(id, (attempt, _))| (*id, *attempt) == (job_id, 2)));
     runner_ops::update_heartbeat_of_held_jobs(db, runner_id, &[(job_id, Some(2))])
         .await
         .expect("name the job");
@@ -1910,6 +1921,24 @@ async fn exercise_released_queue_entry_contract(
         (entry.status, entry.failure_reason)
     };
 
+    // One whose merge was cut short remembers that until it is given back otherwise.
+    let mut began = None;
+    for cut_short in [true, true, false, false] {
+        assert!(merge_queue_ops::claim(db, entry.id, entry.attempt_number)
+            .await
+            .expect("claim the portable entry"));
+        let running = merge_queue_ops::find_by_pr(db, pr.id)
+            .await
+            .expect("read the claimed entry")
+            .expect("the entry stays");
+        assert!(running.started_at.is_some());
+        assert_eq!(running.failing_since, began);
+        merge_queue_ops::release(db, entry.id, entry.attempt_number, cut_short)
+            .await
+            .expect("release the portable entry");
+        began = running.started_at.filter(|_| cut_short);
+    }
+
     for withdrawn in [false, true] {
         assert!(merge_queue_ops::claim(db, entry.id, entry.attempt_number)
             .await
@@ -1927,7 +1956,7 @@ async fn exercise_released_queue_entry_contract(
             .expect("nobody else moved the head");
             assert!(moved.queue_entry.is_none(), "a running entry was canceled");
         }
-        let released = merge_queue_ops::release(db, entry.id, entry.attempt_number)
+        let released = merge_queue_ops::release(db, entry.id, entry.attempt_number, false)
             .await
             .expect("release the portable entry");
         if withdrawn {
@@ -1942,7 +1971,7 @@ async fn exercise_released_queue_entry_contract(
         }
     }
     assert!(matches!(
-        merge_queue_ops::release(db, entry.id, entry.attempt_number)
+        merge_queue_ops::release(db, entry.id, entry.attempt_number, false)
             .await
             .expect("release a finished entry"),
         Released::NotHeld

@@ -195,6 +195,98 @@ async fn deleting_a_running_import_stops_its_worker_before_204() {
     assert_eq!(absent.status(), StatusCode::NOT_FOUND);
 }
 
+/// Whoever administers the repository, or the server, can stop the import that
+/// has it: it may wait for its source for hours, and nobody can move or delete
+/// the repository until then (card_88c9369d31bd).
+#[tokio::test]
+async fn an_import_is_stopped_by_whoever_administers_its_repository_or_the_server() {
+    for administers_the_server in [false, true] {
+        let import = hanging_import("waiting-importer").await;
+        let (base, db) = (&import.base, &import.state.db);
+        let url = format!("{base}/api/v1/imports/{}", import.task_id);
+        let client = reqwest::Client::new();
+        let (other, other_id) = register_full(base, "other", "other@example.com").await;
+        let delete = || client.delete(&url).bearer_auth(&other).send();
+
+        let refused = delete().await.expect("cancel somebody else's import");
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        assert_eq!(import_row(db, import.task_id).await.status, "importing");
+
+        let repo =
+            rg_core::repo::service::find_repo_by_owner_name(db, "waiting-importer", "widgets")
+                .await
+                .unwrap()
+                .expect("the import has its repository");
+        if administers_the_server {
+            let (id, admin) = (other_id, Some(true));
+            rg_db::ops::user_ops::update_by_id(db, id, None, None, admin, None)
+                .await
+                .expect("make the other an administrator");
+        } else {
+            let added = client
+                .post(format!(
+                    "{base}/api/v1/repos/waiting-importer/widgets/collaborators"
+                ))
+                .bearer_auth(&import.token)
+                .json(&serde_json::json!({ "username": "other", "permission": "admin" }))
+                .send()
+                .await
+                .expect("add a collaborator");
+            assert!(added.status().is_success(), "{}", added.status());
+        }
+
+        // Its owner learns what is in the way, and how to end it.
+        let deleted = client
+            .delete(format!("{base}/api/v1/repos/waiting-importer/widgets"))
+            .bearer_auth(&import.token)
+            .send()
+            .await
+            .expect("delete the repository");
+        assert_eq!(deleted.status(), StatusCode::CONFLICT);
+        let refusal = deleted.text().await.unwrap();
+        for part in [
+            format!("import {} of 'waiting-importer'", import.task_id),
+            "waiting-importer/widgets".to_string(),
+            "DELETE /api/v1/imports/".to_string(),
+        ] {
+            assert!(refusal.contains(&part), "{part:?} is not in {refusal}");
+        }
+
+        let stopped = tokio::time::timeout(Duration::from_secs(5), delete())
+            .await
+            .expect("the cancellation settles")
+            .expect("cancel the import");
+        assert_eq!(stopped.status(), StatusCode::NO_CONTENT);
+        tokio::time::timeout(Duration::from_secs(5), import.disconnected)
+            .await
+            .expect("204 returned while the import was still at work")
+            .expect("the source saw it end");
+
+        // Its importer finds out; to the other it is gone.
+        let row = import_row(db, import.task_id).await;
+        assert_eq!(
+            (row.status.as_str(), row.repo_id),
+            ("failed", Some(repo.id))
+        );
+        let error = row.error.unwrap_or_default();
+        assert!(error.contains("stopped"), "{error:?}");
+        assert_eq!(delete().await.unwrap().status(), StatusCode::NOT_FOUND);
+        let read = client.get(&url).bearer_auth(&other).send().await.unwrap();
+        assert_eq!(read.status(), StatusCode::NOT_FOUND);
+        let listed = client
+            .get(format!("{base}/api/v1/imports"))
+            .bearer_auth(&other);
+        let listed: serde_json::Value = listed.send().await.unwrap().json().await.unwrap();
+        assert_eq!(listed, serde_json::json!([]));
+        rg_core::operation_lock::take(
+            &import.state.repo_root,
+            rg_core::operation_lock::Subject::Repository(repo.id),
+        )
+        .await
+        .expect("the repository is free");
+    }
+}
+
 /// The row of an import that no worker of this process has, last written at
 /// `updated_at`.
 async fn seed_import(

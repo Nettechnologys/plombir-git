@@ -965,10 +965,9 @@ struct PublicationRequest<'a> {
 /// How long a publication lease stays valid before another request may take it
 /// over.
 ///
-/// The ceiling has to clear the longest legitimate hold — one `put` of an
-/// already-compressed object plus one row update — because taking over the
-/// lease of a holder that is merely slow, rather than dead, is precisely the
-/// case where two requests both believe they own the same bytes.
+/// A publication renews it for as long as it goes on, so only the lease of a
+/// holder that is dead runs out. Taking it over from one that is merely slow is
+/// precisely the case where two requests both believe they own the same bytes.
 const PUBLICATION_LEASE_TTL_SECONDS: i64 = 15 * 60;
 
 /// How long a request waits for a competing publication of the same object.
@@ -1040,9 +1039,10 @@ async fn publish_object(
             }
         }
     };
+    let renew = || lfs_object_ops::renew_publication_lease(db, lease.object_id, &lease.token);
     let published = lease
         .hold
-        .scope(publish_under_lease(db, storage, &request, &lease))
+        .scope_renewed(renew, publish_under_lease(db, storage, &request, &lease))
         .await;
     release_publication_lease(db, &lease, request.oid).await;
     published
@@ -1241,15 +1241,18 @@ async fn discard_unless_committed(
 
 /// Roll back a blob whose row will never claim it as uploaded.
 ///
-/// Three things have to hold before the delete is safe, and each of them is a
+/// Four things have to hold before the delete is safe, and each of them is a
 /// way an earlier version of this code lost live data:
 ///
 /// * the bytes were published by *this* request, not reused from an earlier one;
 /// * the lease was granted, not taken over — a taken-over lease means another
 ///   process may still be publishing under the same key;
+/// * this request still has it: whoever took it over, or registered an object
+///   whose row was removed again, may have found these bytes and be about to
+///   mark the object uploaded (card_695cbb087758);
 /// * no row currently claims the object as uploaded.
 ///
-/// Anything short of all three leaves the blob in place. An orphan costs disk
+/// Anything short of all four leaves the blob in place. An orphan costs disk
 /// and is collectable; deleting an object a live row points at is not
 /// recoverable at all. The caller must still report the failure that got us
 /// here, so a failed rollback can only be logged, never returned.
@@ -1272,9 +1275,46 @@ async fn discard_stored_blob(
         );
         return;
     }
-    match object_claims_upload(db, request.repo_id, request.oid).await {
-        Ok(false) => {}
-        Ok(true) => {
+    // Renewed rather than looked at, so that it lasts until the bytes are gone.
+    let state = async {
+        let held =
+            lfs_object_ops::renew_publication_lease(db, lease.object_id, &lease.token).await?;
+        let row = lfs_object_ops::find_by_repo_and_oid(db, request.repo_id, request.oid).await?;
+        anyhow::Ok((held, row.map(|row| row.uploaded)))
+    };
+    match state.await {
+        Ok((true, Some(false))) => {}
+        Ok((_, None)) => {
+            tracing::warn!(
+                oid = %request.oid,
+                repo_id = request.repo_id,
+                blob_key = %request.key,
+                "kept the LFS blob after a failed metadata commit: the object's row is gone and the lease with it, so another upload may be about to rely on these bytes"
+            );
+            // The clean-up goes by the rows, and would not find bytes without one.
+            if let Err(error) =
+                find_or_register_object(db, request.repo_id, request.oid, request.size).await
+            {
+                tracing::warn!(
+                    oid = %request.oid,
+                    repo_id = request.repo_id,
+                    blob_key = %request.key,
+                    error = %format!("{error:#}"),
+                    "orphaned LFS blob: the object could not be registered again, so the clean-up will not find these bytes"
+                );
+            }
+            return;
+        }
+        Ok((false, Some(false))) => {
+            tracing::warn!(
+                oid = %request.oid,
+                repo_id = request.repo_id,
+                blob_key = %request.key,
+                "kept the LFS blob after a failed metadata commit: another request took the lease over, and may be about to rely on these bytes"
+            );
+            return;
+        }
+        Ok((_, Some(true))) => {
             tracing::warn!(
                 oid = %request.oid,
                 repo_id = request.repo_id,
@@ -2290,6 +2330,17 @@ mod blob_publication_tests {
             db: DatabaseConnection,
             oid: String,
         },
+        /// Stand in for a request that waited until the lease ran out and took
+        /// it over.
+        TakeOver {
+            db: DatabaseConnection,
+            oid: String,
+        },
+        /// Stand in for a clean-up that takes the row away.
+        RemoveRow {
+            db: DatabaseConnection,
+            oid: String,
+        },
     }
 
     impl PutHook {
@@ -2308,6 +2359,27 @@ mod blob_publication_tests {
                     .expect("the stand-in publisher commits");
                     set_lfs_metadata_commits(db, true).await;
                 }
+                PutHook::TakeOver { db, oid } => {
+                    let row = rg_db::ops::lfs_object_ops::find_by_repo_and_oid(db, 1, oid)
+                        .await
+                        .unwrap()
+                        .expect("the object is registered");
+                    let run_out = chrono::Utc::now() + chrono::Duration::hours(1);
+                    let bid = rg_db::ops::lfs_object_ops::bid_for_publication_lease(
+                        db, row.id, "another", run_out,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        bid,
+                        rg_db::ops::lfs_object_ops::PublicationLeaseBid::TakenOver
+                    );
+                }
+                PutHook::RemoveRow { db, oid } => {
+                    db.execute_unprepared(&format!("DELETE FROM lfs_objects WHERE oid = '{oid}'"))
+                        .await
+                        .expect("the row is removed");
+                }
             }
         }
     }
@@ -2319,6 +2391,8 @@ mod blob_publication_tests {
     struct RemoteBlobStorage {
         inner: LocalBlobStorage,
         after_put: PutHook,
+        /// Upload `oid` as somebody else right before the next deletion.
+        before_delete: std::sync::Mutex<Option<(DatabaseConnection, String)>>,
     }
 
     impl RemoteBlobStorage {
@@ -2326,6 +2400,7 @@ mod blob_publication_tests {
             Self {
                 inner: LocalBlobStorage::new(root),
                 after_put: PutHook::None,
+                before_delete: Default::default(),
             }
         }
 
@@ -2333,6 +2408,7 @@ mod blob_publication_tests {
             Self {
                 inner: LocalBlobStorage::new(root),
                 after_put,
+                before_delete: Default::default(),
             }
         }
     }
@@ -2379,7 +2455,20 @@ mod blob_publication_tests {
         }
 
         fn delete<'a>(&'a self, key: &'a BlobKey) -> BoxFuture<'a, BlobResult<bool>> {
-            self.inner.delete(key)
+            Box::pin(async move {
+                let upload = self.before_delete.lock().unwrap().take();
+                if let Some((db, oid)) = upload {
+                    assert!(self.inner.exists(key).await?, "the bytes are there to find");
+                    let row = find_or_register_object(&db, 1, &oid, 1).await.unwrap();
+                    db.execute_unprepared(&format!(
+                        "UPDATE lfs_objects SET uploaded = 1 WHERE id = {}",
+                        row.id
+                    ))
+                    .await
+                    .unwrap();
+                }
+                self.inner.delete(key).await
+            })
         }
 
         fn list<'a>(
@@ -3297,6 +3386,127 @@ mod blob_publication_tests {
             payload,
             "the rollback deleted bytes a live row points at"
         );
+    }
+
+    /// A publisher slower than its lease finds out that somebody else has the
+    /// key before it takes anything back: the bytes it wrote are the ones the
+    /// other request found and is about to mark as uploaded
+    /// (card_695cbb087758).
+    #[tokio::test]
+    async fn a_rollback_keeps_the_bytes_once_the_lease_is_another_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = setup_db().await;
+        fail_lfs_metadata_commits(&db).await;
+
+        let payload = b"published by one request and found by another";
+        let oid = oid(payload);
+        let key = lfs_object_key("owner", "repo", &oid, true).unwrap();
+        let root = dir.path().join("remote");
+        let observer = RemoteBlobStorage::new(&root);
+        let storage = RemoteBlobStorage::with_hook(
+            &root,
+            PutHook::TakeOver {
+                db: db.clone(),
+                oid: oid.clone(),
+            },
+        );
+        store_object(&db, 1, &storage, "owner", "repo", &oid, payload)
+            .await
+            .expect_err("the injected metadata failure must land");
+
+        let row = rg_db::ops::lfs_object_ops::find_by_repo_and_oid(&db, 1, &oid)
+            .await
+            .unwrap()
+            .expect("the object is registered");
+        assert_eq!(
+            row.publisher_token.as_deref(),
+            Some("another"),
+            "the lease of whoever has it now is not given back"
+        );
+        assert!(
+            observer.exists(&key).await.unwrap(),
+            "a publisher without a lease deleted the bytes the holder of the lease relies on"
+        );
+    }
+
+    /// A row that is gone says nothing about who has the key: another upload of
+    /// the same object may register it again, find these bytes and be done
+    /// before they are deleted. So without the lease nothing is taken back, and
+    /// the object is listed again for the clean-up to find.
+    #[tokio::test]
+    async fn a_rollback_whose_row_is_gone_keeps_the_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = setup_db().await;
+        let payload = b"stored for a row that somebody removed";
+        let oid = oid(payload);
+        let key = lfs_object_key("owner", "repo", &oid, true).unwrap();
+        let storage = RemoteBlobStorage {
+            before_delete: std::sync::Mutex::new(Some((db.clone(), oid.clone()))),
+            ..RemoteBlobStorage::with_hook(
+                &dir.path().join("remote"),
+                PutHook::RemoveRow {
+                    db: db.clone(),
+                    oid: oid.clone(),
+                },
+            )
+        };
+        store_object(&db, 1, &storage, "owner", "repo", &oid, payload)
+            .await
+            .expect_err("there is no row to mark as uploaded");
+
+        assert!(
+            storage.exists(&key).await.unwrap(),
+            "a publisher without a lease deleted the bytes of an upload that found them"
+        );
+        let row = rg_db::ops::lfs_object_ops::find_by_repo_and_oid(&db, 1, &oid)
+            .await
+            .unwrap()
+            .expect("the clean-up finds the object");
+        assert!(!row.uploaded, "nobody has uploaded it again");
+        assert!(row.publisher_token.is_none(), "{row:?}");
+
+        store_object(&db, 1, &storage, "owner", "repo", &oid, payload)
+            .await
+            .expect("the next upload uses them");
+    }
+
+    /// An upload to a slow store outlives the time its lease is given for, and
+    /// keeps it all the same (card_695cbb087758).
+    #[tokio::test]
+    async fn a_publication_that_goes_on_keeps_its_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = setup_db().await;
+        let payload = b"many gigabytes over a slow line";
+        let oid = oid(payload);
+        let gate = Gate::new();
+        let storage =
+            RemoteBlobStorage::with_hook(&dir.path().join("remote"), PutHook::Park(gate.clone()));
+
+        let publication = store_object(&db, 1, &storage, "owner", "repo", &oid, payload);
+        let watcher = async {
+            assert!(gate.await_arrival().await, "the bytes are on their way");
+            db.execute_unprepared(
+                "UPDATE lfs_objects SET publisher_since = '2020-01-01T00:00:00Z'",
+            )
+            .await
+            .unwrap();
+            let renewed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+                while rg_db::ops::lfs_object_ops::find_by_repo_and_oid(&db, 1, &oid)
+                    .await
+                    .unwrap()
+                    .and_then(|row| row.publisher_since)
+                    .is_none_or(|since| since < hour_ago)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            gate.release();
+            renewed.expect("the lease of an upload under way ran out");
+        };
+        let (published, ()) = tokio::join!(publication, watcher);
+        published.expect("the upload");
     }
 }
 

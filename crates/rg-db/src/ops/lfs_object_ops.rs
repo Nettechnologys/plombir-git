@@ -154,6 +154,27 @@ pub async fn bid_for_publication_lease(
     })
 }
 
+/// Let a publication lease run from now on again. Returns whether this token
+/// still held it: once it was taken over, or given back, there is nothing to
+/// prolong.
+pub async fn renew_publication_lease(
+    db: &DatabaseConnection,
+    id: i64,
+    token: &str,
+) -> Result<bool> {
+    let renewed = LfsEntity::update_many()
+        .col_expr(
+            lfs_object::Column::PublisherSince,
+            Expr::value(chrono::Utc::now()),
+        )
+        .filter(lfs_object::Column::Id.eq(id))
+        .filter(lfs_object::Column::PublisherToken.eq(token))
+        .exec(db)
+        .await
+        .context("db: renew LFS publication lease")?;
+    Ok(renewed.rows_affected > 0)
+}
+
 /// Release a publication lease. Returns whether this token still held it —
 /// `false` means the lease had already been taken over, which is exactly the
 /// case where the holder must not assume its stored bytes are still its own.

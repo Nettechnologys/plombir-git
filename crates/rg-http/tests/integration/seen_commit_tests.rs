@@ -438,6 +438,37 @@ async fn a_suggestion_does_not_replace_the_line_that_took_its_place() {
     );
 }
 
+/// A suggestion of the line that is there already, and one that git stores as
+/// that line: it keeps `$Id: … $` as `$Id$` where an attribute says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_suggestion_that_changes_nothing_says_so() {
+    let fixture = Fixture::new().await;
+    fixture.move_head(".gitattributes", "*.txt ident\n").await;
+    let head = fixture.move_head("code.txt", "one\n$Id$\n").await;
+
+    for (text, refusal) in [
+        ("$Id$", "does not change code.txt"),
+        (
+            "$Id: mine $",
+            "the edit does not change the file, so there is nothing to commit",
+        ),
+    ] {
+        let (status, comment) = fixture.suggest(2, text, Some(&head)).await;
+        assert_eq!(status, 201, "{comment}");
+        let (status, answer) = fixture
+            .as_author(
+                Method::POST,
+                &format!("/pulls/1/comments/{}/suggestion/apply", comment["id"]),
+                None,
+            )
+            .await;
+        assert_eq!(status, 409, "{text}: {answer}");
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.ends_with(refusal), "{text}: {message}");
+        assert_eq!(fixture.head().await, head, "{text}");
+    }
+}
+
 /// Earlier servers wrote the head of the moment into a suggestion that came
 /// without a commit, whatever file its lines had been counted in. Such a row
 /// looks like any other, so it is kept to be read, and has to be made again to
