@@ -119,6 +119,9 @@ This project records user-facing changes here. The format follows
 - A request a token is not allowed to make is in the audit log even when the
   client has closed the connection, and a registration or a confirmed e-mail
   address is there even when the first sign-in fails.
+- A NuGet, Composer or Python wheel package whose ZIP list of files takes more
+  than 32 MiB to read is refused with `400`. The list is held in memory at about
+  eight times its size, and only the upload limit bounded it before.
 
 ### Added
 
@@ -411,7 +414,17 @@ This project records user-facing changes here. The format follows
   says until when. Importing again into the same repository also brings the LFS
   objects that are still missing.
 - Saving or deleting a file and applying a suggestion in the web interface start
-  two git processes fewer.
+  two git processes fewer, and no longer get slower as the server uses more
+  memory, except for the push that publishes the change.
+- **Behaviour change (CI):** a `number` input of a called workflow is a number
+  in `if:`, so `if: inputs.count` is false for `0`. A `number` typed into the
+  *Run workflow* form is a text, as on GitHub: write `inputs.count > 0`. It is
+  passed on as it was typed, to a `string` input too. A step of a called
+  workflow whose `if:` reads a `number` input needs a runner of protocol 10.
+- A reusable workflow's `number` input takes a dispatch input only if that is
+  declared a `number` too; a `string` input is refused, whatever it spells.
+- An older `plombir-git-runner` that cannot run an agent's job is handed the
+  next job it can run, instead of `426`.
 
 ### Fixed
 
@@ -795,6 +808,35 @@ This project records user-facing changes here. The format follows
 - An LFS object or an image layer that takes longer than fifteen minutes to store
   keeps its lease, and an upload that failed after losing it no longer deletes
   bytes that another upload relies on.
+- Cleaning up unused LFS objects, and collecting the unused layers of a
+  container registry, no longer deletes what another server is storing or
+  pointing a branch at in that moment. Both now remove files only while nobody
+  else is at work in the repository, and leave the rest for later. An upload or
+  a push that meets a clean-up waits for it, and is told to try again if that
+  takes longer than 30 seconds.
+- A push, an edit or a merge is refused with "try again" when the server could
+  not lock the repository's objects, instead of going on without the lock. A new
+  branch, tag or release no longer starts from a commit whose branch was deleted
+  while the request waited. A mirror whose refs could not be published asks for
+  their LFS objects again.
+- A container image layer that was just recorded or pushed again is no longer
+  collected as unused, also when the clocks of two servers differ.
+- A push no longer refuses a workflow that hands a `workflow_dispatch` input on
+  to a reusable workflow: a `string` gets an empty text, and for a `number` or a
+  `boolean` only that call fails, with the reason in its log.
+- Two pushes to a pull request in quick succession can no longer leave its
+  newest commit without the ref that protects it from git's garbage collection,
+  and a late update no longer moves the pull request back to an older commit.
+- Canceling a job with `services:` no longer writes a warning about containers
+  that are already being removed, and the job's network no longer stays behind.
+- The sign-in, registration and password reset cards stand in the middle of the
+  page.
+- "Join merge queue", "Request review", "Run pipeline", "Delete pull request"
+  and other buttons that showed as plain gray boxes look like the rest.
+- The "+" that starts a remark on a line of a diff shows on a touch screen and
+  when the keyboard brings focus to it.
+- The branches of a new pull request stay inside its form on a narrow screen.
+- A pull request with one changed file says "Files changed: 1", not "1 files".
 
 ## [0.4.6] - 2026-12-25
 

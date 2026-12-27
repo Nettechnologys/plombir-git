@@ -95,6 +95,7 @@ terminal recording, [`docs/demo/agent-review.cast`](docs/demo/agent-review.cast)
 | [Using Git](docs/using-git.md) | SSH and HTTPS, pull and push mirrors, Git LFS |
 | [CI](docs/ci.md) and [Actions subset](docs/gitea-actions.md) | Pipelines, workflows, and the [runner](docs/runner.md) |
 | [REST API](docs/api.md) and [CLI](docs/cli.md) | Endpoints and OpenAPI; every `plombir-git` subcommand |
+| [What each credential opens](docs/credentials.md) | Sessions, tokens, CI, LFS and registry credentials against every kind of address |
 | [Features and stack](docs/features.md) | What each area does, and where its code lives |
 | [Why Plombir Git, in detail](docs/why.md) | The three reasons, the Gitea comparison, measured memory |
 | [How it is built](docs/how-it-is-built.md) | The recursive sweep, who does what, and what every change passes |

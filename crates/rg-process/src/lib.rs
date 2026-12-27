@@ -581,6 +581,46 @@ pub fn keep_held_files_open(command: &mut std::process::Command) {
     }
 }
 
+/// What a command has to read.
+pub enum CommandInput {
+    /// Nothing: `/dev/null`.
+    Nothing,
+    /// Nothing, and whatever of the command writes keeps its standard input open
+    /// until it is done. So that can be the file the command is to keep open, if
+    /// it is a single one.
+    ///
+    /// That is the cheap way to hand it over. A file kept open beside the three
+    /// standard ones takes a step between `fork` and `exec`, and with one the
+    /// standard library copies the page tables of this process for every command:
+    /// 2 ms in a server that has just started, 24 ms in one that uses 500 MB.
+    NothingAndKept,
+    From(Stdio),
+}
+
+/// Give `command` its input, and the files it is to keep open.
+fn give_input_and_held_files(
+    command: &mut std::process::Command,
+    input: CommandInput,
+) -> std::io::Result<()> {
+    let stdin = match input {
+        #[cfg(unix)]
+        CommandInput::NothingAndKept => {
+            if let [held] = files_held_by_children().as_slice() {
+                command.stdin(held.try_clone()?);
+                return Ok(());
+            }
+            Stdio::null()
+        }
+        #[cfg(not(unix))]
+        CommandInput::NothingAndKept => Stdio::null(),
+        CommandInput::Nothing => Stdio::null(),
+        CommandInput::From(stdin) => stdin,
+    };
+    command.stdin(stdin);
+    keep_held_files_open(command);
+    Ok(())
+}
+
 /// Read CI process output incrementally with a fixed memory ceiling. This is
 /// used for local shells and Docker clients by both runner binaries.
 /// Dropping this future kills the direct child and its process tree.
@@ -789,7 +829,7 @@ pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
 ) -> Result<TimedOutput, ProcessOutputError> {
     output_in_process_tree_with_input(
         command,
-        Stdio::null(),
+        CommandInput::Nothing,
         patience.into(),
         stdout_limit_bytes,
         stderr_limit_bytes,
@@ -811,7 +851,7 @@ pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
 #[allow(clippy::too_many_arguments)]
 pub fn output_in_process_tree_with_input(
     command: &mut std::process::Command,
-    stdin: Stdio,
+    input: CommandInput,
     patience: Patience,
     stdout_limit_bytes: u64,
     stderr_limit_bytes: u64,
@@ -819,12 +859,8 @@ pub fn output_in_process_tree_with_input(
     stdout_sink: Option<StdoutSink>,
     stop: Option<&AtomicBool>,
 ) -> Result<TimedOutput, ProcessOutputError> {
-    command
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    keep_held_files_open(command);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    give_input_and_held_files(command, input).map_err(ProcessOutputError::Spawn)?;
 
     let (mut child, tree) = platform::spawn_sync(command).map_err(ProcessOutputError::Spawn)?;
     let stdout_pipe = child
@@ -1248,7 +1284,7 @@ mod bounded_tests {
     fn patiently(script: &str, idle_ms: u64, total_ms: u64) -> TimedOutput {
         output_in_process_tree_with_input(
             std::process::Command::new("sh").args(["-c", script]),
-            Stdio::null(),
+            CommandInput::Nothing,
             Patience {
                 total: Duration::from_millis(total_ms),
                 idle: Some(Duration::from_millis(idle_ms)),
@@ -1506,7 +1542,7 @@ mod bounded_tests {
         let started = std::time::Instant::now();
         let result = output_in_process_tree_with_input(
             std::process::Command::new("sleep").arg("60"),
-            Stdio::null(),
+            CommandInput::Nothing,
             Duration::from_secs(30).into(),
             1024,
             1024,

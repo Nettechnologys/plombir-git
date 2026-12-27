@@ -3497,7 +3497,7 @@ mod tests {
             .unwrap();
         let inside = async {
             assert!(declared("its-own").await);
-            operation_lock::faults::refuse_once(&locks, libc::ENOLCK);
+            operation_lock::faults::refuse_once(&locks, libc::EOPNOTSUPP);
             let objects = operation_lock::share(&locks, Subject::Objects(7))
                 .await
                 .unwrap();

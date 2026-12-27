@@ -216,6 +216,10 @@ pub(crate) struct CallGate {
         skip_serializing_if = "rg_process::ci_steps::NeededCalls::is_empty"
     )]
     pub(crate) needed_calls: rg_process::ci_steps::NeededCalls,
+    /// Why the call cannot be made: every job it brings fails with this, unless
+    /// the call is left out by its `if:`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) refused: Option<String>,
 }
 
 /// The line every job script starts with, and the reason it has to.

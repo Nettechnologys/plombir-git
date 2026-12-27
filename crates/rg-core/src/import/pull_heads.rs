@@ -428,6 +428,7 @@ impl Heads<'_> {
                 let git = global_gateway()
                     .as_ref()
                     .map_err(|error| anyhow::anyhow!("{error}"))?;
+                let git = rg_git::invocation::local(git);
                 let output = if create {
                     let absent = "0".repeat(sha.len());
                     git.run(&["update-ref", &refname, &sha, &absent], Some(&repo_path))?

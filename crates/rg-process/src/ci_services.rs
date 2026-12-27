@@ -410,16 +410,23 @@ pub const REMOVE_CONTAINERS: [&str; 3] = ["rm", "-f", "-v"];
 /// logged, and `sweep_orphans` takes it later.
 pub async fn remove_services_of(program: &OsStr, owner: &str) {
     let filter = format!("label={OWNER_LABEL}={owner}");
-    let listed = bounded(cli(program).args(["ps", "-aq", "--filter", &filter])).await;
-    let containers: Vec<String> = listed
-        .map(|stdout| stdout.split_whitespace().map(str::to_string).collect())
-        .unwrap_or_default();
-    if !containers.is_empty() {
+    let deadline = tokio::time::Instant::now() + GONE_PATIENCE;
+    while let Some(listed) = bounded(cli(program).args(["ps", "-aq", "--filter", &filter])).await {
+        let containers: Vec<&str> = listed.split_whitespace().collect();
+        if containers.is_empty() {
+            break;
+        }
         let mut command = cli(program);
         command.args(REMOVE_CONTAINERS).args(&containers);
-        if bounded(&mut command).await.is_none() {
-            tracing::warn!(owner, "failed to remove a job's service containers");
+        if bounded(&mut command).await.is_some() {
+            break;
         }
+        // Another cleanup of the same job may be at it: the next listing tells.
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(owner, "failed to remove a job's service containers");
+            break;
+        }
+        tokio::time::sleep(GONE_CHECK_INTERVAL).await;
     }
     remove_network(program, owner).await;
 }
@@ -428,6 +435,10 @@ pub async fn remove_services_of(program: &OsStr, owner: &str) {
 /// and how long it waits in between: the daemon may already be removing it.
 const GONE_CHECKS: usize = 20;
 const GONE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long [`remove_services_of`] goes on when Docker refuses a removal: it
+/// does so while another one of the same container or network goes on.
+const GONE_PATIENCE: Duration = Duration::from_secs(5);
 
 /// Remove `containers`, by ID, and whatever else is named after the jobs
 /// `owners`, and make sure that all of it is gone.
@@ -615,66 +626,43 @@ async fn daemon_address(program: &OsStr) -> Option<String> {
 
 async fn remove_network(program: &OsStr, owner: &str) {
     let network = network_name(owner);
-    let exists = bounded(cli(program).args([
-        "network",
-        "ls",
-        "-q",
-        "--filter",
-        &format!("label={OWNER_LABEL}={owner}"),
-    ]))
-    .await
-    .is_some_and(|stdout| !stdout.trim().is_empty());
-    if !exists {
-        return;
-    }
-    // The job's container may still be on it — its caller removes it by name
-    // after this — and a network with an endpoint cannot be removed.
-    let _disconnected =
-        bounded(cli(program).args(["network", "disconnect", "-f", &network, owner])).await;
-    if bounded(cli(program).args(["network", "rm", &network]))
+    let filter = format!("label={OWNER_LABEL}={owner}");
+    let deadline = tokio::time::Instant::now() + GONE_PATIENCE;
+    while bounded(cli(program).args(["network", "ls", "-q", "--filter", &filter]))
         .await
-        .is_none()
+        .is_some_and(|stdout| !stdout.trim().is_empty())
     {
-        tracing::warn!(owner, network, "failed to remove a job's service network");
+        // The job's container may still be on it — its caller removes it by name
+        // after this — and a network with an endpoint cannot be removed.
+        let _disconnected =
+            bounded(cli(program).args(["network", "disconnect", "-f", &network, owner])).await;
+        if bounded(cli(program).args(["network", "rm", &network]))
+            .await
+            .is_some()
+        {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(owner, network, "failed to remove a job's service network");
+            return;
+        }
+        tokio::time::sleep(GONE_CHECK_INTERVAL).await;
     }
 }
 
 /// [`remove_services_of`] for a thread that cannot await.
 fn remove_services_of_blocking(program: &OsStr, owner: &str) {
-    let run = |args: &[&str]| -> Option<String> {
-        let output = std::process::Command::new(program)
-            .env_clear()
-            .envs(crate::job_environment::docker_cli_environment())
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-    };
-    let filter = format!("label={OWNER_LABEL}={owner}");
-    let containers: Vec<String> = run(&["ps", "-aq", "--filter", &filter])
-        .map(|stdout| stdout.split_whitespace().map(str::to_string).collect())
-        .unwrap_or_default();
-    if !containers.is_empty() {
-        let mut args = REMOVE_CONTAINERS.to_vec();
-        args.extend(containers.iter().map(String::as_str));
-        if run(&args).is_none() {
-            tracing::warn!(owner, "failed to remove a dropped job's service containers");
-        }
-    }
-    let network = network_name(owner);
-    let _disconnected = run(&["network", "disconnect", "-f", &network, owner]);
-    let exists = run(&["network", "ls", "-q", "--filter", &filter])
-        .is_some_and(|stdout| !stdout.trim().is_empty());
-    if exists && run(&["network", "rm", &network]).is_none() {
-        tracing::warn!(
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(remove_services_of(program, owner)),
+        Err(error) => tracing::warn!(
             owner,
-            network,
-            "failed to remove a dropped job's service network"
-        );
+            %error,
+            "could not remove a dropped job's services; they stay until the next job with \
+             services sweeps them"
+        ),
     }
 }
 
@@ -1885,6 +1873,62 @@ exit 0
             .await
             .unwrap();
         assert!(!network.exists(), "the network of the job was left");
+    }
+
+    /// A canceled job is cleaned up twice at once: by the services it dropped and
+    /// by the runner, which removes its container. Docker refuses the second
+    /// removal while the first goes on, and a network while a container is on it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn services_another_cleanup_is_removing_are_waited_for() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("docker");
+        // Another cleanup is removing the service: two listings still have it.
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+"ps "*)
+    if [ -f service ]; then echo 0123456789ab; mv service going
+    elif [ -f going ]; then echo 0123456789ab; rm going; fi ;;
+"rm "*) echo "removal of container 0123456789ab is already in progress" >&2; exit 1 ;;
+"network ls "*) [ -f network ] && echo ba9876543210 ;;
+"network rm "*)
+    if [ -f service ] || [ -f going ]; then echo "network has active endpoints" >&2; exit 1; fi
+    rm network ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let network = root.path().join("network");
+        let start = || {
+            std::fs::write(root.path().join("service"), "").unwrap();
+            std::fs::write(&network, "").unwrap();
+        };
+
+        start();
+        remove_services_of(program.as_os_str(), "job-1").await;
+        assert!(!network.exists(), "the runner left the network of the job");
+
+        start();
+        drop(StartedServices {
+            program: program.clone().into_os_string(),
+            owner: "job-1".to_string(),
+            log: String::new(),
+            armed: true,
+        });
+        for _ in 0..100 {
+            if !network.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the dropped services left the network of the job");
     }
 
     /// W5B-RR3: what a daemon says decides whether it can answer for a

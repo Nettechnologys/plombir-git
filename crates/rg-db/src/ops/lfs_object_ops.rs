@@ -200,7 +200,9 @@ pub async fn release_publication_lease(
     Ok(released.rows_affected > 0)
 }
 
-/// What the token of a removal ends with from when its bytes go.
+/// What the token of a removal ends with. Such a lease is not simply given back
+/// when its holder is gone: the row would promise bytes that are not there
+/// ([`abandon_removal`]).
 const REMOVING: &str = "-removing";
 
 /// The token under which the holder of `token` deletes an object's bytes.
@@ -212,31 +214,6 @@ pub fn removing_token(token: &str) -> String {
 /// they are stored.
 pub(crate) fn is_removing() -> SimpleExpr {
     lfs_object::Column::PublisherToken.ends_with(REMOVING)
-}
-
-/// Go from the lease `token` to the one its holder deletes the bytes under,
-/// [`removing_token`], and start its time anew. Returns whether `token` still
-/// held it: `false` means it was taken over, and whoever has it now may be
-/// storing the very bytes the caller is about to delete.
-///
-/// From here on the lease is not simply given back when its holder is gone:
-/// the row would promise bytes that are not there ([`abandon_removal`]).
-pub async fn begin_removal(db: &DatabaseConnection, id: i64, token: &str) -> Result<bool> {
-    let begun = LfsEntity::update_many()
-        .col_expr(
-            lfs_object::Column::PublisherToken,
-            Expr::value(removing_token(token)),
-        )
-        .col_expr(
-            lfs_object::Column::PublisherSince,
-            Expr::value(chrono::Utc::now()),
-        )
-        .filter(lfs_object::Column::Id.eq(id))
-        .filter(lfs_object::Column::PublisherToken.eq(token))
-        .exec(db)
-        .await
-        .context("db: begin the removal of an LFS object")?;
-    Ok(begun.rows_affected > 0)
 }
 
 /// Leave the removal of an object half done: its bytes may be gone or not, so
@@ -349,8 +326,8 @@ pub async fn claim_uploaded(
     Ok(claimed.rows_affected > 0)
 }
 
-/// Take the publication lease of object row `id` of `repo_id` for its removal
-/// — only while it was created and last claimed before `created_before` and no
+/// Take the publication lease of object row `id` of `repo_id` for its removal,
+/// as `token`, from [`removing_token`] — only while it was created and last claimed before `created_before` and no
 /// publication holds it. Returns whether the lease is now `token`'s.
 ///
 /// Every condition sits in the `UPDATE`, so an upload that took the row's
@@ -483,7 +460,8 @@ mod unused_object_tests {
         let (db, row) = object("2020-01-01T00:00:00Z").await;
         let now = chrono::Utc::now();
         let cutoff = now - chrono::Duration::hours(24);
-        assert!(lease_unused_for_removal(&db, 1, row.id, "prune", cutoff)
+        let removing = removing_token("prune");
+        assert!(lease_unused_for_removal(&db, 1, row.id, &removing, cutoff)
             .await
             .unwrap());
 
@@ -498,13 +476,6 @@ mod unused_object_tests {
             PublicationLeaseBid::Busy,
             "an upload started publishing an object being removed"
         );
-        assert!(!begin_removal(&db, row.id, "upload").await.unwrap());
-        assert!(begin_removal(&db, row.id, "prune").await.unwrap());
-        assert!(
-            !claim_uploaded(&db, 1, &row.oid, now).await.unwrap(),
-            "a push was told an object whose bytes are going is stored"
-        );
-        let removing = removing_token("prune");
         assert!(!delete_leased(&db, 1, row.id, "upload").await.unwrap());
         assert!(delete_leased(&db, 1, row.id, &removing).await.unwrap());
         assert_eq!(
@@ -522,15 +493,13 @@ mod unused_object_tests {
     async fn an_abandoned_removal_promises_nothing_and_holds_nothing() {
         let (db, row) = object("2020-01-01T00:00:00Z").await;
         let now = chrono::Utc::now();
-        assert!(lease_unused_for_removal(&db, 1, row.id, "prune", now)
+        let removing = removing_token("prune");
+        assert!(lease_unused_for_removal(&db, 1, row.id, &removing, now)
             .await
             .unwrap());
-        assert!(begin_removal(&db, row.id, "prune").await.unwrap());
 
         assert!(!abandon_removal(&db, row.id, "prune").await.unwrap());
-        assert!(abandon_removal(&db, row.id, &removing_token("prune"))
-            .await
-            .unwrap());
+        assert!(abandon_removal(&db, row.id, &removing).await.unwrap());
 
         let left = find_by_repo_and_oid(&db, 1, &row.oid)
             .await

@@ -767,7 +767,8 @@ pub async fn list_mature_blobs(
 }
 
 /// Every blob row of one OCI repository, for the startup pass that folds
-/// blobs stored under another spelling of its namespace into the row's own.
+/// blobs stored under another spelling of its namespace into the row's own, and
+/// for the collector of bytes that no row names.
 pub async fn list_blobs(
     db: &DatabaseConnection,
     oci_repo_id: i64,
@@ -806,7 +807,9 @@ pub async fn delete_blob_by_id(db: &DatabaseConnection, id: i64) -> Result<bool,
         > 0)
 }
 
-/// Insert a blob record unless this repository already owns the digest.
+/// Insert a blob record, or make the one this repository has for the digest as
+/// new as this push: the image that needs it comes next, and the collector takes
+/// what no image has needed for a day.
 ///
 /// OCI blob uploads are content-addressed and idempotent: a client retry or two
 /// concurrent finalizers can legitimately reach this write for the same
@@ -839,10 +842,7 @@ async fn insert_blob_once(db: &DatabaseConnection, m: oci_blob::ActiveModel) -> 
     oci_blob::Entity::insert(m)
         .on_conflict(
             OnConflict::columns([oci_blob::Column::OciRepositoryId, oci_blob::Column::Digest])
-                // MySQL has no conflict target and needs a harmless assignment as
-                // its DO NOTHING polyfill. PostgreSQL and SQLite emit DO NOTHING
-                // for the two columns above.
-                .do_nothing_on([oci_blob::Column::Id])
+                .update_column(oci_blob::Column::CreatedAt)
                 .to_owned(),
         )
         .exec_without_returning(&transaction)

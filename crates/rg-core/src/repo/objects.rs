@@ -1,4 +1,5 @@
-//! The git objects of a repository, and who may count on their staying.
+//! The objects of a repository, git's, those of Git LFS and the layers of its
+//! images, and who may count on their staying.
 //!
 //! Git writes no object twice. A commit, a push or a merge may find a tree or a
 //! file that has been in the repository for months without a ref, and build on
@@ -11,12 +12,17 @@
 //!   to a branch or a tag, over any door, that is [`ObjectsOf`] in its policy. A
 //!   fork shares that of its source. `server-side-ref-policy-contract-check`
 //!   goes over everything that moves a ref and asks who holds the lock.
-//! - **Whoever deletes objects** has to hold it alone, only if nobody is in the
-//!   way at that moment (`operation_lock::attempt`), and never waits for it: that
-//!   is what makes it safe to share inside every other lock. Nobody deletes any
-//!   so far, only what never became one ([`discard_unfinished_objects`]). Every git of
-//!   ours has `gc.pruneExpire=never`, and a repack only moves objects from one
-//!   pack to another, which git finds again by itself.
+//! - **Whoever stores an LFS object or a layer** shares it as well, until the row
+//!   says that it is there ([`crate::repo::service::keep_objects_for_upload`]):
+//!   the bytes may be found in place, about to go as unused.
+//! - **Whoever deletes objects**, as the clean-ups of LFS objects
+//!   ([`crate::lfs::gc`]) and of layers do, has to hold it alone, only if nobody is
+//!   in the way at that moment (`operation_lock::take_if_free`), and never waits
+//!   for it: that is what makes it safe to share inside every other lock. Of git's
+//!   objects nobody deletes any so far, only what never became one
+//!   ([`discard_unfinished_objects`]). Every git of ours has
+//!   `gc.pruneExpire=never`, and a repack only moves objects from one pack to
+//!   another, which git finds again by itself.
 //! - **Whoever only reads** takes no lock. A deletion has to leave alone what a
 //!   read may have begun with.
 //!
@@ -60,6 +66,14 @@ pub(crate) async fn while_kept<T>(
     keep(repo_root, repo_id).await?.scope(operation).await
 }
 
+/// The repository root over `<root>/<namespace>/<name>.git`.
+pub(crate) fn root_of(repo_path: &Path) -> Result<&Path> {
+    repo_path
+        .parent()
+        .and_then(Path::parent)
+        .context("the repository is under no repository root")
+}
+
 /// [`keep`] for a push into the repository with this id.
 #[derive(Debug)]
 pub(crate) struct ObjectsOf(pub(crate) i64);
@@ -67,12 +81,13 @@ pub(crate) struct ObjectsOf(pub(crate) i64);
 impl KeepObjects for ObjectsOf {
     fn keep_objects<'a>(&'a self, repo_path: &'a Path) -> KeptObjects<'a> {
         Box::pin(async move {
-            // `<root>/<namespace>/<name>.git`.
-            let repo_root = repo_path
-                .parent()
-                .and_then(Path::parent)
-                .context("the repository is under no repository root")?;
-            let lock = keep(repo_root, self.0).await.map_err(for_its_sender)?;
+            // The server moves a ref of its own under a lock it has already.
+            let lock = match operation_lock::held_on(Subject::Objects(self.0)) {
+                Some(lock) => lock,
+                None => keep(root_of(repo_path)?, self.0)
+                    .await
+                    .map_err(for_its_sender)?,
+            };
             Ok(WorkLock::new(lock.file(), lock))
         })
     }

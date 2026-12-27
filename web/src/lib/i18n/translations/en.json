@@ -1130,7 +1130,7 @@
     "page_title": "PR #{number}",
     "opened_by_author": "opened {date} by {author}",
     "author_commented": "{author} commented",
-    "files_changed": "{count} files"
+    "files_changed": "Files changed: {count}"
   },
   "wiki": {
     "title": "Wiki",

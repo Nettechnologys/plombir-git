@@ -312,6 +312,42 @@ fn check_new_ref_length(refname: &str) -> Result<()> {
         .map_err(|error| crate::error::invalid_request(error.to_string()))
 }
 
+/// Create `refname` at the commit `start` names, or refuse it because the `kind`
+/// `name` is there already.
+///
+/// The objects of the repository are kept from the moment `start` is read: what
+/// only a ref needed that goes meanwhile is deleted with it.
+#[allow(clippy::too_many_arguments)]
+async fn create_ref(
+    db: &DatabaseConnection,
+    repo_path: &Path,
+    repo_id: i64,
+    actor_id: Option<i64>,
+    refname: &str,
+    kind: &'static str,
+    name: &str,
+    start: &str,
+) -> Result<RefUpdate> {
+    check_new_ref_length(refname)?;
+    let read = {
+        let (refname, name, start) = (refname.to_owned(), name.to_owned(), start.to_owned());
+        move |path: &Path| {
+            if ref_value(path, &refname)?.is_some() {
+                return Err(crate::error::conflict(format!(
+                    "{kind} '{name}' already exists"
+                )));
+            }
+            resolve_commit(path, &start)
+        }
+    };
+    let create = async {
+        let commit = run_ref_read(repo_path, "resolve ref creation", read).await?;
+        change_ref(db, repo_path, repo_id, actor_id, refname, NULL_SHA, &commit).await
+    };
+    let repo_root = super::objects::root_of(repo_path)?;
+    super::objects::while_kept(repo_root, repo_id, create).await
+}
+
 /// Create `refs/heads/<branch>` at the commit `from` names.
 pub async fn create_branch(
     db: &DatabaseConnection,
@@ -323,23 +359,8 @@ pub async fn create_branch(
 ) -> Result<RefUpdate> {
     crate::auth::credential_context::refuse_protected_write(db, repo_id, branch).await?;
     let refname = format!("refs/heads/{branch}");
-    check_new_ref_length(&refname)?;
-    let target = run_ref_read(repo_path, "resolve branch creation", {
-        let refname = refname.clone();
-        let branch = branch.to_owned();
-        let from = from.to_owned();
-        move |path| {
-            if ref_value(path, &refname)?.is_some() {
-                return Err(crate::error::conflict(format!(
-                    "branch '{branch}' already exists"
-                )));
-            }
-            resolve_commit(path, &from)
-        }
-    })
-    .await?;
-    change_ref(
-        db, repo_path, repo_id, actor_id, &refname, NULL_SHA, &target,
+    create_ref(
+        db, repo_path, repo_id, actor_id, &refname, "branch", branch, from,
     )
     .await
 }
@@ -354,23 +375,8 @@ pub async fn create_tag(
     target: &str,
 ) -> Result<RefUpdate> {
     let refname = format!("refs/tags/{tag}");
-    check_new_ref_length(&refname)?;
-    let commit = run_ref_read(repo_path, "resolve tag creation", {
-        let refname = refname.clone();
-        let tag = tag.to_owned();
-        let target = target.to_owned();
-        move |path| {
-            if ref_value(path, &refname)?.is_some() {
-                return Err(crate::error::conflict(format!(
-                    "tag '{tag}' already exists"
-                )));
-            }
-            resolve_commit(path, &target)
-        }
-    })
-    .await?;
-    change_ref(
-        db, repo_path, repo_id, actor_id, &refname, NULL_SHA, &commit,
+    create_ref(
+        db, repo_path, repo_id, actor_id, &refname, "tag", tag, target,
     )
     .await
 }

@@ -9,6 +9,12 @@
 //! [`ORPHAN_GRACE`], or the clean-up has the object and the mark says so. Then
 //! there is nothing to publish: the caller refuses, and may be asked again.
 //!
+//! The clean-up also has the lock on the objects of the repository to itself
+//! ([`crate::repo::objects`]), and nothing is put on a branch meanwhile. That
+//! alone would let a commit wait for the clean-up and then name what has just
+//! gone. The mark comes before the wait, so it is the object that stays, or the
+//! caller who hears of it.
+//!
 //! The mark is a time, not a lock. Several may hold one object, nobody has to
 //! let go, and a server that dies leaves nothing behind that needs clearing.
 //! Because it runs out, whoever works for long renews it.

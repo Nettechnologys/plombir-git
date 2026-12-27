@@ -214,6 +214,36 @@ async fn a_new_branch_starts_from_what_the_author_was_looking_at() {
     assert!(!f.branches().contains(&"from-nowhere".to_string()));
 }
 
+/// card_033274aa098f: an edit waits while unused objects are deleted, and what it
+/// is to start from can go meanwhile. What only that needed goes with it.
+#[tokio::test]
+async fn a_new_branch_does_not_start_from_what_went_while_it_waited() {
+    use rg_core::operation_lock::{take_if_free, Subject};
+
+    let f = Fixture::start().await;
+    git(&f.bare, &["update-ref", "refs/heads/candidate", &f.develop]);
+    git(&f.bare, &["update-ref", "-d", "refs/heads/develop"]);
+    let (_, repository) = f.call(Method::GET, "", None).await;
+    let id = repository["id"].as_i64().expect("the id of the repository");
+    let repo_root = f.bare.ancestors().nth(2).unwrap();
+    let deletion = take_if_free(repo_root, Subject::Objects(id)).await.unwrap();
+    let edit = f.call(
+        Method::POST,
+        "/contents/new.md",
+        Some(json!({
+            "branch": "late", "from": "candidate", "content": "x\n", "message": "add",
+        })),
+    );
+    let mut edit = std::pin::pin!(edit);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut edit).await;
+    assert!(early.is_err(), "it did not wait: {early:?}");
+    git(&f.bare, &["update-ref", "-d", "refs/heads/candidate"]);
+    drop(deletion.expect("nobody else is at work"));
+    let (status, body) = edit.await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(f.branches(), ["main"]);
+}
+
 /// Naming a start says "this branch is new". One that is there already is not
 /// the one the author meant.
 #[tokio::test]

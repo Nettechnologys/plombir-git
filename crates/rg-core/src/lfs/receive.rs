@@ -28,7 +28,7 @@ use crate::blob_storage::BlobStorage;
 use crate::lfs::activity::UploadActivity;
 use crate::lfs::service::{spool_in_place, store_object_in_place};
 use crate::platform::fs::{discard_file_async, path_error, LFS_STORAGE_HINT};
-use crate::repo::service::{keep_storage_for_upload, StorageInPlace};
+use crate::repo::service::{keep_objects_for_upload, StorageInPlace};
 
 /// An upload longer than the ceiling its spool was opened with.
 #[derive(Debug, thiserror::Error)]
@@ -162,7 +162,9 @@ pub struct UploadTarget<'a> {
 ///
 /// Refusals are [`crate::error::InvalidRequest`] (digest or size disagree with
 /// what the client said) or the storage budget's own error; anything else is
-/// the server's, or [`RepositoryInUse`](crate::operation_lock::RepositoryInUse).
+/// the server's, or says that the repository is moved or cleaned up right now
+/// ([`RepositoryInUse`](crate::operation_lock::RepositoryInUse),
+/// [`TryAgain`](crate::error::TryAgain)).
 /// The spool is gone afterwards either way: published, or discarded.
 pub async fn accept_spooled(
     db: &DatabaseConnection,
@@ -175,7 +177,7 @@ pub async fn accept_spooled(
         repo_root, repo_id, ..
     } = target;
     let _storing = UploadActivity::of(repo_id).storing();
-    let place = match keep_storage_for_upload(db, repo_root, repo_id).await {
+    let place = match keep_objects_for_upload(db, repo_root, repo_id).await {
         Ok(place) => place,
         Err(error) => {
             discard_file_async("LFS staging file", &spooled.path).await;

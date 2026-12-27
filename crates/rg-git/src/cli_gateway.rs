@@ -451,6 +451,47 @@ fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
     None
 }
 
+/// Subcommands that read nothing unless they are told to, and that write what
+/// they write themselves.
+///
+/// Not one that leaves the writing to a git of its own. That one reads from a
+/// pipe, or may, so it has nothing of the lock, and it can go on when the other is
+/// gone: the `receive-pack` of a `push`, the `index-pack` of a `fetch`, the
+/// `pack-objects` of a `repack` or `gc`, the `reset` of a `worktree add`.
+const SUBCOMMANDS_THAT_KEEP_THEIR_INPUT: &[&str] = &[
+    "add",
+    "cat-file",
+    "commit",
+    "diff",
+    "for-each-ref",
+    "merge-base",
+    "merge-tree",
+    "reset",
+    "rev-list",
+    "rev-parse",
+    "rm",
+    "update-ref",
+];
+
+/// Whether the lock a `git` child is to hold can be its standard input
+/// ([`rg_process::CommandInput::NothingAndKept`]).
+fn keeps_its_input(args: &[&str], capture: &Capture<'_>) -> bool {
+    match git_subcommand(args) {
+        // What a remote says, and how a transfer gets on, is passed on while the
+        // other git is still at work.
+        _ if capture.asks_a_remote || capture.transfer || args.contains(&"--progress") => false,
+        // It copies nothing and checks nothing out, so there is no other git that
+        // writes. From an address it would copy after all.
+        Some("clone") => {
+            args.contains(&"--shared")
+                && args.contains(&"--no-checkout")
+                && !args.iter().any(|arg| arg.contains("://"))
+        }
+        Some(name) => SUBCOMMANDS_THAT_KEEP_THEIR_INPUT.contains(&name),
+        None => false,
+    }
+}
+
 /// Take the repository around the server's working directory away from a `git`
 /// child that was given none.
 ///
@@ -891,9 +932,15 @@ impl GitCommandGateway {
                 ..capture.timeout.unwrap_or(self.timeouts.command).into()
             }
         };
+        let may_hold_the_lock = keeps_its_input(args, &capture);
+        let input = match capture.input {
+            Some(input) => rg_process::CommandInput::From(input.into()),
+            None if may_hold_the_lock => rg_process::CommandInput::NothingAndKept,
+            None => rg_process::CommandInput::Nothing,
+        };
         let output = match rg_process::output_in_process_tree_with_input(
             &mut builder,
-            capture.input.map_or_else(Stdio::null, Stdio::from),
+            input,
             patience,
             capture.stdout_limit_bytes,
             capture.stderr_limit_bytes,
@@ -1682,6 +1729,51 @@ let typed = Command::new::<&str>("git");
             Some("fetch")
         );
         assert_eq!(git_subcommand(&["--version"]), None);
+    }
+
+    /// The lock is the standard input only of a git that has it for as long as
+    /// something of it writes.
+    #[test]
+    fn a_git_that_leaves_the_writing_to_another_does_not_hold_the_lock_by_its_input() {
+        for args in [
+            &["-c", "user.name=a", "commit", "-m", "clone"][..],
+            &["clone", "--shared", "--no-checkout", "--", "/a", "/b"],
+        ] {
+            assert!(keeps_its_input(args, &Capture::DEFAULT), "{args:?}");
+        }
+        for args in [
+            &["clone", "--bare", "a", "b"][..],
+            &["clone", "--shared", "--", "/a", "/b"],
+            &[
+                "clone",
+                "--shared",
+                "--no-checkout",
+                "--",
+                "file:///a",
+                "/b",
+            ],
+            &["push", "--", "a", "HEAD:refs/heads/main"],
+            &["worktree", "add", "--detach", "a", "main"],
+            &["fetch", "--no-tags", "a"],
+            &["push", "--progress", "a", "main"],
+            &["repack", "-ad"],
+            &["gc"],
+            &["-c", "alias.commit=!true", "unknown"],
+            &["--version"],
+        ] {
+            assert!(!keeps_its_input(args, &Capture::DEFAULT), "{args:?}");
+        }
+        let asks_a_remote = Capture {
+            asks_a_remote: true,
+            ..Capture::DEFAULT
+        };
+        let transfer = Capture {
+            transfer: true,
+            ..Capture::DEFAULT
+        };
+        for capture in [asks_a_remote, transfer] {
+            assert!(!keeps_its_input(&["rev-parse", "HEAD"], &capture));
+        }
     }
 
     /// `clone` and `init` take a destination that may be relative to the

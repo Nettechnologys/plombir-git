@@ -1498,7 +1498,12 @@
   .line-number { padding: 0 6px; color: var(--text-secondary); text-align: right; user-select: none; border-left: 1px solid var(--border); }
   .comment-gutter { display: flex; align-items: center; justify-content: center; }
   .comment-gutter button { width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: transparent; cursor: pointer; }
-  .diff-line:hover .comment-gutter button { color: var(--on-fill); background: var(--fill-accent-hover); }
+  /* Nothing hovers on a touch screen, and the keyboard brings focus alone. */
+  @media (hover: none) {
+    .comment-gutter button { color: var(--accent); }
+  }
+  .diff-line:hover .comment-gutter button,
+  .comment-gutter button:focus-visible { color: var(--on-fill); background: var(--fill-accent-hover); }
   .inline-comment-form, .inline-thread { margin: 8px 12px 8px 124px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-secondary); }
   .inline-comment-form textarea { margin-bottom: 8px; }
   .inline-comment-form > div { display: flex; gap: 8px; }

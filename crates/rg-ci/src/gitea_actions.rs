@@ -676,15 +676,30 @@ fn resolve_declared_inputs(
     Ok(resolved)
 }
 
+/// What a `with:` hands on.
+enum HandedOn {
+    Value(GiteaInputValue),
+    /// This input of the caller, which has no value in this run: a `push` of a
+    /// workflow that declares it for `workflow_dispatch`.
+    Nothing(String),
+}
+
+/// `value` of a `with:` of `caller`, for an input the called workflow declares
+/// `declared`.
+///
+/// A `number` typed into the form is a text in the caller's `inputs`. GitHub
+/// refuses to pass that to a `number`; here it is read as the number it spells.
+/// Any other text stays one, which `resolve_declared_inputs` refuses.
 fn resolve_reusable_input_expression(
     value: &GiteaInputValue,
-    caller_inputs: &HashMap<String, GiteaInputValue>,
-) -> std::result::Result<GiteaInputValue, String> {
+    caller: &GiteaWorkflow,
+    declared: Option<&GiteaInputType>,
+) -> std::result::Result<HandedOn, String> {
     let GiteaInputValue::String(value) = value else {
-        return Ok(value.clone());
+        return Ok(HandedOn::Value(value.clone()));
     };
     if !value.contains("${{") {
-        return Ok(GiteaInputValue::String(value.clone()));
+        return Ok(HandedOn::Value(GiteaInputValue::String(value.clone())));
     }
     let trimmed = value.trim();
     let Some(expression) = trimmed
@@ -695,10 +710,27 @@ fn resolve_reusable_input_expression(
     else {
         return Err("only a complete `${{ inputs.<name> }}` expression is supported here".into());
     };
-    caller_inputs
-        .get(expression)
-        .cloned()
-        .ok_or_else(|| format!("references undeclared caller input '{expression}'"))
+    let name = caller
+        .declared_input_names(&["workflow_dispatch", WORKFLOW_CALL_TRIGGER])
+        .into_iter()
+        .find(|name| name.eq_ignore_ascii_case(expression))
+        .ok_or_else(|| format!("references undeclared caller input '{expression}'"))?;
+    let Some(value) = caller.resolved_inputs.get(&name) else {
+        return Ok(HandedOn::Nothing(name));
+    };
+    let typed_as_number = caller
+        .trigger_input_definitions("workflow_dispatch")
+        .and_then(|inputs| inputs.get(&name)?.input_type.as_ref())
+        .is_some_and(|typed| matches!(typed, GiteaInputType::Number));
+    let number = match (value, declared) {
+        (GiteaInputValue::String(text), Some(number @ GiteaInputType::Number))
+            if typed_as_number =>
+        {
+            number.parses_manual_value(text)
+        }
+        _ => None,
+    };
+    Ok(HandedOn::Value(number.unwrap_or_else(|| value.clone())))
 }
 
 /// A Gitea Actions job definition.
@@ -820,6 +852,8 @@ pub(crate) struct ReusableCall {
     pub(crate) needs: Vec<String>,
     /// As [`GiteaJob::needed_calls`].
     pub(crate) needed_calls: NeededCalls,
+    /// Why the call cannot be made in this run.
+    pub(crate) refused: Option<String>,
 }
 
 /// The calls among some `needs:`, by the name of the calling job in the flattened
@@ -2765,16 +2799,32 @@ impl GiteaWorkflow {
                 typed.insert(name.clone(), value);
             }
         }
-        let resolved = resolve_declared_inputs("workflow_dispatch", definitions, &typed, true)?;
+        let mut resolved = resolve_declared_inputs("workflow_dispatch", definitions, &typed, true)?;
+        // GitHub: "Inputs declared as `number` for `workflow_dispatch` are
+        // strings in this context" — the text as it was typed.
+        for (name, value) in &mut resolved {
+            if let GiteaInputValue::Number(number) = value {
+                let typed = provided.get(name).cloned();
+                *value = GiteaInputValue::String(typed.unwrap_or_else(|| number.to_string()));
+            }
+        }
         self.install_inputs(resolved).map_err(anyhow::Error::msg)
     }
 
+    /// Read the inputs of this workflow from the `with:` of `job_name`, a job of
+    /// `caller`.
+    ///
+    /// An input the caller has no value for in this run is empty, as GitHub reads
+    /// a property a context does not have, and that is a text: a `number` and a
+    /// `boolean` cannot be given it. Those are answered with, each in words. The
+    /// call cannot be made then, and what stands in for them is only there for
+    /// the rest of the file to be read.
     fn resolve_reusable_inputs(
         &mut self,
         job_name: &str,
         provided: &HashMap<String, GiteaInputValue>,
-        caller_inputs: &HashMap<String, GiteaInputValue>,
-    ) -> Result<()> {
+        caller: &GiteaWorkflow,
+    ) -> Result<Vec<String>> {
         let definitions = self.trigger_input_definitions(WORKFLOW_CALL_TRIGGER);
         let unknown = undeclared_input_names(definitions, provided.keys());
         if !unknown.is_empty() {
@@ -2784,18 +2834,32 @@ impl GiteaWorkflow {
             );
         }
 
-        let provided = provided
-            .iter()
-            .map(|(name, value)| {
-                resolve_reusable_input_expression(value, caller_inputs).map_or_else(
-                    |error| Err(anyhow::anyhow!("jobs.{job_name}.with.{name}: {error}")),
-                    |value| Ok((name.clone(), value)),
-                )
-            })
-            .collect::<Result<HashMap<_, _>>>()?;
-        let resolved =
-            resolve_declared_inputs(WORKFLOW_CALL_TRIGGER, definitions, &provided, true)?;
-        self.install_inputs(resolved).map_err(anyhow::Error::msg)
+        let declared = |name: &str| definitions?.get(name)?.input_type.as_ref();
+        let mut ungiven = Vec::new();
+        let mut given = HashMap::new();
+        for (name, value) in provided {
+            let declared = declared(name);
+            let value = match resolve_reusable_input_expression(value, caller, declared) {
+                Ok(HandedOn::Value(value)) => value,
+                Ok(HandedOn::Nothing(empty)) => match declared {
+                    Some(typed @ (GiteaInputType::Number | GiteaInputType::Boolean)) => {
+                        ungiven.push(format!(
+                            "its input `{name}` is a `{}`, and `inputs.{empty}` is empty in this \
+                             run",
+                            typed.as_str()
+                        ));
+                        typed.implicit_default(None)
+                    }
+                    _ => GiteaInputValue::String(String::new()),
+                },
+                Err(error) => anyhow::bail!("jobs.{job_name}.with.{name}: {error}"),
+            };
+            given.insert(name.clone(), value);
+        }
+        ungiven.sort();
+        let resolved = resolve_declared_inputs(WORKFLOW_CALL_TRIGGER, definitions, &given, true)?;
+        self.install_inputs(resolved).map_err(anyhow::Error::msg)?;
+        Ok(ungiven)
     }
 
     fn install_inputs(
@@ -3779,6 +3843,7 @@ impl GiteaWorkflow {
                             condition: call.condition.clone(),
                             needs: aliased_needs(&call.job, &call.needs, &call.needed_calls),
                             needed_calls: aliased_calls(&call.job, &call.needed_calls),
+                            refused: call.refused.clone(),
                         })
                         .collect(),
                     needs_of_caller: job.needs_of_caller,
@@ -4569,7 +4634,15 @@ fn expand_reusable_jobs(
         if !called.is_reusable() {
             anyhow::bail!("workflow {target} is not reusable; declare `on: workflow_call`");
         }
-        called.resolve_reusable_inputs(name, &original.with, &workflow.resolved_inputs)?;
+        let ungiven = called.resolve_reusable_inputs(name, &original.with, workflow)?;
+        let refused = (!ungiven.is_empty()).then(|| {
+            format!(
+                "`{name}` cannot call {target}: {}. GitHub refuses such a call too. Leave it out \
+                 of such a run with an `if:` on `{name}`, \
+                 `github.event_name == 'workflow_dispatch'`, or declare the input a `string`.\n",
+                ungiven.join("; ")
+            )
+        });
         called
             .resolve_condition_inputs()
             .map_err(|error| anyhow::anyhow!("reusable workflow {target}: {error}"))?;
@@ -4649,6 +4722,7 @@ fn expand_reusable_jobs(
         let of_the_caller = 4 * name.len()
             + original.name.as_deref().map_or(0, str::len)
             + original.condition.as_deref().map_or(0, str::len)
+            + refused.as_deref().map_or(0, str::len)
             + 2 * crate::budget::names(original.needs.iter().flatten());
         for (child_name, mut child) in called_jobs {
             let needs = child.needs.iter().flatten();
@@ -4692,6 +4766,7 @@ fn expand_reusable_jobs(
                 condition: original.condition.clone(),
                 needs: original.needs.clone().unwrap_or_default(),
                 needed_calls: NeededCalls::new(),
+                refused: refused.clone(),
             })
             .chain(child.calls.into_iter().map(|call| call.nested_in(name)))
             .collect();
@@ -6307,9 +6382,12 @@ impl GiteaWorkflow {
     /// Read `inputs.*` in every job's and step's `if:` (card_28ac32f9c069) and
     /// in `concurrency.group` (card_b06309f3cefb):
     /// each becomes the input's value as a literal — `true` / `false` for a
-    /// boolean input, as on GitHub, so `if: inputs.deploy` is false for an
-    /// unticked box; text otherwise. An input this run was not given — the
-    /// workflow ran on `push`, not by hand — is `''`.
+    /// boolean input and a number for a `number` of `workflow_call`, as on
+    /// GitHub, so `if: inputs.deploy` is false for an unticked box and `if:
+    /// inputs.count` for a `0` the caller passed; text otherwise, and that is
+    /// what a `number` of `workflow_dispatch` is (`resolve_dispatch_inputs`).
+    /// An input this run was not given — the workflow ran on `push`, not by
+    /// hand — is `''`.
     ///
     /// A name the workflow declares under neither `workflow_dispatch` nor
     /// `workflow_call` is refused, there and in every `${{ inputs.<name> }}` of
@@ -6343,8 +6421,10 @@ impl GiteaWorkflow {
         let literal = |name: &str| -> std::result::Result<String, String> {
             let declared = find(name).ok_or_else(|| undeclared(name))?;
             let value = match values.get(&declared) {
-                Some(GiteaInputValue::Boolean(value)) => value.to_string(),
-                Some(value) => condition_literal(&value.as_string()),
+                Some(GiteaInputValue::String(value)) => condition_literal(value),
+                Some(value @ (GiteaInputValue::Boolean(_) | GiteaInputValue::Number(_))) => {
+                    value.as_string()
+                }
                 None => condition_literal(""),
             };
             budget.text(value.len())?;

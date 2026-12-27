@@ -28,6 +28,15 @@
 //! the base branch moves), the commit a review names ([`HeldCommit`]). A row
 //! whose commit could not be held keeps the one it had, and is tried again.
 //!
+//! # Whoever is late lets go of nothing
+//!
+//! Hooks of two pushes, a pull request being opened and the daily pass may write
+//! `head` at the same time, each for a row it has read before. So it is replaced
+//! only while it is at the commit that was read, and that commit is kept
+//! ([`replace_head`]); whoever expected no ref there files theirs beside it
+//! ([`file_blocking`]). The refs of a merge have one writer at a time, who has
+//! [`crate::operation_lock::Subject::Merge`] of the pull request.
+//!
 //! [`reconcile`] goes over the rows once a day all the same: for the pull
 //! requests older than these refs, the ones an import wrote, and a head whose
 //! ref was still a temporary one when the server stopped.
@@ -52,6 +61,10 @@ const PULL_REQUESTS: &str = "refs/plombir/pr/";
 
 /// Commits handed to git in one command when many are missing their refs.
 const BATCH: usize = 200;
+
+/// How often a head is tried again that others have replaced meanwhile. Each time
+/// takes a push of its own.
+const HEAD_WRITES: usize = 8;
 
 /// Pull request numbers one log line names.
 const LISTED: usize = 20;
@@ -80,17 +93,36 @@ fn reviewed_ref(pr_id: i64, sha: &str) -> String {
     format!("{}review/{sha}", refs_of(pr_id))
 }
 
-/// [`keep_all`] for one ref.
-async fn keep(repo_path: &Path, refname: &str, commit: &str) -> Result<()> {
-    keep_all(repo_path, vec![(refname.to_string(), commit.to_string())]).await
+/// [`file_blocking`] on a thread of its own, which keeps the lock of the running
+/// operation until it is done.
+async fn file(repo_path: &Path, pr_id: i64, refname: &str, commit: &str) -> Result<()> {
+    let (repo_path, refname, commit) = (
+        repo_path.to_path_buf(),
+        refname.to_string(),
+        commit.to_string(),
+    );
+    change_repository("keeping a commit of a pull request", move || {
+        file_blocking(&repo_path, pr_id, &refname, &commit)
+    })
+    .await
 }
 
-/// [`kept_refs::keep_all_blocking`] on a thread of its own, which keeps the lock
-/// of the running operation until it is done.
-async fn keep_all(repo_path: &Path, refs: Vec<(String, String)>) -> Result<()> {
+/// Keep `commit` on `refname`, which nobody had written when the caller looked. If
+/// somebody has since, what they wrote is newer and stays, and `commit` goes where
+/// the replaced heads are.
+fn file_blocking(repo_path: &Path, pr_id: i64, refname: &str, commit: &str) -> Result<()> {
+    if kept_refs::replace_blocking(repo_path, refname, commit, None)? {
+        return Ok(());
+    }
+    let beside = (reviewed_ref(pr_id, commit), commit.to_string());
+    kept_refs::keep_all_blocking(repo_path, &[beside])
+}
+
+/// [`kept_refs::keep_new_blocking`], in the same way as [`file`].
+async fn keep_new(repo_path: &Path, refs: Vec<(String, String)>) -> Result<()> {
     let repo_path = repo_path.to_path_buf();
     change_repository("keeping the commits of a pull request", move || {
-        kept_refs::keep_all_blocking(&repo_path, &refs)
+        kept_refs::keep_new_blocking(&repo_path, &refs)
     })
     .await
 }
@@ -135,13 +167,13 @@ impl PendingCommit {
 
     /// File the commit as the head of the pull request that now has a row.
     pub(super) async fn settle(self, pr_id: i64) {
-        self.file_under(head_ref(pr_id)).await;
+        self.file_under(pr_id, head_ref(pr_id)).await;
     }
 
     /// The row stands whatever happens here. A failure leaves the temporary ref
     /// in place, so the commit stays held until [`reconcile`] files it.
-    async fn file_under(self, refname: String) {
-        match keep(&self.repo_path, &refname, &self.sha).await {
+    async fn file_under(self, pr_id: i64, refname: String) {
+        match file(&self.repo_path, pr_id, &refname, &self.sha).await {
             Ok(()) => self.discard().await,
             Err(error) => tracing::error!(
                 %refname,
@@ -284,10 +316,10 @@ impl ImportedCommits {
                     CommitRole::Merge => (&pr.merge_commit_sha, merge_ref(pr.id)),
                     CommitRole::Reviewed => return None,
                 };
-                (named.as_deref() == Some(pending.sha.as_str())).then_some(refname)
+                (named.as_deref() == Some(pending.sha.as_str())).then_some((pr.id, refname))
             });
             match filed {
-                Some(refname) => pending.file_under(refname).await,
+                Some((pr_id, refname)) => pending.file_under(pr_id, refname).await,
                 // The number was taken, or the source's data was refused.
                 None => pending.discard().await,
             }
@@ -351,45 +383,84 @@ pub(super) async fn replace_head(
 ///
 /// Whether somebody reviewed the old head is not asked: a review of it may be
 /// on its way while the new one arrives.
+///
+/// Another head written in the meantime is one more that is replaced, whichever of
+/// the two was pushed last: the row tells, and this must not lose either.
 pub(super) fn replace_head_blocking(
     repo_path: &Path,
     pr_id: i64,
     recorded: Option<&str>,
     sha: &str,
 ) -> Result<()> {
+    replace_head_read_by(repo_path, pr_id, recorded, sha, || {
+        held_head_blocking(repo_path, pr_id)
+    })
+}
+
+fn held_head_blocking(repo_path: &Path, pr_id: i64) -> Result<Option<String>> {
     let head = head_ref(pr_id);
-    let held = kept_refs::under_blocking(repo_path, &head)?
+    let held = kept_refs::under_blocking(repo_path, &head)?;
+    Ok(held
         .into_iter()
-        .find_map(|(name, held)| (name == head).then_some(held));
-    let replaced: BTreeSet<String> = held
-        .into_iter()
-        .chain(recorded.map(str::to_string))
-        .filter(|old| old != sha)
-        .collect();
-    let mut refs = vec![(head.clone(), sha.to_string())];
-    if !replaced.is_empty() {
-        for old in kept_refs::present_blocking(repo_path, replaced.into_iter().collect())? {
-            // An unreadable history is one `sha` cannot be said to contain.
-            if !kept_refs::is_ancestor_blocking(repo_path, &old, sha).unwrap_or(false) {
-                refs.push((reviewed_ref(pr_id, &old), old));
-            }
+        .find_map(|(name, held)| (name == head).then_some(held)))
+}
+
+/// [`replace_head_blocking`], with `read` to find out which head is held. A test
+/// has somebody else write one between that and what follows from it.
+fn replace_head_read_by(
+    repo_path: &Path,
+    pr_id: i64,
+    recorded: Option<&str>,
+    sha: &str,
+    mut read: impl FnMut() -> Result<Option<String>>,
+) -> Result<()> {
+    for _ in 0..HEAD_WRITES {
+        let held = read()?;
+        let replaced: BTreeSet<&str> = held
+            .as_deref()
+            .into_iter()
+            .chain(recorded)
+            .filter(|old| *old != sha)
+            .collect();
+        keep_replaced_blocking(repo_path, pr_id, &replaced, sha)?;
+        if kept_refs::replace_blocking(repo_path, &head_ref(pr_id), sha, held.as_deref())? {
+            return Ok(());
         }
     }
-    let with_old_heads = refs.len() > 1;
-    let Err(error) = kept_refs::keep_all_blocking(repo_path, &refs) else {
+    anyhow::bail!(
+        "the head of pull request {pr_id} was replaced by others {HEAD_WRITES} times in a row"
+    )
+}
+
+/// Keep those of the heads that `sha` takes the place of which it does not contain.
+///
+/// Each for itself, and none is an error: an old head that git has already taken
+/// apart must not keep the pull request from ever getting a new one, nor cost it
+/// another old one.
+fn keep_replaced_blocking(
+    repo_path: &Path,
+    pr_id: i64,
+    replaced: &BTreeSet<&str>,
+    sha: &str,
+) -> Result<()> {
+    if replaced.is_empty() {
         return Ok(());
-    };
-    if !with_old_heads {
-        return Err(error);
     }
-    // An old head that git has already taken apart must not keep the pull
-    // request from ever getting a new one.
-    kept_refs::keep_all_blocking(repo_path, &[(head, sha.to_string())])?;
-    tracing::error!(
-        pr_id,
-        error = %format!("{error:#}"),
-        "could not go on keeping the head a pull request had before"
-    );
+    let replaced = replaced.iter().map(ToString::to_string).collect();
+    for old in kept_refs::present_blocking(repo_path, replaced)? {
+        // An unreadable history is one `sha` cannot be said to contain.
+        if kept_refs::is_ancestor_blocking(repo_path, &old, sha).unwrap_or(false) {
+            continue;
+        }
+        let refs = [(reviewed_ref(pr_id, &old), old)];
+        if let Err(error) = kept_refs::keep_all_blocking(repo_path, &refs) {
+            tracing::error!(
+                pr_id,
+                error = %format!("{error:#}"),
+                "could not go on keeping the head a pull request had before"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -885,25 +956,31 @@ async fn hold_rows_in_place(
         settled.lost.insert(commit.number);
     }
 
-    for batch in batch.chunks(BATCH) {
+    file_missing(repo_path, &batch, &mut settled).await;
+    Ok(settled)
+}
+
+/// Put each commit on the ref that was missing when somebody looked, as
+/// [`file_blocking`] does.
+async fn file_missing(repo_path: &Path, missing: &[(NamedCommit, String)], settled: &mut Settled) {
+    for batch in missing.chunks(BATCH) {
         let refs: Vec<(String, String)> = batch
             .iter()
             .map(|(commit, name)| (name.clone(), commit.sha.clone()))
             .collect();
-        if keep_all(repo_path, refs.clone()).await.is_ok() {
+        if keep_new(repo_path, refs.clone()).await.is_ok() {
             settled.held += refs.len();
             continue;
         }
-        // One commit with a hole in its history must not leave the others
-        // without refs.
+        // One commit with a hole in its history, or one ref written since, must
+        // not leave the others without theirs.
         for ((commit, _), (name, sha)) in batch.iter().zip(&refs) {
-            match keep(repo_path, name, sha).await {
+            match file(repo_path, commit.pr_id, name, sha).await {
                 Ok(()) => settled.held += 1,
                 Err(error) => settled.fail(commit.number, &error),
             }
         }
     }
-    Ok(settled)
 }
 
 /// An open pull request whose recorded head is not the tip of its branch.
@@ -1022,6 +1099,154 @@ mod tests {
         args.extend(["commit-tree", &tree, "-m", message]);
         args.extend(parent.iter().flat_map(|parent| ["-p", *parent]));
         git(bare, &args)
+    }
+
+    fn bare_repository(root: &Path) -> PathBuf {
+        let bare = root.join("repo.git");
+        git(root, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+        bare
+    }
+
+    /// The pull request whose refs the tests below write.
+    const PR: i64 = 7;
+
+    fn is_held(bare: &Path, commit: &str) -> bool {
+        let contains = format!("--contains={commit}");
+        !git(bare, &["for-each-ref", &contains, &refs_of(PR)]).is_empty()
+    }
+
+    /// Two pushes follow each other, and what the first one owes is late: it has
+    /// read which head is held when the second one replaces that. Whichever of the
+    /// two is the head then, neither is let go of.
+    #[test]
+    fn a_head_written_between_the_look_and_the_write_stays_held() {
+        for rewritten in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let bare = bare_repository(temp.path());
+            let first = commit(&bare, None, "first");
+            let second = commit(&bare, Some(&first), "second");
+            let onto = if rewritten { &first } else { &second };
+            let third = commit(&bare, Some(onto), "third");
+            replace_head_blocking(&bare, PR, None, &first).unwrap();
+
+            let mut reads = 0;
+            replace_head_read_by(&bare, PR, Some(&first), &second, || {
+                let held = held_head_blocking(&bare, PR);
+                if reads == 0 {
+                    replace_head_blocking(&bare, PR, Some(&first), &third).unwrap();
+                }
+                reads += 1;
+                held
+            })
+            .unwrap();
+
+            assert!(
+                is_held(&bare, &third),
+                "nothing holds the head that was written meanwhile, rewritten: {rewritten}"
+            );
+            assert!(is_held(&bare, &second), "rewritten: {rewritten}");
+        }
+    }
+
+    /// Somebody else is faster every time. That ends in an error, after which the
+    /// row stays where it is and is tried again, and not in a head let go of.
+    #[test]
+    fn a_head_that_never_stands_still_is_given_up_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let bare = bare_repository(temp.path());
+        let late = commit(&bare, None, "late");
+        let mut others = Vec::new();
+
+        let given_up = replace_head_read_by(&bare, PR, None, &late, || {
+            let held = held_head_blocking(&bare, PR);
+            let other = commit(&bare, None, &format!("other {}", others.len()));
+            replace_head_blocking(&bare, PR, None, &other).unwrap();
+            others.push(other);
+            assert!(others.len() < 100, "it never gives up");
+            held
+        });
+
+        for other in &others {
+            assert!(is_held(&bare, other), "a head was let go of");
+        }
+        assert!(given_up.is_err());
+        assert_eq!(
+            held_head_blocking(&bare, PR).unwrap().as_ref(),
+            others.last()
+        );
+    }
+
+    /// The row names a head that git has taken apart. It costs the pull request
+    /// that one, and neither the new head nor the one its ref held.
+    #[test]
+    fn a_broken_old_head_costs_no_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let bare = bare_repository(temp.path());
+        let gone = commit(&bare, None, "gone");
+        let broken = commit(&bare, Some(&gone), "broken");
+        std::fs::remove_file(bare.join("objects").join(&gone[..2]).join(&gone[2..])).unwrap();
+        let held = commit(&bare, None, "held");
+        let new = commit(&bare, None, "new");
+        replace_head_blocking(&bare, PR, None, &held).unwrap();
+
+        replace_head_blocking(&bare, PR, Some(&broken), &new).unwrap();
+
+        assert_eq!(held_head_blocking(&bare, PR).unwrap(), Some(new));
+        assert!(is_held(&bare, &held), "the sound one was let go of as well");
+    }
+
+    /// A push follows the branch of a pull request between its row and the ref
+    /// that is written for that row.
+    #[tokio::test]
+    async fn the_first_head_does_not_replace_one_that_was_pushed_since() {
+        let temp = tempfile::tempdir().unwrap();
+        let bare = bare_repository(temp.path());
+        let first = commit(&bare, None, "opened with");
+        let pushed = commit(&bare, None, "pushed since");
+        let opened = PendingCommit::local(&bare, first.clone()).await.unwrap();
+        replace_head_blocking(&bare, PR, None, &pushed).unwrap();
+
+        opened.settle(PR).await;
+
+        assert!(is_held(&bare, &pushed), "the pushed head was let go of");
+        assert_eq!(held_head_blocking(&bare, PR).unwrap(), Some(pushed));
+        assert!(is_held(&bare, &first));
+        let pending = kept_refs::under(&bare, "refs/plombir/pending/").await;
+        assert_eq!(pending.unwrap(), []);
+    }
+
+    /// The daily pass found no ref for a head, and a push has written one before
+    /// the pass does. That costs neither head its ref, nor the commit filed in the
+    /// same go.
+    #[tokio::test]
+    async fn the_daily_pass_does_not_replace_a_head_that_was_pushed_since() {
+        let temp = tempfile::tempdir().unwrap();
+        let bare = bare_repository(temp.path());
+        let recorded = commit(&bare, None, "in the row");
+        let reviewed = commit(&bare, None, "reviewed");
+        let pushed = commit(&bare, None, "pushed since");
+        let named = |sha: &String, role| NamedCommit {
+            pr_id: PR,
+            number: 1,
+            sha: sha.clone(),
+            role,
+        };
+        let missing = [
+            (named(&recorded, CommitRole::Head), head_ref(PR)),
+            (
+                named(&reviewed, CommitRole::Reviewed),
+                reviewed_ref(PR, &reviewed),
+            ),
+        ];
+        replace_head_blocking(&bare, PR, None, &pushed).unwrap();
+
+        let mut settled = Settled::default();
+        file_missing(&bare, &missing, &mut settled).await;
+
+        assert!(is_held(&bare, &pushed), "the pushed head was let go of");
+        assert_eq!(held_head_blocking(&bare, PR).unwrap(), Some(pushed));
+        assert!(is_held(&bare, &recorded) && is_held(&bare, &reviewed));
+        assert_eq!((settled.held, settled.failed.len()), (2, 0), "{settled:?}");
     }
 
     /// A comment of an imported pull request names a commit of that pull

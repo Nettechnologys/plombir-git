@@ -569,8 +569,9 @@ pub struct OpenHeadShaRefresh {
     /// put on a ref that keeps it. Not among `open_prs`.
     pub unheld: std::collections::HashSet<i64>,
     /// The rows this very call moved. A row somebody else moved in the meantime
-    /// is not among them, although it is at the same head.
-    pub moved: std::collections::HashSet<i64>,
+    /// is not among them, although it is at the same head. Each with the head it was
+    /// moved away from.
+    pub moved: std::collections::HashMap<i64, Option<String>>,
 }
 
 /// Replace one open PR head only while it still has the observed value.
@@ -713,14 +714,14 @@ where
     after_read().await?;
 
     let mut stale_rows = 0;
-    let mut moved = std::collections::HashSet::new();
+    let mut moved = std::collections::HashMap::new();
     for pr in prs {
         if pr.head_sha.as_deref() == head_sha {
             continue;
         }
 
         if compare_and_swap_open_head_sha(db, pr.id, pr.head_sha.as_deref(), head_sha).await? {
-            moved.insert(pr.id);
+            moved.insert(pr.id, pr.head_sha);
         } else {
             stale_rows += 1;
         }

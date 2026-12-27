@@ -522,6 +522,52 @@ async fn a_ref_nobody_could_wait_for_is_a_matter_of_time_and_no_conflict() {
     assert_eq!(f.git(&["for-each-ref"]), before);
 }
 
+/// card_033274aa098f: what a new ref is to start from can go while its author
+/// waits for a deletion, and what only that needed goes with it.
+#[tokio::test]
+async fn a_new_ref_does_not_start_from_what_went_while_it_waited() {
+    use crate::repo::refs::{create_branch, create_tag};
+
+    let f = fixture("start-went").await;
+    let start = f.commit("only the candidate has it");
+    for who in ["a branch", "a tag", "the tag of a release"] {
+        f.git(&["update-ref", "refs/heads/candidate", &start]);
+        let (db, bare) = (f.db.clone(), f.bare.clone());
+        let (id, owner) = (f.repository.id, f.owner.id);
+        let deletion = operation_lock::take(&f.root, f.objects()).await.unwrap();
+        let mut writer = tokio::spawn(async move {
+            match who {
+                "a branch" => create_branch(&db, &bare, id, Some(owner), "late", "candidate")
+                    .await
+                    .map(drop),
+                "a tag" => create_tag(&db, &bare, id, Some(owner), "late", "candidate")
+                    .await
+                    .map(drop),
+                _ => crate::release::service::ensure_release_tag(
+                    &db,
+                    &bare,
+                    id,
+                    owner,
+                    "late",
+                    "candidate",
+                )
+                .await
+                .map(drop),
+            }
+        });
+        assert_task_stays_blocked(&mut writer, who).await;
+        f.git(&["update-ref", "-d", "refs/heads/candidate"]);
+        drop(deletion);
+        let done = tokio::time::timeout(Duration::from_secs(60), writer).await;
+        let error = done.expect(who).expect(who).expect_err(who);
+        assert!(
+            error.is::<crate::error::InvalidRequest>(),
+            "{who}: {error:#}"
+        );
+        assert!(!f.git(&["for-each-ref"]).contains("late"), "{who}");
+    }
+}
+
 /// `git push` of a commit the repository has already, as `refs/heads/again`: git
 /// sends a pack of nothing with it. What comes back is what the pusher hears.
 async fn push_what_is_there(bare: PathBuf, policy: PushPolicy, sha: String) -> String {
@@ -552,8 +598,8 @@ async fn push_what_is_there(bare: PathBuf, policy: PushPolicy, sha: String) -> S
     heard
 }
 
-/// A file system without locks, or one that is out of them, stops nobody from
-/// writing: nobody gets to delete anything there either.
+/// A file system without locks stops nobody from writing: there is one server on
+/// it, and what that one knows of itself counts.
 #[cfg(unix)]
 #[tokio::test]
 async fn without_file_locks_writers_go_on_and_nobody_deletes() {
@@ -561,20 +607,81 @@ async fn without_file_locks_writers_go_on_and_nobody_deletes() {
 
     let root = tempfile::tempdir().unwrap();
     let objects = Subject::Objects(3);
-    for (errno, said) in [(libc::EOPNOTSUPP, false), (libc::ENOLCK, true)] {
-        faults::refuse(root.path(), errno);
-        let (log, _guard) = CapturedLogs::capture();
-        let writer = keep(root.path(), 3).await.unwrap();
-        let another = keep(root.path(), 3).await.unwrap();
-        assert_eq!(!log.rendered().is_empty(), said, "{}", log.rendered());
-        // What this process knows of itself still counts.
-        let deletion = operation_lock::attempt(root.path(), objects).await;
-        assert!(deletion.unwrap().is_none());
-        drop((writer, another));
-        assert!(operation_lock::attempt(root.path(), objects).await.is_err());
-    }
+    faults::refuse(root.path(), libc::EOPNOTSUPP);
+    let (log, _guard) = CapturedLogs::capture();
+    let writer = keep(root.path(), 3).await.unwrap();
+    let another = keep(root.path(), 3).await.unwrap();
+    assert_eq!(log.rendered(), "");
+    let deletion = operation_lock::attempt(root.path(), objects).await;
+    assert!(deletion.unwrap().is_none());
+    drop((writer, another));
+    assert!(operation_lock::attempt(root.path(), objects).await.is_err());
     faults::clear(root.path());
     assert!(is_free(root.path(), objects).await);
+}
+
+/// Set in the process of the test below that deletes.
+#[cfg(unix)]
+const CLEANER_ROOT: &str = "PLOMBIR_TEST_OBJECTS_CLEANER_ROOT";
+
+/// card_033274aa098f: an NFS lock manager that has no answer for one server had
+/// one for another. A writer that went on without the lock wrote beside the
+/// deletion.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_writer_whose_lock_fails_does_not_write_beside_a_deletion() {
+    use crate::operation_lock::faults;
+
+    const OBJECTS: Subject = Subject::Objects(5);
+    if let Some(root) = std::env::var_os(CLEANER_ROOT) {
+        let root = PathBuf::from(root);
+        let deletion = operation_lock::take_if_free(&root, OBJECTS).await.unwrap();
+        let _deletion = deletion.expect("nobody else is there");
+        std::fs::write(root.join("started"), "").unwrap();
+        while root.exists() && !root.join("finish").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut cleaner = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "repo::objects::tests::a_writer_whose_lock_fails_does_not_write_beside_a_deletion",
+        ])
+        .env(CLEANER_ROOT, root.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    appears(root.path(), "started").await;
+    let bare = root.path().join("owner/proj.git");
+    let mut answers = Vec::new();
+    for errno in [libc::ENOLCK, libc::EIO, libc::EACCES, libc::EMFILE] {
+        faults::refuse(root.path(), errno);
+        let written = while_kept(root.path(), 5, async { Ok(()) });
+        let written = tokio::time::timeout(Duration::from_secs(20), written).await;
+        let pushed = ObjectsOf(5).keep_objects(&bare);
+        let pushed = tokio::time::timeout(Duration::from_secs(20), pushed).await;
+        answers.push((errno, written, pushed));
+    }
+    faults::clear(root.path());
+    std::fs::write(root.path().join("finish"), "").unwrap();
+    assert!(cleaner.wait().unwrap().success());
+
+    for (errno, written, pushed) in answers {
+        let written = written.expect("nobody waits for a lock that fails");
+        let error = written.expect_err("it wrote while another server deleted");
+        assert!(error.is::<crate::error::TryAgain>(), "{errno}: {error:#}");
+        // What works for the owner of the repository, as the merge queue does, comes
+        // round again.
+        assert!(operation_lock::is_busy(&error), "{errno}: {error:#}");
+        let pushed = pushed.expect("nobody waits for a lock that fails");
+        let error = pushed.err().expect("a push went on beside a deletion");
+        let heard = rg_git::protocol::client_refusal(&error).unwrap().reason();
+        assert!(heard.contains("try again"), "{errno}: {heard}");
+    }
+    assert!(while_kept(root.path(), 5, async { Ok(()) }).await.is_ok());
 }
 
 /// `git fetch` and the like leave a `git gc` behind that goes on by itself, in a
@@ -699,7 +806,7 @@ async fn the_git_of_a_killed_server_keeps_every_lock_it_worked_under() {
         let lock = operation_lock::take(&root, outer).await.unwrap();
         let inside = async {
             if !has_file {
-                operation_lock::faults::refuse(&root, libc::ENOLCK);
+                operation_lock::faults::refuse(&root, libc::EOPNOTSUPP);
             }
             while_kept(&root, 5, write).await
         };
@@ -815,13 +922,201 @@ async fn a_git_that_streams_has_the_lock_of_its_operation() {
 /// What the push of the test below is to be left in, in the process it runs in.
 const LEFT_IN: &str = "PLOMBIR_TEST_PUSH_LEFT_IN";
 
+/// The `PATH` with a git that says it has `started` a command with `step` among
+/// its arguments, and which files it has open, and does it when it is told to
+/// `finish`. It goes with `root`, should the test fail before that.
+#[cfg(unix)]
+fn path_with_a_slow_git(root: &Path, step: &str) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = std::env::var("PATH").unwrap();
+    let git = std::env::split_paths(&path)
+        .map(|directory| directory.join("git"))
+        .find(|git| git.is_file())
+        .unwrap();
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let slow = format!(
+        "#!/bin/sh\ncase \" $* \" in *\" {step} \"*)\n  \
+         ls -l /proc/$$/fd >'{root}/open' 2>/dev/null\n  touch '{root}/started'\n  \
+         while [ -e '{root}/started' ] && [ ! -e '{root}/finish' ]; do sleep 0.05; done;;\n\
+         esac\nexec '{git}' \"$@\"\n",
+        root = root.display(),
+        git = git.display(),
+    );
+    std::fs::write(bin.join("git"), slow).unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:{path}", bin.display())
+}
+
+/// A git with nothing to read has the lock as its standard input, which costs the
+/// server no copy of its page tables. It keeps the lock like any other: a killed
+/// server leaves it held for as long as its git is at work, and no longer. Under
+/// two locks, or with a git of its own to write, it has them beside that.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_git_with_nothing_to_read_holds_the_lock_by_its_standard_input() {
+    const OBJECTS: Subject = Subject::Objects(5);
+    const MERGE: Subject = Subject::Merge(9);
+    const CASES: [(&str, &[&str], bool, bool); 5] = [
+        ("one lock", &["commit", "-m", "x"], false, true),
+        ("a push", &["push", "--", "nowhere", "main"], false, false),
+        ("two locks", &["commit", "-m", "x"], true, false),
+        ("another git writes", &["fetch", "nowhere"], false, false),
+        ("a collection", &["repack", "-ad"], false, false),
+    ];
+    if let Some(root) = std::env::var_os(VICTIM_ROOT) {
+        let root = PathBuf::from(root);
+        let case = std::env::var(VICTIM_CASE).unwrap();
+        let (_, args, merges, _) = CASES.into_iter().find(|(name, ..)| *name == case).unwrap();
+        let work = root.clone();
+        let write = change_repository("writing", move || {
+            let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+            git.run(args, Some(&work)).map(drop)
+        });
+        let inside = while_kept(&root, 5, write);
+        if merges {
+            let merge = operation_lock::take(&root, MERGE).await.unwrap();
+            merge.scope(inside).await.unwrap();
+        } else {
+            inside.await.unwrap();
+        }
+        return;
+    }
+
+    let killed = CASES.map(|(name, args, merges, by_its_input)| async move {
+        let root = tempfile::tempdir().unwrap();
+        let mut victim = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repo::objects::tests::a_git_with_nothing_to_read_holds_the_lock_by_its_standard_input",
+            ])
+            .env(VICTIM_ROOT, root.path())
+            .env(VICTIM_CASE, name)
+            .env("PATH", path_with_a_slow_git(root.path(), args[0]))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        appears(root.path(), "started").await;
+        victim.kill().unwrap();
+        victim.wait().unwrap();
+        let objects_are_free = is_free(root.path(), OBJECTS).await;
+        let merge_is_free = is_free(root.path(), MERGE).await;
+        let open = std::fs::read_to_string(root.path().join("open")).unwrap();
+        std::fs::write(root.path().join("finish"), "").unwrap();
+
+        assert!(!objects_are_free, "{name}: its git is still at work");
+        assert_eq!(merge_is_free, !merges, "{name}");
+        // Whoever runs the tests may have a lock file of its own open here.
+        let is_ours = |line: &&str| line.contains("/.locks/");
+        let locks: Vec<_> = open.lines().filter(is_ours).collect();
+        let inputs = locks.iter().filter(|line| line.contains(" 0 -> "));
+        assert_eq!(inputs.count(), usize::from(by_its_input), "{name}: {open}");
+        assert_eq!(locks.len(), 1 + usize::from(merges), "{name}: {open}");
+        becomes_free(root.path(), OBJECTS).await;
+        becomes_free(root.path(), MERGE).await;
+    });
+    futures::future::join_all(killed).await;
+}
+
+/// A push between two directories leaves the writing to a `git receive-pack` that
+/// reads from a pipe. It is not stopped by the death of the `git push` it answers,
+/// so it has to hold the lock itself.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_objects_are_kept_for_a_receive_pack_that_outlives_its_push() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    const OBJECTS: Subject = Subject::Objects(5);
+
+    if let Some(root) = std::env::var_os(VICTIM_ROOT) {
+        let root = PathBuf::from(root);
+        let work = root.join("work");
+        let served = format!("file://{}", root.join("served.git").display());
+        let write = change_repository("publishing", move || {
+            let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+            let push = ["push", &served, "--", "HEAD:refs/heads/main"];
+            git.run(&push, Some(&work)).map(drop)
+        });
+        while_kept(&root, 5, write).await.unwrap();
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let served = root.path().join("served.git");
+    let work = root.path().join("work");
+    for directory in [&served, &work] {
+        std::fs::create_dir(directory).unwrap();
+    }
+    git_in(&served, &["init", "--bare", "-q"], &[]);
+    git_in(&work, &["init", "-q"], &[]);
+    git_in(&work, &["commit", "-q", "--allow-empty", "-m", "one"], &[]);
+    // It runs before the branch is written. The push leads the group of processes
+    // that the hook is in.
+    let hook = served.join("hooks/update");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let waits = format!(
+        "#!/bin/sh\ncut -d ' ' -f 5 /proc/$$/stat >'{root}/push'\ntouch '{root}/started'\n\
+         while [ -e '{root}/started' ] && [ ! -e '{root}/finish' ]; do sleep 0.05; done\n",
+        root = root.path().display(),
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&hook)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, waits.as_bytes()))
+        .unwrap();
+
+    let mut victim = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "repo::objects::tests::the_objects_are_kept_for_a_receive_pack_that_outlives_its_push",
+        ])
+        .env(VICTIM_ROOT, root.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    appears(root.path(), "started").await;
+    victim.kill().unwrap();
+    victim.wait().unwrap();
+    let push = std::fs::read_to_string(root.path().join("push")).unwrap();
+    let push: i32 = push.trim().parse().unwrap();
+    let command = std::fs::read(format!("/proc/{push}/cmdline")).unwrap();
+    // SAFETY: a signal to one process, which is the push by its command line.
+    let killed = unsafe { libc::kill(push, libc::SIGKILL) } == 0;
+    // Dead is not enough: the last of its threads to go closes its files, and is
+    // then gone, or a zombie if it is the first one.
+    let is_alive = || {
+        let threads = std::fs::read_dir(format!("/proc/{push}/task"));
+        threads.into_iter().flatten().flatten().any(|thread| {
+            let stat = std::fs::read_to_string(thread.path().join("stat"));
+            stat.is_ok_and(|stat| !stat.contains(") Z "))
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while is_alive() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the push goes on");
+    let objects_are_free = is_free(root.path(), OBJECTS).await;
+    std::fs::write(root.path().join("finish"), "").unwrap();
+
+    let command = String::from_utf8_lossy(&command).replace('\0', " ");
+    assert!(killed && command.contains(" push "), "{command}");
+    assert!(!objects_are_free, "receive-pack is still at work");
+    becomes_free(root.path(), OBJECTS).await;
+    // It was: the branch is there, with nobody left who asked for it.
+    git_in(&served, &["rev-parse", "--verify", "refs/heads/main"], &[]);
+}
+
 /// A push is over for the server when the server dies, or when its time is up.
 /// The git it was waiting for goes on reading the objects, and they stay for as
 /// long as it does.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_git_of_an_abandoned_push_still_keeps_the_objects() {
-    use std::os::unix::fs::PermissionsExt as _;
     const REPOSITORY: i64 = 5;
 
     if let Some(root) = std::env::var_os(VICTIM_ROOT) {
@@ -852,11 +1147,6 @@ async fn the_git_of_an_abandoned_push_still_keeps_the_objects() {
         return;
     }
 
-    let path = std::env::var("PATH").unwrap();
-    let git = std::env::split_paths(&path)
-        .map(|directory| directory.join("git"))
-        .find(|git| git.is_file())
-        .unwrap();
     for (step, dies) in [
         ("index-pack", true),
         ("rev-list", true),
@@ -876,20 +1166,7 @@ async fn the_git_of_an_abandoned_push_still_keeps_the_objects() {
         let sha = git_in(&bare, &["commit-tree", &tree, "-m", "no ref has it"], &[]);
         std::fs::write(root.path().join("sha"), sha).unwrap();
 
-        // A git that takes its time over this one step. It goes with the
-        // directory, should the test fail before it is told to finish.
-        let bin = root.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let slow = format!(
-            "#!/bin/sh\ncase \" $* \" in *\" {step} \"*)\n  touch '{root}/started'\n  \
-             while [ -e '{root}/started' ] && [ ! -e '{root}/finish' ]; do sleep 0.05; done;;\n\
-             esac\nexec '{git}' \"$@\"\n",
-            root = root.path().display(),
-            git = git.display(),
-        );
-        std::fs::write(bin.join("git"), slow).unwrap();
-        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
-
+        let path = path_with_a_slow_git(root.path(), step);
         let mut victim = std::process::Command::new(std::env::current_exe().unwrap());
         victim
             .args([
@@ -897,7 +1174,7 @@ async fn the_git_of_an_abandoned_push_still_keeps_the_objects() {
                 "repo::objects::tests::the_git_of_an_abandoned_push_still_keeps_the_objects",
             ])
             .env(VICTIM_ROOT, root.path())
-            .env("PATH", format!("{}:{path}", bin.display()));
+            .env("PATH", path);
         if !dies {
             victim.env(LEFT_IN, step);
             let done = tokio::task::spawn_blocking(move || victim.output());

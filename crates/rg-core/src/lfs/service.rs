@@ -57,7 +57,7 @@ use crate::blob_storage::{BlobKey, BlobStorage};
 use crate::lease::LeaseHold;
 use crate::lfs::hold::{HeldObject, ObjectHold, SeenObjects};
 use crate::platform::fs::discard_file;
-use crate::repo::service::{keep_storage_for_upload, StorageInPlace};
+use crate::repo::service::{keep_objects_for_upload, StorageInPlace};
 use rg_db::entities::lfs_object;
 use rg_db::ops::lfs_object_ops;
 
@@ -1377,7 +1377,8 @@ pub async fn object_claims_upload(
 ///
 /// The row does not say where the bytes are: a download looks under the name the
 /// repository has by then. So they are stored where it is now, and it stays
-/// there until the row is written ([`keep_storage_for_upload`]).
+/// there until the row is written, and no clean-up deletes it meanwhile
+/// ([`keep_objects_for_upload`]).
 pub async fn store_object_from_file(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -1387,7 +1388,7 @@ pub async fn store_object_from_file(
     uncompressed_path: &std::path::Path,
     original_size: i64,
 ) -> Result<()> {
-    let place = match keep_storage_for_upload(db, repo_root, repo_id).await {
+    let place = match keep_objects_for_upload(db, repo_root, repo_id).await {
         Ok(place) => place,
         Err(error) => {
             discard_file("uncompressed LFS upload", uncompressed_path);
@@ -1946,8 +1947,8 @@ pub struct LfsObjectsAdopted {
 /// An object the destination already records as uploaded is left alone, which
 /// is the same test its batch API answers downloads by.
 ///
-/// Neither repository is moved meanwhile ([`keep_storage_for_upload`]), and the
-/// names `source` and `destination` came with only say which are meant.
+/// Neither repository is moved meanwhile, nor are its objects cleaned up
+/// ([`keep_objects_for_upload`]), and the names `source` and `destination` came with only say which are meant.
 pub async fn adopt_objects(
     db: &DatabaseConnection,
     storage: &dyn BlobStorage,
@@ -1956,9 +1957,9 @@ pub async fn adopt_objects(
     destination: LfsRepository<'_>,
     oids: &[String],
 ) -> Result<LfsObjectsAdopted> {
-    let base = keep_storage_for_upload(db, repo_root, destination.id).await?;
+    let base = keep_objects_for_upload(db, repo_root, destination.id).await?;
     let adoption = async {
-        let fork = keep_storage_for_upload(db, repo_root, source.id).await?;
+        let fork = keep_objects_for_upload(db, repo_root, source.id).await?;
         let source = LfsRepository {
             id: source.id,
             owner: &fork.owner,

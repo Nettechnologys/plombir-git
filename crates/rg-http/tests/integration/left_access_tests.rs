@@ -655,3 +655,154 @@ async fn an_open_job_log_closes_with_the_access_that_opened_it() {
         "somebody who may still read lost the log too"
     );
 }
+
+/// Nothing issued under a role carries the role: a session and a token that are
+/// already out stop where the account now does.
+#[tokio::test]
+async fn a_lowered_role_is_felt_by_what_was_issued_before() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let forge = Forge { base: base.clone() };
+    // The first account on an empty instance is its administrator.
+    let (root, _) = register_full(&base, "roles-root", "roles-root@example.com").await;
+    let (session, id) = register_full(&base, "roles-holder", "roles-holder@example.com").await;
+    let account = format!("/admin/users/{id}");
+    let seat = format!("/orgs/roles-org/members/{id}");
+    let post = |path: &'static str, body: Value| (path, body);
+    for (path, body) in [
+        post("/orgs", json!({ "name": "roles-org" })),
+        post(
+            "/orgs/roles-org/members",
+            json!({ "user_id": id, "role": "owner" }),
+        ),
+        post("/repos", json!({ "name": "shared", "is_private": true })),
+        post(
+            "/repos/roles-root/shared/collaborators",
+            json!({ "username": "roles-holder", "permission": "admin" }),
+        ),
+    ] {
+        forge
+            .expect(201, Method::POST, path, &root, Some(body))
+            .await;
+    }
+    forge
+        .expect(
+            200,
+            Method::PATCH,
+            &account,
+            &root,
+            Some(json!({ "is_admin": true })),
+        )
+        .await;
+    let token = forge
+        .expect(
+            201,
+            Method::POST,
+            "/users/tokens",
+            &session,
+            Some(json!({ "name": "before", "scopes": "repo,user,admin" })),
+        )
+        .await["token"]
+        .as_str()
+        .expect("a raw token")
+        .to_string();
+    let seats = forge
+        .expect(
+            200,
+            Method::GET,
+            "/repos/roles-root/shared/collaborators",
+            &root,
+            None,
+        )
+        .await;
+    let collaborator = format!(
+        "/repos/roles-root/shared/collaborators/{}",
+        seats[0]["id"].as_i64().expect("a collaborator")
+    );
+
+    // An administrator of the instance reaches everything, so that goes first.
+    let owners_only = Some(json!({ "members_can_create_repos": true }));
+    let label = |nth: usize| Some(json!({ "name": format!("label-{nth}"), "color": "#ededed" }));
+    let hooks = "/orgs/roles-org/hooks";
+    let keys = "/repos/roles-root/shared/keys";
+    let labels = "/repos/roles-root/shared/labels";
+    for (what, lowered_at, lowered, method, path, sessions_only) in [
+        (
+            "administrator to user",
+            account.as_str(),
+            json!({ "is_admin": false }),
+            Method::GET,
+            "/admin/users",
+            false,
+        ),
+        (
+            "organization owner to admin",
+            seat.as_str(),
+            json!({ "role": "admin" }),
+            Method::PATCH,
+            "/orgs/roles-org",
+            true,
+        ),
+        (
+            "organization admin to member",
+            seat.as_str(),
+            json!({ "role": "member" }),
+            Method::GET,
+            hooks,
+            false,
+        ),
+        (
+            "collaborator from admin to write",
+            collaborator.as_str(),
+            json!({ "permission": "write" }),
+            Method::GET,
+            keys,
+            false,
+        ),
+        (
+            "collaborator from write to read",
+            collaborator.as_str(),
+            json!({ "permission": "read" }),
+            Method::POST,
+            labels,
+            false,
+        ),
+    ] {
+        let mut nth = 0;
+        let mut body = || {
+            nth += 1;
+            match (path, &method) {
+                (_, &Method::PATCH) => owners_only.clone(),
+                (_, &Method::POST) => label(nth),
+                _ => None,
+            }
+        };
+        // Only a session can prove a recent login, which that form asks for.
+        let credentials = if sessions_only {
+            vec![("the session", &session)]
+        } else {
+            vec![("the session", &session), ("the token", &token)]
+        };
+        let url = format!("{base}/api/v1{path}");
+        for (name, credential) in &credentials {
+            let (status, answer) = call(method.clone(), url.clone(), credential, body()).await;
+            assert!(
+                matches!(status, 200 | 201),
+                "baseline, {what}: {name} got {status}: {answer}"
+            );
+        }
+        forge
+            .expect(200, Method::PATCH, lowered_at, &root, Some(lowered))
+            .await;
+        for (name, credential) in &credentials {
+            let (status, answer) = call(method.clone(), url.clone(), credential, body()).await;
+            assert_eq!(status, 403, "{what}: {name} kept the role: {answer}");
+        }
+    }
+    // Lowered and not removed: what the new role gives is still there.
+    for credential in [&session, &token] {
+        assert_eq!(
+            forge.status("/repos/roles-root/shared", credential).await,
+            200
+        );
+    }
+}

@@ -663,6 +663,36 @@ pub fn oids_needed_by_refs(
     if candidates.is_empty() {
         return Ok(BTreeSet::new());
     }
+    oids_needed_by(repo_path, &Roots::of(repo_path)?, candidates)
+}
+
+/// What the refs of a repository led to at one moment, for a look at the history
+/// behind them that says nothing of where they have moved since.
+pub(crate) struct Roots(BTreeMap<gix::ObjectId, gix::object::Kind>);
+
+impl Roots {
+    pub(crate) fn of(repo_path: &Path) -> Result<Self> {
+        let repo = rg_git::repository::open(repo_path)
+            .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
+        ref_targets(&repo, repo_path, |_| true).map(Self)
+    }
+
+    /// Whether the history behind these holds all that is behind `others`. That
+    /// is only known of the very same commits.
+    pub(crate) fn include(&self, others: &Self) -> bool {
+        others.0.keys().all(|id| self.0.contains_key(id))
+    }
+}
+
+/// [`oids_needed_by_refs`] for the refs as they were when `roots` were read.
+pub(crate) fn oids_needed_by(
+    repo_path: &Path,
+    roots: &Roots,
+    candidates: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
     let repo = rg_git::repository::open(repo_path)
         .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
     let mut search = NeededOids {
@@ -674,7 +704,7 @@ pub fn oids_needed_by_refs(
     };
 
     let mut commits = Vec::new();
-    for (id, kind) in ref_targets(&repo, repo_path, |_| true)? {
+    for (&id, kind) in &roots.0 {
         match kind {
             gix::object::Kind::Commit => commits.push(id),
             gix::object::Kind::Tree => search.tree(id)?,
@@ -713,7 +743,7 @@ pub fn oids_needed_by_refs(
     Ok(search.needed)
 }
 
-/// The state of one [`oids_needed_by_refs`].
+/// The state of one [`oids_needed_by`].
 struct NeededOids<'a> {
     repo: &'a gix::Repository,
     candidates: &'a BTreeSet<String>,
@@ -1153,6 +1183,14 @@ mod tests {
         // Only what was asked about is reported.
         let one = BTreeSet::from([oid("3")]);
         assert_eq!(oids_needed_by_refs(path, &one).unwrap(), one);
+
+        // As the refs were, whatever has become of them since.
+        let before = Roots::of(path).unwrap();
+        git(path, &["update-ref", "-d", "refs/pull/1/head"]);
+        assert_eq!(oids_needed_by(path, &before, &every).unwrap(), reached);
+        let after = Roots::of(path).unwrap();
+        assert!(before.include(&after));
+        assert!(!after.include(&before));
 
         // Damage is an error, not a repository that needs nothing.
         let blob = git(path, &["rev-parse", "HEAD:nested/replaced.bin"]);

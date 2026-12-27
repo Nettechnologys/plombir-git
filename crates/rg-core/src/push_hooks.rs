@@ -13,7 +13,7 @@
 //! layer. [`PushNotifier`] is the seam — `rg_http::ws::NotificationHub`
 //! implements it, and a caller without a hub passes `None`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1430,8 +1430,8 @@ struct OpenPrHeadSync {
     open_prs: Vec<rg_db::entities::pull_request::Model>,
     head_sha: Option<String>,
     unheld: HashSet<i64>,
-    /// The rows this run moved, and nobody else.
-    moved: HashSet<i64>,
+    /// The rows this run moved, and nobody else, with the heads they had.
+    moved: HashMap<i64, Option<String>>,
 }
 
 /// Which of the pull requests that a move brings to a new head get their pipeline.
@@ -1481,18 +1481,24 @@ struct SynchronizedPullRequests {
 ///
 /// A catch-up is the exception. The hooks of the push that moved the branch on
 /// announce its commit whether or not they find the rows there already, so a
-/// catch-up that brought them to it would have it announced and run twice.
+/// catch-up that brought them to it would have it announced and run twice. It
+/// only takes back what it did itself: a row it has just moved away from the very head
+/// the branch is at again, or from none if the branch is gone. The hooks of that push
+/// may have found the row right, and that head has been announced to it.
+///
+/// `before_move` is for a test to have the branch moved on right before a row is.
 async fn synchronize_open_pr_heads(
     params: &PostPushParams<'_>,
     target: &HookTarget,
     branch_name: &str,
     update: &RefUpdate,
     mover: HeadMover,
+    before_move: &(dyn Fn() + Sync),
 ) -> anyhow::Result<OpenPrHeadSync> {
     let superseded = |head: &Option<String>| {
         mover == HeadMover::Unknown && head.as_deref() != Some(update.new_sha.as_str())
     };
-    let mut moved = HashSet::new();
+    let mut moved: HashMap<i64, Option<String>> = HashMap::new();
     for attempt in 1..=OPEN_PR_HEAD_REFRESH_ATTEMPTS {
         let path = target.path.clone();
         let branch = branch_name.to_string();
@@ -1501,31 +1507,33 @@ async fn synchronize_open_pr_heads(
                 crate::repo::service::try_get_branch_sha(&path, &branch)
             })
             .await?;
-        if superseded(&head_before) {
+        let is_way_back = superseded(&head_before);
+        if is_way_back && !moved.values().any(|was| *was == head_before) {
             return Ok(OpenPrHeadSync::default());
         }
-        let new_head = head_before.as_deref().unwrap_or_default();
+        let is_wanted = |pr_id| !is_way_back || moved.get(&pr_id) == Some(&head_before);
+        let new_head = head_before.as_deref();
         let refreshed = crate::pull_request::fork_source::refresh_open_heads(
             params.db,
             target.repo_id,
             branch_name,
             head_before.as_deref(),
             |pr| async move {
-                crate::pull_request::held_commits::follow_with(
-                    params.db,
-                    params.repo_root,
-                    &pr,
-                    new_head,
-                )
-                .await?;
-                Ok(crate::pull_request::HeadConsent::of(
-                    unconsented_head_move(params, target, &pr, update, mover, new_head).await,
-                    params.repo_root,
-                ))
+                if !is_wanted(pr.id) {
+                    return Ok(crate::pull_request::HeadConsent::Superseded);
+                }
+                let consent =
+                    hold_head_of_branch(params, target, pr, update, mover, new_head).await?;
+                before_move();
+                Ok(consent)
             },
         )
         .await?;
-        moved.extend(refreshed.moved);
+        if is_way_back {
+            moved.retain(|pr_id, _| !refreshed.moved.contains_key(pr_id));
+        } else {
+            moved.extend(refreshed.moved);
+        }
         let path = target.path.clone();
         let branch = branch_name.to_string();
         let head_after =
@@ -1534,6 +1542,13 @@ async fn synchronize_open_pr_heads(
             })
             .await?;
         if superseded(&head_after) {
+            let is_left_behind = refreshed.open_prs.iter().any(|pr| {
+                moved.get(&pr.id) == Some(&head_after)
+                    && pr.head_sha.as_deref() == Some(update.new_sha.as_str())
+            });
+            if is_left_behind {
+                continue;
+            }
             return Ok(OpenPrHeadSync::default());
         }
         let mismatched_rows = refreshed
@@ -1548,7 +1563,7 @@ async fn synchronize_open_pr_heads(
                 branch = %branch_name,
                 attempt,
                 stale_rows = refreshed.stale_rows,
-                "post-push PR head refresh lost a compare-and-swap"
+                "post-push PR head refresh was overtaken by another"
             );
         }
 
@@ -1576,6 +1591,44 @@ async fn synchronize_open_pr_heads(
         "open PR heads for branch '{branch_name}' did not converge after \
          {OPEN_PR_HEAD_REFRESH_ATTEMPTS} compare-and-swap attempts"
     )
+}
+
+/// What [`crate::pull_request::refresh_open_heads`] asks before it moves the row
+/// of `pr` to `new_head`, which the branch was found at.
+///
+/// That was before the row was read. In between a newer push may have moved both,
+/// and the row would be taken back to this one: a swap that expects the newer head
+/// has nothing against it. So the branch is read once more. If it still is where it
+/// was, no row read before is ahead of it.
+async fn hold_head_of_branch<'a>(
+    params: &PostPushParams<'a>,
+    target: &HookTarget,
+    pr: rg_db::entities::pull_request::Model,
+    update: &RefUpdate,
+    mover: HeadMover,
+    new_head: Option<&str>,
+) -> anyhow::Result<crate::pull_request::HeadConsent<'a>> {
+    use crate::pull_request::HeadConsent;
+
+    let (path, branch) = (target.path.clone(), pr.head_branch.clone());
+    let now = crate::blocking::run_blocking_git("read PR head before its row", move || {
+        crate::repo::service::try_get_branch_sha(&path, &branch)
+    })
+    .await?;
+    if now.as_deref() != new_head {
+        return Ok(HeadConsent::Superseded);
+    }
+    // Without a branch there is nothing to merge. Whoever brings it back is asked
+    // about then.
+    let Some(new_head) = new_head else {
+        return Ok(HeadConsent::Stands);
+    };
+    crate::pull_request::held_commits::follow_with(params.db, params.repo_root, &pr, new_head)
+        .await?;
+    Ok(HeadConsent::of(
+        unconsented_head_move(params, target, &pr, update, mover, new_head).await,
+        params.repo_root,
+    ))
 }
 
 /// Section 0 of the post-push hook (branch updates only): synchronise the open
@@ -1650,7 +1703,7 @@ async fn synchronize_pull_requests(
 ) -> SynchronizedPullRequests {
     let is_triggering = !matches!(pull_request_runs, PullRequestRuns::None);
     let mut outcome = SynchronizedPullRequests::default();
-    match synchronize_open_pr_heads(params, target, branch_name, update, mover).await {
+    match synchronize_open_pr_heads(params, target, branch_name, update, mover, &|| {}).await {
         Ok(mut synchronized) => {
             if let Some(only) = only {
                 // The others had their run, unless this one is what moved them: they
@@ -1658,7 +1711,7 @@ async fn synchronize_pull_requests(
                 let moved = &synchronized.moved;
                 synchronized
                     .open_prs
-                    .retain(|pr| only.contains(&pr.id) || moved.contains(&pr.id));
+                    .retain(|pr| only.contains(&pr.id) || moved.contains_key(&pr.id));
                 synchronized.unheld.retain(|pr_id| only.contains(pr_id));
             }
             outcome.unheld = std::mem::take(&mut synchronized.unheld);
@@ -1670,7 +1723,9 @@ async fn synchronize_pull_requests(
                 // Whichever server moved a row withdrew the consent that does not
                 // cover its new head in the same transaction, so the merges can be
                 // evaluated below for every pull request at this head.
-                synchronized.open_prs.retain(|pr| moved.contains(&pr.id));
+                synchronized
+                    .open_prs
+                    .retain(|pr| moved.contains_key(&pr.id));
             }
             let protocol_head = (!update.new_sha.chars().all(|character| character == '0'))
                 .then_some(update.new_sha.as_str());
@@ -4228,6 +4283,126 @@ mod tests {
             .filter(|event| event.event_type == "auto_merge_disabled")
             .count();
         assert_eq!(withdrawn, 2);
+    }
+
+    /// The branch moves on after the catch-up has looked at it for the last time.
+    /// Taken back to where a pull request was, deleted again included, nobody else
+    /// corrects that row: the hooks of the push found it right. A pull request that
+    /// was elsewhere is left behind, for those hooks or the next look to announce the
+    /// commit to it.
+    #[tokio::test]
+    async fn a_catch_up_takes_its_own_moves_back_with_the_branch() {
+        let mut wrong = Vec::new();
+        // The rows before, before which of the moves the branch goes on, and where to.
+        for (case, before, at_move, goes_to, expected) in [
+            ("taken back", ["old", "old"], 1, "old", ["old", "old"]),
+            ("deleted again", ["", ""], 1, "", ["", ""]),
+            (
+                "back for one",
+                ["other", "old"],
+                1,
+                "other",
+                ["other", "old"],
+            ),
+            (
+                "back for the last",
+                ["old", "other"],
+                2,
+                "other",
+                ["found", "other"],
+            ),
+            ("gone on", ["old", "old"], 1, "other", ["found", "old"]),
+        ] {
+            let lag = Lag::new(migrated_memory_database().await).await;
+            let other = lag.push("other");
+            let commit = |name: &str| match name {
+                "" => None,
+                "old" => Some(lag.recorded.clone()),
+                "found" => Some(lag.tip.clone()),
+                "other" => Some(other.clone()),
+                _ => unreachable!("{name}"),
+            };
+            let point_branch_at = |commit: Option<String>| {
+                let feature = "refs/heads/feature";
+                match &commit {
+                    Some(commit) => git(&["update-ref", feature, commit], Some(&lag.target.path)),
+                    None => git(&["update-ref", "-d", feature], Some(&lag.target.path)),
+                }
+            };
+            point_branch_at(commit("found"));
+            for (number, head) in (1..).zip(before) {
+                rg_db::entities::pull_request::Entity::update_many()
+                    .col_expr(
+                        rg_db::entities::pull_request::Column::HeadSha,
+                        sea_orm::sea_query::Expr::value(commit(head)),
+                    )
+                    .filter(rg_db::entities::pull_request::Column::Number.eq(number))
+                    .exec(&lag.db)
+                    .await
+                    .expect("set the head");
+            }
+
+            // As the catch-up is started for the second one.
+            let from = commit(before[1]).unwrap_or_else(|| "0".repeat(40));
+            let server = lag.server();
+            let moves = std::sync::atomic::AtomicUsize::new(0);
+            let synchronized = synchronize_open_pr_heads(
+                &lag.params(&server),
+                &lag.target,
+                "feature",
+                &branch_move(&from, &lag.tip),
+                HeadMover::Unknown,
+                &|| {
+                    if moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == at_move {
+                        point_branch_at(commit(goes_to));
+                    }
+                },
+            )
+            .await;
+
+            if lag.heads().await != expected.map(commit) {
+                wrong.push(format!("{case}: the rows"));
+            }
+            if !synchronized.is_ok_and(|synchronized| synchronized.moved.is_empty()) {
+                wrong.push(format!("{case}: something is owed for it"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The hooks of a push read the branch, and then its pull requests. In between
+    /// the branch goes on, and the hooks of that push have moved the rows already.
+    /// To take them back would announce the older head, and withdraw the consent
+    /// given for the newer one.
+    #[tokio::test]
+    async fn a_late_hook_takes_no_pull_request_back_to_an_older_head() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let latest = lag.push("pushed meanwhile");
+        lag.hooks_of_the_push(&lag.recorded, &latest).await;
+        let at_latest = vec![Some(latest.clone()), Some(latest.clone())];
+        assert_eq!(lag.heads().await, at_latest);
+
+        let server = lag.server();
+        let params = lag.params(&server);
+        let update = branch_move(&lag.recorded, &lag.tip);
+        for found in [Some(lag.tip.as_str()), None] {
+            let refreshed = crate::pull_request::refresh_open_heads(
+                &lag.db,
+                lag.target.repo_id,
+                "feature",
+                found,
+                |pr| {
+                    hold_head_of_branch(&params, &lag.target, pr, &update, HeadMover::Pusher, found)
+                },
+            )
+            .await
+            .expect("refresh");
+
+            assert_eq!(lag.heads().await, at_latest, "found at {found:?}");
+            assert!(refreshed.moved.is_empty());
+            assert!(refreshed.unheld.is_empty(), "there is nothing to try again");
+            assert_eq!(refreshed.stale_rows, 2);
+        }
     }
 
     /// The branch goes on between the look that found the lag and the run that
