@@ -31,9 +31,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::ci_condition::{evaluate_step_condition, StepStatus};
+use crate::ci_condition::{end_of_expression, evaluate_step_condition, StepStatus};
 use crate::job_directory::Directory;
 use crate::job_masks::{mask_log, mask_value};
+use crate::kept_files::{check_artifact, check_cache};
 use crate::live_log::LiveOutput;
 use crate::log_cut::Uncut;
 use crate::log_mask::LogMask;
@@ -174,7 +175,8 @@ pub struct StepSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionStep>,
     /// The fields above that read `env.*`, for a runner to read again once an
-    /// earlier step wrote the variable to `$GITHUB_ENV`. A runner below
+    /// earlier step wrote the variable to `$GITHUB_ENV`, and the script when it
+    /// reads any variable of the job a step may write. A runner below
     /// [`BUILT_IN_CONDITIONS_PROTOCOL`] refuses a step with a field it does not
     /// know, so it is not handed this one and goes by the fields as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -797,7 +799,7 @@ pub fn takes_an_output(text: &str) -> bool {
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
-        let Some(close) = after.find("}}") else {
+        let Some(close) = end_of_expression(after) else {
             return false;
         };
         if matches!(
@@ -890,16 +892,17 @@ pub fn reads_too_much_of_needs<'a>(
     for text in texts {
         let mut rest = text;
         while let Some(open) = rest.find("${{") {
-            let Some(close) = rest[open..].find("}}") else {
+            let after = &rest[open + 3..];
+            let Some(close) = end_of_expression(after) else {
                 break;
             };
-            let expression = rest[open + 3..open + close].trim();
+            let expression = after[..close].trim();
             if let Some(key) = RuntimeKey::parse(expression) {
                 if !room.takes(expression, runtime.value(&key).len()) {
                     return room.refusal();
                 }
             }
-            rest = &rest[open + close + 2..];
+            rest = &after[close + 2..];
         }
     }
     None
@@ -935,7 +938,7 @@ fn fill_in(
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
-        let Some(close) = after.find("}}") else {
+        let Some(close) = end_of_expression(after) else {
             break;
         };
         out.push_str(&literal(&rest[..open]));
@@ -1060,7 +1063,13 @@ impl RuntimeContext<'_> {
             Some(pieces) if changed(pieces) => step_text::field(pieces, &values),
             _ => self.resolve_sealed(text),
         };
-        let run_is_changed = changed(&reads.run);
+        let reads_variables =
+            || Shell::parse(step.shell.as_deref()).is_ok_and(|shell| shell.reads_variables());
+        // `${{ inputs.x }}` in a script is a reference to `INPUT_X`, and is not what
+        // a step wrote under that name.
+        let covered = |name: &str| values.written(name).is_some();
+        let run_is_changed = changed(&reads.run)
+            || (step_text::reads_variable(&reads.run, &covered) && reads_variables());
         let mut resolved = StepSpec {
             run: if run_is_changed {
                 String::new()
@@ -1081,9 +1090,14 @@ impl RuntimeContext<'_> {
         // After its own `env:`, which must not cover them.
         if run_is_changed {
             // A shell that cannot be read is refused where the step is started.
-            let reads_variables =
-                Shell::parse(step.shell.as_deref()).is_ok_and(|shell| shell.reads_variables());
+            let reads_variables = reads_variables();
             let mut pieces = reads.run.clone();
+            if reads_variables {
+                for name in step_text::read_past(&mut pieces, &covered) {
+                    let given = step_text::given_in(&name);
+                    resolved.env.insert(given, format!("${{{name}}}"));
+                }
+            }
             let expressions = step_text::leave_out_unknown(&mut pieces);
             let (run, held) = step_text::script(&pieces, reads_variables, &values);
             let not_written = |expression: &str| {
@@ -1223,7 +1237,7 @@ pub fn is_a_mark(name: &str) -> bool {
 
 /// Variables a `$GITHUB_ENV` line may not set: the runner's own, and the two
 /// that `$GITHUB_PATH` and the runner answer for.
-fn reserved_for_the_runner(name: &str) -> bool {
+pub fn reserved_for_the_runner(name: &str) -> bool {
     crate::job_environment::RUNNER_OWNED_VARIABLES.contains(&name)
         || is_a_mark(name)
         || FILE_COMMANDS.contains(&name)
@@ -1513,6 +1527,10 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         built_in
             .reach(run, index, &mut states, &carried_env, &carried_path, status)
             .await;
+        if built_in.failed && !status.failed {
+            status.failed = true;
+            exit_code = -1;
+        }
         let room = Room::new();
         let runtime = RuntimeContext {
             steps: &states,
@@ -1750,6 +1768,12 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             status,
         )
         .await;
+    if built_in.failed && exit_code == 0 {
+        exit_code = -1;
+        // Told as a success when its last step ended.
+        let end = steps_end(run, &states, &carried_env, &printed, exit_code);
+        reporter.job_ended(end.exit_code, &end.outputs);
+    }
     let mut log = combined_log(&results, run.steps.len(), &printed);
     let mask = printed.mask();
     for notice in &built_in.notices {
@@ -1774,12 +1798,16 @@ struct BuiltInRun {
     taken: TakenActions,
     /// What the job's log says of them, a line each.
     notices: Vec<String>,
+    /// One of them could not do what the workflow asks, and the job fails as it
+    /// does after a step that failed.
+    failed: bool,
 }
 
 impl BuiltInRun {
     /// Decide the actions that stand after the first `done` steps, by what a
     /// step in their place would read, and keep in `states` what the steps after
-    /// them read of them. The last one taken is the job's.
+    /// them read of them. The last one taken is the job's. One that cannot do
+    /// what it is asked fails there as the action does on GitHub.
     async fn reach(
         &mut self,
         run: &StepRun<'_>,
@@ -1787,7 +1815,7 @@ impl BuiltInRun {
         states: &mut HashMap<String, StepState>,
         carried_env: &[(String, String)],
         carried_path: &[String],
-        status: StepStatus,
+        mut status: StepStatus,
     ) {
         let here = run
             .support
@@ -1803,11 +1831,22 @@ impl BuiltInRun {
                 room: &room,
             };
             let environment = action_environment(run, action, &runtime, carried_env, carried_path);
+            let mut failure = None;
             let taken = match &action.does {
+                BuiltIn::Decided { taken, .. } => *taken && !status.failed,
                 // Its `if:` would read the variables that were left out.
                 _ if environment.refused.is_some() => false,
-                BuiltIn::Decided { taken, .. } => *taken && !status.failed,
-                _ => self.takes(action, &runtime, &environment.env, status),
+                _ => match takes(action, &runtime, &environment.env, status) {
+                    Ok(()) => true,
+                    Err(NotTaken::Skipped(why)) => {
+                        self.say(action, &why);
+                        false
+                    }
+                    Err(NotTaken::Unreadable(why)) => {
+                        failure = Some(why);
+                        false
+                    }
+                },
             };
             // What `with:` reads: the variables a step in this place has of its
             // job and of the steps before it, and the action's own.
@@ -1852,21 +1891,42 @@ impl BuiltInRun {
             let with = match &action.does {
                 _ if !taken => None,
                 BuiltIn::Cache { key, paths } => {
+                    // `${INPUT_X}` in it is `${{ inputs.x }}`: the job's, whatever a
+                    // step wrote under that name. The last of two is read.
+                    let own = known
+                        .iter()
+                        .filter(|(name, _)| action.env.contains_key(name));
+                    let given = environment.placeholders.iter();
+                    let given = given.map(|(name, value)| (name.clone(), value.clone()));
+                    let read = own.cloned().chain(given).collect::<Vec<_>>();
                     let key = fill_in(key, value, |text| {
-                        room.admit("key", crate::cache_key::fill_cache_key(text, &known))
+                        room.admit("key", crate::cache_key::fill_cache_key(text, &read))
                     });
                     Some((key, paths_of(paths)))
                 }
                 BuiltIn::Artifact { name, paths } => Some((filled(name), paths_of(paths))),
                 BuiltIn::Decided { .. } => None,
             };
-            let refused = environment.refused.clone().or_else(|| room.refusal());
-            let with = with.filter(|_| refused.is_none());
-            if let Some(reason) = refused {
-                self.notices.push(format!(
-                    "[plombir-git-runner] {} did nothing: {reason}",
-                    action.uses
-                ));
+            // A name or a key past what a step may read is none, as one past its
+            // own limit is.
+            if !matches!(action.does, BuiltIn::Decided { .. }) {
+                let refused = environment.refused.clone().or_else(|| room.refusal());
+                failure = refused.or(failure);
+            }
+            let with = with.filter(|_| failure.is_none());
+            // The server refuses the same before the job starts, unless it takes a
+            // step to tell.
+            let usable = match (&action.does, &with) {
+                (BuiltIn::Artifact { .. }, Some((name, paths))) => check_artifact(name, paths),
+                (BuiltIn::Cache { .. }, Some((key, paths))) => check_cache(key, paths),
+                _ => Ok(()),
+            };
+            let with = with.filter(|_| usable.is_ok());
+            failure = failure.or(usable.err());
+            if let Some(reason) = &failure {
+                self.say(action, &format!("failed: {reason}"));
+                self.failed = true;
+                status.failed = true;
             }
             let mut found = false;
             if let BuiltIn::Decided {
@@ -1907,7 +1967,9 @@ impl BuiltInRun {
             if found {
                 outputs.insert("cache-hit".to_owned(), "true".to_owned());
             }
-            let outcome = if taken {
+            let outcome = if failure.is_some() {
+                StepOutcome::Failure
+            } else if taken {
                 StepOutcome::Success
             } else {
                 StepOutcome::Skipped
@@ -1923,40 +1985,50 @@ impl BuiltInRun {
         }
     }
 
-    /// Whether the `if:` of `action` holds where it stands; why it does not goes
-    /// to the job's log.
-    fn takes(
-        &mut self,
-        action: &BuiltInAction,
-        runtime: &RuntimeContext<'_>,
-        environment: &[(String, String)],
-        status: StepStatus,
-    ) -> bool {
-        let BuiltInAction {
-            uses, condition, ..
-        } = action;
-        let mut context = step_condition_context(environment);
-        context.extend(runtime.condition_entries());
-        for (name, value) in &action.matrix {
-            context.insert(format!("matrix.{name}"), value.clone());
-        }
-        let why = match evaluate_step_condition(condition, &context, status) {
-            Ok(true) => return true,
-            Ok(false) if status.failed => "was skipped: a step before it failed".to_owned(),
-            Ok(false) => {
-                let hint = crate::ci_condition::matrix_type_hint(condition, &context, |context| {
-                    evaluate_step_condition(condition, context, status)
-                });
-                let hint = hint.map_or_else(String::new, |hint| format!(". {}", hint.trim_end()));
-                format!("was skipped: its if: {condition} is false{hint}")
-            }
-            Err(error) => {
-                format!("did not run: its if: {condition} could not be read: {error:#}")
-            }
-        };
+    /// Put what became of `action` in the job's log.
+    fn say(&mut self, action: &BuiltInAction, what: &str) {
         self.notices
-            .push(format!("[plombir-git-runner] {uses} {why}"));
-        false
+            .push(format!("[plombir-git-runner] {} {what}", action.uses));
+    }
+}
+
+/// Why a [`BuiltInAction`] is not run where it stands.
+enum NotTaken {
+    Skipped(String),
+    /// Its `if:` has no answer, which fails a step.
+    Unreadable(String),
+}
+
+/// Whether the `if:` of `action` holds where it stands.
+fn takes(
+    action: &BuiltInAction,
+    runtime: &RuntimeContext<'_>,
+    environment: &[(String, String)],
+    status: StepStatus,
+) -> Result<(), NotTaken> {
+    let condition = &action.condition;
+    let mut context = step_condition_context(environment);
+    context.extend(runtime.condition_entries());
+    for (name, value) in &action.matrix {
+        context.insert(format!("matrix.{name}"), value.clone());
+    }
+    match evaluate_step_condition(condition, &context, status) {
+        Ok(true) => Ok(()),
+        Ok(false) if status.failed => Err(NotTaken::Skipped(
+            "was skipped: a step before it failed".to_owned(),
+        )),
+        Ok(false) => {
+            let hint = crate::ci_condition::matrix_type_hint(condition, &context, |context| {
+                evaluate_step_condition(condition, context, status)
+            });
+            let hint = hint.map_or_else(String::new, |hint| format!(". {}", hint.trim_end()));
+            Err(NotTaken::Skipped(format!(
+                "was skipped: its if: {condition} is false{hint}"
+            )))
+        }
+        Err(error) => Err(NotTaken::Unreadable(format!(
+            "its if: {condition} could not be read: {error:#}"
+        ))),
     }
 }
 
@@ -2202,9 +2274,12 @@ fn step_environment(
             (name.to_string(), value)
         })
         .collect();
-    // What `${NAME}` in a declared value reads: what the step may see.
-    let mut visible = job_env.clone();
-    visible.extend(carried_env.iter().cloned());
+    // What `${NAME}` in a declared value reads: what the step may see. The job's
+    // own value stands for an expression, `${{ inputs.x }}` or `${{ secrets.X }}`,
+    // whatever a step wrote under the name of its variable; an `env.*` a step
+    // wrote is in the field already ([`StepSpec::reads_env`]).
+    let mut visible = carried_env.iter().cloned().collect::<BTreeMap<_, _>>();
+    visible.extend(job_env.clone());
     visible.insert(DOLLAR_PLACEHOLDER.into(), "$".into());
     // A composite action's step reads its directory in `env:` as well as in
     // `run:` — `${{ github.action_path }}` became this variable.
@@ -2290,8 +2365,8 @@ struct StepEnvironment {
     env: Vec<(String, String)>,
     /// What `${NAME}` in the step's declared values reads: the job's
     /// variables the step may see, what earlier steps wrote to `$GITHUB_ENV`
-    /// and, in an action's step, `GITHUB_ACTION_PATH` — never the step's own
-    /// `env:`.
+    /// under any other name and, in an action's step, `GITHUB_ACTION_PATH` —
+    /// never the step's own `env:`.
     placeholders: BTreeMap<String, String>,
     /// Why nothing may run with it: its variables read too much.
     refused: Option<String>,
@@ -3071,7 +3146,8 @@ pub async fn run_job_steps(
     let services = match services.filter(|services| !services.specs.is_empty()) {
         None => None,
         Some(services) => {
-            match crate::ci_services::start_services(&services, job_env, &directory.own.0).await {
+            let env = with_unset_secrets(job_env, secrets);
+            match crate::ci_services::start_services(&services, &env, &directory.own.0).await {
                 Ok(started) => Some(started),
                 Err(failed) => return failed_job(failed.exit_code, mask.mask(&failed.log)),
             }
@@ -3200,6 +3276,22 @@ pub async fn run_job_steps(
         outputs: result.outputs,
         taken: result.taken,
     }
+}
+
+/// `job_env` with an empty value for each secret the job names and nobody set,
+/// which is what a step reads for it. The fields of a service are filled in from
+/// the variables that are there, and any other `${NAME}` in them is a text.
+fn with_unset_secrets(
+    job_env: &[(String, String)],
+    secrets: Option<&BTreeSet<String>>,
+) -> Vec<(String, String)> {
+    let mut env = job_env.to_vec();
+    for name in secrets.into_iter().flatten() {
+        if !job_env.iter().any(|(given, _)| given == name) {
+            env.push((name.clone(), String::new()));
+        }
+    }
+    env
 }
 
 fn failed_job(exit_code: i32, log: String) -> JobRun {

@@ -247,7 +247,7 @@ impl StoredJobContext {
         let read = steps
             .iter()
             .skip(1)
-            .filter(|step| !step["reads_env"].is_null());
+            .filter(|step| reads_env(&step["reads_env"]));
         let read = read
             .map(|step| step["name"].as_str().unwrap_or_default())
             .collect::<Vec<_>>();
@@ -279,6 +279,15 @@ impl StoredJobContext {
                 .collect::<String>()
         ))
     }
+}
+
+/// Whether the `reads_env` of a step ([`rg_core::ci`] stores it) names an `env.*`:
+/// a script is there for any variable of the job it reads.
+fn reads_env(reads: &serde_json::Value) -> bool {
+    let mut script = reads["run"].as_array().into_iter().flatten();
+    !reads["env"].is_null()
+        || !reads["working_directory"].is_null()
+        || script.any(|piece| piece.get("env").is_some())
 }
 
 /// Whether a job may restore and save a cache: it has one, or its runner may

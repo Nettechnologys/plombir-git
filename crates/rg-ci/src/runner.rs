@@ -3498,27 +3498,8 @@ fn cache_of(
     environment: &[(String, String)],
 ) -> Result<(String, Vec<String>)> {
     let key = rg_process::cache_key::fill_cache_key(key, environment);
-    if key.is_empty() || key.len() > 512 {
-        anyhow::bail!("CI cache key must contain 1-512 bytes");
-    }
-    if paths.is_empty() || paths.len() > 64 {
-        anyhow::bail!("CI cache requires 1-64 paths");
-    }
-    for path in &paths {
-        let path_value = std::path::Path::new(path);
-        if path_value.is_absolute()
-            || path_value.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            anyhow::bail!("CI cache path must stay within the workspace: {path}");
-        }
-    }
+    rg_process::kept_files::check_cache(&key, &paths)
+        .map_err(|error| anyhow::anyhow!("CI {error}"))?;
     Ok((key, paths))
 }
 

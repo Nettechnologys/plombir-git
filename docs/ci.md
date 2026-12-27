@@ -461,9 +461,11 @@ from it or somebody cancels it, keeps what it had printed: the reason is added
 on a line of its own at the end of the log. So does a step that reaches its own
 `timeout-minutes`.
 
-The live view never holds a job back. A runner whose server is slow or out of
-reach stops showing the log live for the rest of the job; the whole log still
-arrives at the end. An external runner sends the live log as numbered pieces
+The live view never holds a job back. While its server is slow or out of reach, an
+external runner keeps up to 2 MiB of what the job prints and sends it once the
+server answers. `plombir-git-runner` 0.5.0 and older gives up after three attempts,
+about two seconds, and the live log of a job that prints then stops without a word
+until the job ends. Either way the whole log arrives at the end. An external runner sends the live log as numbered pieces
 (`x-job-log-seq`), so a piece it sends again after a lost answer is written
 once. When its live log ends before the job does, the piece that says why has
 `x-job-log-cut: true` as well: it does not follow the text before it, and the server
@@ -474,8 +476,8 @@ The live log of one attempt takes at most 8 MiB. It also ends when a piece comes
 a server that did not take the one before it: after a restart or an upgrade in the
 middle of the job, or on another server of the same instance. That server cannot
 tell whether the piece begins in the middle of a secret, so it does not show it.
-It ends as well when a job prints faster than the server takes it, with more than
-2 MiB waiting. Each time the last line says why, the job goes on, and the whole log is there when
+It ends as well when a job prints faster than the server takes it, or while the
+server is away, with more than 2 MiB waiting. Each time the last line says why, the job goes on, and the whole log is there when
 it ends. With several servers, send all requests of one runner to the same one, and
 live logs do not end early.
 

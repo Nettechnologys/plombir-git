@@ -260,8 +260,13 @@ const FINISH_JOB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6
 const LOG_UPLOAD_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const LOG_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Attempts for a report the job itself waits for: a live log piece, a step.
+/// Attempts for a report the job itself waits for: a step, and a live log piece
+/// once the job is over.
 const PROGRESS_ATTEMPTS: u32 = 3;
+
+/// The longest pause before a live log piece is sent again while the job goes on:
+/// how long after a restart of its server the page learns what became of the log.
+const LIVE_LOG_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The pause before a report is sent again, doubled each time up to the longest.
 const REPORT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
@@ -764,14 +769,20 @@ pub(crate) async fn append_log_before_exit(
 
 /// Where a job's live log goes (card_e925c7cedd46): numbered pieces to
 /// `/runners/{id}/jobs/{job}/log`, one at a time, each retried until it is
-/// answered. The number is what makes a retry safe: the server writes a piece
-/// it has already taken only once.
+/// answered or the job is over. The number is what makes a retry safe: the server
+/// writes a piece it has already taken only once.
+///
+/// A piece is not given up while the job goes on. After an outage the log goes on
+/// where it was, and a server that restarted meanwhile learns from it that there
+/// is one: it ends the log with a line that says why (card_c9fba9c95ece). What the
+/// job prints meanwhile waits, up to [`rg_process::live_log::MAX_WAITING_BYTES`].
 pub struct LiveLogUpload<'a> {
     client: &'a reqwest::Client,
     server: &'a str,
     runner_id: i64,
     job: ClaimedJob,
     token: &'a str,
+    prints: rg_process::live_log::JobPrints,
     seq: u64,
 }
 
@@ -782,6 +793,7 @@ impl<'a> LiveLogUpload<'a> {
         runner_id: i64,
         job: impl Into<ClaimedJob>,
         token: &'a str,
+        prints: rg_process::live_log::JobPrints,
     ) -> Self {
         Self {
             client,
@@ -789,6 +801,7 @@ impl<'a> LiveLogUpload<'a> {
             runner_id,
             job: job.into(),
             token,
+            prints,
             seq: 0,
         }
     }
@@ -812,7 +825,9 @@ impl LiveLogUpload<'_> {
             self.server, self.runner_id, self.job.id
         );
         let mut backoff = REPORT_RETRY_BACKOFF;
-        for attempt in 1..=PROGRESS_ATTEMPTS {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
             let mut request = self
                 .client
                 .post(&url)
@@ -828,9 +843,20 @@ impl LiveLogUpload<'_> {
                     self.seq += 1;
                     return true;
                 }
-                Some(failure) if failure.retryable && attempt < PROGRESS_ATTEMPTS => {
-                    tokio::time::sleep(backoff).await;
-                    backoff *= 2;
+                Some(failure)
+                    if failure.retryable
+                        && (attempt < PROGRESS_ATTEMPTS || self.prints.goes_on()) =>
+                {
+                    if attempt == PROGRESS_ATTEMPTS {
+                        tracing::warn!(
+                            runner_id = self.runner_id,
+                            job_id = self.job.id,
+                            "the live log waits for the server: {}",
+                            failure.detail
+                        );
+                    }
+                    self.pause(backoff, attempt >= PROGRESS_ATTEMPTS).await;
+                    backoff = (backoff * 2).min(LIVE_LOG_RETRY_MAX);
                 }
                 Some(failure) => {
                     warn_report_lost(LIVE_LOG_REPORT, self.runner_id, Some(self.job.id), &failure);
@@ -838,7 +864,15 @@ impl LiveLogUpload<'_> {
                 }
             }
         }
-        false
+    }
+
+    /// Wait before a piece is sent again; no longer than the job goes on if
+    /// `with_the_job`, for its end is told once this has returned.
+    async fn pause(&self, pause: std::time::Duration, with_the_job: bool) {
+        let until = tokio::time::Instant::now() + pause;
+        while tokio::time::Instant::now() < until && (!with_the_job || self.prints.goes_on()) {
+            tokio::time::sleep(REPORT_RETRY_BACKOFF.min(pause)).await;
+        }
     }
 }
 
@@ -2661,9 +2695,9 @@ mod live_log_upload_tests {
 
     use super::{LiveLogUpload, LIVE_LOG_CUT_HEADER, LIVE_LOG_SEQ_HEADER};
 
-    /// Answers the first request `503` and every later one `200`, recording
+    /// Answers the first `refusals` requests `503` and every later one `200`, recording
     /// each request's piece number, whether it says that the log was cut, and body.
-    async fn flaky_server() -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+    async fn flaky_server(refusals: usize) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -2702,7 +2736,7 @@ mod live_log_upload_tests {
                 let first = {
                     let mut seen = recorded.lock().unwrap();
                     seen.push((seq, body));
-                    seen.len() == 1
+                    seen.len() <= refusals
                 };
                 let status = if first {
                     "503 Service Unavailable"
@@ -2728,9 +2762,10 @@ mod live_log_upload_tests {
     /// and only an answered piece moves the number on.
     #[tokio::test]
     async fn a_retried_piece_keeps_its_number_and_an_answered_one_moves_it_on() {
-        let (server, seen) = flaky_server().await;
+        let (server, seen) = flaky_server(1).await;
         let client = reqwest::Client::new();
-        let mut upload = LiveLogUpload::new(&client, &server, 7, 11, "token");
+        let (_live, receiver) = rg_process::live_log::LiveOutput::channel();
+        let mut upload = LiveLogUpload::new(&client, &server, 7, 11, "token", receiver.job());
         assert!(upload.send("first piece\n".into()).await);
         assert!(upload.send("second piece\n".into()).await);
         // W18L-R6: nothing follows, and the server is told.
@@ -2745,5 +2780,30 @@ mod live_log_upload_tests {
                 ("2, cut".to_string(), "why\n".to_string()),
             ]
         );
+    }
+
+    /// card_c9fba9c95ece: a piece waits for the server as long as the job goes on,
+    /// and no longer: the end of the job is told after it.
+    #[tokio::test]
+    async fn a_piece_is_given_up_only_once_the_job_is_over() {
+        let client = reqwest::Client::new();
+        let (live, receiver) = rg_process::live_log::LiveOutput::channel();
+        let (server, seen) = flaky_server(4).await;
+        let mut upload = LiveLogUpload::new(&client, &server, 7, 11, "token", receiver.job());
+        assert!(upload.send("a piece\n".into()).await);
+        assert_eq!(seen.lock().unwrap().len(), 5);
+
+        let (server, seen) = flaky_server(usize::MAX).await;
+        let mut upload = LiveLogUpload::new(&client, &server, 7, 11, "token", receiver.job());
+        let ends = async {
+            while seen.lock().unwrap().len() < 4 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            drop(live);
+            tokio::time::Instant::now()
+        };
+        let (sent, ended) = tokio::join!(upload.send("a piece\n".into()), ends);
+        assert!(!sent);
+        assert!(ended.elapsed() < std::time::Duration::from_secs(2));
     }
 }
