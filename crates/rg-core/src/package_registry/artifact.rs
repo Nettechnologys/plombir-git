@@ -48,6 +48,35 @@ pub enum PackageArtifact {
 /// fall back to coordinates supplied in the request after that step fails.
 pub type PackageArtifactInspection = anyhow::Result<anyhow::Result<ExtractedMetadata>>;
 
+/// Why an artifact was not inspected. It says nothing about the package, so it
+/// is no reason to refuse one.
+#[derive(Debug, thiserror::Error)]
+pub enum InspectionFailed {
+    #[error("the inspection did not finish: {0}")]
+    Task(#[from] tokio::task::JoinError),
+    #[error("the file of the package cannot be read: {0:#}")]
+    Unreadable(anyhow::Error),
+}
+
+/// What the file of an artifact failed with. The readers of archives report a
+/// damaged archive as an [`std::io::Error`] too, and this tells the two apart.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct FileUnreadable(#[source] std::io::Error);
+
+fn file_unreadable(error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), FileUnreadable(error))
+}
+
+fn is_file_unreadable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .is_some_and(|inner| inner.is::<FileUnreadable>())
+    })
+}
+
 impl PackageArtifact {
     /// Wrap bytes the caller already holds.
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Self {
@@ -99,16 +128,26 @@ impl PackageArtifact {
     /// upload before finding a manifest. Moving the owned artifact into the
     /// blocking task keeps its temporary spool alive for the complete read and
     /// returns it for the later storage step.
+    ///
+    /// The verdict is about the package. A file that cannot be read has none, and
+    /// is an [`InspectionFailed`].
     pub async fn inspect_with_adapter(
         self,
         adapter: Box<dyn PackageAdapter>,
         filename: String,
-    ) -> Result<(Self, PackageArtifactInspection), tokio::task::JoinError> {
-        self.run_blocking(move |artifact| {
-            adapter.validate(artifact)?;
-            Ok(adapter.extract_metadata(&filename, artifact))
-        })
-        .await
+    ) -> Result<(Self, PackageArtifactInspection), InspectionFailed> {
+        let (artifact, inspection) = self
+            .run_blocking(move |artifact| {
+                adapter.validate(artifact)?;
+                Ok(adapter.extract_metadata(&filename, artifact))
+            })
+            .await?;
+        match inspection {
+            Err(error) | Ok(Err(error)) if is_file_unreadable(&error) => {
+                Err(InspectionFailed::Unreadable(error))
+            }
+            inspection => Ok((artifact, inspection)),
+        }
     }
 
     /// The file backing this artifact, if it has one.
@@ -156,7 +195,7 @@ impl PackageArtifact {
             Self::Spooled { path, .. } => path,
             Self::Stored { path, .. } => path,
         };
-        let file = std::fs::File::open(path)?;
+        let file = std::fs::File::open(path).map_err(file_unreadable)?;
         Ok(ArtifactReader::File(std::io::BufReader::with_capacity(
             64 * 1024,
             file,
@@ -171,8 +210,8 @@ impl PackageArtifact {
     pub fn to_bytes(&self) -> std::io::Result<Vec<u8>> {
         match self {
             Self::Bytes(bytes) => Ok(bytes.clone()),
-            Self::Spooled { path, .. } => std::fs::read(path),
-            Self::Stored { path, .. } => std::fs::read(path),
+            Self::Spooled { path, .. } => std::fs::read(path).map_err(file_unreadable),
+            Self::Stored { path, .. } => std::fs::read(path).map_err(file_unreadable),
         }
     }
 }
@@ -235,7 +274,11 @@ impl Read for ArtifactReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Bytes(cursor) => cursor.read(buf),
-            Self::File(file) => file.read(buf),
+            Self::File(file) => file.read(buf).map_err(|error| match error.kind() {
+                // Callers read again after this one.
+                std::io::ErrorKind::Interrupted => error,
+                _ => file_unreadable(error),
+            }),
         }
     }
 }
@@ -244,7 +287,11 @@ impl Seek for ArtifactReader<'_> {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         match self {
             Self::Bytes(cursor) => cursor.seek(position),
-            Self::File(file) => file.seek(position),
+            Self::File(file) => file.seek(position).map_err(|error| match error.kind() {
+                // Before the beginning, where only a damaged archive sends one.
+                std::io::ErrorKind::InvalidInput => error,
+                _ => file_unreadable(error),
+            }),
         }
     }
 }
@@ -316,6 +363,57 @@ mod tests {
             let mut first = [0_u8; 3];
             artifact.reader().unwrap().read_exact(&mut first).unwrap();
             assert_eq!(&first, b"abc");
+        }
+    }
+
+    /// card_ad13e1fcf60c: a file the server cannot open or read is not a package
+    /// that is refused, whatever its format.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_is_no_verdict_on_the_package() {
+        use crate::package_registry::{adapter::REGISTERED_ADAPTER_TYPES, get_adapter};
+
+        let directory = tempfile::tempdir().unwrap();
+        let gone = directory.path().join("gone");
+        for package_type in REGISTERED_ADAPTER_TYPES {
+            if matches!(*package_type, "docker" | "generic") {
+                continue; // Neither looks into the file.
+            }
+            let filename = match *package_type {
+                "nuget" => "a.1.0.0.nupkg",
+                "pypi" => "a-1.0.0.tar.gz",
+                "maven" => "a-1.0.0.pom",
+                _ => "a-1.0.0.tgz",
+            };
+            let inspect = async |artifact: PackageArtifact| {
+                let adapter = get_adapter(package_type).unwrap();
+                artifact
+                    .inspect_with_adapter(adapter, filename.to_string())
+                    .await
+            };
+            // One cannot be opened, and the other opens and cannot be read.
+            for path in [gone.as_path(), directory.path()] {
+                let stored = PackageArtifact::Stored {
+                    path: path.to_path_buf(),
+                    len: 4096,
+                };
+                match inspect(stored).await {
+                    Err(InspectionFailed::Unreadable(_)) => {}
+                    other => panic!("{package_type}, {}: {other:?}", path.display()),
+                }
+            }
+            for damaged in [
+                b"\x1f\x8b\x08\0\0\0\0\0\0\x03 and no more".as_slice(),
+                b"PK\x03\x04 and no more",
+                b"PK\x05\x06\0\0\0\0\x01\0\x01\0\xff\xff\0\0\xff\xff\0\0\0\0",
+                b"nothing known",
+            ] {
+                match inspect(spooled(damaged)).await {
+                    Ok((_, Err(_) | Ok(Err(_)))) => {}
+                    // A JAR has nothing in it that has to be there.
+                    Ok(_) if *package_type == "maven" => {}
+                    other => panic!("{package_type}, {damaged:?}: {other:?}"),
+                }
+            }
         }
     }
 

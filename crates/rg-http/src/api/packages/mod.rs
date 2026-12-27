@@ -358,9 +358,13 @@ fn read_attachment_string(
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| {
-            NpmPackumentError::Invalid(format!(
-                "npm attachment '{filename}' is not a valid JSON string: {error}"
-            ))
+            if error.kind() == io::ErrorKind::InvalidData {
+                NpmPackumentError::Invalid(format!(
+                    "npm attachment '{filename}' is not a valid JSON string: {error}"
+                ))
+            } else {
+                NpmPackumentError::Internal(format!("cannot read npm attachment: {error}"))
+            }
         })?;
     if bytes.len() > limit {
         return Err(NpmPackumentError::TooLarge(format!(
