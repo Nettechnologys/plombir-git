@@ -490,9 +490,13 @@ impl CapturedStream {
             let tail: Vec<u8> = self.tail.iter().copied().collect();
             let tail_start = uncut.start_of_tail(&tail);
             let omitted = self.dropped + (self.head.len() - head_end + tail_start) as u64;
+            let kept = if head_end == 0 && tail_start == tail.len() {
+                ""
+            } else {
+                "; the first and the last part of it are kept"
+            };
             return format!(
-                "{}\n[plombir-git-runner] {omitted} bytes of {stream} omitted here; the first \
-                 and the last part of it are kept\n{}",
+                "{}\n[plombir-git-runner] {omitted} bytes of {stream} omitted here{kept}\n{}",
                 String::from_utf8_lossy(&self.head[..head_end]),
                 String::from_utf8_lossy(&tail[tail_start..]),
             );

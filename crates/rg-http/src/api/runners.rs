@@ -1892,18 +1892,23 @@ async fn say_which_jobs_need_a_host(
 }
 
 /// Write `notice` into the log of a waiting job, which the run replaces, unless it
-/// is there: a runner has one thing to say however often it polls. Never the
-/// poll's failure.
+/// is there: a runner has one thing to say however often it polls. It is at the
+/// end, after what an interrupted attempt has left. Never the poll's failure.
 async fn say_in_a_waiting_log(state: &AppState, job_id: i64, runner_id: i64, notice: &str) {
     /// More than every runner of a repository has to say here.
     const READ: i64 = 64 * 1024;
-    let said = rg_db::ops::pipeline_ops::get_job_log_slice(&state.db, job_id, 0, READ)
-        .await
-        .map(|slice| {
-            slice
-                .and_then(|slice| slice.content)
-                .is_some_and(|log| log.contains(notice))
-        });
+    let said = async {
+        let slice = |from, limit| {
+            rg_db::ops::pipeline_ops::get_job_log_slice(&state.db, job_id, from, limit)
+        };
+        let end = slice(0, 0).await?.and_then(|log| log.total_length);
+        let log = slice((end.unwrap_or(0) - READ).max(0), READ).await?;
+        anyhow::Ok(
+            log.and_then(|log| log.content)
+                .is_some_and(|log| log.contains(notice)),
+        )
+    }
+    .await;
     let written = match said {
         Ok(true) => return,
         Ok(false) => {

@@ -48,10 +48,10 @@ pub struct WorkspaceArchive<W: Write> {
     workspace: PathBuf,
     #[cfg(unix)]
     root: held::Directory,
-    /// The files in the archive that have several names, by device and inode, and
-    /// the names they have in it, the first of which has the contents.
+    /// The files in the archive that have several names, by device and inode: the
+    /// name that has the contents, and all the names they have in it.
     #[cfg(unix)]
-    linked: std::collections::HashMap<(u64, u64), Vec<PathBuf>>,
+    linked: std::collections::HashMap<(u64, u64), (PathBuf, std::collections::HashSet<PathBuf>)>,
 }
 
 impl<W: Write> WorkspaceArchive<W> {
@@ -141,16 +141,17 @@ impl<W: Write> WorkspaceArchive<W> {
             .components()
             .filter(|part| *part != Component::CurDir)
             .collect();
-        let names = self
-            .linked
-            .entry((metadata.dev(), metadata.ino()))
-            .or_default();
-        if names.contains(&path) {
-            return Ok(());
-        }
-        match names.first() {
-            None => self.builder.append_file(&path, file)?,
-            Some(first) => {
+        let inode = (metadata.dev(), metadata.ino());
+        match self.linked.get_mut(&inode) {
+            None => {
+                self.builder.append_file(&path, file)?;
+                let names = std::iter::once(path.clone()).collect();
+                self.linked.insert(inode, (path, names));
+            }
+            Some((first, names)) => {
+                if !names.insert(path.clone()) {
+                    return Ok(());
+                }
                 let mut header = tar::Header::new_gnu();
                 header.set_metadata(&metadata);
                 header.set_entry_type(tar::EntryType::Link);
@@ -158,7 +159,6 @@ impl<W: Write> WorkspaceArchive<W> {
                 self.builder.append_link(&mut header, &path, first)?;
             }
         }
-        names.push(path);
         Ok(())
     }
 

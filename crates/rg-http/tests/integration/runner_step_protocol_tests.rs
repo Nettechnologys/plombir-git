@@ -1840,13 +1840,18 @@ async fn a_containers_only_runner_is_handed_only_jobs_with_an_image() {
     .await
     .unwrap();
 
+    // What an interrupted attempt has left stands before the notice.
+    rg_db::ops::pipeline_ops::append_job_log(&db, steps, &"attempt 1\n".repeat(10_000))
+        .await
+        .unwrap();
+
     for _ in 0..2 {
         assert_eq!(ask("10").await.status(), StatusCode::NO_CONTENT);
     }
     let log = |id: i64| {
         let db = &db;
         async move {
-            rg_db::ops::pipeline_ops::get_job_log_slice(db, id, 0, 10_000)
+            rg_db::ops::pipeline_ops::get_job_log_slice(db, id, 0, 200_000)
                 .await
                 .unwrap()
                 .unwrap()
