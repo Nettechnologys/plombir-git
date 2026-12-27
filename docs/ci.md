@@ -807,7 +807,8 @@ The push itself is accepted whole. Who got no pipeline can be seen:
 - An open pull request gets a failed pipeline, `Too many pipelines in one push`, for
   each one it goes without: its own when a workflow is for `pull_request`, and that of
   its branch when one is for `push`. So it does not pass on the pipeline of another ref
-  at its commit. Retry the failed pipeline to run the checks.
+  at its commit. Retry the failed pipeline to run the checks. One that is opened later
+  gets that of its branch when it is opened.
 - One failed entry of the same name on the pipelines page says how many branches, tags
   and pull requests were to start a pipeline and did not, and names the first 20. It
   belongs to no commit (`commit_sha` is all zeros), is no status check of any, and

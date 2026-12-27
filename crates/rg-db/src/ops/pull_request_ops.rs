@@ -458,6 +458,21 @@ pub async fn list_open_with_head(
         .context("db: find PRs for source branch")
 }
 
+/// The open pull requests of `repo_id` that were opened or changed since `since`.
+pub async fn list_open_changed_since(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<PullRequest>> {
+    PrEntity::find()
+        .filter(pull_request::Column::RepoId.eq(repo_id))
+        .filter(pull_request::Column::State.eq("open"))
+        .filter(pull_request::Column::UpdatedAt.gte(since))
+        .all(db)
+        .await
+        .context("db: find the pull requests changed since a time")
+}
+
 /// Open PRs whose head is one of the named branches of this source repository.
 pub async fn list_open_with_heads(
     db: &DatabaseConnection,

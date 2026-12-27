@@ -84,6 +84,11 @@ impl PushPipelines {
         Ok(())
     }
 
+    /// Whether [`publish_left_out`] has something to record.
+    fn is_complete(&self) -> bool {
+        self.left_out == 0 && self.unknown == 0
+    }
+
     fn log(&self) -> String {
         let mut log = format!(
             "One push starts at most {MAX_PIPELINES_PER_PUSH} pipelines. The default branch \
@@ -133,7 +138,7 @@ pub async fn publish_left_out(
     triggered_by: Option<i64>,
     pipelines: &PushPipelines,
 ) -> Result<Option<i64>> {
-    if pipelines.left_out == 0 && pipelines.unknown == 0 {
+    if pipelines.is_complete() {
         return Ok(None);
     }
     if let Some(pipeline_id) = pipelines.failed {
@@ -158,6 +163,49 @@ pub async fn publish_left_out(
     publish_failure(params, text(pipelines.log()), false)
         .await
         .map(Some)
+}
+
+/// How long after it a push may still be at starting its pipelines.
+const LONGEST_RUN: chrono::Duration = chrono::Duration::hours(1);
+
+/// The times of a push and of a pipeline are from two servers perhaps, and some
+/// databases round them to a second.
+const CLOCKS: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Whether `ref_name` came to `commit_sha` by a push that left out pipelines, and has
+/// none there. If it was to have one is for the caller to look up.
+///
+/// The record of a push does not name everything it left out, so this goes by when
+/// both were made and by whom.
+pub(crate) async fn may_be_left_out(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    ref_name: &str,
+    commit_sha: &str,
+) -> Result<bool> {
+    use rg_db::ops::{branch_push_ops, pipeline_ops};
+
+    if pipeline_ops::push_pipeline_exists(db, repo_id, ref_name, commit_sha).await? {
+        return Ok(false);
+    }
+    let push = branch_push_ops::latest_of_branch_at(db, repo_id, ref_name, commit_sha).await?;
+    let Some(push) = push else {
+        return Ok(false);
+    };
+    let (since, until) = (push.created_at - CLOCKS, push.created_at + LONGEST_RUN);
+    pipeline_ops::push_pipeline_was_made(db, repo_id, NO_COMMIT, push.pusher_id, since, until).await
+}
+
+/// Record that a branch [was left out](may_be_left_out) of its push, once a pull
+/// request is open from it. It stands for the pipeline the push was to start, and a
+/// retry starts that one.
+pub(crate) async fn fail_left_out(params: ConfigurationFailureParams<'_>) -> Result<i64> {
+    let log = format!(
+        "The push that brought this commit was to start more than {MAX_PIPELINES_PER_PUSH} \
+         pipelines, and one push starts no more. This branch got none, and the commit is not \
+         checked. Retry this pipeline to check it.\n"
+    );
+    publish_failure(params, text(log), false).await
 }
 
 fn text(log: String) -> FailedPipelineText {

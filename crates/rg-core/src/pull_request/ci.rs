@@ -352,6 +352,11 @@ pub async fn trigger_pull_request_ci(
         );
     }
 
+    // A push that is still at it says so itself.
+    if pipelines.is_none() {
+        fail_branch_left_out_best_effort(db, &repo_path, pr, head_sha, actor_id, ci).await;
+    }
+
     let ref_name = pull_request_ref(pr);
     let full = pipelines.as_deref_mut().filter(|started| started.is_full());
     let has_workflow = ci
@@ -444,6 +449,115 @@ pub async fn trigger_pull_request_ci(
         "pull_request CI pipeline triggered"
     );
     Ok(Some(pipeline_id))
+}
+
+/// Give the branch of `pr` the failed pipeline it would have had, had the pull request
+/// been open already when the branch was pushed: its push was to start one and had
+/// started as many as one push may ([`crate::ci::PushPipelines::fail`]). Without it a
+/// merge would go by the run of another ref at the same commit (card_4011711ebdfd).
+///
+/// Whether the repository has workflows for pull requests does not matter: a rule may
+/// require a check that only the push of the branch has.
+async fn fail_branch_left_out(
+    db: &DatabaseConnection,
+    repo_path: &Path,
+    pr: &pull_request::Model,
+    head_sha: &str,
+    actor_id: Option<i64>,
+    ci: &PipelineCi<'_>,
+) -> Result<Option<i64>> {
+    // The branch of a fork is pushed there. The two others start no pipeline by a push.
+    if pr.head_repo_id.is_some() || pr.head_is_external || holds_agent_writes(db, pr).await? {
+        return Ok(None);
+    }
+    let ref_name = format!("refs/heads/{}", pr.head_branch);
+    if !crate::ci::may_be_left_out(db, pr.repo_id, &ref_name, head_sha).await? {
+        return Ok(None);
+    }
+    // Where the branch stood before is not written down. As a new one it is judged by
+    // all it has that the default branch does not, which leaves no path out.
+    let previous_sha = Some(crate::ci::NO_COMMIT);
+    let was_to_start = ci
+        .trigger
+        .would_start_pipeline_async(crate::ci::WorkflowEventQuery {
+            repo_path,
+            commit_sha: head_sha,
+            event: "push",
+            ref_name: &ref_name,
+            base_branch: None,
+            previous_sha,
+        })
+        .await;
+    match was_to_start {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(error) => tracing::warn!(
+            pr_id = pr.id,
+            error = %format!("{error:#}"),
+            "it cannot be told whether the push of a branch was to start a pipeline"
+        ),
+    }
+    crate::ci::fail_left_out(crate::ci::ConfigurationFailureParams {
+        db,
+        write_pool: ci.write_pool,
+        notifier: ci.notifier.as_ref(),
+        repo_id: pr.repo_id,
+        commit_sha: head_sha,
+        ref_name: &ref_name,
+        trigger_type: "push",
+        triggered_by: actor_id,
+        base_branch: None,
+        head_branch: None,
+        previous_sha,
+        schedule: None,
+    })
+    .await
+    .map(Some)
+}
+
+async fn fail_branch_left_out_best_effort(
+    db: &DatabaseConnection,
+    repo_path: &Path,
+    pr: &pull_request::Model,
+    head_sha: &str,
+    actor_id: Option<i64>,
+    ci: &PipelineCi<'_>,
+) {
+    match fail_branch_left_out(db, repo_path, pr, head_sha, actor_id, ci).await {
+        Ok(None) => {}
+        Ok(Some(pipeline_id)) => tracing::warn!(
+            pr_id = pr.id,
+            pipeline_id,
+            "the branch of a pull request got no pipeline by its push; recorded a failed one"
+        ),
+        Err(error) => tracing::error!(
+            pr_id = pr.id,
+            error = %format!("{error:#}"),
+            "it could not be recorded that the branch of a pull request got no pipeline"
+        ),
+    }
+}
+
+/// [`trigger_pull_request_ci`] had nothing to go by for a pull request that was opened
+/// while its branch's push, which began at `began`, was still starting pipelines: that
+/// the push left some out is recorded last. Look at those once more.
+pub(crate) async fn fail_branches_left_out_meanwhile(
+    db: &DatabaseConnection,
+    repo_path: &Path,
+    repo_id: i64,
+    began: chrono::DateTime<chrono::Utc>,
+    actor_id: Option<i64>,
+    ci: &PipelineCi<'_>,
+) -> Result<()> {
+    // Some databases keep whole seconds.
+    let since = began - chrono::Duration::seconds(1);
+    let changed = rg_db::ops::pull_request_ops::list_open_changed_since(db, repo_id, since).await?;
+    for pr in &changed {
+        if let Some(head_sha) = pr.head_sha.as_deref() {
+            fail_branch_left_out_best_effort(db, repo_path, pr, head_sha, actor_id, ci).await;
+        }
+    }
+    Ok(())
 }
 
 /// What a failed pipeline of `pr` is written with: the same event as its successful

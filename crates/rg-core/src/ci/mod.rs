@@ -8,6 +8,7 @@ pub mod schedule;
 pub mod tool_caches;
 pub mod workspaces;
 
+pub(crate) use push_limit::{fail_left_out, may_be_left_out};
 pub use push_limit::{publish_left_out, PushPipelines, MAX_PIPELINES_PER_PUSH, NO_COMMIT};
 
 use anyhow::{Context, Result};
