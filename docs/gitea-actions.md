@@ -752,7 +752,8 @@ variant alone, and so does `if: env.PLATFORM == 'linux'` with
 `steps.*` or, with a step before it, `env.*` is decided where the action stands,
 after the steps before it: the cache is restored there, and an action whose `if:`
 is false is named in the job's log. The same goes for one whose `with:` reads
-`env.*` (see [Built-in actions](#built-in-actions)). Any other is decided before
+`env.*` (see [Built-in actions](#built-in-actions)); one whose name, key or path
+comes out unusable there, or whose `if:` cannot be read, fails the job. Any other is decided before
 the job starts, and its cache is restored before the first step. Only `secrets.*`
 is refused. Of several caches in a job, the last whose `if:` holds is the one it
 has. `plombir-git-runner` decides these conditions from runner protocol 10; for
@@ -1498,7 +1499,8 @@ costs at most the job it stands in:
 | `container`, or its `image` | It fails. GitHub runs it without a container; here that is the host of the runner, which a job written for a container does not reach by an empty value. |
 | `runs-on`, or one label of the list | It fails; it does not wait for a runner. |
 | `continue-on-error` | It fails. |
-| the `name` or the whole `path` of `actions/upload-artifact` | It fails before its first step, where GitHub fails the upload. When what an earlier step does decides the upload, the steps run, nothing is published, and the log says why. |
+| the `name` or the whole `path` of `actions/upload-artifact` | It fails before its first step, where GitHub fails the upload. When what an earlier step does decides the upload, it fails where it stands, as on GitHub: the steps after it are skipped unless they ask for `failure()`, and the log says why. |
+| the `key` or the whole `path` of `actions/cache` | It fails, in the same way. |
 | `fromJSON` of it, in an `if:` | The job, or the step, that asks it fails. |
 
 A service whose `image` comes out empty is not started and the job runs without

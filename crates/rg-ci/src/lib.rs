@@ -3679,12 +3679,6 @@ fn validate_execution_semantics(config: &CiConfig) -> Result<()> {
     Ok(())
 }
 
-/// Largest number of paths one artifact may pack, matching the cache's own cap.
-const ARTIFACT_PATHS_MAX: usize = 64;
-
-/// Longest artifact name the storage layer keeps intact.
-const ARTIFACT_NAME_MAX: usize = 100;
-
 /// The artifact a job publishes, resolved from its declaration and checked
 /// against what the two runners and the storage layer can actually honour.
 ///
@@ -3700,48 +3694,7 @@ pub(crate) fn artifact_spec(
         .name
         .clone()
         .unwrap_or_else(|| job_name.to_owned());
-    // The store strips every other character out of the name instead of
-    // refusing it, so a name written with a space or a slash would be published
-    // under a name the author never wrote and cannot search for. Refusing is
-    // the only answer that keeps the declaration and the artifact the same
-    // thing.
-    if name.is_empty() || name.len() > ARTIFACT_NAME_MAX {
-        return Err(format!(
-            "artifact name must contain 1-{ARTIFACT_NAME_MAX} characters"
-        ));
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        || name.chars().all(|c| c == '.')
-    {
-        return Err(format!(
-            "artifact name '{name}' must use only ASCII letters, digits, '.', '-' and '_'"
-        ));
-    }
-    if artifacts.paths.is_empty() || artifacts.paths.len() > ARTIFACT_PATHS_MAX {
-        return Err(format!("artifacts requires 1-{ARTIFACT_PATHS_MAX} paths"));
-    }
-    for path in &artifacts.paths {
-        if path.is_empty() {
-            return Err("artifact path must not be empty".to_string());
-        }
-        let candidate = std::path::Path::new(path);
-        if candidate.is_absolute()
-            || candidate.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            return Err(format!(
-                "artifact path must stay within the workspace: {path}"
-            ));
-        }
-    }
+    rg_process::kept_files::check_artifact(&name, &artifacts.paths)?;
     Ok((name, artifacts.paths.clone()))
 }
 

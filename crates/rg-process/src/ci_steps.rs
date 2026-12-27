@@ -34,6 +34,7 @@ use std::time::SystemTime;
 use crate::ci_condition::{evaluate_step_condition, StepStatus};
 use crate::job_directory::Directory;
 use crate::job_masks::{mask_log, mask_value};
+use crate::kept_files::{check_artifact, check_cache};
 use crate::live_log::LiveOutput;
 use crate::log_cut::Uncut;
 use crate::log_mask::LogMask;
@@ -1513,6 +1514,10 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         built_in
             .reach(run, index, &mut states, &carried_env, &carried_path, status)
             .await;
+        if built_in.failed && !status.failed {
+            status.failed = true;
+            exit_code = -1;
+        }
         let room = Room::new();
         let runtime = RuntimeContext {
             steps: &states,
@@ -1750,6 +1755,12 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             status,
         )
         .await;
+    if built_in.failed && exit_code == 0 {
+        exit_code = -1;
+        // Told as a success when its last step ended.
+        let end = steps_end(run, &states, &carried_env, &printed, exit_code);
+        reporter.job_ended(end.exit_code, &end.outputs);
+    }
     let mut log = combined_log(&results, run.steps.len(), &printed);
     let mask = printed.mask();
     for notice in &built_in.notices {
@@ -1774,12 +1785,16 @@ struct BuiltInRun {
     taken: TakenActions,
     /// What the job's log says of them, a line each.
     notices: Vec<String>,
+    /// One of them could not do what the workflow asks, and the job fails as it
+    /// does after a step that failed.
+    failed: bool,
 }
 
 impl BuiltInRun {
     /// Decide the actions that stand after the first `done` steps, by what a
     /// step in their place would read, and keep in `states` what the steps after
-    /// them read of them. The last one taken is the job's.
+    /// them read of them. The last one taken is the job's. One that cannot do
+    /// what it is asked fails there as the action does on GitHub.
     async fn reach(
         &mut self,
         run: &StepRun<'_>,
@@ -1787,7 +1802,7 @@ impl BuiltInRun {
         states: &mut HashMap<String, StepState>,
         carried_env: &[(String, String)],
         carried_path: &[String],
-        status: StepStatus,
+        mut status: StepStatus,
     ) {
         let here = run
             .support
@@ -1803,11 +1818,22 @@ impl BuiltInRun {
                 room: &room,
             };
             let environment = action_environment(run, action, &runtime, carried_env, carried_path);
+            let mut failure = None;
             let taken = match &action.does {
                 // Its `if:` would read the variables that were left out.
                 _ if environment.refused.is_some() => false,
                 BuiltIn::Decided { taken, .. } => *taken && !status.failed,
-                _ => self.takes(action, &runtime, &environment.env, status),
+                _ => match takes(action, &runtime, &environment.env, status) {
+                    Ok(()) => true,
+                    Err(NotTaken::Skipped(why)) => {
+                        self.say(action, &why);
+                        false
+                    }
+                    Err(NotTaken::Unreadable(why)) => {
+                        failure = Some(why);
+                        false
+                    }
+                },
             };
             // What `with:` reads: the variables a step in this place has of its
             // job and of the steps before it, and the action's own.
@@ -1863,10 +1889,21 @@ impl BuiltInRun {
             let refused = environment.refused.clone().or_else(|| room.refusal());
             let with = with.filter(|_| refused.is_none());
             if let Some(reason) = refused {
-                self.notices.push(format!(
-                    "[plombir-git-runner] {} did nothing: {reason}",
-                    action.uses
-                ));
+                self.say(action, &format!("did nothing: {reason}"));
+            }
+            // The server refuses the same before the job starts, unless it takes a
+            // step to tell.
+            let usable = match (&action.does, &with) {
+                (BuiltIn::Artifact { .. }, Some((name, paths))) => check_artifact(name, paths),
+                (BuiltIn::Cache { .. }, Some((key, paths))) => check_cache(key, paths),
+                _ => Ok(()),
+            };
+            let with = with.filter(|_| usable.is_ok());
+            failure = failure.or(usable.err());
+            if let Some(reason) = &failure {
+                self.say(action, &format!("failed: {reason}"));
+                self.failed = true;
+                status.failed = true;
             }
             let mut found = false;
             if let BuiltIn::Decided {
@@ -1907,7 +1944,9 @@ impl BuiltInRun {
             if found {
                 outputs.insert("cache-hit".to_owned(), "true".to_owned());
             }
-            let outcome = if taken {
+            let outcome = if failure.is_some() {
+                StepOutcome::Failure
+            } else if taken {
                 StepOutcome::Success
             } else {
                 StepOutcome::Skipped
@@ -1923,40 +1962,50 @@ impl BuiltInRun {
         }
     }
 
-    /// Whether the `if:` of `action` holds where it stands; why it does not goes
-    /// to the job's log.
-    fn takes(
-        &mut self,
-        action: &BuiltInAction,
-        runtime: &RuntimeContext<'_>,
-        environment: &[(String, String)],
-        status: StepStatus,
-    ) -> bool {
-        let BuiltInAction {
-            uses, condition, ..
-        } = action;
-        let mut context = step_condition_context(environment);
-        context.extend(runtime.condition_entries());
-        for (name, value) in &action.matrix {
-            context.insert(format!("matrix.{name}"), value.clone());
-        }
-        let why = match evaluate_step_condition(condition, &context, status) {
-            Ok(true) => return true,
-            Ok(false) if status.failed => "was skipped: a step before it failed".to_owned(),
-            Ok(false) => {
-                let hint = crate::ci_condition::matrix_type_hint(condition, &context, |context| {
-                    evaluate_step_condition(condition, context, status)
-                });
-                let hint = hint.map_or_else(String::new, |hint| format!(". {}", hint.trim_end()));
-                format!("was skipped: its if: {condition} is false{hint}")
-            }
-            Err(error) => {
-                format!("did not run: its if: {condition} could not be read: {error:#}")
-            }
-        };
+    /// Put what became of `action` in the job's log.
+    fn say(&mut self, action: &BuiltInAction, what: &str) {
         self.notices
-            .push(format!("[plombir-git-runner] {uses} {why}"));
-        false
+            .push(format!("[plombir-git-runner] {} {what}", action.uses));
+    }
+}
+
+/// Why a [`BuiltInAction`] is not run where it stands.
+enum NotTaken {
+    Skipped(String),
+    /// Its `if:` has no answer, which fails a step.
+    Unreadable(String),
+}
+
+/// Whether the `if:` of `action` holds where it stands.
+fn takes(
+    action: &BuiltInAction,
+    runtime: &RuntimeContext<'_>,
+    environment: &[(String, String)],
+    status: StepStatus,
+) -> Result<(), NotTaken> {
+    let condition = &action.condition;
+    let mut context = step_condition_context(environment);
+    context.extend(runtime.condition_entries());
+    for (name, value) in &action.matrix {
+        context.insert(format!("matrix.{name}"), value.clone());
+    }
+    match evaluate_step_condition(condition, &context, status) {
+        Ok(true) => Ok(()),
+        Ok(false) if status.failed => Err(NotTaken::Skipped(
+            "was skipped: a step before it failed".to_owned(),
+        )),
+        Ok(false) => {
+            let hint = crate::ci_condition::matrix_type_hint(condition, &context, |context| {
+                evaluate_step_condition(condition, context, status)
+            });
+            let hint = hint.map_or_else(String::new, |hint| format!(". {}", hint.trim_end()));
+            Err(NotTaken::Skipped(format!(
+                "was skipped: its if: {condition} is false{hint}"
+            )))
+        }
+        Err(error) => Err(NotTaken::Unreadable(format!(
+            "its if: {condition} could not be read: {error:#}"
+        ))),
     }
 }
 

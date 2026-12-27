@@ -22,27 +22,7 @@ pub(crate) fn cache_of(
     variables: &[(String, String)],
 ) -> Result<(String, Vec<String>)> {
     let key = rg_process::cache_key::fill_cache_key(template, variables);
-    if key.is_empty() || key.len() > 512 {
-        anyhow::bail!("cache key must contain 1-512 bytes");
-    }
-    if paths.is_empty() || paths.len() > 64 {
-        anyhow::bail!("cache requires 1-64 paths");
-    }
-    for path in paths {
-        let candidate = std::path::Path::new(path);
-        if candidate.is_absolute()
-            || candidate.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            anyhow::bail!("cache path must stay within workspace: {path}");
-        }
-    }
+    rg_process::kept_files::check_cache(&key, paths).map_err(anyhow::Error::msg)?;
     Ok((key, paths.to_vec()))
 }
 
@@ -62,33 +42,7 @@ pub(crate) fn resolved_artifacts(job: &PollJobResponse) -> Result<Option<(String
 
 /// [`resolved_artifacts`] of an artifact on its own.
 pub(crate) fn artifact_of(name: &str, paths: &[String]) -> Result<(String, Vec<String>)> {
-    if name.is_empty() || name.len() > 100 {
-        anyhow::bail!("artifact name must contain 1-100 characters");
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    {
-        anyhow::bail!("artifact name must use only ASCII letters, digits, '.', '-' and '_'");
-    }
-    if paths.is_empty() || paths.len() > 64 {
-        anyhow::bail!("artifacts requires 1-64 paths");
-    }
-    for path in paths {
-        let candidate = std::path::Path::new(path);
-        if candidate.is_absolute()
-            || candidate.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            anyhow::bail!("artifact path must stay within workspace: {path}");
-        }
-    }
+    rg_process::kept_files::check_artifact(name, paths).map_err(anyhow::Error::msg)?;
     Ok((name.to_owned(), paths.to_vec()))
 }
 

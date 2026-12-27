@@ -3471,6 +3471,105 @@ async fn a_built_in_action_reads_what_a_step_wrote_on_both_runners() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// card_8cfdf7c510eb: an `actions/upload-artifact` or an `actions/cache` whose
+/// name, key or path a step made unusable fails where it stands, as the action
+/// does on GitHub: the job fails, the steps after it are skipped but for those
+/// that ask for a failure, and `steps.<id>` says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_built_in_action_a_step_made_unusable_fails_its_job_on_both_runners() {
+    // The action's `with:`, and what the log says of it.
+    let cases = [
+        (
+            "upload-artifact",
+            r#"name: "${{ env.NOBODY }}", path: out"#,
+            "artifact name must contain 1-100 characters",
+        ),
+        (
+            "upload-artifact",
+            r#"name: "${{ env.SPACED }}", path: out"#,
+            "artifact name 'not a name' must use only",
+        ),
+        (
+            "upload-artifact",
+            r#"name: fine, path: "${{ env.NOBODY }}""#,
+            "artifact requires 1-64 paths",
+        ),
+        (
+            "cache",
+            r#"key: "${{ env.NOBODY }}", path: out"#,
+            "cache key must contain 1-512 bytes",
+        ),
+        (
+            "cache",
+            r#"key: fine, path: "${{ env.NOBODY }}""#,
+            "cache requires 1-64 paths",
+        ),
+    ];
+    let mut workflow = String::from("on: push\njobs:\n");
+    for (n, (action, with, _)) in cases.iter().enumerate() {
+        for (job, after) in [
+            ("last", ""),
+            (
+                "between",
+                r#"      - run: echo "ran after"
+      - if: failure()
+        run: echo "outcome [${{ steps.built.outcome }}]"
+"#,
+            ),
+        ] {
+            workflow.push_str(&format!(
+                r#"  {job}-{n}:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p out && echo built > out/file
+          echo "SPACED=not a name" >> "$GITHUB_ENV"
+      - id: built
+        uses: actions/{action}@v4
+        with: {{ {with} }}
+{after}"#
+            ));
+        }
+    }
+    workflow.push_str(
+        r#"  sound:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p out && echo built > out/file
+          echo "GOOD=good" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ env.GOOD }}", path: out }
+"#,
+    );
+    let mut wrong = Vec::new();
+    for runner in RUNNERS {
+        let ran = run_on(runner, &workflow).await;
+        assert_eq!(ran.pipeline.status, "failed", "{runner}");
+        assert_eq!(ran.jobs["sound"].status, "success", "{runner}");
+        let published = ran.artifacts().await;
+        assert_eq!(
+            published.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["good"],
+            "{runner}"
+        );
+        for (n, (action, with, reason)) in cases.iter().enumerate() {
+            for job in ["last", "between"] {
+                let name = format!("{job}-{n}");
+                let log = ran.log(&name);
+                let said = log.contains(&format!("actions/{action}@v4 failed: {reason}"));
+                let after = job == "last"
+                    || log.contains("outcome [failure]") && !log.lines().any(|l| l == "ran after");
+                if ran.jobs[&name].status != "failed" || !said || !after {
+                    let status = &ran.jobs[&name].status;
+                    wrong.push(format!("{runner}, {job} `{with}`: {status}\n{log}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// card_1e91f4c5275c: an expression of twenty letters puts a megabyte into a
 /// step, as often as the step has it. What a step, an action and the job's
 /// outputs read together has a limit, on both runners and wherever it is put;
