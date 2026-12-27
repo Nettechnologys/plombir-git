@@ -55,6 +55,17 @@ impl ApiDialect {
             Self::Gitea => "",
         }
     }
+
+    /// Issues without the pull requests, where the server can be asked for
+    /// that. On GitHub `type` names an issue type of the organization, so it
+    /// refuses `type=issues` with a `422`; there the pull requests come along
+    /// and are told apart by their `pull_request` field.
+    fn issues_only(self) -> &'static str {
+        match self {
+            Self::GitHub => "",
+            Self::Gitea => "&type=issues",
+        }
+    }
 }
 
 /// A list field Gitea sends as `null` when it is empty — `assignees` above all,
@@ -555,10 +566,11 @@ impl GitHubClient {
         // order it writes them in is the order the progress line counts and
         // the local ids follow.
         self.pages(format!(
-            "{}/repos/{}/{}/issues?state=all&type=issues{}&{}",
+            "{}/repos/{}/{}/issues?state=all{}{}&{}",
             self.base_url,
             owner,
             repo,
+            self.dialect.issues_only(),
             self.dialect.oldest_first(),
             self.dialect.page_size()
         ))
@@ -1375,6 +1387,33 @@ mod source_answer_tests {
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].milestone.as_ref().map(|m| m.number), Some(2));
         assert_eq!(server.await.expect("server").len(), 1);
+    }
+
+    /// GitHub answers `type=issues`, which is how Gitea is asked for issues
+    /// alone, with a `422`, and that used to fail the import of any repository.
+    #[tokio::test]
+    async fn a_github_issue_list_is_asked_for_in_github_s_spelling() {
+        let (listener, origin) = bound().await;
+        let server = tokio::spawn(serve(listener, vec![respond(b"", "[]")]));
+
+        let issues = github(&origin)
+            .list_issues("octo", "widgets")
+            .all()
+            .await
+            .expect("an empty list");
+
+        assert!(issues.is_empty());
+        let requests = server.await.expect("server");
+        let line = requests[0].lines().next().expect("a request line");
+        let query = line
+            .split_once("/repos/octo/widgets/issues?")
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .map(|(query, _)| query);
+        assert_eq!(
+            query,
+            Some("state=all&sort=created&direction=asc&per_page=100"),
+            "{line}"
+        );
     }
 
     /// Gitea sends no `Link` on labels, milestones and reviews, only

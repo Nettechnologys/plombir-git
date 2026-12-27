@@ -6,6 +6,13 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Importing issues from GitHub works again. GitHub refused the list of issues
+  with a `422`, and the import failed (#113).
+- `deploy/docker-compose.release.yml` on `main` names the image of v0.5.0. It
+  still named v0.4.4.
+
 ## [0.5.0] - 2026-12-27
 
 The findings of a full audit are closed: who may approve, merge and deploy is
