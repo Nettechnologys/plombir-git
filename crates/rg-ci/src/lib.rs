@@ -1936,12 +1936,21 @@ async fn create_variant_jobs(
             &variant.in_conditions(),
         );
         let mut unanswered = None;
-        let own =
+        // One that reads a matrix nobody could make has no answer.
+        let reads_the_refused_matrix = variant.refused.is_some()
+            && job_config
+                .condition
+                .as_deref()
+                .is_some_and(gitea_actions::reads_matrix);
+        let own = if reads_the_refused_matrix {
+            Some(true)
+        } else {
             condition_when_written(job_config.condition.as_deref(), &needs, &condition_context)
                 .unwrap_or_else(|reason| {
                     unanswered = Some(reason);
                     Some(true)
-                });
+                })
+        };
         let call_context = job_condition_context(rows, &Default::default(), &Default::default());
         let mut should_run = true;
         // What stands behind a call that cannot be made decides nothing.
@@ -1962,7 +1971,12 @@ async fn create_variant_jobs(
             });
         }
         should_run &= call_refused || own != Some(false);
-        refused = unanswered.or(field_refused).or(refused);
+        refused = variant
+            .refused
+            .clone()
+            .or(unanswered)
+            .or(field_refused)
+            .or(refused);
         let must_not_start = call_refused || refused.is_some();
         let start = if should_run && (waits_for_a_job(job_config) || must_not_start) {
             // Held until its stage is reached: then it runs, or is skipped
@@ -4410,6 +4424,9 @@ struct MatrixVariant {
     /// The type each coordinate has in the workflow; none in a matrix whose
     /// conditions tell none apart.
     types: std::collections::BTreeMap<String, &'static str>,
+    /// Why there is one variant with no coordinates instead of those of the
+    /// matrix: what this run gives it makes none. The job fails with it.
+    refused: Option<String>,
     /// What the rows of its pipeline may still grow by.
     budget: Budget,
 }
@@ -4810,8 +4827,29 @@ fn expand_matrix(
     let combinations = if of_a_refused_call {
         None
     } else if let Some(spec) = &config.actions_matrix {
-        let matrix = spec.resolve(|_| None).map_err(refused)?;
-        Some(matrix::combinations(&matrix, budget).map_err(refused)?)
+        let made = spec
+            .resolve(|_| None)
+            .and_then(|matrix| matrix::combinations(&matrix, budget))
+            .map_err(refused);
+        if spec.expressions().is_empty() {
+            Some(made?)
+        } else {
+            // What the run gives a matrix is no mistake of the file: only this
+            // job fails for it, as one does for what a needed job left
+            // ([`expand_deferred_matrix`]).
+            let made = made.and_then(|combinations| {
+                matrix_variants(job_name, config, Some(combinations), true, budget)
+            });
+            let reason = match made {
+                Err(reason) if budget.check().is_ok() => reason,
+                made => return made,
+            };
+            let mut variants = matrix_variants(job_name, config, None, true, budget)?;
+            for variant in &mut variants {
+                variant.refused = Some(format!("The matrix could not be expanded: {reason:#}\n"));
+            }
+            return Ok(variants);
+        }
     } else if let Some(matrix) = &config.matrix {
         if matrix.values().any(Vec::is_empty) {
             return Err(refused("has an empty matrix dimension".into()));
@@ -4880,6 +4918,7 @@ fn matrix_variants(
             data: config.input_variables.clone(),
             coordinates: Default::default(),
             types: Default::default(),
+            refused: None,
             budget: budget.clone(),
         }]);
     };
@@ -4941,6 +4980,7 @@ fn matrix_variants(
             data,
             coordinates: combination.into_iter().collect(),
             types,
+            refused: None,
             budget: budget.clone(),
         });
     }
@@ -5613,8 +5653,22 @@ fn try_read_gitea_workflows(
         workflow.resolve_condition_inputs().map_err(|reason| {
             rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
         })?;
+        let ctx = gitea_actions::WorkflowContext {
+            ref_name: ref_name.to_string(),
+            sha: commit_sha.to_string(),
+            event: invocation.event.to_string(),
+            repo_owner: repository.owner.to_string(),
+            repo_name: repository.name.to_string(),
+            event_schedule: scheduled.map(|run| run.cron.to_string()),
+            head_ref: head_ref.to_string(),
+            base_ref: base_ref.to_string(),
+        };
+        let run = gitea_actions::RunValues {
+            vars: invocation.vars,
+            github: gitea_actions::actions_condition_context(&ctx, &Default::default()),
+        };
         let mut workflow = workflow
-            .expand_local_reusable_workflows(dir, &sources.files)
+            .expand_local_reusable_workflows(dir, &sources.files, &run)
             .map_err(|e| {
                 rg_core::error::invalid_request(format!("failed to expand {dir}/{name}: {e:#}"))
             })?;
@@ -5670,17 +5724,6 @@ fn try_read_gitea_workflows(
         })?;
 
         tracing::info!("Triggering workflow from {}/{}", dir, name);
-
-        let ctx = gitea_actions::WorkflowContext {
-            ref_name: ref_name.to_string(),
-            sha: commit_sha.to_string(),
-            event: invocation.event.to_string(),
-            repo_owner: repository.owner.to_string(),
-            repo_name: repository.name.to_string(),
-            event_schedule: scheduled.map(|run| run.cron.to_string()),
-            head_ref: head_ref.to_string(),
-            base_ref: base_ref.to_string(),
-        };
 
         let mut wf_config = workflow.to_ci_config(&ctx);
 

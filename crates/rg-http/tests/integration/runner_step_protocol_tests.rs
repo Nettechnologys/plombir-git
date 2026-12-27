@@ -3023,6 +3023,9 @@ const LIKE_A_VALUE: [(&str, &str); 4] = [
 /// The repository's variable `PRICE`: a text that spells references.
 const LIKE_A_REFERENCE: &str = "5$ ${MATRIX_DB} ${CI_REF_NAME} ${OTHER}";
 
+/// More variables of the repository, for `fromJSON()` to read.
+const OF_JSON: [(&str, &str); 2] = [("TARGETS", r#"["eu", "us"]"#), ("COUNT", "3")];
+
 /// What starts the pipeline of a [`Ran`].
 #[derive(Clone, Copy, PartialEq)]
 enum Started<'a> {
@@ -3038,8 +3041,8 @@ async fn run_on(runner: &str, workflow: &str) -> Ran {
     run_started_by(runner, workflow, Started::Push).await
 }
 
-/// [`run_on`] for any event. The repository has the variables `REGION` and
-/// `PRICE` ([`LIKE_A_REFERENCE`]), and the secrets [`LIKE_A_VALUE`].
+/// [`run_on`] for any event. The repository has the variables `REGION`, `PRICE`
+/// ([`LIKE_A_REFERENCE`]) and [`OF_JSON`], and the secrets [`LIKE_A_VALUE`].
 async fn run_started_by(runner: &str, workflow: &str, started: Started<'_>) -> Ran {
     run_beside_files(runner, &[], workflow, started).await
 }
@@ -3093,24 +3096,13 @@ async fn run_beside_files(
     let repo_id = created.json::<serde_json::Value>().await.unwrap()["id"]
         .as_i64()
         .unwrap();
-    rg_db::ops::ci_variable_ops::upsert(
-        &db,
-        rg_db::ops::ci_variable_ops::Owner::Repository(repo_id),
-        "REGION",
-        "eu-west",
-        user_id,
-    )
-    .await
-    .unwrap();
-    rg_db::ops::ci_variable_ops::upsert(
-        &db,
-        rg_db::ops::ci_variable_ops::Owner::Repository(repo_id),
-        "PRICE",
-        LIKE_A_REFERENCE,
-        user_id,
-    )
-    .await
-    .unwrap();
+    let variables = [("REGION", "eu-west"), ("PRICE", LIKE_A_REFERENCE)];
+    for (name, value) in variables.into_iter().chain(OF_JSON) {
+        let owner = rg_db::ops::ci_variable_ops::Owner::Repository(repo_id);
+        rg_db::ops::ci_variable_ops::upsert(&db, owner, name, value, user_id)
+            .await
+            .unwrap();
+    }
     for (name, value) in LIKE_A_VALUE {
         let stored = reqwest::Client::new()
             .put(format!("{base}/api/v1/repos/ran/ci/actions/secrets/{name}"))
@@ -5377,4 +5369,150 @@ async fn a_step_reads_whether_the_cache_was_there_on_both_runners() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// card_b1c80afd7fa6: the `with:` of a call reads `vars.*` and `github.*`, and a
+/// matrix `fromJSON()` of an input and of a variable. Where one has no value in a
+/// run, the one job or call that needs it fails and says why; the file was refused
+/// whole for either, whatever the value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_and_a_matrix_read_the_variables_and_the_event_on_both_runners() {
+    const CALLED: &str = r#"
+on:
+  workflow_call:
+    inputs:
+      region: { type: string }
+      ref: { type: string }
+      pushed: { type: boolean }
+      count: { type: number }
+      price: { type: string }
+      list: { type: string, default: '["one"]' }
+jobs:
+  show:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        item: ${{ fromJSON(inputs.list) }}
+    steps:
+      - run: echo "[${{ inputs.region }}|${{ inputs.ref }}|${{ inputs.pushed }}|${{ inputs.count }}|${{ matrix.item }}]"
+      - run: echo '<${{ inputs.price }}>'
+      - if: inputs.pushed && inputs.count == 3
+        run: echo typed
+"#;
+    const WORKFLOW: &str = r#"
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      sizes: { type: string }
+jobs:
+  call:
+    uses: ./.gitea/workflows/called.yml
+    with:
+      region: ${{ vars.REGION }}
+      ref: on-${{ github.ref_name }}
+      pushed: ${{ github.event_name == 'push' }}
+      count: ${{ fromJSON(vars.COUNT) }}
+      price: ${{ vars.PRICE }}
+      list: ${{ vars.TARGETS }}
+  unset:
+    uses: ./.gitea/workflows/called.yml
+    with:
+      count: ${{ vars.NOBODY_SET_IT }}
+  text:
+    uses: ./.gitea/workflows/called.yml
+    with:
+      count: ${{ vars.COUNT }}
+  targets:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: ${{ fromJSON(vars.TARGETS) }}
+        include: ${{ fromJSON(vars.NOBODY_SET_IT || '[]') }}
+    steps:
+      - run: echo "to ${{ matrix.target }}"
+  sizes:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        size: ${{ fromJSON(inputs.sizes) }}
+    steps:
+      - if: matrix.size == 2 && matrix.size != '02x'
+        run: echo "size ${{ matrix.size }}"
+  asked:
+    if: matrix.size == 1
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJSON(github.event.inputs.sizes) }}
+    steps:
+      - run: echo never
+  by-hand:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        size: ${{ fromJSON(inputs.sizes) }}
+    steps:
+      - run: echo "by hand"
+"#;
+    let files = [("/ran/ci/contents/.gitea/workflows/called.yml", CALLED)];
+    for runner in RUNNERS {
+        let ran = run_beside_files(runner, &files, WORKFLOW, Started::Push).await;
+        let status = |job: &str| {
+            let _ = ran.log(job);
+            ran.jobs[job].status.clone()
+        };
+        for target in ["eu", "us"] {
+            let log = ran.log(&format!("call/show [item={target}]"));
+            assert!(
+                log.contains(&format!("[eu-west|on-main|true|3|{target}]")),
+                "{runner}: {log}"
+            );
+            assert!(
+                log.contains(&format!("<{LIKE_A_REFERENCE}>")),
+                "{runner}: {log}"
+            );
+            assert!(log.contains("typed"), "{runner}: {log}");
+            let log = ran.log(&format!("targets [target={target}]"));
+            assert!(log.contains(&format!("to {target}")), "{runner}: {log}");
+        }
+        for (job, reason) in [
+            (
+                "unset/show [item=one]",
+                "`unset` cannot call called.yml: its input `count` is a `number`, and \
+                 `vars.NOBODY_SET_IT` is empty in this run",
+            ),
+            (
+                "text/show [item=one]",
+                "its input `count` is a `number`, and `vars.COUNT` is a text",
+            ),
+            (
+                "sizes",
+                "The matrix could not be expanded: job 'ci/sizes' `fromJSON(inputs.sizes)`: \
+                 fromJSON() was given an empty text",
+            ),
+            (
+                "asked",
+                "`fromJSON(github.event.inputs.sizes)`: fromJSON() was given an empty text",
+            ),
+        ] {
+            assert_eq!(status(job), "failed", "{runner}: {job}");
+            assert!(ran.log(job).contains(reason), "{runner}: {}", ran.log(job));
+        }
+        assert_eq!(status("by-hand"), "skipped", "{runner}");
+
+        let started = Started::Dispatch(&[("sizes", "[1, 2]")]);
+        let ran = run_beside_files(runner, &files, WORKFLOW, started).await;
+        for (job, says) in [("sizes [size=1]", false), ("sizes [size=2]", true)] {
+            let log = ran.log(job);
+            assert_eq!(log.contains("size 2"), says, "{runner}: {job}: {log}");
+            assert_eq!(ran.jobs[job].status, "success", "{runner}: {job}: {log}");
+        }
+        assert!(ran.log("by-hand [size=1]").contains("by hand"), "{runner}");
+        let log = ran.log("asked");
+        assert!(
+            log.contains("must be a JSON object of matrix dimensions"),
+            "{runner}: {log}"
+        );
+    }
 }

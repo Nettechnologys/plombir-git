@@ -139,6 +139,32 @@ impl Value {
     }
 }
 
+impl From<Value> for serde_json::Value {
+    fn from(value: Value) -> Self {
+        /// Up to here every whole number is itself in 64 bits of floating point.
+        const EXACT: f64 = 9_007_199_254_740_992.0;
+        match value {
+            Value::Null | Value::Unknown => Self::Null,
+            Value::Bool(value) => Self::Bool(value),
+            // `20`, not `20.0`: it becomes a text, and the text a name.
+            Value::Number(value) if value.fract() == 0.0 && value.abs() <= EXACT => {
+                Self::from(value as i64)
+            }
+            Value::Number(value) => Self::from(value),
+            Value::String(value) | Value::Untyped(value) => Self::String(value),
+            Value::List(items) | Value::Filtered(items) => {
+                Self::Array(items.into_iter().map(Self::from).collect())
+            }
+            Value::Object(entries) => Self::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, Self::from(value)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
 /// A text as a number: what a literal may spell, and what a text is cast to.
 fn read_number(text: &str) -> f64 {
     let text = text.trim();
@@ -819,6 +845,20 @@ pub fn evaluate_text(input: &str, context: &HashMap<String, String>) -> Result<S
     let resolver = |name: &str| context.get(name).cloned().map(Value::String);
     let (value, _) = evaluate(input, &resolver, None, false)?;
     Ok(value.text())
+}
+
+/// The value an expression evaluates to, with its type: what `fromJSON()` gives
+/// is a list or a mapping. Only the names `context` holds may be read.
+pub fn evaluate_value(input: &str, context: &HashMap<String, String>) -> Result<serde_json::Value> {
+    let resolver = |name: &str| context.get(name).cloned().map(Value::String);
+    let (value, _) = evaluate(input, &resolver, None, false)?;
+    Ok(value.into())
+}
+
+/// Accept an expression [`evaluate_value`] can be asked for once the names
+/// `known` admits have a value, or say what is wrong with it.
+pub fn validate_value(input: &str, known: impl Fn(&str) -> bool) -> Result<()> {
+    validate_with(input, |name| known(name).then_some(Value::Unknown), None)
 }
 
 /// Evaluate a condition that waits for no job: that of a job that needs none,

@@ -1945,6 +1945,36 @@ overwritten), and an entry that fits no combination becomes one of its own.
 The 256-variant cap counts what `include` adds. Entries are mappings of
 strings, numbers and booleans.
 
+### A matrix from an input or a variable
+
+```yaml
+name: CI
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        type: string
+        default: '["api", "web"]'
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        package: ${{ fromJSON(inputs.packages) }}
+        node: ${{ fromJSON(vars.NODE_VERSIONS || '[20, 22]') }}
+    steps:
+      - run: make test PACKAGE=${{ matrix.package }} NODE=${{ matrix.node }}
+```
+
+The whole matrix, one dimension, `include` or `exclude` may be an expression over
+`inputs.*`, `github.event.inputs.*`, `vars.*` and `github.*`, with nothing around
+it. A value keeps the type the JSON gives it. What it comes to is checked like a
+matrix in the file, and when it is not one — empty, not JSON, the wrong shape,
+more than 256 variants — that one job fails with the reason in its log and the
+others run. A job whose own `if:` is false is skipped before that, unless the
+`if:` reads the matrix. An expression over anything else, `secrets.*` for one, is
+refused by name when the file is read.
+
 ### A matrix from a needed job's outputs
 
 ```yaml
@@ -2155,6 +2185,15 @@ The rules:
   are all refusals. A `workflow_dispatch` input of type `number` may be passed on
   to a `number` as well as to a `string`; GitHub, for which it is a text, refuses
   the first. An input of any other type is a text here too, whatever it spells.
+- A `with:` reads `inputs.*`, `github.event.inputs.*`, `vars.*` and `github.*`,
+  alone or inside a text: `tag: ${{ vars.CHANNEL }}-${{ github.ref_name }}`. Any
+  other expression, `needs.*` and `secrets.*` among them, is refused by name. An
+  expression with nothing around it keeps its type, so
+  `dry-run: ${{ github.event_name != 'push' }}` is a `boolean`. A variable is a
+  text, and `jobs: ${{ fromJSON(vars.JOBS) }}` is how a `number` or a `boolean` is
+  read out of one. When a value of this run is not what the input takes — a
+  variable nobody set, given to a `number` — every job of that call fails with
+  the reason in its log, and the other jobs are not affected.
 - `with: target: ${{ inputs.target }}` hands on an input of the caller, its name in
   any case, and `${{ github.event.inputs.target }}` one of the dispatch that started
   the run, as text; what was typed for a `number` may be given to a `number` from
