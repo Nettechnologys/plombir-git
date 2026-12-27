@@ -13,7 +13,7 @@
 //! A pipeline that has finished may have work left that has not stopped. For a
 //! job of a registered runner the rows say so ([`await_stop`]): the group stays
 //! busy until the runner reports the end of the job, or [`STOP_PATIENCE`] has
-//! passed. For the embedded runner they do not: a canceled pipeline of its may
+//! passed in which it could have ([`keep_holds`]). For the embedded runner they do not: a canceled pipeline of its may
 //! have left a container or a process at work, and it looks for those itself
 //! before it begins ([`finished_ahead_of`]).
 //!
@@ -27,10 +27,11 @@
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Alias, Expr, Query, SimpleExpr};
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect,
+    ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect,
 };
 
 use crate::entities::{pipeline, runner_job_stop};
@@ -43,6 +44,10 @@ use crate::ops::pipeline_ops::{self, ACTIVE_WORK_STATUSES};
 /// a report that has not come by now is not coming: the runner was killed, or it
 /// is of a version that does not ask.
 const STOP_PATIENCE: chrono::Duration = chrono::Duration::minutes(5);
+
+/// The longest time without a server that listens which still counts as time in
+/// which a runner could report. One listens every ten seconds.
+const LONGEST_GAP: chrono::Duration = chrono::Duration::seconds(30);
 
 /// Whether a registered runner may be at work on a job with this status and this
 /// `runner_id`. On one that was handed out and not started it is not, and once
@@ -64,13 +69,14 @@ pub(crate) async fn await_stop(
     if jobs.is_empty() {
         return Ok(());
     }
-    let held_until = chrono::Utc::now() + STOP_PATIENCE;
+    let now = Utc::now();
     let stops = jobs.iter().map(|job_id| runner_job_stop::ActiveModel {
         job_id: Set(*job_id),
         pipeline_id: Set(pipeline.id),
         repo_id: Set(pipeline.repo_id),
         concurrency_key: Set(key.to_string()),
-        held_until: Set(held_until),
+        held_until: Set(now + STOP_PATIENCE),
+        heard_at: Set(Some(now)),
     });
     runner_job_stop::Entity::insert_many(stops)
         .exec_without_returning(db)
@@ -88,11 +94,72 @@ pub(crate) async fn has_stopped(db: &impl ConnectionTrait, job_id: i64) -> Resul
     Ok(())
 }
 
+/// The condition, on a row of `runner_job_stops`, that it keeps its group busy at
+/// `now`: its term is not over, or was not when a server last listened, and that
+/// is long ago. The runner may have tried to report ever since, so the group is
+/// not free before [`keep_holds`] has given it the rest of the term.
+fn is_holding(now: DateTime<Utc>) -> Condition {
+    let column = |column| Expr::col((runner_job_stop::Entity, column));
+    Condition::any()
+        .add(column(runner_job_stop::Column::HeldUntil).gt(now))
+        .add(
+            Condition::all()
+                .add(column(runner_job_stop::Column::HeardAt).lt(now - LONGEST_GAP))
+                .add(
+                    column(runner_job_stop::Column::HeardAt)
+                        .lt(column(runner_job_stop::Column::HeldUntil)),
+                ),
+        )
+}
+
+/// A server listens to the runners now, and `db` takes what they say. If none did
+/// for a while, because the database was away or the server stopped, every hold
+/// keeps what was left of its term when one last did.
+pub async fn keep_holds(db: &impl ConnectionTrait) -> Result<()> {
+    let holds = runner_job_stop::Entity::find()
+        .all(db)
+        .await
+        .context("db: read the holds of concurrency groups")?;
+    let now = Utc::now();
+    for hold in holds {
+        let left = match hold.heard_at {
+            // Also a clock that was set back.
+            Some(heard_at) if (now - heard_at).abs() > LONGEST_GAP => hold.held_until - heard_at,
+            _ => hold.held_until - now,
+        };
+        if left <= chrono::Duration::zero() {
+            continue;
+        }
+        // Another server may have done it since, or the runner has reported.
+        let mut kept = runner_job_stop::Entity::update_many()
+            .col_expr(runner_job_stop::Column::HeardAt, Expr::value(now))
+            .filter(runner_job_stop::Column::JobId.eq(hold.job_id))
+            .filter(runner_job_stop::Column::HeldUntil.eq(hold.held_until));
+        if now + left != hold.held_until {
+            kept = kept.col_expr(runner_job_stop::Column::HeldUntil, Expr::value(now + left));
+        }
+        kept.exec(db)
+            .await
+            .context("db: keep the hold of a concurrency group")?;
+    }
+    Ok(())
+}
+
 /// Remove the holds that are over. They keep no group busy any more: their runner
 /// never reported.
 pub async fn forget_overdue_stops(db: &impl ConnectionTrait) -> Result<()> {
+    let now = Utc::now();
+    let heard_at = runner_job_stop::Column::HeardAt;
+    let was_over = Expr::col(heard_at).gte(Expr::col(runner_job_stop::Column::HeldUntil));
     runner_job_stop::Entity::delete_many()
-        .filter(runner_job_stop::Column::HeldUntil.lte(chrono::Utc::now()))
+        .filter(runner_job_stop::Column::HeldUntil.lte(now))
+        // Not `is_holding`, which is neither true nor false of a row without a time.
+        .filter(
+            Condition::any()
+                .add(heard_at.is_null())
+                .add(heard_at.gte(now - LONGEST_GAP))
+                .add(was_over),
+        )
         .exec(db)
         .await
         .context("db: remove the holds of concurrency groups that are over")?;
@@ -138,7 +205,7 @@ pub(crate) fn has_its_turn() -> SimpleExpr {
             stop(runner_job_stop::Column::PipelineId)
                 .lt(Expr::col((pipeline::Entity, pipeline::Column::Id))),
         )
-        .and_where(stop(runner_job_stop::Column::HeldUntil).gt(chrono::Utc::now()));
+        .cond_where(is_holding(Utc::now()));
     Expr::exists(ahead).not().and(Expr::exists(stopping).not())
 }
 
@@ -173,7 +240,7 @@ pub async fn waits_for(
     let stopping: Vec<runner_job_stop::Model> = runner_job_stop::Entity::find()
         .filter(runner_job_stop::Column::RepoId.is_in(repos))
         .filter(runner_job_stop::Column::ConcurrencyKey.is_in(keys))
-        .filter(runner_job_stop::Column::HeldUntil.gt(chrono::Utc::now()))
+        .filter(is_holding(Utc::now()))
         .all(db)
         .await
         .context("db: find the jobs left to stop in a concurrency group")?;

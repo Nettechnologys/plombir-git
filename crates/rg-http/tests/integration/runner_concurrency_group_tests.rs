@@ -10,6 +10,7 @@
 
 use axum::http::StatusCode;
 use rg_db::entities::runner_job_stop;
+use sea_orm::sea_query::Expr;
 use sea_orm::{ConnectionTrait, EntityTrait};
 
 use rg_http::hearing::Hearing;
@@ -168,6 +169,73 @@ async fn a_hold_that_is_over_leaves_no_row() {
         .unwrap();
     rg_http::sweep_stuck_jobs(&state, &Hearing::default()).await;
     assert_eq!(holds().await, 0, "a hold that is over was kept");
+}
+
+/// card_77dbcc2f4a5c: the database was away for longer than the term. The runner
+/// could not report in that time, and has what was left of it afterwards.
+#[tokio::test]
+async fn a_hold_does_not_run_out_while_no_runner_can_be_heard() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let scratch = tempfile::tempdir().unwrap();
+    let state = crate::common::build_test_app_state(db.clone(), scratch.path().to_path_buf());
+    let (canceled, next, attempt) = canceled_mid_job(&base, &db, "group-outage").await;
+    let idle = another_runner(&db, &next, "idle").await;
+    let set = |held_until: i64, heard_at: i64| {
+        let db = &db;
+        async move {
+            let at = |seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds);
+            runner_job_stop::Entity::update_many()
+                .col_expr(
+                    runner_job_stop::Column::HeldUntil,
+                    Expr::value(at(held_until)),
+                )
+                .col_expr(runner_job_stop::Column::HeardAt, Expr::value(at(heard_at)))
+                .exec(db)
+                .await
+                .unwrap();
+        }
+    };
+    let left = || async {
+        let hold = runner_job_stop::Entity::find().one(&db).await.unwrap();
+        (hold.expect("the hold").held_until - chrono::Utc::now()).num_seconds()
+    };
+    let mut hearing = Hearing::default();
+
+    // It had two minutes left when the database went away for ten.
+    set(-8 * 60, -10 * 60).await;
+    assert_eq!(waits_for(&db, &next).await, Some(canceled.pipeline_id));
+    assert_eq!(
+        handed_out(idle.poll(&base, "none").await),
+        None,
+        "the next deploy began before the runner could report"
+    );
+    rg_http::sweep_stuck_jobs(&state, &hearing).await;
+    hearing.listen(std::time::Instant::now(), &db, &db).await;
+    assert!((110..=120).contains(&left().await), "{}", left().await);
+    hearing.listen(std::time::Instant::now(), &db, &db).await;
+    assert!((110..=120).contains(&left().await), "{}", left().await);
+    assert_eq!(handed_out(idle.poll(&base, "none").await), None);
+
+    // The clock was set back by an hour.
+    set(3600 + 120, 3600).await;
+    hearing.listen(std::time::Instant::now(), &db, &db).await;
+    assert!((110..=120).contains(&left().await), "{}", left().await);
+
+    // One that was over before the database went away stays so.
+    set(-11 * 60, -10 * 60).await;
+    assert_eq!(waits_for(&db, &next).await, None);
+    hearing.listen(std::time::Instant::now(), &db, &db).await;
+    assert_eq!(waits_for(&db, &next).await, None);
+
+    // The runner is there again, and reports.
+    set(-8 * 60, -10 * 60).await;
+    let failed = serde_json::json!({"status": "failed", "exit_code": -1});
+    let answer = canceled.report(&base, "finish", attempt, failed).await;
+    assert_eq!(answer, StatusCode::CONFLICT);
+    assert_eq!(
+        handed_out(idle.poll(&base, "none").await),
+        Some(next.job_id)
+    );
 }
 
 /// `strategy.fail-fast` cancels the variants that run beside the one that

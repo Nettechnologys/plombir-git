@@ -783,7 +783,8 @@ deploy:
   fifteen seconds and reports when the job has stopped; a job in Docker has when
   its container is gone. If no report comes, the group is free five minutes after
   the cancellation: the runner was killed, is older than this check, or cannot
-  remove the container, and the job may still be at work then.
+  remove the container, and the job may still be at work then. Time in which the
+  server was stopped or could not reach its database does not count.
 - The embedded runner also waits until what a canceled pipeline of the group
   started has stopped: a job that is canceled while it runs is stopped within
   half a minute, and one whose server was killed may have left a container or a
