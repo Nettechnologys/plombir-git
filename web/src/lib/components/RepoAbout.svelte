@@ -106,13 +106,13 @@
       <h3>{t('repo.about.languages', 'Languages')}</h3>
       <div class="language-bar" aria-hidden="true">
         {#each shown as language (language.name)}
-          <span style:width={`${language.percent}%`} style:background={'other' in language ? '#8b949e' : languageColor(language.name)}></span>
+          <span style:width={`${language.percent}%`} style:background={'other' in language ? 'var(--text-muted)' : languageColor(language.name)}></span>
         {/each}
       </div>
       <ul class="language-list">
         {#each shown as language (language.name)}
           <li>
-            <span class="language-dot" style:background={'other' in language ? '#8b949e' : languageColor(language.name)}></span>
+            <span class="language-dot" style:background={'other' in language ? 'var(--text-muted)' : languageColor(language.name)}></span>
             <span class="language-name">{language.name}</span>
             <span class="muted">{language.percent.toFixed(1)}%</span>
           </li>

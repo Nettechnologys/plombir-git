@@ -54,14 +54,7 @@ fn clear_mfa_challenge_cookie(is_https: bool) -> String {
 }
 
 fn extract_mfa_challenge(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(axum::http::header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .map(str::trim)
-        .find_map(|cookie| cookie.strip_prefix(&format!("{}=", MFA_CHALLENGE_COOKIE)))
-        .filter(|token| !token.is_empty())
+    crate::api::auth::cookie_value(headers, MFA_CHALLENGE_COOKIE)
 }
 
 async fn record_failed_mfa_attempt(
@@ -553,6 +546,20 @@ pub async fn verify_mfa(
     if user.username != challenge.username || !user.is_usable() {
         return Err(AppError::unauthorized("invalid credentials"));
     }
+    // What was proved in the first step may be gone: the password replaced, or
+    // every session ended. A password an administrator chose opens no session
+    // either, exactly as in the first step; a provider's proof does.
+    let by_password = matches!(
+        challenge.auth_provider.as_str(),
+        "password" | "password_reset"
+    );
+    if user.session_version != challenge.session_version
+        || (by_password && user.password_change_required)
+    {
+        return Err(AppError::unauthorized(
+            "authentication changed; sign in again",
+        ));
+    }
     if user
         .locked_until
         .is_some_and(|locked_until| locked_until > chrono::Utc::now())
@@ -960,4 +967,27 @@ pub async fn disable_mfa(
     .await;
 
     Ok(Json(serde_json::json!({"disabled": true})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_mfa_challenge, MFA_CHALLENGE_COOKIE};
+    use axum::http::{header, HeaderMap};
+
+    /// HTTP/2 lets a browser or a proxy send every cookie in a field of its own
+    /// (RFC 9113, 8.2.3), so the challenge may not be in the first.
+    #[test]
+    fn the_challenge_is_found_in_whichever_field_carries_it() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "theme=light".parse().unwrap());
+        assert_eq!(extract_mfa_challenge(&headers), None);
+
+        headers.append(
+            header::COOKIE,
+            format!("lang=en; {MFA_CHALLENGE_COOKIE}=challenge-1")
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(extract_mfa_challenge(&headers), Some("challenge-1"));
+    }
 }

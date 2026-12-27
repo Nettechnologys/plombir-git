@@ -390,6 +390,8 @@ pub async fn create_bot(
     params(("bot" = String, Path, description = "The bot's username")),
     responses(
         (status = 204, description = "Deleted"),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Fresh authentication required", body = serde_json::Value),
         (status = 404, description = "No such bot of the caller's", body = serde_json::Value),
@@ -423,7 +425,7 @@ pub async fn delete_bot(
     let operation = state.clone();
     let deleted = state
         .tracked_ref_operation(async move {
-            rg_core::user::service::delete_user(
+            let deleted = rg_core::user::service::delete_user(
                 &operation.db,
                 &operation.repo_root,
                 operation.blob_storage.as_ref(),
@@ -431,11 +433,21 @@ pub async fn delete_bot(
                 bot.id,
                 &audit,
             )
-            .await
+            .await;
+            // Its repositories go with it. And one whose deletion broke off
+            // half way is closed all the same.
+            operation.notification_hub.sessions_changed(bot.id);
+            operation.notification_hub.access_changed();
+            deleted?;
+            // With the deletion and not after the answer: a browser that hung
+            // up must not leave an agent at work.
+            anyhow::Ok(
+                rg_core::left_access::end_runs(&operation.db_pools(), &[bot.id], user_id).await,
+            )
         })
         .await;
     match deleted {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(runs) => super::agent_runs::withdrawn_answer(runs, serde_json::Value::Null),
         Err(error) => AppError::from(error).into_response(),
     }
 }
@@ -500,7 +512,7 @@ pub async fn list_bot_tokens(
                 id: token.id,
                 name: token.name,
                 scopes: token.scopes,
-                expires_at: token.expires_at,
+                expires_at: token.expires_at.map(Into::into),
                 last_used_at: token.last_used_at,
                 created_at: token.created_at,
                 narrowing,

@@ -382,6 +382,7 @@
     "unread_only": "仅未读",
     "mark_all_read": "全部标为已读",
     "mark_read": "标为已读",
+    "mark_failed": "无法标为已读：{reason}",
     "empty": "暂无通知",
     "hint": "实时更新已启用——新通知将即时显示。",
     "reason": {
@@ -976,6 +977,7 @@
       "file_too_large": "文件过大，无法在此显示。请在本地克隆中查看。",
       "diff_too_large": "未显示：前面文件的更改已占满页面。请在本地克隆中查看此文件。",
       "files_left_out": "仅显示前 {shown} 个更改的文件，共 {count} 个。其余文件请在本地克隆中查看。",
+      "attributes_ignored": ".gitattributes 文件过大，服务器未读取，因此行数统计也包含标记为二进制的文件。",
       "patches_left_out": "部分更改过大，无法在此显示。"
     },
     "empty": "暂无 {state} 拉取请求。",
@@ -1162,7 +1164,12 @@
     "revision_history": "版本历史",
     "loading_revisions": "加载中…",
     "no_revisions_hint": "暂无版本。每次编辑都会保存一个版本。",
-    "restore_version": "恢复此版本"
+    "restore_version": "恢复此版本",
+    "conflict": "您编辑期间，其他人修改了此页面。内容尚未保存，您的文本仍在下方。请从新版本中合并所需内容，然后保存。",
+    "conflict_theirs": "新版本",
+    "save_over": "覆盖新版本并保存",
+    "untitled": "（无标题）",
+    "unreachable": "此标题已不再允许使用，其地址可能无法打开"
   },
   "pipeline": {
     "status": {
@@ -1186,7 +1193,19 @@
     "run_ref_placeholder": "分支、标签或完整引用",
     "play_manual": "▶ 运行",
     "approve_environment": "批准部署",
-    "approval_recorded": "已记录审批",
+    "job_waits": {
+      "stage": "正在等待阶段“{name}”完成",
+      "jobs": "正在等待同一阶段的其他作业：{name}",
+      "approval": "正在等待同一阶段的审批：{name}",
+      "pipeline": "正在等待流水线 #{name} 完成",
+      "turn": "正在等待轮到它",
+      "sign_in": "请登录后再处理",
+      "no_write_access": "只有对仓库有写权限的人才能运行它",
+      "not_an_approver": "您不在可以批准此环境的人员之列",
+      "already_approved": "您已批准。还需要更多审批",
+      "held_code": "还没有具有写权限的人批准为这段代码运行 CI。请在它的拉取请求中批准",
+      "no_environment": "它的环境已被删除或不再受保护，因此无法批准"
+    },
     "condition": "运行条件",
     "condition_skipped": "因条件不满足而跳过",
     "waits_for": "正在等待流水线 #{id}，它占用同一并发组",
@@ -2348,6 +2367,7 @@
       "provider_description": "你的账号通过 {provider} 登录。请在那里重新登录以继续，完成后会回到本页面。",
       "sign_in_again": "通过 {provider} 重新登录",
       "use_passkey": "改用通行密钥",
+      "no_provider": "目前没有可用的已关联登录服务。请使用通行密钥确认，或联系管理员。",
       "password": "密码",
       "directory_password": "目录密码",
       "code": "验证器代码",

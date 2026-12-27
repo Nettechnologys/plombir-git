@@ -18,7 +18,7 @@
 
 use sea_orm_migration::prelude::*;
 
-use super::resumable::{add_column_if_absent, create_index_if_absent};
+use super::resumable::{add_column_if_absent, create_index_if_absent, has_this_index};
 
 const INDEX: &str = "idx_pipeline_jobs_repo_status";
 
@@ -28,6 +28,13 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let queue = Index::create()
+            .col(PipelineJobs::RepoId)
+            .col(PipelineJobs::Status)
+            .col(PipelineJobs::Id)
+            .to_owned();
+        // Asked first: MySQL would keep the column of a migration refused later.
+        has_this_index(manager, "pipeline_jobs", INDEX, &queue).await?;
         add_column_if_absent(
             manager,
             PipelineJobs::Table,
@@ -45,17 +52,7 @@ impl MigrationTrait for Migration {
                    ('pending', 'assigned', 'running', 'manual', 'waiting_approval')",
             )
             .await?;
-        create_index_if_absent(
-            manager,
-            PipelineJobs::Table,
-            INDEX,
-            Index::create()
-                .col(PipelineJobs::RepoId)
-                .col(PipelineJobs::Status)
-                .col(PipelineJobs::Id)
-                .to_owned(),
-        )
-        .await
+        create_index_if_absent(manager, PipelineJobs::Table, INDEX, queue).await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {

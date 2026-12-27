@@ -13,20 +13,23 @@
 //! [`sync_due_mirrors`]: crate::mirror::service::sync_due_mirrors
 //!
 //! The shape follows [`crate::audit::archiver`] and [`crate::backup`]: one
-//! long-lived loop, one pass per poll interval, and an exit at the next idle
-//! point when `shutdown_rx` flips rather than an abort mid-run. The one
-//! difference is where the work itself runs — each pass is spawned through
-//! [`crate::task_tracker::delivery_tracker`] and awaited, so a
-//! `git clone --mirror` that a `SIGTERM` catches in flight is drained within
-//! the shutdown grace window instead of
-//! being severed when the runtime is torn down.
+//! long-lived loop, one pass per poll interval, and an exit when `shutdown_rx`
+//! flips rather than an abort mid-run. The one difference is where the work
+//! itself runs — each pass is spawned through
+//! [`crate::task_tracker::delivery_tracker`], which the shutdown waits for. The
+//! `git clone --mirror` that a `SIGTERM` catches in flight could take hours yet,
+//! so it is stopped, and the pass has the shutdown grace window to clean up after
+//! it and give its lease back. The mirror stays due, and the next start goes on
+//! with it.
 
+use super::passes::Passes;
 use crate::task_tracker::{delivery_tracker, wait_optional_shutdown};
 use sea_orm::DatabaseConnection;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 
 /// Seconds between two passes over the due-mirror list.
 ///
@@ -43,7 +46,8 @@ pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 60;
 /// A pass is sequential and each mirror means a `git` subprocess against a
 /// third-party remote, so the bound is what stops an instance with a hundred
 /// due mirrors from turning one tick into an hour of back-to-back fetches. The
-/// leftovers are still due on the next pass.
+/// leftovers are still due on the next pass, which does not wait for this one:
+/// up to four are under way at once.
 pub const DEFAULT_BATCH_SIZE: u64 = 10;
 
 /// Tuning for [`spawn_mirror_sync_with_shutdown`].
@@ -119,31 +123,37 @@ pub fn spawn_mirror_sync_with_shutdown(
         // still opening its listeners should not simultaneously be cloning ten
         // third-party remotes. Same reasoning as `backup::STARTUP_GRACE`.
         let mut interval = time::interval_at(time::Instant::now() + period, period);
-        // A pass can outlast its own period — each mirror is a `git` subprocess
-        // bounded only by the git gateway's timeout. Skip the ticks that piled
-        // up meanwhile instead of immediately running the same sweep again.
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut passes = Passes::new();
+        let stop = CancellationToken::new();
 
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
+                ended = passes.ended() => {
+                    report(ended);
+                    continue;
+                }
                 _ = wait_optional_shutdown(&mut shutdown_rx) => {
                     tracing::info!("mirror sync scheduler received shutdown, stopping");
+                    stop.cancel();
                     break;
                 }
             }
 
-            // Through the tracker, and awaited: awaiting keeps passes from
-            // overlapping (two `git remote update`s in the same mirror
-            // directory is a corrupt working copy), while the tracker is what
-            // gives an in-flight fetch the shutdown grace window to finish in
-            // instead of dying with the runtime.
-            let pass = delivery_tracker().spawn({
+            if passes.are_enough() {
+                continue;
+            }
+
+            // Passes may overlap: the lease of a mirror keeps two of them from
+            // fetching into the same clone, which would corrupt it. The shutdown
+            // waits for what is on the tracker.
+            passes.add(delivery_tracker().spawn({
                 let db = db.clone();
                 let repo_root = repo_root.clone();
                 let encryption_key = encryption_key.clone();
                 let hooks = hooks.clone();
-                async move {
+                crate::blocking::stopped_by(stop.clone(), async move {
                     crate::mirror::service::sync_due_mirrors(
                         &db,
                         &repo_root,
@@ -154,26 +164,28 @@ pub fn spawn_mirror_sync_with_shutdown(
                         hooks.as_ref(),
                     )
                     .await
-                }
-            });
-
-            match pass.await {
-                Ok(Ok(0)) => {}
-                Ok(Ok(count)) => tracing::info!(count, "scheduled mirror sync refreshed mirrors"),
-                // Per-mirror failures never get here — `sync_due_mirrors`
-                // records those on the row and carries on. This is the listing
-                // query itself failing, which means *no* mirror is being
-                // refreshed, so say that rather than logging a bare error.
-                Ok(Err(error)) => tracing::warn!(
-                    "scheduled mirror sync could not list due mirrors, no mirror is being \
-                     refreshed: {error:#}"
-                ),
-                Err(join_error) => {
-                    tracing::error!(%join_error, "scheduled mirror sync pass did not complete")
-                }
-            }
+                })
+            }));
         }
     }))
+}
+
+fn report(pass: Result<anyhow::Result<usize>, tokio::task::JoinError>) {
+    match pass {
+        Ok(Ok(0)) => {}
+        Ok(Ok(count)) => tracing::info!(count, "scheduled mirror sync refreshed mirrors"),
+        // Per-mirror failures never get here — `sync_due_mirrors` records those
+        // on the row and carries on. This is the listing query itself failing,
+        // which means *no* mirror is being refreshed, so say that rather than
+        // logging a bare error.
+        Ok(Err(error)) => tracing::warn!(
+            "scheduled mirror sync could not list due mirrors, no mirror is being refreshed: \
+             {error:#}"
+        ),
+        Err(join_error) => {
+            tracing::error!(%join_error, "scheduled mirror sync pass did not complete")
+        }
+    }
 }
 
 #[cfg(test)]

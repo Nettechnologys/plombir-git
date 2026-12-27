@@ -7,6 +7,7 @@ use sea_orm::*;
 use crate::entities::protected_branch::{
     self, ActiveModel, Entity as PbEntity, Model as ProtectedBranch,
 };
+use crate::entities::repository;
 use crate::exact;
 use crate::user_grants::{self, Target};
 
@@ -70,6 +71,31 @@ pub async fn list_by_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<P
         .all(db)
         .await
         .context("db: list protected branches by repo")
+}
+
+/// The rules of live repositories that ask for approvals or status checks and not
+/// for a pull request, each with its repository, in the order of both.
+pub async fn list_without_pull_request(
+    db: &DatabaseConnection,
+) -> Result<Vec<(ProtectedBranch, repository::Model)>> {
+    let rules = PbEntity::find()
+        .find_also_related(repository::Entity)
+        .filter(protected_branch::Column::RequirePr.eq(false))
+        .filter(
+            Condition::any()
+                .add(protected_branch::Column::RequireApproval.eq(true))
+                .add(protected_branch::Column::RequireStatusCheck.eq(true)),
+        )
+        .filter(repository::Column::DeletedAt.is_null())
+        .order_by_asc(protected_branch::Column::RepoId)
+        .order_by_asc(protected_branch::Column::BranchName)
+        .all(db)
+        .await
+        .context("db: list protected branches without a pull request")?;
+    Ok(rules
+        .into_iter()
+        .filter_map(|(rule, repo)| Some((rule, repo?)))
+        .collect())
 }
 
 /// List branch rules with normalized allow-lists, failing on mirror drift.

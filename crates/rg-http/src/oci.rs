@@ -14,9 +14,10 @@ use axum::{
 use sea_orm::DatabaseConnection;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+use rg_core::auth::issued_to::{IssuedTo, IssuingCredential};
 use rg_core::auth::jwt;
 use rg_core::auth::oci_token::{
-    build_www_authenticate, generate_oci_token, validate_oci_token, ParsedScope,
+    build_www_authenticate, generate_oci_token, validate_oci_token, OciTokenClaims, ParsedScope,
 };
 use rg_core::package_registry::oci::{
     acquire_publication_lease, error_codes, is_client_digest_fault, media_types, publish_blob,
@@ -41,10 +42,15 @@ const OCI_UPLOAD_STORAGE_HINT: &str =
     "chunked OCI uploads are staged in `_oci_uploads/` under the `[server].repo_root` \
      directory; that directory must be writable by the user running plombir-git";
 
-/// The `sub` an OCI token minted without credentials carries. It is a literal,
-/// not a username: no account may hold it, and `token_subject` reads it as
-/// "there is nobody behind this token", not as "look this account up".
+/// The `sub` an OCI token minted without credentials carries. An account may
+/// have the same name, so it means "there is nobody behind this token" only
+/// where the token does not say what it was issued for: see [`names_nobody`].
 const ANONYMOUS_SUBJECT: &str = "anonymous";
+
+/// Whether this token was issued to a caller who showed no credential.
+fn names_nobody(claims: &OciTokenClaims) -> bool {
+    claims.issued_to.is_none() && claims.sub == ANONYMOUS_SUBJECT
+}
 
 /// The `service` every challenge advertises and every token is minted for. It
 /// is one value in three places (the version check, the refusal challenge, the
@@ -450,45 +456,74 @@ fn granted(decision: Result<(), AppError>) -> Result<bool, AppError> {
 /// Who an OCI scoped token was minted for, as far as the *present* is
 /// concerned.
 ///
-/// A scoped token names its subject by username, which is not something the
-/// repository gate takes and not something the revocation middleware can read
-/// (`api::auth::session_standing_middleware` parses `sub` as a user id, so an
-/// OCI token is invisible to it). Resolving the name back to a live account is
-/// therefore this file's job, and it is the same question
-/// `api::lfs::signer_still_stands` asks of a signed URL's actor.
+/// The revocation middleware does not read a scoped token
+/// (`api::auth::session_standing_middleware` parses `sub` as a user id, and
+/// here it is a username), so whether its account and the credential it was
+/// issued for still stand is this file's question.
 enum TokenSubject {
     /// The token names no account at all — issued to `anonymous`, so the gate
     /// answers it as it answers a caller with no credentials.
     Anonymous,
     /// A live account the gate can be asked about.
     User(i64),
-    /// The named account is gone or deactivated. The token keeps its signature
-    /// and its scope; it no longer has anybody behind it.
+    /// The account is gone or deactivated, or the credential the token was
+    /// issued for was revoked. The token keeps its signature and its scope; it
+    /// no longer has anybody behind it.
     Gone,
 }
 
-/// Resolve a scoped token's `sub` into the actor the repository gate takes.
+/// Resolve a scoped token into the actor the repository gate takes.
+///
+/// A token says what it was issued for, and [`crate::issued_to`] asks whether
+/// that still stands. One that does not say was issued before the server
+/// recorded it: it lives on for the rest of its five minutes, and only its
+/// account is asked about.
 ///
 /// Fails closed on a denial ([`TokenSubject::Gone`]) and keeps a *failed*
 /// lookup an error, so a database outage stays a 503 instead of collapsing into
 /// the 401 that sends docker straight back for another token.
 async fn token_subject(
     db: &sea_orm::DatabaseConnection,
-    sub: &str,
+    agents_enabled: bool,
+    claims: &OciTokenClaims,
 ) -> Result<TokenSubject, AppError> {
-    if sub == ANONYMOUS_SUBJECT {
+    if names_nobody(claims) {
         return Ok(TokenSubject::Anonymous);
     }
+    if let Some(issued_to) = claims.issued_to {
+        return Ok(
+            if crate::issued_to::still_stands(db, agents_enabled, issued_to).await? {
+                TokenSubject::User(issued_to.user_id)
+            } else {
+                TokenSubject::Gone
+            },
+        );
+    }
+    let sub = claims.sub.as_str();
     // One fresh read of the owner is the whole finalization: the token names
     // its subject by username, so this read both resolves the account and
     // decides whether it still stands. Retirement, deletion or a rename since
     // the token was minted all leave no usable row under that name.
-    match rg_db::ops::user_ops::find_by_username(db, sub).await {
-        Ok(Some(user)) if user.is_usable() => Ok(TokenSubject::User(user.id)),
-        Ok(_) => {
+    // A bot's row says nothing of the person it answers to, so that one is
+    // asked about as well.
+    let standing = async {
+        let account = rg_db::ops::user_ops::find_by_username(db, sub)
+            .await?
+            .filter(|user| user.is_usable());
+        anyhow::Ok(match account {
+            Some(user) if rg_db::ops::user_ops::bot_owner_is_usable(db, &user).await? => {
+                Some(user.id)
+            }
+            _ => None,
+        })
+    };
+    match standing.await {
+        Ok(Some(user_id)) => Ok(TokenSubject::User(user_id)),
+        Ok(None) => {
             tracing::warn!(
                 subject = sub,
-                "rejecting an OCI scoped token: the account behind it is disabled, renamed or gone"
+                "rejecting an OCI scoped token: the account behind it, or the owner of that bot, \
+                 is disabled, renamed or gone"
             );
             Ok(TokenSubject::Gone)
         }
@@ -510,10 +545,10 @@ async fn token_subject(
 /// The registry decides *who* is calling — a Plombir Git user JWT, an OCI scoped
 /// bearer token, or nobody — and the shared repository gate in
 /// `api::repo_access` decides what that caller may do. That holds for the
-/// scoped token too: it names its caller by username rather than by id, so
-/// resolving it costs a lookup ([`token_subject`]), but the permission decision
-/// is still the gate's and is still taken now rather than read off a capability
-/// minted up to five minutes ago.
+/// scoped token too: whether what it was issued for still stands costs a lookup
+/// ([`token_subject`]), and the permission decision is still the gate's and is
+/// still taken now rather than read off a capability minted up to five minutes
+/// ago.
 async fn check_access(
     state: &AppState,
     headers: &HeaderMap,
@@ -544,14 +579,23 @@ async fn check_access(
     // An OCI scoped token. Its scope is a *capability*: `get_token` ran this
     // same gate to mint it, and the scope string is that answer, frozen. What
     // it does not carry is the answer's shelf life — drop the collaborator or
-    // deactivate the account and the token keeps saying `pull,push` for the
+    // revoke the credential and the token keeps saying `pull,push` for the
     // rest of its 300 seconds, which is time enough to push a tag into a
     // private registry. So the scope only decides whether this token is *about*
     // this repository and this action; whether that is still allowed is asked
     // again, of the gate, against the account the token names.
+    //
+    // A token with nobody behind it any more is refused before its scope is
+    // read, a public repository included: git and LFS refuse a credential that
+    // ended rather than serve its holder as nobody, and so does the registry.
     if let Some(claims) =
         bearer_token(headers).and_then(|token| validate_oci_token(token, &state.jwt_secret))
     {
+        let actor = match token_subject(&state.db, state.agents_enabled, &claims).await? {
+            TokenSubject::Anonymous => None,
+            TokenSubject::User(uid) => Some(uid),
+            TokenSubject::Gone => return Ok((false, None)),
+        };
         let scoped_for_this = claims
             .scope
             .iter()
@@ -563,18 +607,6 @@ async fn check_access(
             });
 
         if scoped_for_this {
-            let actor = match token_subject(&state.db, &claims.sub).await? {
-                TokenSubject::Anonymous => None,
-                TokenSubject::User(uid) => Some(uid),
-                // Nobody behind the token: it grants nothing of its own. The
-                // request carries on as an unauthenticated one, so a public
-                // repository still answers a pull — the token cannot leave its
-                // holder worse off than presenting no credentials at all.
-                TokenSubject::Gone => {
-                    return anonymous_pull(state, &repo_model, required_action).await
-                }
-            };
-
             let allowed = match required_action {
                 "pull" => granted(repo_access::check_read_for(state, &repo_model, actor).await)?,
                 "push" => granted(repo_access::check_write_for(state, &repo_model, actor).await)?,
@@ -662,7 +694,7 @@ async fn registry_caller(
     if !about_this_name {
         return None;
     }
-    match token_subject(&state.db, &claims.sub).await {
+    match token_subject(&state.db, state.agents_enabled, &claims).await {
         Ok(TokenSubject::User(uid)) => Some(uid),
         _ => None,
     }
@@ -786,7 +818,7 @@ fn authenticated_caller(state: &AppState, headers: &HeaderMap) -> bool {
     }
     bearer_token(headers)
         .and_then(|token| validate_oci_token(token, &state.jwt_secret))
-        .is_some_and(|claims| claims.sub != ANONYMOUS_SUBJECT)
+        .is_some_and(|claims| !names_nobody(&claims))
 }
 
 // ── Token Endpoint ─────────────────────────────────────
@@ -808,10 +840,8 @@ enum BasicIdentity {
     /// The request carries no usable credentials — a missing header or a
     /// malformed Basic value. This is the public-pull path.
     Anonymous,
-    Authenticated {
-        username: String,
-        user_id: i64,
-    },
+    /// The account, and which of its credentials was shown.
+    Authenticated(Box<rg_db::entities::user::Model>, IssuingCredential),
     /// The request supplied a syntactically valid credential which was not
     /// accepted. Unknown users, wrong passwords, and PATs without `repo` all
     /// land here and receive the same OCI 401 response, so this state cannot
@@ -854,6 +884,7 @@ enum BasicIdentity {
 async fn authenticate_basic(
     db: &DatabaseConnection,
     db_write: &DatabaseConnection,
+    agents_enabled: bool,
     headers: &HeaderMap,
     passwords: Option<&PasswordBudget>,
 ) -> anyhow::Result<BasicIdentity> {
@@ -892,9 +923,10 @@ async fn authenticate_basic(
         if candidate.is_empty() {
             continue;
         }
-        let Some((token, owner)) = crate::pat_auth::resolve_pat(db, db_write, candidate)
-            .await
-            .with_context(|| format!("registry basic auth: resolving a token for '{user}'"))?
+        let Some((token, owner)) =
+            crate::pat_auth::resolve_pat(db, db_write, agents_enabled, candidate)
+                .await
+                .with_context(|| format!("registry basic auth: resolving a token for '{user}'"))?
         else {
             continue;
         };
@@ -924,10 +956,8 @@ async fn authenticate_basic(
             .await;
             return Ok(BasicIdentity::Rejected);
         }
-        return Ok(BasicIdentity::Authenticated {
-            username: owner.username,
-            user_id: owner.id,
-        });
+        let shown = IssuingCredential::Token { id: token.id };
+        return Ok(BasicIdentity::Authenticated(Box::new(owner), shown));
     }
 
     if let Some(Err(wait)) = passwords.map(PasswordBudget::spend) {
@@ -976,10 +1006,11 @@ async fn authenticate_basic(
 
     match attempt {
         rg_core::auth::lockout::PasswordAttempt::Accepted(account) => {
-            Ok(BasicIdentity::Authenticated {
-                username: account.username,
-                user_id: account.id,
-            })
+            // The generation the password was checked against, read before the
+            // check: one that was changed meanwhile got nothing that lasts.
+            let version = found.map_or(account.session_version, |proved| proved.session_version);
+            let shown = IssuingCredential::Session { version };
+            Ok(BasicIdentity::Authenticated(account, shown))
         }
         rg_core::auth::lockout::PasswordAttempt::SecondFactorRequired => {
             Ok(BasicIdentity::SecondFactorRequired)
@@ -1126,16 +1157,31 @@ pub async fn get_token(
         );
     };
 
-    let (username, authenticated_user_id) = match authenticate_basic(
+    let (username, issued_to) = match authenticate_basic(
         &state.db,
         &state.db_write,
+        state.agents_enabled,
         &headers,
         passwords.as_ref().map(|Extension(budget)| budget),
     )
     .await
     {
         Ok(BasicIdentity::Anonymous) => (ANONYMOUS_SUBJECT.to_string(), None),
-        Ok(BasicIdentity::Authenticated { username, user_id }) => (username, Some(user_id)),
+        Ok(BasicIdentity::Authenticated(account, credential)) => {
+            if let Err(wait) = crate::pat_auth::spend_agent_request(&state, &account) {
+                let refusal = oci_err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    error_codes::TOO_MANY_REQUESTS,
+                    crate::pat_auth::AGENT_BUDGET_SPENT,
+                );
+                return crate::rate_limit::blocked(refusal, wait);
+            }
+            let issued_to = IssuedTo {
+                user_id: account.id,
+                credential,
+            };
+            (account.username, Some(issued_to))
+        }
         Ok(BasicIdentity::Rejected) => {
             return oci_err(
                 StatusCode::UNAUTHORIZED,
@@ -1184,28 +1230,26 @@ pub async fn get_token(
     // silently narrowed scope, and the client would spend the next pull being
     // told 401 — the one answer that makes it come straight back here. Report
     // the outage instead so docker/podman can back off and retry.
-    let granted_scope = match resolve_granted_scopes(&state, &scopes, authenticated_user_id).await {
+    let user_id = issued_to.map(|issued_to| issued_to.user_id);
+    let granted_scope = match resolve_granted_scopes(&state, &scopes, user_id).await {
         Ok(scopes) => scopes.join(" "),
         Err(e) => return oci_err(e.status(), "UNKNOWN", &e.to_string()),
     };
 
     // Generate token (TTL: 300s for normal, 60s for anonymous)
-    let ttl = if username == ANONYMOUS_SUBJECT {
-        60
-    } else {
-        300
-    };
-    let token = match generate_oci_token(&username, &granted_scope, &state.jwt_secret, ttl) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::error!("Failed to generate OCI token: {}", e);
-            return oci_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                "token generation failed",
-            );
-        }
-    };
+    let ttl = if issued_to.is_none() { 60 } else { 300 };
+    let token =
+        match generate_oci_token(&username, issued_to, &granted_scope, &state.jwt_secret, ttl) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!("Failed to generate OCI token: {}", e);
+                return oci_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "UNKNOWN",
+                    "token generation failed",
+                );
+            }
+        };
 
     // Return token response (OCI Distribution Spec format)
     Json(serde_json::json!({
@@ -1388,7 +1432,7 @@ pub(crate) enum ManifestRetireError {
     /// this request cannot prove the metadata is quiescent.
     LeaseRecovered,
     /// The deletion itself failed.
-    Store(sea_orm::DbErr),
+    Store(anyhow::Error),
 }
 
 /// The one manifest retirement both doors use: the Docker `/v2` endpoint and
@@ -1397,7 +1441,8 @@ pub(crate) enum ManifestRetireError {
 /// Lease, deletion and the `oci.manifest.delete` audit row live here so the
 /// two handlers differ only in their error envelopes. They used to carry their
 /// own copies, and the copy behind the browser button never wrote the audit
-/// row (card_e1e06a8e8dc3).
+/// row (card_e1e06a8e8dc3). The row is written with the deletion or not at all,
+/// and so is the deletion (card_0bdc0ab0f757).
 pub(crate) async fn retire_manifest(
     state: &AppState,
     oci_repo_id: i64,
@@ -1407,6 +1452,25 @@ pub(crate) async fn retire_manifest(
     actor_id: Option<i64>,
     headers: &HeaderMap,
 ) -> Result<rg_db::ops::oci_ops::ManifestDeleteOutcome, ManifestRetireError> {
+    let actor = match actor_id {
+        Some(actor_id) => rg_core::audit::AuditActor::resolve(&state.db, actor_id)
+            .await
+            .map_err(ManifestRetireError::Store)?,
+        None => rg_core::audit::AuditActor::none(),
+    };
+    let audit = rg_core::audit::AuditEvent::new(
+        &actor,
+        "oci.manifest.delete",
+        Some("oci_manifest"),
+        None,
+        Some(&match reference {
+            Reference::Tag(tag) => format!("{owner}/{repo}:{tag}"),
+            Reference::Digest(digest) => format!("{owner}/{repo}@{digest}"),
+        }),
+        Some(headers),
+        Some(serde_json::json!({"reference": reference.as_str()})),
+    )
+    .entry();
     let metadata_key = format!("oci/metadata/{oci_repo_id}");
     let lease = acquire_publication_lease(&state.db, &metadata_key)
         .await
@@ -1416,44 +1480,29 @@ pub(crate) async fn retire_manifest(
         return Err(ManifestRetireError::LeaseRecovered);
     }
     let result = match reference {
-        Reference::Tag(tag) => rg_db::ops::oci_ops::delete_tag(&state.db, oci_repo_id, tag)
-            .await
-            .map(|deleted| {
-                if deleted {
-                    rg_db::ops::oci_ops::ManifestDeleteOutcome::Deleted
-                } else {
-                    rg_db::ops::oci_ops::ManifestDeleteOutcome::Missing
-                }
-            }),
+        Reference::Tag(tag) => {
+            rg_db::ops::oci_ops::delete_tag(&state.db, oci_repo_id, tag, Some(&audit))
+                .await
+                .map(|deleted| {
+                    if deleted {
+                        rg_db::ops::oci_ops::ManifestDeleteOutcome::Deleted
+                    } else {
+                        rg_db::ops::oci_ops::ManifestDeleteOutcome::Missing
+                    }
+                })
+        }
         Reference::Digest(digest) => {
-            rg_db::ops::oci_ops::delete_manifest_by_digest(&state.db, oci_repo_id, digest).await
+            rg_db::ops::oci_ops::delete_manifest_by_digest(
+                &state.db,
+                oci_repo_id,
+                digest,
+                Some(&audit),
+            )
+            .await
         }
     };
     release_publication_lease(&state.db, &lease).await;
-    let outcome = result.map_err(ManifestRetireError::Store)?;
-    if outcome == rg_db::ops::oci_ops::ManifestDeleteOutcome::Deleted {
-        let actor = match actor_id {
-            Some(actor_id) => {
-                rg_core::audit::AuditActor::resolve_after_the_fact(&state.db, actor_id).await
-            }
-            None => rg_core::audit::AuditActor::none(),
-        };
-        rg_core::audit::record(
-            &state.db,
-            &actor,
-            "oci.manifest.delete",
-            Some("oci_manifest"),
-            None,
-            Some(&match reference {
-                Reference::Tag(tag) => format!("{owner}/{repo}:{tag}"),
-                Reference::Digest(digest) => format!("{owner}/{repo}@{digest}"),
-            }),
-            Some(headers),
-            Some(serde_json::json!({"reference": reference.as_str()})),
-        )
-        .await;
-    }
-    Ok(outcome)
+    result.map_err(ManifestRetireError::Store)
 }
 
 async fn get_manifest_impl(
@@ -1741,7 +1790,7 @@ pub async fn put_manifest(
         let metadata_key = format!("oci/metadata/{}", oci_repo.id);
         let metadata_lease = match acquire_publication_lease(&state.db, &metadata_key).await {
             Ok(lease) => lease,
-            Err(e) => return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}")),
+            Err(e) => return oci_failure(&e),
         };
         if !metadata_lease.exclusive() {
             release_publication_lease(&state.db, &metadata_lease).await;
@@ -1762,7 +1811,7 @@ pub async fn put_manifest(
             Ok(lease) => lease,
             Err(e) => {
                 release_publication_lease(&state.db, &metadata_lease).await;
-                return oci_err(oci_status_for(&e), "UNKNOWN", &format!("{e:#}"));
+                return oci_failure(&e);
             }
         };
         let response = lease
@@ -3868,7 +3917,19 @@ fn oci_not_kept(error: &anyhow::Error) -> Response {
     if is_gone(error) {
         return oci_not_found(error_codes::NAME_UNKNOWN, "repository not found");
     }
-    oci_err(oci_status_for(error), "UNKNOWN", &format!("{error:#}"))
+    oci_failure(error)
+}
+
+/// The answer to a request that failed on our side, with the time to come back
+/// at when somebody else only has to finish first.
+fn oci_failure(error: &anyhow::Error) -> Response {
+    let mut refusal = oci_err(oci_status_for(error), "UNKNOWN", &format!("{error:#}"));
+    if error.is::<rg_core::operation_lock::RepositoryInUse>() || error.is::<OciPublicationBusy>() {
+        refusal
+            .headers_mut()
+            .insert(header::RETRY_AFTER, crate::error::TRY_AGAIN_AFTER_SECS);
+    }
+    refusal
 }
 
 /// The [`StorageNamespace`] of `owner/repo` when a repository answers there,
@@ -4222,6 +4283,35 @@ mod manifest_body_rejection_tests {
 }
 
 #[cfg(test)]
+mod repository_in_use_tests {
+    use super::*;
+
+    /// The API says when to come back, and so does the registry.
+    #[test]
+    fn a_push_into_a_repository_in_use_is_told_when_to_come_back() {
+        let in_use = anyhow::Error::new(rg_core::operation_lock::RepositoryInUse)
+            .context("keep the repository in place");
+        let refused = oci_not_kept(&in_use);
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
+
+        // Somebody else is publishing the same content.
+        let busy = anyhow::Error::new(OciPublicationBusy {
+            key: "blob".to_string(),
+            waited_seconds: 30,
+        })
+        .context("publish the blob");
+        let refused = oci_not_kept(&busy);
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
+
+        let broken = oci_not_kept(&anyhow::anyhow!("the disk is gone"));
+        assert_eq!(broken.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!broken.headers().contains_key(header::RETRY_AFTER));
+    }
+}
+
+#[cfg(test)]
 mod password_shed_status_tests {
     use super::*;
 
@@ -4273,6 +4363,27 @@ mod token_subject_tests {
         (db, owner)
     }
 
+    /// A token for `owner`'s password, or — with `recorded` off — one from
+    /// before the server recorded what a token was issued for.
+    fn token_of(owner: &rg_db::entities::user::Model, recorded: bool) -> OciTokenClaims {
+        OciTokenClaims {
+            iss: String::new(),
+            sub: owner.username.clone(),
+            aud: String::new(),
+            exp: 0,
+            iat: 0,
+            nbf: None,
+            jti: None,
+            scope: None,
+            issued_to: recorded.then_some(IssuedTo {
+                user_id: owner.id,
+                credential: IssuingCredential::Session {
+                    version: owner.session_version,
+                },
+            }),
+        }
+    }
+
     /// The fault: a column the owner read selects. Nothing on this path reads
     /// `users` before the finalizer, so the failure lands there and only there.
     async fn break_owner_reads(db: &sea_orm::DatabaseConnection) {
@@ -4297,26 +4408,31 @@ mod token_subject_tests {
     /// request and not an invalid scoped token.
     #[tokio::test]
     async fn a_failed_owner_read_is_503_not_anonymous() {
-        let (db, owner) = owner_db().await;
-        assert!(matches!(
-            token_subject(&db, &owner.username).await,
-            Ok(TokenSubject::User(id)) if id == owner.id
-        ));
+        for recorded in [true, false] {
+            let (db, owner) = owner_db().await;
+            let token = token_of(&owner, recorded);
+            assert!(matches!(
+                token_subject(&db, true, &token).await,
+                Ok(TokenSubject::User(id)) if id == owner.id
+            ));
 
-        break_owner_reads(&db).await;
-        match token_subject(&db, &owner.username).await {
-            Err(error) => assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE),
-            Ok(_) => panic!("an owner that could not be read was resolved"),
+            break_owner_reads(&db).await;
+            match token_subject(&db, true, &token).await {
+                Err(error) => assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE),
+                Ok(_) => panic!("an owner that could not be read was resolved"),
+            }
         }
     }
 
     #[tokio::test]
     async fn a_retired_owner_is_gone() {
-        let (db, owner) = owner_db().await;
-        retire(&db, owner.id).await;
-        assert!(matches!(
-            token_subject(&db, &owner.username).await,
-            Ok(TokenSubject::Gone)
-        ));
+        for recorded in [true, false] {
+            let (db, owner) = owner_db().await;
+            retire(&db, owner.id).await;
+            assert!(matches!(
+                token_subject(&db, true, &token_of(&owner, recorded)).await,
+                Ok(TokenSubject::Gone)
+            ));
+        }
     }
 }

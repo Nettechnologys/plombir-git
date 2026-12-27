@@ -465,6 +465,19 @@ impl DeletionJournalEntry {
         }
     }
 
+    /// The mirror whose clone is among what this entry moves, by its repository.
+    fn mirror_clone(&self) -> Option<i64> {
+        self.staged.iter().find_map(|representation| {
+            let StagedBytes::Path { live, .. } = representation else {
+                return None;
+            };
+            // A repository may be called `8.mirror`, and have a directory of that
+            // name among its own.
+            crate::mirror::service::repository_of_clone(Path::new(live))
+                .filter(|id| self.repo_id.is_none_or(|repo_id| repo_id == *id))
+        })
+    }
+
     /// The repository this entry deletes, if it deletes one.
     ///
     /// An entry from before the id was recorded still spells it: the directory
@@ -862,7 +875,7 @@ pub(crate) async fn open_release_asset_creation(
             asset_id,
         }],
         Disposition::ReleaseAssetCreation,
-        operation_lock::is_held().then_some(repo_id),
+        operation_lock::is_held(Subject::Repository(repo_id)).then_some(repo_id),
         None,
     )
     .await
@@ -888,7 +901,7 @@ async fn declare(
         staged,
         disposition,
         repo_id,
-        locked: crate::operation_lock::is_held(),
+        locked: repo_id.is_some_and(|id| operation_lock::is_held(Subject::Repository(id))),
         server: crate::lease::this_server()
             .filter(|_| counted)
             .map(|server| server.number),
@@ -1514,10 +1527,10 @@ async fn forget_requests_without_a_claim(
 /// id is the token of its lease too, and the row has no other place to say so.
 const LOCKED_MOVE: &str = "locked-";
 
-/// A fresh id for the move that is about to start.
-pub(crate) fn new_move_id() -> String {
+/// A fresh id for the move of `repo_id` that is about to start.
+pub(crate) fn new_move_id(repo_id: i64) -> String {
     let id = uuid::Uuid::new_v4().simple();
-    if operation_lock::is_held() {
+    if operation_lock::is_held(Subject::Repository(repo_id)) {
         format!("{LOCKED_MOVE}{id}")
     } else {
         id.to_string()
@@ -1624,11 +1637,12 @@ async fn release_settled_lease(
 /// waits for the next start. Where there are no file locks at all, every entry is
 /// without one, and the single server that may run there left them itself.
 pub(crate) async fn settle_before(
+    repo_root: &Path,
     storage: &dyn BlobStorage,
     db: &rg_db::DatabaseConnection,
     repo_id: i64,
 ) -> anyhow::Result<()> {
-    let has_locks = operation_lock::is_held();
+    let has_locks = operation_lock::is_held(Subject::Repository(repo_id));
     let mut is_over = true;
     let mut waits_for_a_start = false;
     for deletion_id in journalled_deletion_ids(storage).await? {
@@ -1663,9 +1677,9 @@ pub(crate) async fn settle_before(
             continue;
         }
         entry.repo_id = Some(repo_id);
-        is_over &= settle_entry(storage, Some(db), &deletion_id, &entry)
+        is_over &= settle_unless_in_use(repo_root, storage, Some(db), &deletion_id, &entry)
             .await
-            .is_over;
+            .is_some_and(|ended| ended.is_over);
     }
     for lease in rg_db::ops::repo_ops::list_transfer_leases(db).await? {
         if lease.repo_id != repo_id || (has_locks && !lease.token.starts_with(LOCKED_MOVE)) {
@@ -1955,10 +1969,8 @@ async fn settle_if_over(
             }
             Err(error) => return unreadable(error),
         }
-        return Some(
-            hold.scope(settle_entry(storage, db, deletion_id, &entry))
-                .await,
-        );
+        let settling = settle_unless_in_use(pass.repo_root, storage, db, deletion_id, &entry);
+        return or_retained(hold.scope(settling).await, report);
     }
     if !(entry.locked && repository.is_some()) {
         let over = match pass.mode {
@@ -1986,7 +1998,10 @@ async fn settle_if_over(
 
     let repo_id = match repository_of(storage, db, deletion_id, &entry).await {
         Ok(Some(repo_id)) => repo_id,
-        Ok(None) => return Some(settle_entry(storage, db, deletion_id, &entry).await),
+        Ok(None) => {
+            let settling = settle_unless_in_use(pass.repo_root, storage, db, deletion_id, &entry);
+            return or_retained(settling.await, report);
+        }
         Err(error) => {
             tracing::warn!(
                 deletion_id,
@@ -2012,10 +2027,16 @@ async fn settle_if_over(
         Err(error) => return unreadable(error),
     };
     entry.repo_id = Some(repo_id);
-    Some(
-        lock.scope(settle_entry(storage, db, deletion_id, &entry))
-            .await,
-    )
+    let settling = settle_unless_in_use(pass.repo_root, storage, db, deletion_id, &entry);
+    or_retained(lock.scope(settling).await, report)
+}
+
+/// Count an entry that was left for the next pass.
+fn or_retained(ended: Option<Ended>, report: &mut RecoveryReport) -> Option<Ended> {
+    if ended.is_none() {
+        report.retained += 1;
+    }
+    ended
 }
 
 /// Whether another server is creating a repository at the path `entry` claimed.
@@ -2098,6 +2119,47 @@ fn addresses(entry: &DeletionJournalEntry) -> anyhow::Result<(&Path, &Path)> {
         anyhow::bail!("a repository move entry does not begin with the Git directory");
     };
     Ok((Path::new(live), Path::new(staged)))
+}
+
+/// [`settle_entry`], under the lock of the mirror's clone that `entry` names, if
+/// it names one. Nothing while somebody is at that clone, and then nothing has
+/// changed: the git of a server that was killed can outlive it.
+///
+/// Where there are no file locks the word of this process has to do, as it does
+/// for the passes of the mirror there.
+async fn settle_unless_in_use(
+    repo_root: &Path,
+    storage: &dyn BlobStorage,
+    db: Option<&rg_db::DatabaseConnection>,
+    deletion_id: &str,
+    entry: &DeletionJournalEntry,
+) -> Option<Ended> {
+    let settling = settle_entry(storage, db, deletion_id, entry);
+    let clone = entry.mirror_clone().map(Subject::MirrorClone);
+    let Some(clone) = clone.filter(|clone| operation_lock::held_on(*clone).is_none()) else {
+        return Some(settling.await);
+    };
+    match operation_lock::take(repo_root, clone).await {
+        Ok(lock) => Some(lock.scope(settling).await),
+        Err(error) if operation_lock::is_busy(&error) => {
+            tracing::info!(
+                deletion_id,
+                what = entry.what,
+                "an interrupted operation waits for the git that is still at the clone of a mirror"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                deletion_id,
+                what = entry.what,
+                error = %format!("{error:#}"),
+                "could not find out whether a git is still at the clone of a mirror; everything an \
+                 interrupted operation left stays as it is"
+            );
+            Some(Ended::FAILED)
+        }
+    }
 }
 
 /// Bring the operation behind `entry` to one of its two ends and forget it.
@@ -3407,6 +3469,44 @@ mod tests {
 
     const AN_HOUR_AND_A_HALF: Duration = Duration::from_secs(90 * 60);
 
+    /// An entry says that its operation holds the lock of its repository, and
+    /// whoever finds that lock free takes the operation for dead. No other lock
+    /// speaks for it, and none that is taken inside it takes it away.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_entry_goes_by_the_lock_of_its_own_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let locks = root.path().join("locks");
+        std::fs::create_dir(&locks).unwrap();
+        let storage = storage(root.path());
+        let declared = async |id: &'static str| {
+            open_repository_deletion(&storage, id, 7, Vec::new())
+                .await
+                .unwrap();
+            let entry = read_entry_if_there(&storage, &journal_key(id).unwrap()).await;
+            entry.unwrap().unwrap().locked
+        };
+        assert!(!declared("none").await);
+
+        let repository = operation_lock::take(&locks, Subject::Repository(7))
+            .await
+            .unwrap();
+        let inside = async {
+            assert!(declared("its-own").await);
+            operation_lock::faults::refuse_once(&locks, libc::ENOLCK);
+            let objects = operation_lock::share(&locks, Subject::Objects(7))
+                .await
+                .unwrap();
+            assert!(objects.scope(declared("one-without-a-file-inside")).await);
+        };
+        repository.scope(inside).await;
+
+        let another = operation_lock::take(&locks, Subject::Repository(8))
+            .await
+            .unwrap();
+        assert!(!another.scope(declared("that-of-another")).await);
+    }
+
     #[tokio::test]
     async fn a_deletion_killed_before_its_commit_gets_its_bytes_back() {
         let root = tempfile::tempdir().unwrap();
@@ -3829,6 +3929,75 @@ mod tests {
             !destination.exists(),
             "a move that was undone must not leave a copy at the destination"
         );
+    }
+
+    /// W14L-R2: the git of a server that was killed can still be at the clone of a
+    /// mirror. Nothing of an entry that names the clone is touched then, and the
+    /// next pass finds it as it was.
+    #[tokio::test]
+    async fn a_clone_that_a_git_is_still_at_is_left_for_the_next_pass() {
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        for (what, repo_id, committed) in [
+            ("mirror clone directory", None, false),
+            ("mirror clone directory", None, true),
+            (REPOSITORY, Some(7), true),
+        ] {
+            let at = format!("{what}, committed: {committed}");
+            let (db, _) = repository_db().await;
+            let root = tempfile::tempdir().unwrap();
+            let storage = storage(root.path());
+            // Of a repository called like the clone of another mirror.
+            let lfs = root.path().join("_lfs/alice/8.mirror");
+            let lfs_staged = root.path().join("_lfs/alice/8.mirror.deleted-abc");
+            let live = root.path().join("7.mirror");
+            let staged = root.path().join("7.mirror.deleted-7-abc");
+            write_file(&staged.join("HEAD"), "ref: refs/heads/main");
+            let mut bytes = vec![StagedBytes::path(&live, &staged).unwrap()];
+            if repo_id.is_some() {
+                write_file(&lfs_staged.join("object"), "bytes");
+                bytes.insert(0, StagedBytes::path(&lfs, &lfs_staged).unwrap());
+            }
+            let entry = DeletionJournalEntry {
+                deletion_id: ID.to_string(),
+                what: what.to_string(),
+                staged_at: Utc::now() - chrono::Duration::hours(2),
+                staged: bytes,
+                disposition: Disposition::Destroy,
+                repo_id,
+                locked: repo_id.is_some(),
+                server: None,
+                row: None,
+            };
+            write_entry(&storage, &entry).await.unwrap();
+            if committed {
+                mark_committed(&storage, ID).await.unwrap();
+            }
+            let git = operation_lock::take(root.path(), Subject::MirrorClone(7))
+                .await
+                .unwrap();
+
+            for bound in [Duration::ZERO, INTERRUPTED_DELETION_AGE] {
+                let report = recover_interrupted_storage_at(&db, root.path(), bound).await;
+                let left_alone = RecoveryReport {
+                    retained: 1,
+                    ..RecoveryReport::default()
+                };
+                assert_eq!(report, left_alone, "{at}");
+                assert!(staged.join("HEAD").exists() && !live.exists(), "{at}");
+                assert_eq!(lfs_staged.exists(), repo_id.is_some(), "{at}");
+                assert_eq!(journalled_deletion_ids(&storage).await.unwrap().len(), 1);
+            }
+
+            drop(git);
+            let report = recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await;
+            assert_eq!(
+                (report.restored, report.destroyed),
+                if committed { (0, 1) } else { (1, 0) },
+                "{at}: {report:?}"
+            );
+            assert_eq!(live.join("HEAD").exists(), !committed, "{at}");
+            assert!(!staged.exists() && !lfs_staged.exists(), "{at}");
+        }
     }
 
     async fn repository_db() -> (rg_db::DatabaseConnection, i64) {
@@ -4506,10 +4675,11 @@ mod tests {
             )
             .await;
             write_file(&archive, "live cache archive");
-            rg_db::ops::ci_retention_ops::upsert_cache_entry(
+            rg_db::ops::ci_retention_ops::replace_cache_entry(
                 &db,
                 repo.id,
                 &key_hash,
+                None,
                 archive.to_string_lossy().as_ref(),
                 18,
                 None,

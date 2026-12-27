@@ -97,9 +97,11 @@ impl Instance {
             "alice",
             "site",
             new_name,
+            Default::default(),
             &self.root,
             &self.storage,
             &self.oci,
+            &crate::audit::AuditEvent::of_a_test(),
         )
         .await
         .map(|_| ())
@@ -368,4 +370,66 @@ async fn an_older_versions_unfinished_move_says_what_has_to_be_done() {
         instance.is_whole_at("moved").await,
         "the older version may still be moving these bytes"
     );
+}
+
+/// Every pass of every mirror asks for the clone. That the file system has no
+/// locks is said at the start, and by what moves or deletes a repository.
+#[tokio::test]
+async fn a_mirror_pass_does_not_say_each_time_that_there_are_no_file_locks() {
+    let root = tempfile::tempdir().unwrap();
+    faults::refuse(root.path(), NO_LOCKS);
+    let (logs, _guard) = crate::test_support::CapturedLogs::capture();
+
+    let clone = operation_lock::take(root.path(), Subject::MirrorClone(5))
+        .await
+        .expect("a pass works without file locks");
+    assert_eq!(logs.rendered(), "");
+    let again = operation_lock::take(root.path(), Subject::MirrorClone(5)).await;
+    assert!(
+        again.is_err(),
+        "within this server it is taken all the same"
+    );
+    drop(clone);
+
+    operation_lock::take(root.path(), Subject::Repository(5))
+        .await
+        .unwrap();
+    assert!(logs.rendered().contains("no file locks"));
+}
+
+/// The next move of a repository settles what a dead deletion of it left aside,
+/// but not the clone of its mirror while a git is at it.
+#[tokio::test]
+async fn a_move_does_not_settle_a_clone_that_a_git_is_still_at() {
+    let instance = Instance::new().await;
+    let live = crate::mirror::service::mirror_clone_path(&instance.root, instance.repo_id);
+    let staged = live.with_extension("mirror.deleted");
+    std::fs::create_dir(&staged).unwrap();
+    let repository = operation_lock::take(&instance.root, Subject::Repository(instance.repo_id))
+        .await
+        .unwrap();
+    repository
+        .scope(deletion_recovery::open_repository_deletion(
+            &instance.storage,
+            "0123456789abcdef0123456789abcdef",
+            instance.repo_id,
+            vec![StagedBytes::path(&live, &staged).unwrap()],
+        ))
+        .await
+        .unwrap();
+    drop(repository);
+    let git = operation_lock::take(&instance.root, Subject::MirrorClone(instance.repo_id))
+        .await
+        .unwrap();
+
+    let refused = instance.rename("moved").await.expect_err("it goes on");
+    assert!(refused.is::<crate::error::Conflict>(), "{refused:#}");
+    assert!(staged.exists() && !live.exists());
+    assert_eq!(instance.journal().await.len(), 1);
+    assert!(instance.is_whole_at("site").await);
+
+    drop(git);
+    instance.rename("moved").await.expect("the clone is free");
+    assert!(live.exists() && !staged.exists());
+    assert_eq!(instance.journal().await, Vec::<String>::new());
 }

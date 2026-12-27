@@ -23,6 +23,7 @@
   import Modal from '#lib/components/Modal.svelte';
   import ImportedAuthorshipSection from '#lib/components/ImportedAuthorshipSection.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -405,15 +406,15 @@
   </header>
 
   {#if ssoErrorText}
-    <div class="error-box" role="alert">{ssoErrorText}</div>
+    <ErrorBanner message={ssoErrorText} />
   {/if}
 
   {#if error && !setup && newBackupCodes.length === 0}
-    <div class="error-box" role="alert">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if success}
-    <div class="success-box">{success}</div>
+    <div class="success-banner" role="status">{success}</div>
   {/if}
 
   <section class="section">
@@ -621,7 +622,7 @@
     <div class="setup-section">
       <h2 id="mfa-setup-title" class="dialog-title">{t('account_security.setup.title')}</h2>
       {#if error}
-        <div class="error-box" role="alert">{error}</div>
+        <ErrorBanner message={error} />
       {/if}
       <div class="setup-grid">
         <div class="qr" aria-label={t('account_security.setup.qr_label')}>{@html setup.qr_svg}</div>
@@ -662,10 +663,10 @@
         </div>
       </div>
       {#if success}
-        <div class="success-box" role="status">{success}</div>
+        <div class="success-banner" role="status">{success}</div>
       {/if}
       {#if error}
-        <div class="error-box" role="alert">{error}</div>
+        <ErrorBanner message={error} />
       {/if}
       <div class="code-grid">
         {#each newBackupCodes as code}
@@ -813,8 +814,8 @@
     min-height: 220px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    background: #fff;
-    color: #111;
+    background: var(--qr-bg);
+    color: var(--qr-text);
   }
 
   .qr :global(svg) {
@@ -881,25 +882,6 @@
     margin-top: 4px;
   }
 
-  .error-box,
-  .success-box {
-    margin-bottom: 16px;
-    padding: 12px 14px;
-    border-radius: var(--radius);
-  }
-
-  .error-box {
-    border: 1px solid var(--red-dim);
-    background: color-mix(in srgb, var(--red-dim) 14%, transparent);
-    color: var(--red);
-  }
-
-  .success-box {
-    border: 1px solid var(--green-dim);
-    background: color-mix(in srgb, var(--green-dim) 14%, transparent);
-    color: var(--green);
-  }
-
   .btn {
     width: fit-content;
     padding: 8px 14px;
@@ -910,9 +892,9 @@
   }
 
   .btn-primary {
-    border-color: var(--green-dim);
-    background: var(--green-dim);
-    color: #fff;
+    border-color: var(--fill-green);
+    background: var(--fill-green);
+    color: var(--on-fill);
   }
 
   .btn-secondary {
@@ -921,9 +903,9 @@
   }
 
   .btn-danger {
-    border-color: var(--red-dim);
-    background: var(--red-dim);
-    color: #fff;
+    border-color: var(--fill-red);
+    background: var(--fill-red);
+    color: var(--on-fill);
   }
 
   .btn:disabled {

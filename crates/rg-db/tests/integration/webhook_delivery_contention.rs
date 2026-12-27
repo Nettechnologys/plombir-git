@@ -229,7 +229,7 @@ async fn a_runner_is_removed_behind_a_writer() {
     )
     .await
     .expect("the runner is removed once the writer commits");
-    assert!(removed);
+    assert!(removed.is_some());
 }
 
 #[tokio::test]
@@ -254,7 +254,7 @@ async fn a_manifest_is_deleted_behind_a_writer() {
     .expect("insert a manifest");
     let outcome = behind_a_writer(
         &fixture.db,
-        oci_ops::delete_manifest_by_digest(&fixture.db, registry.id, &digest),
+        oci_ops::delete_manifest_by_digest(&fixture.db, registry.id, &digest, None),
     )
     .await
     .expect("the manifest is deleted once the writer commits");

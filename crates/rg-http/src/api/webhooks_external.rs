@@ -118,7 +118,6 @@ pub struct ExternalCiResponse {
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Write access to the repository required, or the token may not report a check a branch protection rule waits for"),
         (status = 404, description = "Repository not found, or no such commit in it"),
-        (status = 409, description = "The database cannot tell `context` from another check of the commit"),
         (status = 413, description = "Payload above the 64 KiB request-body ceiling"),
     ),
 )]

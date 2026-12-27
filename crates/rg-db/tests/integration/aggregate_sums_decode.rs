@@ -291,7 +291,7 @@ async fn storage_budget_sums_decode_in_every_store_on_every_backend() {
             size: Set(size),
             sha256: Set(None),
             created_at: Set(now),
-            expires_at: Set(now + chrono::Duration::days(1)),
+            expires_at: Set((now + chrono::Duration::days(1)).into()),
             ..Default::default()
         }
         .insert(&db)

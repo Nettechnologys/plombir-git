@@ -205,7 +205,7 @@ one you meant.
 
 ```bash
 # As the system account that should own the data, e.g. a dedicated `forge` user.
-tag=v0.4.1   # the release you install
+tag=vX.Y.Z   # the release you install, from the Releases page
 curl -fLO "https://github.com/Nettechnologys/plombir-git/releases/download/${tag}/plombir-git-deploy-${tag}.tar.gz"
 curl -fLO "https://github.com/Nettechnologys/plombir-git/releases/download/${tag}/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS
@@ -230,8 +230,11 @@ names the newest release —
 `https://raw.githubusercontent.com/Nettechnologys/plombir-git/v0.2.0/deploy/docker-compose.release.yml`,
 and `plombir-git.docker.toml` / `.env.example` from the v0.1.1 tag:
 `https://raw.githubusercontent.com/Nettechnologys/plombir-git/v0.1.1/deploy/plombir-git.docker.toml`.
-Upgrading is the same procedure with the next bundle, after the backup and
-migration steps under [SQLite Backup / Restore](#sqlite-backup--restore). With
+To upgrade, take `docker-compose.release.yml` from the next bundle into the
+directory you have, and keep its `.env`, `plombir-git.toml` and `data`: a new
+directory with a new `.env` is a new, empty installation. The backup and migration
+steps under [SQLite Backup / Restore](#sqlite-backup--restore) come first;
+[Upgrading from v0.4.6](#upgrading-from-v046) has what that upgrade needs. With
 several servers on one PostgreSQL or MySQL, stop **all** of them before you
 start the first one of the new version; see
 [Several servers on one database](#several-servers-on-one-database).
@@ -252,6 +255,10 @@ directions, timeouts longer than a large clone, the WebSocket upgrade for live
 CI logs, `X-Forwarded-For` / `X-Forwarded-Proto`, and a `404` for `/metrics` so
 the instance's traffic figures are not published with everything else
 ([why](#metrics-and-the-outside-world)).
+
+The proxy has to speak HTTP/1.1 to the server, as both files do. The server does
+not accept HTTP/2 without TLS: leave `proxy_http_version 1.1;` in nginx, and do
+not use an `h2c://` address in Caddy.
 
 Then tell the server two things in `plombir-git.toml`:
 
@@ -321,7 +328,7 @@ directory, or take a hot SQLite backup with the commands in the
 | `PLOMBIR_GIT_ENCRYPTION_KEY` | Strongly recommended | `[auth].key_file` — a durable key file the server creates on first start |
 | `PLOMBIR_GIT_CORS_ORIGINS` | No | unset — CORS disabled |
 | `PLOMBIR_GIT_CSP_CONNECT_SRC` | No | unset |
-| `PLOMBIR_GIT_REGISTRATION` | No (`.env.example` sets `closed`) | `open` — `[auth].registration` |
+| `PLOMBIR_GIT_REGISTRATION` | No | `closed` — `[auth].registration` |
 
 On Linux with glibc, the server limits malloc to two arenas before starting
 worker threads. To override this for a measured high-concurrency deployment,
@@ -446,11 +453,12 @@ provider they never linked. They sign in the way they did before (password, or
 the provider already linked) and link the new one from **Settings → Security**.
 Identities that are already linked keep signing in unchanged.
 
-> **Upgrading.** Providers that already existed keep `auto_provision = true`, so
-> an upgrade changes nothing about who can log in. If one of them is a public
-> IdP (`github.com`, `google.com`), that is the setting to revisit first: with it
-> on, anyone with an account *there* can have one *here*, and
-> `PLOMBIR_GIT_REGISTRATION=closed` does not change that.
+> **Upgrading.** The switch is turned off for GitHub, Google and GitLab where
+> nobody has set them up: switched off, and without a client id and secret. Any
+> other provider keeps the answer it has, which for one from an early version is
+> **on** without anybody having chosen it. If it is a public IdP (`github.com`,
+> `google.com`), look at that first: with it on, anyone with an account *there*
+> can have one *here*, and `PLOMBIR_GIT_REGISTRATION=closed` does not change that.
 
 ### Secrets and rotation
 
@@ -559,7 +567,11 @@ Several servers can share one PostgreSQL or MySQL database under two conditions:
   that ran it has died. Each server also holds a file of its own there while it
   runs. Once that lock is free, the mirrors, LFS uploads and registry pushes it
   was working on are free within a minute as well, and what its unfinished
-  uploads left on the disk is removed.
+  uploads left on the disk is removed. An import and a pipeline of the embedded
+  runner have such a file too: a server that starts, or finds one silent for
+  long, leaves it alone while its server is alive. Otherwise the import is
+  marked failed within two minutes, to be started again, and the pipeline goes
+  on.
 
 Servers on one host with a local disk meet both. On NFS or SMB, check the second
 one: a lock that was granted does not prove it. NFS mounted with `nolock` or
@@ -608,7 +620,8 @@ error is in the server log. Recovery tries again within the hour.
 
 Do not delete `.locks` or anything in it while a server is running. The files are
 empty: one for each repository, account or organization that was ever moved or
-deleted, and one for each pull request that was ever merged, closed or reopened.
+deleted, one for each pull request that was ever merged, closed or reopened, and
+one for each import and each pipeline of the embedded runner.
 The file of a server is deleted by the others, or at the next start.
 
 A server that hangs in the middle of such an operation keeps its lock, and
@@ -638,6 +651,93 @@ server did not finish is only reported in the log. To finish it, open the row
 again (`UPDATE users SET deleted_at = NULL WHERE id = …`, or `organizations`)
 with the id from the log, and delete the account or organization once more.
 
+### Upgrading from v0.4.6
+
+**Before the day**
+
+- **Database server.** MySQL has to be 8.0 or newer and MariaDB 10.10.1 or newer;
+  the migrations refuse an older one before they change anything. A *new*
+  installation on MySQL, or on MariaDB with its binary log on, also needs
+  `log_bin_trust_function_creators`, see
+  [MySQL and MariaDB](../docs/install.md#mysql-and-mariadb). A database that
+  v0.4.6 has run on does not.
+- **Time zone.** On MySQL and MariaDB, remove a `timezone` other than `+00:00`
+  from `database_url` when you upgrade. v0.4.6 stored its times shifted by it, so
+  every date it wrote moves by that much: with `+03:00` a token expires three
+  hours earlier than it was set to, with `-05:00` five hours **later**. After the
+  upgrade look through the expiry dates of tokens and the due dates of
+  milestones, and replace a token that must not live longer. Without the setting
+  nothing moves.
+- **Time and disk space.** On MySQL and MariaDB the migrations copy some thirty
+  tables, `pipelines`, `pipeline_jobs`, `pull_requests` and `packages` among
+  them, some more than once. The database needs free space for the largest of
+  them, and the server answers nothing until they are done. On PostgreSQL and
+  SQLite they add columns and indexes and update rows.
+- **Configuration.** A setting the server cannot read now stops the start, and the
+  message names it. Look at `external_url`: it has to begin with `http://` or
+  `https://` and have no query, fragment or credentials. `[audit].batch_size` is
+  a number from 1 to 10000, and `PLOMBIR_GIT_ATTESTATION_ENABLED` is `true` or
+  `false`.
+- **Compose file.** The files here have `stop_grace_period: 45s`. Add the line to
+  a copy of your own, or Docker kills the server after 10 seconds, in the middle
+  of what it is finishing. The line holds for containers made after it was added:
+  stop the one that runs now with `docker compose stop -t 45`. With plain Docker
+  it is `docker stop -t 45`.
+- **Reverse proxy.** It has to speak HTTP/1.1 to the server, see
+  [Reverse proxy](#reverse-proxy).
+- **Runners in a container** with a fixed `hostname:` need the machine id of their
+  host, `-v /etc/machine-id:/etc/machine-id:ro`, to clean up after a reboot.
+
+**The upgrade**
+
+1. Let the running CI jobs finish, or cancel their pipelines. A runner of v0.4.6
+   gives up on reporting a result when the server is away for more than two
+   seconds; the job then ends as `failed` about ten minutes later, and its log is
+   lost. Finish pipelines that wait for somebody too: they keep the old reading of
+   `if:` until they are retried.
+2. Stop every server of the old version, and let every `plombir-git` command that
+   changes data finish. Old and new versions must not run side by side, not on
+   two hosts either: v0.4.6 does not take the
+   [locks](#several-servers-on-one-database) the new one relies on, and the new
+   one does not see it.
+3. Back up the database, the repository storage, the configuration and the keys.
+   v0.4.6 does not start on a database the new version has migrated, so this
+   backup is the [way back](#rolling-back-across-a-migration).
+4. Start one server of the new version, or run
+   `plombir-git migrate --config /app/plombir-git.toml`, and wait for it. A
+   migration that is interrupted goes on at the next start.
+5. Upgrade the external runners right after the server, never before: a server of
+   v0.4.6 hands the job of a runner it no longer hears of to another one, and a
+   deploy may run twice. An older runner beside the new server
+   [goes on with most jobs](../docs/runner.md#when-a-runner-loses-a-job).
+
+**Afterwards**
+
+- On PostgreSQL and MySQL, a move or a deletion that v0.4.6 left half done less
+  than an hour before is finished by the first start that comes an hour after it.
+  Restart the server then if something was cut short; until then it refuses to
+  move or delete that repository.
+- Look at the sign-in providers, as said
+  [above](#who-may-get-an-account-through-an-identity-provider).
+- On MariaDB, list the tokens and milestones without an end: a far date may have
+  been lost ([how](../docs/cli.md#limits-mariadb-lost)).
+- On MySQL and MariaDB, a team in `CODEOWNERS` and an environment in a workflow
+  are found only when written with the capitals of their name. So is a sign-in
+  provider: the callback address registered with it has to have the slug in
+  `/auth/sso/<slug>` as it is stored here.
+- The server names, at every start, the protection rules a direct push goes
+  around. A later release turns "require pull request" on in them, see
+  [branch protection](../docs/branch-protection.md).
+- The tool cache of CI jobs has moved, and the old directory is not used any
+  more. It is deleted after 14 days in which nothing in it was
+  read or changed. On a disk mounted with `noatime` that cannot be told, and it
+  stays: delete `_ci_tool_cache` in the server's `repo_root` yourself, and
+  `plombir-git-runner/tool-cache` in the temporary directory of each external
+  runner, once no v0.4.6 runner is left on the machine. `_ci_tool_caches` and
+  `tool-caches`, with an `s`, are the ones in use.
+- A deletion whose audit entry cannot be written is refused with `500`. If
+  deletions fail, look for the cause in the server log first.
+
 ### Runtime Binaries
 
 The Docker image includes all runtime binaries:
@@ -652,7 +752,9 @@ The server needs **git 2.38 or newer** on its `PATH` and refuses to start on
 anything older: import and mirror clones pin the remote's checked address
 through `http.curloptResolve`, a key git before 2.38 silently ignores, which
 would let the clone resolve the host itself and bypass the SSRF guard. The
-image's runtime stage is Debian bookworm, whose git (2.39) satisfies this. When
+image's runtime stage is Debian bookworm, whose git (2.39) satisfies this. The
+merge queue goes by the `.gitattributes` of the target branch only with git 2.41
+or newer, so not in the image; the other ways to merge always do. When
 running the binary outside the image, check `git --version` — Debian 12 and
 Ubuntu 24.04 are fine, Ubuntu 22.04 (2.34) is not without the `git-core` PPA.
 The runner does not need git at all: it receives workspaces from the server as

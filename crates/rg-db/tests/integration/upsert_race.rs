@@ -11,7 +11,7 @@
 //!   context on one commit.
 //! * `ci_secret_ops::upsert` — two admins saving the settings form.
 //! * `ci_retention_ops::upsert_policy` — the same, for retention.
-//! * `ci_retention_ops::upsert_cache_entry` — parallel jobs uploading one cache key.
+//! * `ci_retention_ops::replace_cache_entry` — parallel jobs uploading one cache key.
 //! * `instance_settings_ops::ensure_exists` — the singleton on a never-configured
 //!   instance, which every settings change creates before it locks the row.
 //! * `repo_watch_ops::set_watch_state` — a double-clicked watch button.
@@ -405,10 +405,11 @@ async fn concurrent_first_cache_registrations_all_succeed_and_leave_one_coherent
     let attempts = (0..ATTEMPTS).map(|i| {
         let db = db.clone();
         async move {
-            rg_db::ops::ci_retention_ops::upsert_cache_entry(
+            rg_db::ops::ci_retention_ops::replace_cache_entry(
                 &db,
                 repo_id,
                 "key-hash-1",
+                None,
                 &format!("cache-{i}.tar"),
                 i as i64,
                 Some(&format!("sha-{i}")),
@@ -451,10 +452,11 @@ async fn concurrent_first_cache_registrations_all_succeed_and_leave_one_coherent
 async fn cache_registration_converges_when_eviction_removes_the_conflict_target() {
     let (db, _temp) = setup("cache-eviction").await;
     let (_user_id, repo_id) = fixture(&db).await;
-    let old = rg_db::ops::ci_retention_ops::upsert_cache_entry(
+    let old = rg_db::ops::ci_retention_ops::replace_cache_entry(
         &db,
         repo_id,
         "evicted-key",
+        None,
         "old-cache.tar",
         3,
         Some("old-sha"),
@@ -478,10 +480,11 @@ async fn cache_registration_converges_when_eviction_removes_the_conflict_target(
     .await
     .expect("install the deterministic retention eviction");
 
-    let fresh = rg_db::ops::ci_retention_ops::upsert_cache_entry(
+    let fresh = rg_db::ops::ci_retention_ops::replace_cache_entry(
         &db,
         repo_id,
         "evicted-key",
+        Some("old-cache.tar"),
         "fresh-cache.tar",
         5,
         Some("fresh-sha"),
@@ -516,10 +519,11 @@ async fn cache_registration_converges_when_eviction_removes_the_conflict_target(
 async fn stale_cache_refresh_and_eviction_cannot_replace_or_delete_a_new_publication() {
     let (db, _temp) = setup("cache-stale-reader").await;
     let (_user_id, repo_id) = fixture(&db).await;
-    let old = rg_db::ops::ci_retention_ops::upsert_cache_entry(
+    let old = rg_db::ops::ci_retention_ops::replace_cache_entry(
         &db,
         repo_id,
         "refresh-key",
+        None,
         "old-cache.tar",
         3,
         Some("old-sha"),
@@ -527,10 +531,11 @@ async fn stale_cache_refresh_and_eviction_cannot_replace_or_delete_a_new_publica
     )
     .await
     .expect("publish the old cache entry");
-    let fresh = rg_db::ops::ci_retention_ops::upsert_cache_entry(
+    let fresh = rg_db::ops::ci_retention_ops::replace_cache_entry(
         &db,
         repo_id,
         "refresh-key",
+        Some("old-cache.tar"),
         "fresh-cache.tar",
         5,
         Some("fresh-sha"),
@@ -550,7 +555,7 @@ async fn stale_cache_refresh_and_eviction_cannot_replace_or_delete_a_new_publica
     // snapshot must still be powerless: publication identity, not merely the
     // current expiry, owns the delete.
     let mut expired_fresh: rg_db::entities::ci_cache_entry::ActiveModel = fresh.clone().into();
-    expired_fresh.expires_at = Set(chrono::Utc::now() - chrono::Duration::days(1));
+    expired_fresh.expires_at = Set((chrono::Utc::now() - chrono::Duration::days(1)).into());
     expired_fresh
         .update(&db)
         .await
@@ -1033,10 +1038,11 @@ async fn writes_that_fail_on_something_other_than_uniqueness_are_still_errors() 
         "a policy for a repository that does not exist must stay a failure",
     );
     assert!(
-        rg_db::ops::ci_retention_ops::upsert_cache_entry(
+        rg_db::ops::ci_retention_ops::replace_cache_entry(
             &db,
             ORPHAN,
             "key-hash-1",
+            None,
             "cache.tar",
             1,
             None,

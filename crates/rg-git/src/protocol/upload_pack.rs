@@ -126,17 +126,7 @@ where
 
     // A want the advertisement did not offer is refused before anything else
     // is read: packing it would hand out what the advertisement hides.
-    let checked = {
-        let (repo_path, wants) = (repo_path.to_path_buf(), wants.clone());
-        tokio::task::spawn_blocking(move || {
-            crate::ref_advertisement::unadvertised_want(&repo_path, &wants)
-        })
-        .await
-        .context("upload-pack want check did not complete")??
-    };
-    if let Some(want) = checked {
-        return Err(ClientRefusal::new(format!("upload-pack: not our ref {want}")).into());
-    }
+    super::want_check::check_wants(repo_path, &wants).await?;
 
     let has = |cap: &str| client_caps.iter().any(|offered| offered == cap);
 
@@ -325,6 +315,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut common: Vec<String> = Vec::new();
+    let mut known = std::collections::HashSet::new();
     let mut entries = wants;
     let mut input_bytes = 0_usize;
 
@@ -364,7 +355,7 @@ where
         }
 
         for oid in present_objects(repo_path, round).await? {
-            if common.contains(&oid) {
+            if !known.insert(oid.clone()) {
                 continue;
             }
             match mode {
@@ -1164,6 +1155,55 @@ mod negotiation_tests {
         .await;
         result.unwrap();
         assert_eq!(split_response(&response), (vec!["NAK".to_string()], None));
+    }
+
+    /// The older protocol checks its wants the same way (card_9bc785ad81e7).
+    #[tokio::test]
+    async fn the_wants_of_a_request_are_checked_by_one_process() {
+        let served = served();
+        let tree = format!("{}^{{tree}}", served.older);
+        let mut tip = served.newer.clone();
+        let mut wants = Vec::new();
+        for message in ["1", "2", "3", "4"] {
+            let commit = ["commit-tree", "-p", &tip, "-m", message, &tree];
+            tip = git_ok(&commit, &served.bare);
+            wants.push(tip.clone());
+        }
+        git_ok(&["update-ref", "refs/heads/more", &tip], &served.bare);
+        wants.pop();
+
+        let mut body = pkt(&format!("want {}\0ofs-delta\n", served.older));
+        for want in &wants {
+            body.extend(pkt(&format!("want {want}\n")));
+        }
+        body.extend(b"0000");
+        body.extend(pkt("done\n"));
+        crate::test_support::usage::take_git_commands(&served.bare);
+        stateless(&served.bare, body).await.0.unwrap();
+        let commands = crate::test_support::usage::take_git_commands(&served.bare);
+        let walks = commands
+            .iter()
+            .filter(|command| command.starts_with("rev-list"));
+        assert_eq!(walks.count(), 1, "{commands:?}");
+    }
+
+    /// Nor is it to be had through a tag that names it (card_d7417fa5c1de).
+    #[tokio::test]
+    async fn a_tag_of_a_hidden_commit_is_refused() {
+        let served = served();
+        git_ok(&["tag", "-a", "-m", "t", "t", &served.hidden], &served.bare);
+        let tag = git_ok(&["rev-parse", "refs/tags/t"], &served.bare);
+        git_ok(&["update-ref", "-d", "refs/tags/t"], &served.bare);
+
+        let (result, response) = stateless(
+            &served.bare,
+            request(&format!("want {tag}\0ofs-delta\n"), &[], "done"),
+        )
+        .await;
+        let (lines, pack) = split_response(&response);
+        assert!(pack.is_none(), "the hidden commit went out behind its tag");
+        assert_eq!(lines, vec![format!("ERR upload-pack: not our ref {tag}")]);
+        assert!(result.is_err());
     }
 
     /// Only what an advertisement offers may be wanted: the tip of a hidden

@@ -5,6 +5,7 @@
   import { createT, formatDate } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { askingAboutLeftAccess, stillStopping } from '#lib/leftAccess';
 
   const t = createT();
@@ -219,11 +220,11 @@
   </div>
 
   {#if success}
-    <div class="success-box">{success}</div>
+    <div class="success-banner" role="status">{success}</div>
   {/if}
 
   {#if error}
-    <div class="error-box">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   <section class="section">
@@ -381,36 +382,10 @@
     min-height: var(--control-height);
     padding: 0.55rem 0.7rem;
     background: var(--bg-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     color: var(--text-primary);
     font-size: 0.9rem;
-  }
-
-  input:focus,
-  select:focus {
-    border-color: var(--accent);
-    outline: none;
-  }
-
-  .success-box,
-  .error-box {
-    padding: 0.75rem 1rem;
-    border-radius: 6px;
-    margin-bottom: 1rem;
-    font-size: 0.9rem;
-  }
-
-  .success-box {
-    background: rgba(40, 167, 69, 0.1);
-    color: var(--green, #28a745);
-    border: 1px solid rgba(40, 167, 69, 0.3);
-  }
-
-  .error-box {
-    background: rgba(220, 53, 69, 0.1);
-    color: var(--red, #dc3545);
-    border: 1px solid rgba(220, 53, 69, 0.3);
   }
 
   .loading,
@@ -477,9 +452,9 @@
   }
 
   .btn-primary {
-    background: var(--accent);
-    color: white;
-    border-color: var(--accent);
+    background: var(--fill-accent);
+    color: var(--on-fill);
+    border-color: var(--fill-accent);
   }
 
   .btn-outline {
@@ -488,9 +463,9 @@
   }
 
   .btn-danger {
-    background: var(--red, #dc3545);
-    color: white;
-    border-color: var(--red, #dc3545);
+    background: var(--fill-red);
+    color: var(--on-fill);
+    border-color: var(--fill-red);
   }
 
   @media (max-width: 760px) {

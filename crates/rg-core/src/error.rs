@@ -184,6 +184,25 @@ pub fn head_moved(message: impl Into<String>) -> anyhow::Error {
     })
 }
 
+/// The server is in the middle of something that is over in a minute, and the
+/// same request will succeed then.
+///
+/// Not a [`Conflict`]: nothing about the resource has to change, and nobody but
+/// the server has to do anything. The HTTP layer answers `503` with a
+/// `Retry-After`. The message reaches the client verbatim (H-05).
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct TryAgain {
+    pub message: String,
+}
+
+/// Shorthand for the `anyhow` form of [`TryAgain`].
+pub fn try_again(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(TryAgain {
+        message: message.into(),
+    })
+}
+
 /// A PR may retain a snapshot, but its private source no longer authorizes
 /// further publication. The HTTP layer exposes a stable actionable qualifier.
 #[derive(Debug, Error)]
@@ -306,6 +325,9 @@ pub fn upstream_unavailable(message: impl Into<String>) -> anyhow::Error {
 pub fn client_facing_message(error: &anyhow::Error) -> Option<String> {
     if let Some(conflict) = error.downcast_ref::<Conflict>() {
         return Some(conflict.message.clone());
+    }
+    if let Some(busy) = error.downcast_ref::<TryAgain>() {
+        return Some(busy.message.clone());
     }
     if let Some(forbidden) = error.downcast_ref::<Forbidden>() {
         return Some(forbidden.message.clone());

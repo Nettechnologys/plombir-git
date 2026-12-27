@@ -237,6 +237,7 @@ pub async fn update_user(
     {
         Ok(user) => {
             let runs = if is_active == Some(false) {
+                state.notification_hub.sessions_changed(user_id);
                 rg_core::left_access::end_runs(&state.db_pools(), &[user_id], current_id).await
             } else {
                 rg_core::left_access::RunsEnded::Now
@@ -382,6 +383,7 @@ pub async fn reset_user_password(
     };
     match rg_core::user::account::reset_password(&state.db, user_id).await {
         Ok(provisioned) => {
+            state.notification_hub.sessions_changed(user_id);
             rg_core::audit::record(
                 &state.db,
                 &audit_actor,
@@ -453,6 +455,7 @@ pub async fn reset_user_mfa(
     };
     match rg_core::user::account::reset_mfa(&state.db, user_id).await {
         Ok(reset) => {
+            state.notification_hub.sessions_changed(user_id);
             rg_core::audit::record(
                 &state.db,
                 &audit_actor,
@@ -544,6 +547,8 @@ pub async fn unlock_user(
     ),
     responses(
         (status = 200, description = "Deleted", body = serde_json::Value),
+        (status = 202, description = "The same change, and an agent run that rested on it is still \
+          going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 400, description = "Cannot delete the current account", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Admin required", body = serde_json::Value),
@@ -586,7 +591,7 @@ pub async fn delete_user(
     let operation = state.clone();
     let deleted = state
         .tracked_ref_operation(async move {
-            rg_core::user::service::delete_user(
+            let deleted = rg_core::user::service::delete_user(
                 &operation.db,
                 &operation.repo_root,
                 operation.blob_storage.as_ref(),
@@ -594,11 +599,21 @@ pub async fn delete_user(
                 user_id,
                 &audit,
             )
-            .await
+            .await;
+            // Its repositories go with it. And one whose deletion broke off
+            // half way is closed all the same.
+            operation.notification_hub.sessions_changed(user_id);
+            operation.notification_hub.access_changed();
+            deleted?;
+            // With the deletion and not after the answer: a browser that hung
+            // up must not leave an agent at work.
+            anyhow::Ok(
+                rg_core::left_access::end_runs(&operation.db_pools(), &[user_id], current_id).await,
+            )
         })
         .await;
     match deleted {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"deleted": true}))).into_response(),
+        Ok(runs) => super::agent_runs::withdrawn_answer(runs, serde_json::json!({"deleted": true})),
         Err(e) => AppError::from(e).into_response(),
     }
 }
@@ -742,7 +757,7 @@ pub async fn delete_org(
             // was: this call used to pass `org.id` into the actor position, and it
             // only worked while the owner's user id and the org id happened to
             // match.
-            rg_core::org::delete_org(
+            let deleted = rg_core::org::delete_org(
                 &operation.db,
                 &operation.repo_root,
                 operation.blob_storage.as_ref(),
@@ -751,7 +766,9 @@ pub async fn delete_org(
                 rg_core::org::OrgDeleteActor::InstanceAdmin,
                 &audit,
             )
-            .await
+            .await;
+            operation.notification_hub.access_changed();
+            deleted
         })
         .await;
     match deleted {
@@ -833,7 +850,9 @@ pub struct UpsertSsoProviderRequest {
     /// provider may hand out accounts" is something an operator states rather
     /// than inherits; an **update** without it keeps whatever the provider has,
     /// so a client that predates the field cannot switch a working directory
-    /// off by not mentioning it.
+    /// off by not mentioning it. The exception is the update that switches a
+    /// provider on for the first time, with nobody signed in through it yet:
+    /// that one is read as a create.
     pub auto_provision: Option<bool>,
     /// Comma-separated email domains this provider may provision accounts for.
     /// Absent leaves the stored list alone; an empty string clears it.
@@ -1256,7 +1275,19 @@ pub async fn update_sso_provider(
     ) {
         return AppError::bad_request(error).into_response();
     }
-    let existing_auto_provision = existing_provider.auto_provision;
+    // Silence keeps the policy of a provider in use. One that is switched on
+    // with nobody ever signed in through it is switched on for the first time,
+    // and what its row holds may be what an upgrade filled in, not a choice.
+    let auto_provision = match body.auto_provision {
+        Some(chosen) => chosen,
+        None if body.enabled && !existing_provider.enabled && existing_provider.auto_provision => {
+            match count_linked_identities(&state.db, id, &existing_provider.slug).await {
+                Ok(identities) => identities > 0,
+                Err(error) => return AppError::from(error).into_response(),
+            }
+        }
+        None => existing_provider.auto_provision,
+    };
     // Absent means "leave the policy alone", present-but-empty means "clear the
     // allowlist". A client that has never heard of the field must not be able
     // to widen who this provider provisions for by staying silent about it.
@@ -1342,7 +1373,7 @@ pub async fn update_sso_provider(
             ldap_base_dn: body.ldap_base_dn.as_deref(),
             ldap_user_filter: body.ldap_user_filter.as_deref(),
             enabled: body.enabled,
-            auto_provision: body.auto_provision.unwrap_or(existing_auto_provision),
+            auto_provision,
             allowed_email_domains: allowed_email_domains.as_deref(),
             icon_url: body.icon_url.as_deref(),
         },

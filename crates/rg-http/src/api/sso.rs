@@ -191,30 +191,18 @@ fn verify_state_cookie(headers: &HeaderMap, name: &str, jwt_secret: &str) -> Opt
     use sha2::Sha256;
     type HmacSha256 = Hmac<Sha256>;
 
-    let cookie_header = headers.get("cookie")?.to_str().ok()?;
-    let prefix = format!("{}=", name);
-
-    for part in cookie_header.split(';') {
-        let trimmed = part.trim();
-        if let Some(value) = trimmed.strip_prefix(&prefix) {
-            // Split value:signature
-            if let Some((val, sig)) = value.rsplit_once(':') {
-                // Decode the provided hex signature; skip malformed cookies.
-                let Ok(provided) = hex::decode(sig) else {
-                    continue;
-                };
-                // HMAC accepts a key of any length, so init cannot fail.
-                let mut mac = HmacSha256::new_from_slice(jwt_secret.as_bytes())
-                    .expect("HMAC accepts keys of any length");
-                mac.update(val.as_bytes());
-                // Constant-time comparison — no early-exit timing side channel.
-                if mac.verify_slice(&provided).is_ok() {
-                    return Some(val.to_string());
-                }
-            }
-        }
-    }
-    None
+    crate::api::auth::cookie_values(headers, name).find_map(|value| {
+        // Split value:signature
+        let (val, sig) = value.rsplit_once(':')?;
+        // Decode the provided hex signature; skip malformed cookies.
+        let provided = hex::decode(sig).ok()?;
+        // HMAC accepts a key of any length, so init cannot fail.
+        let mut mac = HmacSha256::new_from_slice(jwt_secret.as_bytes())
+            .expect("HMAC accepts keys of any length");
+        mac.update(val.as_bytes());
+        // Constant-time comparison — no early-exit timing side channel.
+        mac.verify_slice(&provided).is_ok().then(|| val.to_string())
+    })
 }
 
 /// HMAC-SHA256 cookie signing keyed by the JWT secret, hex-encoded.
@@ -350,17 +338,7 @@ fn link_cookie_raw(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn intent_cookie_raw<'a>(headers: &'a HeaderMap, cookie: &str) -> Option<&'a str> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .find_map(|part| {
-            part.trim()
-                .strip_prefix(cookie)
-                .and_then(|rest| rest.strip_prefix('='))
-        })
-        .filter(|value| !value.is_empty())
+    crate::api::auth::cookie_value(headers, cookie)
 }
 
 fn read_link_intent(headers: &HeaderMap, slug: &str, csrf_state: &str, secret: &str) -> LinkIntent {
@@ -1022,6 +1000,7 @@ async fn complete_reauthentication(
         let challenge = rg_core::auth::jwt::generate_mfa_reauthentication_challenge(
             user.id,
             &user.username,
+            user.session_version,
             &provider.slug,
             &state.jwt_secret,
             remember_me,
@@ -1671,6 +1650,7 @@ async fn callback_inner(
         let challenge = rg_core::auth::jwt::generate_mfa_challenge_with_remember(
             user.id,
             &user.username,
+            user.session_version,
             &provider.slug,
             &state.jwt_secret,
             remember_me,
@@ -1741,13 +1721,14 @@ async fn callback_inner(
     responses(
         (status = 200, description = "Account unlinked"),
         (status = 401, description = "Authentication required"),
+        (status = 403, description = "An access token was presented instead of a login session, or the session needs a recent confirmation (then `reason: sudo_required`)"),
         (status = 404, description = "No OAuth account linked"),
         (status = 409, description = "The link is the account's last way to sign in"),
     ),
 )]
 pub async fn unlink_oauth_account(
     State(state): State<AppState>,
-    AuthUser(user_id): AuthUser,
+    SudoUser(user_id): SudoUser,
     headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
@@ -2799,6 +2780,30 @@ mod tests {
         assert_eq!(
             verify_state_cookie(&headers, SSO_STATE_COOKIE, "wrong"),
             None
+        );
+    }
+
+    /// HTTP/2 lets a browser or a proxy send every cookie in a field of its own
+    /// (RFC 9113, 8.2.3), so the one looked for may not be in the first.
+    #[test]
+    fn a_state_cookie_is_found_in_whichever_field_carries_it() {
+        let mut response = axum::response::Response::new(axum::body::Body::empty());
+        set_state_cookie(&mut response, SSO_STATE_COOKIE, "state-1", "secret");
+        let set = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        let cookie = set.split(';').next().unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "theme=light".parse().unwrap());
+        // One of the same name that this server did not sign hides nothing.
+        headers.append(
+            header::COOKIE,
+            format!("{SSO_STATE_COOKIE}=planted:00").parse().unwrap(),
+        );
+        headers.append(header::COOKIE, cookie.parse().unwrap());
+
+        assert_eq!(
+            verify_state_cookie(&headers, SSO_STATE_COOKIE, "secret"),
+            Some("state-1".to_string())
         );
     }
 

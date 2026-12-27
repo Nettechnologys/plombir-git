@@ -265,6 +265,14 @@ pub(crate) struct CiConfig {
     /// keeps [`rg_ci::actions::DEFAULT_ACTIONS_CACHE_MAX_MB`].
     #[serde(default)]
     pub(crate) actions_cache_max_mb: Option<u64>,
+    /// Files and directories a commit may put into a job's workspace; `0` removes
+    /// the limit. Absent keeps [`DEFAULT_CI_WORKSPACE_MAX_FILES`].
+    #[serde(default)]
+    pub(crate) workspace_max_files: Option<u64>,
+    /// The bytes of those files together, in MiB; `0` removes the limit. Absent
+    /// keeps [`DEFAULT_CI_WORKSPACE_MAX_MB`].
+    #[serde(default)]
+    pub(crate) workspace_max_mb: Option<u64>,
 }
 
 /// Resolve `[ci]` `actions_*` into the rules the CI engine loads a workflow's
@@ -1052,7 +1060,12 @@ pub(crate) const DEFAULT_OCI_BLOB_MAX_MB: u64 = 0;
 pub(crate) const DEFAULT_CI_CACHE_MAX_ENTRIES_PER_REPO: u64 = 0;
 pub(crate) const DEFAULT_RELEASE_ASSETS_MAX_PER_RELEASE: u64 = 0;
 
-/// One `[limits]` MiB knob in bytes, `None` for `0`. A value whose byte count
+/// `[ci]` `workspace_max_files` and `workspace_max_mb`: more than an honest
+/// monorepo has, and less than fills the disk all repositories share.
+pub(crate) const DEFAULT_CI_WORKSPACE_MAX_FILES: u64 = 2_000_000;
+pub(crate) const DEFAULT_CI_WORKSPACE_MAX_MB: u64 = 20_480;
+
+/// One MiB knob in bytes, `None` for `0`. A value whose byte count
 /// does not fit fails startup rather than wrapping into a small ceiling.
 fn limit_bytes(key: &str, mb: u64) -> anyhow::Result<Option<u64>> {
     if mb == 0 {
@@ -1060,10 +1073,11 @@ fn limit_bytes(key: &str, mb: u64) -> anyhow::Result<Option<u64>> {
     }
     mb.checked_mul(1024 * 1024)
         .map(Some)
-        .ok_or_else(|| anyhow::anyhow!("config `limits.{key}` is too large: {mb} MiB"))
+        .ok_or_else(|| anyhow::anyhow!("config `{key}` is too large: {mb} MiB"))
 }
 
-/// Resolve `[limits]` into the ceilings the upload paths enforce, converting
+/// Resolve `[limits]` and the workspace limits of `[ci]` into the ceilings the
+/// upload paths and the CI runners enforce, converting
 /// the MiB knobs once so no handler does arithmetic on a config value.
 pub(crate) fn resolve_storage_limits(
     cfg: Option<&ConfigFile>,
@@ -1073,13 +1087,14 @@ pub(crate) fn resolve_storage_limits(
         limits.and_then(pick).unwrap_or(default)
     };
     let count = |value: u64| (value > 0).then_some(value);
+    let ci = cfg.map(|config| &config.ci);
     Ok(rg_core::storage_quota::StorageLimits {
         repo_quota_bytes: limit_bytes(
-            "repo_quota_mb",
+            "limits.repo_quota_mb",
             knob(|limits| limits.repo_quota_mb, DEFAULT_REPO_QUOTA_MB),
         )?,
         oci_blob_max_bytes: limit_bytes(
-            "oci_blob_max_mb",
+            "limits.oci_blob_max_mb",
             knob(|limits| limits.oci_blob_max_mb, DEFAULT_OCI_BLOB_MAX_MB),
         )?,
         ci_cache_max_entries_per_repo: count(knob(
@@ -1090,6 +1105,15 @@ pub(crate) fn resolve_storage_limits(
             |limits| limits.release_assets_max_per_release,
             DEFAULT_RELEASE_ASSETS_MAX_PER_RELEASE,
         )),
+        ci_workspace_max_files: count(
+            ci.and_then(|ci| ci.workspace_max_files)
+                .unwrap_or(DEFAULT_CI_WORKSPACE_MAX_FILES),
+        ),
+        ci_workspace_max_bytes: limit_bytes(
+            "ci.workspace_max_mb",
+            ci.and_then(|ci| ci.workspace_max_mb)
+                .unwrap_or(DEFAULT_CI_WORKSPACE_MAX_MB),
+        )?,
     })
 }
 
@@ -2340,6 +2364,18 @@ mod tests {
                 "actions_cache_max_mb",
                 "rg_ci::actions::DEFAULT_ACTIONS_CACHE_MAX_MB",
                 rg_ci::actions::DEFAULT_ACTIONS_CACHE_MAX_MB.to_string(),
+            ),
+            row(
+                "ci",
+                "workspace_max_files",
+                "DEFAULT_CI_WORKSPACE_MAX_FILES",
+                super::DEFAULT_CI_WORKSPACE_MAX_FILES.to_string(),
+            ),
+            row(
+                "ci",
+                "workspace_max_mb",
+                "DEFAULT_CI_WORKSPACE_MAX_MB",
+                super::DEFAULT_CI_WORKSPACE_MAX_MB.to_string(),
             ),
             row(
                 "limits",
@@ -4369,17 +4405,21 @@ max_files = 7
 
     /// `[limits]` is opt-in: no table, an empty one, or `0` is no ceiling; a
     /// value is converted once, and one whose bytes do not fit fails startup.
+    /// The workspace of a CI job has its ceilings until the operator writes `0`.
     #[test]
     fn storage_limits_are_off_unless_set() {
         use rg_core::storage_quota::StorageLimits;
 
-        assert_eq!(
-            super::resolve_storage_limits(None).unwrap(),
-            StorageLimits::default()
-        );
+        let unset = StorageLimits {
+            ci_workspace_max_files: Some(2_000_000),
+            ci_workspace_max_bytes: Some(20 * 1024 * 1024 * 1024),
+            ..Default::default()
+        };
+        assert_eq!(super::resolve_storage_limits(None).unwrap(), unset);
         let zeros: ConfigFile = toml::from_str(
             "[limits]\nrepo_quota_mb = 0\noci_blob_max_mb = 0\n\
-             ci_cache_max_entries_per_repo = 0\nrelease_assets_max_per_release = 0\n",
+             ci_cache_max_entries_per_repo = 0\nrelease_assets_max_per_release = 0\n\
+             [ci]\nworkspace_max_files = 0\nworkspace_max_mb = 0\n",
         )
         .unwrap();
         assert_eq!(
@@ -4389,7 +4429,8 @@ max_files = 7
 
         let set: ConfigFile = toml::from_str(
             "[limits]\nrepo_quota_mb = 2\noci_blob_max_mb = 1\n\
-             ci_cache_max_entries_per_repo = 3\nrelease_assets_max_per_release = 4\n",
+             ci_cache_max_entries_per_repo = 3\nrelease_assets_max_per_release = 4\n\
+             [ci]\nworkspace_max_files = 5\nworkspace_max_mb = 6\n",
         )
         .unwrap();
         assert_eq!(
@@ -4399,15 +4440,19 @@ max_files = 7
                 oci_blob_max_bytes: Some(1024 * 1024),
                 ci_cache_max_entries_per_repo: Some(3),
                 release_assets_max_per_release: Some(4),
+                ci_workspace_max_files: Some(5),
+                ci_workspace_max_bytes: Some(6 * 1024 * 1024),
             }
         );
 
-        let huge: ConfigFile =
-            toml::from_str(&format!("[limits]\nrepo_quota_mb = {}\n", i64::MAX)).unwrap();
-        let error = super::resolve_storage_limits(Some(&huge))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("limits.repo_quota_mb"), "{error}");
+        for (table, key) in [("limits", "repo_quota_mb"), ("ci", "workspace_max_mb")] {
+            let huge: ConfigFile =
+                toml::from_str(&format!("[{table}]\n{key} = {}\n", i64::MAX)).unwrap();
+            let error = super::resolve_storage_limits(Some(&huge))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("`{table}.{key}`")), "{error}");
+        }
 
         assert!(
             toml::from_str::<ConfigFile>("[limits]\nrepo_quota_gb = 1\n").is_err(),

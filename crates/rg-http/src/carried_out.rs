@@ -17,9 +17,13 @@
 //!
 //! [`crate::AppState::tracked_ref_operation`] remains for an operation that is
 //! started some other way — by a scheduler, by git over HTTP — and for a part of
-//! a request that must go on after the rest of it was refused.
+//! a request that must go on after the rest of it was refused. [`to_its_end`] is
+//! for the one thing any request may owe, a refusal in the audit log.
+//!
+//! A line of the audit log that is written outside all of these stops a build
+//! with debug assertions: see [`rg_core::task_tracker::while_the_client_stays`].
 
-use std::future::Future as _;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -66,6 +70,18 @@ pub(crate) async fn carry_out(tracker: TaskTracker, request: Request, next: Next
             AppError::from(anyhow::Error::new(error).context("the request was cut short"))
                 .into_response()
         }
+    }
+}
+
+/// Do `work` to its end, also where the caller may be dropped with its client.
+pub(crate) async fn to_its_end(work: impl Future<Output = ()> + Send + 'static) {
+    let Some(tracker) = rg_core::task_tracker::may_be_dropped() else {
+        return work.await;
+    };
+    match crate::spawn_in_request_context(&tracker, work).await {
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        // Cut short with the whole runtime, or done.
+        Err(_) | Ok(()) => {}
     }
 }
 

@@ -28,6 +28,10 @@ const sources = [
   'crates/rg-core/src/import/service.rs',
   'crates/rg-core/src/import/pull_heads.rs',
   'crates/rg-ci/src/actions.rs',
+  // No movers here, but functions that take a lock for one.
+  'crates/rg-core/src/branch_protection/push_rules.rs',
+  'crates/rg-core/src/pull_request/held_commits.rs',
+  'crates/rg-core/src/review/service.rs',
 ];
 
 for (const relative of sources) {
@@ -80,6 +84,14 @@ try {
       '}\n',
   );
   expectRed('new mover mutation', 'Unclassified production ref mover');
+  writeFileSync(repoService, cleanRepoService);
+  appendFileSync(
+    repoService,
+    '\nfn unclassified_transfer(invocation: &Invocation, git: &Gateway, url: &str) {\n' +
+      '    let _ = invocation.transfer(git, &["fetch", "--progress", url], None, None);\n' +
+      '}\n',
+  );
+  expectRed('new transfer mutation', 'unclassified_transfer, git:fetch');
 
   writeFileSync(
     repoService,
@@ -128,6 +140,30 @@ try {
     ),
   );
   expectRed('fork created with clone --mirror mutation', 'never `--mirror`');
+
+  // Whoever puts a ref on objects that may have been there already holds the
+  // lock on them (card_81374c0867fb).
+  for (const [file, call, without] of [
+    ['repo/service.rs', 'objects.scope(edit)', 'edit'],
+    ['repo/service.rs', 'source_objects.scope(clone)', 'clone'],
+    ['pull_request/service.rs', 'objects.scope(diff)', 'diff'],
+    ['pull_request/service.rs', 'objects.scope(comparison)', 'comparison'],
+    ['review/service.rs', 'objects.scope(commit)', 'commit'],
+    ['mirror/service.rs', 'objects.scope(fetch)', 'fetch'],
+    ['pull_request/merge_queue.rs', 'objects.scope(group)', 'group'],
+    ['pull_request/service.rs', 'objects.scope(merge)', 'merge'],
+    ['pull_request/held_commits.rs', 'objects::while_kept(repo_root, base.id, follow)', 'follow'],
+    ['branch_protection/push_rules.rs', 'Some(Arc::new(crate::repo::objects::ObjectsOf(repo_id)))', 'None'],
+    ['../../rg-git/src/protocol/receive_pack.rs', 'under(kept, receive)', 'receive'],
+    ['../../rg-git/src/protocol/receive_pack.rs', 'under(kept, publish)', 'publish'],
+  ]) {
+    const full = path.join(fixture, 'crates/rg-core/src', file);
+    const clean = readFileSync(full, 'utf8');
+    if (!clean.includes(call)) throw new Error(`${file} has no \`${call}\` to take away`);
+    writeFileSync(full, clean.replace(call, without));
+    expectRed(`${call} taken away`, 'no longer keeps the objects it puts a ref on');
+    writeFileSync(full, clean);
+  }
 
   const pullService = path.join(fixture, 'crates/rg-core/src/pull_request/service.rs');
   const cleanPullService = readFileSync(pullService, 'utf8');

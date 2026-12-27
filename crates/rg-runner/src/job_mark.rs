@@ -97,18 +97,28 @@ fn create_locked(path: &Path) -> io::Result<File> {
 /// Remove the workspace of a job that is over, and then its mark: a runner killed
 /// in between leaves the rest to the next one.
 pub(crate) async fn retire_job(job_id: i64, workspace: &Path, mark: Option<JobMark>) {
-    if let Err(error) = tokio::fs::remove_dir_all(workspace).await {
-        tracing::warn!(job_id, %error, "failed to clean runner workspace");
-    }
-    if let Some(mark) = mark {
-        let workspace = workspace.to_path_buf();
-        let removed = tokio::task::spawn_blocking(move || {
+    let workspace = workspace.to_path_buf();
+    let removed = tokio::task::spawn_blocking(move || {
+        remove_workspace(&workspace);
+        if let Some(mark) = mark {
             remove_marks(&workspace);
             drop(mark);
-        });
-        if let Err(error) = removed.await {
-            tracing::warn!(job_id, %error, "failed to remove the mark of a job that is over");
         }
+    });
+    if let Err(error) = removed.await {
+        tracing::warn!(job_id, %error, "failed to remove what a job that is over left");
+    }
+}
+
+/// The workspace of a job and the directories it had beside it.
+fn remove_workspace(workspace: &Path) {
+    remove(workspace);
+    if let Err(error) = rg_process::job_directory::remove_beside(workspace) {
+        tracing::warn!(
+            path = %workspace.display(),
+            %error,
+            "failed to remove what a job had beside its workspace"
+        );
     }
 }
 
@@ -124,16 +134,8 @@ fn remove_marks(workspace: &Path) {
 }
 
 fn remove(path: &Path) {
-    let removed = if path.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    };
-    match removed {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            tracing::warn!(path = %path.display(), %error, "failed to remove what a job left");
-        }
-        _ => {}
+    if let Err(error) = rg_process::job_directory::remove(path) {
+        tracing::warn!(path = %path.display(), %error, "failed to remove what a job left");
     }
 }
 
@@ -235,7 +237,7 @@ impl AbandonedJob {
             .map_err(|error| format!("its container {container} cannot be stopped: {error}"))?;
         }
         tokio::task::spawn_blocking(move || {
-            remove(&self.workspace);
+            remove_workspace(&self.workspace);
             for file in job_files(&self.workspace) {
                 remove(&file);
             }
@@ -274,6 +276,9 @@ mod tests {
         assert!(abandoned_jobs(root.path()).unwrap().is_empty());
         drop((abandoned, processes));
 
+        for beside in ["steps", "unpacked"] {
+            std::fs::create_dir_all(workspace.with_extension(beside).join("temp")).unwrap();
+        }
         let job = abandoned_jobs(root.path()).unwrap().remove(0);
         let without_container = AbandonedJob {
             container: None,

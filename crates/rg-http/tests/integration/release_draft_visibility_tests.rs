@@ -285,3 +285,115 @@ async fn public_release_drafts_are_only_visible_to_writers() {
 async fn private_release_drafts_are_only_visible_to_writers() {
     publication_boundary(true).await;
 }
+
+/// card_dc822f3f0575: a webhook hears of a release when it becomes public, once,
+/// and of a draft not at all.
+#[tokio::test]
+async fn a_webhook_hears_of_a_release_when_it_is_published() {
+    use sea_orm::{ActiveModelTrait as _, EntityTrait as _, QueryOrder as _};
+
+    let (base, db) = crate::common::spawn_test_app_with_db().await;
+    let token = register_user(&base, "announcer", "announcer@example.com", "Qz7$wRtm").await;
+    let repo_id = create_initialised_repo(&base, &token, "announced").await;
+    let now = chrono::Utc::now();
+    rg_db::entities::webhook::ActiveModel {
+        repo_id: Set(repo_id),
+        scope_kind: Set("repo".to_string()),
+        scope_id: Set(repo_id),
+        // Plain HTTP is refused before anything is sent, and the refusal is
+        // recorded with the payload.
+        url: Set("http://hooks.example.invalid/".to_string()),
+        content_type: Set("json".to_string()),
+        secret_encrypted: Set(None),
+        active: Set(true),
+        events: Set("release.created,release.deleted".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let releases = format!("{base}/api/v1/repos/announcer/announced/releases");
+    let client = reqwest::Client::new();
+    let ask = |method: reqwest::Method, path: String, body: Value| {
+        let request = client
+            .request(method, format!("{releases}{path}"))
+            .bearer_auth(&token)
+            .json(&body);
+        async move {
+            let response = request.send().await.unwrap();
+            assert!(response.status().is_success(), "{}", response.status());
+            response.json::<Value>().await.unwrap_or_default()
+        }
+    };
+    let (post, patch, delete) = (
+        reqwest::Method::POST,
+        reqwest::Method::PATCH,
+        reqwest::Method::DELETE,
+    );
+    let draft =
+        |tag: &str| json!({"tag_name": tag, "title": tag, "body": "notes", "is_draft": true});
+
+    // One that is thrown away, and one that several requests publish at once.
+    let dropped = ask(post.clone(), String::new(), draft("v0")).await;
+    ask(delete.clone(), format!("/{}", dropped["id"]), json!({})).await;
+    let kept = ask(post.clone(), String::new(), draft("v1")).await;
+    let kept = format!("/{}", kept["id"]);
+    ask(patch.clone(), kept.clone(), json!({"title": "v1 at last"})).await;
+    futures::future::join_all(
+        (0..4).map(|_| ask(patch.clone(), kept.clone(), json!({"is_draft": false}))),
+    )
+    .await;
+    ask(
+        patch,
+        kept,
+        json!({"body": "notes, corrected", "is_draft": false}),
+    )
+    .await;
+    // One that never was a draft.
+    let public = json!({"tag_name": "v2", "title": "v2"});
+    let public = ask(post, String::new(), public).await;
+    ask(delete, format!("/{}", public["id"]), json!({})).await;
+
+    let heard = || async {
+        let mut heard: Vec<_> = rg_db::entities::webhook_delivery::Entity::find()
+            .order_by_asc(rg_db::entities::webhook_delivery::Column::Id)
+            .all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|delivery| {
+                let payload: Value =
+                    serde_json::from_str(delivery.request_payload.as_deref().unwrap()).unwrap();
+                let release = &payload["release"];
+                (
+                    release["tag_name"].as_str().unwrap().to_string(),
+                    delivery.event,
+                    release["title"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        heard.sort();
+        heard
+    };
+    // Deliveries go on by themselves; what nobody was to hear would come first.
+    for _ in 0..600 {
+        if heard().await.iter().filter(|(tag, ..)| tag == "v2").count() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let line = |tag: &str, event: &str, title: &str| {
+        (tag.to_string(), event.to_string(), title.to_string())
+    };
+    assert_eq!(
+        heard().await,
+        [
+            line("v1", "release.created", "v1 at last"),
+            line("v2", "release.created", "v2"),
+            line("v2", "release.deleted", "v2"),
+        ]
+    );
+}

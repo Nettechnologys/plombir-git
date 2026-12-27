@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
+use rg_process::tool_cache::qualified_ref;
+
 use crate::blob_storage::LocalBlobStorage;
 
 /// Which ref's cache a job reads and writes (card_b7a25458b98b).
@@ -52,14 +54,6 @@ impl CacheScope {
             .chain(self.fallback.as_ref())
             .map(|scope| scoped_key_hash(scope, key))
             .collect()
-    }
-}
-
-fn qualified_ref(name: &str) -> String {
-    if name.starts_with("refs/") {
-        name.to_string()
-    } else {
-        format!("refs/heads/{name}")
     }
 }
 
@@ -141,11 +135,11 @@ async fn refuse_over_budget(
         .map_err(crate::storage_quota::QuotaError::into_service_error)
 }
 
-/// Publish a complete cache spool and upsert the row that owns it.
+/// Publish a complete cache spool and make it the archive its row names.
 ///
 /// Ownership of `spool` transfers only after its final rename succeeds. Every
 /// caller therefore gets the same ordering: policy/read preparation, durable
-/// intent, final write, metadata upsert, commit marker, intent close. A failed
+/// intent, final write, metadata, commit marker, intent close. A failed
 /// cleanup deliberately leaves the intent behind so recovery can retry after
 /// proving the exact `(repo_id, file_path)` has no owner.
 ///
@@ -177,8 +171,10 @@ pub async fn publish_from_spool(
     let policy = rg_db::ops::ci_retention_ops::get_policy(db, repo_id).await?;
     let replaced = rg_db::ops::ci_retention_ops::find_cache_entry(db, repo_id, key_hash).await?;
     refuse_over_budget(db, repo_id, replaced.as_ref(), size, limits).await?;
-    let replaced =
-        replaced.and_then(|entry| recorded_archive(repo_root, repo_id, &entry.file_path));
+    let replaces = replaced.map(|entry| entry.file_path);
+    let replaced = replaces
+        .as_deref()
+        .and_then(|recorded| recorded_archive(repo_root, repo_id, recorded));
     let publication_id = Uuid::new_v4().simple().to_string();
     let archive = directory.join(format!("{key_hash}.{publication_id}.tar"));
     let journal = LocalBlobStorage::new(repo_root.to_path_buf());
@@ -208,10 +204,11 @@ pub async fn publish_from_spool(
         None => None,
     };
 
-    let recorded = rg_db::ops::ci_retention_ops::upsert_cache_entry(
+    let recorded = rg_db::ops::ci_retention_ops::replace_cache_entry(
         db,
         repo_id,
         key_hash,
+        replaces.as_deref(),
         archive.to_string_lossy().as_ref(),
         size,
         Some(sha256),
@@ -232,11 +229,11 @@ pub async fn publish_from_spool(
         }
     };
 
-    // A concurrent publisher may replace this request between its upsert and
-    // the convergence read inside `upsert_cache_entry`. In that case the row
-    // returned here names the winner, so this request's archive is already the
-    // orphan and must follow the same guarded cleanup path as an ordinary DB
-    // failure.
+    // Another publication of the same key took the place of the row this one had
+    // read, or of this one right after. The row names that one's archive, and this
+    // one is in no use any more: it goes the way it does after a failure. Nobody
+    // else would find it, for the other one knows only what it has replaced
+    // itself (card_b54639cac659).
     if recorded.file_path != archive.to_string_lossy() {
         cleanup_uncommitted(&journal, &publication_id, repo_id, key_hash, &archive).await;
         discard_replaced(&journal, replaced, repo_id, key_hash).await;

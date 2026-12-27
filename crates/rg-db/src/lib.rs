@@ -18,6 +18,7 @@ pub mod entities;
 #[cfg(test)]
 mod entity_schema_guard;
 pub mod exact;
+pub mod far_date;
 #[cfg(test)]
 mod fts_rebuild_tests;
 pub mod instance_schema;
@@ -213,35 +214,70 @@ pub fn is_unique_violation_anyhow(error: &anyhow::Error) -> bool {
     })
 }
 
+/// What the backend's own error says about the other writers it met.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Contention {
+    /// The transaction is over, and the same one may go through now.
+    Refused,
+    /// It waited for a lock for as long as the backend lets it.
+    WaitedInVain,
+}
+
+/// Asked of the driver whose error it is, because the codes are not of one
+/// kind: PostgreSQL and SQLite answer `code()` with their own, MySQL with an
+/// SQLSTATE, which is `HY000` for most of what it says. Its number is elsewhere.
+fn contention_in(error: &sea_orm::DbErr) -> Option<Contention> {
+    use sea_orm::sqlx::{mysql::MySqlDatabaseError, postgres::PgDatabaseError};
+    use sea_orm::{RuntimeErr, SqlxError};
+
+    let (sea_orm::DbErr::Conn(runtime)
+    | sea_orm::DbErr::Exec(runtime)
+    | sea_orm::DbErr::Query(runtime)) = error
+    else {
+        return None;
+    };
+    let RuntimeErr::SqlxError(SqlxError::Database(database_error)) = runtime else {
+        return None;
+    };
+
+    if let Some(error) = database_error.try_downcast_ref::<MySqlDatabaseError>() {
+        return match error.number() {
+            // A deadlock, and on MariaDB a row changed since it was read.
+            1213 | 1020 => Some(Contention::Refused),
+            // `innodb_lock_wait_timeout`.
+            1205 => Some(Contention::WaitedInVain),
+            _ => None,
+        };
+    }
+    if let Some(error) = database_error.try_downcast_ref::<PgDatabaseError>() {
+        return match error.code() {
+            // A serialization failure and a deadlock.
+            "40001" | "40P01" => Some(Contention::Refused),
+            // `lock_timeout`.
+            "55P03" => Some(Contention::WaitedInVain),
+            _ => None,
+        };
+    }
+    match database_error.code().as_deref() {
+        // SQLite: BUSY, LOCKED and their WAL/shared-cache/timeout variants.
+        Some("5" | "6" | "261" | "262" | "517" | "518" | "773") => Some(Contention::Refused),
+        _ => None,
+    }
+}
+
 /// True when the backend reports that an entire transaction may be retried.
 ///
 /// These are concurrency outcomes, not connection failures: SQLite could not
 /// promote/hold a WAL write lock, PostgreSQL aborted on serialization/deadlock,
-/// or MySQL chose a deadlock/lock-wait victim. Callers must restart the *whole*
+/// or MySQL chose a deadlock victim. Callers must restart the *whole*
 /// transaction from a fresh read; retrying only the failed statement can reuse
 /// stale decisions.
+///
+/// Not a wait for a lock that ran out ([`is_contention`] knows it): that was the
+/// whole time a caller has, 50 seconds on MySQL, and another try would wait as
+/// long again.
 pub fn is_retryable_transaction_error(error: &sea_orm::DbErr) -> bool {
-    use sea_orm::{RuntimeErr, SqlxError};
-
-    let runtime = match error {
-        sea_orm::DbErr::Conn(runtime)
-        | sea_orm::DbErr::Exec(runtime)
-        | sea_orm::DbErr::Query(runtime) => runtime,
-        _ => return false,
-    };
-    let RuntimeErr::SqlxError(SqlxError::Database(database_error)) = runtime else {
-        return false;
-    };
-
-    matches!(
-        database_error.code().as_deref(),
-        // SQLite: BUSY, LOCKED and their WAL/shared-cache/timeout variants.
-        Some("5" | "6" | "261" | "262" | "517" | "518" | "773")
-            // PostgreSQL: serialization failure and deadlock detected.
-            | Some("40001" | "40P01")
-            // MySQL/MariaDB: lock wait timeout and deadlock victim.
-            | Some("1205" | "1213")
-    )
+    contention_in(error) == Some(Contention::Refused)
 }
 
 /// [`is_retryable_transaction_error`] for a `DbErr` wrapped in `anyhow` context.
@@ -251,6 +287,12 @@ pub fn is_retryable_transaction_error_anyhow(error: &anyhow::Error) -> bool {
             .downcast_ref::<sea_orm::DbErr>()
             .is_some_and(is_retryable_transaction_error)
     })
+}
+
+/// True when other writers are all that was in the way: the request may be made
+/// again later, whether or not the server should try it again by itself.
+pub fn is_contention(error: &sea_orm::DbErr) -> bool {
+    contention_in(error).is_some()
 }
 
 // ── Identity of a live database instance ────────────────────────────────
@@ -639,6 +681,7 @@ async fn connect_mysql(
         .min_connections(1)
         .acquire_timeout(Duration::from_secs(connect_secs))
         .idle_timeout(Duration::from_secs(idle_secs))
+        .after_connect(|connection, _pool| Box::pin(write_what_has_changed(connection)))
         .connect_with(conn_opts)
         .await
         .with_context(|| {
@@ -649,6 +692,32 @@ async fn connect_mysql(
         })?;
     tracing::info!("Connected to MySQL");
     Ok(SqlxMySqlConnector::from_sqlx_mysql_pool(pool))
+}
+
+/// Let a transaction write a row that has changed since it read it.
+///
+/// MySQL does. MariaDB refuses with an error since `innodb_snapshot_isolation`
+/// is on by default, and most transactions here are not begun again after one
+/// (card_f29a1809b232). MySQL and an older MariaDB do not know the setting.
+async fn write_what_has_changed(
+    connection: &mut sea_orm::sqlx::MySqlConnection,
+) -> Result<(), sea_orm::sqlx::Error> {
+    use sea_orm::sqlx::{mysql::MySqlDatabaseError, Error, Executor as _};
+
+    const UNKNOWN_SYSTEM_VARIABLE: u16 = 1193;
+    match connection
+        .execute("SET SESSION innodb_snapshot_isolation = OFF")
+        .await
+    {
+        Err(Error::Database(error))
+            if error
+                .try_downcast_ref::<MySqlDatabaseError>()
+                .is_some_and(|error| error.number() == UNKNOWN_SYSTEM_VARIABLE) =>
+        {
+            Ok(())
+        }
+        done => done.map(|_| ()),
+    }
 }
 
 /// Rebuild full-text search indexes from the main tables.

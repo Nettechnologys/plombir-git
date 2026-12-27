@@ -9,6 +9,7 @@
     type ReleaseAsset,
   } from '#lib/api/client.svelte';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import {
     LatestRepositoryResourceRequestFence,
     type RepositoryResourceRequestClaim,
@@ -501,7 +502,7 @@
   </div>
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -760,8 +761,8 @@
 
   .btn-primary {
     padding: 6px 16px;
-    background: var(--orange);
-    color: #fff;
+    background: var(--fill-orange);
+    color: var(--on-fill);
     border: none;
     border-radius: var(--radius);
     font-size: 14px;
@@ -770,7 +771,7 @@
     text-decoration: none;
   }
   .btn-primary:hover {
-    background: #e09a1e;
+    background: var(--fill-orange-hover);
     text-decoration: none;
   }
 
@@ -799,14 +800,14 @@
 
   .btn-danger {
     padding: 5px 12px;
-    background: var(--red-dim);
-    border: 1px solid var(--red);
+    background: var(--fill-red);
+    border: 1px solid var(--fill-red);
     border-radius: var(--radius);
-    color: #fff;
+    color: var(--on-fill);
     font-size: 13px;
     cursor: pointer;
   }
-  .btn-danger:hover { background: var(--red); }
+  .btn-danger:hover { background: var(--fill-red-hover); }
   .btn-danger:disabled { opacity: 0.5; cursor: not-allowed; }
 .loading-text {
     color: var(--text-secondary);
@@ -865,13 +866,13 @@
   }
 
   .badge.latest {
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
   }
 
   .badge.prerelease {
-    background: var(--yellow-dim);
-    color: #fff;
+    background: var(--fill-yellow);
+    color: var(--on-fill);
   }
 
   .badge.draft {
@@ -1009,7 +1010,7 @@
     color: var(--text-secondary);
   }
 
-  .attestation-badge.verified { border-color: var(--green, var(--border)); color: var(--green, var(--text-secondary)); }
+  .attestation-badge.verified { border-color: var(--green); color: var(--green); }
   .attestation-badge.failed { border-color: var(--red); color: var(--red); }
   /* Neutral on purpose: "could not be checked" is not an alarm. */
   .attestation-badge.undeterminable { color: var(--text-secondary); }

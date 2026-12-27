@@ -27,9 +27,9 @@
 Databases: SQLite, PostgreSQL, and MySQL are all supported and selected at
 runtime from the scheme of `--db-url` / `[database].url` — no feature rebuild
 required. MySQL has to be 8.0 or newer: branch, tag, file and package names are
-told apart by case, which takes a collation older servers do not have. On MySQL
-the second of two names that only look the same, `é` in one code point and in two,
-is refused where a name has to be the only one of its kind.
+told apart by case, which takes a collation older servers do not have. MariaDB
+is used through the same scheme and has to be 10.10.1 or newer; on one that ran
+version 0.4.6 or older, [look for limits it lost](cli.md#limits-mariadb-lost).
 
 Commit signatures are checked against public keys registered at **Settings →
 Commit Signing Keys** (or `GET/POST/DELETE /api/v1/users/signing-keys`). GPG
@@ -88,6 +88,7 @@ changes, whoever asks:
 | Limit | |
 |-------|---|
 | Files listed | 1000, the first ones by path |
+| Entries of the two trees that are compared | 200 000 that differ, directories included; 32 MiB of paths; 30 seconds |
 | Patch of one file | 256 KiB |
 | All patches together | 2 MiB |
 | File that is read | 8 MiB, and 128 MiB of all files together |
@@ -100,14 +101,30 @@ What is past them is left out and said to be:
 | `truncated` | something was left out |
 | `truncation_reason` | `too_many_files`, `diff_too_large` or `file_too_large`: the first of them that applies |
 | `files_complete` | whether every changed file is listed; `stats.files_changed` counts them all |
+| `stats.at_least` | the comparison itself ended at its limit: there are more changed files than `stats.files_changed`, the listed ones are not the first, and none has a patch |
+| `stats.attributes_ignored` | the `.gitattributes` for the changed files take more than 4 MiB, or are looked for in more than 100,000 directories: the line counts are made without them and include files marked as binary |
 | `files_changed[].patch_omitted` | why this file has `patch: null` and no `lines`: `file_too_large`, or `diff_too_large` when the files before it had filled the answer |
 
 A patch is there in full or not at all. A file that was not read has `0` for
 `additions` and `deletions`, and the totals do not count it. `base_sha` and
 `head_sha`, `parent_sha` and `sha` for a commit, name the two commits: `git diff`
 between them in a clone shows the rest. CODEOWNERS and the merge itself go by all
-files, not by the listed ones. A comparison also lists at most 250 commits, fewer
+files, not by the listed ones. With `stats.at_least`, CODEOWNERS asks every owner
+it names, and a workflow with a `paths` or `paths-ignore` filter runs. A comparison also lists at most 250 commits, fewer
 if their messages take more than 1 MiB, and cuts a message at 64 KiB.
+
+The merge has limits of its own, because a few objects can name millions of
+files. If the pull request and its base branch together change more than 500,000
+files and directories since their merge base, or both change more than 100,000 of
+the same ones, a merge, squash or rebase is refused with `409` before it begins,
+and an entry of the merge queue fails with the same reason and is not tried
+again. So it is when the `.gitattributes` beside the changed files are more than
+4 MiB together: a merge that ignored them could be wrong. Merge the two in a clone
+and push the result. A rebase is held to the same limits for each of its commits
+as well, and to two minutes for all of them.
+
+Every way to merge goes by the `.gitattributes` of the branch it merges into, as a
+clone does. The merge queue needs git 2.41 or newer on the server for that.
 
 ## Merge queue
 
@@ -161,11 +178,18 @@ needs a session or PAT with repository write access.
 A release that was being published when the server stopped, or lost its database,
 is left as a draft as well. Send the same request again, or publish the draft.
 
-Configured repository, organization and system webhooks remain trusted
-integrations. The existing `release.created` event includes draft metadata;
-this change does not remove that delivery to configured webhook destinations.
+Webhooks hear nothing of a draft, neither when it is saved nor when it is
+deleted. `release.created` is sent when a release becomes public: once for one
+created without a draft, and each time a draft is published. Editing a published
+release sends nothing.
 
 ## LDAP names
+
+A directory does not tell `alice` from `Alice`, so a person signs in to a
+directory account with its username in any case, also after the directory has
+changed how it writes the name. Two accounts that already differ only in case are
+kept apart: each is signed in to under its exact username, and the server names
+the pair in its log at startup.
 
 Accounts, organizations and bots share an owner namespace. Creating a bot or
 organization checks enabled LDAP directories before taking a locally free name,
@@ -189,6 +213,14 @@ Deactivating an account revokes its existing sessions and pending address-change
 links. Reactivation does not restore them. PATs, SSH keys and passkeys are
 suspended while the account is inactive and become usable after reactivation.
 
+What the account set going stops with it. In its personal repositories no
+schedule runs, no mirror is synced in either direction and no deploy key opens
+anything until it is active again; an organization's repositories go on. An
+import it started writes nothing more and ends as failed: start it again to go
+on from there. An auto-merge it enabled is called off. A CI job already running
+finishes, but gets no new workload identity in its name. It is sent no
+notifications, and finds none from that time when it is back.
+
 The login form offers **Remember me for 30 days** for password, passkey and SSO
 sign-in, including accounts with a second factor. Checked sessions renew on
 page navigation, at most once every five minutes, for thirty days of inactivity.
@@ -200,6 +232,12 @@ With the checkbox clear, the auth cookie has no persistent lifetime and the
 signed token expires within seven days. Browsers may restore session cookies
 when restoring a previous browsing session; use **Sign out** on a shared device.
 Sign out invalidates the account's sessions on every device, as before.
+Whatever ends those sessions, a replaced password included, also ends a sign-in
+that still waits for its second factor: it starts again from the first step.
+An open page stops receiving live notifications and job logs at that moment, and
+a job log also closes when its reader loses the repository: removed from it or
+from its organization, or the repository deleted or given to somebody else. A
+change made with a server command reaches open pages within 30 seconds.
 Existing sessions and API clients that omit `remember_me` keep their previous
 seven-day policy; a fresh login is needed to select the new behavior.
 
@@ -264,9 +302,10 @@ step-up completion require the account generation proved before the assertion;
 a factor reset during the ceremony cannot produce a session after that reset.
 
 The same check protects issuance of personal and bot tokens, SSH and signing
-keys, repository deploy keys, passkey registration and removal, SSO linking,
-runner registration, agent-run profiles, and administrator actions that create
-users, grant administrator status, reset credentials or configure providers.
+keys, repository deploy keys, passkey registration and removal, linking and
+unlinking an SSO identity, runner registration, agent-run profiles, and
+administrator actions that create users, grant administrator status, reset
+credentials or configure providers.
 PATs cannot use these login-session-only routes. Ordinary Git/API automation and
 emergency revocation of PATs and SSH/signing/deploy keys retain their existing
 permission checks; they do not acquire interactive MFA prompts.
@@ -306,6 +345,8 @@ For an MFA account the proof must cover its **current** factor, even if a passwo
 was entered recently. A completed MFA login/step-up or verified passkey starts the
 ten-minute window; another prompt is unnecessary while that proof remains fresh.
 After it expires, the SPA asks for confirmation and retries the refused action once.
+An account without a password confirms with a passkey or through any provider it is
+linked to that is switched on, whichever one it was created through.
 PATs cannot perform these security-administration writes, even with `repo` or
 `admin` scope. This is an API compatibility change in 0.4.1. Mixed metadata and
 visibility patches are refused as a whole; supplying a visibility field requires
@@ -437,6 +478,8 @@ on every push to its branch. A pull request older than that may have one that
 was never fetched, or that an earlier version deleted as unreachable; the diff
 then returns HTTP 409 with `reason: head_source_unavailable`. Merging a frozen PR returns the same refusal;
 auto-merge remains pending, and a merge-queue entry fails without starting CI.
+An entry fails the same way when whoever queued it was deactivated or may no
+longer write to the repository; for a bot, its owner's account counts too.
 Approval of fork CI is a separate requirement and never replaces source rights.
 
 Already copied objects are not erased by revocation. A source administrator can

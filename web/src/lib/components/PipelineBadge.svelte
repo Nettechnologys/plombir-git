@@ -9,24 +9,22 @@
 
   let { status }: Props = $props();
 
-  const statusConfig: Record<string, { color: string; bg: string }> = {
-    pending:  { color: 'var(--warning-text)',  bg: 'var(--warning-bg)' },
-    running:  { color: 'var(--accent)',  bg: 'rgba(88, 166, 255, 0.15)' },
-    manual:   { color: 'var(--warning-text)',  bg: 'var(--warning-bg)' },
-    waiting_approval: { color: 'var(--warning-text)', bg: 'var(--warning-bg)' },
-    success:  { color: 'var(--green)',   bg: 'rgba(63, 185, 80, 0.15)' },
-    failed:   { color: 'var(--red)',     bg: 'rgba(248, 81, 73, 0.15)' },
-    failure:  { color: 'var(--red)',     bg: 'rgba(248, 81, 73, 0.15)' },
-    error:    { color: 'var(--red)',     bg: 'rgba(248, 81, 73, 0.15)' },
-    canceled: { color: 'var(--text-muted)', bg: 'rgba(110, 118, 129, 0.15)' },
-    cancelled: { color: 'var(--text-muted)', bg: 'rgba(110, 118, 129, 0.15)' },
-    skipped:  { color: 'var(--text-muted)', bg: 'rgba(110, 118, 129, 0.15)' },
+  // The colours are classes, so `contrast.test.ts` measures them.
+  const KIND: Record<string, string> = {
+    running: 'running',
+    success: 'success',
+    failed: 'failed',
+    failure: 'failed',
+    error: 'failed',
+    canceled: 'over',
+    cancelled: 'over',
+    skipped: 'over',
   };
 
-  const cfg = $derived(statusConfig[status] || statusConfig.pending);
+  const kind = $derived(KIND[status] ?? 'waiting');
 </script>
 
-<span class="badge" style="color: {cfg.color}; background: {cfg.bg}">
+<span class="badge {kind}">
   {#if status === 'running'}
     <span class="spinner"></span>
   {:else if status === 'success'}
@@ -57,6 +55,12 @@
     font-size: 12px;
     font-weight: 600;
   }
+
+  .waiting { color: var(--warning-text); background: var(--warning-bg); }
+  .running { color: var(--accent-weak-text); background: var(--accent-weak); }
+  .success { color: var(--success-text); background: var(--success-bg); }
+  .failed { color: var(--danger-text); background: var(--danger-bg); }
+  .over { color: var(--text-secondary); background: var(--neutral-bg); }
 
   .spinner {
     width: 10px;

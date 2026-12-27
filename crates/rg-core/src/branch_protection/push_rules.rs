@@ -214,7 +214,9 @@ pub async fn load_receive_pack_policy(
         undeletable_refs,
         write_ref_scope: write_ref_prefix.map(str::to_owned),
         before_publish: Some(Arc::new(record)),
+        keep_objects: Some(Arc::new(crate::repo::objects::ObjectsOf(repo_id))),
         reload: None,
+        admission: None,
     })
 }
 

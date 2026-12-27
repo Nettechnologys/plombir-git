@@ -65,6 +65,9 @@ async fn seed(base: &str, db: &DatabaseConnection, who: &str) -> (String, i64, i
     let key = rg_core::auth::encryption::derive_key(crate::common::TEST_ENCRYPTION_KEY);
     let mask =
         rg_core::auth::encryption::encrypt(&serde_json::json!([SECRET]).to_string(), &key).unwrap();
+    rg_db::ops::runner_ops::mark_polling_runner_online(db, runner.id)
+        .await
+        .unwrap();
     rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(db, job.id, runner.id, &mask, None)
         .await
         .unwrap();

@@ -4,6 +4,7 @@
   import { auth } from '#lib/api/client.svelte';
   import { setToken } from '#lib/api/client.svelte';
   import { fetchUser } from '#lib/stores/auth.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { createT } from '#lib/i18n';
   import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '#lib/passwordPolicy';
 
@@ -86,22 +87,20 @@
     </div>
 
     {#if success}
-      <div class="success-banner">
+      <div class="success-banner" role="status">
         {t('auth.reset_password.success')}
       </div>
       <a href="/dashboard" class="btn-secondary" style="display:flex;margin-top:16px;">
         {t('auth.reset_password.go_dashboard')}
       </a>
     {:else if !token}
-      <div class="error-banner">
-        {t('auth.reset_password.invalid_link')}
-      </div>
+      <ErrorBanner message={t('auth.reset_password.invalid_link')} />
       <a href="/forgot-password" class="btn-secondary" style="display:flex;margin-top:16px;">
         {t('auth.reset_password.request_reset')}
       </a>
     {:else}
       {#if localError}
-        <div class="error-banner">{localError}</div>
+        <ErrorBanner message={localError} />
       {/if}
 
       <form onsubmit={handleSubmit}>
@@ -144,8 +143,8 @@
 
 <style>
   .reset-card {
-    background: var(--card-bg, #fff);
-    border: 1px solid var(--border, #e5e7eb);
+    background: var(--card-bg);
+    border: 1px solid var(--border);
     border-radius: 8px;
     padding: 32px;
     width: 100%;
@@ -158,25 +157,25 @@
   .reset-header h1 {
     margin: 0 0 8px;
     font-size: 24px;
-    color: var(--text, #1f2937);
+    color: var(--text);
   }
   .subtitle {
     margin: 0;
-    color: var(--text-muted, #6b7280);
+    color: var(--text-muted);
     font-size: 14px;
   }
   label {
     display: block;
     margin-bottom: 16px;
     font-weight: 500;
-    color: var(--text, #1f2937);
+    color: var(--text);
   }
   input {
     display: block;
     width: 100%;
     margin-top: 4px;
     padding: 8px 12px;
-    border: 1px solid var(--border, #d1d5db);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     font-size: 14px;
     box-sizing: border-box;
@@ -184,8 +183,8 @@
   .btn-primary {
     width: 100%;
     padding: 10px 16px;
-    background: var(--accent, #4f46e5);
-    color: #fff;
+    background: var(--fill-accent);
+    color: var(--on-fill);
     border: none;
     border-radius: 6px;
     font-size: 14px;
@@ -197,21 +196,12 @@
   }
   .btn-secondary {
     padding: 10px 16px;
-    background: var(--bg-secondary, #f3f4f6);
-    color: var(--text, #1f2937);
-    border: 1px solid var(--border, #d1d5db);
+    background: var(--bg-secondary);
+    color: var(--text);
+    border: 1px solid var(--border);
     border-radius: 6px;
     font-size: 14px;
     text-decoration: none;
-  }
-.success-banner {
-    background: #f0fdf4;
-    border: 1px solid #bbf7d0;
-    color: #16a34a;
-    padding: 14px 18px;
-    border-radius: 6px;
-    font-size: 14px;
-    line-height: 1.5;
   }
   .footer {
     text-align: center;
@@ -219,7 +209,7 @@
     font-size: 14px;
   }
   .footer a {
-    color: var(--accent, #4f46e5);
+    color: var(--accent);
     text-decoration: none;
   }
 </style>

@@ -43,6 +43,7 @@ use rg_git::kept_refs;
 use sea_orm::DatabaseConnection;
 
 use crate::blocking::change_repository;
+use crate::repo::objects;
 
 use super::scratch_ref::ScratchRef;
 use super::service::{repository_namespace, resolve_ref_sha, run_fork_fetch};
@@ -405,27 +406,30 @@ pub(crate) async fn follow_with(
         .await?
         .context("the pull request's repository is gone")?;
     let base_path = path_of(db, repo_root, &base).await?;
-    match source {
-        // A private fork its author may no longer publish from gives nothing:
-        // the pull request stays at the head it had.
-        super::fork_source::Source::Unavailable => Err(super::fork_source::unavailable()),
-        super::fork_source::Source::SameRepository => {
-            replace_head(&base_path, pr.id, pr.head_sha.as_deref(), sha).await
-        }
-        super::fork_source::Source::Available(fork) => {
-            let head = head_ref(pr.id);
-            let held = kept_refs::under(&base_path, &head).await?;
-            if held.contains(&(head, sha.to_string())) {
-                return Ok(());
+    let follow = async {
+        match source {
+            // A private fork its author may no longer publish from gives nothing:
+            // the pull request stays at the head it had.
+            super::fork_source::Source::Unavailable => Err(super::fork_source::unavailable()),
+            super::fork_source::Source::SameRepository => {
+                replace_head(&base_path, pr.id, pr.head_sha.as_deref(), sha).await
             }
-            let fork_path = path_of(db, repo_root, &fork).await?;
-            let pending =
-                bring_from_fork(&base_path, &fork_path, &pr.head_branch, Some(sha)).await?;
-            let replaced = replace_head(&base_path, pr.id, pr.head_sha.as_deref(), sha).await;
-            pending.discard().await;
-            replaced
+            super::fork_source::Source::Available(fork) => {
+                let head = head_ref(pr.id);
+                let held = kept_refs::under(&base_path, &head).await?;
+                if held.contains(&(head, sha.to_string())) {
+                    return Ok(());
+                }
+                let fork_path = path_of(db, repo_root, &fork).await?;
+                let pending =
+                    bring_from_fork(&base_path, &fork_path, &pr.head_branch, Some(sha)).await?;
+                let replaced = replace_head(&base_path, pr.id, pr.head_sha.as_deref(), sha).await;
+                pending.discard().await;
+                replaced
+            }
         }
-    }
+    };
+    objects::while_kept(repo_root, base.id, follow).await
 }
 
 async fn path_of(
@@ -797,6 +801,18 @@ impl Settled {
 /// refs; only those of `only`, if given. Only adds: a ref that is there is
 /// right, or is ahead of its row.
 async fn hold_rows_of(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repo_path: &Path,
+    repository: &Repository,
+    only: Option<i64>,
+) -> Result<Settled> {
+    let hold = hold_rows_in_place(db, repo_root, repo_path, repository, only);
+    objects::while_kept(repo_root, repository.id, hold).await
+}
+
+/// [`hold_rows_of`], under the lock that keeps the objects of the repository.
+async fn hold_rows_in_place(
     db: &DatabaseConnection,
     repo_root: &Path,
     repo_path: &Path,

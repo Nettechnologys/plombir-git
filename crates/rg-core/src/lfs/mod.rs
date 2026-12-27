@@ -3,6 +3,8 @@ pub mod activity;
 pub mod fetch;
 pub mod gc;
 pub(crate) mod hold;
+#[cfg(test)]
+mod lock_limits_tests;
 pub mod locks;
 pub mod pointer;
 pub mod receive;

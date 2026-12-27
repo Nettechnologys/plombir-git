@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import { packages } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
   import { packageFormatLabel } from '#lib/packageFormats';
@@ -86,7 +87,7 @@
   </div>
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -192,8 +193,8 @@
     border-radius: 10px;
     font-size: 12px;
     font-weight: 600;
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
   }
 
   .package-desc {

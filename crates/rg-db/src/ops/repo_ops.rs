@@ -22,6 +22,9 @@ use crate::entities::{
     user,
 };
 use crate::namespace_locks::{lock_accounts, lock_organizations};
+use crate::ops::runner_ops::{
+    begin_reading_committed, runners_go, try_again, until_all_seen, RowGoes, RowsGone, Try,
+};
 
 /// Count non-deleted repositories — backs the `plombir_git_repositories` gauge.
 pub async fn count_non_deleted(db: &DatabaseConnection) -> Result<u64> {
@@ -30,6 +33,29 @@ pub async fn count_non_deleted(db: &DatabaseConnection) -> Result<u64> {
         .count(db)
         .await
         .context("db: count non-deleted repositories")
+}
+
+/// The repositories that may do something by themselves: run a schedule, follow
+/// or feed a mirror, open to a deploy key.
+///
+/// A personal one stops with the account it belongs to, and goes on when that
+/// account does. One of an organization belongs to nobody in particular.
+pub(crate) fn acts_by_itself() -> Condition {
+    Condition::any()
+        .add(repository::Column::OrgId.is_not_null())
+        .add(repository::Column::OwnerId.in_subquery(super::user_ops::accounts_that_can_act()))
+}
+
+/// [`acts_by_itself`] of one repository.
+pub async fn may_act_by_itself(db: &DatabaseConnection, repository: &Repo) -> Result<bool> {
+    if repository.org_id.is_some() {
+        return Ok(true);
+    }
+    Ok(
+        super::user_ops::finalize_standing_credential_owner(db, repository.owner_id)
+            .await?
+            .is_some_and(|owner| owner.is_usable()),
+    )
 }
 
 /// One page of the repositories whose own workflows may be scheduled, in id
@@ -60,6 +86,7 @@ pub async fn list_schedulable_after(
                     .to_owned(),
             ),
         )
+        .filter(acts_by_itself())
         .filter(repository::Column::Id.gt(after_id))
         .order_by_asc(repository::Column::Id)
         .limit(limit)
@@ -683,46 +710,74 @@ pub async fn set_default_branch(db: &DatabaseConnection, id: i64, branch: &str) 
     Ok(updated.rows_affected == 1)
 }
 
-/// Write the description and visibility a repository administrator edits.
-///
-/// `None` leaves a field as it is; `Some(None)` clears the description.
+/// What a repository administrator edits. `None` leaves a field as it is.
+#[derive(Clone, Debug, Default)]
+pub struct SettingsUpdate {
+    /// `Some(None)` clears it.
+    pub description: Option<Option<String>>,
+    pub is_private: Option<bool>,
+    /// `HEAD` of the repository has moved there already.
+    pub default_branch: Option<String>,
+    /// The line of the audit log for a visibility that does change.
+    pub visibility_audit: Option<super::audit_log_ops::AuditEntry>,
+}
+
+impl SettingsUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.description.is_none() && self.is_private.is_none() && self.default_branch.is_none()
+    }
+}
+
+/// Write the settings a repository administrator edits, all of them or none.
 /// Returns whether a live row was updated — `false` means the repository was
-/// deleted underneath the caller.
+/// deleted underneath the caller. An error that is not
+/// [`crate::CommitOutcomeUnknown`] has written nothing.
 pub async fn update_settings(
     db: &DatabaseConnection,
     id: i64,
-    description: Option<Option<String>>,
-    is_private: Option<bool>,
+    settings: &SettingsUpdate,
 ) -> Result<bool> {
-    crate::contention::retry_transaction("change repository settings", || {
-        update_settings_once(db, id, description.clone(), is_private)
+    crate::contention::retry_transaction("change repository settings", || async {
+        let transaction = db.begin().await?;
+        let updated = write_settings(&transaction, id, settings).await?;
+        crate::commit_transaction(transaction, "db: commit repository settings").await?;
+        Ok(updated)
     })
     .await
 }
 
-async fn update_settings_once(
-    db: &DatabaseConnection,
+/// [`update_settings`] as a part of `transaction`.
+async fn write_settings(
+    transaction: &DatabaseTransaction,
     id: i64,
-    description: Option<Option<String>>,
-    is_private: Option<bool>,
+    settings: &SettingsUpdate,
 ) -> Result<bool> {
-    let transaction = db.begin().await?;
+    let is_private = settings.is_private;
     RepoEntity::update_many()
         .col_expr(
             repository::Column::UpdatedAt,
             Expr::col(repository::Column::UpdatedAt).into(),
         )
         .filter(repository::Column::Id.eq(id))
-        .exec(&transaction)
+        .exec(transaction)
         .await?;
-    let previous = RepoEntity::find_by_id(id).one(&transaction).await?;
+    let previous = RepoEntity::find_by_id(id).one(transaction).await?;
     let visibility_changed = previous
         .as_ref()
         .is_some_and(|row| is_private.is_some_and(|value| row.is_private != value));
     let mut update =
         RepoEntity::update_many().col_expr(repository::Column::UpdatedAt, Expr::value(Utc::now()));
-    if let Some(description) = description {
-        update = update.col_expr(repository::Column::Description, Expr::value(description));
+    if let Some(description) = &settings.description {
+        update = update.col_expr(
+            repository::Column::Description,
+            Expr::value(description.clone()),
+        );
+    }
+    if let Some(branch) = &settings.default_branch {
+        update = update.col_expr(
+            repository::Column::DefaultBranch,
+            Expr::value(branch.as_str()),
+        );
     }
     if let Some(is_private) = is_private {
         update = update.col_expr(repository::Column::IsPrivate, Expr::value(is_private));
@@ -730,12 +785,12 @@ async fn update_settings_once(
     let updated = update
         .filter(repository::Column::Id.eq(id))
         .filter(repository::Column::DeletedAt.is_null())
-        .exec(&transaction)
+        .exec(transaction)
         .await
         .context("db: update repository settings")?;
     if updated.rows_affected == 1 && visibility_changed {
         super::security_notification_ops::repo_event(
-            &transaction,
+            transaction,
             id,
             crate::notification::Event::RepositorySecurityChanged,
             if is_private == Some(true) {
@@ -746,8 +801,8 @@ async fn update_settings_once(
             &[],
         )
         .await?;
+        super::audit_log_ops::insert_with(transaction, settings.visibility_audit.as_ref()).await?;
     }
-    transaction.commit().await?;
     Ok(updated.rows_affected == 1)
 }
 
@@ -825,7 +880,7 @@ pub async fn soft_delete_unless_mirror_syncing(
     id: i64,
     stale_before: DateTimeUtc,
 ) -> Result<RepositoryRetirement> {
-    crate::contention::retry_transaction("retire a repository", || {
+    until_all_seen("retire a repository", || {
         soft_delete_unless_mirror_syncing_once(db, id, stale_before, None)
     })
     .await
@@ -839,7 +894,7 @@ pub async fn soft_delete_with_audit(
     stale_before: DateTimeUtc,
     audit: &super::audit_log_ops::AuditEntry,
 ) -> Result<RepositoryRetirement> {
-    crate::contention::retry_transaction("retire a repository", || {
+    until_all_seen("retire a repository", || {
         soft_delete_unless_mirror_syncing_once(db, id, stale_before, Some(audit))
     })
     .await
@@ -850,9 +905,10 @@ async fn soft_delete_unless_mirror_syncing_once(
     id: i64,
     stale_before: DateTimeUtc,
     audit: Option<&super::audit_log_ops::AuditEntry>,
-) -> Result<RepositoryRetirement> {
-    let transaction = db
-        .begin()
+) -> Result<Try<RepositoryRetirement>> {
+    // Its reads have to see what others committed since it began: a mirror pass
+    // it waited for, and a job that a runner of the repository took.
+    let transaction = begin_reading_committed(db)
         .await
         .context("db: begin guarded repository soft delete")?;
 
@@ -878,7 +934,7 @@ async fn soft_delete_unless_mirror_syncing_once(
             .rollback()
             .await
             .context("db: roll back a soft delete a mirror sync is holding")?;
-        return Ok(RepositoryRetirement::MirrorSyncInFlight);
+        return Ok(Try::Went(RepositoryRetirement::MirrorSyncInFlight));
     }
 
     // No route addresses a deleted repository's hooks any more, yet each one
@@ -929,23 +985,34 @@ async fn soft_delete_unless_mirror_syncing_once(
         .await
         .context("db: retire the record of repository pushes")?;
 
-    // A soft delete cannot cascade to runners. Return any jobs still owned by
+    // A soft delete cannot cascade to runners. Settle any jobs still owned by
     // one before removing its credential; both writes must roll back with the
     // repository if either fails. The normal routed deletion refuses active
     // pipelines, but this also covers direct callers and stale assignments.
-    let runners = runner::Entity::find()
+    // No runner is added meanwhile: that locks the repository's row first.
+    // Nothing follows the end of a job here: its repository is gone.
+    let runners: Vec<i64> = runner::Entity::find()
         .filter(runner::Column::RepoId.eq(id))
+        .order_by_asc(runner::Column::Id)
         .all(&transaction)
         .await
-        .context("db: find repository runners to retire")?;
-    for runner in runners {
-        crate::ops::pipeline_ops::reset_runner_jobs(&transaction, runner.id).await?;
+        .context("db: find repository runners to retire")?
+        .iter()
+        .map(|runner| runner.id)
+        .collect();
+    let work = crate::ops::pipeline_ops::work_of_runners(&transaction, &runners).await?;
+    crate::ops::pipeline_ops::take_back_runner_jobs(
+        &transaction,
+        &work,
+        crate::ops::pipeline_ops::RunnerGoes::Removed,
+    )
+    .await?;
+    // One that an administrator removed meanwhile left no job behind, but the
+    // others have yet to go.
+    match runners_go(&transaction, &runners, RowGoes::Deleted, &work).await? {
+        RowsGone::Gone => {}
+        RowsGone::NoSuchRunner | RowsGone::TookAnother => return try_again(transaction).await,
     }
-    runner::Entity::delete_many()
-        .filter(runner::Column::RepoId.eq(id))
-        .exec(&transaction)
-        .await
-        .context("db: retire repository runners")?;
 
     super::security_notification_ops::repo_event(
         &transaction,
@@ -960,7 +1027,7 @@ async fn soft_delete_unless_mirror_syncing_once(
         .commit()
         .await
         .context("db: commit guarded repository soft delete")?;
-    Ok(RepositoryRetirement::Deleted)
+    Ok(Try::Went(RepositoryRetirement::Deleted))
 }
 
 /// How many repository ids one `stars_count` refresh statement may name.
@@ -1524,6 +1591,9 @@ impl MovedKeyPrefix<'_> {
 /// metadata rewrite must roll the repository-row update back so `rg-core` can
 /// safely return every storage namespace to its source.
 ///
+/// `settings` are changed with it: what a request asks for together happens
+/// together.
+///
 /// Both lifecycle ends are locked in the same transaction as the ownership
 /// update. That makes transfer and retirement linearisable: whichever lifecycle
 /// gets the lock first is the one the other observes.
@@ -1551,6 +1621,8 @@ pub async fn transfer_owner(
     destination_repo_name: &str,
     package_keys: MovedKeyPrefix<'_>,
     oci_keys: MovedKeyPrefix<'_>,
+    settings: &SettingsUpdate,
+    audit: Option<&super::audit_log_ops::AuditEntry>,
 ) -> Result<TransferOwnerOutcome> {
     let transaction = db.begin().await.context("db: begin repository transfer")?;
 
@@ -1610,7 +1682,7 @@ pub async fn transfer_owner(
             return Ok(refusal);
         }
     };
-    let moved = write_repository_owner(
+    let mut moved = write_repository_owner(
         &transaction,
         repo_id,
         owner_id,
@@ -1618,6 +1690,13 @@ pub async fn transfer_owner(
         destination_repo_name,
     )
     .await?;
+    if !settings.is_empty() {
+        write_settings(&transaction, repo_id, settings).await?;
+        moved = RepoEntity::find_by_id(repo_id)
+            .one(&transaction)
+            .await?
+            .context("repo not found after updating its settings")?;
+    }
     // The address the repository left leads to it from now on, and the one it
     // took is no longer anyone else's redirect — in the transaction that moves
     // it, so the two can never disagree (card_e83bf21a5e5b).
@@ -1717,6 +1796,7 @@ pub async fn transfer_owner(
         )
         .await?;
     }
+    super::audit_log_ops::insert_with(&transaction, audit).await?;
     transaction
         .commit()
         .await

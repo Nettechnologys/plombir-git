@@ -1,13 +1,15 @@
 <script lang="ts">
   import { page } from '$app/state';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
-  import { wiki } from '#lib/api/client.svelte';
+  import { ApiError, wiki } from '#lib/api/client.svelte';
+  import { isWikiAddress } from '#lib/api/wiki';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
   import { renderMarkdown } from '#lib/utils/markdown';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -21,6 +23,9 @@
   let error = $state('');
   let editing = $state(false);
   let editContent = $state('');
+  // The version the edit is made of, and the page as somebody else left it since.
+  let editVersion = $state<number | undefined>(undefined);
+  let conflict = $state<any>(null);
   let renderedHtml = $state('');
   let toc = $state<{ id: string; text: string; level: number }[]>([]);
   // History
@@ -52,6 +57,8 @@
     error = '';
     editing = false;
     editContent = '';
+    editVersion = undefined;
+    conflict = null;
     renderedHtml = '';
     toc = [];
     showHistory = false;
@@ -128,17 +135,48 @@
     const expectedTitle = title;
     const expectedRoute = routeGeneration;
     const content = editContent;
+    const version = editVersion;
     pageMutationBusy = true;
+    error = '';
     pageRequests.begin(expectedOwner, expectedRepo, expectedTitle);
     try {
-      await wiki.update(expectedOwner, expectedRepo, expectedTitle, content);
+      await wiki.update(expectedOwner, expectedRepo, expectedTitle, content, version);
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) return;
       editing = false;
+      conflict = null;
       await loadPage(expectedOwner, expectedRepo, expectedTitle);
     } catch (e: any) {
-      if (isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) error = e.message;
+      if (!isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) return;
+      if (e instanceof ApiError && e.status === 409) {
+        await showConflict(expectedOwner, expectedRepo, expectedTitle, expectedRoute);
+      } else {
+        error = e.message;
+      }
     } finally {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) pageMutationBusy = false;
+    }
+  }
+
+  /** The page changed since the edit began: show what is there, keep what was typed. */
+  async function showConflict(
+    expectedOwner: string,
+    expectedRepo: string,
+    expectedTitle: string,
+    expectedRoute: number,
+  ) {
+    try {
+      const current = await wiki.get(expectedOwner, expectedRepo, expectedTitle);
+      if (!isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) return;
+      conflict = current;
+      wikiPage = current;
+      renderContent(current.content);
+      // Saving again replaces this version, and no later one.
+      editVersion = current.version;
+    } catch (e: any) {
+      if (!isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) return;
+      // What an earlier refusal showed is not what is there either.
+      conflict = null;
+      error = e.message;
     }
   }
 
@@ -168,6 +206,8 @@
 
   function startEditing() {
     editContent = wikiPage?.content || '';
+    editVersion = wikiPage?.version;
+    conflict = null;
     editing = true;
   }
 
@@ -248,7 +288,7 @@
     pageMutationBusy = true;
     pageRequests.begin(expectedOwner, expectedRepo, expectedTitle);
     try {
-      await wiki.update(expectedOwner, expectedRepo, expectedTitle, content);
+      await wiki.update(expectedOwner, expectedRepo, expectedTitle, content, wikiPage?.version);
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) return;
       showHistory = false;
       revisions = [];
@@ -256,7 +296,11 @@
       requestedRevisionId = null;
       await loadPage(expectedOwner, expectedRepo, expectedTitle);
     } catch (e: any) {
-      if (isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) error = e.message;
+      if (!isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) return;
+      error = e.message;
+      if (e instanceof ApiError && e.status === 409) {
+        await showConflict(expectedOwner, expectedRepo, expectedTitle, expectedRoute);
+      }
     } finally {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) pageMutationBusy = false;
     }
@@ -271,7 +315,7 @@
   <RepoHeader {owner} {repo} activeTab="wiki" />
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -283,7 +327,7 @@
         <div class="sidebar-section">
           <h3>{t('wiki.pages')}</h3>
           <nav class="page-nav">
-            {#each allPages as p}
+            {#each allPages.filter((p) => isWikiAddress(p.title)) as p}
               <a href={`/${owner}/${repo}/wiki/${encodeURIComponent(p.title)}`} class="page-link" class:active={p.title === title}>
                 <span class="page-icon">📄</span>
                 <span>{p.title}</span>
@@ -360,9 +404,18 @@
           </div>
         {:else if editing && canWrite}
           <div class="edit-area">
+            {#if conflict}
+              <div class="conflict" role="alert">
+                <p>{t('wiki.conflict')}</p>
+                <details open>
+                  <summary>{t('wiki.conflict_theirs')}</summary>
+                  <pre class="rev-preview">{conflict.content}</pre>
+                </details>
+              </div>
+            {/if}
             <textarea bind:value={editContent} rows="20"></textarea>
             <div class="form-actions">
-              <button class="btn-primary" onclick={handleSave} disabled={pageMutationBusy}>{t('wiki.save')}</button>
+              <button class="btn-primary" onclick={handleSave} disabled={pageMutationBusy}>{conflict ? t('wiki.save_over') : t('wiki.save')}</button>
               <button class="btn-secondary" onclick={() => editing = false}>{t('wiki.cancel')}</button>
             </div>
           </div>
@@ -476,11 +529,11 @@
     border-radius: var(--radius); color: var(--text-primary); font-size: 13px; cursor: pointer;
   }
   .btn-outline:hover { background: var(--bg-hover); }
-  .btn-danger { border-color: var(--red-dim); color: var(--red); }
-  .btn-danger:hover { background: rgba(248, 81, 73, 0.1); }
+  .btn-danger { background: none; border-color: var(--red-dim); color: var(--red); }
+  .btn-danger:hover { background: var(--danger-bg); color: var(--danger-text); }
 
   .btn-primary {
-    padding: 6px 16px; background: var(--accent); color: #fff;
+    padding: 6px 16px; background: var(--fill-accent); color: var(--on-fill);
     border: none; border-radius: var(--radius); font-size: 13px; cursor: pointer;
   }
   .btn-secondary {
@@ -490,11 +543,16 @@
 
   .edit-area { margin-top: 8px; }
   textarea {
-    width: 100%; padding: 12px; border: 1px solid var(--border);
+    width: 100%; padding: 12px; border: 1px solid var(--control-border);
     border-radius: var(--radius); font-size: 13px; font-family: var(--font-mono);
     background: var(--bg-primary); color: var(--text-primary);
     resize: vertical; box-sizing: border-box;
   }
+  .conflict {
+    padding: 12px; margin-bottom: 12px; font-size: 13px;
+    border: 1px solid var(--yellow); border-radius: var(--radius);
+  }
+  .conflict p { margin: 0 0 8px; }
   .form-actions { display: flex; gap: 8px; margin-top: 12px; }
 
   /* ── Markdown Content ── */
@@ -520,7 +578,7 @@
     font-size: 13px; font-family: var(--font-mono);
   }
   :global(.wiki-main .markdown-body pre) {
-    background: #1a1a2e; color: #e0e0e0; padding: 14px; border-radius: 6px;
+    background: var(--terminal-bg); color: var(--terminal-text); padding: 14px; border-radius: 6px;
     overflow-x: auto; font-size: 13px; line-height: 1.5;
   }
   :global(.wiki-main .markdown-body pre code) { background: none; padding: 0; }

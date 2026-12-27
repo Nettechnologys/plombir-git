@@ -3,6 +3,7 @@ use sea_orm::*;
 
 use crate::entities::login_log;
 pub use crate::entities::login_log::Entity;
+use crate::far_date::FarDate;
 
 fn bounded(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
@@ -57,10 +58,14 @@ pub async fn list_paginated(
         query = query.filter(login_log::Column::Success.eq(success));
     }
     if let Some(start_time) = start_time {
-        query = query.filter(login_log::Column::CreatedAt.gte(start_time));
+        query = query.filter(
+            login_log::Column::CreatedAt.gte(FarDate::bound(db.get_database_backend(), start_time)),
+        );
     }
     if let Some(end_time) = end_time {
-        query = query.filter(login_log::Column::CreatedAt.lte(end_time));
+        query = query.filter(
+            login_log::Column::CreatedAt.lte(FarDate::bound(db.get_database_backend(), end_time)),
+        );
     }
     let total = query.clone().count(db).await?;
     let logs = query

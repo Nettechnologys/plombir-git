@@ -1675,6 +1675,20 @@ pub async fn delete_version(
         Ok(actor) => actor,
         Err(error) => return AppError::from(error).into_response(),
     };
+    let audit = rg_core::audit::AuditEvent::new(
+        &audit_actor,
+        "package.delete",
+        Some("package_version"),
+        None,
+        Some(&format!("{owner}/{name}/{pkg_name}@{version}")),
+        Some(&headers),
+        Some(serde_json::json!({
+            "repo": format!("{owner}/{name}"),
+            "pkg_type": pkg_type,
+            "pkg_name": pkg_name,
+            "version": version,
+        })),
+    );
 
     match rg_core::package_registry::service::delete_version(
         &state.db,
@@ -1684,32 +1698,11 @@ pub async fn delete_version(
         &pkg_type,
         &pkg_name,
         query.address(&version),
+        &audit,
     )
     .await
     {
-        Ok(_) => {
-            // Fire-and-forget, after the fact: the bytes and the rows are
-            // already gone and no audit failure may turn that into an error the
-            // caller would retry.
-            rg_core::audit::record(
-                &state.db,
-                &audit_actor,
-                "package.delete",
-                Some("package_version"),
-                None,
-                Some(&format!("{owner}/{name}/{pkg_name}@{version}")),
-                Some(&headers),
-                Some(serde_json::json!({
-                    "repo": format!("{owner}/{name}"),
-                    "pkg_type": pkg_type,
-                    "pkg_name": pkg_name,
-                    "version": version,
-                    "version_id": query.version_id,
-                })),
-            )
-            .await;
-            (StatusCode::NO_CONTENT,).into_response()
-        }
+        Ok(_) => (StatusCode::NO_CONTENT,).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
 }

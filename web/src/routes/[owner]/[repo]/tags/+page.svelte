@@ -8,6 +8,7 @@
   import { repos, tagProtections } from '#lib/api/client.svelte';
   import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { protectedBy } from '#lib/refPattern';
   import { createT } from '#lib/i18n';
 
@@ -128,7 +129,7 @@
   {/if}
 
   {#if error}
-    <div class="error-banner" role="alert">{error}</div>
+    <ErrorBanner message={error} />
   {:else if loading && tags.length === 0}
     <p class="text-secondary">{t('common.loading')}</p>
   {:else if tags.length === 0}
@@ -163,7 +164,7 @@
     <h2 id="delete-tag-title">{t('repo.tags.delete_title')}</h2>
     <p>{t('repo.tags.delete_confirm', { name: pendingDelete })}</p>
     {#if deleteError}
-      <div class="error-banner delete-error" role="alert">{deleteError}</div>
+      <ErrorBanner class="delete-error" message={deleteError} />
     {/if}
     <div class="form-actions">
       <button class="btn-danger confirm-delete" onclick={confirmDelete} disabled={deleting}>

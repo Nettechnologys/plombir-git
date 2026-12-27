@@ -399,15 +399,24 @@ async fn deploy_and_runner_credential_events_target_only_the_actor_and_keep_scop
                 runner_ops::register_runner(&db, repo.id, "runner-name", "[]", None, None, None)
                     .await
                     .unwrap();
-            assert!(runner_ops::stop_runner(&db, runner.id).await.unwrap());
+            assert!(runner_ops::stop_runner(&db, runner.id)
+                .await
+                .unwrap()
+                .is_some());
             assert!(
                 !events(&db, user.id)
                     .await
                     .contains_key(Event::RunnerTokenRevoked.key()),
                 "going offline is not credential revocation"
             );
-            assert!(runner_ops::deregister_runner(&db, runner.id).await.unwrap());
-            assert!(!runner_ops::deregister_runner(&db, runner.id).await.unwrap());
+            assert!(runner_ops::deregister_runner(&db, runner.id)
+                .await
+                .unwrap()
+                .is_some());
+            assert!(runner_ops::deregister_runner(&db, runner.id)
+                .await
+                .unwrap()
+                .is_none());
             for row in notification_delivery::Entity::find()
                 .all(&db)
                 .await
@@ -734,7 +743,11 @@ async fn outbox_failure_rolls_back_access_grants_revocations_and_visibility() {
         .await
         .unwrap()
         .is_some());
-    assert!(repo_ops::update_settings(&db, repo.id, None, Some(false))
+    let made_public = repo_ops::SettingsUpdate {
+        is_private: Some(false),
+        ..Default::default()
+    };
+    assert!(repo_ops::update_settings(&db, repo.id, &made_public)
         .await
         .is_err());
     assert!(
@@ -1201,6 +1214,8 @@ async fn transfer_notices_keep_the_new_private_namespace_out_of_former_principal
             source: "oci/producer/access-fixture/",
             destination: "oci/secret-destination/access-fixture/",
         },
+        &Default::default(),
+        None,
     )
     .await
     .unwrap();

@@ -1,8 +1,8 @@
 //! The loop that sends due push mirrors out.
 //!
-//! Same shape as [`crate::mirror::scheduler`] — one long-lived loop, passes awaited
-//! through [`crate::task_tracker::delivery_tracker`] so a `git push` that a
-//! `SIGTERM` catches in flight gets the shutdown grace window — with one
+//! Same shape as [`crate::mirror::scheduler`] — one long-lived loop, passes spawned
+//! through [`crate::task_tracker::delivery_tracker`], a `git push` that a
+//! `SIGTERM` catches in flight stopped and its mirror still due — with one
 //! difference: besides its tick it wakes when a ref move or "Sync now" made a
 //! mirror due, so a push reaches the remote seconds after it reached this
 //! server rather than up to a poll interval later.
@@ -11,12 +11,14 @@
 //! *pull* of upstreams: a push mirror is the owner's copy of their own work,
 //! and on-commit pushes are not a schedule.
 
+use super::passes::Passes;
 use crate::task_tracker::{delivery_tracker, wait_optional_shutdown};
 use sea_orm::DatabaseConnection;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 
 /// Seconds between two sweeps when nothing woke the loop: the interval-only
 /// mirrors and the retries of failed passes are picked up here.
@@ -40,30 +42,40 @@ pub fn spawn_push_mirrors_with_shutdown(
         let period = Duration::from_secs(POLL_INTERVAL_SECS);
         let mut interval = time::interval_at(time::Instant::now() + period, period);
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-        let mut more_due = false;
+        let mut passes = Passes::new();
+        let stop = CancellationToken::new();
+        // Whether a pass is wanted, and whether one is once a pass has ended: a
+        // mirror that is being pushed is not listed, so a wake-up for its sake
+        // finds it only then.
+        let mut wanted = false;
+        let mut wanted_again = false;
 
         loop {
-            if more_due {
-                if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            tokio::select! {
+                _ = interval.tick() => wanted = true,
+                _ = super::push::woken() => {
+                    wanted = true;
+                    wanted_again = passes.any();
+                }
+                ended = passes.ended() => {
+                    wanted |= more_are_due(ended) || wanted_again;
+                    wanted_again &= passes.any();
+                }
+                _ = wait_optional_shutdown(&mut shutdown_rx) => {
                     tracing::info!("push mirror scheduler received shutdown, stopping");
+                    stop.cancel();
                     break;
                 }
-            } else {
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    _ = super::push::woken() => {}
-                    _ = wait_optional_shutdown(&mut shutdown_rx) => {
-                        tracing::info!("push mirror scheduler received shutdown, stopping");
-                        break;
-                    }
-                }
             }
-
-            let pass = delivery_tracker().spawn({
+            if !wanted || passes.are_enough() {
+                continue;
+            }
+            wanted = false;
+            passes.add(delivery_tracker().spawn({
                 let db = db.clone();
                 let repo_root = repo_root.clone();
                 let encryption_key = encryption_key.clone();
-                async move {
+                crate::blocking::stopped_by(stop.clone(), async move {
                     super::push::push_due_mirrors(
                         &db,
                         &repo_root,
@@ -72,29 +84,33 @@ pub fn spawn_push_mirrors_with_shutdown(
                         &encryption_key,
                     )
                     .await
-                }
-            });
-            more_due = match pass.await {
-                Ok(Ok(ran)) => {
-                    if ran > 0 {
-                        tracing::info!(count = ran, "push mirror pass pushed mirrors");
-                    }
-                    ran as u64 >= BATCH_SIZE
-                }
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        "push mirror pass could not list due mirrors, no mirror is being pushed: \
-                         {error:#}"
-                    );
-                    false
-                }
-                Err(join_error) => {
-                    tracing::error!(%join_error, "push mirror pass did not complete");
-                    false
-                }
-            };
+                })
+            }));
         }
     })
+}
+
+/// Report a pass that has ended. It took all it may when it says yes.
+fn more_are_due(pass: Result<anyhow::Result<usize>, tokio::task::JoinError>) -> bool {
+    match pass {
+        Ok(Ok(ran)) => {
+            if ran > 0 {
+                tracing::info!(count = ran, "push mirror pass pushed mirrors");
+            }
+            ran as u64 >= BATCH_SIZE
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                "push mirror pass could not list due mirrors, no mirror is being pushed: \
+                 {error:#}"
+            );
+            false
+        }
+        Err(join_error) => {
+            tracing::error!(%join_error, "push mirror pass did not complete");
+            false
+        }
+    }
 }
 
 #[cfg(test)]

@@ -210,6 +210,12 @@ pub(crate) struct CallGate {
     pub(crate) condition: Option<String>,
     /// Its `needs:`: alias in its expressions → job name in the pipeline.
     pub(crate) needs: BTreeMap<String, String>,
+    /// The calls among them.
+    #[serde(
+        default,
+        skip_serializing_if = "rg_process::ci_steps::NeededCalls::is_empty"
+    )]
+    pub(crate) needed_calls: rg_process::ci_steps::NeededCalls,
 }
 
 /// The line every job script starts with, and the reason it has to.
@@ -334,6 +340,9 @@ pub(crate) struct DecidedAction {
     pub(crate) taken: bool,
     /// It is a cache, and so the job's when none is taken after it.
     pub(crate) cache: bool,
+    /// What the job's log says of it.
+    #[serde(default)]
+    pub(crate) note: Option<String>,
 }
 
 impl ActionJobTemplates {

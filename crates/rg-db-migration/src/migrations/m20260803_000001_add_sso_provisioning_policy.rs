@@ -13,7 +13,9 @@
 //!   at upgrade time keeps provisioning exactly as it did. A migration that
 //!   defaulted to `false` would log an entire company out of its own instance
 //!   on a patch release. The *new*-provider default is a separate decision and
-//!   lives in the admin API, which starts one at `false`.
+//!   lives in the admin API, which starts one at `false`. The three public
+//!   providers every database is born with are not in use by standing there:
+//!   `m20261226_000020` takes the `true` back from those nobody has set up.
 //! * `allowed_email_domains` — nullable, `NULL` meaning "no domain
 //!   restriction". Absent is the historical behaviour; an empty list is not a
 //!   thing an upgrade may invent.

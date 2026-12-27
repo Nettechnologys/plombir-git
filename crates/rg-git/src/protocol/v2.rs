@@ -57,8 +57,6 @@ pub mod caps {
     pub const SERVER_OPTION: &str = "server-option";
     /// Session identifier
     pub const SESSION_ID: &str = "session-id";
-    /// Object info command
-    pub const OBJECT_INFO: &str = "object-info";
 }
 
 /// Sideband channel constants (inherited from V1)
@@ -93,77 +91,63 @@ where
     let mut writer = writer;
 
     // No capability advertisement — it was sent in the info/refs GET response.
-    // Directly enter command processing loop.
-    loop {
-        let command = read_command_request(&mut reader).await;
-        match super::tell_client_of_refusal(&mut writer, command).await? {
-            CommandRequest::LsRefs {
-                ref_patterns,
+    // One command and no more, like git's own `--stateless-rpc`: what a request may
+    // cost is limited for each command.
+    let command = read_command_request(&mut reader).await;
+    match super::tell_client_of_refusal(&mut writer, command).await? {
+        CommandRequest::LsRefs {
+            ref_patterns,
+            peel,
+            symrefs,
+            unborn,
+            server_options,
+        } => {
+            tracing::debug!(
+                patterns = ?ref_patterns,
+                peel,
+                symrefs,
+                "Processing ls-refs command (HTTP V2)"
+            );
+            handle_ls_refs(
+                repo_path,
+                &mut writer,
+                &ref_patterns,
                 peel,
                 symrefs,
                 unborn,
-                server_options,
-            } => {
-                tracing::debug!(
-                    patterns = ?ref_patterns,
-                    peel,
-                    symrefs,
-                    "Processing ls-refs command (HTTP V2)"
-                );
-                handle_ls_refs(
-                    repo_path,
-                    &mut writer,
-                    &ref_patterns,
-                    peel,
-                    symrefs,
-                    unborn,
-                    &server_options,
-                )
-                .await?;
-            }
-            CommandRequest::Fetch {
-                wants,
-                haves,
-                shallow,
-                filter,
+                &server_options,
+            )
+            .await?;
+        }
+        CommandRequest::Fetch {
+            wants,
+            haves,
+            shallow,
+            filter,
+            done,
+            pack,
+        } => {
+            tracing::debug!(
+                wants = wants.len(),
+                haves = haves.len(),
+                shallows = shallow.shallows.len(),
+                done,
+                "Processing fetch command (HTTP V2)"
+            );
+            handle_fetch(
+                repo_path,
+                &mut writer,
+                &wants,
+                &haves,
+                &shallow,
+                &filter,
                 done,
                 pack,
-            } => {
-                tracing::debug!(
-                    wants = wants.len(),
-                    haves = haves.len(),
-                    shallows = shallow.shallows.len(),
-                    done,
-                    "Processing fetch command (HTTP V2)"
-                );
-                handle_fetch(
-                    repo_path,
-                    &mut writer,
-                    &wants,
-                    &haves,
-                    &shallow,
-                    &filter,
-                    done,
-                    pack,
-                )
-                .await?;
-            }
-            CommandRequest::ObjectInfo {
-                oid,
-                server_options,
-            } => {
-                tracing::debug!(oid = %oid, "Processing object-info command (HTTP V2)");
-                handle_object_info(repo_path, &mut writer, &oid, &server_options).await?;
-            }
-            CommandRequest::Flush => {
-                tracing::debug!("Received command flush - closing connection (HTTP V2)");
-                break;
-            }
-            CommandRequest::Unknown(cmd) => {
-                tracing::warn!(cmd = %cmd, "Unknown command, skipping");
-                skip_until_flush(&mut reader).await?;
-                write_flush(&mut writer).await?;
-            }
+            )
+            .await?;
+        }
+        CommandRequest::Flush => {
+            tracing::debug!("The request brings no command (HTTP V2)");
         }
     }
 
@@ -248,25 +232,10 @@ where
                 )
                 .await?;
             }
-            CommandRequest::ObjectInfo {
-                oid,
-                server_options,
-            } => {
-                tracing::debug!(oid = %oid, "Processing object-info command (SSH V2)");
-                handle_object_info(repo_path, &mut write_half, &oid, &server_options).await?;
-            }
             CommandRequest::Flush => {
                 // Empty flush packet signals end of commands
                 tracing::debug!("Received command flush - closing connection (SSH V2)");
                 break;
-            }
-            CommandRequest::Unknown(cmd) => {
-                tracing::warn!(cmd = %cmd, "Unknown command, skipping");
-                // Reuse the existing `reader` (BufReader) to skip until flush.
-                // The borrow of `reader` for `read_command_request` ended
-                // when that function returned, so `reader` is available here.
-                skip_until_flush(&mut reader).await?;
-                write_flush(&mut write_half).await?;
             }
         }
     }
@@ -321,14 +290,8 @@ pub enum CommandRequest {
         /// pack to contain.
         pack: FetchPackOptions,
     },
-    ObjectInfo {
-        oid: String,
-        server_options: Vec<String>,
-    },
     /// Empty flush packet signals end of commands
     Flush,
-    /// Unknown command type
-    Unknown(String),
 }
 
 /// What a fetch says about the client's shallow boundaries and the depth it
@@ -411,8 +374,9 @@ async fn read_command_request<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Co
     match cmd.as_str() {
         "ls-refs" => Ok(parse_ls_refs_args(&args)),
         "fetch" => parse_fetch_args(&args),
-        "object-info" => Ok(parse_object_info_args(&args, cmd)),
-        _ => Ok(CommandRequest::Unknown(cmd)),
+        // Whatever else, the client was not offered it. What one that is not named
+        // here would answer has to be held to what a fetch may ask for.
+        _ => Err(ClientRefusal::new("unsupported protocol v2 command").into()),
     }
 }
 
@@ -554,9 +518,9 @@ fn parse_fetch_args(args: &[String]) -> Result<CommandRequest> {
 
     for arg in args {
         if let Some(want) = arg.strip_prefix("want ") {
-            wants.push(want.to_string());
+            wants.push(validated_oid(want)?);
         } else if let Some(have) = arg.strip_prefix("have ") {
-            haves.push(have.to_string());
+            haves.push(validated_oid(have)?);
         } else if *arg == "deepen-relative" {
             // An argument in v2; in v0/v1 the same request is a capability.
             shallow.deepen_relative = true;
@@ -589,7 +553,7 @@ const MAX_DEEPEN_NOT_LEN: usize = 255;
 /// `git clone --shallow-exclude=<ref>` sends it. The value is later placed on a
 /// `rev-list` command line, so what git would read as an option or as a
 /// revision expression (`^`, `~`, `..`, `@{`, `:` and the like) is refused
-/// here, and `load_commit_graph` ends option parsing before it as a second
+/// here, and `load_commit_graph` spells it so that it is no option as a second
 /// layer.
 fn validated_deepen_not(revision: &str) -> Result<String> {
     let acceptable = !revision.is_empty()
@@ -609,39 +573,24 @@ fn validated_deepen_not(revision: &str) -> Result<String> {
     }
 }
 
-/// Parse the args section of an `object-info` command.
-fn parse_object_info_args(args: &[String], cmd: String) -> CommandRequest {
-    let mut oid = None;
-    let mut server_options = Vec::new();
+/// The prefixes a client names, to be found among without a look at each: it may
+/// name as many as there are refs.
+struct Prefixes(Vec<String>);
 
-    for arg in args {
-        if let Some(o) = arg.strip_prefix("oid ") {
-            oid = Some(o.to_string());
-        } else if let Some(opt) = arg.strip_prefix("server-option=") {
-            server_options.push(opt.to_string());
-        }
+impl Prefixes {
+    fn new(mut prefixes: Vec<String>) -> Self {
+        prefixes.sort_unstable();
+        // One that begins with another adds nothing to it, and follows it here.
+        prefixes.dedup_by(|longer, kept| longer.starts_with(kept.as_str()));
+        Self(prefixes)
     }
 
-    match oid {
-        Some(o) => CommandRequest::ObjectInfo {
-            oid: o,
-            server_options,
-        },
-        None => CommandRequest::Unknown(cmd),
+    /// Whether `name` begins with one of them. Only the last that is not behind
+    /// it in their order can be the one.
+    fn begin(&self, name: &str) -> bool {
+        let behind = self.0.partition_point(|prefix| prefix.as_str() <= name);
+        behind > 0 && name.starts_with(&self.0[behind - 1])
     }
-}
-
-/// Skip packets until flush (for unknown commands).
-///
-/// Accepts any `AsyncRead + Unpin` directly.
-async fn skip_until_flush<R: AsyncRead + Unpin>(reader: &mut R) -> Result<()> {
-    loop {
-        let pkt = read_pkt_line(reader).await?;
-        if matches!(pkt, PktLine::Flush) {
-            break;
-        }
-    }
-    Ok(())
 }
 
 /// Handle the ls-refs command.
@@ -703,21 +652,13 @@ async fn handle_ls_refs<W: AsyncWrite + Unpin>(
             ref_entries.push((oid, refname, None));
         }
 
-        let filtered: Vec<_> = if ref_patterns.is_empty() {
-            ref_entries
-        } else {
-            ref_entries
-                .into_iter()
-                .filter(|(_, refname, _)| {
-                    ref_patterns
-                        .iter()
-                        .any(|prefix| refname.starts_with(prefix.as_str()))
-                })
-                .collect()
-        };
+        if !ref_patterns.is_empty() {
+            let prefixes = Prefixes::new(ref_patterns);
+            ref_entries.retain(|(_, refname, _)| prefixes.begin(refname));
+        }
 
-        let mut lines = Vec::with_capacity(filtered.len());
-        for (sha, refname, symref_target) in &filtered {
+        let mut lines = Vec::with_capacity(ref_entries.len());
+        for (sha, refname, symref_target) in &ref_entries {
             let mut line = format!("{} {}", sha, refname);
 
             // Append symref-target if client requested and we have one
@@ -801,17 +742,7 @@ async fn fetch_response<W: AsyncWrite + Unpin>(
     // A want the advertisement did not offer is refused, as over v0/v1: the
     // tip of a server-private ref, or a commit a force push left behind, is
     // not the client's to fetch by SHA (card_ad83ad72d14a).
-    let checked = {
-        let (repo_path, wants) = (repo_path.to_path_buf(), wants.to_vec());
-        tokio::task::spawn_blocking(move || {
-            crate::ref_advertisement::unadvertised_want(&repo_path, &wants)
-        })
-        .await
-        .context("V2 fetch want check did not complete")??
-    };
-    if let Some(want) = checked {
-        return Err(ClientRefusal::new(format!("upload-pack: not our ref {want}")).into());
-    }
+    super::want_check::check_wants(repo_path, wants).await?;
     // Both rev-list and object database reads can take arbitrarily long on a
     // client-selected history. Keep the whole synchronous negotiation phase on
     // a blocking worker and return only owned response data to the async task.
@@ -928,7 +859,7 @@ where
 /// Keep the existing best-effort fetch behavior, but make that degraded answer
 /// visible to operators instead of silently treating every `have` as absent.
 ///
-/// The same distinction holds per object: `try_find_object` separates "the odb
+/// The same distinction holds per object: `try_find_header` separates "the odb
 /// says this object is not here" from "the odb could not be read". Only the
 /// first is an honest absence; the second stays unacknowledged *and* logged, so
 /// a corrupt pack degrades the fetch to a full transfer with an operator trail
@@ -947,11 +878,13 @@ fn acknowledged_haves(repo_path: &Path, haves: &[String]) -> Vec<String> {
     };
 
     let mut acked = Vec::new();
-    for have in haves {
+    let mut seen = HashSet::new();
+    for have in haves.iter().filter(|have| seen.insert(have.as_str())) {
         let Ok(oid) = gix::ObjectId::from_hex(have.as_bytes()) else {
             continue;
         };
-        match repo.try_find_object(oid) {
+        // Only its header: the object may be of any size.
+        match repo.try_find_header(oid) {
             Ok(Some(_)) => acked.push(have.clone()),
             Ok(None) => {}
             Err(error) => tracing::warn!(
@@ -996,19 +929,38 @@ async fn write_acknowledgments<W: AsyncWrite + Unpin>(
 
 fn validate_fetch_features(shallow: &ShallowRequest, filter: &Option<String>) -> Result<()> {
     if let Some(filter) = filter {
-        if filter.is_empty()
-            || filter.len() > 1024
-            || filter
-                .chars()
-                .any(|character| character.is_whitespace() || character.is_control())
-        {
-            return Err(ClientRefusal::new(
-                "invalid Protocol V2 partial-clone filter specification",
-            )
-            .into());
+        if !is_partial_clone_filter(filter) {
+            return Err(ClientRefusal::new("unsupported partial clone filter").into());
         }
     }
     shallow.validate()
+}
+
+/// Whether `filter` is one that a client may have applied to its pack: all blobs
+/// left out, those from a size on, or trees and blobs from a depth on.
+///
+/// `sparse:oid` is not among them. It reads its patterns from any object the
+/// repository holds, so the pack tells what a hidden one says.
+fn is_partial_clone_filter(filter: &str) -> bool {
+    let number = |digits: &str| match digits.bytes().all(|digit| digit.is_ascii_digit()) {
+        true => digits.parse::<u64>().ok(),
+        false => None,
+    };
+    if let Some(depth) = filter.strip_prefix("tree:") {
+        return number(depth).is_some();
+    }
+    if let Some(limit) = filter.strip_prefix("blob:limit=") {
+        let (digits, unit) = match limit.bytes().last() {
+            Some(b'k' | b'K') => (&limit[..limit.len() - 1], 1 << 10),
+            Some(b'm' | b'M') => (&limit[..limit.len() - 1], 1 << 20),
+            Some(b'g' | b'G') => (&limit[..limit.len() - 1], 1 << 30),
+            _ => (limit, 1),
+        };
+        return number(digits)
+            .and_then(|size| size.checked_mul(unit))
+            .is_some();
+    }
+    filter == "blob:none"
 }
 
 /// The client's new shallow boundaries, and the `shallow` / `unshallow` lines
@@ -1080,8 +1032,13 @@ pub(super) fn build_shallow_update(
             }
         }
         None => {
-            let selected =
-                load_commit_graph(repo_path, wants, request.deepen_since, &request.deepen_not)?;
+            let selected = load_commit_graph(
+                repo_path,
+                wants,
+                request.deepen_since,
+                &request.deepen_not,
+                &walk.cancelled,
+            )?;
             if selected.is_empty() {
                 // No boundary could be named, and without one the client would
                 // get the whole history it asked to leave out.
@@ -1181,7 +1138,7 @@ pub(super) struct HistoryWalk {
 impl HistoryWalk {
     /// The budget of one request, and the guard its handler keeps: the walk runs
     /// on a blocking worker, which nobody can abort, and stops at its next
-    /// commit once the guard is dropped with the request.
+    /// commit, with any git it runs, once the guard is dropped with the request.
     pub(super) fn for_request() -> (Self, InterruptOnDrop) {
         let cancelled = Arc::new(AtomicBool::new(false));
         let walk = Self {
@@ -1443,34 +1400,41 @@ pub(super) fn pack_revisions(
 }
 
 /// The commits `starts` lead to within a date or outside other revisions, each
-/// with its parents.
+/// with its parents. Git is stopped once `cancelled` is set.
 fn load_commit_graph(
     repo_path: &Path,
     starts: &[String],
     max_age: Option<i64>,
     excluded_revisions: &[String],
+    cancelled: &AtomicBool,
 ) -> Result<HashMap<ObjectId, Vec<ObjectId>>> {
     use crate::cli_gateway::global_gateway;
 
-    let mut args = vec!["rev-list".to_string(), "--parents".to_string()];
-    if let Some(timestamp) = max_age {
-        args.push(format!("--max-age={timestamp}"));
+    let mut args = vec!["rev-list", "--parents"];
+    let max_age = max_age.map(|timestamp| format!("--max-age={timestamp}"));
+    args.extend(max_age.as_deref());
+    args.push("--stdin");
+    // On its input, not its command line, which has no room for as many as a
+    // client may name. A line that begins with `-` would be an option there too:
+    // an id does not, and an exclusion is spelled `^<rev>`.
+    let mut revisions = String::new();
+    for start in object_ids(starts)? {
+        revisions.push_str(&format!("{start}\n"));
     }
-    // Nothing after this is an option, whatever it looks like. The exclusions
-    // are spelled `^<rev>` because `--not` is itself an option and would be
-    // read as a revision from here on.
-    args.push("--end-of-options".to_string());
-    args.extend(starts.iter().cloned());
-    args.extend(
-        excluded_revisions
-            .iter()
-            .map(|revision| format!("^{revision}")),
-    );
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    for revision in excluded_revisions {
+        revisions.push_str(&format!("^{revision}\n"));
+    }
     let output = global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?
-        .run_bounded(&arg_refs, Some(repo_path), MAX_COMMIT_LISTING_BYTES)?;
+        .run_bounded_with_input(
+            &args,
+            Some(repo_path),
+            &[],
+            revisions.as_bytes(),
+            MAX_COMMIT_LISTING_BYTES,
+            Some(cancelled),
+        )?;
     output.ensure_success()?;
 
     let mut graph = HashMap::new();
@@ -1506,39 +1470,7 @@ fn find_boundaries<T: Clone + Ord + std::hash::Hash>(
     boundaries
 }
 
-/// Handle the object-info command.
-async fn handle_object_info<W: AsyncWrite + Unpin>(
-    repo_path: &Path,
-    writer: &mut W,
-    oid: &str,
-    _server_options: &[String],
-) -> Result<()> {
-    // Get object size
-    let size = object_size_with(repo_path, oid, get_object_size).await?;
-
-    write_pkt_line(writer, &PktLine::text("size")).await?;
-    let mut line = String::with_capacity(oid.len() + 22);
-    line.push_str(oid);
-    line.push(' ');
-    line.push_str(&size.to_string());
-    write_pkt_line(writer, &PktLine::text(&line)).await?;
-    write_flush(writer).await?;
-
-    Ok(())
-}
-
 // ─── Git Operations ───────────────────────────────────────────────────────────
-
-/// Keep the complete object lookup off the async worker. The injected reader
-/// lets the liveness test hold a real lookup without relying on a slow disk.
-async fn object_size_with<F>(repo_path: &Path, oid: &str, read: F) -> Result<u64>
-where
-    F: FnOnce(&Path, &str) -> Result<u64> + Send + 'static,
-{
-    let repo_path = repo_path.to_path_buf();
-    let oid = oid.to_string();
-    crate::ref_advertisement::run_blocking_ref_read(move || read(&repo_path, &oid)).await
-}
 
 /// Get the peel (dereferenced) SHA of a tag using gix API.
 fn get_tag_peel(repo: &gix::Repository, sha: &str) -> Result<String> {
@@ -1564,28 +1496,6 @@ fn get_tag_peel(repo: &gix::Repository, sha: &str) -> Result<String> {
 
     // A lightweight tag already points straight at its target.
     Ok(sha.to_string())
-}
-
-/// Get the size of a git object using gix API.
-///
-/// The two ways this can fail are not the same answer, so they must not share a
-/// message: an object the repository does not carry is `object ... not found`,
-/// while an odb that refused to answer keeps its own cause chain. Collapsing
-/// both into "not found" told the operator a healthy-but-unreadable pack was a
-/// client asking for something that never existed.
-fn get_object_size(repo_path: &Path, oid: &str) -> Result<u64> {
-    let repo = crate::repository::open(repo_path).context("failed to open repository")?;
-    let object_id = gix::ObjectId::from_hex(oid.as_bytes())
-        .map_err(|e| anyhow::anyhow!("invalid object ID: {}", e))?;
-
-    let object = repo
-        .try_find_object(object_id)
-        .with_context(|| format!("failed to read object {oid}"))?
-        .ok_or_else(|| anyhow::anyhow!("object {} not found", oid))?;
-
-    // Get the size of the object data
-    let size = object.data.len() as u64;
-    Ok(size)
 }
 
 /// Generate a packfile for the given wants and stream it to `writer`.
@@ -1671,6 +1581,38 @@ async fn stream_packfile<W: AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use crate::test_support::CapturedLogs;
+
+    #[test]
+    fn a_name_is_found_by_any_of_its_prefixes() {
+        let prefixes = [
+            "refs/heads/b",
+            "refs/tags/",
+            "refs/heads/a/x",
+            "refs/heads/a",
+            "HEAD",
+            "refs/heads/b",
+        ]
+        .map(String::from);
+        let sorted = Prefixes::new(prefixes.to_vec());
+        for name in [
+            "HEAD",
+            "HEA",
+            "refs/heads/a",
+            "refs/heads/a/x/y",
+            "refs/heads/a/y",
+            "refs/heads/az",
+            "refs/heads/b/c",
+            "refs/heads/c",
+            "refs/heads/",
+            "refs/tags/v1",
+            "refs/tag",
+            "refs/zzz",
+        ] {
+            let expected = prefixes.iter().any(|prefix| name.starts_with(prefix));
+            assert_eq!(sorted.begin(name), expected, "{name}");
+        }
+        assert!(Prefixes::new(vec![String::new(), "x".into()]).begin("anything"));
+    }
 
     #[tokio::test]
     async fn ls_refs_does_not_list_the_server_private_namespaces() {
@@ -1938,6 +1880,17 @@ mod tests {
 
         assert_eq!(
             acknowledged_haves(&repo_path, std::slice::from_ref(&have)),
+            vec![have]
+        );
+    }
+
+    /// Asked a hundred thousand times, one object is still looked up once.
+    #[test]
+    fn acknowledged_haves_names_an_object_once() {
+        let (_dir, repo_path, have) = repository_with_commit();
+
+        assert_eq!(
+            acknowledged_haves(&repo_path, &vec![have.clone(); 3]),
             vec![have]
         );
     }
@@ -2478,104 +2431,19 @@ mod tests {
     #[test]
     fn load_commit_graph_never_reads_a_value_as_an_option() {
         let (_dir, repo_path, tip) = repository_with_commit();
+        let running = AtomicBool::new(false);
         for (starts, excluded) in [
             (vec!["--max-count=0".to_string()], vec![]),
             (vec![tip.clone()], vec!["--max-count=0".to_string()]),
         ] {
             assert!(
-                load_commit_graph(&repo_path, &starts, None, &excluded).is_err(),
+                load_commit_graph(&repo_path, &starts, None, &excluded, &running).is_err(),
                 "{starts:?} {excluded:?}"
             );
         }
-        let graph = load_commit_graph(&repo_path, std::slice::from_ref(&tip), None, &[]).unwrap();
+        let tip = std::slice::from_ref(&tip);
+        let graph = load_commit_graph(&repo_path, tip, None, &[], &running).unwrap();
         assert_eq!(graph.len(), 1);
-    }
-
-    /// `object-info` returns an error either way, but the operator reads the
-    /// message: an absent object is the client's question, an unreadable one is
-    /// our storage. The old `map_err(|_| "not found")` printed the first for
-    /// both and dropped the real cause.
-    #[test]
-    fn object_size_separates_an_absent_object_from_an_unreadable_one() {
-        let (_dir, repo_path, have) = repository_with_commit();
-
-        let absent = get_object_size(&repo_path, &"b".repeat(40)).unwrap_err();
-        assert!(format!("{absent:#}").contains("not found"), "{absent:#}");
-
-        let loose = repo_path
-            .join(".git/objects")
-            .join(&have[..2])
-            .join(&have[2..]);
-        std::fs::remove_file(&loose).unwrap();
-        std::fs::write(&loose, b"not a zlib stream").unwrap();
-
-        let unreadable = get_object_size(&repo_path, &have).unwrap_err();
-        let rendered = format!("{unreadable:#}");
-        assert!(rendered.contains("failed to read object"), "{rendered}");
-        assert!(
-            !rendered.contains("not found"),
-            "a storage failure must not be reported as a missing object: {rendered}"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_delayed_object_lookup_leaves_the_async_worker_free() {
-        use std::time::{Duration, Instant};
-
-        let (_dir, repo_path, oid) = repository_with_commit();
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(1));
-            release_tx.send(()).expect("release object lookup");
-        });
-        let lookup = tokio::spawn(async move {
-            object_size_with(&repo_path, &oid, move |path, oid| {
-                entered_tx.send(()).expect("signal object lookup start");
-                release_rx.recv().expect("wait for object lookup release");
-                get_object_size(path, oid)
-            })
-            .await
-        });
-        entered_rx.await.expect("object lookup starts");
-        let started = Instant::now();
-        tokio::time::timeout(Duration::from_millis(500), tokio::spawn(async {}))
-            .await
-            .expect("object lookup blocked the only async worker")
-            .expect("cheap task joins");
-        assert!(started.elapsed() < Duration::from_millis(500));
-        assert!(lookup.await.unwrap().unwrap() > 0);
-        release.join().expect("release thread joins");
-    }
-
-    #[tokio::test]
-    async fn object_info_keeps_the_size_response_and_object_errors() {
-        let (_dir, repo_path, oid) = repository_with_commit();
-        let expected_size = get_object_size(&repo_path, &oid).expect("read fixture commit");
-        let mut response = Vec::new();
-        handle_object_info(&repo_path, &mut response, &oid, &[])
-            .await
-            .expect("object-info succeeds");
-        let response = String::from_utf8(response).expect("packet lines are UTF-8");
-        assert!(response.contains(&format!("{oid} {expected_size}")));
-        assert!(response.ends_with("0000"));
-
-        let missing = handle_object_info(&repo_path, &mut Vec::new(), &"b".repeat(40), &[])
-            .await
-            .expect_err("absent object remains an error");
-        assert!(format!("{missing:#}").contains("not found"));
-
-        let loose = repo_path
-            .join(".git/objects")
-            .join(&oid[..2])
-            .join(&oid[2..]);
-        std::fs::remove_file(&loose).unwrap();
-        std::fs::write(&loose, b"not a zlib stream").unwrap();
-        let unreadable = handle_object_info(&repo_path, &mut Vec::new(), &oid, &[])
-            .await
-            .expect_err("corrupt object remains an error");
-        let rendered = format!("{unreadable:#}");
-        assert!(rendered.contains("failed to read object"), "{rendered}");
     }
 
     #[tokio::test]
@@ -2846,6 +2714,241 @@ mod tests {
             response,
             pkt_bytes(format!("ERR upload-pack: not our ref {private_blob}\n").as_bytes())
         );
+    }
+
+    /// One command over v2, and what the client is sent for it.
+    async fn v2_command(repo_path: &Path, command: &str, args: &[&str]) -> (Result<()>, String) {
+        let mut request = pkt_bytes(format!("command={command}\n").as_bytes());
+        request.extend_from_slice(b"0001");
+        for arg in args {
+            request.extend_from_slice(&pkt_bytes(format!("{arg}\n").as_bytes()));
+        }
+        request.extend_from_slice(b"0000");
+        let mut response = Vec::new();
+        let outcome = handle_v2_http(repo_path, std::io::Cursor::new(request), &mut response).await;
+        (outcome, String::from_utf8_lossy(&response).into_owned())
+    }
+
+    /// A refusal the client is told of, and nothing else: with neither a pack nor
+    /// a size before it, and not taken for a failure of the server.
+    fn assert_refused((outcome, response): (Result<()>, String), reason: &str) {
+        let error = outcome.expect_err("the request is refused");
+        assert!(super::super::client_refusal(&error).is_some(), "{error:#}");
+        let told = String::from_utf8(pkt_bytes(format!("ERR {reason}\n").as_bytes())).unwrap();
+        assert_eq!(response, told);
+    }
+
+    /// `pack-objects` packs the commit a tag names, with its history: whoever
+    /// may not have the commit may not have it through a tag either
+    /// (card_d7417fa5c1de).
+    #[tokio::test]
+    async fn a_tag_opens_no_commit_that_no_shown_ref_reaches() {
+        let (_dir, repo_path, older, newer) = repository_with_a_deltifiable_change();
+        let git = crate::cli_gateway::GitCommandGateway::new().unwrap();
+        let run = |args: &[&str]| {
+            let output = git.run(args, Some(&repo_path)).unwrap();
+            output.ensure_success().unwrap();
+            output.stdout_str().trim().to_string()
+        };
+        let tag = |name: &str, target: &str| {
+            run(&["tag", "-a", "-m", name, name, target]);
+            let id = run(&["rev-parse", &format!("refs/tags/{name}")]);
+            run(&["update-ref", "-d", &format!("refs/tags/{name}")]);
+            id
+        };
+        run(&["commit", "-q", "--allow-empty", "-m", "taken back"]);
+        let gone = run(&["rev-parse", "HEAD"]);
+        run(&["reset", "-q", "--hard", &newer]);
+        let of_gone = tag("gone", &gone);
+        let of_the_tag = tag("nested", &of_gone);
+        for want in [&gone, &of_gone, &of_the_tag] {
+            let answer = v2_command(&repo_path, "fetch", &[&format!("want {want}"), "done"]).await;
+            assert_refused(answer, &format!("upload-pack: not our ref {want}"));
+        }
+
+        // A tag moved between the advertisement and the request, as in stock
+        // git: everything it leads to is shown.
+        let moved = tag("moved", &older);
+        v2_fetch_pack(&repo_path, &[&format!("want {moved}")]).await;
+        // But not one that only the server's own refs hold.
+        run(&["update-ref", "refs/forks/x", &moved]);
+        let answer = v2_command(&repo_path, "fetch", &[&format!("want {moved}"), "done"]).await;
+        assert_refused(answer, &format!("upload-pack: not our ref {moved}"));
+    }
+
+    /// However many commits a request names, one process of git finds out whether
+    /// they may be had, and the refusal still names the one that may not
+    /// (card_9bc785ad81e7).
+    #[tokio::test]
+    async fn the_wants_of_a_request_are_checked_by_one_process() {
+        let (_dir, repo_path, _commit) = repository_with_commit();
+        let git = crate::cli_gateway::GitCommandGateway::new().unwrap();
+        let commits = commit_chain(&repo_path, 30);
+        let hidden = {
+            git.run_or_bail(&["checkout", "-q", "--detach"], Some(&repo_path))
+                .unwrap();
+            let hidden = commit_chain(&repo_path, 3).remove(1);
+            git.run_or_bail(&["checkout", "-q", "-"], Some(&repo_path))
+                .unwrap();
+            hidden
+        };
+        let mut args: Vec<String> = commits.iter().map(|id| format!("want {id}")).collect();
+        args.extend(args.clone());
+        args.push("done".into());
+        let fetch = async |args: &[String]| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            crate::test_support::usage::take_git_commands(&repo_path);
+            let answer = v2_command(&repo_path, "fetch", &args).await;
+            let walks = crate::test_support::usage::take_git_commands(&repo_path)
+                .into_iter()
+                .filter(|command| command.starts_with("rev-list"))
+                .count();
+            (answer, walks)
+        };
+
+        let ((outcome, _), walks) = fetch(&args).await;
+        outcome.unwrap();
+        assert_eq!(walks, 1);
+
+        args.insert(20, format!("want {hidden}"));
+        let (answer, walks) = fetch(&args).await;
+        assert_refused(answer, &format!("upload-pack: not our ref {hidden}"));
+        assert_eq!(walks, 1);
+    }
+
+    /// Git's own answers one command to a request, and the limits of a request are
+    /// none if it may bring thousands.
+    #[tokio::test]
+    async fn an_http_request_is_one_command() {
+        let (_dir, repo_path, _commit) = repository_with_commit();
+        let mut request = pkt_bytes(b"command=ls-refs\n");
+        request.extend_from_slice(b"00010000");
+        let mut once = Vec::new();
+        handle_v2_http(&repo_path, std::io::Cursor::new(&request), &mut once)
+            .await
+            .unwrap();
+        assert!(!once.is_empty());
+        let mut response = Vec::new();
+        handle_v2_http(
+            &repo_path,
+            std::io::Cursor::new(request.repeat(3)),
+            &mut response,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response, once);
+    }
+
+    /// The commits a client names go to git as a list: there can be more of them
+    /// than a command line holds.
+    #[tokio::test]
+    async fn a_date_is_applied_to_more_wants_than_a_command_line_holds() {
+        let (_dir, repo_path, commit) = repository_with_commit();
+        let want = format!("want {commit}");
+        let mut args = vec![want.as_str(); 60_000];
+        args.extend(["deepen-since 1", "done"]);
+        let (outcome, _) = v2_command(&repo_path, "fetch", &args).await;
+        outcome.unwrap();
+    }
+
+    /// A thin pack is what keeps `git fetch --depth 1` small. Without `--thin` git
+    /// looks at none of what the client has when a boundary parts it from the new
+    /// commit, and packs the whole tree again.
+    #[tokio::test]
+    async fn a_shallow_clone_is_brought_up_to_date_with_what_changed() {
+        let (_dir, repo_path, older, newer) = repository_with_a_deltifiable_change();
+        let (want, have) = (format!("want {newer}"), format!("have {older}"));
+        let boundary = format!("shallow {older}");
+        let args = ["thin-pack", &boundary, "deepen 1", &want, &have];
+        let pack = v2_fetch_pack(&repo_path, &args).await;
+        let whole = v2_fetch_pack(&repo_path, &["deepen 1", &want]).await;
+        assert!(
+            pack.len() * 2 < whole.len(),
+            "{} bytes, and {} for a new clone",
+            pack.len(),
+            whole.len()
+        );
+    }
+
+    /// `object-info` is not offered, and answering it told anybody who reads the
+    /// repository of every object in it, hidden ones included
+    /// (card_d7417fa5c1de).
+    #[tokio::test]
+    async fn a_command_that_is_not_offered_is_refused() {
+        let (_dir, repo_path, commit) = repository_with_commit();
+        for (command, args) in [
+            ("object-info", vec!["size".into(), format!("oid {commit}")]),
+            ("object-info", vec![format!("oid {}", "b".repeat(40))]),
+            ("bundle-uri", vec![]),
+        ] {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let answer = v2_command(&repo_path, command, &args).await;
+            assert_refused(answer, "unsupported protocol v2 command");
+        }
+    }
+
+    /// `sparse:oid` reads its patterns from any object of the repository, by id
+    /// or as `<ref>:<path>`, and the pack then tells what they say. Stock git
+    /// lets a client name every kind; these are the ones partial clones use
+    /// (card_d7417fa5c1de).
+    #[tokio::test]
+    async fn only_the_filters_of_a_partial_clone_are_passed_on() {
+        let (_dir, repo_path, _older, newer) = repository_with_a_deltifiable_change();
+        let want = format!("want {newer}");
+        for filter in [
+            "sparse:oid=HEAD:big.txt",
+            "sparse:oid=refs/forks/x:secret.txt",
+            "sparse:path=big.txt",
+            "combine:blob:none+tree:0",
+            "object:type=blob",
+            "blob:limit=",
+            "blob:limit=-1",
+            "blob:limit=1t",
+            "blob:limit=1 m",
+            "blob:limit=k",
+            "blob:limit=18446744073709551616",
+            "blob:limit=18014398509481984k",
+            "tree:",
+            "tree:+1",
+            "tree:1k",
+            "blob:none\u{0}",
+            "",
+        ] {
+            let filter = format!("filter {filter}");
+            let answer = v2_command(&repo_path, "fetch", &[&want, &filter, "done"]).await;
+            assert_refused(answer, "unsupported partial clone filter");
+        }
+        for filter in [
+            "blob:none",
+            "blob:limit=0",
+            "blob:limit=1048576",
+            "blob:limit=1k",
+            "blob:limit=2M",
+            "blob:limit=1g",
+            "tree:0",
+            "tree:3",
+        ] {
+            v2_fetch_pack(&repo_path, &[&want, &format!("filter {filter}")]).await;
+        }
+    }
+
+    /// Over v0/v1 they always were, see `validated_oid`.
+    #[tokio::test]
+    async fn a_want_or_have_that_is_no_object_id_is_refused_and_no_failure() {
+        let (_dir, repo_path, commit) = repository_with_commit();
+        let want = format!("want {commit}");
+        for args in [
+            vec!["want HEAD", "done"],
+            vec!["want --all", "done"],
+            vec![&want, "have HEAD", "done"],
+            vec![&want, "have abc"],
+        ] {
+            let answer = v2_command(&repo_path, "fetch", &args).await;
+            assert_refused(
+                answer,
+                "upload-pack object id must be 40 hexadecimal characters",
+            );
+        }
     }
 
     /// card_54503ff49d6b: a v2 client that did not send `thin-pack` gets a

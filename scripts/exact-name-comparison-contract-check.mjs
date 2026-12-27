@@ -116,7 +116,7 @@ const COMPARED_AS_IT_IS = [
       organization: ['name'],
       repository: ['name'],
       repository_redirect: ['name'],
-      user: ['ldap_uid', 'username'],
+      user: ['username'],
     },
   },
   {

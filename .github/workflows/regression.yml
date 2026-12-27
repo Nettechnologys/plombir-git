@@ -170,7 +170,9 @@ jobs:
   rust:
     name: Rust tests and migration smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # On a slow machine without a cache every step passes in just under an hour,
+    # and saving the cache for the next run comes after them.
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -236,13 +238,18 @@ jobs:
       # its containers no longer hold go, a live runner's stay
       # (card_1bc3247315ff). And the job's own write to its workspace, with the
       # container user chosen from the daemon — rootful or rootless
-      # (card_b6c6944d94cd). And an agent run's internal network, whose bridge
-      # holds no address the host answers on.
+      # (card_b6c6944d94cd), and the files the two share: those of the steps
+      # and those of an action (card_3a7d43b5e90f). A JavaScript action in images
+      # whose `sh` is dash, busybox and bash (card_27c182f21f1b). And an agent
+      # run's internal network, whose bridge holds no address the host answers on.
       - name: Run step-model container test
         run: >-
           cargo nextest run -p rg-process --run-ignored only
           -E 'test(ci_steps::tests::steps_share_one_container_and_a_timeout_spares_it)
           | test(ci_steps::tests::a_container_job_writes_to_its_workspace_on_any_daemon)
+          | test(job_directory_tests::a_container_shares_only_the_files_of_its_steps)
+          | test(node_step_tests::an_action_gets_its_inputs_and_is_stopped_whatever_shell_the_image_has)
+          | test(node_step_tests::tar_unpacks_the_files_of_another_owner)
           | test(/^ci_steps::services_docker_tests::/)
           | test(ci_services::tests::the_sweep_removes_a_dead_runners_container_and_network_on_a_real_daemon)
           | test(ci_services::tests::the_internal_network_does_not_reach_the_host_on_a_real_daemon)'
@@ -544,6 +551,9 @@ jobs:
           totp_step_single_use::
           webauthn_ceremony_single_use::
 
+      - name: Prove a runner that is gone takes no job on PostgreSQL
+        run: "cargo test -p rg-db -j 6 --test integration runner_gone_takes_no_job:: -- --nocapture"
+
       - name: Prove PostgreSQL code FTS create/retry boundary
         run: cargo test -p rg-db-migration -j 6 server_create_preserves_live_rows_and_recovers_after_every_stage -- --ignored --nocapture
 
@@ -699,6 +709,17 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # While the server is as it comes: the next step lifts what it refuses. The
+      # database is left without a table for the steps after it.
+      - name: Prove a MySQL that allows no triggers is refused before the first migration
+        env:
+          PLOMBIR_GIT_TEST_STOCK_DATABASE_URL: ${{ env.PLOMBIR_GIT_TEST_DATABASE_URL }}
+        # Managed servers often want a primary key on every table as well.
+        run: |
+          docker exec "${{ job.services.mysql.id }}" mysql -uroot -proot -e "SET GLOBAL sql_require_primary_key = ON"
+          cargo test -p rg-db-migration -j 6 a_server_that_allows_no_triggers_is_refused_before_the_first_migration -- --ignored --nocapture
+          docker exec "${{ job.services.mysql.id }}" mysql -uroot -proot -e "SET GLOBAL sql_require_primary_key = OFF"
+
       - name: Allow the migration account to create triggers with binary logging
         run: >-
           docker exec "${{ job.services.mysql.id }}"
@@ -754,6 +775,9 @@ jobs:
           passkey_counter_compare_and_swap::
           totp_step_single_use::
           webauthn_ceremony_single_use::
+
+      - name: Prove a runner that is gone takes no job on MySQL
+        run: "cargo test -p rg-db -j 6 --test integration runner_gone_takes_no_job:: -- --nocapture"
 
       - name: Prove MySQL FTS migration maintenance boundary
         run: cargo test -p rg-db-migration -j 6 mysql_fts_maintenance_holds_an_offline_boundary -- --ignored --nocapture

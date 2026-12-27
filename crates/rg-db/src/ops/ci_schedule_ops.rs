@@ -8,9 +8,7 @@
 
 use anyhow::{Context, Result};
 use sea_orm::sea_query::{Expr, OnConflict};
-use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, Set, TryInsertResult,
-};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set, TryInsertResult};
 
 use crate::entities::ci_schedule_tick::{ActiveModel, Column, Entity, Model};
 use crate::exact;
@@ -28,10 +26,6 @@ pub enum TickClaim {
     /// Someone already holds this tick or a later one, or the tick is closer to
     /// the last run than the instance's minimum interval allows.
     NotDue,
-    /// The database takes the entry for another one of the repository, whose
-    /// workflow only looks like it is named the same. It has no ledger row and
-    /// cannot run.
-    SameNameToTheDatabase,
 }
 
 /// Claim `tick_minute` for one cron entry, exactly once across every caller.
@@ -95,26 +89,11 @@ pub async fn claim_tick(
         .exec(db)
         .await
         .context("db: claim a CI schedule tick")?;
-    if advanced.rows_affected == 1 {
-        return Ok(TickClaim::Claimed);
-    }
-    if db.get_database_backend() == DbBackend::MySql {
-        let recorded = Entity::find()
-            .filter(Column::RepoId.eq(repo_id))
-            .filter(exact::eq(
-                db.get_database_backend(),
-                Column::Workflow,
-                workflow,
-            ))
-            .filter(exact::eq(db.get_database_backend(), Column::Cron, cron))
-            .one(db)
-            .await
-            .context("db: look up a CI schedule entry")?;
-        if recorded.is_none() {
-            return Ok(TickClaim::SameNameToTheDatabase);
-        }
-    }
-    Ok(TickClaim::NotDue)
+    Ok(if advanced.rows_affected == 1 {
+        TickClaim::Claimed
+    } else {
+        TickClaim::NotDue
+    })
 }
 
 /// Drop the ledger rows of a repository's entries that its default branch no

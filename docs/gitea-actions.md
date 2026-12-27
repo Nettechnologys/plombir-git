@@ -52,6 +52,19 @@ total-bytes=16777216
 file-count=256
 ```
 
+What they are read into is bounded as well, all the workflow files of one event
+together. A pipeline has at most 1024 jobs, counting those that calls of
+reusable workflows bring and every variant of a matrix. Reading `vars.*`,
+`inputs.*` and `env.*`, the inputs of actions and the calls may add at most
+32 MiB of text to what the files hold, and the jobs are stored in at most
+32 MiB, everything a job says counted once for each variant of its matrix. A
+variable, an input, a secret or a name under `needs:` that is copied into a job
+or a step counts as its text and 64 bytes. One
+script has at most 4 MiB once its `env.*` is read. A run past any of them is
+refused with the limit, what the run came to and the job where it did. A matrix
+that reads the output of a job is counted when that job is done, together with
+the jobs the pipeline has by then, and fails alone.
+
 ## A complete example
 
 Every root key, and most of what a job can say:
@@ -390,6 +403,9 @@ For `pull_request`, “changed paths” means the pull request's net diff from t
 merge base of its target branch through its current head — not merely the last
 commit. For `merge_group`, the candidate is already a speculative merge commit,
 so its changed paths are read against that commit's first parent (the base tip).
+An event that changes more paths than the server compares (200 000, see
+[Large changes](features.md#large-changes)) runs the workflow whatever its path
+filters say.
 
 Anything else under an event — `types`, `branches_ignore` with an underscore, a
 misspelling — is refused with the supported six listed. `types:` in particular
@@ -606,10 +622,40 @@ the rule above.
 
 ### `if:`
 
-The same small expression language the native format uses, documented under
-[`if` in the pipeline reference](ci.md#if): `==`, `!=`, `&&`, `||`, `!`,
-parentheses, single-quoted strings (a quote inside one doubled: `'it''s'`), and
-`startsWith` / `endsWith` / `contains`; the status functions are described below.
+The expression language of GitHub, which the [native format](ci.md#if) uses too:
+
+- values: `true`, `false`, `null`, numbers (`18`, `-1.5`, `1e3`, `0xff`, `0o17`)
+  and single-quoted strings, a quote inside one doubled: `'it''s'`;
+- operators: `!`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `&&`, `||` and parentheses, in
+  that order; `a == b == c` compares the first two and then what came of it;
+- an index and a property: `github['sha']` is `github.sha`, and what `fromJSON`
+  returns is read by both, `fromJSON(needs.a.outputs.list)[0].name`;
+- the filter `*` over what steps and jobs left, a list: `needs.*.result`,
+  `needs.*.outputs.NAME`, `steps.*.outcome`, `steps.*.conclusion`,
+  `steps.*.outputs.NAME`, and over what `fromJSON` returns;
+- `contains`, in a text or in a list, `startsWith`, `endsWith`, `format`, `join`,
+  `fromJSON` and `case`; the status functions are described below.
+
+`if: always() && !contains(needs.*.result, 'failure')` and
+`if: contains(fromJSON('["push", "schedule"]'), github.event_name)` read as on
+GitHub. What is not chosen is not evaluated: `fromJSON` of an empty output does no
+harm behind a false `&&`. Where it has a say, it is an error, and so is a
+condition of `case` that is neither `true` nor `false`.
+
+`toJSON` and `hashFiles` are refused by name when the workflow is read: the first
+takes a context as a whole, the second the files of a workspace that is not there
+yet. So are a filter over any other context, `matrix[env.NAME]` and an index that
+is no name, `needs['a b']`. A string in double quotes is read as one in single
+quotes; GitHub refuses it, so write single ones.
+
+The texts `format` and `join` make in one expression are at most 1 MiB together,
+which is what GitHub gives an expression, and what its names read is at most
+16 MiB. An index behind a filter is asked of every element, as on GitHub:
+`needs.*.result[0]` is an empty list, for a result is a text.
+
+A step whose `if:` uses any of this needs a `plombir-git-runner` that reads it
+([External runners](#external-runners-of-an-older-version)).
+
 Text is compared without regard to case, by the operators and the functions
 alike, as on GitHub: `contains(github.ref_name, 'Release')` is true for
 `release/1.2`. The `if:` of a step is read by the runner, and a
@@ -618,11 +664,22 @@ in `contains`, `startsWith` and `endsWith`: upgrade the runners together with
 the server, or a step may answer such a condition differently from its job.
 
 Two values of different types are compared as numbers, as on GitHub: `true` is 1,
-`false` and an empty text are 0, and a text that is no number equals nothing. An
-output and a variable are text, so `steps.a.outputs.changed == true` is never
-true — write `== 'true'` — and `inputs.deploy == 'true'` is not either for a
-`boolean` input. A `matrix.NAME` is compared as whichever type it is compared
-with, and alone it is false when it is `false`.
+`false`, `null` and an empty text are 0, and a text that is no number equals
+nothing and is neither less nor more than anything. Two texts are ordered as
+text: `'18' < '9'`. An output and a variable are text, so
+`steps.a.outputs.changed == true` is never true — write `== 'true'` — and
+`inputs.deploy == 'true'` is not either for a `boolean` input. An input of type
+`number` is its text here, which compares with a number as one.
+
+A `matrix.NAME` has the type the matrix gives it. With `on: [true]` write
+`if: matrix.on` or `matrix.on == true`: `matrix.on == 'true'` is false. With
+`on: ['true']` it is the other way round, and `if: matrix.on` alone is true for
+`'false'`, a text that is not empty. A job, a cache or an artifact that is left out
+for the type of a matrix value alone says so in the job's log, and how to write the
+condition. A pipeline created before matrix values had types ends as it began.
+
+The names of steps, of jobs, of their outputs and of matrix keys are the same in
+any case: `steps.build.outputs.VERSION` reads the `version` a step wrote.
 
 Contexts are `github.ref`, `github.ref_name`, `github.event_name`, `github.sha`,
 `github.repository`, `github.repository_owner`, `github.event.schedule`,
@@ -782,7 +839,7 @@ job's `if:`, which is read before the job's first step runs.
 | `with` | map | Inputs for that action. |
 | `env` | map string→string | Variables for this step. |
 | `if` | string | Condition, read between steps. See below. |
-| `working-directory` | string | Directory for this step's `run:`, relative to the workspace. Requires `run:`. Expressions in it (`${{ matrix.dir }}`, `${{ inputs.dir }}`) are read before the step starts, and what they became must stay inside the workspace: an absolute path or a `..` fails the step by name. |
+| `working-directory` | string | Directory for this step's `run:`, relative to the workspace. Requires `run:`. Expressions in it (`${{ matrix.dir }}`, `${{ inputs.dir }}`) are read before the step starts, and what they became must stay inside the workspace: a `..`, or an absolute path that is not one inside the workspace (`$GITHUB_WORKSPACE/dist`), fails the step by name. |
 | `continue-on-error` | boolean | A failure of this step does not fail the job. Requires `run:`. |
 | `timeout-minutes` | whole number, 1–1440 | The step is stopped, with everything it started, when it runs longer. Requires `run:`. |
 
@@ -835,7 +892,12 @@ defines:
 - `$GITHUB_STEP_SUMMARY` — Markdown appended to the step's own log.
 
 `GITHUB_WORKSPACE`, `RUNNER_TEMP` and `GITHUB_ACTIONS=true` are set as on
-GitHub. Each file is capped at 1 MiB.
+GitHub. Each file is capped at 1 MiB and is read as the regular file the runner
+made: a step that leaves a link, a pipe or a directory in its place fails, and so
+does the next one when something already has the name of one of its own files in
+`$RUNNER_TEMP` (`step-N.<ext>`, `env-N`, `path-N`, `summary-N`, `output-N`,
+`state-N`, with the step's number). `$RUNNER_TEMP` is empty when the job starts
+and is deleted when it ends.
 
 **The shells start the way GitHub starts them.** `bash` is
 `bash --noprofile --norc -eo pipefail {0}`, `sh` is `sh -e {0}`, `python` is
@@ -880,15 +942,21 @@ start its egress proxy is answered `426` as soon as it is that job's turn.
 
 Update `plombir-git-runner` together with the server. A runner below protocol 8
 is not handed a job that puts an output into `env:` or `working-directory`: it
-would read a `${NAME}` in the output as a variable of the job. Every other job
-of steps goes to runners of protocols 7, 8 and 9 as it did before the server was
-upgraded, and runs there as it did. That is not always what the workflow says,
-and the job's log then names what was different:
+would read a `${NAME}` in the output as a variable of the job. One below protocol
+10 is not handed a job with a step whose `if:` it cannot read — a number, `null`,
+`<`, a filter such as `needs.*.result`, an index, `format`, `join`, `fromJSON` or
+`case` — or that spells the `id` of a step or of a needed job in another case than
+it is declared in. The log of a job that waits for a newer runner says so. Every
+other job of steps goes to runners of protocols 7, 8 and 9 as it did before the
+server was upgraded, and runs there as it did. That is not always what the workflow
+says, and the job's log then names what was different:
 
 - `actions/cache` and `actions/upload-artifact` whose `if:` waits for `needs.*`,
   `steps.*` or a variable the workflow does not declare are not run;
 - one whose `if:` or `with:` reads `env.*` takes the workflow's own `env:`,
   whatever a step wrote to `$GITHUB_ENV`, and so do the job's `outputs:`;
+- `${{ env.NAME }}` in a `run:`, an `env:` and a `working-directory` is the
+  workflow's own `env:` too;
 - `steps.<id>.*` of either action is empty, `cache-hit` included;
 - the `outputs:` of a job that failed are empty;
 - the `if:` of a step may be answered otherwise: `contains`, `startsWith` and
@@ -897,7 +965,8 @@ and the job's log then names what was different:
 
 The last is named for every `if:` whose answer could differ, whether it did or
 not: `startsWith(github.ref, 'refs/tags/v')` is, `env.DEPLOY == 'true'` and
-`contains(github.ref_name, '.')` are not.
+`contains(github.ref_name, '.')` are not. One thing the log does not name: such a
+runner reads `steps.<id>.outputs.VERSION` as empty when the step wrote `version`.
 
 ## Outputs
 
@@ -954,7 +1023,15 @@ write is the empty string, as on GitHub.
 
 **Limits.** A job's outputs, all steps together, are capped at 1 MiB, as on
 GitHub. The step whose `$GITHUB_OUTPUT` passes it fails, naming the output — it
-is never cut. A job's `outputs:` are masked like its log before another job can
+is never cut. The jobs of one run may leave 50 MiB together, as on GitHub; the
+job that passes it fails, and its outputs are not kept.
+What the expressions of one step read is counted at every use: at most 16 MiB go
+into its script and its fields, and at most 16 MiB into the variables it is
+given. Past that the step fails and its log names the expression. A long value
+is better read once, into a variable of the step's `env:`, or left in a file. A
+runner older than protocol 10 does not count: a job that would pass the limit by
+the outputs of the jobs it needs is not handed to it and fails.
+A job's `outputs:` are masked like its log before another job can
 read them, so a secret a step echoed into one arrives as `***`.
 
 **`::set-output` is refused.** GitHub disabled the workflow command; a `run:`
@@ -1252,10 +1329,10 @@ the workspace, with what a GitHub runner gives an action:
 |------|------|
 | `INPUT_<NAME>` | Each input: the step's `with:`, else the default. A default that reads `github.token` or `github.server_url` gets the empty string for them — `setup-node`'s and `setup-go`'s `token` default is empty here. |
 | `$GITHUB_OUTPUT`, `$GITHUB_ENV`, `$GITHUB_PATH`, `$GITHUB_STEP_SUMMARY` | As for any step. The calling step's `id` is the `main` step's, so `steps.<id>.outputs.*` is what it wrote. |
-| `$GITHUB_STATE` | What `pre` or `main` writes there, `post` and the later steps of the same use read as `STATE_<name>`. |
+| `$GITHUB_STATE` | What `pre` or `main` writes there, `post` and the later steps of the same use read as `STATE_<name>`, also when the step that wrote it failed. |
 | `GITHUB_ACTION_PATH`, `GITHUB_ACTION_REPOSITORY`, `GITHUB_ACTION_REF`, `GITHUB_ACTION` | The action's directory, `owner/repo`, the ref the workflow named, the step's id. |
 | `GITHUB_REPOSITORY`, `GITHUB_REPOSITORY_OWNER`, `GITHUB_SHA`, `GITHUB_REF`, `GITHUB_REF_NAME`, `GITHUB_EVENT_NAME`, `GITHUB_RUN_ID`, `GITHUB_WORKSPACE`, `GITHUB_EVENT_PATH`, `RUNNER_OS`, `RUNNER_ARCH`, `RUNNER_TEMP` | Every step gets these, from the run's own `CI_*`. `$GITHUB_EVENT_PATH` is `{}`: no webhook payload is kept for a run. |
-| `RUNNER_TOOL_CACHE` | A directory that outlives the job, so a toolchain is downloaded once: per repository on the embedded runner, per runner on `plombir-git-runner` (which serves one repository); mounted at `/plombir-git/toolcache` in a job container. |
+| `RUNNER_TOOL_CACHE` | A directory that outlives the job, so a toolchain is downloaded once per branch: the jobs of a branch share one, and so do those of a pull request from a branch of the repository; no other job reads it. A job for a pull request from a fork, a tag or a merge group gets an empty one that is deleted with the job. One no job used for 14 days is deleted, and on the embedded runner also when its branch is. Mounted at `/plombir-git/toolcache` in a job container. |
 | `::add-mask::<value>` | Any step may print it, a JavaScript action's or a `run:`; the value is `***` in that step's log and every later one, the command's own line included. Other workflow commands (`::group::`, `::error::`, …) stay in the log as text. |
 
 Node is the one on the runner's `PATH`, or in the job's `container:` image; a
@@ -1360,7 +1437,7 @@ contexts.
 | `github.event.schedule` | `${CI_EVENT_SCHEDULE}` — the `- cron:` entry of a `schedule` run; empty for any other event. |
 | `github.head_ref` | `${CI_HEAD_REF}` — the branch a pull request comes from; empty for any other event. |
 | `github.base_ref` | `${CI_BASE_REF}` — the branch a pull request targets; empty for any other event. |
-| `env.NAME` | The variable's value, as the workflow's `env:` maps give it: the step's over the job's over the workflow's over the container's. What a step wrote to `$GITHUB_ENV` is read as `$NAME`. |
+| `env.NAME` | The variable's value where the step stands: the step's own `env:`, then what an earlier step wrote to `$GITHUB_ENV`, then the workflow's `env:` maps — the job's over the workflow's over the container's. |
 | `secrets.NAME` | The secret: the environment's value when the job declares an environment that sets the name, the repository-wide one otherwise. Naming it is also what gives the step — and the job — the secret at all (see [Composite actions](#composite-actions)). |
 | `matrix.NAME` | The variant's coordinate. |
 | `inputs.NAME` | The dispatch or call input; a name the workflow does not declare is refused. |
@@ -1394,7 +1471,22 @@ it is not read as a variable of the job.
 A `run:` is a script. `${{ inputs.NAME }}` and `${{ matrix.NAME }}` are read there
 from the environment by the shell, but an output — `steps.*`, `needs.*` — and a
 `vars.*` value are written into the script itself, as on GitHub: one that
-somebody else may have shaped belongs in the step's `env:`.
+somebody else may have shaped belongs in the step's `env:`. A variable an
+earlier step wrote to `$GITHUB_ENV`, read as `${{ env.NAME }}`, is the written
+value, and one no step wrote is what the workflow's `env:` has.
+
+Unlike on GitHub, a written value is read from the environment and is never
+code: a `$(…)` or a `;` in it is printed, and `run: ${{ env.CMD }}` does not run
+a whole command that a step wrote — `eval "$CMD"` does. A script of another
+language, and a quoted here-document that also reads an output, read no
+variable, and nor does a document whose delimiter is more than letters, digits
+and `_ - .`. There the value is written in only when it is made of letters,
+digits, spaces and `_ - . / : @ + ,`; with any other the step fails and says so.
+Hand it over in the step's `env:`.
+
+A `plombir-git-runner` below protocol 10 is handed the script with the
+workflow's values, whatever a step wrote; `$NAME` is the written value on every
+runner.
 
 The value arrives however the script quotes the expression. In single quotes
 and in a here-document with a quoted delimiter (`<<'EOF'`) a shell reads no
@@ -1451,8 +1543,11 @@ its source. Use `env:` there too.
 Every job has the variable `PLOMBIR_GIT_DOLLAR`, which is a `$`: it is how such
 a value travels to the runner. The name is the runner's own: a workflow that
 sets it — in an `env:` of any level or as a matrix key — or reads
-`env.PLOMBIR_GIT_DOLLAR` is refused. A new secret or repository variable cannot
-take it, and one stored before it was reserved does not replace it. In the `key`
+`env.PLOMBIR_GIT_DOLLAR` is refused, and so is one that does either with a name
+that starts with `PLOMBIR_GIT_WRITTEN_`, in which a script reads what a step
+wrote to `$GITHUB_ENV`. A new secret or repository variable cannot be called
+`PLOMBIR_GIT_DOLLAR`, and one stored before the name was reserved does not
+replace it. In the `key`
 of `actions/cache` a `$` of an input, a `vars.*` value, a `matrix.*` value or a
 branch name is written `%24`, and a `%` is written `%25`, whether the key reads
 the value itself or through `env.*`.
@@ -1611,7 +1706,7 @@ jobs:
 
 `image` is the image the job runs in, and `env` becomes the container's
 environment — job and workflow `env:` override it, which is the precedence
-Actions uses. `options` is refused.
+Actions uses. `options` is refused. A `HEALTHCHECK` of the image is not run.
 
 Whether a job may run at all depends on the instance. Docker execution, host
 execution and external runners are all off by default, so a default instance
@@ -1670,9 +1765,16 @@ jobs:
 |-----|------|---------|
 | `image` | string | The service's image. Pulled with the operator's registry setup and the same image rules as `container.image`; `${{ matrix.* }}` and `${{ secrets.* }}` are read. |
 | `env` | map string→string | The service's environment. `${{ secrets.* }}` is filled in by the runner from the job's own secrets and never reaches a command line. |
-| `ports` | list | `<container port>` or `<runner port>:<container port>`, optionally `/tcp` or `/udp`. Published on the runner's **loopback only**; an address in front is refused. Without a runner port Docker picks one — `job.services.*.ports` is not available, so a host job that needs the number names it. |
+| `ports` | list | `<container port>` or `<runner port>:<container port>`, optionally `/tcp` or `/udp`. Published on the runner's **loopback only**; an address in front is refused. Without a runner port Docker picks one, and the job cannot learn which: see below. |
 | `credentials` | `{ username, password }` | A registry login for this image. The pull runs with a Docker configuration holding just that login, removed right after; the operator's own login is never changed. |
 | `options` | string | Health-check flags only: `--health-cmd`, `--health-interval`, `--health-timeout`, `--health-retries`, `--health-start-period`, `--health-start-interval`. |
+
+A job that runs on the host has to name the runner port, `- 5432:5432`. With
+`- 5432` alone Docker picks a free port, and nothing tells the job its number:
+`${{ job.services.<id>.ports['5432'] }}` is refused when the workflow is read.
+Two jobs that name one port cannot run on one machine at the same time; the
+second fails before its first step. A job in `container:` needs no `ports:` at
+all.
 
 Before the first step the runner waits until every service whose image or
 `options:` declares a health check reports **healthy**, for at most five minutes.
@@ -2001,9 +2103,19 @@ The rules:
 - To the jobs that need it, and to their status functions, a calling job is one
   job: it failed when one of the jobs it brought failed, and was skipped when all
   of them were. One skipped by its own `if:` beside others that ran skips nothing.
-- `needs: <calling job>` waits for the jobs the call brings, but
-  `needs.<calling job>.result` and its outputs are not available: the name is
-  refused.
+- `needs: <calling job>` waits for the jobs the call brings, and
+  `needs.<calling job>.result` says how the call ended, by that same rule.
+  `needs.*.result` counts the call once, not each of its jobs.
+- `on.workflow_call.outputs` of the called file says what the call leaves, and
+  `needs.<calling job>.outputs.NAME` reads it. Each output has a `value` and an
+  optional `description`; the `value` is text with
+  `${{ jobs.<job>.outputs.NAME }}` and `${{ jobs.<job>.result }}` of the called
+  file's jobs. Anything else in it, and a job that file does not have, is refused
+  by name. A nested call is a job of that file too. An output nobody left is
+  empty, and so is every output of a call that was skipped; one that failed or
+  was cancelled leaves what its jobs had left by then. Together the outputs of a
+  call, names and values, may come to 1 MiB, as those of a job; a job that needs a
+  call past it fails, and its log says so.
 - A calling job takes `uses`, `with`, `secrets`, `name`, `needs`, `if` and
   `permissions`. `runs-on`, `environment`, `env`, `timeout-minutes`,
   `continue-on-error`, `container`, `services`, `defaults`, `outputs` and `steps`

@@ -11,6 +11,7 @@ use sea_orm::*;
 use crate::entities::agent_run::{self, Entity as RunEntity, Model as AgentRun};
 use crate::entities::agent_run_attempt::Entity as AttemptEntity;
 use crate::entities::pull_request;
+use crate::exact;
 
 /// The run attempt `attempt_id` belongs to, if the attempt still exists.
 pub async fn run_of_attempt(db: &DatabaseConnection, attempt_id: i64) -> Result<Option<AgentRun>> {
@@ -86,12 +87,17 @@ pub async fn write_ref_prefixes(
     db: &DatabaseConnection,
     repository_id: i64,
 ) -> Result<Vec<String>> {
-    let prefixes: Vec<Option<String>> = RunEntity::find()
+    let mut query = RunEntity::find()
         .select_only()
         .column(agent_run::Column::WriteRefPrefix)
         .distinct()
         .filter(agent_run::Column::RepositoryId.eq(repository_id))
-        .filter(agent_run::Column::WriteRefPrefix.is_not_null())
+        .filter(agent_run::Column::WriteRefPrefix.is_not_null());
+    // `Fix` and `fix` are two branches, and the gate has to hear of both.
+    if db.get_database_backend() == DatabaseBackend::MySql {
+        query = query.expr(exact::bytes(agent_run::Column::WriteRefPrefix.into_expr()));
+    }
+    let prefixes: Vec<Option<String>> = query
         .into_tuple()
         .all(db)
         .await

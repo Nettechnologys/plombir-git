@@ -5,6 +5,7 @@
   import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
   import { createT } from '#lib/i18n';
   import Modal from '#lib/components/Modal.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { safeHexColor } from '#lib/utils/color';
 
   interface Label {
@@ -251,11 +252,11 @@
   </div>
   
   {#if success}
-    <div class="success-box">{success}</div>
+    <div class="success-banner" role="status">{success}</div>
   {/if}
   
   {#if error}
-    <div class="error-box">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
   
   <!-- Create/Edit Form -->
@@ -265,7 +266,7 @@
         <h2 id="label-form-title">{editingLabel ? t('settings.edit_label') : t('settings.new_label')}</h2>
         
         {#if formError}
-          <div class="error-box">{formError}</div>
+          <ErrorBanner message={formError} />
         {/if}
 
         <div class="form-group">
@@ -427,12 +428,12 @@
   }
   
   .btn-primary {
-    background: var(--orange, #ff8800);
-    color: white;
+    background: var(--fill-orange);
+    color: var(--on-fill);
   }
   
   .btn-primary:hover:not(:disabled) {
-    background: var(--orange-dark, #cc6600);
+    background: var(--fill-orange-hover);
   }
   
   .btn-outline {
@@ -446,32 +447,12 @@
   }
   
   .btn-danger {
-    background: var(--red, #ff4444);
-    color: white;
+    background: var(--fill-red);
+    color: var(--on-fill);
   }
   
   .btn-danger:hover:not(:disabled) {
-    background: var(--red-dark, #cc0000);
-  }
-  
-  .success-box {
-    padding: 0.75rem;
-    background: rgba(0, 255, 0, 0.1);
-    border: 1px solid var(--green, #28a745);
-    border-radius: 6px;
-    color: var(--green, #28a745);
-    font-size: 0.9rem;
-    margin-bottom: 1rem;
-  }
-  
-  .error-box {
-    padding: 0.75rem;
-    background: rgba(255, 0, 0, 0.1);
-    border: 1px solid var(--red, #ff4444);
-    border-radius: 6px;
-    color: var(--red, #ff4444);
-    font-size: 0.9rem;
-    margin-bottom: 1rem;
+    background: var(--fill-red-hover);
   }
   
   /* Modal content (the panel itself is lib/components/Modal.svelte) */
@@ -502,16 +483,11 @@
     width: 100%;
     padding: 0.6rem 0.75rem;
     background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     color: var(--text-primary);
     font-size: 0.9rem;
     box-sizing: border-box;
-  }
-  
-  .form-group input[type="text"]:focus {
-    outline: none;
-    border-color: var(--accent);
   }
   
   .preset-colors {
@@ -568,7 +544,7 @@
     width: 100px;
     padding: 0.5rem;
     background: var(--bg-secondary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     color: var(--text-primary);
     font-size: 0.9rem;

@@ -331,3 +331,46 @@ async fn an_oci_blob_and_manifest_are_sandboxed_under_their_registry_types() {
         }
     }
 }
+
+/// A committed document is handed over as bytes: only raster images are shown,
+/// and those under the same sandbox.
+#[tokio::test]
+async fn a_raw_document_of_a_repository_is_served_as_bytes() {
+    let base = spawn_test_app().await;
+    let client = reqwest::Client::new();
+    let owner = "rawfiles";
+    let token = register_user(&base, owner, "rawfiles@example.com", PASSWORD).await;
+    create_initialised_repo(&base, &token, "repo").await;
+    let api = format!("{base}/api/v1/repos/{owner}/repo");
+    let raw = async |path: &str| {
+        let committed = client
+            .post(format!("{api}/contents/{path}"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "content": "<svg/>", "message": path }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(committed.status(), 200, "{path}");
+        client
+            .get(format!("{api}/raw/{path}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+    };
+    for path in [
+        "image.svg",
+        "IMAGE.SVG",
+        "page.html",
+        "page.xhtml",
+        "app.js",
+    ] {
+        assert_served_passively(&raw(path).await, path);
+    }
+    let image = raw("image.png").await;
+    assert_sandboxed(&image, "image/png", "a raster image");
+    assert_eq!(
+        image.headers()[reqwest::header::CONTENT_DISPOSITION],
+        "inline"
+    );
+}

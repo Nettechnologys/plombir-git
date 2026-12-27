@@ -118,46 +118,8 @@ pub enum LfsActionSignatureError {
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// The credential a signed URL was issued against — and therefore the thing
-/// that has to still stand when the URL is redeemed.
-///
-/// Which question to ask depends on what was presented, because the two
-/// credentials are revoked by different acts and neither act touches the other:
-///
-/// * a **session** is revoked by a password reset or a `POST /users/logout`,
-///   both of which leave `is_usable()` true and bump `users.session_version`;
-/// * a **personal access token** is revoked by deleting its row (or by its
-///   `expires_at` passing), and deliberately survives a password change — which
-///   is the instance's recorded policy for PATs.
-///
-/// Folding the session generation into *every* capability got both halves
-/// wrong for a PAT-issued one: `pat_to_bearer_jwt` mints a synthetic JWT
-/// carrying the owner's current generation, so a CI upload URL obtained with a
-/// PAT died the moment a human logged out of a laptop — an event with no
-/// bearing on the token — while deleting the PAT itself, the one act that means
-/// "this credential is revoked", left the URL good for the rest of its six
-/// hours (card_e4e177acd095).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LfsCredential {
-    /// A browser or API session, revoked by its generation moving on.
-    Session {
-        /// The `users.session_version` the issuing session was authenticated under.
-        version: i64,
-    },
-    /// A personal access token, revoked by the row going away.
-    Token {
-        /// `access_tokens.id` of the token the request presented.
-        id: i64,
-    },
-    /// The SSH key an account authenticated with on the SSH port, revoked by
-    /// deleting the key. Like a PAT it is a standing credential and survives a
-    /// password change; it is what `git-lfs-authenticate` speaks for when the
-    /// clone came from the SSH address.
-    SshKey {
-        /// `ssh_keys.id` of the key the SSH session authenticated with.
-        id: i64,
-    },
-}
+/// The credential a signed URL was issued against.
+pub use crate::auth::issued_to::IssuingCredential as LfsCredential;
 
 /// Who a signed URL is issued to, and the credential it was issued against.
 ///
@@ -602,8 +564,15 @@ fn negotiate_transfer(offered: Option<&[String]>) -> Result<&'static str> {
     }
 }
 
+/// Objects one batch may name, over HTTP and over SSH. git-lfs sends 100 at a
+/// time.
+pub(crate) const MAX_BATCH_OBJECTS: usize = 1_000;
+
+/// How many objects of one batch are looked at at once. Each takes a database
+/// connection, and the pool is everybody's.
+const BATCH_CONCURRENCY: usize = 16;
+
 /// Handle a batch upload/download request.
-/// Processes all objects concurrently using `join_all` to avoid serial DB round-trips.
 #[allow(clippy::too_many_arguments)]
 pub async fn batch(
     db: &DatabaseConnection,
@@ -618,6 +587,13 @@ pub async fn batch(
     actor: Option<LfsActor>,
     limits: &crate::storage_quota::StorageLimits,
 ) -> Result<LfsBatchResponse> {
+    use futures::{StreamExt, TryStreamExt};
+
+    if req.objects.len() > MAX_BATCH_OBJECTS {
+        return Err(crate::error::payload_too_large(format!(
+            "a batch names at most {MAX_BATCH_OBJECTS} objects"
+        )));
+    }
     let transfer = negotiate_transfer(req.transfers.as_deref())?.to_string();
 
     let operation = req.operation.as_str();
@@ -658,10 +634,11 @@ pub async fn batch(
         })
         .collect();
 
-    let objects = futures::future::join_all(futures)
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+    // In the order they were asked about.
+    let objects = futures::stream::iter(futures)
+        .buffered(BATCH_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
 
     Ok(LfsBatchResponse { transfer, objects })
 }
@@ -766,8 +743,15 @@ async fn decide_upload(
     // Register object if not yet tracked. Two clients batching the same new
     // object at once both see `existing == None`; the unique index lets exactly
     // one insert land, and the loser wants that row rather than a failed batch.
-    if existing.is_none() {
-        find_or_register_object(db, repo_id, oid, size).await?;
+    //
+    // A row whose bytes never came has the size of the batch that announced
+    // them. This batch announces them again, and the upload is held to it.
+    let object = match existing {
+        Some(object) => object,
+        None => find_or_register_object(db, repo_id, oid, size).await?,
+    };
+    if !object.uploaded && object.size != size {
+        lfs_object_ops::set_pending_size(db, object.id, size).await?;
     }
     Ok(ObjectDecision::Upload)
 }
@@ -972,8 +956,7 @@ struct PublicationRequest<'a> {
     object_id: i64,
     repo_id: i64,
     oid: &'a str,
-    /// The object's declared size, for registering it again when its row was
-    /// removed as unused while this publication waited for it.
+    /// How long the object is, uncompressed: what its row says once it is stored.
     size: i64,
     key: &'a BlobKey,
     source: PublicationSource<'a>,
@@ -1209,6 +1192,9 @@ async fn mark_uploaded(
 
     let mut model: lfs_object::ActiveModel = obj.into();
     model.uploaded = sea_orm::Set(true);
+    // Not what the row says: another batch may have announced another size since
+    // the upload was compared with it.
+    model.size = sea_orm::Set(request.size);
     // The ref that will point at these bytes comes after them, and the row may
     // be much older than they are: an upload that never finished leaves it
     // behind for the next attempt. Written while the lease is still held, so
@@ -2040,10 +2026,10 @@ fn decompress_data(compressed: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod blob_publication_tests {
     use super::{
-        compress_data, decompress_data, find_or_register_object, lfs_object_key,
+        batch, compress_data, decompress_data, find_or_register_object, lfs_object_key,
         publish_compressed_object, run_blocking_lfs_compression, store_object,
-        store_object_in_place, PublicationRequest, PublicationSource, StagedLfsPublication,
-        StorageInPlace,
+        store_object_in_place, LfsBatchRequest, LfsObjectRequest, PublicationRequest,
+        PublicationSource, StagedLfsPublication, StorageInPlace,
     };
     use crate::blob_storage::{
         BlobKey, BlobMetadata, BlobStorage, LocalBlobStorage, Result as BlobResult,
@@ -2458,6 +2444,129 @@ mod blob_publication_tests {
             owner: "owner".to_string(),
             name: "repo".to_string(),
         }
+    }
+
+    /// A row registered by a batch that named another size, or changed by one
+    /// while the bytes were on their way, ends with the size that arrived.
+    #[tokio::test]
+    async fn a_stored_object_has_the_size_of_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = setup_db().await;
+        let payload = b"as long as it is";
+        let oid = oid(payload);
+        find_or_register_object(&db, 1, &oid, 7).await.unwrap();
+
+        let storage = LocalBlobStorage::new(dir.path());
+        store_object(&db, 1, &storage, "owner", "repo", &oid, payload)
+            .await
+            .unwrap();
+
+        let row = rg_db::ops::lfs_object_ops::find_by_repo_and_oid(&db, 1, &oid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.uploaded);
+        assert_eq!(row.size, payload.len() as i64);
+    }
+
+    /// Says of every object that it is there, and counts how many it is asked
+    /// about at once.
+    #[derive(Default)]
+    struct CountingStorage {
+        asked: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BlobStorage for CountingStorage {
+        fn backend_name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn put<'a>(
+            &'a self,
+            _: &'a BlobKey,
+            _: &'a [u8],
+        ) -> BoxFuture<'a, BlobResult<BlobMetadata>> {
+            unreachable!("a batch stores nothing")
+        }
+
+        fn put_file<'a>(
+            &'a self,
+            _: &'a BlobKey,
+            _: &'a std::path::Path,
+        ) -> BoxFuture<'a, BlobResult<BlobMetadata>> {
+            unreachable!("a batch stores nothing")
+        }
+
+        fn get<'a>(&'a self, _: &'a BlobKey) -> BoxFuture<'a, BlobResult<Vec<u8>>> {
+            unreachable!("a batch reads nothing")
+        }
+
+        fn metadata<'a>(&'a self, _: &'a BlobKey) -> BoxFuture<'a, BlobResult<BlobMetadata>> {
+            unreachable!("a batch only asks whether the object is there")
+        }
+
+        fn exists<'a>(&'a self, _: &'a BlobKey) -> BoxFuture<'a, BlobResult<bool>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            Box::pin(async move {
+                let asked = self.asked.fetch_add(1, SeqCst) + 1;
+                self.most.fetch_max(asked, SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                self.asked.fetch_sub(1, SeqCst);
+                Ok(true)
+            })
+        }
+
+        fn delete<'a>(&'a self, _: &'a BlobKey) -> BoxFuture<'a, BlobResult<bool>> {
+            unreachable!("a batch removes nothing")
+        }
+
+        fn list<'a>(
+            &'a self,
+            _: Option<&'a BlobKey>,
+        ) -> BoxFuture<'a, BlobResult<Vec<BlobMetadata>>> {
+            unreachable!("a batch lists nothing")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_looks_at_a_few_objects_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = setup_db().await;
+        let mut objects = Vec::new();
+        for n in 0..100 {
+            let oid = format!("{n:064x}");
+            insert_uploaded_object(&db, 1, &oid, b"x").await;
+            objects.push(LfsObjectRequest { oid, size: 1 });
+        }
+        let storage = CountingStorage::default();
+        let request = LfsBatchRequest {
+            operation: "upload".to_string(),
+            objects,
+            transfers: None,
+            refname: None,
+        };
+
+        let answer = batch(
+            &db,
+            1,
+            &storage,
+            dir.path(),
+            "https://git.example.test",
+            "owner",
+            "repo",
+            &request,
+            b"secret",
+            None,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(answer.objects.len(), 100);
+        assert!(answer.objects.iter().all(|object| object.actions.is_none()));
+        let most = storage.most.into_inner();
+        assert!((2..=16).contains(&most), "{most} objects at once");
     }
 
     /// Dropping an upload does not stop the thread that compresses it. Until that

@@ -154,7 +154,7 @@
     margin: 0;
     padding: 0;
     border: none;
-    background: rgba(0, 0, 0, 0.6);
+    background: var(--overlay);
     cursor: default;
   }
 
@@ -168,9 +168,5 @@
     border: 1px solid var(--border);
     border-radius: 8px;
     box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
-  }
-
-  .modal-panel:focus {
-    outline: none;
   }
 </style>

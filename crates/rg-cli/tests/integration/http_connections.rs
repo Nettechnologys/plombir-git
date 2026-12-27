@@ -178,25 +178,78 @@ fn a_connection_that_says_nothing_or_half_a_request_is_closed() {
     assert!(!answer.starts_with(b"HTTP/1.1 2"));
 }
 
+/// Connect with a receive buffer that takes little of an answer and does not
+/// grow.
+fn connect_with_little_room(server: &Server) -> TcpStream {
+    let connected = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .expect("a runtime to connect in")
+        .block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.set_recv_buffer_size(16 * 1024)?;
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], server.port));
+            socket.connect(address).await?.into_std()
+        });
+    let stream = connected.expect("connect");
+    stream.set_nonblocking(false).expect("a blocking socket");
+    stream
+        .set_read_timeout(Some(PATIENCE))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(PATIENCE))
+        .expect("write timeout");
+    stream
+}
+
+/// Requests, one after another on one connection, whose answers are together
+/// more than the buffers between the two hold, and how long those answers are.
+/// The document is for whoever is signed in; anyone else gets a line.
+fn requests_for_more_than_fits(server: &Server, signed_in: &str) -> (String, usize) {
+    let once = send(server, "GET /api-docs/openapi.json", signed_in, b"").len();
+    let times = 24 * 1024 * 1024 / once + 1;
+    assert!(times < 200, "the document is only {once} bytes long");
+    let request = |connection| {
+        format!(
+            "GET /api-docs/openapi.json HTTP/1.1\r\nHost: localhost\r\n\
+             Connection: {connection}\r\n{signed_in}\r\n"
+        )
+    };
+    let requests = request("keep-alive").repeat(times - 1) + &request("close");
+    // Each answer but the last lacks its `Connection: close`.
+    (requests, (once - 100) * times)
+}
+
 #[test]
 fn a_client_that_stops_reading_its_answers_is_cut_off() {
     let server = serve("", SHORT);
-    let mut stream = connect(&server);
-    // The answers fill every buffer between the two, the server stops reading
-    // requests, and this end can write no more.
+    let signed_in = found_a_repository(&server);
+    let (requests, _) = requests_for_more_than_fits(&server, &signed_in);
+    let mut stream = connect_with_little_room(&server);
+    stream.write_all(requests.as_bytes()).unwrap();
+    let mut start = [0; 1024];
+    stream.read_exact(&mut start).unwrap();
+    assert!(start.starts_with(b"HTTP/1.1 200"));
+
+    // The server is sending, and from here on nothing is read. What is written
+    // now and then finds out whether it still has the connection.
+    let stopped = Instant::now();
     let refused = loop {
-        if let Err(error) =
-            stream.write_all(b"GET /api-docs/openapi.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        {
+        if let Err(error) = stream.write_all(b"G") {
             break error;
         }
+        assert!(
+            stopped.elapsed() < PATIENCE,
+            "the server still holds the connection"
+        );
+        std::thread::sleep(Duration::from_millis(100));
     };
     assert!(
         matches!(
             refused.kind(),
             ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
         ),
-        "the server still holds the connection: {refused}"
+        "{refused}"
     );
 }
 
@@ -222,22 +275,10 @@ fn a_client_that_is_only_slow_gets_its_answer() {
     );
 
     // More than the buffers hold, read a little at a time.
-    let once = get(&server, "/api-docs/openapi.json").len();
-    let times = 24 * 1024 * 1024 / once + 1;
+    let signed_in = found_a_repository(&server);
+    let (requests, answers) = requests_for_more_than_fits(&server, &signed_in);
     let mut stream = connect(&server);
-    for request in 1..=times {
-        let connection = if request == times {
-            "close"
-        } else {
-            "keep-alive"
-        };
-        write!(
-            stream,
-            "GET /api-docs/openapi.json HTTP/1.1\r\nHost: localhost\r\n\
-             Connection: {connection}\r\n\r\n"
-        )
-        .unwrap();
-    }
+    stream.write_all(requests.as_bytes()).unwrap();
     let started = Instant::now();
     let mut received = 0;
     let mut part = vec![0; 256 * 1024];
@@ -249,11 +290,7 @@ fn a_client_that_is_only_slow_gets_its_answer() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(started.elapsed() > Duration::from_secs(2));
-    // Each answer but the last lacks its `Connection: close`.
-    assert!(
-        received > (once - 100) * times,
-        "{received} bytes of {times} answers of {once}"
-    );
+    assert!(received > answers, "{received} bytes of {answers}");
 }
 
 /// Send a whole request and return the whole answer, which has to be a success.
@@ -386,6 +423,53 @@ fn a_connection_over_the_ceiling_waits_for_a_free_place() {
     );
 }
 
+/// Ask the server to stop the way a supervisor does, and wait until it has.
+#[cfg(unix)]
+fn stop(server: &mut Server) -> ExitStatus {
+    let asked = Instant::now();
+    let signalled = Command::new("kill")
+        .args(["-TERM", &server.process.id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(signalled.success());
+    loop {
+        if let Some(status) = server.process.try_wait().expect("ask after the server") {
+            break status;
+        }
+        assert!(asked.elapsed() < PATIENCE, "the server is still running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// card_4daf63cdfe5d: git may wait for a source for minutes, and take hours in
+/// all. The signal ends the import, before the server closes the database and
+/// not by its own end.
+#[cfg(unix)]
+#[test]
+fn a_running_import_is_ended_by_the_signal_to_stop() {
+    let source = std::net::TcpListener::bind("127.0.0.1:0").expect("a source");
+    let origin = format!("http://{}", source.local_addr().expect("its address"));
+    let mut server = serve(
+        &format!("[imports]\ntrusted_origins = [\"{origin}\"]"),
+        "http_idle_secs = 600",
+    );
+    let signed_in = found_a_repository(&server);
+    send(
+        &server,
+        "POST /api/v1/imports",
+        &format!("Content-Type: application/json\r\n{signed_in}"),
+        format!(r#"{{"platform":"git","source_url":"{origin}/a/b.git","target_owner":"founder"}}"#)
+            .as_bytes(),
+    );
+    // It is connected to, and never answers.
+    let _asked = source.accept().expect("the import asks the source");
+
+    let status = stop(&mut server);
+    let log = std::fs::read_to_string(server.dir.path().join("server.log")).expect("the log");
+    assert!(status.success(), "{status}\n{log}");
+    assert!(log.contains("import worker canceled"), "{log}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_hung_client_holds_up_the_stop_for_the_grace_window_only() {
@@ -398,18 +482,7 @@ fn a_hung_client_holds_up_the_stop_for_the_grace_window_only() {
     std::thread::sleep(Duration::from_millis(200));
 
     let asked = Instant::now();
-    let signalled = Command::new("kill")
-        .args(["-TERM", &server.process.id().to_string()])
-        .status()
-        .expect("run kill");
-    assert!(signalled.success());
-    let status: ExitStatus = loop {
-        if let Some(status) = server.process.try_wait().expect("ask after the server") {
-            break status;
-        }
-        assert!(asked.elapsed() < PATIENCE, "the server is still running");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let status = stop(&mut server);
     assert!(status.success(), "{status}");
     // The window, the five seconds for what the requests left, and some slack.
     assert!(asked.elapsed() < Duration::from_secs(10));

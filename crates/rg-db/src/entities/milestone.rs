@@ -13,7 +13,7 @@ pub struct Model {
     pub description: Option<String>,
     /// open / closed
     pub state: String,
-    pub due_date: Option<DateTimeUtc>,
+    pub due_date: Option<crate::far_date::FarDate>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

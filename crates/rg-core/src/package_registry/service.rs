@@ -16,6 +16,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, SqlErr, 
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 
+use crate::audit::AuditEvent;
 use crate::deletion_recovery::{row_deletion, RowDeletion};
 use crate::error::not_found;
 use crate::package_registry::artifact::PackageArtifact;
@@ -623,17 +624,7 @@ async fn publish_in_place(
         info.homepage.as_deref(),
         info.repository_url.as_deref(),
     )
-    .await
-    .map_err(|error| {
-        // Not the same name, or it would have been found.
-        if rg_db::is_unique_violation(&error) {
-            return crate::error::conflict(format!(
-                "this registry already has a package whose name the database cannot tell from {:?}",
-                info.name
-            ));
-        }
-        error.into()
-    })?;
+    .await?;
 
     // Cargo takes the name from the index entry, so a crate cannot go on under
     // another spelling the way a NuGet or a PyPI package does.
@@ -952,7 +943,7 @@ async fn initialize_npm_dist_tags(
             .find(|version| version.version == legacy_latest)
             .map(|version| version.id)
             .ok_or_else(|| anyhow::anyhow!("selected legacy npm latest version disappeared"))?;
-        write_npm_dist_tag(db, package_id, "latest", version_id).await?;
+        rg_db::ops::npm_dist_tag_ops::upsert(db, package_id, "latest", version_id).await?;
     }
     Ok(())
 }
@@ -964,24 +955,8 @@ async fn persist_npm_publish_dist_tag(
     tag: &str,
 ) -> Result<()> {
     initialize_npm_dist_tags(db, package_id, Some(version_id)).await?;
-    write_npm_dist_tag(db, package_id, tag, version_id).await
-}
-
-/// Set or move a tag. MySQL cannot keep two that only look the same, and has
-/// moved the other one by the time it is known: the error has to undo the
-/// transaction.
-async fn write_npm_dist_tag(
-    db: &impl ConnectionTrait,
-    package_id: i64,
-    tag: &str,
-    version_id: i64,
-) -> Result<()> {
-    if rg_db::ops::npm_dist_tag_ops::upsert(db, package_id, tag, version_id).await? {
-        return Ok(());
-    }
-    Err(crate::error::conflict(format!(
-        "this package already has a dist-tag the database cannot tell from {tag:?}"
-    )))
+    rg_db::ops::npm_dist_tag_ops::upsert(db, package_id, tag, version_id).await?;
+    Ok(())
 }
 
 /// Roll back DB work that has not crossed the transaction boundary yet.
@@ -1716,7 +1691,8 @@ pub(super) async fn move_npm_dist_tag(
     .ok_or_else(|| not_found("package version"))?;
 
     initialize_npm_dist_tags(transaction, package_id, None).await?;
-    write_npm_dist_tag(transaction, package_id, tag, version.id).await
+    rg_db::ops::npm_dist_tag_ops::upsert(transaction, package_id, tag, version.id).await?;
+    Ok(())
 }
 
 /// Remove a dist-tag while keeping the initialized empty set distinguishable
@@ -2138,6 +2114,10 @@ async fn count_download(
 ///
 /// The repository stays where it is meanwhile, and a move or deletion of it under
 /// way refuses this one as a conflict ([`keep_storage_in_place`]).
+///
+/// `audit` is the line about it in the audit log. It is written with the end of
+/// the row, so it is there also when removing the bytes fails after that.
+#[allow(clippy::too_many_arguments)]
 pub async fn delete_version(
     db: &DatabaseConnection,
     storage: &PackageStorage,
@@ -2146,6 +2126,7 @@ pub async fn delete_version(
     package_type: &str,
     name: &str,
     address: VersionAddress<'_>,
+    audit: &AuditEvent,
 ) -> Result<()> {
     // Before the paths of the files are read: a rename writes them anew.
     let place = keep_storage_in_place(db, repo_root, repo_id).await?;
@@ -2200,7 +2181,11 @@ pub async fn delete_version(
         // cascade — a version carrying no files legitimately matches zero of them —
         // but a failure between the two used to leave a live version whose files
         // had already been removed, which no rollback of the bytes could repair.
-        let deleted = delete_version_metadata(db, v.package_id, v.id, storage_paths.len()).await;
+        let audit = audit
+            .about(v.id)
+            .with_details([("version_id", v.id.into())]);
+        let deleted =
+            delete_version_metadata(db, v.package_id, v.id, storage_paths.len(), &audit).await;
         match row_deletion::<package_version::Entity>(db, v.id, deleted).await {
             // `get_version` above ran as a separate statement, so a concurrent
             // delete can take the row in between. That request owns the deletion, so
@@ -2223,7 +2208,8 @@ pub async fn delete_version(
     place.lock.scope(deletion).await
 }
 
-/// Remove a version's file rows and the version row as one transaction.
+/// Remove a version's file rows and the version row, and write `audit`, as one
+/// transaction.
 ///
 /// Returns whether the version row itself was still there. A zero-row version
 /// delete rolls the whole thing back: the concurrent request that took the row
@@ -2238,6 +2224,7 @@ async fn delete_version_metadata(
     package_id: i64,
     version_id: i64,
     staged_files: usize,
+    audit: &AuditEvent,
 ) -> Result<bool> {
     let transaction = db
         .begin()
@@ -2263,6 +2250,7 @@ async fn delete_version_metadata(
              try again",
         ));
     }
+    rg_db::ops::audit_log_ops::insert_with(&transaction, Some(&audit.entry())).await?;
     rg_db::commit_transaction(transaction, "db: commit package version delete").await?;
     Ok(true)
 }

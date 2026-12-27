@@ -84,10 +84,6 @@ where
 /// Actions job carries its own ([`rg_process::ci_steps::JobContext::token_scopes`]).
 const DEFAULT_CI_TOKEN_SCOPES: &str = rg_core::ci::NATIVE_JOB_TOKEN_SCOPES;
 
-/// The directory under the storage root that holds each repository's
-/// `RUNNER_TOOL_CACHE` for the embedded runner, one per repository id.
-const TOOL_CACHE_DIR: &str = "_ci_tool_cache";
-
 /// The archives of JavaScript actions' files, read from this server's store.
 pub(crate) struct ServerActionArchives {
     pub(crate) root: std::path::PathBuf,
@@ -386,6 +382,11 @@ pub struct PipelineRunner {
     storage_limits: rg_core::storage_quota::StorageLimits,
     /// `[ci]` job container ceiling. See [`PipelineRunner::set_job_limits`].
     job_limits: rg_process::docker_job::JobLimits,
+    /// `[ci] actions_*`: nothing this runner does itself asks for it, but the
+    /// pipeline of a merge it unblocks is read under it.
+    actions_policy: crate::actions::ActionsPolicy,
+    /// See [`PipelineRunner::set_agents_enabled`].
+    pub(crate) agents_enabled: bool,
 }
 
 /// What a job runs with: its variables, the values its log masks, the
@@ -442,6 +443,8 @@ impl PipelineRunner {
             job_heartbeat_interval: JOB_HEARTBEAT_INTERVAL,
             storage_limits: rg_core::storage_quota::StorageLimits::default(),
             job_limits: rg_process::docker_job::JobLimits::default(),
+            actions_policy: crate::actions::ActionsPolicy::default(),
+            agents_enabled: false,
         }
     }
 
@@ -489,6 +492,8 @@ impl PipelineRunner {
             job_heartbeat_interval: JOB_HEARTBEAT_INTERVAL,
             storage_limits: rg_core::storage_quota::StorageLimits::default(),
             job_limits: rg_process::docker_job::JobLimits::default(),
+            actions_policy: crate::actions::ActionsPolicy::default(),
+            agents_enabled: false,
         }
     }
 
@@ -508,6 +513,18 @@ impl PipelineRunner {
     /// pipeline it runs has no say (see [`rg_process::docker_job::JobLimits`]).
     pub fn set_job_limits(&mut self, limits: rg_process::docker_job::JobLimits) {
         self.job_limits = limits;
+    }
+
+    /// `[ci] actions_*`, for the pipelines of the merges this runner unblocks.
+    pub fn set_actions_policy(&mut self, policy: crate::actions::ActionsPolicy) {
+        self.actions_policy = policy;
+    }
+
+    /// `[agents] enabled`: whether an agent run's job may be prepared here at
+    /// all. Off unless said otherwise, as the setting is: such a job is
+    /// refused without its model key or a token.
+    pub fn set_agents_enabled(&mut self, enabled: bool) {
+        self.agents_enabled = enabled;
     }
 
     /// Set the repository ID (for CI_JOB_TOKEN generation).
@@ -1629,7 +1646,9 @@ impl PipelineRunner {
         .with_runner_labels(self.runner_labels.clone())
         .with_write_pool(self.db_write.clone())
         .with_storage_limits(self.storage_limits)
-        .with_job_limits(self.job_limits.clone());
+        .with_job_limits(self.job_limits.clone())
+        .with_actions_policy(self.actions_policy.clone())
+        .with_agents_enabled(self.agents_enabled);
         match &self.shutdown {
             Some(shutdown) => engine.with_shutdown(shutdown.clone()),
             None => engine,
@@ -1903,7 +1922,9 @@ impl PipelineRunner {
                 .map(|service| service.key.as_str())
                 .collect();
             let msg = format!(
-                "This job declares services: ({}), which run as Docker containers, but Docker is                  disabled on this runner (ci.docker_enabled = false). Enable Docker, or run the                  job on an external runner that has it.",
+                "This job declares services: ({}), which run as Docker containers, but Docker is \
+                 disabled on this runner (ci.docker_enabled = false). Enable Docker, or run the \
+                 job on an external runner that has it.",
                 keys.join(", ")
             );
             tracing::warn!(job_id, "{}", msg);
@@ -2142,23 +2163,14 @@ impl PipelineRunner {
     ) -> Result<(i32, String)> {
         // What the jobs it needs left — they ran in earlier stages, so their
         // rows are settled by now.
-        let needs = rg_db::ops::pipeline_step_ops::needs_context(
+        let needs = rg_core::ci::needed_jobs(
             &self.db,
             self.pipeline_id,
             &job_context.needs,
+            &job_context.needed_calls,
         )
         .await?
-        .into_iter()
-        .map(|(alias, needed)| {
-            (
-                alias,
-                rg_process::ci_steps::NeededJob {
-                    result: needed.result,
-                    outputs: needed.outputs,
-                },
-            )
-        })
-        .collect();
+        .map_err(anyhow::Error::msg)?;
         if let Err(error) =
             rg_db::ops::pipeline_step_ops::reset_job_steps(&self.db_write, job_id).await
         {
@@ -2188,21 +2200,27 @@ impl PipelineRunner {
             job_id,
         };
         // JavaScript actions' files come from the archives this server made
-        // when it read the workflow; the tool cache is the repository's own,
-        // so one repository's job cannot plant a toolchain another one runs.
+        // when it read the workflow; the tool cache is the ref's own.
         let archives = ServerActionArchives {
             root: self
                 .storage_root()
                 .join(crate::actions::ACTION_ARCHIVES_DIR),
         };
         let caches = ServerCaches { runner: self };
-        let tool_cache = self
-            .storage_root()
-            .join(TOOL_CACHE_DIR)
-            .join(self.repo_id.to_string());
-        if let Err(error) = std::fs::create_dir_all(&tool_cache) {
-            tracing::warn!(job_id, %error, "could not create the repository's tool cache");
-        }
+        let tool_cache = rg_core::ci::tool_caches::of_pipeline(
+            &self.db,
+            self.storage_root(),
+            self.pipeline_id,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                job_id,
+                error = %format!("{error:#}"),
+                "the job runs with a tool cache of its own: that of its ref could not be opened"
+            );
+            None
+        });
         // Steps on the host outlive a killed server. A container is stopped by
         // the next one (`stop_recorded_containers`): only the client that starts
         // it holds the lock, the ones that run the steps in it may go.
@@ -2224,7 +2242,7 @@ impl PipelineRunner {
                 built_in: &job_context.actions,
                 caches: Some(&caches),
                 cache_was_there,
-                tool_cache: tool_cache.is_dir().then_some(tool_cache.as_path()),
+                tool_cache: tool_cache.as_ref().map(|cache| cache.path()),
             },
             &mut reporter,
         );
@@ -2232,13 +2250,34 @@ impl PipelineRunner {
         *taken.lock().unwrap_or_else(|held| held.into_inner()) = run.taken;
         // A job's outputs are what the jobs after it read, however it ended: one
         // that runs after a failure may ask what the failed job had found out.
-        if !job_context.outputs.is_empty() {
+        let (mut exit_code, mut log) = (run.exit_code, run.log);
+        if !run.outputs.is_empty() {
             let outputs =
                 serde_json::to_string(&run.outputs).context("serialize the job's outputs")?;
-            rg_db::ops::pipeline_step_ops::record_job_outputs(&self.db_write, job_id, &outputs)
-                .await?;
+            let job = rg_db::ops::pipeline_ops::get_job(&self.db_write, job_id)
+                .await?
+                .with_context(|| format!("job {job_id} is gone"))?;
+            let left = outputs.len();
+            match rg_db::ops::pipeline_step_ops::run_outputs_refusal(&self.db_write, &job, left)
+                .await?
+            {
+                None => {
+                    rg_db::ops::pipeline_step_ops::record_job_outputs(
+                        &self.db_write,
+                        job_id,
+                        &outputs,
+                    )
+                    .await?;
+                }
+                Some(reason) => {
+                    log.push_str(&format!("\n{reason}\n"));
+                    if exit_code == 0 {
+                        exit_code = -1;
+                    }
+                }
+            }
         }
-        Ok((run.exit_code, run.log))
+        Ok((exit_code, log))
     }
 
     /// Execute script locally via platform-appropriate shell.
@@ -2400,6 +2439,7 @@ impl PipelineRunner {
                 variables: job_environment,
                 limits: &self.job_limits,
                 temp: None,
+                actions: None,
                 network: network.as_deref(),
                 tool_cache: None,
                 proxy: proxy.as_deref(),
@@ -2642,8 +2682,14 @@ impl PipelineRunner {
             .oidc_token_url
             .as_deref()
             .and_then(|url| url.strip_suffix("/api/v1/ci/oidc/token"));
-        match rg_core::agent::job::job_credentials(&self.db, encryption_key, server_url, pipeline)
-            .await?
+        match rg_core::agent::job::job_credentials(
+            &self.db,
+            self.agents_enabled,
+            encryption_key,
+            server_url,
+            pipeline,
+        )
+        .await?
         {
             None => Ok(None),
             Some(Err(rg_core::agent::job::NotHandedOut(why))) => {
@@ -2666,15 +2712,15 @@ impl PipelineRunner {
             .context("pipeline not found while preparing workspace")?;
         let repo_path = self.repo_path.clone();
         let workspace = self.workspace_path();
+        let limits = self.storage_limits;
         run_blocking(move || -> Result<()> {
-            if workspace.exists() {
-                std::fs::remove_dir_all(&workspace).with_context(|| {
-                    format!(
-                        "failed to remove stale CI workspace `{}`",
-                        workspace.display()
-                    )
-                })?;
-            }
+            rg_process::job_directory::remove(&workspace).with_context(|| {
+                format!(
+                    "failed to remove stale CI workspace `{}`",
+                    workspace.display()
+                )
+            })?;
+            workspaces::refuse_too_large(&repo_path, &pipeline.commit_sha, &limits)?;
             if let Some(parent) = workspace.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| {
                     anyhow::anyhow!(
@@ -3684,6 +3730,41 @@ mod tests {
         );
     }
 
+    /// So must it read the workflows of the merge commit under the operator's
+    /// `[ci] actions_*`, and start an agent run's job where `[agents]` allows it.
+    #[tokio::test]
+    async fn the_post_success_hooks_carry_the_actions_policy_and_the_agents_switch() {
+        let db = rg_db::connect_with_pool(
+            "sqlite::memory:",
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            rg_db::DEFAULT_IDLE_TIMEOUT_SECS,
+            rg_db::DEFAULT_MAX_CONNECTIONS,
+        )
+        .await
+        .unwrap();
+        let policy = crate::actions::ActionsPolicy::default()
+            .with_sources("ci.actions_sources", &["upstream".into()])
+            .unwrap();
+        let runner = crate::build_internal_runner(
+            db,
+            std::path::Path::new("/srv/repos"),
+            std::path::Path::new("/srv/repos/o/r.git"),
+            1,
+            1,
+            false,
+            false,
+            None,
+            None,
+            None,
+            &crate::CiEngine::new()
+                .with_actions_policy(policy.clone())
+                .with_agents_enabled(true),
+        );
+        let nested = runner.engine_one_hop_down();
+        assert_eq!(nested.actions_policy(), &policy);
+        assert!(nested.agents_enabled);
+    }
+
     #[tokio::test]
     async fn execution_waits_for_and_drives_its_scoped_heartbeat() {
         let (heartbeat_sent, heartbeat_received) = tokio::sync::oneshot::channel();
@@ -4055,6 +4136,133 @@ mod tests {
         );
     }
 
+    /// Turn the pipeline `runner` carries into an agent run's: a bot of the
+    /// repository's owner with a model key, its run and the first attempt.
+    async fn carry_an_agent_run(
+        runner: &PipelineRunner,
+        encryption_key: &str,
+    ) -> (
+        rg_db::entities::agent_run::Model,
+        rg_db::entities::agent_run_attempt::Model,
+    ) {
+        use sea_orm::{ActiveModelTrait as _, EntityTrait as _};
+
+        let owner = rg_db::ops::repo_ops::find_by_id(&runner.db, runner.repo_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_id;
+        let bot = rg_core::user::bots::create_bot(
+            &runner.db,
+            rg_core::user::service::LdapDirectories {
+                encryption_key: "test-encryption-key",
+                transport_policy: &Default::default(),
+            },
+            owner,
+            "carried-agent",
+            None,
+        )
+        .await
+        .unwrap();
+        rg_core::agent::profile::save(
+            &runner.db,
+            &rg_core::auth::encryption::derive_key(encryption_key),
+            &bot,
+            rg_core::agent::profile::ProfileUpdate {
+                enabled: true,
+                preset: "claude_code".into(),
+                image: Some("ghcr.io/acme/agent:1".into()),
+                command: None,
+                runner_tags: None,
+                model_key: rg_core::agent::profile::ModelKey::Set("sk-model-0123456789".into()),
+                timeout_secs: Some(600),
+                max_runs_per_day: None,
+                max_iterations: None,
+                egress_allow: Vec::new(),
+                repository_ids: vec![runner.repo_id],
+            },
+        )
+        .await
+        .unwrap();
+        let mut pipeline: rg_db::entities::pipeline::ActiveModel =
+            rg_db::entities::pipeline::Entity::find_by_id(runner.pipeline_id)
+                .one(&runner.db)
+                .await
+                .unwrap()
+                .unwrap()
+                .into();
+        pipeline.trigger_type = Set(rg_core::ci::AGENT_RUN_EVENT.to_string());
+        pipeline.update(&runner.db).await.unwrap();
+        let run = rg_db::entities::agent_run::ActiveModel {
+            bot_id: Set(bot.id),
+            repository_id: Set(runner.repo_id),
+            iteration: Set(1),
+            triggered_by: Set(owner),
+            trigger_key: Set("test:carried-agent".into()),
+            status: Set("queued".into()),
+            active: Set(Some(true)),
+            write_ref_prefix: Set(Some("refs/heads/agent/carried-agent/".into())),
+            commit_sha: Set(Some("0".repeat(40))),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(&runner.db)
+        .await
+        .unwrap();
+        let attempt = rg_db::entities::agent_run_attempt::ActiveModel {
+            run_id: Set(run.id),
+            attempt: Set(1),
+            pipeline_id: Set(Some(runner.pipeline_id)),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(&runner.db)
+        .await
+        .unwrap();
+        (run, attempt)
+    }
+
+    /// card_002f31f9cd1d: a pipeline of an agent run that was queued before
+    /// the administrator switched agents off, and is resumed after the restart,
+    /// is handed no key and no token. A runner nobody told that agents are on
+    /// is one where they are off; an ordinary job it prepares as ever.
+    #[tokio::test]
+    async fn an_agent_run_job_is_handed_nothing_where_agents_are_switched_off() {
+        use sea_orm::EntityTrait as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut runner = cache_runner(temp.path()).await;
+        let encryption_key = "runner-at-rest-encryption-key";
+        runner.set_encryption_key(encryption_key.into());
+        runner.set_oidc_token_url("https://forge.example/api/v1/ci/oidc/token".into());
+        runner.docker_enabled = true;
+        let read = || runner.job_environment(None, None, None, None, DEFAULT_CI_TOKEN_SCOPES);
+        read().await.expect("an ordinary job is prepared");
+
+        let (run, _) = carry_an_agent_run(&runner, encryption_key).await;
+        let refused = read()
+            .await
+            .expect_err("an agent job was prepared where agents are switched off");
+        assert!(
+            format!("{refused:#}").contains("switched off on this server"),
+            "{refused:#}"
+        );
+        assert!(
+            rg_db::entities::access_token::Entity::find()
+                .all(&runner.db)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a token was stored for a job that was not started"
+        );
+        let run = rg_db::entities::agent_run::Entity::find_by_id(run.id)
+            .one(&runner.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "queued");
+    }
+
     /// ADR-0001 D2, D5 (card_47195d097b79): a job of an agent run's pipeline
     /// is handed none of the repository's secrets — not even masked into its
     /// log list, since it never reads them — and exactly the bot's model key
@@ -4072,6 +4280,7 @@ mod tests {
         runner.set_encryption_key(encryption_key.into());
         runner.set_oidc_token_url("https://forge.example/api/v1/ci/oidc/token".into());
         runner.docker_enabled = true;
+        runner.set_agents_enabled(true);
         let key = rg_core::auth::encryption::derive_key(encryption_key);
         let owner = rg_db::ops::repo_ops::find_by_id(&runner.db, runner.repo_id)
             .await
@@ -4554,6 +4763,180 @@ mod tests {
             PipelineRunner::new_local_only(db, &root.join("repos"), &repo_path, pipeline.id);
         runner.set_repo_id(repo_id);
         runner
+    }
+
+    /// Run a job of steps, each a script, for `ref_name` on this machine: its exit
+    /// code and its log.
+    #[cfg(unix)]
+    async fn run_scripts(
+        runner: &PipelineRunner,
+        ref_name: &str,
+        scripts: &[String],
+    ) -> (i32, String) {
+        let runner = cache_runner_on(
+            runner.db.clone(),
+            runner.storage_root().parent().unwrap(),
+            runner.repo_id,
+            ref_name,
+        )
+        .await;
+        let workspace = runner.workspace_path();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let steps: Vec<rg_process::ci_steps::StepSpec> = scripts
+            .iter()
+            .map(|run| {
+                serde_json::from_value(serde_json::json!({
+                    "name": "step",
+                    "run": run,
+                    "shell": "sh"
+                }))
+                .unwrap()
+            })
+            .collect();
+        let result = runner
+            .run_job_steps(
+                runner.pipeline_id,
+                &steps,
+                &rg_process::ci_steps::JobContext::default(),
+                None,
+                &[
+                    ("PATH".to_string(), std::env::var("PATH").unwrap()),
+                    ("CI_REF".to_string(), ref_name.to_string()),
+                ],
+                &[],
+                false,
+                &std::sync::Mutex::default(),
+            )
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&workspace).unwrap();
+        result
+    }
+
+    /// card_3a7d43b5e90f: what a job leaves in the directory of its steps does
+    /// not take this runner to a file outside it, read or written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_step_leaves_is_not_followed_out_of_its_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = cache_runner(temp.path()).await;
+        let marker = temp.path().join("marker");
+        std::fs::write(&marker, "of-the-machine\n").unwrap();
+        let shown = marker.display();
+        for leave in [
+            format!("rm \"$GITHUB_STEP_SUMMARY\"; ln -s '{shown}' \"$GITHUB_STEP_SUMMARY\""),
+            format!("ln -s '{shown}' \"$RUNNER_TEMP/step-2.sh\""),
+            format!("ln -s '{shown}' \"$RUNNER_TEMP/env-2\""),
+        ] {
+            let scripts = [leave.clone(), "true".to_string()];
+            let (code, log) = run_scripts(&runner, "refs/heads/main", &scripts).await;
+            assert_ne!(code, 0, "{leave}: {log}");
+            assert!(!log.contains("of-the-machine"), "{leave}: {log}");
+            assert_eq!(
+                std::fs::read_to_string(&marker).unwrap(),
+                "of-the-machine\n",
+                "{leave}"
+            );
+        }
+    }
+
+    /// card_0774a48d009e: what a job leaves in the tool cache is there for the
+    /// next one of its ref and for no other; a pull request whose head is not of
+    /// this repository leaves nothing even to itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_ref_has_a_tool_cache_of_its_own() {
+        use sea_orm::ActiveModelTrait as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let runner = cache_runner(temp.path()).await;
+        let owner = rg_db::ops::repo_ops::find_by_id(&runner.db, runner.repo_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_id;
+        let now = chrono::Utc::now();
+        for (number, head_repo_id, head_is_external) in [
+            (3, None, false),
+            (4, Some(runner.repo_id), false),
+            (5, None, true),
+        ] {
+            rg_db::entities::pull_request::ActiveModel {
+                repo_id: Set(runner.repo_id),
+                number: Set(number),
+                title: Set("change".into()),
+                state: Set("open".into()),
+                is_draft: Set(false),
+                auto_merge_enabled: Set(false),
+                author_id: Set(owner),
+                head_branch: Set("change".into()),
+                base_branch: Set("main".into()),
+                head_repo_id: Set(head_repo_id),
+                head_is_external: Set(head_is_external),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(&runner.db)
+            .await
+            .unwrap();
+        }
+        let (main, feature) = ("refs/heads/main", "refs/heads/feature");
+        for (number, (ref_name, expected)) in [
+            (feature, ""),
+            (main, ""),
+            (feature, "0"),
+            ("refs/pull/3/head", ""),
+            ("refs/pull/3/head", "3"),
+            ("refs/pull/4/head", ""),
+            ("refs/pull/4/head", ""),
+            ("refs/pull/5/head", ""),
+            ("refs/pull/5/head", ""),
+            ("refs/tags/v1", ""),
+            ("refs/tags/v1", ""),
+            (main, "1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let look = format!(
+                "cd \"$RUNNER_TOOL_CACHE\"; echo \"found=[$(echo *)]\" | sed 's/\\*//'; \
+                 touch {number}"
+            );
+            let (code, log) = run_scripts(&runner, ref_name, &[look]).await;
+            assert_eq!(code, 0, "{ref_name}: {log}");
+            assert!(
+                log.contains(&format!("found=[{expected}]")),
+                "job {number} of {ref_name}: {log}"
+            );
+        }
+    }
+
+    /// The jobs of an earlier version wrote to all of `_ci_tool_cache/<id>`. What
+    /// they left there is nothing the runner goes by.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_cache_is_not_where_an_earlier_version_had_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = cache_runner(temp.path()).await;
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("marker");
+        std::fs::write(&marker, "of the machine").unwrap();
+        // The name of the entry of `refs/heads/main`.
+        let entry = runner
+            .storage_root()
+            .join("_ci_tool_cache")
+            .join(runner.repo_id.to_string())
+            .join("4a746197d7cc76b81910006837b0e4dd38bcbb4d30a7b3d14446290af0d99ea9");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::os::unix::fs::symlink(&marker, entry.join("ref")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), entry.join("tools")).unwrap();
+
+        let put = "touch \"$RUNNER_TOOL_CACHE/tool\"".to_string();
+        let (code, log) = run_scripts(&runner, "refs/heads/main", &[put]).await;
+        assert_eq!(code, 0, "{log}");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "of the machine");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
     }
 
     /// card_201c1acaec2e: `PLOMBIR_GIT_DOLLAR` is how a `$` of somebody's text
@@ -5197,6 +5580,63 @@ esac
         assert_eq!(finished.status, "success", "{:?}", finished.log);
     }
 
+    /// card_cd74bd66e2ab: two hosts of one name reach their own Podman at the same
+    /// socket path. The one that does not have the container took it for removed.
+    /// This machine is told by its ID, or by its boot; what an earlier version
+    /// wrote down names neither.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_nameless_daemon_of_another_machine_with_the_same_name_is_another_one() {
+        const ANOTHER_ID: &str = "0123456789abcdef0123456789abcdef";
+        const ANOTHER_BOOT: &str = "01234567-89ab-cdef-0123-456789abcdef";
+        let temp = tempfile::tempdir().unwrap();
+        let (next, _db, _job, docker) =
+            container_that_outlived_its_server(temp.path(), "same-host-name", "").await;
+        let path = next.containers_record_path();
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let written_by = |machine: serde_json::Value| {
+            let mut record = record.clone();
+            record["daemon"]["machine"] = machine;
+            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        };
+        let calls = || std::fs::read_to_string(docker.join("calls")).unwrap();
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        let host = read("/proc/sys/kernel/hostname").trim().to_string();
+        let id = Some(read("/etc/machine-id").trim().to_string()).filter(|id| id.len() == 32);
+
+        let elsewhere = [
+            serde_json::json!({ "host": host, "id": ANOTHER_ID, "boot": ANOTHER_BOOT }),
+            serde_json::json!({ "host": host, "id": null, "boot": ANOTHER_BOOT }),
+        ];
+        for machine in elsewhere {
+            written_by(machine.clone());
+            let refused = next.run().await;
+            assert_eq!(calls().lines().count(), 1, "{machine}: {}", calls());
+            let refused = format!("{:#}", refused.expect_err("the pipeline did not go on"));
+            assert!(refused.contains("/run/first.sock"), "{refused}");
+            assert!(!refused.contains(ANOTHER_ID), "{refused}");
+        }
+
+        let mut earlier_version = record.clone();
+        earlier_version["daemon"] = serde_json::json!({ "id": null, "address": format!("unix:///run/first.sock on {host}") });
+        std::fs::write(&path, serde_json::to_vec(&earlier_version).unwrap()).unwrap();
+        next.run()
+            .await
+            .expect_err("a record that names no machine proves nothing");
+        assert_eq!(calls().lines().count(), 1, "{}", calls());
+
+        // This very machine, before it was started again. Without an ID it
+        // cannot be told from its neighbour, and only the same boot shows it.
+        if id.is_some() {
+            written_by(serde_json::json!({ "host": host, "id": id, "boot": ANOTHER_BOOT }));
+        } else {
+            std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        }
+        next.run().await.unwrap();
+        assert_eq!(calls().lines().count(), 3, "{}", calls());
+    }
+
     /// W5B-RR3: when a container starts, its ID is written down already, and
     /// the client that starts it holds the pipeline's lock. The record used to
     /// hold a name, and a client that outlived its server could start the
@@ -5738,6 +6178,95 @@ esac
                 "job {job_id} settled without saying why: {:?}",
                 job.log
             );
+        }
+    }
+
+    #[allow(dead_code)]
+    mod repeated_tree {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/support/repeated_tree.rs"
+        ));
+    }
+
+    /// card_8650ef30723b: 100 000 files are three objects. A commit that is more
+    /// than the operator allows fails its jobs with the reason, and none of its
+    /// files gets to the disk; one that is exactly as much is laid out.
+    #[tokio::test]
+    async fn a_commit_past_the_workspace_limits_is_not_laid_out() {
+        use gix::objs::tree::EntryKind;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut runner = cache_runner(temp.path()).await;
+        let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        gateway
+            .run_or_bail(&["init", "-q", "--bare"], Some(&runner.repo_path))
+            .unwrap();
+        let commit = {
+            let repo = rg_git::repository::open(&runner.repo_path).unwrap();
+            let blob = repo.write_blob("twelve bytes").unwrap().detach();
+            let files = repeated_tree::tree_of(&repo, EntryKind::Blob, blob, 3);
+            let small = repeated_tree::tree_of(&repo, EntryKind::Tree, files, 2);
+            let base = repo
+                .write_object(gix::objs::Tree::empty())
+                .unwrap()
+                .detach();
+            move |large: bool| {
+                let more = if large {
+                    repeated_tree::large_tree(&repo, blob)
+                } else {
+                    small
+                };
+                repeated_tree::commit_with(&repo, base, more, true)
+            }
+        };
+        let (small, large) = (commit(false), commit(true));
+        let limits = |files, bytes| rg_core::storage_quota::StorageLimits {
+            ci_workspace_max_files: files,
+            ci_workspace_max_bytes: bytes,
+            ..Default::default()
+        };
+        // `~more`, two directories in it and three files in each.
+        for (sha, limits, refusal) in [
+            (&small, limits(Some(9), Some(72)), None),
+            (
+                &small,
+                limits(Some(8), None),
+                Some("9 files and directories, and `[ci].workspace_max_files` allows 8"),
+            ),
+            (
+                &small,
+                limits(None, Some(71)),
+                Some("72 bytes of files, and `[ci].workspace_max_mb` allows 0 MiB (71 bytes)"),
+            ),
+            (
+                &large,
+                limits(Some(100_100), None),
+                Some("100101 files and directories, and `[ci].workspace_max_files` allows 100100"),
+            ),
+        ] {
+            let pipeline = pipeline_ops::create_pipeline(
+                &runner.db,
+                runner.repo_id,
+                sha,
+                "refs/heads/main",
+                "push",
+                None,
+            )
+            .await
+            .unwrap();
+            runner.pipeline_id = pipeline.id;
+            runner.set_storage_limits(limits);
+            let prepared = runner.prepare_workspace().await;
+            let workspace = runner.workspace_path();
+            let Some(refusal) = refusal else {
+                prepared.unwrap();
+                assert!(workspace.join("~more/0001/0002").is_file());
+                continue;
+            };
+            let error = format!("{:#}", prepared.expect_err(refusal));
+            assert!(error.contains(refusal), "{error}");
+            assert!(!workspace.exists(), "{}", workspace.display());
         }
     }
 
@@ -6571,6 +7100,7 @@ esac
         let encryption_key = "runner-at-rest-encryption-key";
         runner.set_encryption_key(encryption_key.into());
         runner.set_oidc_token_url("https://forge.example/api/v1/ci/oidc/token".into());
+        runner.set_agents_enabled(true);
         let pipeline = rg_db::entities::pipeline::Entity::find_by_id(runner.pipeline_id)
             .one(&db)
             .await
@@ -7580,6 +8110,7 @@ esac
                 && message.contains("ci.docker_enabled"),
             "the refusal names the services and the setting: {message}"
         );
+        assert!(!message.contains("  "), "a gap in the refusal: {message}");
         assert!(!marker.exists(), "a step ran without its services");
     }
 

@@ -201,6 +201,14 @@ async fn an_avatar_is_served_as_the_image_its_bytes_are() {
     assert_eq!(served.status(), StatusCode::OK);
     assert_eq!(served.headers()["content-type"], "image/png");
     assert_eq!(served.headers()["x-content-type-options"], "nosniff");
+    let policies = served.headers().get_all("content-security-policy");
+    assert!(
+        policies
+            .iter()
+            .any(|policy| policy == "default-src 'none'; sandbox"),
+        "{:?}",
+        served.headers()
+    );
     assert_eq!(served.bytes().await.unwrap().as_ref(), png.as_slice());
 
     let svg = client()
@@ -892,6 +900,112 @@ async fn the_link_creates_the_account() {
     );
 }
 
+/// An account that was created is in the audit log, also when the server could
+/// not sign it in afterwards and answered with an error.
+#[tokio::test]
+async fn an_account_whose_first_sign_in_failed_is_in_the_audit_log() {
+    use sea_orm::{ColumnTrait as _, ConnectionTrait as _, QueryFilter as _};
+
+    for by_link in [false, true] {
+        let overrides = if by_link {
+            verify_email_instance()
+        } else {
+            StateOverrides::default()
+        };
+        let (base, db) = spawn_test_app_with_overrides(overrides).await;
+        register_user(&base, "root", "root@example.com", PW).await;
+        db.execute_unprepared(
+            "CREATE TRIGGER refuse_browsers BEFORE INSERT ON known_browsers \
+             BEGIN SELECT RAISE(ABORT, 'no browser is remembered'); END",
+        )
+        .await
+        .unwrap();
+
+        let answer = if by_link {
+            let password_hash = rg_core::auth::password::hash_password(PW).await.unwrap();
+            rg_db::ops::email_confirmation_ops::replace_pending_registration(
+                &db,
+                "kate@example.com",
+                "kate",
+                &password_hash,
+                &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"kate-link")),
+                chrono::Utc::now() + chrono::Duration::hours(1),
+            )
+            .await
+            .unwrap();
+            follow(&base, "kate-link").await
+        } else {
+            register(&base, "kate", "kate@example.com").await.0
+        };
+        assert_eq!(answer, StatusCode::INTERNAL_SERVER_ERROR);
+
+        let kate = rg_db::ops::user_ops::find_by_username(&db, "kate")
+            .await
+            .unwrap()
+            .expect("the account is there");
+        use rg_db::entities::audit_log;
+        let lines = audit_log::Entity::find()
+            .filter(audit_log::Column::Action.eq("user.register"))
+            .filter(audit_log::Column::ResourceId.eq(kate.id))
+            .count(&db)
+            .await
+            .unwrap();
+        assert_eq!(lines, 1, "by a link: {by_link}");
+    }
+}
+
+/// So is a password a reset link replaced: the old one is gone by then.
+#[tokio::test]
+async fn a_password_reset_whose_sign_in_failed_is_in_the_audit_log() {
+    use rg_db::entities::audit_log;
+    use sea_orm::{ColumnTrait as _, ConnectionTrait as _, QueryFilter as _};
+
+    let (base, db) = spawn_test_app_with_overrides(StateOverrides::default()).await;
+    register_user(&base, "kate", "kate@example.com", PW).await;
+    let kate = rg_db::ops::user_ops::find_by_username(&db, "kate")
+        .await
+        .unwrap()
+        .expect("the account is there");
+    rg_db::ops::password_reset_token_ops::create(
+        &db,
+        kate.id,
+        &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"kate-reset")),
+        chrono::Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await
+    .unwrap();
+    db.execute_unprepared(
+        "CREATE TRIGGER refuse_browsers BEFORE INSERT ON known_browsers \
+         BEGIN SELECT RAISE(ABORT, 'no browser is remembered'); END",
+    )
+    .await
+    .unwrap();
+
+    let answer = client()
+        .post(format!("{base}/api/v1/users/reset-password"))
+        .json(&serde_json::json!({ "token": "kate-reset", "new_password": "Rr1!replaced-by-the-link" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let after = rg_db::ops::user_ops::find_by_id(&db, kate.id)
+        .await
+        .unwrap()
+        .expect("the account is there");
+    assert_ne!(
+        after.password_hash, kate.password_hash,
+        "the password was replaced"
+    );
+    let lines = audit_log::Entity::find()
+        .filter(audit_log::Column::Action.eq("user.reset_password"))
+        .filter(audit_log::Column::ResourceId.eq(kate.id))
+        .count(&db)
+        .await
+        .unwrap();
+    assert_eq!(lines, 1);
+}
+
 // ── card_2296f052332b ────────────────────────────────────────────────────
 
 /// An account whose address was only typed — an open registration — proves it
@@ -1014,4 +1128,91 @@ async fn an_existing_account_proves_its_address_by_a_link() {
         StatusCode::BAD_REQUEST,
         "a proved address needs no new link"
     );
+}
+
+/// Whoever replaces the administrator's password through a mailed link has
+/// chosen their own, and owes nothing more: the registry and sudo take it, and
+/// a login opens a session (card_efd87ae9f1f0; SSH is held by
+/// `rg-ssh/tests/integration/ssh_mfa_password_tests.rs`). The next temporary
+/// password is owed a change again.
+#[tokio::test]
+async fn a_password_chosen_through_a_mailed_link_is_owed_no_change() {
+    use sha2::Digest as _;
+
+    let (base, db) = spawn_test_app_with_overrides(StateOverrides::default()).await;
+    let admin = register_user(&base, "root", "root@example.com", PW).await;
+    let (_, holder_id) = register_full(&base, "hank", "hank@example.com").await;
+    let reset_by_the_administrator = || async {
+        let reset = client()
+            .post(format!(
+                "{base}/api/v1/admin/users/{holder_id}/password-reset"
+            ))
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reset.status(), StatusCode::OK);
+        reset.json::<serde_json::Value>().await.unwrap()["temporary_password"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let registry = |password: String| async {
+        client()
+            .get(format!("{base}/v2/auth/token?service=plombir-git"))
+            .basic_auth("hank", Some(password))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    let temporary = reset_by_the_administrator().await;
+    assert_eq!(registry(temporary).await, StatusCode::UNAUTHORIZED);
+
+    // The link itself only ever leaves the server by mail.
+    let link = "raw-token-of-the-mailed-link";
+    rg_db::ops::password_reset_token_ops::create(
+        &db,
+        holder_id,
+        &hex::encode(sha2::Sha256::digest(link.as_bytes())),
+        chrono::Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await
+    .unwrap();
+    let own = "H4nk$own";
+    let reset = client()
+        .post(format!("{base}/api/v1/users/reset-password"))
+        .json(&serde_json::json!({ "token": link, "new_password": own }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset.status(), StatusCode::OK);
+    let session = reset.json::<serde_json::Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sudo = client()
+        .post(format!("{base}/api/v1/users/me/sudo"))
+        .bearer_auth(&session)
+        .json(&serde_json::json!({ "password": own }))
+        .send()
+        .await
+        .unwrap();
+    let sudo = (sudo.status(), sudo.text().await.unwrap());
+    let docker = registry(own.to_string()).await;
+    let (status, body) = login(&base, "hank", own).await;
+    assert_eq!(
+        (sudo.0, docker, status),
+        (StatusCode::OK, StatusCode::OK, StatusCode::OK),
+        "sudo, docker login, web login: {}",
+        sudo.1
+    );
+    assert!(body.get("password_change_required").is_none(), "{body}");
+    assert_ne!(body["token"], "");
+
+    let temporary = reset_by_the_administrator().await;
+    let (_, body) = login(&base, "hank", &temporary).await;
+    assert_eq!(body["password_change_required"], true);
+    assert_eq!(registry(temporary).await, StatusCode::UNAUTHORIZED);
 }

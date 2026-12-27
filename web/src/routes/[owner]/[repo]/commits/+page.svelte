@@ -6,6 +6,7 @@
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import Dropdown from '#lib/components/Dropdown.svelte';
   import CopyButton from '#lib/components/CopyButton.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
 
   type Commit = { sha: string; message: string; author: string; date: string };
@@ -185,10 +186,10 @@
   </div>
   
   {#if error}
-    <div class="error-banner">
+    <ErrorBanner>
       <p>{error}</p>
-      <button onclick={() => loadCommits(owner, repo, ref, path)}>{t('common.retry')}</button>
-    </div>
+      <button type="button" class="btn btn-sm btn-outline" onclick={() => loadCommits(owner, repo, ref, path)}>{t('common.retry')}</button>
+    </ErrorBanner>
   {/if}
 
   {#if loading}
@@ -223,9 +224,9 @@
       {/each}
     </div>
     {#if loadMoreError}
-      <div class="error-banner" role="alert">
+      <ErrorBanner>
         <p>{loadMoreError}</p>
-      </div>
+      </ErrorBanner>
     {/if}
     {#if hasMore}
       <div class="load-more">
@@ -263,27 +264,6 @@
     display: flex;
     justify-content: center;
     margin-top: 16px;
-  }
-
-  .error-banner {
-    background: var(--error-bg);
-    border: 1px solid var(--error-border);
-    color: var(--red);
-    border-radius: 6px;
-    padding: 12px 16px;
-    margin-bottom: 16px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-  }
-
-  .error-banner button {
-    padding: 6px 12px;
-    background: var(--primary);
-    color: white;
-    border: none;
-    border-radius: 4px;
-    cursor: pointer;
   }
 
   .empty {
@@ -350,7 +330,7 @@
 
   .commit-sha {
     font-family: monospace;
-    background: var(--bg-secondary, #f5f5f5);
+    background: var(--bg-secondary);
     padding: 2px 6px;
     border-radius: 3px;
     font-size: 12px;

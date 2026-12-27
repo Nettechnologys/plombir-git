@@ -211,7 +211,7 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
         title: Set("due in 2030".to_string()),
         description: Set(None),
         state: Set("open".to_string()),
-        due_date: Set(Some(due)),
+        due_date: Set(Some(due.into())),
         created_at: Set(now),
         updated_at: Set(now),
     }
@@ -275,7 +275,7 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
         .await
         .unwrap()
         .expect("milestone survived the widening");
-    assert_eq!(kept_milestone.due_date, Some(due));
+    assert_eq!(kept_milestone.due_date, Some(due.into()));
 
     let kept_mirror = mirror::Entity::find_by_id(existing_mirror.id)
         .one(&db)

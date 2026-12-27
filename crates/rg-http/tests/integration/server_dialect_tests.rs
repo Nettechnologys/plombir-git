@@ -855,6 +855,142 @@ async fn look_alike_branches(db: &rg_db::DatabaseConnection, dir: &tempfile::Tem
 }
 
 #[tokio::test]
+async fn names_that_look_the_same_are_kept_side_by_side() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    look_alikes_side_by_side(&base, "sidebyside").await;
+}
+
+/// The unique indexes of MySQL compared by the collation, so the second of two
+/// such names was refused (card_0abda51b2004).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn names_that_look_the_same_are_kept_side_by_side_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, _db, _dir) = server_app().await;
+    look_alikes_side_by_side(&base, &unique("sidebyside")).await;
+}
+
+async fn look_alikes_side_by_side(base: &str, owner: &str) {
+    use reqwest::Method;
+    use serde_json::json;
+
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    create_private_repo(base, &token, "pairs").await;
+    let repo = format!("{base}/api/v1/repos/{owner}/pairs");
+    commit(&repo, &token, "main", "base.txt", "base").await;
+    let address = |parts: &[&str]| {
+        let mut url = reqwest::Url::parse(&repo).unwrap();
+        url.path_segments_mut().unwrap().extend(parts);
+        url
+    };
+    let mut wrong: Vec<String> = Vec::new();
+    let names = LOOK_ALIKES
+        .into_iter()
+        .flat_map(|(one, other)| [one, other]);
+
+    for name in names.clone() {
+        for (what, path, body) in [
+            (
+                "branch",
+                "branches",
+                json!({ "name": name, "from": "main" }),
+            ),
+            (
+                "release",
+                "releases",
+                json!({ "tag_name": name, "title": name, "target_commitish": "main" }),
+            ),
+            ("page", "wiki", json!({ "title": name, "content": name })),
+            (
+                "branch rule",
+                "branches/protection",
+                json!({ "branch_name": name }),
+            ),
+            (
+                "tag rule",
+                "tags/protection",
+                json!({ "pattern": name, "allowed_user_ids": [] }),
+            ),
+            (
+                "lock",
+                "lfs/locks",
+                json!({ "path": name, "ref": { "name": name } }),
+            ),
+        ] {
+            let (status, answer) =
+                api(Method::POST, format!("{repo}/{path}"), &token, Some(body)).await;
+            if !(200..300).contains(&status) {
+                wrong.push(format!("{what} {name:?} -> {status} {answer}"));
+            }
+        }
+        let mut url = address(&["packages", "generic", "publish"]);
+        url.query_pairs_mut()
+            .append_pair("name", name)
+            .append_pair("version", "1.0.0");
+        let published = reqwest::Client::new()
+            .post(url)
+            .bearer_auth(&token)
+            .header(
+                reqwest::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"tool.bin\"",
+            )
+            .body(name)
+            .send()
+            .await
+            .unwrap();
+        if published.status() != 201 {
+            let status = published.status();
+            let answer = published.text().await.unwrap();
+            wrong.push(format!("package {name:?} -> {status} {answer}"));
+        }
+    }
+
+    // Both of each are there, and each answers for itself.
+    let releases = read(&format!("{repo}/releases?per_page=50"), &token)
+        .await
+        .to_string();
+    for name in names {
+        if !releases.contains(name) {
+            wrong.push(format!("release {name:?} is not listed: {releases}"));
+        }
+        let (status, page) = api(
+            Method::GET,
+            address(&["wiki", name]).to_string(),
+            &token,
+            None,
+        )
+        .await;
+        if status != 200 || page["title"] != name || page["content"] != name {
+            wrong.push(format!("page {name:?} -> {status} {page}"));
+        }
+        let mut url = address(&["lfs", "locks"]);
+        url.query_pairs_mut().append_pair("path", name);
+        let (status, listed) = api(Method::GET, url.to_string(), &token, None).await;
+        let paths: Vec<_> = listed["locks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|lock| lock["path"].as_str().unwrap_or_default())
+            .collect();
+        if status != 200 || paths != [name] {
+            wrong.push(format!("locks on {name:?} -> {status} {listed}"));
+        }
+        let file = reqwest::Client::new()
+            .get(address(&["packages", "generic", name, "1.0.0", "tool.bin"]))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        let status = file.status();
+        let bytes = file.text().await.unwrap();
+        if status != 200 || bytes != name {
+            wrong.push(format!("the file of package {name:?} -> {status} {bytes}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
 async fn the_code_index_keeps_files_that_differ_in_case() {
     let (base, _db) = spawn_test_app_with_db().await;
     files_in_two_cases_are_indexed(&base, "filecase").await;
@@ -924,6 +1060,83 @@ async fn a_far_date_is_kept_and_an_impossible_one_is_refused_on_a_server_databas
     far_dates(&base, &db, &unique("fardates")).await;
 }
 
+/// A server that is not strict writes the zero date for a limit it cannot hold,
+/// and the driver reads that as no date at all: the token never expired
+/// (card_70f43ddf1617).
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_token_whose_limit_was_lost_has_expired_on_a_server_database() {
+    use sea_orm::{sqlx, ConnectionTrait as _, DatabaseBackend};
+
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, db, _dir) = server_app().await;
+    if db.get_database_backend() != DatabaseBackend::MySql {
+        // PostgreSQL has no zero date.
+        return;
+    }
+    let owner = unique("lostlimit");
+    let (token, _) = register_full(&base, &owner, &format!("{owner}@example.com")).await;
+    let tokens = format!("{base}/api/v1/users/tokens");
+    let mut made = Vec::new();
+    for name in ["limit lost", "no limit"] {
+        let (status, body) = api(
+            reqwest::Method::POST,
+            tokens.clone(),
+            &token,
+            Some(serde_json::json!({ "name": name, "scopes": "user" })),
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+        let secret = body["token"].as_str().unwrap().to_owned();
+        let (status, answer) = api(
+            reqwest::Method::GET,
+            format!("{base}/api/v1/users/me"),
+            &secret,
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{name}: {answer}");
+        made.push((body["id"].as_i64().unwrap(), secret));
+    }
+
+    let mut connection = db.get_mysql_connection_pool().acquire().await.unwrap();
+    connection.close_on_drop();
+    sqlx::query("SET SESSION sql_mode = ''")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE access_tokens SET expires_at = '0000-00-00 00:00:00' WHERE id = ?")
+        .bind(made[0].0)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    drop(connection);
+
+    for ((id, secret), expected) in made.iter().zip([401, 200]) {
+        let (status, answer) = api(
+            reqwest::Method::GET,
+            format!("{base}/api/v1/users/me"),
+            secret,
+            None,
+        )
+        .await;
+        assert_eq!(status, expected, "token {id}: {answer}");
+    }
+    let (status, listed) = api(reqwest::Method::GET, tokens, &token, None).await;
+    assert_eq!(status, 200, "{listed}");
+    let limit = |id: i64| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("token {id} is not listed: {listed}"))["expires_at"]
+            .clone()
+    };
+    assert!(moment(&limit(made[0].0)) < chrono::Utc::now(), "{listed}");
+    assert!(limit(made[1].0).is_null(), "{listed}");
+}
+
 /// The moment an answer names.
 fn moment(value: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
     value
@@ -960,6 +1173,7 @@ async fn far_dates(base: &str, db: &rg_db::DatabaseConnection, owner: &str) {
         (format!("{repo}/milestones"), "title", "due_date"),
     ];
 
+    let mut lost = Vec::new();
     for date in [
         "1960-01-01T00:00:00Z",
         "2040-01-01T00:00:00Z",
@@ -973,7 +1187,10 @@ async fn far_dates(base: &str, db: &rg_db::DatabaseConnection, owner: &str) {
                 assert_eq!(status, 400, "{url} {date}: {body}");
                 continue;
             }
-            assert_eq!(status, 201, "{url} {date}: {body}");
+            if status != 201 {
+                lost.push(format!("{url} {date} -> {status} {body}"));
+                continue;
+            }
             let (status, listed) = api(Method::GET, url.clone(), &token, None).await;
             assert_eq!(status, 200, "{listed}");
             let listed = listed
@@ -982,9 +1199,12 @@ async fn far_dates(base: &str, db: &rg_db::DatabaseConnection, owner: &str) {
                 .iter()
                 .find(|row| row["id"] == body["id"])
                 .unwrap_or_else(|| panic!("{url} {date}: not listed"));
-            assert_eq!(moment(&listed[*field]), moment(&json!(date)), "{url}");
+            if !listed[*field].is_string() || moment(&listed[*field]) != moment(&json!(date)) {
+                lost.push(format!("{url} {date} is kept as {}", listed[*field]));
+            }
         }
     }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
 
     // A milestone's date is changed as well as given.
     let (_, milestones) = api(Method::GET, format!("{repo}/milestones"), &token, None).await;
@@ -997,6 +1217,7 @@ async fn far_dates(base: &str, db: &rg_db::DatabaseConnection, owner: &str) {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    assert!(body["due_date"].is_string(), "{milestone}: {body}");
     assert_eq!(
         moment(&body["due_date"]),
         moment(&json!("2041-02-03T04:05:06Z"))
@@ -1031,10 +1252,11 @@ async fn far_dates(base: &str, db: &rg_db::DatabaseConnection, owner: &str) {
     // ten years an artifact may be kept end after January 2038.
     let twenty_years = 20 * 365;
     let far = moment(&json!("2040-01-01T00:00:00Z"));
-    let entry = rg_db::ops::ci_retention_ops::upsert_cache_entry(
+    let entry = rg_db::ops::ci_retention_ops::replace_cache_entry(
         db,
         repo_id,
         "far",
+        None,
         "cache/far",
         1,
         None,
@@ -1828,4 +2050,214 @@ async fn one_version_through_two_spellings(
     let mut answers = [one, other];
     answers.sort_unstable();
     assert_eq!(answers, [201, 409]);
+}
+
+/// Tell every connection of the application's pool to wait a second for a lock.
+async fn wait_a_second_for_a_lock(db: &rg_db::DatabaseConnection) {
+    use rg_db::sea_orm::{ConnectionTrait, DatabaseBackend, TransactionTrait};
+
+    let limit = match db.get_database_backend() {
+        DatabaseBackend::MySql => "SET SESSION innodb_lock_wait_timeout = 1",
+        _ => "SET SESSION lock_timeout = '1s'",
+    };
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let connection = db.begin().await.expect("take a connection of the pool");
+        connection
+            .execute_unprepared(limit)
+            .await
+            .expect("limit the wait for a lock");
+        held.push(connection);
+    }
+    // PostgreSQL forgets a setting made in a transaction that is rolled back.
+    for connection in held {
+        connection.commit().await.expect("give a connection back");
+    }
+}
+
+/// Whoever waited for a lock until the database gave up did nothing wrong, and
+/// was told that the server is broken: MySQL says it by a number nobody looked
+/// at, PostgreSQL by a code nobody knew (card_0dd56e4d1cc3). It has waited
+/// enough, so it is told at once and not made to wait again.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_row_held_for_too_long_is_a_503_on_a_server_database() {
+    use rg_db::sea_orm::{ConnectionTrait, TransactionTrait};
+
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, db, _dir) = server_app().await;
+    let owner = unique("held");
+    let (token, _) = register_full(&base, &owner, &format!("{owner}@example.com")).await;
+    let repo_id = create_private_repo(&base, &token, "held").await;
+    let milestones = format!("{base}/api/v1/repos/{owner}/held/milestones");
+    let sent = serde_json::json!({ "title": "held" });
+    let (status, milestone) = api(
+        reqwest::Method::POST,
+        milestones.clone(),
+        &token,
+        Some(sent),
+    )
+    .await;
+    assert_eq!(status, 201, "{milestone}");
+    let (runner, runner_token) =
+        rg_db::ops::runner_ops::register_runner(&db, repo_id, &owner, "", None, None, None)
+            .await
+            .expect("register a runner");
+
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").unwrap();
+    let elsewhere = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .expect("connect as another server");
+    let holder = elsewhere.begin().await.expect("begin to hold the rows");
+    for (table, id) in [
+        ("milestones", milestone["id"].as_i64().unwrap()),
+        ("runners", runner.id),
+    ] {
+        holder
+            .execute_unprepared(&format!(
+                "SELECT id FROM {table} WHERE id = {id} FOR UPDATE"
+            ))
+            .await
+            .expect("hold a row");
+    }
+    wait_a_second_for_a_lock(&db).await;
+
+    let client = reqwest::Client::new();
+    let rename = || {
+        client
+            .patch(format!("{milestones}/{}", milestone["id"]))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "title": "renamed" }))
+            .send()
+    };
+    let heartbeat = || {
+        client
+            .post(format!("{base}/api/v1/runners/{}/heartbeat", runner.id))
+            .bearer_auth(&runner_token)
+            .send()
+    };
+    let asked = std::time::Instant::now();
+    let refused = rename().await.unwrap();
+    let waited = asked.elapsed();
+    let status = refused.status();
+    let later = refused.headers().contains_key("retry-after");
+    let body: serde_json::Value = refused.json().await.unwrap();
+    let beat = heartbeat().await.unwrap().status();
+    holder.rollback().await.expect("let the rows go");
+
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "TRY_AGAIN", "{body}");
+    assert!(later, "the answer does not say when to come back");
+    assert_eq!(beat, 503, "the runner was told that the server is broken");
+    assert!(waited.as_secs() < 5, "waited {waited:?}, again and again");
+    assert_eq!(rename().await.unwrap().status(), 200);
+    assert_eq!(heartbeat().await.unwrap().status(), 200);
+}
+
+/// Two matrices that read the output of one job are expanded by whoever asks for
+/// work first, and by two at once: each saw room for its jobs, and together they
+/// went past what a pipeline may have. On SQLite `rg-ci` asks the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn matrices_expanded_side_by_side_share_a_limit_on_a_server_database() {
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (_base, db, dir) = server_app().await;
+    let base = &ci_app(&db, dir.path().join("ci-repos")).await;
+    let owner = &unique("matrixowner");
+    let (token, _) = register_full(base, owner, &format!("{owner}@example.com")).await;
+    let repo_id = create_private_repo(base, &token, "ci").await;
+    let matrices = (0..5)
+        .map(|n| {
+            format!(
+                "  m{n}:\n    needs: setup\n    strategy:\n      matrix:\n        \
+                 n: ${{{{ fromJSON(needs.setup.outputs.list) }}}}\n    steps:\n      - run: echo ok\n"
+            )
+        })
+        .collect::<String>();
+    commit(
+        &format!("{base}/api/v1/repos/{owner}/ci"),
+        &token,
+        "main",
+        ".github/workflows/ci.yml",
+        &format!(
+            "on: push\njobs:\n  setup:\n    outputs:\n      \
+             list: ${{{{ steps.s.outputs.list }}}}\n    steps:\n      - id: s\n        \
+             run: echo ok\n{matrices}"
+        ),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let (pipeline_id, setup) = loop {
+        let (pipelines, _) = pipeline_ops::list_pipelines_by_repo_paginated(&db, repo_id, 0, 10)
+            .await
+            .unwrap();
+        if let Some(pipeline) = pipelines.first() {
+            let jobs = pipeline_ops::list_jobs_by_pipeline(&db, pipeline.id)
+                .await
+                .unwrap();
+            if let Some(setup) = jobs.into_iter().find(|job| job.name.ends_with("/setup")) {
+                break (pipeline.id, setup);
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the push made no run"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    pipeline_ops::start_job_if_active(&db, setup.id, None)
+        .await
+        .unwrap();
+    let list = serde_json::to_string(&(0..256).collect::<Vec<_>>()).unwrap();
+    let outputs = serde_json::json!({ "list": list }).to_string();
+    rg_db::ops::pipeline_step_ops::record_job_outputs(&db, setup.id, &outputs)
+        .await
+        .unwrap();
+    pipeline_ops::finish_embedded_job(
+        &db,
+        pipeline_id,
+        setup.stage_id,
+        setup.id,
+        "success",
+        Some(0),
+        None,
+        Some(chrono::Utc::now().naive_utc()),
+    )
+    .await
+    .unwrap();
+
+    let ready = rg_db::ops::pipeline_matrix_ops::ready_deferred_jobs(&db, repo_id)
+        .await
+        .unwrap();
+    assert_eq!(ready.len(), 5);
+    // A connection for each, so that none waits for another to let one go.
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").unwrap();
+    let pool = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 10)
+        .await
+        .unwrap();
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(ready.len()));
+    let mut pollers = tokio::task::JoinSet::new();
+    for placeholder in ready {
+        let (pool, start) = (pool.clone(), start.clone());
+        pollers.spawn(async move {
+            start.wait().await;
+            rg_ci::expand_deferred_matrix(&pool, &placeholder).await
+        });
+    }
+    while let Some(poller) = pollers.join_next().await {
+        poller.unwrap().unwrap();
+    }
+    let jobs = pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+        .await
+        .unwrap();
+    let refused = jobs
+        .iter()
+        .filter(|job| job.status == "failed")
+        .map(|job| job.log.as_deref().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!((jobs.len(), refused.len()), (1 + 3 * 256 + 2, 2));
+    assert!(
+        refused.iter().all(|log| log.contains("at most 1024 jobs")),
+        "{refused:?}"
+    );
 }

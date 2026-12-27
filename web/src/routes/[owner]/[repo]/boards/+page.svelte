@@ -25,6 +25,7 @@
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -473,7 +474,7 @@
   </div>
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if showCreate}
@@ -700,55 +701,55 @@
   h1 { font-size: 24px; font-weight: 600; margin: 0; }
   h2 { font-size: 16px; margin: 0; }
   h3 { font-size: 15px; margin: 0 0 12px; }
-.loading-text, .empty-text { color: var(--text-secondary, #666); text-align:center; padding:48px; }
+.loading-text, .empty-text { color: var(--text-secondary); text-align:center; padding:48px; }
 
   /* Board tabs */
   .board-tabs { display: flex; gap: 4px; margin-bottom: 16px; flex-wrap: wrap; }
-  .tab { padding: 6px 12px; border:1px solid var(--border-color, #d1d5db); border-radius:6px; background:var(--bg-primary, #fff); cursor:pointer; font-size:13px; display:flex; align-items:center; gap:6px; color:var(--text-primary, #333); }
-  .tab.active { background: var(--accent, #2563eb); color:#fff; border-color:var(--accent, #2563eb); }
-  .tab .close { font-size:14px; opacity:0.6; border:none; background:none; color: inherit; line-height:1; padding:0; cursor:pointer; }
+  .tab { padding: 6px 12px; border:1px solid var(--border-color); border-radius:6px; background:var(--bg-primary); cursor:pointer; font-size:13px; display:flex; align-items:center; gap:6px; color:var(--text-primary); }
+  .tab.active { background: var(--fill-accent); color:var(--on-fill); border-color:var(--fill-accent); }
+  .tab .close { font-size:14px; border:none; background:none; color: inherit; line-height:1; padding:0; cursor:pointer; }
   .tab .close:hover { opacity:1; }
 
   .board-header { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; margin-bottom:12px; }
-  .board-header p { margin:4px 0 0; color:var(--text-secondary, #666); font-size:13px; }
+  .board-header p { margin:4px 0 0; color:var(--text-secondary); font-size:13px; }
   .board-header-actions { display:flex; gap:8px; }
   .inline-form { display:flex; gap:8px; align-items:center; margin-bottom:12px; }
   .board-edit-form .input { margin-bottom:0; }
 
   /* Kanban */
   .kanban-board { display:flex; gap:12px; overflow-x:auto; padding-bottom:12px; min-height:200px; }
-  .kanban-column { background:var(--bg-secondary, #f9fafb); border:1px solid var(--border-color, #e5e7eb); border-radius:8px; min-width:260px; max-width:320px; display:flex; flex-direction:column; }
-  .col-header { padding:10px 12px; border-bottom:1px solid var(--border-color, #e5e7eb); display:flex; align-items:center; gap:8px; font-size:13px; }
-  .card-count { background:var(--bg-tertiary, #e5e7eb); border-radius:10px; padding:1px 8px; font-size:11px; color:var(--text-secondary, #666); margin-left:auto; }
+  .kanban-column { background:var(--bg-secondary); border:1px solid var(--border-color); border-radius:8px; min-width:260px; max-width:320px; display:flex; flex-direction:column; }
+  .col-header { padding:10px 12px; border-bottom:1px solid var(--border-color); display:flex; align-items:center; gap:8px; font-size:13px; }
+  .card-count { background:var(--bg-tertiary); border-radius:10px; padding:1px 8px; font-size:11px; color:var(--text-secondary); margin-left:auto; }
   .col-body { padding:8px; flex:1; display:flex; flex-direction:column; gap:6px; }
 
-  .card { background:var(--bg-primary, #fff); border:1px solid var(--border-color, #e5e7eb); border-radius:6px; padding:8px 10px; font-size:13px; }
+  .card { background:var(--bg-primary); border:1px solid var(--border-color); border-radius:6px; padding:8px 10px; font-size:13px; }
   .card-header { display:flex; justify-content:space-between; align-items:flex-start; gap:4px; }
   .card-actions { display:flex; gap:2px; }
-  .card-link { display:block; font-size:12px; color:var(--link-color, #2563eb); text-decoration:none; margin-top:4px; }
+  .card-link { display:block; font-size:12px; color:var(--link-color); text-decoration:none; margin-top:4px; }
   .card-link:hover { text-decoration:underline; }
-  .card-move { margin-top:6px; width:100%; font-size:11px; padding:2px 4px; border:1px solid var(--border-color, #d1d5db); border-radius:4px; }
+  .card-move { margin-top:6px; width:100%; font-size:11px; padding:2px 4px; border:1px solid var(--border-color); border-radius:4px; }
 
-  .add-card-btn { width:100%; text-align:left; color:var(--text-secondary, #666); font-size:12px; }
-  .add-card-btn:hover { background:var(--bg-tertiary, #e5e7eb); }
+  .add-card-btn { width:100%; text-align:left; color:var(--text-secondary); font-size:12px; }
+  .add-card-btn:hover { background:var(--bg-tertiary); }
 
   /* Modal */
   /* The panel, backdrop and focus handling are lib/components/Modal.svelte. */
   .modal-actions { display:flex; gap:8px; margin-top:12px; justify-content:flex-end; }
-  .modal-field { display:flex; flex-direction:column; gap:4px; margin-top:10px; color:var(--text-secondary, #666); font-size:12px; }
+  .modal-field { display:flex; flex-direction:column; gap:4px; margin-top:10px; color:var(--text-secondary); font-size:12px; }
   .modal-field textarea { resize:vertical; }
 
   /* Shared */
-  .btn { padding:6px 14px; border:1px solid var(--border-color, #d1d5db); border-radius:6px; background:var(--bg-primary, #fff); cursor:pointer; font-size:13px; color:var(--text-primary, #333); }
-  .btn:hover { background:var(--bg-secondary, #f3f4f6); }
-  .btn-primary { background:var(--accent, #2563eb); color:#fff; border-color:var(--accent, #2563eb); }
-  .btn-primary:hover { opacity:0.9; }
+  .btn { padding:6px 14px; border:1px solid var(--border-color); border-radius:6px; background:var(--bg-primary); cursor:pointer; font-size:13px; color:var(--text-primary); }
+  .btn:hover { background:var(--bg-secondary); }
+  .btn-primary { background:var(--fill-accent); color:var(--on-fill); border-color:var(--fill-accent); }
+  .btn-primary:hover { background: var(--fill-accent-hover); }
   .btn-sm { padding:4px 10px; font-size:12px; }
   .btn-ghost { background:transparent; border:none; }
-  .btn-icon { background:none; border:none; cursor:pointer; font-size:16px; color:var(--text-secondary, #666); padding:0 4px; line-height:1; }
-  .btn-icon:hover { color:#dc2626; }
+  .btn-icon { background:none; border:none; cursor:pointer; font-size:16px; color:var(--text-secondary); padding:0 4px; line-height:1; }
+  .btn-icon:hover { color:var(--red); }
   .btn-icon-sm { font-size:14px; }
-  .input { padding:6px 10px; border:1px solid var(--border-color, #d1d5db); border-radius:6px; font-size:13px; width:100%; box-sizing:border-box; margin-bottom:8px; background:var(--bg-primary, #fff); color:var(--text-primary, #333); }
+  .input { padding:6px 10px; border:1px solid var(--control-border); border-radius:6px; font-size:13px; width:100%; box-sizing:border-box; margin-bottom:8px; background:var(--bg-primary); color:var(--text-primary); }
   .input-sm { margin-bottom:0; width:auto; flex:1; }
   .column-name-input { min-width:80px; }
 </style>

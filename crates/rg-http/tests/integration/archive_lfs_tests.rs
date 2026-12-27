@@ -14,6 +14,14 @@ use sha2::{Digest, Sha256};
 
 use crate::common::{register_full, spawn_test_app_with_db_and_repo_root};
 
+#[allow(dead_code)]
+mod repeated_tree {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/support/repeated_tree.rs"
+    ));
+}
+
 const OWNER: &str = "lfs_archiver";
 
 fn git(args: &[&str], cwd: Option<&std::path::Path>) -> String {
@@ -319,4 +327,42 @@ async fn an_archive_of_a_large_lfs_object_does_not_grow_the_process_by_its_size(
         grew < (SIZE / 2) as u64,
         "archiving a {SIZE}-byte LFS object raised the peak resident set by {grew} bytes"
     );
+}
+
+/// card_a4db13fd644c: a few objects are a million files, and a zip has a list
+/// of them all at its end. That is said before the archive begins, not by an
+/// archive that breaks off.
+#[tokio::test]
+async fn a_tree_of_too_many_files_is_refused_before_the_archive_begins() {
+    use gix::objs::tree::EntryKind;
+
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (token, _) = register_full(&base, OWNER, &format!("{OWNER}@example.com")).await;
+    create_repo(&base, &token, "million").await;
+    let bare = repo_root.join(format!("{OWNER}/million.git"));
+    let first = commit_files(&bare, &[("readme.txt", b"hello".to_vec())]);
+    let repo = gix::open(&bare).unwrap();
+    let blob = repo.write_blob("x").unwrap().detach();
+    let files = repeated_tree::tree_of(&repo, EntryKind::Blob, blob, 1_000);
+    let million = repeated_tree::tree_of(&repo, EntryKind::Tree, files, 1_000);
+    let first = gix::ObjectId::from_hex(first.as_bytes()).unwrap();
+    let commit = repeated_tree::commit_with(&repo, first, million, false);
+    git(&["update-ref", "refs/heads/main", &commit], Some(&bare));
+
+    for with_lfs in [false, true] {
+        if with_lfs {
+            upload_object(&base, &token, "million", b"an object").await;
+        }
+        for archive in ["main.zip", "main.tar.gz"] {
+            let url = format!("{base}/api/v1/repos/{OWNER}/million/archive/{archive}");
+            let response = reqwest::get(url).await.unwrap();
+            assert_eq!(response.status(), 413, "{archive}, LFS: {with_lfs}");
+            let said = response.text().await.unwrap();
+            assert!(said.contains("too many files"), "{said}");
+        }
+    }
+    // What came before is an archive as ever.
+    assert!(!download(&base, "million", &format!("{first}.zip"))
+        .await
+        .is_empty());
 }

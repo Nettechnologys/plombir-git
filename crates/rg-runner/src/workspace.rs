@@ -64,15 +64,85 @@ pub(crate) fn job_workspace_path_in(temp_root: &Path, job_id: i64) -> PathBuf {
     jobs_root_in(temp_root).join(format!("{job_id}-{}", uuid::Uuid::new_v4()))
 }
 
-/// `RUNNER_TOOL_CACHE`: beside the jobs directory `workspace` is in, never
-/// swept with them, so a toolchain an action downloaded is there for this
-/// runner's next job. The runner serves one repository, so no other
-/// repository's job reads it.
-pub(crate) fn tool_cache_path(workspace: &Path) -> Option<PathBuf> {
-    Some(workspace.parent()?.parent()?.join(TOOL_CACHE_DIRECTORY))
+/// Where the tool caches of the refs are ([`rg_process::tool_cache`]): beside the
+/// jobs directory, never swept with it, so a toolchain an action downloaded is
+/// there for the next job of the ref.
+const TOOL_CACHES_DIRECTORY: &str = "tool-caches";
+
+/// The one an earlier version had for all jobs.
+const SHARED_TOOL_CACHE_DIRECTORY: &str = "tool-cache";
+
+/// The ref whose tool cache `job` uses; `None` when it gets an empty one of its
+/// own.
+///
+/// A server that does not say has not told where the head of a pull request
+/// comes from either, so there only a branch keeps one.
+fn tool_cache_ref(told: Option<&Option<String>>, variables: &[(String, String)]) -> Option<String> {
+    if let Some(told) = told {
+        return told.clone();
+    }
+    let (_, reference) = variables.iter().rev().find(|(name, _)| name == "CI_REF")?;
+    let reference = rg_process::tool_cache::qualified_ref(reference);
+    reference.starts_with("refs/heads/").then_some(reference)
 }
 
-const TOOL_CACHE_DIRECTORY: &str = "tool-cache";
+/// The tool cache of the ref a job is for, while the job runs. Those no job used
+/// for long are deleted on the way.
+///
+/// Runners of several repositories, and of several servers, may share the
+/// directory: `server` and the repository tell their refs apart.
+pub(crate) async fn tool_cache_of(
+    server: &str,
+    told: Option<&Option<String>>,
+    variables: &[(String, String)],
+) -> Option<rg_process::tool_cache::ToolCache> {
+    let reference = tool_cache_ref(told, variables)?;
+    let repository = variables
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "CI_REPOSITORY")
+        .map_or("", |(_, value)| value);
+    let repository = format!("{server}\0{repository}");
+    let root = cleanup_root().join(RUNNER_DIRECTORY);
+    let opened = tokio::task::spawn_blocking(move || {
+        sweep_tool_caches(&root);
+        rg_process::tool_cache::ToolCache::of(
+            &root.join(TOOL_CACHES_DIRECTORY),
+            &repository,
+            &reference,
+        )
+    })
+    .await
+    .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+    match opened {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "the job runs with a tool cache of its own: that of its ref could not be opened"
+            );
+            None
+        }
+    }
+}
+
+fn sweep_tool_caches(root: &Path) {
+    match rg_process::tool_cache::sweep(&root.join(TOOL_CACHES_DIRECTORY), |_| false) {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "deleted unused tool caches"),
+        Err(error) => tracing::warn!(%error, "failed to delete unused tool caches"),
+    }
+    let shared = root.join(SHARED_TOOL_CACHE_DIRECTORY);
+    match rg_process::tool_cache::sweep_shared(&shared, &root.join(TOOL_CACHES_DIRECTORY)) {
+        Ok(false) => {}
+        Ok(true) => tracing::info!("deleted the tool cache of an earlier version"),
+        Err(error) => tracing::warn!(
+            path = %shared.display(),
+            %error,
+            "the tool cache of an earlier version stays"
+        ),
+    }
+}
 
 pub(crate) fn job_workspace_path(job_id: i64) -> PathBuf {
     job_workspace_path_in(&std::env::temp_dir(), job_id)
@@ -156,6 +226,14 @@ fn is_owned_file_name(name: &str) -> bool {
         .any(|suffix| name.strip_suffix(suffix).is_some_and(is_owned_job_stem))
 }
 
+/// A workspace, or what its job has in a directory beside it.
+fn is_owned_directory_name(name: &str) -> bool {
+    is_owned_job_stem(name)
+        || rg_process::job_directory::BESIDE_A_WORKSPACE
+            .iter()
+            .any(|suffix| name.strip_suffix(suffix).is_some_and(is_owned_job_stem))
+}
+
 fn is_stale(metadata: &std::fs::Metadata, older_than: Duration) -> bool {
     metadata
         .modified()
@@ -220,7 +298,7 @@ async fn sweep_stale_job_entries_in(temp_root: &Path, older_than: Duration) -> S
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let owned_directory = metadata.is_dir() && is_owned_job_stem(name);
+        let owned_directory = metadata.is_dir() && is_owned_directory_name(name);
         let owned_file = metadata.is_file() && is_owned_file_name(name);
         // Whoever holds the mark sees to the rest, and with nobody holding it
         // `stop_abandoned_jobs` does, however long that takes.
@@ -239,11 +317,11 @@ async fn sweep_stale_job_entries_in(temp_root: &Path, older_than: Duration) -> S
             continue;
         }
 
-        let removal = if owned_directory {
-            tokio::fs::remove_dir_all(&path).await
-        } else {
-            tokio::fs::remove_file(&path).await
-        };
+        let entry = path.clone();
+        let removal =
+            tokio::task::spawn_blocking(move || rg_process::job_directory::remove(&entry))
+                .await
+                .unwrap_or_else(|error| Err(std::io::Error::other(error)));
         match removal {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "removed runner job work left by a previous run");
@@ -264,8 +342,9 @@ async fn sweep_stale_job_entries_in(temp_root: &Path, older_than: Duration) -> S
 mod tests {
     use super::{
         cache_archive_path, cache_download_spool_path, job_artifact_path, job_mark_path,
-        job_processes_path, job_workspace_path_in, sweep_stale_job_entries_in,
-        workspace_download_spool_path, SweepReport, STALE_JOB_ENTRY_AGE,
+        job_processes_path, job_workspace_path_in, sweep_stale_job_entries_in, sweep_tool_caches,
+        workspace_download_spool_path, SweepReport, SHARED_TOOL_CACHE_DIRECTORY,
+        STALE_JOB_ENTRY_AGE, TOOL_CACHES_DIRECTORY,
     };
     use std::path::Path;
     use std::time::{Duration, SystemTime};
@@ -305,6 +384,61 @@ mod tests {
         let report = sweep_stale_job_entries_in(temp_root.path(), Duration::from_secs(0)).await;
         assert_eq!(report.removed, 1);
         assert!(!second.exists());
+    }
+
+    /// An earlier version of the runner, which may be at work on this machine,
+    /// keeps one tool cache for all jobs. It goes once this version has known it
+    /// for as long as an unused one is kept, and nothing in it was used since.
+    #[test]
+    fn the_tool_cache_of_an_earlier_version_goes_only_when_nobody_uses_it() {
+        use std::fs::FileTimes;
+
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join(SHARED_TOOL_CACHE_DIRECTORY);
+        let version = shared.join("node/22.0.0");
+        let node = version.join("node");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(&node, "node").unwrap();
+        let long_ago = SystemTime::now() - rg_process::tool_cache::KEPT_FOR * 2;
+        let date = |path: &Path, read: SystemTime, changed: SystemTime| {
+            let times = FileTimes::new().set_accessed(read).set_modified(changed);
+            let file = std::fs::File::open(path).unwrap();
+            file.set_times(times).unwrap();
+        };
+        let unused = || {
+            for path in [&node, &version, &shared.join("node"), &shared] {
+                date(path, long_ago, long_ago);
+            }
+        };
+        let seen = temp
+            .path()
+            .join(TOOL_CACHES_DIRECTORY)
+            .join("tool-cache.seen");
+
+        // Installed lately, though the directory itself is as old as it gets.
+        unused();
+        date(&version, long_ago, SystemTime::now());
+        sweep_tool_caches(temp.path());
+        assert!(node.is_file(), "a runner installed a tool lately");
+
+        // Nothing lately, but nobody has watched it for long.
+        unused();
+        sweep_tool_caches(temp.path());
+        assert!(node.is_file(), "it was only just seen");
+
+        date(&seen, long_ago, long_ago);
+        date(&node, SystemTime::now(), long_ago);
+        sweep_tool_caches(temp.path());
+        assert!(node.is_file(), "a job ran a tool lately");
+
+        unused();
+        sweep_tool_caches(temp.path());
+        assert!(node.is_file(), "a job ran a tool since it was seen");
+
+        date(&seen, long_ago, long_ago);
+        sweep_tool_caches(temp.path());
+        assert!(!shared.exists(), "nobody uses it");
+        assert!(!seen.exists());
     }
 
     #[tokio::test]
@@ -364,6 +498,21 @@ mod tests {
             }
         }
 
+        // What a job has in directories of its own beside the workspace.
+        let stale_steps = job_workspace_path_in(temp_root.path(), 11).with_extension("steps");
+        let fresh_steps = job_workspace_path_in(temp_root.path(), 12).with_extension("steps");
+        let stale_unpacked = job_workspace_path_in(temp_root.path(), 13).with_extension("unpacked");
+        for (path, stale) in [
+            (&stale_steps, true),
+            (&fresh_steps, false),
+            (&stale_unpacked, true),
+        ] {
+            std::fs::create_dir_all(path.join("temp")).expect("directory beside a workspace");
+            if stale {
+                age(path, STALE_JOB_ENTRY_AGE + Duration::from_secs(60), true);
+            }
+        }
+
         let unknown = stale_workspace.parent().unwrap().join("operator-notes");
         std::fs::create_dir(&unknown).expect("unknown directory");
         age(
@@ -377,8 +526,8 @@ mod tests {
         assert_eq!(
             report,
             SweepReport {
-                removed: 5,
-                retained: 5,
+                removed: 7,
+                retained: 6,
                 failed: 0,
             }
         );
@@ -388,6 +537,8 @@ mod tests {
             &stale_download,
             &stale_cache_download,
             &stale_cache_archive,
+            &stale_steps,
+            &stale_unpacked,
         ] {
             assert!(!stale.exists(), "{} was not retired", stale.display());
         }
@@ -397,6 +548,7 @@ mod tests {
             &fresh_download,
             &fresh_cache_download,
             &fresh_cache_archive,
+            &fresh_steps,
             &unknown,
         ] {
             assert!(live.exists(), "{} was removed", live.display());

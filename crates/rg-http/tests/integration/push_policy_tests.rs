@@ -1019,7 +1019,11 @@ async fn a_branch_open_pull_requests_go_into_is_deleted_by_no_door() {
     let pat = pat_for(&base, &session).await;
     let repo_id = create_initialised_repo(&base, &session, REPO).await;
     // Anybody may fork it.
-    rg_db::ops::repo_ops::update_settings(&db, repo_id, None, Some(false))
+    let made_public = rg_db::ops::repo_ops::SettingsUpdate {
+        is_private: Some(false),
+        ..Default::default()
+    };
+    rg_db::ops::repo_ops::update_settings(&db, repo_id, &made_public)
         .await
         .unwrap();
     let bare = repo_root.join(format!("{OWNER}/{REPO}.git"));

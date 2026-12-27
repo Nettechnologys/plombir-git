@@ -7,15 +7,25 @@
 //! (`rg-ssh/src/lib.rs`), where the limits can be shortened.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg};
 use russh::ChannelMsg;
 use sea_orm::Set;
 
 use crate::common::{self, AcceptAnyServer, TestSshServer};
+use crate::ssh_push_waits_for_lfs_tests::{hear, push_of_one_commit};
+
+mod held_git {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/support/held_git.rs"
+    ));
+}
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+    owner_id: i64,
     key: Arc<PrivateKey>,
     server: TestSshServer,
 }
@@ -78,7 +88,8 @@ async fn fixture() -> Fixture {
     })
     .await;
     Fixture {
-        _dir: dir,
+        dir,
+        owner_id: owner.id,
         key,
         server,
     }
@@ -171,28 +182,42 @@ async fn a_git_exec_beyond_the_shared_ceiling_is_refused() {
     drop(held);
 }
 
-/// Start `git-lfs-transfer` on a channel of its own: the channel once the server
-/// speaks the protocol on it, or what it said instead.
+/// Start `git-lfs-transfer` on a channel of its own.
 async fn lfs_session(
     session: &russh::client::Handle<AcceptAnyServer>,
 ) -> Result<russh::Channel<russh::client::Msg>, String> {
+    let command = "git-lfs-transfer '/ssh-limits-owner/repo.git' download";
+    started(session, command, "version=1").await
+}
+
+/// Start `service` on a channel of its own and leave it at its first words, the
+/// refs it advertises.
+async fn git_session(
+    session: &russh::client::Handle<AcceptAnyServer>,
+    service: &str,
+) -> Result<russh::Channel<russh::client::Msg>, String> {
+    let command = format!("{service} '/ssh-limits-owner/repo.git'");
+    started(session, &command, "").await
+}
+
+/// Run `command` on a channel of its own: the channel once the server speaks the
+/// protocol on it and has said `ready`, or what it said instead.
+async fn started(
+    session: &russh::client::Handle<AcceptAnyServer>,
+    command: &str,
+    ready: &str,
+) -> Result<russh::Channel<russh::client::Msg>, String> {
     let mut channel = session.channel_open_session().await.unwrap();
-    channel
-        .exec(
-            true,
-            "git-lfs-transfer '/ssh-limits-owner/repo.git' download",
-        )
-        .await
-        .unwrap();
+    channel.exec(true, command).await.unwrap();
     let mut said = String::new();
     loop {
         let message = tokio::time::timeout(std::time::Duration::from_secs(20), channel.wait())
             .await
-            .expect("the server says nothing to git-lfs-transfer");
+            .unwrap_or_else(|_| panic!("the server says nothing to {command}"));
         match message {
             Some(ChannelMsg::Data { data }) => {
                 said.push_str(&String::from_utf8_lossy(&data));
-                if said.contains("version=1") {
+                if said.contains(ready) {
                     return Ok(channel);
                 }
             }
@@ -247,5 +272,208 @@ async fn one_account_cannot_hold_lfs_sessions_without_end() {
     }
     if let Err(refusal) = started {
         panic!("the place of a session that ended did not come back: {refusal}");
+    }
+}
+
+/// Every place one account may hold among the git sessions.
+fn share_of(account: i64) -> Vec<rg_core::git_sessions::GitSessionPermit> {
+    let source = rg_core::git_sessions::SessionSource::of(Some(account), None);
+    std::iter::from_fn(|| rg_core::git_sessions::global().try_acquire(source).ok()).collect()
+}
+
+/// W10C-N1: a push waits for as long as its `pre-push` hook uploads, and no
+/// `git` runs for it meanwhile. It held a place among the git sessions all that
+/// time, so a few long uploads shut their account out of its own repositories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_that_waits_leaves_its_account_a_place_for_a_clone() {
+    let fixture = fixture().await;
+    let mut share = share_of(fixture.owner_id);
+    drop(share.pop().expect("one place is left to the account"));
+
+    let session = authenticated(&fixture).await;
+    let _push = git_session(&session, "git-receive-pack")
+        .await
+        .expect("a push of an account with a free place");
+    if let Err(refusal) = git_session(&session, "git-upload-pack").await {
+        panic!("a clone beside a push that waits: {refusal}");
+    }
+}
+
+/// The place is asked for once the client has sent its commands: one that finds
+/// none is told so in the report `git push` prints, and moves no ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_that_finds_no_place_is_told_to_try_again() {
+    let fixture = fixture().await;
+    let session = authenticated(&fixture).await;
+    let (request, tip) = push_of_one_commit();
+    let main = fixture
+        .dir
+        .path()
+        .join("repos/ssh-limits-owner/repo.git/refs/heads/main");
+
+    let mut push = git_session(&session, "git-receive-pack").await.unwrap();
+    let held: Vec<_> =
+        std::iter::from_fn(|| rg_core::git_sessions::global().try_acquire(None).ok()).collect();
+    push.data(request.as_slice()).await.unwrap();
+    if let Err(said) = hear(&mut push, "try again").await {
+        panic!("a push into a server with no place left: {said}");
+    }
+    assert!(!main.exists(), "a push without a place moved its ref");
+
+    drop(held);
+    let mut push = git_session(&session, "git-receive-pack").await.unwrap();
+    push.data(request.as_slice()).await.unwrap();
+    hear(&mut push, "ok refs/heads/main").await.unwrap();
+    assert_eq!(std::fs::read_to_string(&main).unwrap().trim(), tip);
+}
+
+/// What waits runs nothing, but it is a channel and a connection: it is counted
+/// apart from the sessions that run a git process, and has an end too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_account_cannot_hold_waiting_pushes_without_end() {
+    let fixture = fixture().await;
+    let _share = share_of(fixture.owner_id);
+    let mut connections = Vec::new();
+    let mut waiting = Vec::new();
+    let refusal = 'waiting: loop {
+        let connection = authenticated(&fixture).await;
+        for _ in 0..16 {
+            match git_session(&connection, "git-receive-pack").await {
+                Ok(channel) => waiting.push(channel),
+                Err(refusal) => break 'waiting refusal,
+            }
+        }
+        connections.push(connection);
+        assert!(
+            waiting.len() < 200,
+            "200 waiting pushes of one account were accepted: there is no bound"
+        );
+    };
+    assert!(refusal.contains("as many git operations"), "{refusal:?}");
+    assert!(
+        waiting.len() >= 16,
+        "an account whose git sessions are all at work may have only {} pushes waiting",
+        waiting.len()
+    );
+}
+
+/// How a client goes away.
+#[derive(Clone, Copy, Debug)]
+enum Goodbye {
+    /// It closes the channel of the command and keeps the connection.
+    Channel,
+    Connection,
+}
+
+async fn say(
+    goodbye: Goodbye,
+    session: &russh::client::Handle<AcceptAnyServer>,
+    channel: &russh::Channel<russh::client::Msg>,
+) {
+    match goodbye {
+        Goodbye::Channel => channel.close().await.unwrap(),
+        Goodbye::Connection => session
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await
+            .unwrap(),
+    }
+}
+
+/// W14F2-N1: while git checks what a fetch asks for nothing is read from the
+/// client and nothing written to it, so nobody saw it leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_ends_with_its_client() {
+    let fixture = fixture().await;
+    let bare = fixture.dir.path().join("repos/ssh-limits-owner/repo.git");
+    let (request, older) = push_of_one_commit();
+    let session = authenticated(&fixture).await;
+    let mut push = git_session(&session, "git-receive-pack").await.unwrap();
+    push.data(request.as_slice()).await.unwrap();
+    hear(&mut push, "ok refs/heads/main").await.unwrap();
+    // A commit on top of it, so that no advertisement names the first any more.
+    let git = |args: &[&str]| {
+        let output = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .unwrap()
+            .run(args, Some(&bare))
+            .unwrap();
+        output.ensure_success().unwrap();
+        output.stdout_str().trim().to_string()
+    };
+    let tree = format!("{older}^{{tree}}");
+    let newer = git(&[
+        "-c",
+        "user.name=Fetch test",
+        "-c",
+        "user.email=fetch@example.invalid",
+        "commit-tree",
+        "-p",
+        &older,
+        "-m",
+        "newer",
+        &tree,
+    ]);
+    git(&["update-ref", "refs/heads/main", &newer]);
+
+    let want = format!("want {older} side-band-64k ofs-delta\n");
+    let request = format!("{:04x}{want}00000009done\n", want.len() + 4);
+    // The push gives its place back a moment after its report.
+    let mut share = 0;
+    for _ in 0..20 {
+        share = share.max(share_of(fixture.owner_id).len());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for goodbye in [Goodbye::Channel, Goodbye::Connection] {
+        let mut git = held_git::HeldGit::new(&bare);
+        let session = authenticated(&fixture).await;
+        let fetch = git_session(&session, "git-upload-pack").await.unwrap();
+        fetch.data(request.as_bytes()).await.unwrap();
+        git.is_reached().await;
+        assert!(!git.has_ended(), "{goodbye:?}");
+        assert_eq!(share_of(fixture.owner_id).len(), share - 1, "{goodbye:?}");
+
+        say(goodbye, &session, &fetch).await;
+        let left = Instant::now();
+        while !git.has_ended() || share_of(fixture.owner_id).len() < share {
+            assert!(
+                left.elapsed() < Duration::from_secs(5),
+                "{goodbye:?}: git has ended: {}, places free: {} of {share}",
+                git.has_ended(),
+                share_of(fixture.owner_id).len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        println!("{goodbye:?}: over {:?} after the client", left.elapsed());
+        git.release();
+    }
+}
+
+/// A push the server has all of is finished, whoever is left to hear of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_is_finished_without_its_client() {
+    for goodbye in [Goodbye::Channel, Goodbye::Connection] {
+        let fixture = fixture().await;
+        let bare = fixture.dir.path().join("repos/ssh-limits-owner/repo.git");
+        let main = bare.join("refs/heads/main");
+        let (request, tip) = push_of_one_commit();
+        let session = authenticated(&fixture).await;
+        let push = git_session(&session, "git-receive-pack").await.unwrap();
+        let mut git = held_git::HeldGit::new(&bare);
+        push.data(request.as_slice()).await.unwrap();
+        git.is_reached().await;
+
+        say(goodbye, &session, &push).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!git.has_ended() && !main.exists(), "{goodbye:?}");
+        git.release();
+        let released = Instant::now();
+        while !main.exists() {
+            assert!(
+                released.elapsed() < Duration::from_secs(20),
+                "{goodbye:?}: the push was given up"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&main).unwrap().trim(), tip);
     }
 }

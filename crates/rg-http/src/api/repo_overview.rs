@@ -26,8 +26,8 @@ pub(crate) const LAST_COMMIT_WALK_LIMIT: usize = 10_000;
 pub(crate) const COMMIT_COUNT_LIMIT: usize = 100_000;
 /// File paths "Go to file" receives.
 pub(crate) const FILE_LIST_LIMIT: usize = 50_000;
-/// Tree entries the language statistics visit.
-pub(crate) const LANGUAGE_ENTRY_LIMIT: usize = 200_000;
+/// Tree entries the language statistics and the file list visit.
+pub(crate) const LANGUAGE_ENTRY_LIMIT: usize = rg_git::tree_walk::MAX_TREE_ENTRIES;
 
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -480,15 +480,15 @@ pub(crate) fn count_commits(reading: &Reading<'_>, limit: usize) -> anyhow::Resu
 }
 
 /// Visit the tree of the commit read breadth first, handing every blob's path and
-/// object id to `visit`, until `visit` returns `false` or `limit` entries were
-/// seen. Returns whether the whole tree was visited.
+/// object id to `visit`, until `visit` returns `false` or the budget of a walk of
+/// `limit` entries is spent. Returns whether the whole tree was visited.
 fn walk_files(
     reading: &Reading<'_>,
     limit: usize,
     mut visit: impl FnMut(&str, gix::ObjectId) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     let mut queue = std::collections::VecDeque::from([(String::new(), tip_tree(reading)?.id)]);
-    let mut seen = 0_usize;
+    let mut budget = rg_git::tree_walk::WalkBudget::new(limit);
     while let Some((prefix, id)) = queue.pop_front() {
         let tree = reading
             .repo
@@ -497,16 +497,15 @@ fn walk_files(
         for entry in tree.iter() {
             reading.go_on()?;
             let entry = entry.with_context(|| format!("decoding an entry of '{prefix}'"))?;
-            seen += 1;
-            if seen > limit {
-                return Ok(false);
-            }
             let name = String::from_utf8_lossy(entry.filename());
             let path = if prefix.is_empty() {
                 name.into_owned()
             } else {
                 format!("{prefix}/{name}")
             };
+            if !budget.take(path.as_bytes()) {
+                return Ok(false);
+            }
             match TreeEntryKind::from_mode(entry.mode()) {
                 TreeEntryKind::Tree => queue.push_back((path, entry.oid().to_owned())),
                 TreeEntryKind::Blob => {
@@ -523,7 +522,7 @@ fn walk_files(
 
 pub(crate) fn file_paths(reading: &Reading<'_>, limit: usize) -> anyhow::Result<FileList> {
     let mut paths = Vec::new();
-    let complete = walk_files(reading, usize::MAX, |path, _| {
+    let complete = walk_files(reading, LANGUAGE_ENTRY_LIMIT, |path, _| {
         if paths.len() == limit {
             return Ok(false);
         }
@@ -662,6 +661,14 @@ pub(crate) fn language_of(path: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use crate::api::history_reads::read_ref;
+
+    #[allow(dead_code)]
+    mod repeated_tree {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/support/repeated_tree.rs"
+        ));
+    }
 
     // The readers, asked by a ref as a request asks them.
 
@@ -869,6 +876,69 @@ mod tests {
         let capped = file_paths(repo.path(), "HEAD", 2).unwrap();
         assert!(!capped.complete);
         assert_eq!(capped.paths, ["b.txt", "src/main.rs"]);
+    }
+
+    /// The files of `more` and nothing else, committed as `HEAD`.
+    fn repo_of(more: impl FnOnce(&gix::Repository) -> gix::ObjectId) -> Worktree {
+        let worktree = Worktree::new();
+        worktree.git(&["commit", "-q", "--allow-empty", "-m", "empty"]);
+        let repo = rg_git::repository::open(worktree.path()).unwrap();
+        let empty = repo.head_id().unwrap().detach();
+        let commit = repeated_tree::commit_with(&repo, empty, more(&repo), true);
+        worktree.git(&["update-ref", "refs/heads/main", &commit]);
+        worktree
+    }
+
+    /// None of its paths is a file, so a limit on files never ends the walk.
+    #[test]
+    fn a_tree_of_very_many_directories_is_not_walked_to_its_end() {
+        let repo = repo_of(|repo| {
+            let elsewhere = gix::ObjectId::from_hex(&[b'1'; 40]).unwrap();
+            repeated_tree::repeated_tree(repo, gix::objs::tree::EntryKind::Commit, elsewhere)
+        });
+        let files = file_paths(repo.path(), "HEAD", FILE_LIST_LIMIT).unwrap();
+        assert!(!files.complete, "300 000 entries were walked");
+        assert!(files.paths.is_empty());
+    }
+
+    /// Few entries, but a name may be as long as whoever wrote the tree likes.
+    #[test]
+    fn the_names_of_a_tree_do_not_fill_the_memory() {
+        let repo = repo_of(|repo| {
+            let long = gix::objs::Tree {
+                entries: vec![gix::objs::tree::Entry {
+                    mode: gix::objs::tree::EntryKind::Blob.into(),
+                    filename: "x".repeat(100_000).into(),
+                    oid: repo.write_blob(b"").unwrap().detach(),
+                }],
+            };
+            let long = repo.write_object(long).unwrap().detach();
+            repeated_tree::tree_of(repo, gix::objs::tree::EntryKind::Tree, long, 1_000)
+        });
+        let files = file_paths(repo.path(), "HEAD", FILE_LIST_LIMIT).unwrap();
+        assert!(!files.complete);
+        let bytes: usize = files.paths.iter().map(String::len).sum();
+        assert!(bytes <= 32 * 1024 * 1024, "{bytes} bytes of paths");
+    }
+
+    #[test]
+    fn a_large_repository_is_read_as_far_as_ever() {
+        let repo = repo_of(|repo| {
+            let blob = repo.write_blob(b"fn main() {}\n").unwrap().detach();
+            repeated_tree::large_tree(repo, blob)
+        });
+        let files = file_paths(repo.path(), "HEAD", FILE_LIST_LIMIT).unwrap();
+        assert_eq!(
+            (files.paths.len(), files.complete),
+            (FILE_LIST_LIMIT, false)
+        );
+        let all = file_paths(repo.path(), "HEAD", 200_000).unwrap();
+        assert_eq!((all.paths.len(), all.complete), (100_000, true));
+        assert!(
+            measure_languages(repo.path(), "HEAD", LANGUAGE_ENTRY_LIMIT)
+                .unwrap()
+                .complete
+        );
     }
 
     #[test]

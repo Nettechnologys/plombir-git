@@ -3,6 +3,7 @@
   import { createT, formatDateTime } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -106,7 +107,7 @@
     <h1>{t('settings.ci_variables.title')}</h1>
     <p>{scope.kind === 'org' ? t('settings.ci_variables.desc_org') : t('settings.ci_variables.desc')}</p>
   </header>
-  {#if error}<div class="message" role="alert">{error}</div>{/if}
+  {#if error}<ErrorBanner message={error} />{/if}
   <section>
     <h2>{t('settings.ci_variables.add_title')}</h2>
     <form onsubmit={save}>
@@ -146,7 +147,6 @@
   header p, small { color: var(--text-secondary); }
   form { display: grid; gap: 9px; }
   input, textarea { padding: 8px 10px; font: inherit; }
-  .message { color: var(--red); padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); }
   .list { display: grid; gap: 10px; }
   article { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); }
   article > div { min-width: 0; }

@@ -7,6 +7,7 @@
   import { auth, type ClaimableImportedRepository } from '#lib/api/client.svelte';
   import { createT } from '#lib/i18n';
   import type { Confirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
 
@@ -74,8 +75,8 @@
       </div>
     </div>
 
-    {#if error}<div class="error-box" role="alert">{error}</div>{/if}
-    {#if success}<div class="success-box" role="status">{success}</div>{/if}
+    {#if error}<ErrorBanner message={error} />{/if}
+    {#if success}<div class="success-banner" role="status">{success}</div>{/if}
 
     {#if rows.length > 0}
       <ul class="passkey-list">
@@ -167,24 +168,5 @@
 
   .passkey-list .muted {
     font-size: 12px;
-  }
-
-  .error-box,
-  .success-box {
-    margin-bottom: 16px;
-    padding: 12px 14px;
-    border-radius: var(--radius);
-  }
-
-  .error-box {
-    border: 1px solid var(--red-dim);
-    background: color-mix(in srgb, var(--red-dim) 14%, transparent);
-    color: var(--red);
-  }
-
-  .success-box {
-    border: 1px solid var(--green-dim);
-    background: color-mix(in srgb, var(--green-dim) 14%, transparent);
-    color: var(--green);
   }
 </style>

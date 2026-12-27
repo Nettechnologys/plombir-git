@@ -2652,7 +2652,7 @@ const AFTER: &str = "after";
     /// Built-in defaults with no operator-facing spelling, each with the reason.
     /// The list exists so that a new `DEFAULT_*` nobody documented is a decision
     /// someone made, rather than something that quietly escaped both pages.
-    const NOT_NAMED_IN_HELP: [(&str, &str); 35] = [
+    const NOT_NAMED_IN_HELP: [(&str, &str); 37] = [
         (
             "DEFAULT_LOG_MAX_SIZE_MB",
             "the size cap is inactive until explicitly set; presenting 10 MB as an active default would mislead operators",
@@ -2722,6 +2722,14 @@ const AFTER: &str = "after";
             "DEFAULT_RELEASE_ASSETS_MAX_PER_RELEASE",
             "config-file-only: `[limits].release_assets_max_per_release` has no CLI flag, and 0 \
              means no ceiling",
+        ),
+        (
+            "DEFAULT_CI_WORKSPACE_MAX_FILES",
+            "config-file-only: `[ci].workspace_max_files` has no CLI flag, and 0 means no ceiling",
+        ),
+        (
+            "DEFAULT_CI_WORKSPACE_MAX_MB",
+            "config-file-only: `[ci].workspace_max_mb` has no CLI flag, and 0 means no ceiling",
         ),
         (
             "DEFAULT_RATE_LIMIT_MAX_KEYS",
@@ -3432,7 +3440,7 @@ let bytes = b"env::var_os(\"PLOMBIR_GIT_AUTH_TOKEN\")";
     /// Variables the code reads that no operator is meant to set, each with the
     /// reason. The list exists so that the next undocumented variable is a
     /// decision someone made, rather than one that quietly escaped every page.
-    const NOT_OPERATOR_FACING: [(&str, &str); 7] = [
+    const NOT_OPERATOR_FACING: [(&str, &str); 8] = [
         (
             "DOCKER_HOST",
             "inherited: the `docker` CLI's own setting, read only to tell one daemon from \
@@ -3453,6 +3461,11 @@ let bytes = b"env::var_os(\"PLOMBIR_GIT_AUTH_TOKEN\")";
             "developer toggle: an opt-in, default-off PoC of native pack indexing, described \
              in `docs/git-protocol.md` beside the code it switches — not a supported \
              deployment knob",
+        ),
+        (
+            "PLOMBIR_GIT_TEST_PROXY_TARGET",
+            "tests only: a test names a port with it to the copy of itself that it starts behind \
+             a proxy",
         ),
         (
             "HOME",

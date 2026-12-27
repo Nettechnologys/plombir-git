@@ -212,13 +212,22 @@ fn extract_token_from_cookie(headers: &HeaderMap) -> Option<String> {
 
 /// Read cookies consistently when HTTP/2 splits them across header fields.
 pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    cookie_values(headers, name).next()
+}
+
+/// Every non-empty cookie called `name`, for a reader that can tell which of
+/// them is its own.
+pub(crate) fn cookie_values<'a, 'n>(
+    headers: &'a HeaderMap,
+    name: &'n str,
+) -> impl Iterator<Item = &'a str> + use<'a, 'n> {
     headers
         .get_all(axum::http::header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|cookie| cookie.trim().split_once('='))
-        .find_map(|(key, value)| (key == name && !value.is_empty()).then_some(value))
+        .filter_map(move |(key, value)| (key == name && !value.is_empty()).then_some(value))
 }
 
 /// Extract authenticated user_id from either the HttpOnly cookie (M-4, preferred)
@@ -900,7 +909,7 @@ mod tests {
         let foreign =
             rg_core::auth::jwt::generate_token(1, "mallory", 0, "other-secret", 7).unwrap();
         let challenge =
-            rg_core::auth::jwt::generate_mfa_challenge(1, "bob", "ldap", SECRET).unwrap();
+            rg_core::auth::jwt::generate_mfa_challenge(1, "bob", 0, "ldap", SECRET).unwrap();
         let expired = rg_core::auth::jwt::generate_token(1, "stale", 0, SECRET, -1).unwrap();
         for (what, token) in [
             ("a personal access token", "fk_pat_abcdef".to_string()),

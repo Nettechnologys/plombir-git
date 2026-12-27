@@ -196,7 +196,7 @@ async fn a_repository_admin_reads_its_runners_and_their_liveness() {
     assert_eq!(runner_status(&read(owner_token.clone()).await.1), "online");
 
     // A runner holding a job is still online, and busy.
-    rg_db::ops::runner_ops::update_status(&db, runner.id, "busy")
+    crate::common::set_runner_status(&db, runner.id, "busy")
         .await
         .unwrap();
     let busy = read(owner_token.clone()).await.1;
@@ -208,7 +208,7 @@ async fn a_repository_admin_reads_its_runners_and_their_liveness() {
             .any(|listed| listed["id"] == runner.id && listed["busy"] == true),
         "{busy}"
     );
-    rg_db::ops::runner_ops::update_status(&db, runner.id, "online")
+    crate::common::set_runner_status(&db, runner.id, "online")
         .await
         .unwrap();
 

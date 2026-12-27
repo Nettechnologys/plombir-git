@@ -133,6 +133,9 @@ pub(crate) fn buffered_body_with_idle(
 /// defends against, whereas a slow producer is git legitimately thinking, and is
 /// already bounded by the caller's wall-clock timeout. `idle_secs == 0` disables
 /// the bound.
+///
+/// A client that is gone ends it at once, in the middle of a read too: `reader`
+/// and `completion` are dropped, and what they own should end with them.
 pub(crate) fn reader_body_with_idle<R, F>(
     head: axum::body::Bytes,
     reader: R,
@@ -159,7 +162,11 @@ where
             }
 
             let mut buf = vec![0u8; RESPONSE_CHUNK_BYTES];
-            match reader.read(&mut buf).await {
+            let read = tokio::select! {
+                read = reader.read(&mut buf) => read,
+                () = tx.closed() => return,
+            };
+            match read {
                 Ok(0) => break,
                 Ok(read) => {
                     buf.truncate(read);
@@ -249,6 +256,9 @@ pub(crate) struct GitChildStream {
     /// Bytes already read from `stdout` by the caller, replayed as the first
     /// frame of the body. Empty when the caller read nothing.
     pub head: axum::body::Bytes,
+    /// The place in the git-session limiter this download holds, if it needs
+    /// one: given back when the body ends or its reader is gone.
+    pub session: Option<rg_core::git_sessions::GitSessionPermit>,
 }
 
 /// Close stdin, start the stderr drain and take stdout off a freshly spawned
@@ -285,6 +295,7 @@ pub(crate) fn split_git_child(mut child: tokio::process::Child) -> std::io::Resu
         stdout: Box::new(stdout),
         stderr,
         head: axum::body::Bytes::new(),
+        session: None,
     })
 }
 
@@ -337,6 +348,7 @@ pub(crate) fn git_child_body_with_idle(
             mut stdout,
             stderr,
             head,
+            session: _session,
         } = stream;
 
         let ended = pump_child_stdout(&mut stdout, &tx, head, idle, idle_secs, &source).await;

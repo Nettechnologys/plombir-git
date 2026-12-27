@@ -9,6 +9,7 @@
 compile_error!("rg-process supports Unix and Windows process trees only");
 
 use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub mod cache_key;
@@ -23,11 +24,19 @@ pub mod docker_job;
 pub mod egress;
 mod env_flag;
 pub mod image_reference;
+pub mod job_directory;
+#[cfg(all(test, unix))]
+mod job_directory_tests;
 pub mod job_environment;
 pub mod leftover;
 pub mod live_log;
 pub mod log_mask;
+#[cfg(all(test, unix))]
+mod node_step_tests;
 mod retired_environment;
+mod shell_text;
+pub mod step_text;
+pub mod tool_cache;
 pub mod work_lock;
 pub mod workspace_archive;
 
@@ -192,10 +201,42 @@ pub enum TimedOutput {
         bytes: u64,
         limit_bytes: u64,
     },
-    /// The [`StdoutSink`] had enough while the command was still running, and
-    /// the tree was killed for that reason alone. A command that ended by
-    /// itself is [`Self::Completed`] with its own status, whatever the sink said.
+    /// The tree was killed because it had said nothing on stderr for
+    /// [`Patience::idle`].
+    WentQuiet {
+        idle: Duration,
+    },
+    /// The tree was killed because nobody waits for it ([`until_abandoned`]).
+    Abandoned,
+    /// The [`StdoutSink`] had enough while the command was still running, or
+    /// nobody waited for it any more, and the tree was killed for that reason
+    /// alone. A command that ended by itself is [`Self::Completed`] with its own
+    /// status, whatever the sink said.
     StoppedByReader,
+}
+
+/// How long a command may take.
+///
+/// `total` bounds it whatever it does. `idle` is for one whose length somebody
+/// else decides, and which says on stderr that it is getting on, like a transfer
+/// of git with `--progress`: it may take up to `total` as long as it is never
+/// silent for `idle`. One that is `abandonable` changes nothing here that has to
+/// be finished, and is stopped once nobody waits for it ([`until_abandoned`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Patience {
+    pub total: Duration,
+    pub idle: Option<Duration>,
+    pub abandonable: bool,
+}
+
+impl From<Duration> for Patience {
+    fn from(total: Duration) -> Self {
+        Self {
+            total,
+            idle: None,
+            abandonable: false,
+        }
+    }
 }
 
 /// A ceiling on what a command may write beneath one directory.
@@ -235,6 +276,24 @@ impl DiskBudget {
 /// clone stops within a second of crossing it, rarely enough that the walk is
 /// noise next to the clone itself.
 const DISK_BUDGET_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often a wait for a command looks whether the answer is still wanted.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+tokio::task_local! {
+    /// Set once nobody waits for the running step any more.
+    static ABANDONED: std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// Run a step that blocks. Once `abandoned` is set, a command it runs that is
+/// [`Patience::abandonable`] is stopped: what somebody else decides the length of
+/// is worth it only as long as it is waited for.
+pub fn until_abandoned<T>(
+    abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    step: impl FnOnce() -> T,
+) -> T {
+    ABANDONED.sync_scope(abandoned, step)
+}
 
 /// How long a tree killed over its [`DiskBudget`], or because its reader had
 /// enough, is given to be reaped before the answer is returned anyway.
@@ -464,24 +523,61 @@ impl CappedJobOutput {
 }
 
 tokio::task_local! {
-    /// The file the processes started now are to keep open.
-    static HELD_OPEN: std::sync::Arc<std::fs::File>;
+    /// The files the processes started now are to keep open.
+    static HELD_OPEN: Vec<std::sync::Arc<std::fs::File>>;
 }
 
-/// Run `operation`; every job process it starts has `file` open too, and so do
-/// the processes those start.
+/// The files that a process started now would keep open, to be handed on to a
+/// thread or a task of its own.
+pub fn files_held_by_children() -> Vec<std::sync::Arc<std::fs::File>> {
+    HELD_OPEN.try_with(Clone::clone).unwrap_or_default()
+}
+
+/// What is held open already, and `files`.
+fn held_open_with(
+    files: impl IntoIterator<Item = std::sync::Arc<std::fs::File>>,
+) -> Vec<std::sync::Arc<std::fs::File>> {
+    let mut held = files_held_by_children();
+    for file in files {
+        if !held
+            .iter()
+            .any(|other| std::sync::Arc::ptr_eq(other, &file))
+        {
+            held.push(file);
+        }
+    }
+    held
+}
+
+/// Run `operation`; every job process it starts has `files` open too, and so do
+/// the processes those start. That is on top of what they would have open
+/// anyway: work under two locks leaves nobody at work without either.
 ///
 /// For the lock of what the job works on. A server killed outright kills none
 /// of them, and the next one must not take their workspace: the lock stays
 /// taken until the last of them is gone. On Windows they are killed with the
 /// server (a job object), and inherit nothing.
 pub async fn with_file_held_by_children<F: std::future::Future>(
-    file: Option<std::sync::Arc<std::fs::File>>,
+    files: impl IntoIterator<Item = std::sync::Arc<std::fs::File>>,
     operation: F,
 ) -> F::Output {
-    match file {
-        Some(file) => HELD_OPEN.scope(file, operation).await,
-        None => operation.await,
+    let held = held_open_with(files);
+    HELD_OPEN.scope(held, operation).await
+}
+
+/// [`with_file_held_by_children`] for a step that blocks.
+pub fn with_file_held_by_children_of<T>(
+    files: impl IntoIterator<Item = std::sync::Arc<std::fs::File>>,
+    step: impl FnOnce() -> T,
+) -> T {
+    HELD_OPEN.sync_scope(held_open_with(files), step)
+}
+
+/// Have `command` keep the files open that the processes started now are to keep
+/// open, for a caller that spawns it itself.
+pub fn keep_held_files_open(command: &mut std::process::Command) {
+    for file in files_held_by_children() {
+        platform::keep_open_in_child(command, file);
     }
 }
 
@@ -554,9 +650,7 @@ async fn output_in_process_tree_with_capture_limit(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    if let Ok(file) = HELD_OPEN.try_with(std::sync::Arc::clone) {
-        platform::keep_open_in_child(command.as_std_mut(), file);
-    }
+    keep_held_files_open(command.as_std_mut());
 
     let (mut child, tree) = platform::spawn_async(command)?;
     let mut stdout_pipe = child
@@ -696,33 +790,41 @@ pub fn output_in_process_tree_with_timeout_limit_and_disk_budget(
     output_in_process_tree_with_input(
         command,
         Stdio::null(),
-        timeout,
+        timeout.into(),
         stdout_limit_bytes,
         stderr_limit_bytes,
         disk_budget,
         stdout_sink,
+        None,
     )
 }
 
 /// [`output_in_process_tree_with_timeout_limit_and_disk_budget`], with something
 /// to read for the command: a file, which needs nobody to feed it.
+///
+/// With [`Patience::idle`] a line of stderr that the command wrote over, as a
+/// progress line is, is not kept.
+///
+/// Once `stop` is set nobody waits for the answer any more: a command that runs
+/// is killed as if the sink had broken off, within [`STOP_POLL_INTERVAL`].
+// Wide by design: every bound of the command, each optional but the first three.
+#[allow(clippy::too_many_arguments)]
 pub fn output_in_process_tree_with_input(
     command: &mut std::process::Command,
     stdin: Stdio,
-    timeout: Duration,
+    patience: Patience,
     stdout_limit_bytes: u64,
     stderr_limit_bytes: u64,
     disk_budget: Option<&DiskBudget>,
     stdout_sink: Option<StdoutSink>,
+    stop: Option<&AtomicBool>,
 ) -> Result<TimedOutput, ProcessOutputError> {
     command
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    if let Ok(file) = HELD_OPEN.try_with(std::sync::Arc::clone) {
-        platform::keep_open_in_child(command, file);
-    }
+    keep_held_files_open(command);
 
     let (mut child, tree) = platform::spawn_sync(command).map_err(ProcessOutputError::Spawn)?;
     let stdout_pipe = child
@@ -734,7 +836,12 @@ pub fn output_in_process_tree_with_input(
         .take()
         .ok_or_else(|| ProcessOutputError::Spawn(std::io::Error::other("stderr was not piped")))?;
 
-    let mut deadline = std::time::Instant::now() + timeout;
+    let started = std::time::Instant::now();
+    let mut deadline = started + patience.total;
+    let last_heard = patience
+        .idle
+        .map(|_| std::sync::Arc::new(std::sync::Mutex::new(started)));
+    let heard = last_heard.clone();
     // Room for every event, so no sender ever blocks on a slow receiver.
     let (sender, receiver) = std::sync::mpsc::sync_channel(3);
     let waiter = std::thread::Builder::new()
@@ -749,6 +856,7 @@ pub fn output_in_process_tree_with_input(
                 stdout_limit_bytes,
                 stderr_limit_bytes,
                 stdout_sink,
+                heard,
                 move || drop(has_enough.send(WaiterEvent::ReaderHasEnough)),
                 move |status| drop(exited.send(WaiterEvent::ChildExited(status))),
             );
@@ -756,14 +864,46 @@ pub fn output_in_process_tree_with_input(
         })
         .map_err(ProcessOutputError::Wait)?;
 
+    let abandoned = patience
+        .abandonable
+        .then(|| ABANDONED.try_with(std::sync::Arc::clone).ok())
+        .flatten();
     let mut tree = Some(tree);
     let mut stopped_by_reader = false;
     loop {
+        // No tree: the child has ended or is being killed already.
+        if tree.is_some() && stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            drop(tree.take());
+            stopped_by_reader = true;
+            deadline = deadline.min(std::time::Instant::now() + KILL_GRACE);
+        }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let slice = match disk_budget {
-            Some(_) => remaining.min(DISK_BUDGET_POLL_INTERVAL),
-            None => remaining,
+        let mut slice = match (stop, disk_budget) {
+            (Some(_), _) => remaining.min(STOP_POLL_INTERVAL),
+            (None, Some(_)) => remaining.min(DISK_BUDGET_POLL_INTERVAL),
+            (None, None) => remaining,
         };
+        // Until it is over: what is left then is to read its last words.
+        let quiet = match (&tree, patience.idle, &last_heard) {
+            (Some(_), Some(idle), Some(last_heard)) => {
+                Some((idle, idle.saturating_sub(lock(last_heard).elapsed())))
+            }
+            _ => None,
+        };
+        if let Some((idle, left)) = quiet {
+            if left.is_zero() {
+                end(tree, &receiver, waiter)?;
+                return Ok(TimedOutput::WentQuiet { idle });
+            }
+            slice = slice.min(left);
+        }
+        if let (Some(_), Some(abandoned)) = (&tree, &abandoned) {
+            if abandoned.load(Ordering::Relaxed) {
+                end(tree, &receiver, waiter)?;
+                return Ok(TimedOutput::Abandoned);
+            }
+            slice = slice.min(STOP_POLL_INTERVAL);
+        }
         match receiver.recv_timeout(slice) {
             Ok(WaiterEvent::ReaderHasEnough) => {
                 // No tree: the child is gone already, and by itself.
@@ -819,12 +959,7 @@ pub fn output_in_process_tree_with_input(
                     // a timeout, so an escaped pipe holder cannot stretch the
                     // refusal.
                     drop(tree.take());
-                    match receiver.recv_timeout(KILL_GRACE) {
-                        Ok(WaiterEvent::Finished(_)) => {
-                            join_waiter(waiter).map_err(ProcessOutputError::Wait)?;
-                        }
-                        _ => drop(waiter),
-                    }
+                    let_it_be_reaped(&receiver, waiter)?;
                     return Ok(TimedOutput::DiskBudgetExceeded {
                         path: budget.path.clone(),
                         bytes,
@@ -919,6 +1054,57 @@ fn read_capped<R: std::io::Read>(mut reader: R, limit: u64) -> std::io::Result<R
     }
 }
 
+/// When a command last said anything.
+type LastHeard = std::sync::Arc<std::sync::Mutex<std::time::Instant>>;
+
+fn lock(last_heard: &LastHeard) -> std::sync::MutexGuard<'_, std::time::Instant> {
+    last_heard
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// [`read_capped`] for a pipe that carries progress: each read is noted in
+/// `last_heard`, and of a line written over again and again only the last text
+/// is kept, so that hours of progress neither fill the limit nor hide the error
+/// at the end.
+fn read_progress<R: std::io::Read>(
+    mut reader: R,
+    limit: u64,
+    last_heard: &LastHeard,
+) -> std::io::Result<ReaderOutcome> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut line_start = 0;
+    let mut returned = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => return Ok(ReaderOutcome::Full(kept)),
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        *lock(last_heard) = std::time::Instant::now();
+        for &byte in &chunk[..n] {
+            if std::mem::take(&mut returned) && byte != b'\n' {
+                kept.truncate(line_start);
+            }
+            match byte {
+                b'\r' => returned = true,
+                _ => kept.push(byte),
+            }
+            if byte == b'\n' {
+                line_start = kept.len();
+            }
+            if kept.len() as u64 > limit {
+                return Ok(ReaderOutcome::Exceeded {
+                    limit,
+                    bytes_read: kept.len() as u64,
+                });
+            }
+        }
+    }
+}
+
 /// Hand a pipe to `sink` as it is read. When `sink` breaks off, `on_enough` says
 /// so to the owner of the process, and the pipe is given back still open.
 fn read_into(
@@ -951,6 +1137,7 @@ fn wait_with_capped_output(
     stdout_limit: u64,
     stderr_limit: u64,
     stdout_sink: Option<StdoutSink>,
+    heard: Option<LastHeard>,
     on_enough: impl FnOnce() + Send + 'static,
     on_child_exit: impl FnOnce(std::process::ExitStatus),
 ) -> std::io::Result<TimedOutput> {
@@ -962,7 +1149,10 @@ fn wait_with_capped_output(
         })?;
     let stderr_handle = std::thread::Builder::new()
         .name("rg-process-read-stderr".into())
-        .spawn(move || read_capped(stderr_pipe, stderr_limit))?;
+        .spawn(move || match heard {
+            Some(heard) => read_progress(stderr_pipe, stderr_limit, &heard),
+            None => read_capped(stderr_pipe, stderr_limit),
+        })?;
 
     // Reap the child before joining the readers: a background descendant that
     // inherited stdout keeps the pipe open after the child is gone, and only
@@ -999,6 +1189,52 @@ fn wait_with_capped_output(
     }
 }
 
+/// End a command that is in the middle of something: ask it to first, and kill
+/// what is left of its tree. Git takes back the locks it holds on refs when it is
+/// asked to end, and one that is killed leaves them to refuse every later change.
+fn end(
+    tree: Option<platform::ProcessTree>,
+    receiver: &std::sync::mpsc::Receiver<WaiterEvent>,
+    waiter: std::thread::JoinHandle<()>,
+) -> Result<(), ProcessOutputError> {
+    if tree.as_ref().is_some_and(platform::ProcessTree::ask_to_end) {
+        let end = std::time::Instant::now() + KILL_GRACE;
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            match receiver.recv_timeout(left) {
+                Ok(WaiterEvent::ReaderHasEnough) => {}
+                Ok(WaiterEvent::Finished(_)) => {
+                    drop(tree);
+                    return join_waiter(waiter).map_err(ProcessOutputError::Wait);
+                }
+                Ok(WaiterEvent::ChildExited(_)) | Err(_) => break,
+            }
+        }
+    }
+    drop(tree);
+    let_it_be_reaped(receiver, waiter)
+}
+
+/// Give a tree that was just killed a moment to be reaped, because its caller
+/// usually removes what it wrote next. An escaped holder of a pipe gets no more
+/// than that.
+fn let_it_be_reaped(
+    receiver: &std::sync::mpsc::Receiver<WaiterEvent>,
+    waiter: std::thread::JoinHandle<()>,
+) -> Result<(), ProcessOutputError> {
+    let end = std::time::Instant::now() + KILL_GRACE;
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        match receiver.recv_timeout(left) {
+            Ok(WaiterEvent::Finished(_)) => {
+                return join_waiter(waiter).map_err(ProcessOutputError::Wait)
+            }
+            Ok(_) => {}
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
 fn join_waiter(waiter: std::thread::JoinHandle<()>) -> std::io::Result<()> {
     waiter
         .join()
@@ -1008,6 +1244,85 @@ fn join_waiter(waiter: std::thread::JoinHandle<()>) -> std::io::Result<()> {
 #[cfg(all(test, unix))]
 mod bounded_tests {
     use super::*;
+
+    fn patiently(script: &str, idle_ms: u64, total_ms: u64) -> TimedOutput {
+        output_in_process_tree_with_input(
+            std::process::Command::new("sh").args(["-c", script]),
+            Stdio::null(),
+            Patience {
+                total: Duration::from_millis(total_ms),
+                idle: Some(Duration::from_millis(idle_ms)),
+                abandonable: true,
+            },
+            1024,
+            1024,
+            None,
+            None,
+            None,
+        )
+        .expect("run sh")
+    }
+
+    /// The length of a command that says it is getting on is not bounded by how
+    /// long it may be silent.
+    #[test]
+    fn a_command_that_keeps_talking_may_go_on() {
+        let script = "for i in 1 2 3 4 5 6 7 8; do printf '%s%%\\r' $i >&2; sleep 0.2; done; \
+                      printf 'error: at the end\\n' >&2; echo out";
+        let started = std::time::Instant::now();
+        let TimedOutput::Completed(output) = patiently(script, 1000, 30_000) else {
+            panic!("the command was stopped");
+        };
+        assert!(started.elapsed() > Duration::from_millis(1500));
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"error: at the end\n");
+    }
+
+    #[test]
+    fn a_command_that_went_quiet_is_stopped() {
+        let started = std::time::Instant::now();
+        let stopped = patiently("echo begun >&2; sleep 60", 300, 30_000);
+        assert!(
+            matches!(stopped, TimedOutput::WentQuiet { idle } if idle.as_millis() == 300),
+            "{stopped:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_command_that_never_stops_talking_is_stopped_in_the_end() {
+        let stopped = patiently("while :; do echo more >&2; sleep 0.1; done", 5000, 700);
+        assert!(matches!(stopped, TimedOutput::TimedOut), "{stopped:?}");
+    }
+
+    #[test]
+    fn a_command_nobody_waits_for_is_stopped() {
+        let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = std::time::Instant::now();
+        let setter = std::thread::spawn({
+            let abandoned = abandoned.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                abandoned.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let stopped = until_abandoned(abandoned, || patiently("sleep 60", 30_000, 30_000));
+        assert!(matches!(stopped, TimedOutput::Abandoned), "{stopped:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        setter.join().unwrap();
+    }
+
+    /// Hours of progress are one line, and no reason to stop the command.
+    #[test]
+    fn progress_does_not_fill_the_limit_of_stderr() {
+        let script = "i=0; while [ $i -lt 2000 ]; do i=$((i+1)); \
+                      printf 'Receiving objects: %s\\r' $i >&2; done; \
+                      printf 'done\\r\\nlast' >&2";
+        let TimedOutput::Completed(output) = patiently(script, 5000, 30_000) else {
+            panic!("the command was stopped");
+        };
+        assert_eq!(output.stderr, b"done\nlast");
+    }
 
     /// Peak resident-set size of this test process so far, in bytes.
     ///
@@ -1174,6 +1489,40 @@ mod bounded_tests {
         };
         assert_eq!(output.status.code(), Some(3));
         assert_eq!(output.stderr, b"why\n");
+    }
+
+    /// Nobody waits for the answer of a command any more, and it has not said a
+    /// word yet.
+    #[test]
+    fn a_command_told_to_stop_is_killed() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let teller = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::Relaxed);
+            })
+        };
+        let started = std::time::Instant::now();
+        let result = output_in_process_tree_with_input(
+            std::process::Command::new("sleep").arg("60"),
+            Stdio::null(),
+            Duration::from_secs(30).into(),
+            1024,
+            1024,
+            None,
+            None,
+            Some(&stop),
+        )
+        .expect("the run failed");
+        teller.join().unwrap();
+        assert!(matches!(result, TimedOutput::StoppedByReader), "{result:?}");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// A command that has said enough and computes on without a word is not
@@ -1696,6 +2045,13 @@ mod platform {
                 .map_err(|_| std::io::Error::other("spawned process pid does not fit i32"))?;
             Ok(Self { pgid })
         }
+
+        /// Ask every process of the tree to end, and say whether they were told.
+        /// Dropping the tree is what makes sure of it.
+        pub(super) fn ask_to_end(&self) -> bool {
+            // SAFETY: as in `drop`.
+            unsafe { libc::kill(-self.pgid, libc::SIGTERM) == 0 }
+        }
     }
 
     impl Drop for ProcessTree {
@@ -1778,6 +2134,11 @@ mod platform {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(Self { job })
+        }
+
+        /// There is no asking without a console: dropping the tree ends it.
+        pub(super) fn ask_to_end(&self) -> bool {
+            false
         }
 
         fn assign_async(&self, child: &tokio::process::Child) -> std::io::Result<()> {

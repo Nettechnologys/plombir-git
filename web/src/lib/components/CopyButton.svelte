@@ -110,10 +110,6 @@
     border-color: var(--border);
     color: var(--text-primary);
   }
-  .copy-button:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }
   .copy-button:disabled,
   .copy-button[aria-disabled='true'] {
     cursor: default;
@@ -121,9 +117,9 @@
   }
   .copy-button.copied,
   .copy-button.copied:hover {
-    color: var(--green);
+    color: var(--success-text);
     border-color: color-mix(in srgb, var(--green) 45%, transparent);
-    background: color-mix(in srgb, var(--green) 12%, transparent);
+    background: var(--success-bg);
   }
   .copy-button.failed {
     color: var(--red);
@@ -142,8 +138,8 @@
     left: 50%;
     padding: 2px 8px;
     border-radius: 999px;
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
     font-size: 11px;
     font-weight: 600;
     line-height: 18px;

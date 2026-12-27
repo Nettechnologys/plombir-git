@@ -98,6 +98,11 @@ pub enum StagingArea {
     /// An issue / pull-request / comment attachment, staged before it reaches
     /// the blob store.
     Attachments,
+    /// The list at the end of a zip that is written while it is sent. The files
+    /// have no name, so nothing of them is left for the sweep; the area is here
+    /// for them to be on the disk of the repositories and not in a `/tmp` that
+    /// may be memory.
+    ArchiveLists,
 }
 
 impl StagingArea {
@@ -110,6 +115,7 @@ impl StagingArea {
         StagingArea::ReleaseUploads,
         StagingArea::GitRequests,
         StagingArea::Attachments,
+        StagingArea::ArchiveLists,
     ];
 
     /// The directory name under `<repo_root>/.tmp/`.
@@ -119,6 +125,7 @@ impl StagingArea {
             StagingArea::ReleaseUploads => "release-uploads",
             StagingArea::GitRequests => "git-requests",
             StagingArea::Attachments => "attachments",
+            StagingArea::ArchiveLists => "archive-lists",
         }
     }
 
@@ -190,6 +197,12 @@ pub fn audit_archive_spool_name(archive_id: uuid::Uuid) -> String {
     format!(".audit-{archive_id}.tmp")
 }
 
+/// The archive of an action's files while `git archive` writes it; `key` names
+/// the finished one, `<key>.tar`.
+pub fn action_archive_spool_name(key: &str, pack_id: uuid::Uuid) -> String {
+    format!("{key}.{}.partial", pack_id.simple())
+}
+
 /// Whether `name` is a copy that v0.4.6 and older made of an attachment's file
 /// while they deleted it, `.attachment-backup-<uuid>.tmp` beside the file.
 ///
@@ -232,6 +245,9 @@ pub enum SiblingSpool {
     BlobWrite,
     /// `.audit-<uuid>.tmp` in the audit archive directory.
     AuditArchive,
+    /// `<key>.<uuid>.partial` in `_ci_action_archives/`, up to
+    /// `ci.actions_cache_max_mb`. The eviction there goes by finished archives.
+    ActionArchive,
 }
 
 impl SiblingSpool {
@@ -243,6 +259,7 @@ impl SiblingSpool {
         SiblingSpool::CiCacheArchive,
         SiblingSpool::BlobWrite,
         SiblingSpool::AuditArchive,
+        SiblingSpool::ActionArchive,
     ];
 
     /// Whether `name` is a spool of this family.
@@ -297,6 +314,13 @@ impl SiblingSpool {
                 .strip_prefix(".audit-")
                 .and_then(|rest| rest.strip_suffix(".tmp"))
                 .is_some_and(|archive_id| uuid::Uuid::parse_str(archive_id).is_ok()),
+            // The key is a SHA-256 in hex, as the oid of an LFS object is.
+            SiblingSpool::ActionArchive => name
+                .strip_suffix(".partial")
+                .and_then(|rest| rest.split_once('.'))
+                .is_some_and(|(key, pack_id)| {
+                    crate::lfs::service::is_valid_oid(key) && is_simple_uuid(pack_id)
+                }),
         }
     }
 }
@@ -888,12 +912,13 @@ async fn staging_tree_age(path: &Path, metadata: &std::fs::Metadata) -> Option<D
 #[cfg(test)]
 mod tests {
     use super::{
-        audit_archive_spool_name, blob_write_spool_name, import_clone_staging_name,
-        import_wiki_clone_staging_name, is_attachment_deletion_copy, is_sibling_spool,
-        is_sibling_spool_tree, lfs_compressed_spool_name, lfs_object_fetch_spool_name,
-        lfs_object_spool_name, sweep_stale_spools, worktree_staging_name, worktree_staging_path,
-        SiblingSpool, SiblingSpoolTree, StagingArea, SweepReport, WorktreePurpose,
-        CI_CACHE_SPOOL_PREFIX, CI_CACHE_SPOOL_SUFFIX, STALE_SPOOL_AGE,
+        action_archive_spool_name, audit_archive_spool_name, blob_write_spool_name,
+        import_clone_staging_name, import_wiki_clone_staging_name, is_attachment_deletion_copy,
+        is_sibling_spool, is_sibling_spool_tree, lfs_compressed_spool_name,
+        lfs_object_fetch_spool_name, lfs_object_spool_name, sweep_stale_spools,
+        worktree_staging_name, worktree_staging_path, SiblingSpool, SiblingSpoolTree, StagingArea,
+        SweepReport, WorktreePurpose, CI_CACHE_SPOOL_PREFIX, CI_CACHE_SPOOL_SUFFIX,
+        STALE_SPOOL_AGE,
     };
     use std::time::{Duration, SystemTime};
 
@@ -1199,6 +1224,10 @@ mod tests {
                 SiblingSpool::AuditArchive,
                 audit_archive_spool_name(write_id),
             ),
+            (
+                SiblingSpool::ActionArchive,
+                action_archive_spool_name(&oid, write_id),
+            ),
         ];
 
         for (family, name) in &named {
@@ -1369,6 +1398,14 @@ mod tests {
         let fresh_audit = archives.join(audit_archive_spool_name(uuid::Uuid::new_v4()));
         let live_audit = archives.join("audit-20260908T101500-x.ndjson.zst");
 
+        // Action archives: `<repo_root>/_ci_action_archives/`.
+        let actions = root.join(crate::ci::ACTION_ARCHIVES_DIR);
+        std::fs::create_dir_all(&actions).expect("action archive directory");
+        let key = "a".repeat(64);
+        let stale_action = actions.join(action_archive_spool_name(&key, uuid::Uuid::new_v4()));
+        let fresh_action = actions.join(action_archive_spool_name(&key, uuid::Uuid::new_v4()));
+        let live_action = actions.join(format!("{key}.tar"));
+
         // The copy an older version made of an attachment it was deleting may
         // be the last one, so it is not this sweep's however old it is.
         let attachments = root.join("attachments").join("7").join("evidence");
@@ -1386,6 +1423,7 @@ mod tests {
             &stale_cache,
             &stale_blob,
             &stale_audit,
+            &stale_action,
         ];
         let fresh = [
             &fresh_lfs,
@@ -1393,6 +1431,7 @@ mod tests {
             &fresh_cache,
             &fresh_blob,
             &fresh_audit,
+            &fresh_action,
         ];
         let live = [
             &live_object,
@@ -1400,6 +1439,7 @@ mod tests {
             &live_archive,
             &live_blob,
             &live_audit,
+            &live_action,
             &live_attachment,
             &deletion_copy,
         ];

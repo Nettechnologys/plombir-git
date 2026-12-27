@@ -14,6 +14,10 @@
 //! one door. There is no queue: a session that finds no place is refused at
 //! once (HTTP `503` with `Retry-After`, SSH a failed command with the reason on
 //! stderr) instead of holding a connection open while it waits.
+//!
+//! An SSH push is let in when its client sends its commands: until then it waits
+//! for the `pre-push` hook, for hours if that uploads LFS objects, and runs no
+//! `git`. What bounds the waiting ones is a [`GitSessionLimiter`] of their own.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -249,5 +253,14 @@ mod tests {
         let limiter = global();
         assert!(limiter.capacity >= MIN_SESSIONS);
         assert_eq!(limiter.per_source, limiter.capacity / 2);
+    }
+
+    /// One panic must not end every clone and push after it.
+    #[test]
+    fn a_panic_under_the_lock_does_not_stop_the_sessions_after_it() {
+        let limiter = GitSessionLimiter::new(1, 1);
+        crate::test_support::poison(&limiter.running);
+        drop(limiter.try_acquire(address("203.0.113.9")).unwrap());
+        assert!(limiter.try_acquire(None).is_ok());
     }
 }

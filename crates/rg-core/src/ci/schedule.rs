@@ -214,6 +214,15 @@ async fn schedule_repository(
         return Ok(Vec::new());
     };
 
+    // The page this repository is on was read before every repository ahead of it
+    // was seen to. Asked before the tick is taken, so that it is still there when
+    // the owner is back.
+    if declared.entries.is_empty()
+        || !rg_db::ops::repo_ops::may_act_by_itself(db, repository).await?
+    {
+        return Ok(Vec::new());
+    }
+
     let min_interval = i64::try_from(config.min_interval_minutes).unwrap_or(i64::MAX);
     let mut started = Vec::new();
     for entry in &declared.entries {
@@ -229,14 +238,6 @@ async fn schedule_repository(
             min_interval,
         )
         .await?;
-        if claim == TickClaim::SameNameToTheDatabase {
-            tracing::warn!(
-                repo_id = repository.id,
-                workflow = %entry.workflow,
-                "a schedule does not run: the database cannot tell its workflow from another one \
-                 of the repository"
-            );
-        }
         if claim != TickClaim::Claimed {
             continue;
         }

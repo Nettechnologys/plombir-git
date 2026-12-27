@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::*;
 
 use crate::entities::artifact::{ActiveModel, Column, Entity as ArtifactEntity, Model as Artifact};
+use crate::far_date::FarDate;
 
 /// Create a new artifact record. An error that is not
 /// [`crate::CommitOutcomeUnknown`] leaves no row.
@@ -25,7 +26,7 @@ pub async fn create_artifact(
         file_path: Set(file_path.to_string()),
         size: Set(size),
         created_at: Set(now),
-        expires_at: Set(expires_at),
+        expires_at: Set(expires_at.map(FarDate::from)),
         sha256: Set(sha256),
     };
 

@@ -382,6 +382,7 @@
     "unread_only": "Unread only",
     "mark_all_read": "Mark all read",
     "mark_read": "Mark read",
+    "mark_failed": "Could not mark as read: {reason}",
     "empty": "No notifications",
     "hint": "Real-time updates are active — new notifications will appear instantly.",
     "reason": {
@@ -976,6 +977,7 @@
       "file_too_large": "This file is too large to show here. Look at it in a clone.",
       "diff_too_large": "Not shown: the changes before this file already fill the page. Look at it in a clone.",
       "files_left_out": "Showing the first {shown} of {count} changed files. Look at the others in a clone.",
+      "attributes_ignored": "The .gitattributes files are too large to be read here, so the line counts include files that are marked as binary.",
       "patches_left_out": "Some of the changes are too large to show here."
     },
     "empty": "No {state} pull requests.",
@@ -1162,7 +1164,12 @@
     "revision_history": "Revision History",
     "loading_revisions": "Loading…",
     "no_revisions_hint": "No revisions yet. Revisions are saved on every edit.",
-    "restore_version": "Restore this version"
+    "restore_version": "Restore this version",
+    "conflict": "Somebody changed this page while you were editing it. Nothing was saved, and your text is still below. Take over what you need from the new version, then save.",
+    "conflict_theirs": "The new version",
+    "save_over": "Save over the new version",
+    "untitled": "(no title)",
+    "unreachable": "This title is no longer allowed, and its address may not open"
   },
   "pipeline": {
     "status": {
@@ -1186,7 +1193,19 @@
     "run_ref_placeholder": "Branch, tag, or full ref",
     "play_manual": "▶ Run",
     "approve_environment": "Approve deployment",
-    "approval_recorded": "Approval recorded",
+    "job_waits": {
+      "stage": "Waits for the stage “{name}” to finish",
+      "jobs": "Waits for other jobs of its stage: {name}",
+      "approval": "Waits for an approval in its stage: {name}",
+      "pipeline": "Waits for pipeline #{name} to finish",
+      "turn": "Waits for its turn",
+      "sign_in": "Sign in to answer for it",
+      "no_write_access": "Only people with write access to the repository can run it",
+      "not_an_approver": "You are not among those who can approve this environment",
+      "already_approved": "You have approved it. It needs more approvals",
+      "held_code": "Nobody with write access has approved CI of this code yet. That is done on its pull request",
+      "no_environment": "Its environment was deleted or is no longer protected, so nobody can approve it"
+    },
     "condition": "Condition",
     "condition_skipped": "Skipped by condition",
     "waits_for": "Waits for pipeline #{id}, which holds the same concurrency group",
@@ -2348,6 +2367,7 @@
       "provider_description": "Your account signs in through {provider}. Sign in there again to continue; you will come back to this page.",
       "sign_in_again": "Sign in again with {provider}",
       "use_passkey": "Use a passkey instead",
+      "no_provider": "No sign-in service linked to your account is available now. Confirm with a passkey, or ask an administrator for help.",
       "password": "Password",
       "directory_password": "Directory password",
       "code": "Authenticator code",

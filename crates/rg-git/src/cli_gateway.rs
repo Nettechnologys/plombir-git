@@ -17,6 +17,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Seek, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -52,6 +53,17 @@ pub enum GitCliError {
 
     #[error("git command timed out after {timeout:?}: {command}")]
     Timeout { command: String, timeout: Duration },
+
+    /// A transfer with a remote stopped moving ([`GitTimeouts::transfer_idle`]).
+    #[error(
+        "the remote sent and took nothing for {idle:?}, and the transfer was stopped: {command}"
+    )]
+    WentQuiet { command: String, idle: Duration },
+
+    /// Whoever asked for a transfer waits for it no more: the import was
+    /// cancelled, or the server is stopping.
+    #[error("nobody waits for this transfer any more, and it was stopped: {command}")]
+    Abandoned { command: String },
 
     /// The command wrote past the disk budget its caller attached, and its
     /// process tree was killed. `bytes` is what the directory held when the
@@ -194,22 +206,46 @@ pub const DEFAULT_STDERR_LIMIT_BYTES: u64 = 1024 * 1024;
 /// for a command that fills a directory with content somebody else chose —
 /// the bytes it may write there. A `stdout_sink` takes the output instead.
 /// `input` is what the command reads; without it there is nothing to read.
+/// A `transfer` moves objects between here and a remote, and is given the time
+/// of one instead of the time of a command. For anything else `timeout` stands in
+/// for that of the gateway.
 struct Capture<'a> {
     input: Option<std::fs::File>,
+    timeout: Option<Duration>,
     stdout_limit_bytes: u64,
     stderr_limit_bytes: u64,
     disk_budget: Option<&'a rg_process::DiskBudget>,
     stdout_sink: Option<rg_process::StdoutSink>,
+    transfer: bool,
+    /// Somebody else's answer, not worth waiting for once nobody here does.
+    asks_a_remote: bool,
+    /// Set once nobody waits for the answer any more.
+    stop: Option<&'a AtomicBool>,
 }
 
 impl Capture<'_> {
     const DEFAULT: Capture<'static> = Capture {
         input: None,
+        timeout: None,
         stdout_limit_bytes: DEFAULT_STDOUT_LIMIT_BYTES,
         stderr_limit_bytes: DEFAULT_STDERR_LIMIT_BYTES,
         disk_budget: None,
         stdout_sink: None,
+        transfer: false,
+        asks_a_remote: false,
+        stop: None,
     };
+}
+
+/// What git is to read, as a file rather than a pipe: git may answer before it
+/// has read all of it, and then somebody would have to write and read at the same
+/// time.
+fn input_file(input: &[u8]) -> Result<std::fs::File> {
+    let mut file = tempfile::tempfile().context("failed to create the input of git")?;
+    file.write_all(input)
+        .and_then(|()| file.rewind())
+        .context("failed to write the input of git")?;
+    Ok(file)
 }
 
 // ── Output ──────────────────────────────────────────────────────
@@ -325,7 +361,17 @@ const DISARMED_ENV: &[(&str, &str)] = &[
 ///
 /// The objects go to a cruft pack, not to loose files: git before 2.41 would
 /// otherwise unpack every one of them on each pass.
-const RETENTION_SETTINGS: &[&str] = &["gc.pruneExpire=never", "gc.cruftPacks=true"];
+///
+/// Nor does any of those commands start that maintenance. It goes on behind the
+/// command with the files it was given, and with them the locks of an operation
+/// that is over; told not to (`gc.autoDetach=false`), it makes whoever asked for
+/// the command wait for a whole `gc`. The server collects by itself, after a push
+/// and once a day ([`crate::maintenance`]), and asks for `gc` by name.
+const RETENTION_SETTINGS: &[&str] = &[
+    "gc.pruneExpire=never",
+    "gc.cruftPacks=true",
+    "maintenance.auto=false",
+];
 
 /// Whether an inherited variable can steer git's configuration or redirect the
 /// operation.
@@ -469,16 +515,30 @@ fn disarm_host_configuration<C: GitChildEnvironment>(builder: &mut C, also_remov
 /// let out = git.run(&["clone", "--bare", url], Some(repo_path))?;
 /// out.ensure_success()?;
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GitCommandGateway {
-    /// Default timeout for synchronous commands.
-    timeout: Duration,
+    timeouts: GitTimeouts,
 }
 
-impl Default for GitCommandGateway {
+/// How long the synchronous commands may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitTimeouts {
+    /// Any command that is not a transfer.
+    pub command: Duration,
+    /// How long a transfer with a remote may go without moving anything. The
+    /// remote may think for a while before it sends the first object.
+    pub transfer_idle: Duration,
+    /// How long a transfer may take that keeps moving. Below the time after
+    /// which the lease of a mirror is taken for abandoned.
+    pub transfer_total: Duration,
+}
+
+impl Default for GitTimeouts {
     fn default() -> Self {
         Self {
-            timeout: Duration::from_secs(120),
+            command: Duration::from_secs(120),
+            transfer_idle: Duration::from_secs(5 * 60),
+            transfer_total: Duration::from_secs(5 * 60 * 60),
         }
     }
 }
@@ -492,7 +552,14 @@ impl GitCommandGateway {
 
     /// Create a new gateway with a custom timeout.
     pub fn with_timeout(timeout: Duration) -> Result<Self> {
-        Self { timeout }.verified()
+        Self::with_timeouts(GitTimeouts {
+            command: timeout,
+            ..GitTimeouts::default()
+        })
+    }
+
+    fn with_timeouts(timeouts: GitTimeouts) -> Result<Self> {
+        Self { timeouts }.verified()
     }
 
     /// Run `git --version` and refuse a git that is missing, broken or below
@@ -502,7 +569,7 @@ impl GitCommandGateway {
         output.ensure_success()?;
         let version = check_git_version(&output.stdout_str())?;
         tracing::debug!(
-            timeout = ?self.timeout,
+            timeout = ?self.timeouts.command,
             git_version = %format_version(version),
             "GitCommandGateway initialized"
         );
@@ -564,17 +631,49 @@ impl GitCommandGateway {
         repo_path: Option<&Path>,
         stdout_sink: rg_process::StdoutSink,
     ) -> Result<Option<GitOutput>> {
-        let answer = self.run_inner(
+        self.run_into_sink(
             args,
             repo_path,
             None,
-            &[],
             Capture {
                 stdout_sink: Some(stdout_sink),
                 ..Capture::DEFAULT
             },
-        );
-        match answer {
+        )
+    }
+
+    /// [`Self::run_into`] with an environment, for a command that reads `input`
+    /// and has `timeout` for all of it.
+    pub(crate) fn run_with_input_into(
+        &self,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        env: &[(&str, &str)],
+        input: &[u8],
+        timeout: Option<Duration>,
+        stdout_sink: rg_process::StdoutSink,
+    ) -> Result<Option<GitOutput>> {
+        self.run_into_sink(
+            args,
+            repo_path,
+            Some(env),
+            Capture {
+                input: Some(input_file(input)?),
+                timeout,
+                stdout_sink: Some(stdout_sink),
+                ..Capture::DEFAULT
+            },
+        )
+    }
+
+    fn run_into_sink(
+        &self,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        env: Option<&[(&str, &str)]>,
+        capture: Capture<'_>,
+    ) -> Result<Option<GitOutput>> {
+        match self.run_inner(args, repo_path, env, &[], capture) {
             Ok(output) => Ok(Some(output)),
             Err(error)
                 if matches!(
@@ -612,19 +711,37 @@ impl GitCommandGateway {
         env: &[(&str, &str)],
         input: &[u8],
     ) -> Result<GitOutput> {
-        // A file rather than a pipe: git may answer before it has read all of
-        // it, and then somebody would have to write and read at the same time.
-        let mut file = tempfile::tempfile().context("failed to create the input of git")?;
-        file.write_all(input)
-            .and_then(|()| file.rewind())
-            .context("failed to write the input of git")?;
+        self.run_bounded_with_input(
+            args,
+            repo_path,
+            env,
+            input,
+            DEFAULT_STDOUT_LIMIT_BYTES,
+            None,
+        )
+    }
+
+    /// [`Self::run_with_input`] with an explicit stdout ceiling, as in
+    /// [`Self::run_bounded`]. Git is stopped, and the answer is an error, once
+    /// `stop` is set.
+    pub(crate) fn run_bounded_with_input(
+        &self,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        env: &[(&str, &str)],
+        input: &[u8],
+        stdout_limit_bytes: u64,
+        stop: Option<&AtomicBool>,
+    ) -> Result<GitOutput> {
         self.run_inner(
             args,
             repo_path,
             Some(env),
             &[],
             Capture {
-                input: Some(file),
+                input: Some(input_file(input)?),
+                stdout_limit_bytes,
+                stop,
                 ..Capture::DEFAULT
             },
         )
@@ -655,7 +772,10 @@ impl GitCommandGateway {
             repo_path,
             Some(env),
             inherited_env_to_remove,
-            Capture::DEFAULT,
+            Capture {
+                asks_a_remote: true,
+                ..Capture::DEFAULT
+            },
         )
     }
 
@@ -683,6 +803,41 @@ impl GitCommandGateway {
             inherited_env_to_remove,
             Capture {
                 disk_budget: Some(disk_budget),
+                asks_a_remote: true,
+                ..Capture::DEFAULT
+            },
+        )
+    }
+
+    /// A `git fetch` from another repository of this server, which can be as big
+    /// as one from a remote and gets the same time. It needs `--progress` as well.
+    pub fn run_local_transfer(&self, args: &[&str], repo_path: &Path) -> Result<GitOutput> {
+        self.run_transfer_with_env_removed(args, Some(repo_path), &[], &[], None)
+    }
+
+    /// [`Self::run_with_env_removed`] for a command that moves objects between
+    /// here and a remote: it may take as long as it keeps moving. The command has
+    /// to be given `--progress`, which is how that is known.
+    pub(crate) fn run_transfer_with_env_removed(
+        &self,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        env: &[(&str, &str)],
+        inherited_env_to_remove: &[OsString],
+        disk_budget: Option<&rg_process::DiskBudget>,
+    ) -> Result<GitOutput> {
+        anyhow::ensure!(
+            args.contains(&"--progress"),
+            "a transfer that does not say how it gets on would be stopped as a silent one: {args:?}"
+        );
+        self.run_inner(
+            args,
+            repo_path,
+            Some(env),
+            inherited_env_to_remove,
+            Capture {
+                disk_budget,
+                transfer: true,
                 ..Capture::DEFAULT
             },
         )
@@ -724,14 +879,27 @@ impl GitCommandGateway {
         // ceiling and reports the refusal by variant, not by exit code. The
         // disk budget, when the caller attached one, is the same bound in
         // bytes written to disk.
+        let patience = if capture.transfer {
+            rg_process::Patience {
+                total: self.timeouts.transfer_total,
+                idle: Some(self.timeouts.transfer_idle),
+                abandonable: true,
+            }
+        } else {
+            rg_process::Patience {
+                abandonable: capture.asks_a_remote,
+                ..capture.timeout.unwrap_or(self.timeouts.command).into()
+            }
+        };
         let output = match rg_process::output_in_process_tree_with_input(
             &mut builder,
             capture.input.map_or_else(Stdio::null, Stdio::from),
-            self.timeout,
+            patience,
             capture.stdout_limit_bytes,
             capture.stderr_limit_bytes,
             capture.disk_budget,
             capture.stdout_sink,
+            capture.stop,
         )
         .map_err(|error| match error {
             rg_process::ProcessOutputError::Spawn(error)
@@ -746,7 +914,20 @@ impl GitCommandGateway {
             rg_process::TimedOutput::TimedOut => {
                 return Err(GitCliError::Timeout {
                     command: command_str,
-                    timeout: self.timeout,
+                    timeout: patience.total,
+                }
+                .into());
+            }
+            rg_process::TimedOutput::Abandoned => {
+                return Err(GitCliError::Abandoned {
+                    command: command_str,
+                }
+                .into());
+            }
+            rg_process::TimedOutput::WentQuiet { idle } => {
+                return Err(GitCliError::WentQuiet {
+                    command: command_str,
+                    idle,
                 }
                 .into());
             }
@@ -843,7 +1024,8 @@ impl GitCommandGateway {
 
     /// Spawn a streamed git command with request-scoped environment values.
     /// The overrides are applied after host configuration is disarmed, just as
-    /// in `run_with_env`.
+    /// in `run_with_env`, and the child holds the locks of the work it is a part
+    /// of as one of that does ([`rg_process::with_file_held_by_children`]).
     pub async fn spawn_async_with_env(
         &self,
         args: &[&str],
@@ -869,6 +1051,7 @@ impl GitCommandGateway {
         for (key, value) in env {
             builder.env(key, value);
         }
+        rg_process::keep_held_files_open(builder.as_std_mut());
 
         let child = builder
             .spawn()
@@ -905,14 +1088,14 @@ pub fn global_gateway() -> &'static Result<GitCommandGateway> {
     GLOBAL_GATEWAY.get_or_init(GitCommandGateway::new)
 }
 
-/// Seed the global gateway with a configured command timeout.
+/// Seed the global gateway with configured timeouts.
 ///
 /// Must be called **before** the first `global_gateway()` access to take
 /// effect (e.g. at server startup). If the global gateway was already
-/// initialized, this is a no-op and the previously configured timeout stays.
+/// initialized, this is a no-op and the previously configured timeouts stay.
 /// Returns an error only if `git` itself is unavailable.
-pub fn init_global_gateway(timeout: Duration) -> Result<()> {
-    GLOBAL_GATEWAY.get_or_init(|| GitCommandGateway::with_timeout(timeout));
+pub fn init_global_gateway(timeouts: GitTimeouts) -> Result<()> {
+    GLOBAL_GATEWAY.get_or_init(|| GitCommandGateway::with_timeouts(timeouts));
     match global_gateway() {
         Ok(_) => Ok(()),
         Err(e) => bail!("failed to initialize git gateway: {e}"),
@@ -1079,6 +1262,8 @@ mod tests {
                 "gc.pruneExpire=never",
                 "-c",
                 "gc.cruftPacks=true",
+                "-c",
+                "maintenance.auto=false",
                 "-C",
                 "/tmp",
                 "clone",

@@ -726,6 +726,37 @@ pub(crate) mod fork_auto_merge_approval_tests {
         );
     }
 
+    /// Nobody is left to merge as: the request is over, and not put back for
+    /// every later push to try and fail again (card_82e3cceb8c8e).
+    #[tokio::test]
+    async fn the_auto_merge_of_a_disabled_account_is_called_off() {
+        let f = fixture("autodisabled").await;
+        enable_auto_merge(&f).await;
+        let before = rev_parse(&bare_path(&f), "refs/heads/main");
+        rg_db::ops::user_ops::update_by_id(&f.db, f.owner.id, None, None, None, Some(false))
+            .await
+            .unwrap();
+        let outcome = try_auto_merge(&f).await;
+        let after = pr(&f).await;
+        assert!(
+            !after.auto_merge_enabled && after.auto_merge_enabled_by_id.is_none(),
+            "the auto-merge of a disabled account stays armed"
+        );
+        assert_eq!(rev_parse(&bare_path(&f), "refs/heads/main"), before);
+        let outcome = outcome.expect("it is over, which is an answer and not a failure");
+        assert_eq!(outcome.status, "disabled");
+        assert!(outcome.reason.unwrap().contains("active account"));
+        let events = rg_db::ops::pr_event_ops::list_by_pr(&f.db, after.id)
+            .await
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.event_type == "auto_merge_disabled"),
+            "the page of the pull request does not say so: {events:?}"
+        );
+    }
+
     #[tokio::test]
     async fn enabling_auto_merge_does_not_approve_a_fork_head() {
         let f = fixture("autoforkfirst").await;

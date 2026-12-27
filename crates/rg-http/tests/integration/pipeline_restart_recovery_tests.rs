@@ -8,7 +8,7 @@
 //! the pipeline `running` and its job `pending` for good. The UI said
 //! "building", forever, with no success, no failure and no deadline.
 //!
-//! Imports already had this recovery (`recover_stuck_imports`, on the same
+//! Imports already had this recovery (`recover_abandoned_imports`, on the same
 //! startup path); pipelines had none. These tests hold both halves: the
 //! leftovers are picked up, and the runs this process is *itself* executing are
 //! not — a second runner on a live pipeline runs somebody's deploy twice.

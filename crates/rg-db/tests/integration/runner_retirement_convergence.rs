@@ -128,7 +128,7 @@ async fn unreachable_runner_holding_a_job(db: &DatabaseConnection, label: &str) 
     // A runner is registered `offline` and only goes `online` when it polls, so
     // the fixture has to put it in the state the watchdog actually finds: an
     // online runner whose heartbeat has stopped.
-    rg_db::ops::runner_ops::update_status(db, runner.id, "online")
+    rg_db::ops::runner_ops::mark_polling_runner_online(db, runner.id)
         .await
         .expect("bring the fixture runner online");
     db.execute(Statement::from_sql_and_values(

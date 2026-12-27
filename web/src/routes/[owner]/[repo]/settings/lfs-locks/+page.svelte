@@ -5,6 +5,7 @@
   import { createT, formatDateTime } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -102,8 +103,8 @@
     <p>{t('settings.lfs_locks.desc')}</p>
   </header>
 
-  {#if error}<div class="message error" role="alert">{error}</div>{/if}
-  {#if success}<div class="message success">{success}</div>{/if}
+  {#if error}<ErrorBanner message={error} />{/if}
+  {#if success}<div class="success-banner" role="status">{success}</div>{/if}
 
   {#if loading}
     <p>{t('common.loading')}</p>
@@ -153,12 +154,10 @@
   header { margin-bottom: 28px; }
   h1 { margin-bottom: 6px; }
   header p { color: var(--text-secondary); }
-  .message, .empty-state { margin-bottom: 18px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); }
-  .error { color: var(--red); }
-  .success { color: var(--green); }
+  .empty-state { margin-bottom: 18px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); }
   .lock-table { width: 100%; border-collapse: collapse; }
   .lock-table th, .lock-table td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; }
-  .lock-table code { font-family: var(--font-mono, monospace); overflow-wrap: anywhere; }
+  .lock-table code { font-family: var(--font-mono); overflow-wrap: anywhere; }
   .actions { text-align: right; }
   .more { margin-top: 12px; }
 </style>

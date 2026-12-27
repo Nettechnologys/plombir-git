@@ -26,6 +26,11 @@ pub const DEFAULT_INTERVAL_MINUTES: u64 = 60;
 /// Rows exported per pass, without a configured `[audit].batch_size`.
 pub const DEFAULT_BATCH_SIZE: u64 = 1_000;
 
+/// The largest `[audit].batch_size` accepted. A batch is deleted by id once its
+/// file is written, in the same kind of statement the retention sweep uses, so
+/// the ceiling is the same one.
+pub const MAX_BATCH_SIZE: u64 = crate::retention::MAX_BATCH_SIZE;
+
 #[derive(Clone, Debug)]
 pub struct AuditArchiveConfig {
     pub archive_dir: PathBuf,
@@ -53,7 +58,13 @@ impl AuditArchiveConfig {
             self.interval_minutes > 0,
             "interval_minutes must be positive"
         );
-        anyhow::ensure!(self.batch_size > 0, "batch_size must be positive");
+        // A batch that cannot be deleted stays in the database after its file is
+        // written, and every later pass would write it to one more file.
+        anyhow::ensure!(
+            (1..=MAX_BATCH_SIZE).contains(&self.batch_size),
+            "[audit].batch_size must be between 1 and {MAX_BATCH_SIZE} (got {})",
+            self.batch_size
+        );
         Ok(())
     }
 }
@@ -415,6 +426,39 @@ mod tests {
             rendered.contains(&archive_dir.display().to_string()),
             "{rendered}"
         );
+    }
+
+    /// The ids of a batch are bound into one `DELETE`, so a batch larger than a
+    /// database takes parameters for is refused at the start, before anything
+    /// is written to the archive, and the message names the setting.
+    #[tokio::test]
+    async fn a_batch_no_database_could_delete_is_refused_at_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("test.db").display());
+        let db = connect_test_db(&db_url).await;
+        let archive_dir = dir.path().join("audit-archive");
+        let with_batch = |batch_size| AuditArchiveConfig {
+            batch_size,
+            ..AuditArchiveConfig::with_archive_dir(archive_dir.clone())
+        };
+
+        for refused in [0, 10_001, u64::MAX] {
+            let error = super::spawn_archiver_with_shutdown(
+                db.clone(),
+                db.clone(),
+                with_batch(refused),
+                None,
+            )
+            .expect_err("a batch out of range was accepted")
+            .to_string();
+            assert!(
+                error.contains("[audit].batch_size must be between 1 and 10000"),
+                "{error}"
+            );
+            assert!(error.contains(&refused.to_string()), "{error}");
+        }
+        assert!(!archive_dir.exists(), "a refused start left a directory");
+        with_batch(10_000).validate().unwrap();
     }
 
     /// The archive directory can lose write access while the server is up (a

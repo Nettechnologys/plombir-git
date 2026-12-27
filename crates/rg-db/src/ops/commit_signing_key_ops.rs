@@ -51,6 +51,14 @@ pub async fn create(
     db: &DatabaseConnection,
     model: commit_signing_key::ActiveModel,
 ) -> Result<commit_signing_key::Model> {
+    crate::contention::retry_transaction("add a signing key", || create_once(db, model.clone()))
+        .await
+}
+
+async fn create_once(
+    db: &DatabaseConnection,
+    model: commit_signing_key::ActiveModel,
+) -> Result<commit_signing_key::Model> {
     let txn = db.begin().await?;
     let key = model
         .insert(&txn)

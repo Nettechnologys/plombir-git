@@ -206,11 +206,15 @@ pub mod m20261226_000014_lookup_indexes;
 pub mod m20261226_000015_queue_of_a_repository;
 pub mod m20261226_000016_runner_job_stops;
 pub mod m20261226_000017_workflow_names_keep_their_case_mysql;
+pub mod m20261226_000018_names_unique_by_their_bytes_mysql;
+pub mod m20261226_000020_untouched_sso_providers;
+pub mod m20261226_000021_milestones_that_are_gone;
 #[cfg(test)]
 mod occupied_names_tests;
 mod resumable;
 mod sqlite_atomic;
 
+pub(crate) use m20261226_000003_identifiers_keep_their_case_mysql::case_sensitive_collation;
 use sea_orm::DatabaseConnection;
 use sea_orm_migration::prelude::*;
 
@@ -537,6 +541,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20261226_000015_queue_of_a_repository::Migration),
             Box::new(m20261226_000016_runner_job_stops::Migration),
             Box::new(m20261226_000017_workflow_names_keep_their_case_mysql::Migration),
+            Box::new(m20261226_000018_names_unique_by_their_bytes_mysql::Migration),
+            Box::new(m20261226_000020_untouched_sso_providers::Migration),
+            Box::new(m20261226_000021_milestones_that_are_gone::Migration),
         ]
     }
 }

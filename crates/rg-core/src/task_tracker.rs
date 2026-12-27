@@ -65,6 +65,27 @@ pub fn ci_tracker() -> &'static TaskTracker {
     CI_TRACKER.get_or_init(TaskTracker::new)
 }
 
+tokio::task_local! {
+    static CLIENT: TaskTracker;
+}
+
+/// Run `request`, which is dropped wherever it stands when its client goes away.
+/// What must be done all the same is a task of its own on `tracker`.
+///
+/// A task that is spawned from here is outside again, as it outlives the client.
+pub async fn while_the_client_stays<F: std::future::Future>(
+    tracker: TaskTracker,
+    request: F,
+) -> F::Output {
+    CLIENT.scope(tracker, request).await
+}
+
+/// The tracker for what must be done to its end, if the caller itself may be
+/// dropped with its client ([`while_the_client_stays`]).
+pub fn may_be_dropped() -> Option<TaskTracker> {
+    CLIENT.try_with(Clone::clone).ok()
+}
+
 /// Await a shutdown signal if present, otherwise never resolve.
 ///
 /// Lets a `tokio::select!` arm be conditionally armed on an `Option<Receiver>`,

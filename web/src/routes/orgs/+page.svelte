@@ -1,6 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
   import { orgs, type OrganizationVisibility } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
   import { onMount } from 'svelte';
@@ -112,7 +113,7 @@
   </div>
 
   {#if error}
-    <div class="error" role="alert">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if showCreate}
@@ -250,17 +251,10 @@
   select {
     background: var(--bg-primary);
     color: var(--text-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     padding: 0.5rem 0.75rem;
     font-size: 0.95rem;
-  }
-
-  input:focus,
-  textarea:focus,
-  select:focus {
-    outline: none;
-    border-color: var(--accent);
   }
 
   .form-actions {
@@ -279,8 +273,8 @@
   }
 
   .btn-primary {
-    background: var(--accent);
-    color: white;
+    background: var(--fill-accent);
+    color: var(--on-fill);
   }
 
   .btn-secondary {
@@ -295,14 +289,6 @@
     cursor: not-allowed;
   }
 
-  .error {
-    color: #f85149;
-    background: rgba(248, 81, 73, 0.1);
-    border: 1px solid rgba(248, 81, 73, 0.35);
-    padding: 0.65rem 0.85rem;
-    border-radius: 6px;
-    margin-bottom: 1rem;
-  }
 
   .section-header {
     margin-bottom: 1rem;
@@ -361,8 +347,8 @@
     width: 42px;
     height: 42px;
     border-radius: 50%;
-    background: var(--accent);
-    color: white;
+    background: var(--fill-accent);
+    color: var(--on-fill);
     display: flex;
     align-items: center;
     justify-content: center;

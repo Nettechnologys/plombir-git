@@ -25,9 +25,10 @@ use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::DatabaseBackend;
 
 use super::m20261226_000003_identifiers_keep_their_case_mysql::case_sensitive_collation;
-use super::resumable::{add_column_if_absent, create_index_if_absent, has_this_column, taken};
+use super::resumable::{
+    add_column_if_absent, create_index_if_absent, create_table_if_absent, has_this_column,
+};
 
-const TABLE: &str = "imported_objects";
 const SOURCE_INDEX: &str = "uq_imported_objects_source";
 
 #[derive(DeriveMigrationName)]
@@ -102,24 +103,10 @@ impl MigrationTrait for Migration {
                     .on_delete(ForeignKeyAction::Cascade),
             )
             .to_owned();
-        for column in &columns {
-            table.col(column.to_owned());
+        for column in columns {
+            table.col(column);
         }
-        if !manager.has_table(TABLE).await? {
-            manager.create_table(table).await?;
-        }
-        // The table is this one only if it has these columns.
-        for column in &columns {
-            let name = column.get_column_name();
-            let follows = (name == "repo_id").then_some("repositories");
-            if !has_this_column(manager, TABLE, column, follows).await? {
-                return Err(taken(
-                    &format!("table `{TABLE}`"),
-                    &format!("a table without `{name}`"),
-                    &format!("a table with `{name}`"),
-                ));
-            }
-        }
+        create_table_if_absent(manager, &table).await?;
         create_index_if_absent(
             manager,
             ImportedObjects::Table,

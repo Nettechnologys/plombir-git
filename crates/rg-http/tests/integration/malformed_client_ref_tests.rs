@@ -425,3 +425,42 @@ async fn malformed_pull_request_branches_are_refused_before_the_row_is_written()
         "no refused pull request may have reached the database: {body}"
     );
 }
+
+/// Git allows a tag to begin with a dash. Wherever one is named it stays a
+/// name, and no git command reads it as an option.
+#[tokio::test]
+async fn a_tag_that_begins_with_a_dash_is_only_a_name() {
+    let (base, repo_root) = spawn_test_app_with_repo_root().await;
+    let (token, _) = register_full(&base, "dashtag", "dashtag@example.com").await;
+    create_repo(&base, &token, "repo").await;
+    let client = reqwest::Client::new();
+    commit_a_file(&client, &base, &token, "dashtag", "repo").await;
+    let bare = repo_root.join("dashtag/repo.git");
+    let git = |args: &[&str]| {
+        let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        gateway.run(args, Some(&bare)).unwrap()
+    };
+    let tag = "--list";
+    let refname = format!("refs/tags/{tag}");
+    assert!(git(&["update-ref", &refname, "HEAD"]).success());
+    let api = format!("{base}/api/v1/repos/dashtag/repo");
+    let get = |path: &str| client.get(format!("{api}{path}")).bearer_auth(&token);
+
+    let tags: serde_json::Value = get("/tags").send().await.unwrap().json().await.unwrap();
+    assert!(tags.to_string().contains(tag), "{tags}");
+    let tree = get("/tree").query(&[("ref", &refname)]).send().await;
+    assert_eq!(tree.unwrap().status(), 200);
+    let full = get("/archive/refs%2Ftags%2F--list.tar.gz").send().await;
+    assert_eq!(full.unwrap().status(), 200);
+    let short = get("/archive/--list.tar.gz").send().await;
+    assert_eq!(short.unwrap().status(), 400);
+
+    let deleted = client
+        .delete(format!("{api}/tags/{tag}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert!(deleted.status().is_success(), "{}", deleted.status());
+    assert!(!git(&["rev-parse", "--verify", "--quiet", &refname]).success());
+}

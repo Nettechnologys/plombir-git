@@ -585,33 +585,54 @@ async fn an_exact_name_is_found_through_the_same_index_on_a_server_database() {
 
     // For any other database `exact::eq` is the comparison of the column alone.
     let plain = DatabaseBackend::Sqlite;
-    // MySQL finds the pull requests of a branch by no index at all, and did so
-    // before: card_58b3937f1af0. Here only the plan staying the same is asked.
-    for (what, indexed, exact, before) in [
+    let news = || {
+        use sea_orm::{EntityTrait, QueryFilter};
+        crate::entities::pull_request::Entity::find()
+            .filter(pull_request_ops::head_or_base_repository_condition(repo))
+            .build(backend)
+    };
+    for (what, exact, before) in [
         (
             "the release of a tag",
-            true,
             release_ops::by_tag_query(backend, repo, tag).build(backend),
             release_ops::by_tag_query(plain, repo, tag).build(backend),
         ),
         (
             "the open pull requests of a branch",
-            false,
             pull_request_ops::open_with_head_query(backend, repo, branch).build(backend),
             pull_request_ops::open_with_head_query(plain, repo, branch).build(backend),
         ),
         (
+            "the pull requests a commit of a repository is news for",
+            news(),
+            news(),
+        ),
+        (
             "the active pipelines of a ref",
-            true,
             pipeline_ops::active_on_ref_query(backend, repo, ref_name).build(backend),
             pipeline_ops::active_on_ref_query(plain, repo, ref_name).build(backend),
         ),
     ] {
         let exact = server_plan(&db, what, exact).await;
         let before = server_plan(&db, &format!("{what}, before"), before).await;
-        assert_eq!(exact, before, "{what}: another way to the rows");
-        if indexed && backend == DatabaseBackend::MySql {
-            assert_ne!(exact[1], "NULL", "{what}: no index is used");
+        if backend == DatabaseBackend::MySql {
+            // The index over the bytes of a name serves only the comparison of
+            // them, so the plan may be better than before, and never worse.
+            let used = |plan: &[String]| plan[2].parse::<u32>().unwrap_or(0);
+            assert!(
+                used(&exact) >= used(&before),
+                "{what}: less of an index is used: {exact:?}, before: {before:?}"
+            );
+        } else {
+            assert_eq!(exact, before, "{what}: another way to the rows");
+        }
+        if backend == DatabaseBackend::MySql {
+            // `ref_or_null` names an index and reads every row that has no value
+            // in it, here nearly all pull requests of the server.
+            assert!(
+                exact[1] != "NULL" && exact[0] != "ref_or_null",
+                "{what}: the whole table is read: {exact:?}"
+            );
         }
     }
 }

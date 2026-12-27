@@ -3,6 +3,7 @@
   import { register, getAuthError, getAuthLoading } from '#lib/stores/auth.svelte';
   import { createT } from '#lib/i18n';
   import { getRegistrationOpen, getSetupRequired } from '#lib/stores/instance.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '#lib/passwordPolicy';
 
   const t = createT();
@@ -61,7 +62,7 @@
     </div>
 
     {#if localError}
-      <div class="error-banner">{localError}</div>
+      <ErrorBanner message={localError} />
     {/if}
 
     {#if getRegistrationOpen() === false}
@@ -148,7 +149,6 @@
     color: var(--text-primary);
   }
 
-
   .login-card {
     width: 340px;
     background: var(--bg-secondary);
@@ -190,15 +190,15 @@
 
   .btn-primary {
     padding: 8px 16px;
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
     border: none;
     border-radius: var(--radius);
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
   }
-  .btn-primary:hover { background: var(--green); }
+  .btn-primary:hover { background: var(--fill-green-hover); }
   .btn-primary:disabled { opacity: 0.6; }
 .footer {
     text-align: center;

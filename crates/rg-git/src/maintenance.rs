@@ -323,6 +323,65 @@ mod tests {
         assert_eq!(loose, 0, "kept objects must be packed, not left loose");
     }
 
+    /// A pass takes no lock: it replaces the packs under whoever is reading, and
+    /// a reader that finds one gone looks for its objects in the new one. Both
+    /// readers here have read from the old pack, and then need an object they
+    /// have not touched yet.
+    #[tokio::test]
+    async fn who_began_to_read_before_a_pass_reads_on_after_it() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, unreachable) = repository_with_an_old_unreachable_commit(temp.path());
+        let git = crate::cli_gateway::global_gateway().as_ref().unwrap();
+        run_full(&bare).unwrap();
+        let packs = || -> std::collections::BTreeSet<PathBuf> {
+            let entries = std::fs::read_dir(bare.join("objects/pack")).unwrap();
+            let paths = entries.map(|entry| entry.unwrap().path());
+            paths
+                .filter(|path| path.extension().is_some_and(|kind| kind == "pack"))
+                .collect()
+        };
+        let before = packs();
+
+        let main = git.run(&["rev-parse", "refs/heads/main"], Some(&bare));
+        let main = main.unwrap().stdout_str().trim().to_string();
+        let id = |hex: &str| gix::ObjectId::from_hex(hex.as_bytes()).unwrap();
+        let repo = crate::repository::open(&bare).unwrap();
+        repo.find_object(id(&main)).unwrap();
+        let mut reader = git
+            .spawn_async(&["cat-file", "--batch"], Some(&bare))
+            .await
+            .unwrap();
+        let mut ask = reader.stdin.take().unwrap();
+        let mut answers = tokio::io::BufReader::new(reader.stdout.take().unwrap());
+        let mut read = async |object: &str| {
+            ask.write_all(format!("{object}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut head = String::new();
+            answers.read_line(&mut head).await.unwrap();
+            let size = head.trim().rsplit(' ').next().unwrap().parse::<usize>();
+            let size = size.unwrap_or_else(|_| panic!("{head}"));
+            answers.read_exact(&mut vec![0; size + 1]).await.unwrap();
+        };
+        read(&main).await;
+
+        // On a ref, the other commit moves to the pack of `main`: neither of the
+        // packs the readers know is there any more.
+        git.run_or_bail(
+            &["update-ref", "refs/heads/back", &unreachable],
+            Some(&bare),
+        )
+        .unwrap();
+        run_full(&bare).unwrap();
+        assert!(packs().is_disjoint(&before));
+
+        repo.find_object(id(&unreachable)).unwrap();
+        read(&unreachable).await;
+        reader.kill().await.unwrap();
+    }
+
     /// `git fetch`, `commit` and `rebase` collect on their own when a
     /// repository passes git's thresholds, so the expiry has to hold for a
     /// command that says nothing about it — and against the repository's own
@@ -341,6 +400,60 @@ mod tests {
             .unwrap();
 
         assert!(holds(&bare, &pull_head), "git gc deleted a pull head");
+    }
+
+    /// `git fetch`, `merge`, `rebase` and `commit` end in maintenance of their own.
+    /// Left to run behind them, it keeps the locks of the operation that started
+    /// the command; waited for, it makes a request wait for a whole `gc`. The
+    /// server collects by itself, after a push and once a day.
+    #[test]
+    fn a_git_command_starts_no_maintenance_of_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, unreachable) = repository_with_an_old_unreachable_commit(temp.path());
+        let git = crate::cli_gateway::global_gateway().as_ref().unwrap();
+        let packs = || {
+            let entries = std::fs::read_dir(bare.join("objects/pack")).unwrap();
+            entries
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().ends_with(".pack")
+                })
+                .count()
+        };
+        git.run_or_bail(
+            &["update-ref", "refs/heads/kept", &unreachable],
+            Some(&bare),
+        )
+        .unwrap();
+        // Two packs, one more than the repository says it wants, and maintenance
+        // that would be over by the time the command is.
+        let tree = "refs/heads/main^{tree}";
+        for branch in ["one", "two"] {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+            let args = [&who[..], &["commit-tree", tree, "-m", branch]].concat();
+            let commit = git.run(&args, Some(&bare)).unwrap();
+            commit.ensure_success().unwrap();
+            let name = format!("refs/heads/{branch}");
+            for args in [
+                &["update-ref", &name, commit.stdout_str().trim()][..],
+                &["repack", "-d", "-q"],
+            ] {
+                git.run_or_bail(args, Some(&bare)).unwrap();
+            }
+        }
+        for (key, value) in [("gc.autoPackLimit", "1"), ("gc.autoDetach", "false")] {
+            git.run_or_bail(&["config", key, value], Some(&bare))
+                .unwrap();
+        }
+        assert_eq!(packs(), 2);
+
+        git.run_or_bail(&["fetch", "-q", ".", "refs/heads/main"], Some(&bare))
+            .unwrap();
+        assert_eq!(packs(), 2, "a fetch collected the repository");
+
+        git.run_or_bail(&["gc", "--auto", "-q"], Some(&bare))
+            .unwrap();
+        assert_eq!(packs(), 1, "the maintenance of the server does nothing");
     }
 
     #[test]

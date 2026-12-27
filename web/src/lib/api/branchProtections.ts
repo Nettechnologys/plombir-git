@@ -17,6 +17,8 @@ export interface BranchProtectionRule {
   allowed_push_user_ids: string | null;
   /** The same allow-list with each person named — what a screen renders. */
   allowed_push_users: AllowedUser[];
+  /** Approvals or checks are asked for and a direct push needs neither. */
+  direct_push_bypasses?: boolean;
   created_at: string;
   updated_at: string;
 }

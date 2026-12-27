@@ -439,9 +439,234 @@ fn fake_lfs_response(
     None
 }
 
+struct HttpRequest {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn header(&self, name: &str) -> Option<String> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    }
+}
+
+/// One whole request of git's, or nothing when the connection ended first.
+fn read_http_request(reader: &mut impl BufRead) -> Option<HttpRequest> {
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return None;
+    }
+    let mut parts = request_line.split_whitespace();
+    let mut request = HttpRequest {
+        method: parts.next().unwrap_or_default().to_string(),
+        target: parts.next().unwrap_or_default().to_string(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let header = (name.trim().to_ascii_lowercase(), value.trim().to_string());
+            request.headers.push(header);
+        }
+    }
+
+    let length = request.header("content-length");
+    if let Some(length) = length.and_then(|value| value.parse::<usize>().ok()) {
+        request.body.resize(length, 0);
+        reader.read_exact(&mut request.body).ok()?;
+    } else if request
+        .header("transfer-encoding")
+        .is_some_and(|value| value.contains("chunked"))
+    {
+        loop {
+            let mut size = String::new();
+            if reader.read_line(&mut size).unwrap_or(0) == 0 {
+                break;
+            }
+            let size = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+            let mut chunk = vec![0; size + 2];
+            if reader.read_exact(&mut chunk).is_err() || size == 0 {
+                break;
+            }
+            request.body.extend_from_slice(&chunk[..size]);
+        }
+    }
+    Some(request)
+}
+
+/// What git is given in the tests of transfers: a transfer from
+/// [`spawn_unhurried_git_remote`] takes longer than a command may, and never
+/// pauses for as long as it may be silent. nextest gives every test a process of
+/// its own, and with it these limits.
+pub(crate) fn hurry_git() {
+    rg_git::cli_gateway::init_global_gateway(rg_git::cli_gateway::GitTimeouts {
+        command: Duration::from_secs(3),
+        transfer_idle: Duration::from_secs(3),
+        ..Default::default()
+    })
+    .expect("git gateway");
+}
+
+/// Files that do not compress, enough for [`spawn_unhurried_git_remote`] to be
+/// some seconds about them.
+pub(crate) fn write_a_lot(directory: &std::path::Path) {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    for file in 0..128 {
+        let noise: Vec<u8> = (0..256)
+            .flat_map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()
+            })
+            .collect();
+        std::fs::write(directory.join(format!("noise-{file}")), noise).expect("write noise");
+    }
+}
+
+/// A git remote for `repository` that sends 8 KiB at a time, some of them a
+/// second. After `silent_after` bytes of an answer it sends nothing more, and
+/// keeps the connection. As an LFS server it takes a request and never answers.
+pub(crate) fn spawn_unhurried_git_remote(
+    repository: &std::path::Path,
+    silent_after: Option<usize>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let repository = repository.to_str().expect("UTF-8 path").to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let repository = repository.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("remote runtime")
+                    .block_on(answer_without_hurry(stream, &repository, silent_after))
+                    .ok()
+            });
+        }
+    });
+    let url = format!("http://{address}/upstream.git");
+    UNHURRIED.lock().expect("remotes").push(url.clone());
+    url
+}
+
+static UNHURRIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether `url` is of [`spawn_unhurried_git_remote`], or of its LFS server. A
+/// mirror may use it, which is the only way to a whole pass here: every address
+/// of this machine is refused.
+pub(crate) fn is_unhurried_git_remote(url: &str) -> bool {
+    UNHURRIED.lock().expect("remotes").iter().any(|remote| {
+        url.strip_prefix(remote.as_str())
+            .is_some_and(|path| path.is_empty() || path.starts_with('/'))
+    })
+}
+
+static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a [`spawn_unhurried_git_remote`] of this test was asked for something
+/// with `what` in its path.
+pub(crate) fn a_remote_was_asked_for(what: &str) -> bool {
+    let asked = ASKED.lock().expect("requests");
+    asked.iter().any(|target| target.contains(what))
+}
+
+/// What the shutdown of a server waits for before it closes the database.
+pub(crate) async fn background_work_is_over() -> bool {
+    let tracker = crate::task_tracker::delivery_tracker();
+    tracker.close();
+    tokio::time::timeout(Duration::from_secs(20), tracker.wait())
+        .await
+        .is_ok()
+}
+
+async fn answer_without_hurry(
+    mut stream: std::net::TcpStream,
+    repository: &str,
+    silent_after: Option<usize>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let Some(request) = read_http_request(&mut reader) else {
+        return Ok(());
+    };
+    ASKED.lock().expect("requests").push(request.target.clone());
+    if request.target.contains("/info/lfs/") {
+        tokio::time::sleep(Duration::from_secs(300)).await;
+    }
+    let service = if request.target.contains("git-receive-pack") {
+        "receive-pack"
+    } else {
+        "upload-pack"
+    };
+    let advertises = request.method == "GET";
+    let mut args = vec![service, "--stateless-rpc"];
+    let what = if advertises {
+        args.push("--advertise-refs");
+        "advertisement"
+    } else {
+        "result"
+    };
+    args.push(repository);
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-{service}-{what}\r\n\
+         Connection: close\r\n\r\n"
+    )?;
+    if advertises {
+        let line = format!("# service=git-{service}\n");
+        write!(stream, "{:04x}{line}0000", line.len() + 4)?;
+    }
+
+    let mut child = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .expect("git gateway")
+        .spawn_async_with_env(&args, None, &[])
+        .await
+        .expect("spawn the remote's git");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(&request.body).await?;
+    drop(stdin);
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut sent = 0;
+    let mut piece = [0; 8192];
+    loop {
+        let length = stdout.read(&mut piece).await?;
+        if length == 0 {
+            break;
+        }
+        stream.write_all(&piece[..length])?;
+        sent += length;
+        if advertises {
+            continue;
+        }
+        if silent_after.is_some_and(|limit| sent >= limit) {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    child.wait().await.map(drop)
+}
+
 pub(crate) fn spawn_git_http_backend(root: &std::path::Path) -> GitHttpBackend {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use std::io::Read;
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = listener.local_addr().expect("addr");
@@ -461,57 +686,16 @@ pub(crate) fn spawn_git_http_backend(root: &std::path::Path) -> GitHttpBackend {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            let Some(request) = read_http_request(&mut reader) else {
                 continue;
-            }
-            let mut parts = request_line.split_whitespace();
-            let method = parts.next().unwrap_or_default().to_string();
-            let target = parts.next().unwrap_or_default().to_string();
-            let mut headers = Vec::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let line = line.trim_end().to_string();
-                if line.is_empty() {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':') {
-                    headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
-                }
-            }
-            let header = |name: &str| {
-                headers
-                    .iter()
-                    .find(|(key, _)| key == name)
-                    .map(|(_, value)| value.clone())
             };
-
-            let mut body = Vec::new();
-            if let Some(length) = header("content-length").and_then(|v| v.parse::<usize>().ok()) {
-                body.resize(length, 0);
-                if reader.read_exact(&mut body).is_err() {
-                    continue;
-                }
-            } else if header("transfer-encoding").is_some_and(|v| v.contains("chunked")) {
-                loop {
-                    let mut size = String::new();
-                    if reader.read_line(&mut size).unwrap_or(0) == 0 {
-                        break;
-                    }
-                    let size = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
-                    let mut chunk = vec![0; size + 2];
-                    if reader.read_exact(&mut chunk).is_err() {
-                        break;
-                    }
-                    if size == 0 {
-                        break;
-                    }
-                    body.extend_from_slice(&chunk[..size]);
-                }
-            }
+            let header = |name: &str| request.header(name);
+            let HttpRequest {
+                method,
+                target,
+                body,
+                ..
+            } = &request;
 
             let Some(authorization) = header("authorization") else {
                 let response = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic \
@@ -529,7 +713,7 @@ pub(crate) fn spawn_git_http_backend(root: &std::path::Path) -> GitHttpBackend {
                 .unwrap_or_default();
 
             let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-            if let Some(response) = fake_lfs_response(&lfs_state, address, &method, path, &body) {
+            if let Some(response) = fake_lfs_response(&lfs_state, address, method, path, body) {
                 if stream.write_all(response.as_bytes()).is_ok() {
                     drop(stream.flush());
                 }
@@ -558,6 +742,7 @@ pub(crate) fn spawn_git_http_backend(root: &std::path::Path) -> GitHttpBackend {
                     .await
                     .expect("spawn git http-backend");
                 let mut stdin = child.stdin.take().expect("stdin");
+                let body = body.clone();
                 let writer = tokio::spawn(async move {
                     drop(stdin.write_all(&body).await);
                 });
@@ -636,6 +821,88 @@ pub(crate) fn git_commands_of<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
         .map(str::to_string)
         .collect();
     (answer, commands)
+}
+
+/// Leave `lock` as a thread that panicked while it held it does.
+pub(crate) fn poison<T: Send>(lock: &Mutex<T>) {
+    std::thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            let _held = lock.lock();
+            panic!("a thread died while it held the lock");
+        });
+        assert!(holder.join().is_err());
+    });
+    assert!(lock.is_poisoned());
+}
+
+/// A listener on this machine that answers every request as Telegram answers a
+/// message it has sent, and how many it has answered.
+fn answering() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let answered = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&answered);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+            count.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"ok":true,"result":{"message_id":1}}"#;
+            let length = body.len();
+            let _gone = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    (address, answered)
+}
+
+/// Whether `test`, run again in a process whose environment names a proxy,
+/// sends its request past that proxy.
+///
+/// The environment of this process is everybody's, so it is left alone. In the
+/// other one `test` finds the port to send its request to in
+/// [`past_the_proxy_to`], where a plain client has first shown that the proxy
+/// is taken by whoever does not refuse it.
+pub(crate) fn assert_goes_past_a_proxy(test: &str) {
+    let (target, reached) = answering();
+    let (proxy, proxied) = answering();
+    let proxy = format!("http://{proxy}");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture"])
+        .env(PROXY_TARGET, target.port().to_string())
+        .env("http_proxy", &proxy)
+        .env("https_proxy", &proxy)
+        .env("all_proxy", &proxy)
+        .env_remove("no_proxy")
+        .env_remove("NO_PROXY")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && said.contains("1 passed"),
+        "{said}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(proxied.load(Ordering::SeqCst), 1, "only the plain client");
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+}
+
+const PROXY_TARGET: &str = "PLOMBIR_GIT_TEST_PROXY_TARGET";
+
+/// The port to send the request to, in the process
+/// [`assert_goes_past_a_proxy`] began, and nothing in any other.
+pub(crate) async fn past_the_proxy_to() -> Option<u16> {
+    let port = std::env::var(PROXY_TARGET).ok()?.parse().unwrap();
+    crate::platform::tls::install_crypto_provider();
+    reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .unwrap();
+    Some(port)
 }
 
 #[cfg(test)]

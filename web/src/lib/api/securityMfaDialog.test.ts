@@ -148,7 +148,7 @@ describe('MFA enrollment dialogs', () => {
 		await submit(button(rendered.container, 'Disable MFA').closest('form')!);
 		await answerConfirm();
 		expect(mfa.disable).toHaveBeenCalledOnce();
-		expect(rendered.container.querySelector('.success-box')?.textContent).toContain('MFA disabled');
+		expect(rendered.container.querySelector('.success-banner')?.textContent).toContain('MFA disabled');
 		// While refreshing, do not contradict the confirmed mutation with the old badge.
 		expect(rendered.container.querySelector('.status')?.textContent?.trim()).toBe('Unknown');
 		complete({ mfa_enabled: false, replacement_count: 10, total: 3, unused: 0, codes: [] });

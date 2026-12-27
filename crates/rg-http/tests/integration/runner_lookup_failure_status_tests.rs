@@ -804,15 +804,18 @@ async fn start_does_not_confirm_a_runner_that_could_not_be_marked_busy() {
     )
     .await;
 
-    let response = reqwest::Client::new()
-        .post(format!(
-            "{base}/api/v1/runners/{}/jobs/{}/start",
-            seeded.runner_id, seeded.job_id
-        ))
-        .bearer_auth(&seeded.runner_token)
-        .send()
-        .await
-        .expect("start job through the production router");
+    let start = || async {
+        reqwest::Client::new()
+            .post(format!(
+                "{base}/api/v1/runners/{}/jobs/{}/start",
+                seeded.runner_id, seeded.job_id
+            ))
+            .bearer_auth(&seeded.runner_token)
+            .send()
+            .await
+            .expect("start job through the production router")
+    };
+    let response = start().await;
     assert!(
         response.status().is_server_error(),
         "the runner was never marked busy but start returned {}",
@@ -826,15 +829,31 @@ async fn start_does_not_confirm_a_runner_that_could_not_be_marked_busy() {
         "busy"
     );
 
-    // The fault landed after the job-result write — proof it is not a vacuous
-    // failure at authentication — and the job is still this runner's, so the
-    // retry passes the same gate.
-    let persisted = rg_db::ops::pipeline_ops::get_job(&db, seeded.job_id)
+    // The job is started by the same transaction, so it did not start either, and
+    // it is still this runner's.
+    let job = || async {
+        rg_db::ops::pipeline_ops::get_job(&db, seeded.job_id)
+            .await
+            .expect("reload the job")
+            .expect("the job still exists")
+    };
+    let refused = job().await;
+    assert_eq!(refused.status, "assigned");
+    assert_eq!(refused.runner_id, Some(seeded.runner_id));
+
+    // Nothing but the fault stood in the way: the retry goes through.
+    db.execute_unprepared("DROP TRIGGER break_runner_busy_transition")
         .await
-        .expect("reload started job")
-        .expect("started job still exists");
-    assert_eq!(persisted.status, "running");
-    assert_eq!(persisted.runner_id, Some(seeded.runner_id));
+        .expect("remove the fault");
+    assert_eq!(start().await.status(), StatusCode::OK);
+    assert_eq!(job().await.status, "running");
+    assert_eq!(
+        runner_row(&db, seeded.runner_id)
+            .await
+            .expect("runner still registered")
+            .status,
+        "busy"
+    );
 }
 
 /// The mirror at the other end: a runner left `busy` after finishing is one the
@@ -847,7 +866,7 @@ async fn finish_does_not_confirm_a_runner_that_could_not_be_marked_online() {
     rg_db::ops::pipeline_ops::assign_job(&db, seeded.job_id, seeded.runner_id)
         .await
         .expect("assign job before finish");
-    rg_db::ops::runner_ops::update_status(&db, seeded.runner_id, "busy")
+    crate::common::set_runner_status(&db, seeded.runner_id, "busy")
         .await
         .expect("mark runner busy before finish");
     install_trigger(
@@ -936,7 +955,7 @@ async fn assert_deregistration_is_atomic(target: &str) {
     // A registered runner starts `offline`; a runner holding a job is `busy`.
     // Without this the `offline` half below would be asserted on a row that
     // already said so.
-    rg_db::ops::runner_ops::update_status(&db, seeded.runner_id, "busy")
+    crate::common::set_runner_status(&db, seeded.runner_id, "busy")
         .await
         .expect("mark the runner busy before it stops");
 
@@ -1021,7 +1040,7 @@ async fn a_stop_returns_the_jobs_and_keeps_the_registration() {
     rg_db::ops::pipeline_ops::assign_job(&db, seeded.job_id, seeded.runner_id)
         .await
         .expect("assign job before deregistration");
-    rg_db::ops::runner_ops::update_status(&db, seeded.runner_id, "busy")
+    crate::common::set_runner_status(&db, seeded.runner_id, "busy")
         .await
         .expect("mark the runner busy before it stops");
 
@@ -1075,9 +1094,10 @@ async fn a_stop_returns_the_jobs_and_keeps_the_registration() {
 }
 
 /// The admin route removes the same lifecycle object as self-deregistration.
-/// Both assigned and running work must be handed back before the row disappears.
+/// What was handed out and not started goes back to the queue, what had started
+/// ends, and both before the row disappears.
 #[tokio::test]
-async fn admin_deletion_returns_assigned_and_running_jobs_before_deleting_the_runner() {
+async fn admin_deletion_settles_assigned_and_running_jobs_before_deleting_the_runner() {
     let (base, db) = spawn_test_app_with_db().await;
     let seeded = seed_job(&base, &db, "admin-delete-healthy").await;
     let running_job_id = create_additional_job(&db, seeded.stage_id, "running-job").await;
@@ -1107,14 +1127,19 @@ async fn admin_deletion_returns_assigned_and_running_jobs_before_deleting_the_ru
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
     assert!(runner_row(&db, seeded.runner_id).await.is_none());
-    for job_id in [seeded.job_id, running_job_id] {
-        let persisted = rg_db::ops::pipeline_ops::get_job(&db, job_id)
-            .await
-            .expect("reload job released by admin deletion")
-            .expect("released job still exists");
-        assert_eq!(persisted.status, "pending");
-        assert_eq!(persisted.runner_id, None);
-    }
+    let reload = |job_id| {
+        let db = db.clone();
+        async move {
+            rg_db::ops::pipeline_ops::get_job(&db, job_id)
+                .await
+                .expect("reload job settled by admin deletion")
+                .expect("settled job still exists")
+        }
+    };
+    let assigned = reload(seeded.job_id).await;
+    assert_eq!(assigned.status, "pending");
+    assert_eq!(assigned.runner_id, None);
+    assert_eq!(reload(running_job_id).await.status, "failed");
 
     let absent = client
         .delete(&delete_url)

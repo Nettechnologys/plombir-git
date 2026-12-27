@@ -442,3 +442,67 @@ async fn an_environment_takes_the_names_of_its_approvers_and_gives_them_back() {
     assert_eq!(cleared["allowed_approver_ids"], serde_json::json!([]));
     assert_eq!(cleared["allowed_approvers"], serde_json::json!([]));
 }
+
+/// card_320ca4072be8: a rule saved by an earlier version asks for an approval
+/// and lets everyone push past it. The listing says so.
+#[tokio::test]
+async fn the_listing_marks_a_rule_that_a_direct_push_goes_around() {
+    use sea_orm::{ActiveModelTrait as _, Set};
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "oldrule-owner", "oldrule-owner@example.com").await;
+    create_repo(&base, &token, "oldrule-repo").await;
+    let endpoint = format!("{base}/api/v1/repos/oldrule-owner/oldrule-repo/branches/protection");
+    let client = reqwest::Client::new();
+    let mut ids = Vec::new();
+    for branch in ["kept", "old"] {
+        let created = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "branch_name": branch, "require_pr": true, "require_approval": true,
+            }))
+            .send()
+            .await
+            .expect("create the rule");
+        assert_eq!(created.status(), 201);
+        let created: serde_json::Value = created.json().await.expect("a JSON rule");
+        assert_eq!(created["direct_push_bypasses"], false, "{created}");
+        ids.push(created["id"].as_i64().expect("a rule has an id"));
+    }
+    // The API refuses to save this one (card_1b189c69b5ec).
+    rg_db::entities::protected_branch::ActiveModel {
+        id: Set(ids[1]),
+        require_pr: Set(false),
+        ..Default::default()
+    }
+    .update(&db)
+    .await
+    .expect("make the rule an old one");
+
+    // Whoever may read the rules is told, not only those who may change them.
+    for reader in [Some(&token), None] {
+        let mut request = client.get(&endpoint);
+        if let Some(token) = reader {
+            request = request.bearer_auth(token);
+        }
+        let listed: serde_json::Value = request
+            .send()
+            .await
+            .expect("list the rules")
+            .json()
+            .await
+            .expect("a JSON listing");
+        let marks: Vec<_> = listed
+            .as_array()
+            .unwrap_or_else(|| panic!("a list: {listed}"))
+            .iter()
+            .map(|rule| (rule["branch_name"].as_str(), &rule["direct_push_bypasses"]))
+            .collect();
+        assert_eq!(
+            marks,
+            [(Some("kept"), &false.into()), (Some("old"), &true.into())],
+            "{listed}"
+        );
+    }
+}

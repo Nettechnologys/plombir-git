@@ -6,7 +6,7 @@
 //! mutating routes and then never ask whether that caller had anything to do
 //! with the repository, which left the whole wiki open to any stranger.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -29,6 +29,15 @@ pub struct CreateWikiPageRequest {
 pub struct UpdateWikiPageRequest {
     pub content: String,
     pub message: Option<String>,
+    /// The `version` of the page the edit was made of. Another one there by now is
+    /// a `409`; left out, the page is overwritten whatever it is at.
+    pub version: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct DeleteWikiPageQuery {
+    /// The title of the page to delete, as the list gives it
+    pub title: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -38,6 +47,8 @@ pub struct WikiPageResponse {
     pub content: String,
     pub message: Option<String>,
     pub author_id: Option<i64>,
+    /// Goes up with every edit.
+    pub version: i32,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -46,6 +57,9 @@ pub struct WikiPageResponse {
 pub struct WikiPageSummary {
     pub id: i64,
     pub title: String,
+    /// `false` for a title a new page could not have: no address is sure to open the
+    /// page, and it is deleted by `DELETE …/wiki?title=`.
+    pub addressable: bool,
     pub updated_at: String,
 }
 
@@ -56,6 +70,7 @@ fn page_to_response(p: &rg_db::entities::wiki_page::Model) -> WikiPageResponse {
         content: p.content.clone(),
         message: p.message.clone(),
         author_id: p.author_id,
+        version: p.edit_version,
         created_at: p.created_at.to_rfc3339(),
         updated_at: p.updated_at.to_rfc3339(),
     }
@@ -65,6 +80,7 @@ fn page_to_summary(p: &rg_db::entities::wiki_page::Model) -> WikiPageSummary {
     WikiPageSummary {
         id: p.id,
         title: p.title.clone(),
+        addressable: rg_core::wiki::service::check_title(&p.title).is_ok(),
         updated_at: p.updated_at.to_rfc3339(),
     }
 }
@@ -200,6 +216,7 @@ pub async fn create_page(
         (status = 200, description = "Updated", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
+        (status = 409, description = "The page is no longer at the `version` the edit was made of", body = serde_json::Value),
     ),
 )]
 pub async fn update_page(
@@ -218,6 +235,7 @@ pub async fn update_page(
         &body.content,
         body.message.as_deref(),
         Some(user_id),
+        body.version,
     )
     .await
     {
@@ -264,7 +282,45 @@ pub async fn delete_page(
     Path((_, _, title)): Path<(String, String, String)>,
     RepoWrite { repo, .. }: RepoWrite,
 ) -> impl IntoResponse {
-    match rg_core::wiki::service::delete_page(&state.db, repo.id, &title).await {
+    delete_page_titled(&state, &repo, &title).await
+}
+
+/// `DELETE …/wiki?title=`: a page whose title is no segment of an address.
+///
+/// Such titles are refused now ([`rg_core::wiki::service::create_page`]), but a page
+/// may have one from before: `/wiki/` is the list, and a client resolves `/wiki/..`
+/// before it asks.
+#[utoipa::path(
+    delete,
+    path = "/repos/{owner}/{name}/wiki",
+    tag = "Wiki",
+    params(
+        ("owner" = String, Path, description = "owner"),
+        ("name" = String, Path, description = "name"),
+        DeleteWikiPageQuery,
+    ),
+    responses(
+        (status = 200, description = "Deleted", body = serde_json::Value),
+        (status = 400, description = "No `title`", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "Forbidden", body = serde_json::Value),
+        (status = 404, description = "No page has this title", body = serde_json::Value),
+    ),
+)]
+pub async fn delete_page_by_title(
+    State(state): State<AppState>,
+    RepoWrite { repo, .. }: RepoWrite,
+    Query(query): Query<DeleteWikiPageQuery>,
+) -> impl IntoResponse {
+    delete_page_titled(&state, &repo, &query.title).await
+}
+
+async fn delete_page_titled(
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+    title: &str,
+) -> axum::response::Response {
+    match rg_core::wiki::service::delete_page(&state.db, repo.id, title).await {
         Ok(()) => {
             let payload =
                 serde_json::json!({ "event": "wiki.deleted", "page": { "title": title } });

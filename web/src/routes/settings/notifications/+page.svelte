@@ -8,6 +8,7 @@
   } from '#lib/api/client.svelte';
   import { activeLocale, formatTranslationFallback, t } from '#lib/i18n';
   import { getUser, isAuthReady, isLoggedIn } from '#lib/stores/auth.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   let settings = $state<NotificationSettings | null>(null);
   let loading = $state(true);
@@ -185,11 +186,11 @@
   {#if loading}
     <p class="muted">{t('common.loading')}</p>
   {:else if loadError}
-    <div class="message error-box" role="alert">{loadError}</div>
+    <ErrorBanner message={loadError} />
     <button type="button" class="btn btn-secondary" onclick={() => load()}>{t('notification_settings.retry')}</button>
   {:else if settings}
-    {#if saveError}<div class="message error-box save-error" role="alert">{saveError}</div>{/if}
-    {#if saved}<div class="message success-box" role="status">{t('notification_settings.saved')}</div>{/if}
+    {#if saveError}<ErrorBanner class="save-error" message={saveError} />{/if}
+    {#if saved}<div class="success-banner" role="status">{t('notification_settings.saved')}</div>{/if}
     {#if modern}
       <section class="section destination" aria-labelledby="destination-heading">
         <h2 id="destination-heading">{t('notification_settings.delivery')}</h2>
@@ -256,7 +257,7 @@
                 {#if modern}<button type="button" class="btn btn-secondary test-button" disabled={testDirty || busy || pending[key]} aria-busy={pending[key] ?? false} aria-label={`${t('notification_settings.test')} — ${t(`notification_settings.events.${key}`, undefined, formatTranslationFallback(key))}`} onclick={() => test(key)}>{pending[key] ? t('notification_settings.testing') : isWaiting(tests[key]) ? t('notification_settings.check_result') : t('notification_settings.test')}</button>{/if}
               </div>
               {#if tests[key]}<div class="test-results" role="status" aria-live="polite">{#each ['email', 'telegram'] as channel}{@const result = tests[key]!.channels[channel as NotificationChannel]}<p class:sent={result.status === 'sent'}>{channel === 'email' ? t('notification_settings.email_title') : t('notification_settings.telegram')}: {t(`notification_settings.status.${result.status}`, undefined, formatTranslationFallback(result.status))}{result.reason ? ` — ${reason(result.reason)}` : ''}</p>{/each}</div>{/if}
-              {#if testErrors[key]}<p class="error-box test-error" role="alert">{testErrors[key]}</p>{/if}
+              {#if testErrors[key]}<ErrorBanner class="test-error" message={testErrors[key]} />{/if}
             </li>
           {/each}
         </ul>
@@ -286,8 +287,7 @@
   button { white-space: normal; overflow-wrap: anywhere; }
   .form-actions { margin-top: 16px; }
   .message { margin-bottom: 20px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius); }
-  .error-box { color: var(--red); }
-  .success-box, .sent { color: var(--green); }
+  .sent { color: var(--green); }
   .unavailable { color: var(--text-secondary); }
   .category-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius); }
   .category { padding: 16px; border-bottom: 1px solid var(--border); }

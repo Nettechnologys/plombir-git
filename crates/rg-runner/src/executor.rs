@@ -304,6 +304,7 @@ async fn run_container(
             variables,
             limits,
             temp: None,
+            actions: None,
             network,
             tool_cache: None,
             proxy,
@@ -408,6 +409,7 @@ mod tests {
                 variables,
                 limits: &rg_process::docker_job::JobLimits::default(),
                 temp: None,
+                actions: None,
                 network: None,
                 tool_cache: None,
                 proxy: None,
@@ -806,6 +808,7 @@ mod tests {
             secrets: None,
             egress: None,
             actions: Vec::new(),
+            tool_cache_ref: None,
         };
         let cache = resolved_cache(&job, &[("CI_SHA".into(), "abc".into())])
             .unwrap()

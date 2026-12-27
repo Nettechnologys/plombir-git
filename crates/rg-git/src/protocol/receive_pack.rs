@@ -7,14 +7,19 @@
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use rg_process::work_lock::{run_blocking, WorkLock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+use super::locked_paths::{self, LockedPaths};
 use super::pack_end::OnePack;
 use super::push_checks::{commits_named, tip_kinds, Move, PushedHistory, Suspects};
 use super::ClientRefusal;
 use crate::pkt_line::{read_pkt_line, write_flush, write_pkt_line, PktLine};
 use crate::refname::{check_new_refname_length, validate_refname};
 use crate::sideband;
+use crate::signatures::CheckEnd;
+
+pub use super::locked_paths::LockCheckTooLong;
 
 pub(super) const NULL_SHA1: &str = "0000000000000000000000000000000000000000";
 
@@ -110,9 +115,25 @@ pub struct PushPolicy {
     /// What the caller has to have written down before any ref moves. A push it
     /// fails moves none.
     pub before_publish: Option<std::sync::Arc<dyn BeforePublish>>,
+    /// Keeps the objects of the repository from being deleted while a push that
+    /// puts a ref on some of them is read, checked and published.
+    pub keep_objects: Option<std::sync::Arc<dyn KeepObjects>>,
     /// For a policy loaded long before the push arrives: asked once all of it
     /// has been read, and what it answers is what the refs are held to.
     pub reload: Option<std::sync::Arc<dyn ReloadPolicy>>,
+    /// Asked once the commands of the push are there, before anything is run for
+    /// it. A push it turns away moves no ref.
+    pub admission: Option<std::sync::Arc<dyn AdmitPush>>,
+}
+
+/// Lets a push in once its client has spoken ([`PushPolicy::admission`]): it may
+/// have been silent for hours before, and what it needs from here on need not be
+/// kept for it meanwhile.
+pub trait AdmitPush: Send + Sync + std::fmt::Debug {
+    /// Why the push cannot go on now, in words for the pusher. What it is given
+    /// is the implementor's to keep, for longer than the push is handled: its
+    /// last ref write outlives a handler that is cancelled.
+    fn admit(&self) -> std::result::Result<(), String>;
 }
 
 /// Decides again what a push may do ([`PushPolicy::reload`]).
@@ -148,6 +169,22 @@ pub trait BeforePublish: Send + Sync + std::fmt::Debug {
         updates: &'a mut [RefUpdate],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<HeldWhilePublishing>> + Send + 'a>>;
 }
+
+/// Holds off whoever deletes objects ([`PushPolicy::keep_objects`]).
+///
+/// The check that everything a pushed commit reaches is here also finds objects
+/// no ref reaches. Deleted between that check and the write of the ref, they
+/// would leave a branch with a hole in it.
+pub trait KeepObjects: Send + Sync + std::fmt::Debug {
+    /// The push is received, checked and published under the lock that comes
+    /// back. An error with a [`ClientRefusal`] refuses it for now, in words for
+    /// its sender.
+    fn keep_objects<'a>(&'a self, repo_path: &'a Path) -> KeptObjects<'a>;
+}
+
+/// What [`KeepObjects::keep_objects`] answers.
+pub type KeptObjects<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<WorkLock>> + Send + 'a>>;
 
 /// What a [`BeforePublish`] step holds until the refs of the push are written.
 pub type HeldWhilePublishing = Option<Box<dyn Send>>;
@@ -946,14 +983,14 @@ async fn process_push_with_rejections<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let CommandList {
-        mut updates,
-        report,
-        pack_follows,
-        refusal,
-        shallow,
-    } = read_update_commands(reader).await?;
+    let mut commands = read_update_commands(reader).await?;
+    let pack_follows = commands.pack_follows;
 
+    // A client that has nothing to push needs nothing.
+    let refusal = commands.refusal.take().or_else(|| match &policy.admission {
+        Some(admission) if !commands.updates.is_empty() => admission.admit().err(),
+        _ => None,
+    });
     if let Some(reason) = refusal {
         tracing::warn!(refusal = %reason, "git receive-pack request refused");
         if pack_follows {
@@ -966,22 +1003,59 @@ where
                 );
             }
         }
-        return Ok(refused_push(updates, report, reason));
+        return Ok(refused_push(commands.updates, commands.report, reason));
     }
 
-    if updates.is_empty() {
+    if commands.updates.is_empty() {
         return Ok(ReceivedPush {
-            updates,
-            report,
+            updates: commands.updates,
+            report: commands.report,
             refusal: None,
         });
     }
 
-    updates = enforce_ref_rules_off_worker(repo_path, updates, policy).await?;
+    commands.updates = enforce_ref_rules_off_worker(repo_path, commands.updates, policy).await?;
 
-    let writes_objects = updates
-        .iter()
-        .any(|update| update.status == "ok" && update.new_sha != NULL_SHA1);
+    // Before the pack is indexed: it may lack the base of a delta, which is then
+    // looked up in the repository.
+    match keep_objects(repo_path, &commands.updates, policy).await {
+        Ok(kept) => {
+            let receive = receive_and_publish(repo_path, reader, commands, policy, applied);
+            under(kept, receive).await
+        }
+        Err(error) => {
+            let Some(refusal) = super::client_refusal(&error) else {
+                return Err(error);
+            };
+            let reason = refusal.reason().to_string();
+            if pack_follows {
+                drain_pack(reader).await?;
+            }
+            Ok(refused_push(commands.updates, commands.report, reason))
+        }
+    }
+}
+
+/// The part of a push that needs the objects of the repository to stay: its pack,
+/// if one follows, the checks and the refs.
+async fn receive_and_publish<R>(
+    repo_path: &Path,
+    reader: &mut BufReader<R>,
+    commands: CommandList,
+    policy: &PushPolicy,
+    applied: &AppliedRefUpdates,
+) -> Result<ReceivedPush>
+where
+    R: AsyncRead + Unpin,
+{
+    let CommandList {
+        mut updates,
+        report,
+        pack_follows,
+        shallow,
+        ..
+    } = commands;
+    let writes_objects = updates.iter().any(writes_an_object);
     let incoming = if !writes_objects {
         // Nothing accepted needs the pack. Read it anyway when one is coming,
         // so the client is never left writing into a socket nobody reads.
@@ -1057,6 +1131,33 @@ where
     })
 }
 
+/// Keep the objects of the repository for a push that puts a ref on one of them
+/// ([`PushPolicy::keep_objects`]).
+async fn keep_objects(
+    repo_path: &Path,
+    updates: &[RefUpdate],
+    policy: &PushPolicy,
+) -> Result<Option<WorkLock>> {
+    match &policy.keep_objects {
+        Some(keep) if updates.iter().any(writes_an_object) => {
+            keep.keep_objects(repo_path).await.map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Do `work` under `kept`. Its blocking steps have the lock until they are done,
+/// also when nobody waits for them any more, and the git it starts has it when the
+/// server is killed.
+async fn under<T>(kept: Option<WorkLock>, work: impl std::future::Future<Output = T>) -> T {
+    // On the heap: the scopes would hold it one inside the other.
+    let work = Box::pin(work);
+    match kept {
+        Some(kept) => kept.scope_with_processes(work).await,
+        None => work.await,
+    }
+}
+
 /// A push none of which happens, for a reason of its sender's making. A command
 /// refused before for a reason of its own keeps that one.
 fn refused_push(
@@ -1086,6 +1187,8 @@ fn refused_push(
 /// commit, so none of them concern it. Everything here reads the object
 /// database with git subprocesses and gix — synchronous work whose cost the
 /// push chooses, so it runs off the async workers.
+///
+/// Called [`under`] what [`keep_objects`] answered for these updates.
 async fn check_and_write_refs(
     repo_path: &Path,
     mut updates: Vec<RefUpdate>,
@@ -1101,7 +1204,9 @@ async fn check_and_write_refs(
         let view = incoming
             .as_ref()
             .map(|incoming| (incoming.objects.clone(), incoming.live_objects.clone()));
-        updates = tokio::task::spawn_blocking(move || {
+        let is_abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _guard = InterruptOnDrop(is_abandoned.clone());
+        updates = run_blocking(move || {
             let env = view.as_ref().map(|(objects, live)| {
                 [
                     ("GIT_OBJECT_DIRECTORY", objects.as_str()),
@@ -1117,6 +1222,7 @@ async fn check_and_write_refs(
                 &signed,
                 &signing_keys,
                 env,
+                &SignatureTime::from_now(is_abandoned),
             );
             updates
         })
@@ -1130,6 +1236,7 @@ async fn check_and_write_refs(
                 .as_ref()
                 .map(IncomingObjects::git_env)
                 .unwrap_or_default(),
+            std::time::Instant::now() + locked_paths::MOST_TIME,
         )
         .await;
     }
@@ -1192,7 +1299,7 @@ where
     F: FnOnce() + Send + 'static,
 {
     let publishing = applied.as_ref().map(AppliedRefUpdates::publishing);
-    tokio::task::spawn_blocking(move || {
+    run_blocking(move || {
         before();
         if updates.iter().any(writes_an_object) {
             if let Some(incoming) = &incoming {
@@ -1226,7 +1333,8 @@ where
 ///
 /// The objects must already be in the repository: nothing here reads a pack.
 /// Each update comes back with its own status and message, as in the
-/// report-status a pusher reads; `Err` is a failure of the server's.
+/// report-status a pusher reads; `Err` is a failure of the server's, or says
+/// that it cannot do it at the moment ([`KeepObjects`]).
 pub async fn apply_server_ref_updates(
     repo_path: &Path,
     commands: Vec<(String, String, String)>,
@@ -1237,7 +1345,9 @@ pub async fn apply_server_ref_updates(
         .map(|(old_sha, new_sha, refname)| checked_command(old_sha, new_sha, refname))
         .collect();
     updates = enforce_ref_rules_off_worker(repo_path, updates, policy).await?;
-    check_and_write_refs(repo_path, updates, policy, None, None).await
+    let kept = keep_objects(repo_path, &updates, policy).await?;
+    let publish = check_and_write_refs(repo_path, updates, policy, None, None);
+    under(kept, publish).await
 }
 
 fn checked_receive_negotiation_bytes(
@@ -1336,7 +1446,7 @@ fn object_too_large() -> ClientRefusal {
 /// Sets the shared interrupt flag when dropped, so an aborted async scope (e.g.
 /// the wall-clock `with_git_timeout` upstream cancelling this future) propagates
 /// into detached `spawn_blocking` work that only observes an `AtomicBool`: the
-/// unpack here, the walk through the history behind a depth in `v2`.
+/// unpack and the check of the signatures here, the walk through the history behind a depth in `v2`.
 pub(super) struct InterruptOnDrop(pub(super) std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for InterruptOnDrop {
@@ -1398,7 +1508,7 @@ where
     // Held across the blocking join: on cancellation its Drop sets `interrupt`.
     let _guard = InterruptOnDrop(interrupt.clone());
 
-    let join = tokio::task::spawn_blocking(move || -> Result<()> {
+    let join = run_blocking(move || -> Result<()> {
         let repo = crate::repository::open(&repo_path).context("failed to open repository")?;
         // `write_to_directory` requires the target directory to already exist.
         std::fs::create_dir_all(&pack_dir)
@@ -1464,6 +1574,35 @@ pub enum RequiredSignatureError {
         commit: String,
         source: anyhow::Error,
     },
+    /// Not all signatures were checked in [`MOST_SIGNATURE_TIME`], and those that
+    /// were are good.
+    TooLong,
+}
+
+/// What a push hears whose signatures were not all checked in time.
+const SIGNATURES_TOO_LONG: &str =
+    "too many commits to verify their signatures in the time allowed; push fewer of them at once";
+
+/// The most time the signatures of one push are verified. A push has
+/// `timeouts.git_stream_secs` for everything, and is to hear why it was refused.
+const MOST_SIGNATURE_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long signatures are still verified: until then, and for somebody.
+#[derive(Clone)]
+struct SignatureTime {
+    until: std::time::Instant,
+    is_abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SignatureTime {
+    /// The whole time, from now on. `is_abandoned` tells that whoever pushes has
+    /// left, and nobody hears the answer.
+    fn from_now(is_abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            until: std::time::Instant::now() + MOST_SIGNATURE_TIME,
+            is_abandoned,
+        }
+    }
 }
 
 impl RequiredSignatureError {
@@ -1491,6 +1630,7 @@ impl RequiredSignatureError {
             Self::Unavailable(_) | Self::Enumeration(_) => {
                 "required-signature check could not run on the server".to_string()
             }
+            Self::TooLong => SIGNATURES_TOO_LONG.to_string(),
         }
     }
 }
@@ -1512,6 +1652,7 @@ impl std::fmt::Display for RequiredSignatureError {
                 formatter,
                 "server-side signature verification failure for commit {commit}: {source:#}"
             ),
+            Self::TooLong => formatter.write_str(SIGNATURES_TOO_LONG),
         }
     }
 }
@@ -1535,23 +1676,23 @@ pub fn unsigned_commit_for_required_signature_with_keys(
 ) -> std::result::Result<Option<String>, RequiredSignatureError> {
     unsigned_commit_for_required_signature_with_env(
         repo_path,
-        old_sha,
-        new_sha,
+        (old_sha, new_sha),
         refname,
         patterns,
         keys,
         &[],
+        &SignatureTime::from_now(Default::default()),
     )
 }
 
 fn unsigned_commit_for_required_signature_with_env(
     repo_path: &Path,
-    old_sha: &str,
-    new_sha: &str,
+    (old_sha, new_sha): Move<'_>,
     refname: &str,
     patterns: &[String],
     keys: &[crate::signatures::RegisteredSigningKey],
     env: &[(&str, &str)],
+    time: &SignatureTime,
 ) -> std::result::Result<Option<String>, RequiredSignatureError> {
     if !patterns
         .iter()
@@ -1582,33 +1723,102 @@ fn unsigned_commit_for_required_signature_with_env(
         )));
     }
 
-    for commit in commits.stdout_str().lines() {
-        if !has_valid_signature(&verifier, repo_path, commit, env)? {
-            return Ok(Some(commit.to_string()));
-        }
+    let commits = commits.stdout_str();
+    let commits: Vec<&str> = commits.lines().collect();
+    let verdicts = Verdicts::of(&verifier, repo_path, &commits, env, time, true);
+    match commits.iter().find(|commit| verdicts.refuse(commit)) {
+        Some(commit) => Ok(Some(commit.to_string())),
+        None => commits
+            .iter()
+            .find_map(|commit| verdicts.unknown(commit))
+            .map_or(Ok(None), Err),
     }
-
-    Ok(None)
 }
 
-fn has_valid_signature(
-    verifier: &crate::signatures::SignatureVerifier,
-    repo_path: &Path,
-    commit: &str,
-    env: &[(&str, &str)],
-) -> std::result::Result<bool, RequiredSignatureError> {
-    verifier
-        .check_commit(repo_path, commit, env)
-        .and_then(|check| signature_is_cryptographically_valid(&check.status))
-        .map_err(|source| RequiredSignatureError::Verification {
+/// Whether the commits of a push are well signed, as far as it was found out.
+struct Verdicts {
+    /// For each commit that was checked, the answer or why there is none.
+    known: std::collections::HashMap<String, std::result::Result<bool, String>>,
+    /// Why the others were not. `None` when the time was over.
+    failure: Option<anyhow::Error>,
+}
+
+impl Verdicts {
+    /// Check `commits` in their order, with `until_refused` no further than the
+    /// first whose signature is not good.
+    fn of(
+        verifier: &crate::signatures::SignatureVerifier,
+        repo_path: &Path,
+        commits: &[&str],
+        env: &[(&str, &str)],
+        time: &SignatureTime,
+        until_refused: bool,
+    ) -> Self {
+        use std::ops::ControlFlow;
+        use std::sync::{Arc, Mutex, PoisonError};
+
+        let left = time
+            .until
+            .saturating_duration_since(std::time::Instant::now());
+        // Nothing to ask git, or no time to.
+        if commits.is_empty() || left.is_zero() {
+            return Self {
+                known: Default::default(),
+                failure: None,
+            };
+        }
+        let known = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let answers = Arc::clone(&known);
+        let is_abandoned = Arc::clone(&time.is_abandoned);
+        let end =
+            verifier.check_commits(repo_path, commits, env, Some(left), move |commit, check| {
+                let verdict = signature_is_cryptographically_valid(&check.status)
+                    .map_err(|error| format!("{error:#}"));
+                let refused = matches!(verdict, Ok(false));
+                answers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(commit, verdict);
+                if (until_refused && refused)
+                    || is_abandoned.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+        let known = std::mem::take(&mut *known.lock().unwrap_or_else(PoisonError::into_inner));
+        let failure = match end {
+            Ok(CheckEnd::Done) => Some(anyhow::anyhow!("git said nothing about this commit")),
+            Ok(CheckEnd::Stopped | CheckEnd::OutOfTime) => None,
+            Err(error) => Some(error),
+        };
+        Self { known, failure }
+    }
+
+    /// Whether `commit` was checked and its signature is not good.
+    fn refuse(&self, commit: &str) -> bool {
+        matches!(self.known.get(commit), Some(Ok(false)))
+    }
+
+    /// Why it is not known whether `commit` is well signed, if it is not.
+    fn unknown(&self, commit: &str) -> Option<RequiredSignatureError> {
+        let reason = match (self.known.get(commit), &self.failure) {
+            (Some(Ok(_)), _) => return None,
+            (Some(Err(reason)), _) => reason.clone(),
+            (None, Some(failure)) => format!("{failure:#}"),
+            (None, None) => return Some(RequiredSignatureError::TooLong),
+        };
+        Some(RequiredSignatureError::Verification {
             commit: commit.to_string(),
-            source,
+            source: anyhow::anyhow!("{reason}"),
         })
+    }
 }
 
 /// The first commit without a valid signature that each of `moves` brings to its
 /// ref, in their order: [`unsigned_commit_for_required_signature_with_env`] for
-/// many refs, with the history read once and no commit verified twice.
+/// many refs, with the history read once and all signatures checked by one git.
 ///
 /// An error means that nothing was found out, and every ref is to be asked about
 /// by itself.
@@ -1617,6 +1827,7 @@ fn unsigned_commits_brought(
     moves: &[Move<'_>],
     keys: &[crate::signatures::RegisteredSigningKey],
     env: &[(&str, &str)],
+    time: &SignatureTime,
 ) -> Result<Vec<std::result::Result<Option<String>, RequiredSignatureError>>> {
     let (olds, news) = named_commits(repo_path, moves, env)?;
     let olds: Vec<Option<&str>> = moves
@@ -1639,29 +1850,35 @@ fn unsigned_commits_brought(
         Vec::new()
     } else {
         let verifier = crate::signatures::SignatureVerifier::new(keys)?;
-        // Whether a commit is well signed, or why that could not be found out.
-        let mut verdicts: std::collections::HashMap<String, std::result::Result<bool, String>> =
-            std::collections::HashMap::new();
-        PushedHistory::read(repo_path, &known, env)?.first_brought(&known, |commit| {
-            let verdict = verdicts.entry(commit.to_string()).or_insert_with(|| {
-                has_valid_signature(&verifier, repo_path, commit, env).map_err(
-                    |error| match error {
-                        RequiredSignatureError::Verification { source, .. } => {
-                            format!("{source:#}")
-                        }
-                        other => other.to_string(),
-                    },
-                )
-            });
-            match verdict {
-                Ok(true) => None,
-                Ok(false) => Some(Ok(commit.to_string())),
-                Err(error) => Some(Err(RequiredSignatureError::Verification {
-                    commit: commit.to_string(),
-                    source: anyhow::anyhow!("{error}"),
-                })),
+        let history = PushedHistory::read(repo_path, &known, env)?;
+        let mut listed = std::collections::HashSet::new();
+        let mut commits = Vec::new();
+        history.first_brought(&known, |commit| {
+            if listed.insert(commit.to_string()) {
+                commits.push(commit.to_string());
             }
-        })
+            None::<()>
+        });
+        let commits: Vec<&str> = commits.iter().map(String::as_str).collect();
+        let mut verdicts = Verdicts::of(&verifier, repo_path, &commits, env, time, false);
+        if let Some(failure) = verdicts
+            .failure
+            .take_if(|_| verdicts.known.len() < commits.len())
+        {
+            return Err(failure);
+        }
+        let refused = history.first_brought(&known, |commit| {
+            verdicts.refuse(commit).then(|| commit.to_string())
+        });
+        let unknown = history.first_brought(&known, |commit| verdicts.unknown(commit));
+        refused
+            .into_iter()
+            .zip(unknown)
+            .map(|(refused, unknown)| match refused {
+                Some(commit) => Some(Ok(commit)),
+                None => unknown.map(Err),
+            })
+            .collect()
     };
     let mut brought = brought.into_iter();
     Ok(moves
@@ -1690,7 +1907,8 @@ fn enforce_signed_commit_policies(
     updates: &mut [RefUpdate],
     patterns: &[String],
 ) {
-    enforce_signed_commit_policies_with_env(repo_path, updates, patterns, &[], &[]);
+    let time = SignatureTime::from_now(Default::default());
+    enforce_signed_commit_policies_with_env(repo_path, updates, patterns, &[], &[], &time);
 }
 
 fn enforce_signed_commit_policies_with_env(
@@ -1699,6 +1917,7 @@ fn enforce_signed_commit_policies_with_env(
     patterns: &[String],
     keys: &[crate::signatures::RegisteredSigningKey],
     env: &[(&str, &str)],
+    time: &SignatureTime,
 ) {
     let mut ruled: Vec<&mut RefUpdate> = updates
         .iter_mut()
@@ -1716,7 +1935,7 @@ fn enforce_signed_commit_policies_with_env(
             .iter()
             .map(|update| (update.old_sha.as_str(), update.new_sha.as_str()))
             .collect();
-        unsigned_commits_brought(repo_path, &moves, keys, env)
+        unsigned_commits_brought(repo_path, &moves, keys, env, time)
             .inspect_err(|error| {
                 tracing::warn!(
                     error = %format!("{error:#}"),
@@ -1731,12 +1950,12 @@ fn enforce_signed_commit_policies_with_env(
             .map(|update| {
                 unsigned_commit_for_required_signature_with_env(
                     repo_path,
-                    &update.old_sha,
-                    &update.new_sha,
+                    (&update.old_sha, &update.new_sha),
                     &update.refname,
                     patterns,
                     keys,
                     env,
+                    time,
                 )
             })
             .collect()
@@ -2161,7 +2380,8 @@ async fn enforce_foreign_lfs_locks(
     updates: &mut [RefUpdate],
     locks: &[ForeignLock],
 ) {
-    enforce_foreign_lfs_locks_with_env(repo_path, updates, locks, &[]).await;
+    let until = std::time::Instant::now() + locked_paths::MOST_TIME;
+    enforce_foreign_lfs_locks_with_env(repo_path, updates, locks, &[], until).await;
 }
 
 async fn enforce_foreign_lfs_locks_with_env(
@@ -2169,18 +2389,23 @@ async fn enforce_foreign_lfs_locks_with_env(
     updates: &mut [RefUpdate],
     locks: &[ForeignLock],
     env: &[(&str, &str)],
+    until: std::time::Instant,
 ) {
     if locks.is_empty() {
         return;
     }
-    let locked = locked_paths(locks);
+    let locked = LockedPaths::new(locks);
     let tips = distinct_tips(updates.iter());
-    let refusals = match foreign_lock_refusals(repo_path, &tips, &locked, env).await {
+    let refusals = match foreign_lock_refusals(repo_path, &tips, &locked, env, until).await {
         Ok(refusals) => refusals,
         Err(error) => {
             tracing::warn!(error = %format!("{error:#}"), "server-side LFS lock check failed");
+            let reason = match error.downcast_ref::<LockCheckTooLong>() {
+                Some(too_long) => too_long.to_string(),
+                None => LFS_LOCK_CHECK_UNAVAILABLE.to_string(),
+            };
             tips.iter()
-                .map(|tip| (tip.as_str(), LFS_LOCK_CHECK_UNAVAILABLE.to_string()))
+                .map(|tip| (tip.as_str(), reason.clone()))
                 .collect()
         }
     };
@@ -2196,12 +2421,13 @@ async fn enforce_foreign_lfs_locks_with_env(
 async fn foreign_lock_refusals<'a>(
     repo_path: &Path,
     tips: &'a [String],
-    locked: &std::collections::HashMap<&str, &ForeignLock>,
+    locked: &LockedPaths,
     env: &[(&str, &str)],
+    until: std::time::Instant,
 ) -> Result<std::collections::HashMap<&'a str, String>> {
     let mut refusals = std::collections::HashMap::new();
     if tips.is_empty()
-        || first_locked_path_changed_with_env(repo_path, tips, locked, env)
+        || locked_paths::first_changed(repo_path, tips, locked, env, until)
             .await?
             .is_none()
     {
@@ -2209,13 +2435,13 @@ async fn foreign_lock_refusals<'a>(
     }
     let mut suspects = Suspects::among(tips);
     while let Some(group) = suspects.question() {
-        let changed = first_locked_path_changed_with_env(repo_path, group, locked, env).await?;
+        let changed = locked_paths::first_changed(repo_path, group, locked, env, until).await?;
         suspects.answer(changed.is_none());
     }
     for tip in tips {
         if suspects.failing.contains(tip.as_str()) {
             let one = std::slice::from_ref(tip);
-            let lock = first_locked_path_changed_with_env(repo_path, one, locked, env)
+            let lock = locked_paths::first_changed(repo_path, one, locked, env, until)
                 .await?
                 .with_context(|| format!("{tip} was found to change a locked path and does not"))?;
             refusals.insert(tip.as_str(), lock.refusal());
@@ -2226,14 +2452,6 @@ async fn foreign_lock_refusals<'a>(
     Ok(refusals)
 }
 
-/// `locks` by path, the shape both lock checks match a changed path against.
-fn locked_paths(locks: &[ForeignLock]) -> std::collections::HashMap<&str, &ForeignLock> {
-    locks
-        .iter()
-        .map(|lock| (lock.path.as_str(), lock))
-        .collect()
-}
-
 /// The first of `locks` whose path a commit new to `repo_path` changes: one
 /// reachable from `new_sha` that no branch or tag holds yet — the same "new"
 /// receive-pack enforces (see `enforce_foreign_lfs_locks`).
@@ -2241,6 +2459,8 @@ fn locked_paths(locks: &[ForeignLock]) -> std::collections::HashMap<&str, &Forei
 /// For a merge the server makes: the head of a fork pull request lives under a
 /// ref of the server's own, so its commits count, while a same-repository head is already
 /// on a branch and was checked when it was pushed.
+///
+/// [`LockCheckTooLong`] when there are too many of them to know.
 pub async fn first_foreign_lock_changed(
     repo_path: &Path,
     new_sha: &str,
@@ -2250,7 +2470,8 @@ pub async fn first_foreign_lock_changed(
         return Ok(None);
     }
     let tips = [new_sha.to_string()];
-    first_locked_path_changed_with_env(repo_path, &tips, &locked_paths(locks), &[]).await
+    let until = std::time::Instant::now() + locked_paths::MOST_TIME;
+    locked_paths::first_changed(repo_path, &tips, &LockedPaths::new(locks), &[], until).await
 }
 
 /// The first of `locks` whose path `commit` changes against its parent — or,
@@ -2258,7 +2479,7 @@ pub async fn first_foreign_lock_changed(
 ///
 /// For a commit the server has just made on top of a branch (a web edit, an
 /// applied suggestion), where that one commit is everything the ref move
-/// brings. Not for a merge commit: `diff-tree` lists nothing for one.
+/// brings. [`LockCheckTooLong`] as for [`first_foreign_lock_changed`].
 pub fn foreign_lock_changed_by_commit(
     repo_path: &Path,
     commit: &str,
@@ -2267,119 +2488,8 @@ pub fn foreign_lock_changed_by_commit(
     if locks.is_empty() {
         return Ok(None);
     }
-    let output = crate::cli_gateway::global_gateway()
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("{}", e))?
-        .run(
-            &[
-                "diff-tree",
-                "-r",
-                "-z",
-                "--root",
-                "--no-commit-id",
-                "--name-only",
-                "--no-renames",
-                commit,
-                "--",
-            ],
-            Some(repo_path),
-        )
-        .context("failed to run git diff-tree for the LFS lock check")?;
-    output
-        .ensure_success()
-        .context("git diff-tree for the LFS lock check failed")?;
-    let locked = locked_paths(locks);
-    Ok(output
-        .stdout
-        .split(|byte| *byte == b'\0')
-        .filter_map(|name| std::str::from_utf8(name).ok())
-        .find_map(|name| locked.get(name).map(|lock| (*lock).clone())))
-}
-
-/// The first locked path that a commit reachable from `tips` and new to the
-/// repository changes, with its lock holder.
-///
-/// `git log --name-only` is streamed rather than collected: a first push of a
-/// large history lists every path of every commit, and only one hit is needed.
-/// Leaving early drops the child, which `spawn_async` kills.
-///
-/// `-c`, because `git log` lists no paths at all for a merge commit by default:
-/// a merge whose result changes a locked path that neither parent changed —
-/// an edit made in the merge itself — went through. The combined form names
-/// exactly the paths the merge result differs from every parent in, so a clean
-/// merge of work already checked still lists nothing.
-async fn first_locked_path_changed_with_env(
-    repo_path: &Path,
-    tips: &[String],
-    locked: &std::collections::HashMap<&str, &ForeignLock>,
-    env: &[(&str, &str)],
-) -> Result<Option<ForeignLock>> {
-    use tokio::io::AsyncBufReadExt;
-
-    let mut child = crate::cli_gateway::global_gateway()
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("{}", e))?
-        .spawn_async_with_env(
-            &[
-                "log",
-                "--format=",
-                "--name-only",
-                "-c",
-                "-z",
-                "--no-renames",
-                "--stdin",
-                "--not",
-                "--branches",
-                "--tags",
-                "--",
-            ],
-            Some(repo_path),
-            env,
-        )
-        .await
-        .context("failed to spawn git log for the LFS lock check")?;
-    // Git reads the whole list before it says anything. One that ended early
-    // tells why in its exit status, which is looked at below.
-    let mut stdin = child.stdin.take().context("git log has no stdin")?;
-    let list = tips.join("\n") + "\n";
-    if let Err(error) = stdin.write_all(list.as_bytes()).await {
-        tracing::debug!(%error, "git log did not read all it was asked about");
-    }
-    drop(stdin);
-    let stdout = child.stdout.take().context("git log has no stdout")?;
-    let mut paths = BufReader::new(stdout);
-    let mut path = Vec::new();
-    loop {
-        path.clear();
-        if paths
-            .read_until(b'\0', &mut path)
-            .await
-            .context("failed to read git log output for the LFS lock check")?
-            == 0
-        {
-            break;
-        }
-        let name = path.strip_suffix(b"\0").unwrap_or(&path);
-        if let Some(lock) = std::str::from_utf8(name)
-            .ok()
-            .and_then(|name| locked.get(name))
-        {
-            return Ok(Some((*lock).clone()));
-        }
-    }
-
-    let status = child.wait().await.context("failed to wait for git log")?;
-    if !status.success() {
-        let mut stderr = Vec::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            pipe.read_to_end(&mut stderr).await?;
-        }
-        bail!(
-            "git log for the LFS lock check failed ({status}): {}",
-            String::from_utf8_lossy(&stderr).trim()
-        );
-    }
-    Ok(None)
+    let until = std::time::Instant::now() + locked_paths::MOST_TIME;
+    locked_paths::changed_by(repo_path, commit, &LockedPaths::new(locks), until)
 }
 
 /// Interpret `git log --format=%G?` without turning an unavailable verifier
@@ -4741,15 +4851,46 @@ mod push_policy_tests {
         pack: &[u8],
         policy: &PushPolicy,
     ) -> Vec<RefUpdate> {
+        try_push(repo, old, new, pack, policy).await.unwrap()
+    }
+
+    async fn try_push(
+        repo: &Path,
+        old: &str,
+        new: &str,
+        pack: &[u8],
+        policy: &PushPolicy,
+    ) -> anyhow::Result<Vec<RefUpdate>> {
         let command = format!("{old} {new} refs/heads/main\0report-status\n");
         let mut request = pkt(command.as_bytes());
         request.extend_from_slice(b"0000");
         request.extend_from_slice(pack);
         let mut reader = BufReader::new(Cursor::new(request));
-        process_push_with_rejections(repo, &mut reader, policy, &AppliedRefUpdates::new())
-            .await
-            .unwrap()
-            .updates
+        let applied = AppliedRefUpdates::new();
+        let pushed = process_push_with_rejections(repo, &mut reader, policy, &applied).await?;
+        Ok(pushed.updates)
+    }
+
+    /// Push options are not offered, and lines sent as if they were stand where
+    /// the pack begins: the push is refused, not read as something else.
+    #[tokio::test]
+    async fn push_options_are_not_offered_and_not_taken() {
+        let offered = super::CAPABILITIES;
+        assert!(!offered.contains("push-options"), "{offered}");
+
+        let served = Served::new();
+        let next = commit(&served.work, "next.txt", "next\n");
+        let pack = pack_from(&served.work);
+        let mut with_options = pkt(b"ci.skip\n");
+        with_options.extend_from_slice(b"0000");
+        with_options.extend_from_slice(&pack);
+        let policy = PushPolicy::default();
+        let refused = try_push(&served.bare, &served.base, &next, &with_options, &policy).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(branch(&served.bare, "main"), Some(served.base.clone()));
+
+        let taken = push_real_pack(&served.bare, &served.base, &next, &pack, &policy).await;
+        assert_eq!(outcome(&taken, "refs/heads/main").status, "ok");
     }
 
     #[tokio::test]
@@ -5276,6 +5417,36 @@ mod push_policy_tests {
         );
     }
 
+    /// Taking `main` into one's own branch brings the holder's work along, and
+    /// that is not a change of the person who merges — compared with the first
+    /// parent, or with the old tip of the branch, it would look like one.
+    #[tokio::test]
+    async fn merging_the_lock_holder_s_work_into_another_branch_is_not_refused() {
+        let served = Served::new();
+        let holders = commit(&served.work, "castle.level", "alice's castle\n");
+        served.publish(&holders, "main");
+        git(&served.work, &["reset", "-q", "--hard", &served.base]);
+        let topic = commit(&served.work, "free.txt", "bob's work\n");
+        served.publish(&topic, "topic");
+        git(
+            &served.work,
+            &["merge", "-q", "--no-ff", "-m", "take main", &holders],
+        );
+        let merged = git(&served.work, &["rev-parse", "HEAD"]);
+        served.deliver_objects(&merged);
+
+        let updates = push(
+            &served.bare,
+            &[(&topic, &merged, "refs/heads/topic")],
+            &alice_holds("castle.level"),
+        )
+        .await;
+
+        let update = outcome(&updates, "refs/heads/topic");
+        assert_eq!(update.status, "ok", "{}", update.message);
+        assert_eq!(branch(&served.bare, "topic"), Some(merged));
+    }
+
     /// The lock holds an edit made inside a merge commit — one neither parent
     /// carries — and lets a clean merge of already-pushed work through.
     #[tokio::test]
@@ -5325,6 +5496,195 @@ mod push_policy_tests {
         );
     }
 
+    /// Why a new branch at `tip` is refused while alice holds `path`, if it is.
+    /// The branch is not written, so the commits stay new for the next question.
+    async fn lock_refusal(served: &Served, tip: &str, path: &str) -> Option<String> {
+        served.deliver_objects(tip);
+        let mut updates = vec![RefUpdate {
+            old_sha: NULL_SHA1.to_string(),
+            new_sha: tip.to_string(),
+            refname: "refs/heads/asked".to_string(),
+            status: "ok".to_string(),
+            message: String::new(),
+        }];
+        let locks = alice_holds(path).foreign_locks;
+        super::enforce_foreign_lfs_locks(&served.bare, &mut updates, &locks).await;
+        let update = updates.remove(0);
+        (update.status == "error").then_some(update.message)
+    }
+
+    /// card_a4db13fd644c: the check looks only at the way to a locked path, and
+    /// every way of changing what is there is still a change.
+    #[tokio::test]
+    async fn a_locked_path_is_found_however_it_is_changed() {
+        const CASTLE: &str = "art/level/castle.level";
+        const ODD: &str = "art/[x]*:(glob)?.png";
+
+        let served = Served::new();
+        let work = &served.work;
+        std::fs::create_dir_all(work.join("art/level")).unwrap();
+        for file in [CASTLE, ODD, "art/x.png", "swap"] {
+            std::fs::write(work.join(file), format!("{file}\n")).unwrap();
+        }
+        git(work, &["add", "."]);
+        git(work, &["commit", "-q", "-m", "files"]);
+        let files = git(work, &["rev-parse", "HEAD"]);
+        served.publish(&files, "main");
+        let commit_all = |message: &str| {
+            git(work, &["add", "-A"]);
+            git(work, &["commit", "-q", "-m", message]);
+            git(work, &["rev-parse", "HEAD"])
+        };
+        let start_over = || git(work, &["reset", "-q", "--hard", &files]);
+
+        std::fs::write(work.join(CASTLE), "bob's castle\n").unwrap();
+        commit_all("edit");
+        git(work, &["revert", "--no-edit", "HEAD"]);
+        let edited_and_back = git(work, &["rev-parse", "HEAD"]);
+        start_over();
+        git(work, &["mv", "art", "drawings"]);
+        let directory_moved = commit_all("move the directory");
+        start_over();
+        std::fs::remove_file(work.join("swap")).unwrap();
+        std::fs::create_dir(work.join("swap")).unwrap();
+        std::fs::write(work.join("swap/inner"), "x").unwrap();
+        let file_to_directory = commit_all("a directory for a file");
+        start_over();
+        std::fs::remove_dir_all(work.join("art/level")).unwrap();
+        std::fs::write(work.join("art/level"), "x").unwrap();
+        let directory_to_file = commit_all("a file for a directory");
+        start_over();
+        git(work, &["update-index", "--chmod=+x", CASTLE]);
+        git(work, &["commit", "-q", "-m", "mode"]);
+        let mode = git(work, &["rev-parse", "HEAD"]);
+        start_over();
+        std::fs::write(work.join(ODD), "odd\n").unwrap();
+        let odd = commit_all("odd name");
+
+        for (what, tip, path, refused) in [
+            ("edited and back", &edited_and_back, CASTLE, true),
+            ("directory moved", &directory_moved, CASTLE, true),
+            (
+                "directory moved in",
+                &directory_moved,
+                "drawings/level/castle.level",
+                true,
+            ),
+            (
+                "name of a moved directory",
+                &directory_moved,
+                "art/level",
+                false,
+            ),
+            ("directory for a file", &file_to_directory, "swap", true),
+            (
+                "in the place of a file",
+                &file_to_directory,
+                "swap/inner",
+                true,
+            ),
+            ("under a file", &file_to_directory, "swap/inner/none", false),
+            ("beside it", &file_to_directory, CASTLE, false),
+            ("file for a directory", &directory_to_file, CASTLE, true),
+            ("the file itself", &directory_to_file, "art/level", true),
+            ("mode", &mode, CASTLE, true),
+            ("odd name", &odd, ODD, true),
+            ("not a pattern", &odd, "art/*", false),
+            ("not a pattern for others", &odd, "art/x.png", false),
+        ] {
+            let expected = refused.then(|| format!("path '{path}' is locked by alice"));
+            assert_eq!(lock_refusal(&served, tip, path).await, expected, "{what}");
+        }
+    }
+
+    /// Out of time is not the same as nothing found: the ref is refused, and
+    /// its owner reads what to do about it.
+    #[tokio::test]
+    async fn a_lock_check_that_runs_out_of_time_refuses_and_says_so() {
+        let served = Served::new();
+        let free = commit(&served.work, "free.txt", "anyone may edit this\n");
+        served.deliver_objects(&free);
+        let locks = alice_holds("castle.level").foreign_locks;
+        let now = std::time::Instant::now();
+        for (until, status) in [(now, "error"), (now + super::locked_paths::MOST_TIME, "ok")] {
+            let mut updates = vec![RefUpdate {
+                old_sha: served.base.clone(),
+                new_sha: free.clone(),
+                refname: "refs/heads/main".to_string(),
+                status: "ok".to_string(),
+                message: String::new(),
+            }];
+            super::enforce_foreign_lfs_locks_with_env(
+                &served.bare,
+                &mut updates,
+                &locks,
+                &[],
+                until,
+            )
+            .await;
+            assert_eq!(updates[0].status, status, "{}", updates[0].message);
+            if status == "error" {
+                assert_eq!(updates[0].message, super::LockCheckTooLong.to_string());
+                assert!(updates[0].message.contains("in the time allowed"));
+            }
+        }
+    }
+
+    /// Two entries of one name: a reader that takes one of them may be shown the
+    /// harmless one. Git makes no such tree, but a push can bring one.
+    #[tokio::test]
+    async fn a_tree_that_names_a_locked_path_twice_is_refused() {
+        use gix::objs::Write as _;
+
+        let served = Served::new();
+        let repo = crate::repository::open(&served.bare).unwrap();
+        let old = repo.write_blob("alice's castle\n").unwrap().detach();
+        let new = repo.write_blob("bob's castle\n").unwrap().detach();
+        let commit_of = |entries: &[(&str, gix::ObjectId)], parent: &str| {
+            let mut tree = Vec::new();
+            for (name, id) in entries {
+                tree.extend_from_slice(format!("100644 {name}\0").as_bytes());
+                tree.extend_from_slice(id.as_slice());
+            }
+            let tree = repo
+                .objects
+                .write_buf(gix::objs::Kind::Tree, &tree)
+                .unwrap();
+            let tree = tree.to_string();
+            git(
+                &served.bare,
+                &["commit-tree", &tree, "-p", parent, "-m", "tree"],
+            )
+        };
+        let first = commit_of(&[("castle.level", old)], &served.base);
+        git(&served.bare, &["update-ref", "refs/heads/main", &first]);
+        let locks = alice_holds("castle.level").foreign_locks;
+        for (entries, refused) in [
+            (&[("castle.level", old), ("castle.level", new)][..], true),
+            (&[("castle.level", new), ("castle.level", old)][..], true),
+            (&[("castle.level", old), ("dir/castle", new)][..], true),
+            (
+                &[("castle.level", old), ("twice", new), ("twice", old)][..],
+                false,
+            ),
+        ] {
+            let mut updates = vec![RefUpdate {
+                old_sha: first.clone(),
+                new_sha: commit_of(entries, &first),
+                refname: "refs/heads/main".to_string(),
+                status: "ok".to_string(),
+                message: String::new(),
+            }];
+            super::enforce_foreign_lfs_locks(&served.bare, &mut updates, &locks).await;
+            let expected = if refused {
+                LFS_LOCK_CHECK_UNAVAILABLE
+            } else {
+                ""
+            };
+            assert_eq!(updates[0].message, expected, "{entries:?}");
+        }
+    }
+
     /// A `refs/replace/<E>` already in the repository — from before such
     /// pushes were refused — must not answer the lock check for `E`: the
     /// branch receives `E`, so `E` is what is read (card_03ed757463d4).
@@ -5365,7 +5725,7 @@ mod push_policy_tests {
     #[tokio::test]
     async fn a_lock_check_that_cannot_run_refuses_rather_than_admits() {
         let served = Served::new();
-        // An object id the repository does not have: `git log` cannot walk
+        // An object id the repository does not have: `git rev-list` cannot walk
         // from it, which is the check failing, not the pusher. A push can no
         // longer get such a tip this far — the connectivity check refuses it
         // first — so the lock check is driven directly; the push below shows
@@ -5779,6 +6139,173 @@ mod push_policy_tests {
         assert!(up.message.contains(&two), "{}", up.message);
         let down = outcome(&updates, "refs/heads/down");
         assert_eq!(down.status, "ok", "{}", down.message);
+    }
+
+    /// A key registered for the committer of the fixtures, and where its private
+    /// half is.
+    fn signing_key(dir: &Path) -> (crate::signatures::RegisteredSigningKey, String) {
+        let private = dir.join("signing-key");
+        let ssh_keygen = |args: &[&str], file: &Path| {
+            let output = std::process::Command::new("ssh-keygen")
+                .args(args)
+                .arg(file)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "ssh-keygen {args:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        ssh_keygen(&["-q", "-t", "ed25519", "-N", "", "-f"], &private);
+        let public = private.with_extension("pub");
+        let listed = ssh_keygen(&["-lf"], &public);
+        let key = crate::signatures::RegisteredSigningKey {
+            kind: crate::signatures::SigningKeyKind::Ssh,
+            public_key: std::fs::read_to_string(public).unwrap(),
+            fingerprint: listed.split_whitespace().nth(1).unwrap().to_string(),
+            email: "fixture@example.invalid".into(),
+        };
+        (key, private.to_string_lossy().into_owned())
+    }
+
+    /// `count` commits on `parent`, one on top of the other, signed with `key`.
+    fn signed_chain(repo: &Path, parent: &str, count: usize, key: &str) -> Vec<String> {
+        let tree = git(repo, &["rev-parse", &format!("{parent}^{{tree}}")]);
+        let key = format!("user.signingkey={key}");
+        let mut parent = parent.to_string();
+        (0..count)
+            .map(|number| {
+                parent = git(
+                    repo,
+                    &[
+                        "-c",
+                        "gpg.format=ssh",
+                        "-c",
+                        &key,
+                        "commit-tree",
+                        "-S",
+                        &tree,
+                        "-p",
+                        &parent,
+                        "-m",
+                        &format!("signed {number}"),
+                    ],
+                );
+                parent.clone()
+            })
+            .collect()
+    }
+
+    /// card_455e0b5ad45b: git was started for every commit of a push, to say of
+    /// that one whether its signature is good.
+    #[tokio::test]
+    async fn the_signatures_of_a_push_are_checked_by_one_git() {
+        let served = Served::new();
+        let repo = served.bare.as_path();
+        let (key, private) = signing_key(&served.work);
+        let policy = PushPolicy {
+            require_signed_refs: vec!["refs/heads/*".into()],
+            signing_keys: vec![key],
+            ..PushPolicy::default()
+        };
+        let checks = |started: &[String]| {
+            let is_check = |command: &&String| command.split(' ').any(|word| word == "log");
+            started.iter().filter(is_check).count()
+        };
+        let chain = signed_chain(repo, &served.base, 8, &private);
+        let base = served.base.clone();
+        let to = |old: &str, new: &str, name: &str| {
+            let refname = format!("refs/heads/{name}");
+            git(repo, &["update-ref", &refname, old]);
+            (old.to_string(), new.to_string(), refname)
+        };
+
+        // One branch, and then several that have most of their commits in common.
+        let one = [to(&base, &chain[7], "one")];
+        let (updates, started) = push_counting(repo, &one, &policy).await;
+        assert_all_landed(&updates);
+        assert_eq!(checks(&started), 1, "{started:#?}");
+        let several = [
+            to(&base, &chain[6], "two"),
+            to(&chain[1], &chain[5], "three"),
+        ];
+        let (updates, started) = push_counting(repo, &several, &policy).await;
+        assert_all_landed(&updates);
+        assert_eq!(checks(&started), 1, "{started:#?}");
+
+        // The commit without a signature is named, wherever it is.
+        let unsigned = siblings(repo, &chain[3], 1).remove(0);
+        let tip = signed_chain(repo, &unsigned, 3, &private).remove(2);
+        let one = [to(&base, &tip, "four")];
+        let several = [to(&base, &tip, "five"), to(&base, &chain[2], "six")];
+        for commands in [&one[..], &several[..]] {
+            let (updates, started) = push_counting(repo, commands, &policy).await;
+            assert_eq!(updates[0].status, "error");
+            assert!(updates[0].message.contains(&unsigned), "{updates:?}");
+            assert_all_landed(&updates[1..]);
+            assert_eq!(checks(&started), 1, "{started:#?}");
+        }
+    }
+
+    /// Signatures that were not all checked in time are no good signatures, and the
+    /// push is told what to do about it. One that is known to be bad is named still.
+    #[tokio::test]
+    async fn signatures_that_take_too_long_refuse_the_ref_with_the_reason() {
+        let served = Served::new();
+        let repo = served.bare.as_path();
+        let (key, private) = signing_key(&served.work);
+        let chain = signed_chain(repo, &served.base, 3, &private);
+        let update = |tip: &str, name: &str| RefUpdate {
+            old_sha: served.base.clone(),
+            new_sha: tip.to_string(),
+            refname: format!("refs/heads/{name}"),
+            status: "ok".into(),
+            message: String::new(),
+        };
+        let one = vec![update(&chain[2], "one")];
+        let two = vec![update(&chain[2], "one"), update(&chain[0], "two")];
+        let rules = ["refs/heads/*".to_string()];
+        let keys = [key];
+        let start = super::SignatureTime::from_now;
+        for (time, reason) in [
+            (start(Default::default()), None),
+            (
+                super::SignatureTime {
+                    until: std::time::Instant::now(),
+                    is_abandoned: Default::default(),
+                },
+                Some(super::SIGNATURES_TOO_LONG),
+            ),
+            // The first answer of git is the last that is waited for.
+            (
+                start(std::sync::Arc::new(true.into())),
+                Some(super::SIGNATURES_TOO_LONG),
+            ),
+        ] {
+            for updates in [&one, &two] {
+                let mut updates = updates.clone();
+                super::enforce_signed_commit_policies_with_env(
+                    repo,
+                    &mut updates,
+                    &rules,
+                    &keys,
+                    &[],
+                    &time,
+                );
+                let said = updates[0].message.as_str();
+                assert_eq!(said, reason.unwrap_or_default());
+                assert_eq!(updates[0].status == "ok", reason.is_none());
+            }
+        }
+
+        let verdicts = super::Verdicts {
+            known: [("good".to_string(), Ok(true)), ("bad".into(), Ok(false))].into(),
+            failure: None,
+        };
+        assert!(verdicts.refuse("bad") && !verdicts.refuse("good") && !verdicts.refuse("late"));
+        assert!(verdicts.unknown("good").is_none());
+        assert!(matches!(
+            verdicts.unknown("late"),
+            Some(super::RequiredSignatureError::TooLong)
+        ));
     }
 
     /// An old value the client made up is that ref's trouble only.

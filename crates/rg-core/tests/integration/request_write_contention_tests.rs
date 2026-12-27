@@ -175,9 +175,16 @@ async fn a_wiki_edit_outlasts_a_writer_that_holds_the_database_for_seconds() {
     let (holder, releaser) = hold_the_write_lock(&db).await;
 
     let started = std::time::Instant::now();
-    let edited =
-        rg_core::wiki::service::update_page(&db, repo_id, "Home", "second", None, Some(owner))
-            .await;
+    let edited = rg_core::wiki::service::update_page(
+        &db,
+        repo_id,
+        "Home",
+        "second",
+        None,
+        Some(owner),
+        None,
+    )
+    .await;
 
     holder.await.expect("the holding writer finished");
     releaser.await.expect("the releaser finished");

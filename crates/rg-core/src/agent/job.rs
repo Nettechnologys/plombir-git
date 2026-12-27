@@ -146,11 +146,13 @@ pub struct NotHandedOut(pub String);
 /// The credentials and environment of the job of `pipeline`, if it is an
 /// agent run's (`Ok(None)` for any other pipeline).
 ///
-/// `Ok(Some(Err(..)))` is a job that must not run: its attempt is not the
-/// run's current one, or the run is over. The caller settles it failed with
-/// that reason rather than handing it out.
+/// `Ok(Some(Err(..)))` is a job that must not run: agents are switched off on
+/// this server (`agents_enabled`, `[agents] enabled`), its attempt is not the
+/// run's current one, the run is over, or its bot or the bot's owner is disabled. The
+/// caller settles it failed with that reason rather than handing it out.
 pub async fn job_credentials(
     db: &DatabaseConnection,
+    agents_enabled: bool,
     encryption_key: &str,
     server_url: Option<&str>,
     pipeline: &pipeline::Model,
@@ -159,6 +161,9 @@ pub async fn job_credentials(
         return Ok(None);
     }
     let refuse = |why: &str| Ok(Some(Err(NotHandedOut(why.to_string()))));
+    if !agents_enabled {
+        return refuse(super::run::SWITCHED_OFF);
+    }
     let Some((run, attempt)) =
         rg_db::ops::agent_run_ops::attempt_of_pipeline(db, pipeline.id).await?
     else {
@@ -181,6 +186,11 @@ pub async fn job_credentials(
     let bot = rg_db::ops::user_ops::find_by_id(db, run.bot_id)
         .await?
         .context("the agent run's bot is gone")?;
+    // Asked here too: whatever ends the run may not have come by yet, and the
+    // key handed out is the owner's.
+    if let Some(reason) = super::run::bot_standing(db, &bot).await?.refusal() {
+        return refuse(reason);
+    }
     let Some(saved) = super::profile::get(db, &bot).await? else {
         return refuse("the bot has no agent profile any more");
     };

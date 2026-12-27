@@ -25,14 +25,14 @@
     border-bottom: 1px solid;
     z-index: 50;
   }
-  .info { background: rgba(46, 164, 255, 0.15); color: #6db7ff; border-bottom-color: rgba(88, 166, 255, 0.4); }
+  .info { background: var(--accent-weak); color: var(--accent-weak-text); border-bottom-color: var(--accent); }
   .warning { background: var(--warning-bg); color: var(--warning-text); border-bottom-color: var(--warning-border); }
-  .error { background: rgba(248, 81, 73, 0.15); color: var(--red, #f85149); border-bottom-color: rgba(248, 81, 73, 0.45); }
+  .error { background: var(--danger-bg); color: var(--danger-text); border-bottom-color: var(--error-border); }
   .banner-text { flex: 1; }
   .banner-close {
     background: none; border: none; cursor: pointer;
-    font-size: 14px; opacity: 0.6; padding: 2px 6px; border-radius: 3px;
+    font-size: 14px; padding: 2px 6px; border-radius: 3px;
     color: inherit;
   }
-  .banner-close:hover { opacity: 1; background: rgba(0,0,0,0.05); }
+  .banner-close:hover { opacity: 1; background: var(--neutral-bg); }
 </style>

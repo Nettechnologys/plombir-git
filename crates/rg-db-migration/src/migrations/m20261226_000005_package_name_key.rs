@@ -22,7 +22,9 @@ use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseBackend, Statement, Va
 use super::m20261226_000003_identifiers_keep_their_case_mysql::{
     case_sensitive_collation, columns_in_another_collation,
 };
-use super::resumable::{add_column_if_absent, create_index_if_absent, has_this_column, taken};
+use super::resumable::{
+    add_column_if_absent, create_index_if_absent, has_this_column, has_this_index, taken,
+};
 use crate::package_name_key::package_name_key;
 
 const UNIQUE_INDEX: &str = "uq_packages_registry_protocol_name_key";
@@ -112,6 +114,13 @@ impl MigrationTrait for Migration {
         let db = manager.get_connection();
         let mut key = ColumnDef::new(Packages::ProtocolNameKey);
         key.string().null();
+        let unique = Index::create()
+            .unique()
+            .col(Packages::PackageRegistryId)
+            .col(Packages::ProtocolNameKey)
+            .to_owned();
+        // Asked first: MySQL would keep the column of a migration refused later.
+        has_this_index(manager, "packages", UNIQUE_INDEX, &unique).await?;
         if manager.get_database_backend() == DatabaseBackend::MySql {
             // The names of the other protocols go in as they are written, so
             // the column has to keep their case like `name` itself. The helpers
@@ -137,19 +146,7 @@ impl MigrationTrait for Migration {
         } else {
             add_column_if_absent(manager, Packages::Table, &mut key).await?;
         }
-        // Before the keys: an index of this name that is not this one stops the
-        // migration, and MySQL would keep the keys written until then.
-        create_index_if_absent(
-            manager,
-            Packages::Table,
-            UNIQUE_INDEX,
-            Index::create()
-                .unique()
-                .col(Packages::PackageRegistryId)
-                .col(Packages::ProtocolNameKey)
-                .to_owned(),
-        )
-        .await?;
+        create_index_if_absent(manager, Packages::Table, UNIQUE_INDEX, unique).await?;
         backfill_keys(db).await
     }
 

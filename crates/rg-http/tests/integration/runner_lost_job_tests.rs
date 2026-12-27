@@ -185,7 +185,7 @@ impl Seeded {
 
     /// What a runner of protocol 9 sends when it asks for work or says it is
     /// alive, holding `held`.
-    async fn call(
+    pub(crate) async fn call(
         &self,
         method: reqwest::Method,
         base: &str,
@@ -262,7 +262,11 @@ impl Seeded {
     /// Nothing has been heard about the job for five minutes. The runner
     /// itself was heard a moment ago.
     async fn job_unheard_of(&self, db: &rg_db::DatabaseConnection) {
-        let then = chrono::Utc::now().naive_utc() - chrono::Duration::minutes(5);
+        self.job_unheard_of_for(db, 5).await;
+    }
+
+    async fn job_unheard_of_for(&self, db: &rg_db::DatabaseConnection, minutes: i64) {
+        let then = chrono::Utc::now().naive_utc() - chrono::Duration::minutes(minutes);
         db.execute_unprepared(&format!(
             "UPDATE pipeline_jobs SET updated_at = '{}' WHERE id = {}",
             then.format("%Y-%m-%d %H:%M:%S"),
@@ -289,7 +293,7 @@ impl Seeded {
     }
 }
 
-async fn job_log(db: &rg_db::DatabaseConnection, job_id: i64) -> String {
+pub(crate) async fn job_log(db: &rg_db::DatabaseConnection, job_id: i64) -> String {
     rg_db::ops::pipeline_ops::get_job_log_slice(db, job_id, 0, 100_000)
         .await
         .unwrap()
@@ -520,6 +524,110 @@ async fn a_runner_that_names_no_jobs_keeps_its_job_alive_by_its_heartbeat() {
     );
     assert_eq!(post(format!("{job}/finish")).await.unwrap().status(), 200);
     assert_eq!(seeded.pipeline_status(&db).await, "success");
+}
+
+/// card_4c392c81a2fd: the runner of v0.4.6 gave up on reporting a job that ended
+/// while the server was down, and went back to asking for work. It runs one job
+/// at a time, so by asking it says that it has none; its heartbeat went on
+/// keeping the job `running` for as long as the runner lived.
+#[tokio::test]
+async fn a_runner_that_names_no_jobs_and_asks_for_work_has_let_go_of_its_job() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let scratch = tempfile::tempdir().unwrap();
+    let state = crate::common::build_test_app_state(db.clone(), scratch.path().to_path_buf());
+    let lost = seed(&base, &db, "old-idle", "echo deploy").await;
+    let client = reqwest::Client::new();
+    let ask = |method: Method, path: String| {
+        client
+            .request(method, lost.url(&base, &path))
+            .bearer_auth(&lost.token)
+            .header(PROTOCOL, "8")
+            .send()
+    };
+    let poll = || ask(Method::GET, "jobs/poll?timeout=1".to_string());
+    let about = |job: &Seeded, what: &str| format!("jobs/{}/{what}", job.job_id);
+    assert_eq!(poll().await.unwrap().status(), StatusCode::OK);
+    let started = ask(Method::POST, about(&lost, "start")).await.unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+
+    // A question about the job is a word about it, whoever else asks for work.
+    lost.silent_for(&db, 11).await;
+    let status = ask(Method::GET, about(&lost, "status")).await.unwrap();
+    assert_eq!(status.status(), StatusCode::OK);
+    rg_http::sweep_stuck_jobs(&state).await;
+    assert_eq!(lost.job(&db).await.status, "running");
+
+    // It asks for work, and is alive, and says nothing about the job.
+    lost.silent_for(&db, 11).await;
+    assert_eq!(poll().await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(lost.runner_status(&db).await, "online");
+    let beat = || ask(Method::POST, "heartbeat".to_string());
+    assert_eq!(beat().await.unwrap().status(), StatusCode::OK);
+
+    // Nor does it while it runs another one.
+    let next = lost.next_job(&db).await;
+    assert_eq!(poll().await.unwrap().status(), StatusCode::OK);
+    let started = ask(Method::POST, about(&next, "start")).await.unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+    next.job_unheard_of(&db).await;
+    assert_eq!(beat().await.unwrap().status(), StatusCode::OK);
+
+    rg_http::sweep_stuck_jobs(&state).await;
+    assert_eq!(lost.job(&db).await.status, "failed");
+    assert_eq!(lost.pipeline_status(&db).await, "failed");
+    let log = job_log(&db, lost.job_id).await;
+    assert!(log.contains("it is not run again by itself"), "{log:?}");
+    let next = next.job(&db).await;
+    assert_eq!(next.status, "running");
+    assert!(
+        next.updated_at.unwrap() > chrono::Utc::now().naive_utc() - chrono::Duration::minutes(1)
+    );
+}
+
+/// Two processes of an old runner may share a registration. The one without a
+/// job asks for work and sends its heartbeat, so the runner is never silent, and
+/// what the other says about its job must count all the same.
+#[tokio::test]
+async fn what_a_runner_says_about_a_job_keeps_it_alive_whatever_else_the_runner_says() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let scratch = tempfile::tempdir().unwrap();
+    let state = crate::common::build_test_app_state(db.clone(), scratch.path().to_path_buf());
+    let held = seed(&base, &db, "two-processes", "echo deploy").await;
+    let client = reqwest::Client::new();
+    let ask = |method: Method, path: String| {
+        client
+            .request(method, held.url(&base, &path))
+            .bearer_auth(&held.token)
+            .header(PROTOCOL, "8")
+    };
+    let job = format!("jobs/{}", held.job_id);
+    let poll = || ask(Method::GET, "jobs/poll?timeout=1".to_string()).send();
+    assert_eq!(poll().await.unwrap().status(), StatusCode::OK);
+    let started = ask(Method::POST, format!("{job}/start")).send().await;
+    assert_eq!(started.unwrap().status(), StatusCode::OK);
+
+    for (what, word) in [
+        ("status", ask(Method::GET, format!("{job}/status"))),
+        (
+            "a piece of the log",
+            ask(Method::POST, format!("{job}/log"))
+                .header("x-job-log-seq", "0")
+                .body("building\n"),
+        ),
+    ] {
+        // The other process: the runner has just been heard of.
+        assert_eq!(poll().await.unwrap().status(), StatusCode::NO_CONTENT);
+        let beat = ask(Method::POST, "heartbeat".to_string()).send().await;
+        assert_eq!(beat.unwrap().status(), StatusCode::OK);
+        held.job_unheard_of_for(&db, 11).await;
+
+        assert_eq!(word.send().await.unwrap().status(), StatusCode::OK);
+        rg_http::sweep_stuck_jobs(&state).await;
+        let kept = held.job(&db).await;
+        assert_eq!(kept.status, "running", "{what}");
+        let minute_ago = chrono::Utc::now().naive_utc() - chrono::Duration::minutes(1);
+        assert!(kept.updated_at.unwrap() > minute_ago, "{what}");
+    }
 }
 
 // ── The real runner ─────────────────────────────────────────────
@@ -850,6 +958,82 @@ async fn a_stop_after_the_script_ended_does_not_run_it_again() {
             .map(|path| (path, "success".to_string())),
         "a job that had run went back to the queue"
     );
+}
+
+/// card_a1952ba0d806: nobody knows how far an interrupted job got, so it ends,
+/// and running it again is a person's decision, as on GitHub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_a_stop_interrupted_ends_with_the_reason_and_does_not_run_again() {
+    for (name, step) in [("stop-in-script", false), ("stop-in-a-step", true)] {
+        let (base, db) = spawn_test_app_with_db().await;
+        let scratch = tempfile::tempdir().unwrap();
+        let ran = scratch.path().join("ran");
+        let script = format!(
+            "PATH=/usr/bin:/bin; echo run >> '{}'; exec sleep 120",
+            ran.display()
+        );
+        let extras = Extras {
+            step,
+            ..Extras::default()
+        };
+        let seeded = seed_with(&base, &db, name, &script, extras).await;
+
+        let agent = Agent::start(&base, &seeded);
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        while runs(&ran) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the job never started"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        agent.stopped().await;
+
+        assert_eq!(seeded.job(&db).await.status, "failed", "{name}");
+        assert_eq!(seeded.pipeline_status(&db).await, "failed", "{name}");
+        assert_eq!(seeded.runner_status(&db).await, "offline", "{name}");
+        let log = job_log(&db, seeded.job_id).await;
+        assert!(log.contains("its runner was stopped"), "{name}: {log:?}");
+        assert!(seeded.poll(&base, "none").await.is_none(), "{name}");
+        assert_eq!(runs(&ran), 1, "{name}");
+    }
+}
+
+/// Nothing of the job has run yet, so another runner may have it: a runner that
+/// is updated loses no job it was only getting ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_whose_first_step_has_not_begun_goes_back_to_the_queue_with_a_stop() {
+    for (name, step) in [("stop-before-script", false), ("stop-before-step", true)] {
+        let stall = Arc::new(Stall {
+            method: Method::GET,
+            path: "/workspace",
+            answers: AtomicUsize::new(0),
+            stalled: AtomicUsize::new(0),
+        });
+        let layer = axum::middleware::from_fn_with_state(stall.clone(), through_the_stall);
+        let (base, db) = spawn_app_behind(|app| app.layer(layer)).await;
+        let extras = Extras {
+            step,
+            ..Extras::default()
+        };
+        let seeded = seed_with(&base, &db, name, "true", extras).await;
+
+        let agent = Agent::start(&base, &seeded);
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        while stall.stalled.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the runner never asked for the workspace"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(seeded.job(&db).await.status, "running", "{name}");
+        agent.stopped().await;
+
+        let job = seeded.job(&db).await;
+        assert_eq!((job.status.as_str(), job.runner_id), ("pending", None));
+        assert_eq!(seeded.runner_status(&db).await, "offline", "{name}");
+    }
 }
 
 /// A list that cannot be read is no list: taking it for a shorter one would end

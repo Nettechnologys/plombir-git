@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
 use crate::common::{self, TestSshServer};
 
@@ -240,4 +240,51 @@ async fn a_wrong_password_still_counts_on_an_mfa_account() {
     );
 
     h.server.abort();
+}
+
+/// A password an administrator chose opens nothing here, and one its holder
+/// chose through a mailed link does (card_efd87ae9f1f0; the registry and sudo
+/// are held by `rg-http/tests/integration/account_self_service_tests.rs`).
+#[tokio::test]
+async fn a_password_chosen_through_a_mailed_link_opens_the_password_door() {
+    let harness = harness("ssh_mailed_link").await;
+    // The harness makes an account of an external provider, whose password an
+    // administrator does not reset.
+    rg_db::entities::user::ActiveModel {
+        id: Set(harness.user_id),
+        auth_provider: Set("local".to_string()),
+        ..Default::default()
+    }
+    .update(&harness.db)
+    .await
+    .expect("make it a local account");
+    let temporary = rg_core::user::account::reset_password(&harness.db, harness.user_id)
+        .await
+        .expect("reset by an administrator")
+        .temporary_password;
+    assert!(!harness.try_password(&temporary).await);
+
+    let link = rg_db::ops::password_reset_token_ops::create(
+        &harness.db,
+        harness.user_id,
+        "digest-of-the-mailed-link",
+        chrono::Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await
+    .expect("issue a link");
+    let own = "H4nk$own";
+    let hash = rg_core::auth::password::hash_password(own).await.unwrap();
+    rg_db::ops::password_reset_token_ops::complete_password_reset(
+        &harness.db,
+        link.id,
+        harness.user_id,
+        &hash,
+    )
+    .await
+    .expect("reset through the link")
+    .expect("the link is good");
+    assert!(
+        harness.try_password(own).await,
+        "SSH refused the password its holder chose"
+    );
 }

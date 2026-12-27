@@ -281,3 +281,85 @@ async fn an_environment_job_is_issued_the_environment_subject() {
         "a pipeline nobody triggered names no actor"
     );
 }
+
+/// A workload identity names who set the job going, and what trusts it lets it
+/// in for minutes. A job already at work gets no new one for somebody who has
+/// been disabled since, nor for the personal repository of one
+/// (card_82e3cceb8c8e).
+#[tokio::test]
+async fn no_new_identity_is_issued_for_a_disabled_account() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let (owner_token, owner_id) =
+        register_full(&base, "oidc_owner", "oidc-owner@example.com").await;
+    crate::common::standby_administrator(&db).await;
+    let repo_id = crate::common::create_repo(&base, &owner_token, "deploys").await;
+    let (_, pusher_id) = register_full(&base, "oidc_pusher", "oidc-pusher@example.com").await;
+    let (_, keeper_id) = register_full(&base, "oidc_keeper", "oidc-keeper@example.com").await;
+    let (_, bot_id) = register_full(&base, "oidc_bot", "oidc-bot@example.com").await;
+    rg_db::sea_orm::ConnectionTrait::execute_unprepared(
+        &db,
+        &format!("UPDATE users SET bot_owner_id = {keeper_id} WHERE id = {bot_id}"),
+    )
+    .await
+    .unwrap();
+
+    for (who, triggered_by, disabled) in [
+        ("whoever pushed", Some(pusher_id), pusher_id),
+        ("the owner of the bot that pushed", Some(bot_id), keeper_id),
+        ("the owner of the personal repository", None, owner_id),
+    ] {
+        let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
+            &db,
+            repo_id,
+            "abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+            "refs/heads/main",
+            "push",
+            triggered_by,
+        )
+        .await
+        .unwrap();
+        let stage = rg_db::ops::pipeline_ops::create_stage(&db, pipeline.id, "deploy", 0)
+            .await
+            .unwrap();
+        let job = rg_db::ops::pipeline_ops::create_job(
+            &db, stage.id, "deploy", "true", None, None, None, None, None, None, false, None, None,
+            None,
+        )
+        .await
+        .unwrap();
+        rg_db::ops::pipeline_ops::update_job_result(
+            &db,
+            job.id,
+            "running",
+            None,
+            None,
+            Some(chrono::Utc::now().naive_utc()),
+            None,
+        )
+        .await
+        .unwrap();
+        let ci_token = rg_core::auth::ci_token::generate_ci_job_token_with_ttl(
+            repo_id,
+            pipeline.id,
+            job.id,
+            "repo:read id-token:write",
+            "test-secret-key",
+            3600,
+        )
+        .unwrap();
+        let ask = || async {
+            reqwest::Client::new()
+                .get(format!("{base}/api/v1/ci/oidc/token?audience=sts.example"))
+                .bearer_auth(&ci_token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        };
+        assert_eq!(ask().await, 200, "baseline: {who} stands");
+        rg_db::ops::user_ops::update_by_id(&db, disabled, None, None, None, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(ask().await, 403, "{who} is disabled");
+    }
+}

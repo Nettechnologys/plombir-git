@@ -14,7 +14,8 @@
 //!   "aud": "plombir-git-registry",
 //!   "exp": 1700000000,
 //!   "iat": 1699999900,
-//!   "scope": "repository:owner/repo:pull,push"
+//!   "scope": "repository:owner/repo:pull,push",
+//!   "issued_to": { "user_id": 7, "credential": { "token": { "id": 42 } } }
 //! }
 //! ```
 //!
@@ -37,6 +38,8 @@ use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation}
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::auth::issued_to::IssuedTo;
 
 /// OCI Bearer token JWT claims.
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,6 +71,12 @@ pub struct OciTokenClaims {
     /// Example: `"repository:alice/myapp:pull,push registry:catalog:*"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+
+    /// The account and the credential the token was issued for, which every
+    /// request that presents it asks about. Absent for `anonymous`, and in a
+    /// token issued by a server that did not record it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_to: Option<IssuedTo>,
 }
 
 /// Parse a scope string into structured permissions.
@@ -119,6 +128,7 @@ impl ParsedScope {
 /// Generate an OCI Bearer token (JWT HS256).
 ///
 /// - `username`: The authenticated username (or `"anonymous"` for public access).
+/// - `issued_to`: What the caller showed to get it; `None` for `"anonymous"`.
 /// - `scope`: Space-separated scope strings (e.g., `"repository:alice/hello:pull,push"`).
 /// - `secret`: The JWT signing secret (same as `jwt_secret`).
 /// - `ttl_secs`: Token time-to-live in seconds (recommended: 300 = 5 min).
@@ -126,11 +136,19 @@ impl ParsedScope {
 /// Returns the serialized JWT string.
 pub fn generate_oci_token(
     username: &str,
+    issued_to: Option<IssuedTo>,
     scope: &str,
     secret: &str,
     ttl_secs: u64,
 ) -> anyhow::Result<String> {
-    generate_oci_token_at(username, scope, secret, ttl_secs, SystemTime::now())
+    generate_oci_token_at(
+        username,
+        issued_to,
+        scope,
+        secret,
+        ttl_secs,
+        SystemTime::now(),
+    )
 }
 
 /// [`generate_oci_token`] with the clock passed in.
@@ -142,6 +160,7 @@ pub fn generate_oci_token(
 /// `generate_oci_token` — the clock is not a knob the registry offers.
 fn generate_oci_token_at(
     username: &str,
+    issued_to: Option<IssuedTo>,
     scope: &str,
     secret: &str,
     ttl_secs: u64,
@@ -173,6 +192,7 @@ fn generate_oci_token_at(
         } else {
             Some(scope.to_string())
         },
+        issued_to,
     };
 
     let key = EncodingKey::from_secret(secret.as_bytes());
@@ -239,6 +259,7 @@ mod tests {
     fn test_generate_and_validate_token() {
         let token = generate_oci_token(
             "alice",
+            None,
             "repository:alice/hello:pull,push",
             TEST_SECRET,
             300,
@@ -258,6 +279,7 @@ mod tests {
 
         let err = generate_oci_token_at(
             "alice",
+            None,
             "repository:alice/hello:pull",
             TEST_SECRET,
             300,
@@ -280,9 +302,15 @@ mod tests {
     fn the_injected_clock_is_the_one_that_stamps_iat_and_exp() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
 
-        let token =
-            generate_oci_token_at("alice", "repository:alice/hello:pull", TEST_SECRET, 300, at)
-                .expect("a representable clock stamps a token");
+        let token = generate_oci_token_at(
+            "alice",
+            None,
+            "repository:alice/hello:pull",
+            TEST_SECRET,
+            300,
+            at,
+        )
+        .expect("a representable clock stamps a token");
 
         let claims = decode::<OciTokenClaims>(
             &token,
@@ -312,8 +340,14 @@ mod tests {
 
     #[test]
     fn test_validate_wrong_secret() {
-        let token =
-            generate_oci_token("alice", "repository:alice/hello:pull", TEST_SECRET, 300).unwrap();
+        let token = generate_oci_token(
+            "alice",
+            None,
+            "repository:alice/hello:pull",
+            TEST_SECRET,
+            300,
+        )
+        .unwrap();
         let wrong_secret = "wrong-secret";
         let result = validate_oci_token(&token, wrong_secret);
         assert!(result.is_none());

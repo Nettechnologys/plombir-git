@@ -28,7 +28,7 @@
 
 use sea_orm_migration::prelude::*;
 
-use super::resumable::create_index_if_absent;
+use super::resumable::{create_index_if_absent, create_table_if_absent};
 
 pub struct Migration;
 
@@ -41,55 +41,54 @@ impl MigrationName for Migration {
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .create_table(
-                Table::create()
-                    .table(BranchPushes::Table)
-                    .if_not_exists()
-                    .col(
-                        ColumnDef::new(BranchPushes::Id)
-                            .big_integer()
-                            .not_null()
-                            .auto_increment()
-                            .primary_key(),
-                    )
-                    .col(
-                        ColumnDef::new(BranchPushes::RepositoryId)
-                            .big_integer()
-                            .not_null(),
-                    )
-                    .col(ColumnDef::new(BranchPushes::RefName).text().not_null())
-                    .col(
-                        ColumnDef::new(BranchPushes::NewSha)
-                            .string_len(64)
-                            .not_null(),
-                    )
-                    .col(ColumnDef::new(BranchPushes::PusherId).big_integer().null())
-                    .col(
-                        ColumnDef::new(BranchPushes::PusherOwnerId)
-                            .big_integer()
-                            .null(),
-                    )
-                    .col(
-                        ColumnDef::new(BranchPushes::AgentRunAttemptId)
-                            .big_integer()
-                            .null(),
-                    )
-                    .col(
-                        ColumnDef::new(BranchPushes::CreatedAt)
-                            .timestamp_with_time_zone()
-                            .not_null(),
-                    )
-                    .foreign_key(
-                        ForeignKey::create()
-                            .name("fk_branch_pushes_repository_id")
-                            .from(BranchPushes::Table, BranchPushes::RepositoryId)
-                            .to(Repositories::Table, Repositories::Id)
-                            .on_delete(ForeignKeyAction::Cascade),
-                    )
-                    .to_owned(),
-            )
-            .await?;
+        create_table_if_absent(
+            manager,
+            &Table::create()
+                .table(BranchPushes::Table)
+                .col(
+                    ColumnDef::new(BranchPushes::Id)
+                        .big_integer()
+                        .not_null()
+                        .auto_increment()
+                        .primary_key(),
+                )
+                .col(
+                    ColumnDef::new(BranchPushes::RepositoryId)
+                        .big_integer()
+                        .not_null(),
+                )
+                .col(ColumnDef::new(BranchPushes::RefName).text().not_null())
+                .col(
+                    ColumnDef::new(BranchPushes::NewSha)
+                        .string_len(64)
+                        .not_null(),
+                )
+                .col(ColumnDef::new(BranchPushes::PusherId).big_integer().null())
+                .col(
+                    ColumnDef::new(BranchPushes::PusherOwnerId)
+                        .big_integer()
+                        .null(),
+                )
+                .col(
+                    ColumnDef::new(BranchPushes::AgentRunAttemptId)
+                        .big_integer()
+                        .null(),
+                )
+                .col(
+                    ColumnDef::new(BranchPushes::CreatedAt)
+                        .timestamp_with_time_zone()
+                        .not_null(),
+                )
+                .foreign_key(
+                    ForeignKey::create()
+                        .name("fk_branch_pushes_repository_id")
+                        .from(BranchPushes::Table, BranchPushes::RepositoryId)
+                        .to(Repositories::Table, Repositories::Id)
+                        .on_delete(ForeignKeyAction::Cascade),
+                )
+                .to_owned(),
+        )
+        .await?;
         create_index_if_absent(
             manager,
             BranchPushes::Table,

@@ -18,8 +18,8 @@ use tokio::io::AsyncWriteExt;
 use rg_core::lfs::activity::UploadActivity;
 use rg_git::io_timeout::{is_idle_timeout, IdleTimeout, PeerRest};
 use rg_git::protocol::receive_pack::{
-    handle_receive_pack_stream_with_rejections, AppliedRefUpdates, PushPolicy, ReceivePackOutcome,
-    RefUpdate, ReloadPolicy, ReloadedPolicy,
+    handle_receive_pack_stream_with_rejections, AdmitPush, AppliedRefUpdates, PushPolicy,
+    ReceivePackOutcome, RefUpdate, ReloadPolicy, ReloadedPolicy,
 };
 use rg_git::protocol::upload_pack::handle_upload_pack_stream;
 use rg_git::protocol::v2::handle_v2_stream;
@@ -101,8 +101,8 @@ async fn with_push_timeout<T>(
 /// The idle watchdog does not watch that wait
 /// ([`IdleTimeout::idle_after_first_read`]); before it stopped, it was what
 /// ended a silent push when the wall-clock budget was off. With nothing in its
-/// place, a client holding a push channel open in silence would keep its share
-/// of the session limiter for ever. 300 s is the default of `git_stream_secs`.
+/// place, a client holding a push channel open in silence would keep its place
+/// among the [`OPEN_PUSHES`] for ever. 300 s is the default of `git_stream_secs`.
 /// An LFS upload from the `pre-push` hook extends it, see [`with_push_timeout`].
 const PUSH_WAIT_WITHOUT_BUDGET_SECS: u64 = 300;
 
@@ -162,6 +162,15 @@ const LFS_SESSIONS_PER_ACCOUNT: usize = 128;
 /// clients cannot share a connection each is a socket, and a receiving one a
 /// file besides.
 const LFS_SESSIONS: usize = 512;
+
+/// Pushes one account may have open at once (a deploy key: one address), those
+/// that wait for their `pre-push` hook included. Such a wait runs no process but
+/// holds a channel, for as long as the hook uploads (W10C-N1). Those that have
+/// spoken are also held to [`rg_core::git_sessions::global`].
+const OPEN_PUSHES_PER_ACCOUNT: usize = 64;
+
+/// Pushes the server has open at once, for everybody.
+const OPEN_PUSHES: usize = 256;
 
 /// How often a silent client is asked whether it is still there.
 ///
@@ -472,6 +481,8 @@ struct SharedState {
     /// The `git-lfs-transfer` sessions, counted like the sessions that run a git
     /// process and apart from them.
     lfs_sessions: rg_core::git_sessions::GitSessionLimiter,
+    /// The open pushes, from their `exec` on. See [`PlaceForPush`].
+    open_pushes: rg_core::git_sessions::GitSessionLimiter,
     /// Every git session this server is currently streaming.
     ///
     /// The session runs detached — `exec_request` returns as soon as it is
@@ -865,6 +876,18 @@ impl ConnectionUse {
     }
 }
 
+/// The client of a fetch closed its channel, or its connection ended.
+#[derive(Debug)]
+struct ClientGone;
+
+impl std::fmt::Display for ClientGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the client went away")
+    }
+}
+
+impl std::error::Error for ClientGone {}
+
 /// Counts a running `exec` against its connection's channel budget until the
 /// git session behind it ends.
 struct LiveExec(Arc<ConnectionUse>);
@@ -925,6 +948,10 @@ impl SshServer {
             lfs_sessions: rg_core::git_sessions::GitSessionLimiter::new(
                 LFS_SESSIONS,
                 LFS_SESSIONS_PER_ACCOUNT,
+            ),
+            open_pushes: rg_core::git_sessions::GitSessionLimiter::new(
+                OPEN_PUSHES,
+                OPEN_PUSHES_PER_ACCOUNT,
             ),
             repo_root: Arc::new(ssh_config.repo_root),
             db_write: Arc::new(ssh_config.db_write),
@@ -1173,6 +1200,7 @@ impl russh::server::Server for SshServer {
             id: self.id,
             peer,
             channels: HashMap::new(),
+            fetches: HashMap::new(),
             limits: self.limits,
             authenticated: Arc::default(),
             connection_use: Arc::default(),
@@ -1202,6 +1230,9 @@ struct SshHandler {
     /// over THAT channel — a single slot would hand an exec the channel opened
     /// last, and the next exec none at all.
     channels: HashMap<ChannelId, Channel<Msg>>,
+    /// The fetches of this connection, by channel. Dropping one, or the handler
+    /// with all of them, tells its session that nobody waits for it any more.
+    fetches: HashMap<ChannelId, tokio::sync::oneshot::Sender<()>>,
     /// The listener's bounds; this handler enforces the channel budget.
     limits: ConnectionLimits,
     /// Set once authentication succeeds; the accept loop's pre-auth deadline
@@ -1322,6 +1353,37 @@ impl ReloadPolicy for OpenPush {
                 }
             }
         })
+    }
+}
+
+/// The place of a push among the git sessions, taken when its client has sent
+/// its commands: before that no `git` runs for it. The session holds it to its
+/// end, past a handler that ran out of time, for its refs may still be moving.
+#[derive(Debug)]
+struct PlaceForPush {
+    source: Option<rg_core::git_sessions::SessionSource>,
+    taken: std::sync::Mutex<Option<rg_core::git_sessions::GitSessionPermit>>,
+}
+
+impl PlaceForPush {
+    fn of(source: Option<rg_core::git_sessions::SessionSource>) -> Self {
+        Self {
+            source,
+            taken: std::sync::Mutex::default(),
+        }
+    }
+}
+
+impl AdmitPush for PlaceForPush {
+    fn admit(&self) -> std::result::Result<(), String> {
+        let permit = rg_core::git_sessions::global()
+            .try_acquire(self.source)
+            .map_err(|saturated| saturated.client_message().to_string())?;
+        *self
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(permit);
+        Ok(())
     }
 }
 
@@ -1707,6 +1769,7 @@ impl Handler for SshHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.channels.remove(&channel_id);
+        self.fetches.remove(&channel_id);
         Ok(())
     }
 
@@ -1868,7 +1931,7 @@ impl Handler for SshHandler {
             }
         }
 
-        let receive_pack_context = if service == "git-receive-pack" {
+        let mut receive_pack_context = if service == "git-receive-pack" {
             match load_receive_pack_context(
                 &self.shared,
                 &repo_path,
@@ -1924,16 +1987,26 @@ impl Handler for SshHandler {
         // A place in the git-session limiter the HTTP transport shares,
         // charged to the account (or, for a deploy key, to the address):
         // without it one connection multiplexing channels ran a git process
-        // per channel, with no ceiling (card_b14a241b1e18).
-        let git_session = match rg_core::git_sessions::global().try_acquire(
-            rg_core::git_sessions::SessionSource::of(
-                self.authenticated_identity
-                    .as_ref()
-                    .and_then(AuthenticatedIdentity::user_id),
-                self.peer.map(|peer| peer.ip()),
-            ),
-        ) {
-            Ok(permit) => permit,
+        // per channel, with no ceiling (card_b14a241b1e18). A push takes it when
+        // its client has spoken, and until then only a place among the open ones.
+        let source = rg_core::git_sessions::SessionSource::of(
+            self.authenticated_identity
+                .as_ref()
+                .and_then(AuthenticatedIdentity::user_id),
+            self.peer.map(|peer| peer.ip()),
+        );
+        let place_for_push = receive_pack_context.as_mut().map(|context| {
+            let place = Arc::new(PlaceForPush::of(source));
+            context.policy.admission = Some(place.clone());
+            place
+        });
+        let limiter = if place_for_push.is_some() {
+            &self.shared.open_pushes
+        } else {
+            rg_core::git_sessions::global()
+        };
+        let place = match limiter.try_acquire(source) {
+            Ok(place) => place,
             Err(saturated) => {
                 reject_git_exec(
                     session,
@@ -1954,6 +2027,15 @@ impl Handler for SshHandler {
             .context("exec channel vanished between its check and its use")?;
 
         session.channel_success(channel_id)?;
+
+        // A fetch ends with its client, also while it neither reads nor writes: a
+        // git that checks what was asked for, or counts what to send, may be at it
+        // for a minute. A push is finished without one.
+        let client_gone = receive_pack_context.is_none().then(|| {
+            let (here, gone) = tokio::sync::oneshot::channel();
+            self.fetches.insert(channel_id, here);
+            gone
+        });
 
         let handle = session.handle();
         let service_name = service.clone();
@@ -1983,8 +2065,9 @@ impl Handler for SshHandler {
         // is severed mid-objects by a `SIGTERM` unless the shutdown path can
         // find it. See `SharedState::git_sessions`.
         self.shared.git_sessions.spawn(async move {
-            // Both live exactly as long as the git session.
-            let _git_session = git_session;
+            // All live exactly as long as the git session.
+            let _place = place;
+            let _place_for_push = place_for_push;
             let _live_exec = live_exec;
             tracing::info!(%service_name, path = %repo_full_path.display(), "Starting git SSH session");
 
@@ -2070,9 +2153,20 @@ impl Handler for SshHandler {
             let session = match if let Some(uploads) = &uploads {
                 with_push_timeout(git_stream_timeout_secs, uploads, client_spoke, handler_fut).await
             } else {
-                with_git_timeout(git_stream_timeout_secs, handler_fut)
-                    .await
-                    .map_err(|_| GitBudgetElapsed::Transfer)
+                let client_gone = async {
+                    match client_gone {
+                        Some(gone) => drop(gone.await),
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    // A client that has all it wanted leaves too.
+                    biased;
+                    session = with_git_timeout(git_stream_timeout_secs, handler_fut) => {
+                        session.map_err(|_| GitBudgetElapsed::Transfer)
+                    }
+                    () = client_gone => Ok(Err(ClientGone.into())),
+                }
             } {
                 Ok(session) => session,
                 Err(GitBudgetElapsed::AwaitingClient) => {
@@ -2150,6 +2244,9 @@ impl Handler for SshHandler {
                     %service_name,
                     "Git SSH request refused"
                 ),
+                Err(e) if e.is::<ClientGone>() => {
+                    tracing::info!(%service_name, "Git SSH client went away, stopped its session")
+                }
                 Err(e) => {
                     tracing::error!(error = %format!("{e:#}"), %service_name, "Git SSH session failed")
                 }
@@ -2600,6 +2697,9 @@ impl SshHandler {
         ))?;
         rg_core::platform::validate_repo_path(repo_path)
             .map_err(|_| GitServiceError::RepositoryNotFound)?;
+        // As for Git itself: a clone made before a rename keeps the old address.
+        // The answer below names the present one.
+        let repo_path = &follow_renamed_repo_path(&self.shared.db, repo_path.to_string()).await;
         let service = match operation {
             LfsActionKind::Download => "git-upload-pack",
             LfsActionKind::Upload => "git-receive-pack",
@@ -2896,6 +2996,9 @@ async fn authorize_git_service(
                     "the deploy key this session authenticated with is gone",
                 ))?;
             deploy_key_allows(&key, repo.id, service)
+                && rg_db::ops::repo_ops::may_act_by_itself(db, &repo)
+                    .await
+                    .map_err(GitServiceError::ServerUnavailable)?
         }
     };
 

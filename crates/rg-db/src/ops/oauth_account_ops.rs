@@ -78,6 +78,29 @@ pub async fn link(
     provider_username: &str,
     email: &str,
 ) -> Result<Option<oauth_account::Model>, DbErr> {
+    crate::contention::retry_transaction("link an account to a provider", || async {
+        Ok(link_once(
+            db,
+            user_id,
+            provider,
+            provider_user_id,
+            provider_username,
+            email,
+        )
+        .await?)
+    })
+    .await
+    .map_err(crate::notification::db_error)
+}
+
+async fn link_once(
+    db: &DatabaseConnection,
+    user_id: i64,
+    provider: &str,
+    provider_user_id: &str,
+    provider_username: &str,
+    email: &str,
+) -> Result<Option<oauth_account::Model>, DbErr> {
     let now = chrono::Utc::now();
     let am = oauth_account::ActiveModel {
         id: NotSet,
@@ -110,7 +133,11 @@ pub async fn link(
             // Lost the race for the first row. Whoever won holds this exact
             // identity, so treat it the way the existing-row branch would.
             match find_by_provider_and_uid(db, provider, provider_user_id).await? {
-                Some(existing) => touch_existing(db, existing.id).await,
+                Some(existing) if existing.user_id == user_id => {
+                    touch_existing(db, existing.id).await
+                }
+                // Somebody else's, which the caller tells from the row.
+                Some(existing) => Ok(Some(existing)),
                 // The row is not there after all, so the collision was on some
                 // other constraint. Report the original failure rather than
                 // inventing a reason for it.
@@ -140,6 +167,31 @@ pub async fn link(
 /// identity included — rolls back both rows and is returned unchanged; the
 /// caller decides what a collision means.
 pub async fn link_with_new_user(
+    db: &DatabaseConnection,
+    username: &str,
+    email: &str,
+    display_name: &str,
+    provider: &str,
+    provider_user_id: &str,
+    provider_username: &str,
+) -> Result<(crate::entities::user::Model, oauth_account::Model), DbErr> {
+    crate::contention::retry_transaction("create an account behind a sign-in", || async {
+        Ok(link_with_new_user_once(
+            db,
+            username,
+            email,
+            display_name,
+            provider,
+            provider_user_id,
+            provider_username,
+        )
+        .await?)
+    })
+    .await
+    .map_err(crate::notification::db_error)
+}
+
+async fn link_with_new_user_once(
     db: &DatabaseConnection,
     username: &str,
     email: &str,

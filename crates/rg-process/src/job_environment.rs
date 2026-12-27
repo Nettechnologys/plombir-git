@@ -157,6 +157,10 @@ fn docker_cli_inherits_variable(name: &str) -> bool {
 /// reads is not — that client starts no helper.
 pub fn is_host_sensitive_variable(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
+    // A step's `NO_PROXY` under the name its script reads: no host tool has it.
+    if upper.starts_with(crate::step_text::HELD) {
+        return false;
+    }
     docker_run_inherits_variable(&upper)
         || GO_RUNTIME_VARIABLES.contains(&upper.as_str())
         || ["LD_", "DYLD_", "SSL_CERT_"]
@@ -174,6 +178,22 @@ fn docker_run_inherits_variable(name: &str) -> bool {
 /// Can a job variable of this name be handed to a container?
 pub fn reaches_container(name: &str) -> bool {
     valid_environment_name(name) && !is_host_sensitive_variable(name)
+}
+
+/// Can a step's process in a container get a variable of this name? One a job
+/// variable may have, or one the runner makes of an action's own names, which may
+/// hold a `-`: `INPUT_NODE-VERSION`, `STATE_cache-hit`.
+pub fn reaches_step(name: &str) -> bool {
+    let of_an_action = ["INPUT_", "STATE_"]
+        .iter()
+        .filter_map(|prefix| name.strip_prefix(prefix))
+        .any(|rest| {
+            !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+        });
+    reaches_container(name) || of_an_action
 }
 
 /// The environment the host `docker` client that finds and pulls images starts
@@ -295,11 +315,31 @@ mod tests {
             "AWS_SESSION_TOKEN",
             "aws_default_region",
             "DOCKERFILE_PATH",
+            // What a step wrote to `$GITHUB_ENV` as `NO_PROXY` and `LD_LIBRARY_PATH`.
+            "PLOMBIR_GIT_WRITTEN_NO_PROXY",
+            "PLOMBIR_GIT_WRITTEN_LD_LIBRARY_PATH",
         ] {
             assert!(
                 reaches_container(name),
                 "{name} is an ordinary job variable"
             );
+        }
+    }
+
+    #[test]
+    fn a_step_gets_the_names_of_an_action_too() {
+        for name in ["CI", "INPUT_NODE-VERSION", "STATE_cache-hit", "INPUT_2ND"] {
+            assert!(reaches_step(name), "{name}");
+        }
+        for name in [
+            "node-version",
+            "INPUT_A=B",
+            "INPUT_A B",
+            "DOCKER_HOST",
+            "LD_PRELOAD",
+            "PATH",
+        ] {
+            assert!(!reaches_step(name), "{name:?}");
         }
     }
 

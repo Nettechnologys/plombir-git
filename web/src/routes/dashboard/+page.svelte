@@ -1,6 +1,7 @@
 <script lang="ts">
   import { isLoggedIn, getUser } from '#lib/stores/auth.svelte';
   import { orgs, repos, type Collaboration, type Organization } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { LatestRequestFence } from '#lib/asyncStateOwnership';
@@ -413,7 +414,7 @@
   {/if}
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -465,10 +466,10 @@
   {#if collaborationsUnavailable}
     <section class="collaborations">
       <h2>{t('dashboard.collaborations.title')}</h2>
-      <div class="error-banner" role="alert">
+      <ErrorBanner>
         {t('dashboard.collaborations.unavailable')}
-        <button class="btn btn-secondary btn-sm" onclick={retryCollaborations}>{t('common.retry')}</button>
-      </div>
+        <button class="btn btn-sm btn-outline" onclick={retryCollaborations}>{t('common.retry')}</button>
+      </ErrorBanner>
     </section>
   {:else if collaborations.length > 0}
     <section class="collaborations">
@@ -513,15 +514,15 @@
 
   .btn-primary {
     padding: 6px 16px;
-    background: var(--green-dim);
-    color: #fff;
+    background: var(--fill-green);
+    color: var(--on-fill);
     border: none;
     border-radius: var(--radius);
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
   }
-  .btn-primary:hover { background: var(--green); }
+  .btn-primary:hover { background: var(--fill-green-hover); }
 
   .btn-secondary {
     padding: 6px 16px;
@@ -633,7 +634,7 @@
 
   select {
     padding: 8px 10px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     font-size: 14px;
     background: var(--bg-primary);

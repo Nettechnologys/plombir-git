@@ -1257,7 +1257,10 @@ async fn creating_pr_requests_matching_codeowner_user() {
         &db,
         &bare_path,
         "main",
-        &["src/team_owned.rs".to_string()],
+        &rg_core::pull_request::ChangedPaths {
+            paths: vec!["src/team_owned.rs".to_string()],
+            complete: true,
+        },
         &repository,
         team_pr.id,
         owner_id,

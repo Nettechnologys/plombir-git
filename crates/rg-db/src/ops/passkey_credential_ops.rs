@@ -23,20 +23,23 @@ pub async fn create(
         created_at: Set(chrono::Utc::now()),
         last_used_at: Set(None),
     };
-    let txn = db.begin().await?;
-    let key = am.insert(&txn).await?;
-    super::notification_delivery_ops::account_event(
-        &txn,
-        user_id,
-        crate::notification::Event::PasskeyAdded,
-        None,
-        Some(name.into()),
-        None,
-    )
+    crate::contention::retry_transaction("add a passkey", || async {
+        let txn = db.begin().await?;
+        let key = am.clone().insert(&txn).await?;
+        super::notification_delivery_ops::account_event(
+            &txn,
+            user_id,
+            crate::notification::Event::PasskeyAdded,
+            None,
+            Some(name.into()),
+            None,
+        )
+        .await?;
+        txn.commit().await?;
+        Ok(key)
+    })
     .await
-    .map_err(crate::notification::db_error)?;
-    txn.commit().await?;
-    Ok(key)
+    .map_err(crate::notification::db_error)
 }
 
 /// Count credentials created before the relying-party id was persisted.

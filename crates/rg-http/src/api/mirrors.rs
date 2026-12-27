@@ -394,6 +394,7 @@ pub async fn delete_mirror(
         (status = 403, description = "Administration access denied", body = serde_json::Value),
         (status = 404, description = "No mirror configured", body = serde_json::Value),
         (status = 409, description = "The mirror is switched off, or is being synced already", body = serde_json::Value),
+        (status = 503, description = "The server is being stopped", body = serde_json::Value),
     ),
 )]
 pub async fn trigger_mirror_sync(
@@ -404,8 +405,9 @@ pub async fn trigger_mirror_sync(
     // Tracked: a pass that has published refs owes the hooks of every branch it
     // moved, and must not lose them to a client that hangs up.
     let owned_state = state.clone();
+    let stop = state.stopping.clone();
     let synced = state
-        .tracked_ref_operation(async move {
+        .tracked_ref_operation(rg_core::blocking::stopped_by(stop, async move {
             rg_core::mirror::service::trigger_sync(
                 &owned_state.db,
                 repo.id,
@@ -416,7 +418,7 @@ pub async fn trigger_mirror_sync(
                 Some(&owned_state.post_push_context()),
             )
             .await
-        })
+        }))
         .await;
     match synced {
         Ok(()) => (

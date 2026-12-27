@@ -19,6 +19,8 @@ pub struct Model {
     /// The pipeline that carries the attempt; `None` once it is deleted.
     pub pipeline_id: Option<i64>,
     pub created_at: DateTimeUtc,
+    /// When it ended: with its run, or before it, when its job was over and the
+    /// server failed for the first time to read what it did.
     pub finished_at: Option<DateTimeUtc>,
 }
 

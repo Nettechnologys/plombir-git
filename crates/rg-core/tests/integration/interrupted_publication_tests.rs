@@ -27,6 +27,12 @@ use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, DatabaseConnection, S
 use sea_orm::{EntityTrait as _, PaginatorTrait as _};
 use tokio::sync::Notify;
 
+/// The line of an operation whose audit log no test here looks at.
+fn unlogged() -> rg_core::audit::AuditEvent {
+    let nobody = rg_core::audit::AuditActor::none();
+    rg_core::audit::AuditEvent::new(&nobody, "test", None, None, None, None, None)
+}
+
 const OWNER: &str = "holder";
 const REPO: &str = "files";
 const BYTES: &[u8] = b"named by nobody yet";
@@ -319,8 +325,10 @@ impl Instance {
     async fn delete(&self, what: Deleted) -> anyhow::Result<()> {
         let store = self.store.as_ref();
         match what {
-            Deleted::Release(id) => delete_release(&self.db, id, store, &self.root).await,
-            Deleted::Asset(id) => delete_asset(&self.db, id, store, &self.root).await,
+            Deleted::Release(id) => {
+                delete_release(&self.db, id, store, &self.root, &unlogged()).await
+            }
+            Deleted::Asset(id) => delete_asset(&self.db, id, store, &self.root, &unlogged()).await,
         }
     }
 
@@ -331,6 +339,7 @@ impl Instance {
             OWNER,
             REPO,
             "renamed",
+            Default::default(),
             &self.root,
             self.store.as_ref(),
             &rg_core::package_registry::oci::storage::OciStorage::from_backend(
@@ -338,6 +347,7 @@ impl Instance {
                 self.root.join("_oci-uploads"),
                 None,
             ),
+            &unlogged(),
         )
         .await
         .expect("rename the repository");

@@ -158,7 +158,8 @@ pub fn validate_repo_name(name: &str) -> Result<()> {
     // these two are not.
     if name == "." || name == ".." {
         return Err(error::invalid_request(
-            "repository name cannot be '.' or '..' — a path segment of that name addresses a              directory rather than a repository",
+            "repository name cannot be '.' or '..' — a path segment of that name addresses a \
+             directory rather than a repository",
         ));
     }
     // A name ending in `.git` is one the transport cannot address. Both git
@@ -308,6 +309,7 @@ mod repo_name_tests {
                 "the refusal must say why a bare dot is not a name: {}",
                 refusal(name)
             );
+            assert!(!refusal(name).contains("  "), "a gap in the refusal");
         }
         for name in ["...", "a.b", ".hidden"] {
             validate_repo_name(name)

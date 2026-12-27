@@ -3,6 +3,7 @@
   import { goto } from '$app/navigation';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import { packages } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { createT } from '#lib/i18n';
   import {
     PACKAGE_FORMATS,
@@ -130,11 +131,11 @@
   </div>
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if success}
-    <div class="success-banner">{success}</div>
+    <div class="success-banner" role="status">{success}</div>
   {/if}
 
   {#key routeKey}
@@ -248,7 +249,7 @@
     font-size: 14px;
     color: var(--text-primary);
     background: var(--bg-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     box-sizing: border-box;
   }
@@ -278,8 +279,8 @@
   .btn-primary {
     padding: 8px 20px;
     border: none;
-    background: var(--orange);
-    color: #fff;
+    background: var(--fill-orange);
+    color: var(--on-fill);
     border-radius: var(--radius);
     font-size: 14px;
     font-weight: 600;
@@ -287,7 +288,7 @@
   }
 
   .btn-primary:hover {
-    background: #e09a1e;
+    background: var(--fill-orange-hover);
   }
 
   .btn-primary:disabled {
@@ -302,14 +303,5 @@
     color: var(--text-primary);
     border-radius: var(--radius);
     text-decoration: none;
-  }
-
-  .success-banner {
-    margin-bottom: 16px;
-    color: var(--green);
-    padding: 8px 12px;
-    border: 1px solid color-mix(in srgb, var(--green) 30%, transparent);
-    border-radius: var(--radius);
-    background: color-mix(in srgb, var(--green) 12%, transparent);
   }
 </style>

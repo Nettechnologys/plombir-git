@@ -60,6 +60,88 @@ fn validate_rule(
     Ok(())
 }
 
+/// Whether a push straight to the branch goes around what `rule` asks for.
+///
+/// [`validate_rule`] refuses to save one like that; those saved before it did are
+/// still there and hold back as little as ever (card_320ca4072be8).
+pub fn direct_push_bypasses(rule: &rg_db::entities::protected_branch::Model) -> bool {
+    !rule.require_pr && (rule.require_approval || rule.require_status_check)
+}
+
+/// The most repositories [`report_rules_a_direct_push_bypasses`] names.
+const MAX_REPORTED_REPOSITORIES: usize = 50;
+
+/// Name every repository with a rule that [`direct_push_bypasses`].
+///
+/// The first of two steps: the next release turns `require_pr` on in these rules.
+/// Until then whoever administers them can do it, and name those who are to push
+/// all the same. A startup that continues, whatever is found.
+pub async fn report_rules_a_direct_push_bypasses(db: &DatabaseConnection) {
+    match rules_a_direct_push_bypasses(db).await {
+        Ok(repositories) if repositories.is_empty() => {}
+        Ok(repositories) => {
+            let named = repositories.len().min(MAX_REPORTED_REPOSITORIES);
+            tracing::warn!(
+                rules = repositories
+                    .iter()
+                    .map(|(_, branches)| branches.len())
+                    .sum::<usize>(),
+                repositories = repositories.len(),
+                names = repositories[..named]
+                    .iter()
+                    .map(|(name, branches)| format!("{name} ({})", branches.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                "these branch protection rules ask for approvals or status checks and not for a \
+                 pull request, so a direct push goes around them; the next release will turn \
+                 require_pr on in them. Turn it on now, and add those who are to go on pushing \
+                 directly to allowed_push_users"
+            );
+        }
+        // Silence here reads exactly like "none", which is the answer the
+        // operator would act on.
+        Err(error) => tracing::warn!(
+            error = %format!("{error:#}"),
+            "could not check whether a direct push goes around any branch protection rule"
+        ),
+    }
+}
+
+/// `owner/name` of each repository with such rules, and their branches. One
+/// without an owner goes by its id.
+async fn rules_a_direct_push_bypasses(
+    db: &DatabaseConnection,
+) -> Result<Vec<(String, Vec<String>)>> {
+    let mut repositories: Vec<(i64, String, Vec<String>)> = Vec::new();
+    for (rule, repo) in protected_branch_ops::list_without_pull_request(db).await? {
+        match repositories.last_mut() {
+            Some((id, _, branches)) if *id == repo.id => branches.push(rule.branch_name),
+            _ => {
+                let owner =
+                    crate::repo::service::repository_namespace_name(db, repo.owner_id, repo.org_id);
+                // One whose owner cannot be found is named all the same, and
+                // does not keep the others from being named.
+                let name = match owner.await {
+                    Ok(owner) => format!("{owner}/{}", repo.name),
+                    Err(error) => {
+                        tracing::warn!(
+                            repo_id = repo.id,
+                            error = %format!("{error:#}"),
+                            "could not find out whose repository this is"
+                        );
+                        format!("repository #{}/{}", repo.id, repo.name)
+                    }
+                };
+                repositories.push((repo.id, name, vec![rule.branch_name]));
+            }
+        }
+    }
+    Ok(repositories
+        .into_iter()
+        .map(|(_, name, branches)| (name, branches))
+        .collect())
+}
+
 /// The field of a rule a refused check name was given in.
 const CHECK_FIELD: &str = "required_status_checks";
 
@@ -956,6 +1038,88 @@ mod update_delete_tests {
             0,
             "neither the old nor requested grant set may survive the DELETE"
         );
+    }
+
+    /// card_320ca4072be8: such a rule can only come from an earlier version, and
+    /// the server names it at its start.
+    #[tokio::test]
+    async fn a_rule_that_a_direct_push_goes_around_is_named() {
+        let (_directory, db, rule, _) = fixture().await;
+        assert!(!direct_push_bypasses(&rule));
+        assert_eq!(rules_a_direct_push_bypasses(&db).await.unwrap(), []);
+
+        let mut found = Vec::new();
+        for (pr, approval, checks) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let old = protected_branch::ActiveModel {
+                id: Set(rule.id),
+                require_pr: Set(pr),
+                require_approval: Set(approval),
+                require_status_check: Set(checks),
+                ..Default::default()
+            };
+            let old = sea_orm::ActiveModelTrait::update(old, &db).await.unwrap();
+            let named = rules_a_direct_push_bypasses(&db).await.unwrap();
+            assert_eq!(!named.is_empty(), direct_push_bypasses(&old));
+            found.extend(named);
+        }
+        let [(name, branches), again] = &found[..] else {
+            panic!("{found:?}")
+        };
+        assert!(
+            name.ends_with("/protected-branch-race-repo") && !name.starts_with('/'),
+            "{name}"
+        );
+        assert_eq!(*branches, ["main"]);
+        assert_eq!(again, &found[0]);
+    }
+
+    /// A repository whose owner is gone does not keep the others from being named.
+    #[tokio::test]
+    async fn a_rule_of_a_repository_without_an_owner_hides_no_other() {
+        let (_directory, db, rule, _) = fixture().await;
+        let repo = rg_db::ops::repo_ops::find_by_id(&db, rule.repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut second: rg_db::entities::repository::ActiveModel = repo.clone().into();
+        second.id = sea_orm::NotSet;
+        second.name = Set("second".to_string());
+        let second = sea_orm::ActiveModelTrait::insert(second, &db)
+            .await
+            .unwrap();
+        let mut old: protected_branch::ActiveModel = rule.clone().into();
+        old.require_pr = Set(false);
+        old.require_approval = Set(true);
+        let mut another = old.clone();
+        another.id = sea_orm::NotSet;
+        another.repo_id = Set(second.id);
+        sea_orm::ActiveModelTrait::insert(another, &db)
+            .await
+            .unwrap();
+        sea_orm::ActiveModelTrait::update(old, &db).await.unwrap();
+        sea_orm::ConnectionTrait::execute_unprepared(
+            &db,
+            &format!(
+                "PRAGMA foreign_keys = OFF; \
+                 UPDATE repositories SET owner_id = 987654 WHERE id = {}; \
+                 PRAGMA foreign_keys = ON;",
+                repo.id
+            ),
+        )
+        .await
+        .unwrap();
+
+        let named = rules_a_direct_push_bypasses(&db).await.unwrap();
+        let [(orphan, _), (other, _)] = &named[..] else {
+            panic!("{named:?}")
+        };
+        assert_eq!(*orphan, format!("repository #{}/{}", repo.id, repo.name));
+        assert!(other.ends_with("/second"), "{other}");
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ pub mod email_address;
 pub mod grant_tables;
 pub mod migration_lock;
 pub mod migrations;
+mod mysql_preflight;
 pub mod package_name_key;
 pub mod package_version_key;
 #[doc(hidden)]
@@ -103,6 +104,7 @@ pub async fn run_migrations(db: &DatabaseConnection) -> Result<()> {
 
 /// [`run_migrations`] with the lock already held.
 async fn run_migrations_locked(db: &DatabaseConnection) -> Result<()> {
+    mysql_preflight::refuse_unfit_server(db).await?;
     tracing::info!("Running database migrations");
     migrations::Migrator::up(db, None)
         .await
@@ -121,7 +123,7 @@ async fn run_migrations_locked(db: &DatabaseConnection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::prepare_sql;
-    use sea_orm::DatabaseBackend;
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
     #[test]
     fn postgres_raw_sql_placeholders_are_numbered() {
@@ -136,5 +138,35 @@ mod tests {
             prepare_sql(DatabaseBackend::MySql, "SELECT * FROM t WHERE id = ?"),
             "SELECT * FROM t WHERE id = ?"
         );
+    }
+
+    /// card_7dd3866bc73e: MySQL 8 as it comes refused the first trigger, with a
+    /// dozen migrations behind it.
+    #[tokio::test]
+    #[ignore = "requires PLOMBIR_GIT_TEST_STOCK_DATABASE_URL: an empty database on a MySQL or MariaDB with a binary log, for a user without SUPER"]
+    async fn a_server_that_allows_no_triggers_is_refused_before_the_first_migration() {
+        let url = std::env::var("PLOMBIR_GIT_TEST_STOCK_DATABASE_URL")
+            .expect("PLOMBIR_GIT_TEST_STOCK_DATABASE_URL must be set");
+        let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+            .await
+            .expect("open the test database");
+        let refused = crate::run_migrations(&db)
+            .await
+            .expect_err("a server as it comes allows no triggers");
+        let refused = format!("{refused:#}");
+        assert!(
+            refused.contains("log_bin_trust_function_creators = 1"),
+            "{refused}"
+        );
+        assert!(!refused.contains("1419"), "{refused}");
+        let left = db
+            .query_all(Statement::from_string(
+                DatabaseBackend::MySql,
+                "SELECT TABLE_NAME FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = DATABASE()",
+            ))
+            .await
+            .expect("list the tables");
+        assert!(left.is_empty(), "{} tables were left", left.len());
     }
 }

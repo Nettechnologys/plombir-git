@@ -594,4 +594,17 @@ mod tests {
         assert!(error.retry_after().is_some());
         assert!(std::error::Error::source(&error).is_none());
     }
+
+    /// The address carries the bot's token, which is no proxy's business.
+    #[tokio::test]
+    async fn a_message_is_never_sent_through_a_proxy() {
+        let Some(port) = crate::test_support::past_the_proxy_to().await else {
+            return crate::test_support::assert_goes_past_a_proxy(
+                "notification::telegram::tests::a_message_is_never_sent_through_a_proxy",
+            );
+        };
+        let url = format!("http://127.0.0.1:{port}/bot{TOKEN}/sendMessage");
+        let sent = client().send_to(&url, &destination(None), "test").await;
+        assert_eq!(sent, Ok(()));
+    }
 }

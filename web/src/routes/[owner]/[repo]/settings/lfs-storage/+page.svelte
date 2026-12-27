@@ -10,6 +10,7 @@
   import { createT, formatDateTime } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -173,9 +174,9 @@
     {/if}
   </header>
 
-  {#if error}<div class="message error" role="alert">{error}</div>{/if}
+  {#if error}<ErrorBanner message={error} />{/if}
   {#if outcome}
-    <div class="message success outcome">
+    <div class="success-banner outcome" role="status">
       <p>{t('settings.lfs_storage.removed', { deleted: outcome.deleted.length })}</p>
       {#each outcome.kept as kept}
         <p class="kept">{t('settings.lfs_storage.kept', { oid: kept.oid.slice(0, 12), reason: kept.reason })}</p>
@@ -275,17 +276,14 @@
   h1 { margin-bottom: 6px; }
   header p { color: var(--text-secondary); }
   .usage { font-weight: 600; color: var(--text-primary); }
-  .message, .empty-state { margin: 12px 0 18px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); }
-  .message p { margin: 0 0 4px; }
-  .error { color: var(--red); }
-  .success { color: var(--green); }
+  .empty-state { margin: 12px 0 18px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); }
   .kept { color: var(--text-secondary); }
   .orphans { margin-top: 16px; }
   .orphan-list { list-style: none; padding: 0; display: grid; gap: 6px; margin-bottom: 12px; }
   .orphan-list label { display: flex; gap: 12px; align-items: center; }
   .object-table { width: 100%; border-collapse: collapse; }
   .object-table th, .object-table td { padding: 8px 12px; border-bottom: 1px solid var(--border); text-align: left; }
-  code { font-family: var(--font-mono, monospace); }
+  code { font-family: var(--font-mono); }
   .pending { margin-left: 8px; color: var(--text-secondary); font-size: 12px; }
   .actions { text-align: right; }
   .more { margin-top: 12px; }

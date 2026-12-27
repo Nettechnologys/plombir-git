@@ -2,11 +2,13 @@
 
 use anyhow::Context;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::Json;
+use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 
+use crate::agent_scope::TokenGrant;
+use crate::api::ci_gates::{Asker, GateJob, Gates, JobGateResponse};
 use crate::api::repo_access::{RepoRead, RepoWrite};
 use crate::error::AppError;
 use crate::pagination::{PaginatedResponse, PaginationParams};
@@ -81,6 +83,9 @@ struct JobSummaryResponse {
     /// native job, whose `script` runs as one program. Read each step's own
     /// log through `.../steps/{number}/log`.
     steps: Vec<JobStepResponse>,
+    /// The person the job waits for, and whether the caller is one. Absent for
+    /// a job that waits for nobody.
+    gate: Option<JobGateResponse>,
 }
 
 /// One step of a job, as the job page lists it.
@@ -157,6 +162,39 @@ async fn attach_steps(
     Ok(())
 }
 
+/// Whether the caller may let each of `jobs` go on. Before the text of a
+/// pipeline is hidden from a run: the decision reads it.
+async fn attach_gates(
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+    pipeline: &rg_db::entities::pipeline::Model,
+    headers: &HeaderMap,
+    grant: Option<&TokenGrant>,
+    jobs: &mut [JobSummaryResponse],
+) -> Result<(), AppError> {
+    let asker = Asker {
+        actor_id: super::auth::extract_user_id(headers, &state.jwt_secret),
+        grant,
+    };
+    let mut gates = Gates::new(state, repo, pipeline, asker);
+    for job in jobs {
+        job.gate = gates.answer(GateJob::from(&*job)).await?;
+    }
+    Ok(())
+}
+
+impl<'a> From<&'a JobSummaryResponse> for GateJob<'a> {
+    fn from(job: &'a JobSummaryResponse) -> Self {
+        Self {
+            id: job.id,
+            stage_id: job.stage_id,
+            status: &job.status,
+            when_condition: &job.when_condition,
+            environment_id: job.environment_id,
+        }
+    }
+}
+
 impl From<rg_db::ops::pipeline_ops::PipelineJobSummary> for JobSummaryResponse {
     fn from(job: rg_db::ops::pipeline_ops::PipelineJobSummary) -> Self {
         Self {
@@ -178,6 +216,7 @@ impl From<rg_db::ops::pipeline_ops::PipelineJobSummary> for JobSummaryResponse {
             started_at: job.started_at.map(|t| t.to_string()),
             finished_at: job.finished_at.map(|t| t.to_string()),
             steps: Vec::new(),
+            gate: None,
         }
     }
 }
@@ -550,6 +589,8 @@ pub async fn get_pipeline(
     State(state): State<AppState>,
     Path((owner, name, id)): Path<(String, String, i64)>,
     RepoRead { repo }: RepoRead,
+    headers: HeaderMap,
+    grant: Option<Extension<TokenGrant>>,
 ) -> impl IntoResponse {
     let pipeline = match pipeline_in_repo(&state, &repo, id).await {
         Ok(pipeline) => pipeline,
@@ -580,6 +621,10 @@ pub async fn get_pipeline(
         .map(JobSummaryResponse::from)
         .collect::<Vec<_>>();
     if let Err(error) = attach_steps(&state.db, &mut jobs).await {
+        return error.into_response();
+    }
+    let grant = grant.as_ref().map(|Extension(grant)| grant);
+    if let Err(error) = attach_gates(&state, &repo, &pipeline, &headers, grant, &mut jobs).await {
         return error.into_response();
     }
     let mut jobs_by_stage: std::collections::HashMap<i64, Vec<JobSummaryResponse>> =
@@ -684,6 +729,8 @@ pub async fn get_job(
     State(state): State<AppState>,
     Path((_, _, pipeline_id, job_id)): Path<(String, String, i64, i64)>,
     RepoRead { repo }: RepoRead,
+    headers: HeaderMap,
+    grant: Option<Extension<TokenGrant>>,
 ) -> impl IntoResponse {
     let pipeline = match pipeline_in_repo(&state, &repo, pipeline_id).await {
         Ok(pipeline) => pipeline,
@@ -701,6 +748,12 @@ pub async fn get_job(
             }
             let mut job = [JobSummaryResponse::from(j)];
             if let Err(error) = attach_steps(&state.db, &mut job).await {
+                return error.into_response();
+            }
+            let grant = grant.as_ref().map(|Extension(grant)| grant);
+            if let Err(error) =
+                attach_gates(&state, &repo, &pipeline, &headers, grant, &mut job).await
+            {
                 return error.into_response();
             }
             let [mut job] = job;
@@ -848,14 +901,15 @@ pub async fn get_job_step_log(
     ),
     responses(
         (status = 200, description = "Manual job released", body = serde_json::Value),
-        (status = 409, description = "Job is not awaiting manual action, was already released, or runs code from outside whose CI nobody approved", body = serde_json::Value),
+        (status = 409, description = "Job is not awaiting manual action, its stage has not been reached, or it runs code from outside whose CI nobody approved", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
 pub async fn play_job(
     State(state): State<AppState>,
     Path((owner, name, pipeline_id, job_id)): Path<(String, String, i64, i64)>,
-    RepoWrite { repo, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
+    grant: Option<Extension<TokenGrant>>,
 ) -> impl IntoResponse {
     let pipeline = match pipeline_in_repo(&state, &repo, pipeline_id).await {
         Ok(pipeline) => pipeline,
@@ -873,18 +927,15 @@ pub async fn play_job(
     if !belongs {
         return AppError::not_found("job not found").into_response();
     }
-    // Nothing is wrong with the request here: the path is valid, the caller is
-    // allowed, the body parsed. The *job* is in a state that has no manual
-    // action left to take. A 400 tells the client to fix a request that has
-    // nothing to fix; a 409 tells it to re-read the state, which is the only
-    // useful thing it can do.
-    if pipeline.status != "manual" || job.status != "manual" || job.when_condition != "manual" {
-        return AppError::conflict("job is not awaiting manual action").into_response();
-    }
-    if let Err(held) =
-        refuse_held_code(&state, &repo, &pipeline.ref_name, &pipeline.commit_sha).await
+    let asker = Asker {
+        actor_id: Some(actor_id),
+        grant: grant.as_ref().map(|Extension(grant)| grant),
+    };
+    if let Err(closed) = Gates::new(&state, &repo, &pipeline, asker)
+        .play(GateJob::from(&job))
+        .await
     {
-        return held.into_response();
+        return AppError::from(closed).into_response();
     }
     // Resolve the only fallible spawn prerequisite before publishing
     // `pending`. The production CI engine's post-commit resume is an
@@ -909,9 +960,10 @@ pub async fn play_job(
         Err(error) => return AppError::from(error).into_response(),
     };
     if !released {
-        // Losing this race is the textbook `Conflict`: a double click, or a
-        // retry after a timeout whose first attempt actually landed.
-        return AppError::conflict("manual job was already released").into_response();
+        // Losing this race is the textbook `Conflict`: a double click, a retry
+        // after a timeout whose first attempt actually landed, or Play on two
+        // jobs of the stage at once.
+        return AppError::conflict("the pipeline no longer waits for this job").into_response();
     }
     if let Err(error) = state
         .ci_engine
@@ -942,9 +994,10 @@ pub async fn play_job(
 }
 
 /// Refuse to build code from outside the repository before somebody approved
-/// this commit on its pull request. Asked wherever a person starts a pipeline
-/// or lets a waiting one go on: the caller's own rights are not that approval.
-pub(crate) async fn refuse_held_code(
+/// this commit on its pull request. Asked wherever a person starts a pipeline:
+/// the caller's own rights are not that approval. A job that waits in one is
+/// asked about in [`Gates`].
+async fn refuse_held_code(
     state: &AppState,
     repo: &rg_db::entities::repository::Model,
     ref_name: &str,
@@ -1792,6 +1845,7 @@ mod tests {
             started_at: Some(text()),
             finished_at: Some(text()),
             steps: vec![step],
+            gate: None,
         };
         let mut stage = StageResponse {
             id: 2,

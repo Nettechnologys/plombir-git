@@ -20,6 +20,7 @@
   import { getUser } from '#lib/stores/auth.svelte';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { askingAboutLeftAccess, stillStopping } from '#lib/leftAccess';
   import { pathSegment } from '#lib/api/repoPath';
 
@@ -610,7 +611,7 @@
   {#if loading}
     <p>{t('common.loading')}</p>
   {:else if error && !org}
-    <div class="error">{error}</div>
+    <ErrorBanner message={error} />
   {:else if org}
     <div class="org-header">
       <div class="org-heading">
@@ -683,7 +684,7 @@
     {/if}
 
     {#if error}
-      <div class="error page-error" role="alert">{error}</div>
+      <ErrorBanner class="page-error" message={error} />
     {/if}
     {#if runsStopping}
       <p role="status">{runsStopping}</p>
@@ -936,8 +937,8 @@
     width: 64px;
     height: 64px;
     border-radius: 50%;
-    background: var(--accent);
-    color: white;
+    background: var(--fill-accent);
+    color: var(--on-fill);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -976,8 +977,7 @@
   }
 
   .repositories-section,
-  .edit-organization,
-  .page-error {
+  .edit-organization{
     margin-bottom: 1.5rem;
   }
 
@@ -1039,7 +1039,7 @@
   textarea {
     background: var(--bg-primary);
     color: var(--text-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 4px;
     padding: 0.45rem 0.6rem;
     font: inherit;
@@ -1083,9 +1083,9 @@
   }
 
   .btn-sm {
-    background: var(--accent);
-    color: white;
-    border: 1px solid var(--accent);
+    background: var(--fill-accent);
+    color: var(--on-fill);
+    border: 1px solid var(--fill-accent);
   }
 
   .btn-secondary {
@@ -1095,9 +1095,9 @@
   }
 
   .btn-danger {
-    background: rgba(248, 81, 73, 0.12);
-    border: 1px solid #f85149;
-    color: #f85149;
+    background: var(--danger-bg);
+    border: 1px solid var(--red);
+    color: var(--danger-text);
   }
 
   .btn-link {
@@ -1182,12 +1182,6 @@
     color: var(--text-secondary);
   }
 
-  .error {
-    color: #f85149;
-    background: rgba(248, 81, 73, 0.1);
-    padding: 0.5rem 0.75rem;
-    border-radius: 6px;
-  }
 
   .repo-list {
     display: flex;

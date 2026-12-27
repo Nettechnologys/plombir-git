@@ -301,6 +301,12 @@ async fn outsider_forks_public_repository_and_the_clone_lands_in_repo_root() {
         head_commit(&source_bare),
         "the fork does not carry the source history — it is not a clone of it"
     );
+    // The objects are its own: a fork that borrowed them would read whatever
+    // the source holds, and lose them with it.
+    for bare in [&source_bare, &fork_bare] {
+        let borrowed = bare.join("objects/info/alternates");
+        assert!(!borrowed.exists(), "{borrowed:?}");
+    }
 
     // The source counts the fork it just gained.
     let resp = client

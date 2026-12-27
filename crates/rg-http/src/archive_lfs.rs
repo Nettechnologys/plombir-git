@@ -15,13 +15,14 @@
 //! because a zip has to be produced without seeking back over what has already
 //! been sent. Memory is bounded by a pointer (at most
 //! [`rg_core::lfs::pointer::POINTER_SIZE_LIMIT`] bytes is ever held per entry)
-//! plus the encoders' windows, whatever the objects weigh.
+//! plus the encoders' windows, whatever the objects weigh. The list of all
+//! entries that ends a zip waits in a temporary file.
 //!
 //! A pointer whose object the server does not have stays a pointer, and the
 //! archive ends with [`MISSING_NOTE`] naming every such path — the reader of the
 //! archive learns it from the archive, not from a header nobody sees.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek as _, Write};
 
 /// The name of the note appended when some LFS objects could not be included.
 pub(crate) const MISSING_NOTE: &str = "LFS-OBJECTS-MISSING.txt";
@@ -51,12 +52,14 @@ pub(crate) trait LfsObjects {
 }
 
 /// Read the tar stream `git archive --format=tar` writes, and write the same
-/// archive with LFS objects in place of their pointers, as `format`.
+/// archive with LFS objects in place of their pointers, as `format`. `scratch` is
+/// a directory for what a zip has to say at its end.
 pub(crate) fn rewrite_archive<R, W, O>(
     input: R,
     output: W,
     format: ArchiveFormat,
     objects: &mut O,
+    scratch: &std::path::Path,
 ) -> io::Result<W>
 where
     R: Read,
@@ -68,9 +71,9 @@ where
             output,
             flate2::Compression::default(),
         ))),
-        ArchiveFormat::Zip => Sink::Zip(StreamingZip::new(output)),
+        ArchiveFormat::Zip => Sink::Zip(StreamingZip::new(output, scratch)),
     };
-    let mut missing: Vec<(String, String)> = Vec::new();
+    let mut missing = MissingObjects::default();
     let mut archive = tar::Archive::new(input);
     let mut last_mtime = 0;
 
@@ -123,7 +126,7 @@ where
                         exact.finish()?;
                     }
                     LfsContent::Missing => {
-                        missing.push((path.clone(), pointer.oid));
+                        missing.add(&path, &pointer.oid);
                         sink.file(&path, mode, mtime, size, &mut small.as_slice())?;
                     }
                 }
@@ -138,8 +141,14 @@ where
         }
     }
 
-    if !missing.is_empty() {
-        let note = missing_note(&missing);
+    // Git fills up the last block of a tar behind its end. Were that left lying,
+    // git would fail on a closed pipe, and a complete archive be broken off.
+    let mut rest = archive.into_inner().take(MOST_AFTER_THE_END + 1);
+    if io::copy(&mut rest, &mut io::sink())? > MOST_AFTER_THE_END {
+        return Err(io::Error::other("the tar goes on after its end"));
+    }
+
+    if let Some(note) = missing.note() {
         sink.file(
             MISSING_NOTE,
             0o644,
@@ -151,15 +160,47 @@ where
     sink.finish()
 }
 
-fn missing_note(missing: &[(String, String)]) -> String {
-    let mut note = String::from(
-        "These files are stored in Git LFS, and this server does not have their objects.\n\
-         They are included as LFS pointer files, not as their content.\n\n",
-    );
-    for (path, oid) in missing {
-        note.push_str(&format!("{path}\tsha256:{oid}\n"));
+/// How much may follow the end of the tar. Git fills up a block of 10 KiB.
+const MOST_AFTER_THE_END: u64 = 64 * 1024;
+
+/// How long the list of missing objects may become. It is held in memory until
+/// the archive ends, and a tree of a few objects can name one of them millions of
+/// times (card_a0ecc78d44d1).
+const MISSING_NOTE_LIMIT: usize = 1024 * 1024;
+
+/// The files whose objects the store does not have, as [`MISSING_NOTE`] lists
+/// them.
+#[derive(Default)]
+struct MissingObjects {
+    listed: String,
+    /// Those for which the list had no room.
+    more: usize,
+}
+
+impl MissingObjects {
+    fn add(&mut self, path: &str, oid: &str) {
+        let line = format!("{path}\tsha256:{oid}\n");
+        if self.more == 0 && self.listed.len() + line.len() <= MISSING_NOTE_LIMIT {
+            self.listed.push_str(&line);
+        } else {
+            self.more += 1;
+        }
     }
-    note
+
+    fn note(self) -> Option<String> {
+        if self.listed.is_empty() && self.more == 0 {
+            return None;
+        }
+        let mut note = format!(
+            "These files are stored in Git LFS, and this server does not have their objects.\n\
+             They are included as LFS pointer files, not as their content.\n\n{}",
+            self.listed
+        );
+        if self.more > 0 {
+            note.push_str(&format!("... and {} more\n", self.more));
+        }
+        Some(note)
+    }
 }
 
 /// The output half: one of the two encodings.
@@ -414,6 +455,7 @@ pub(crate) fn rewrite_git_tar(
     mut stream: crate::http_stream::GitChildStream,
     format: ArchiveFormat,
     mut objects: StoredLfsObjects,
+    scratch: std::path::PathBuf,
 ) -> crate::http_stream::GitChildStream {
     let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<axum::body::Bytes>>(4);
     let rewritten =
@@ -425,22 +467,45 @@ pub(crate) fn rewrite_git_tar(
         inner: git_tar,
     });
     tokio::task::spawn_blocking(move || {
-        let out = ChannelWriter {
-            tx: tx.clone(),
-            buf: Vec::with_capacity(crate::http_stream::RESPONSE_CHUNK_BYTES),
-        };
-        let written =
-            rewrite_archive(input, out, format, &mut objects).and_then(|mut out| out.flush());
-        if let Err(error) = written {
-            tracing::warn!(
-                repo = %format!("{}/{}", objects.owner, objects.name),
-                error = %error,
-                "repository archive could not be rewritten with its LFS objects — breaking the body"
-            );
-            drop(tx.blocking_send(Err(error)));
-        }
+        let repository = format!("{}/{}", objects.owner, objects.name);
+        rewrite_into(tx, input, format, &mut objects, &scratch, &repository);
     });
     stream
+}
+
+/// The work of [`rewrite_git_tar`]: the archive of `repository`, or the error it
+/// broke off with, into `tx`.
+fn rewrite_into(
+    tx: tokio::sync::mpsc::Sender<io::Result<axum::body::Bytes>>,
+    input: impl Read,
+    format: ArchiveFormat,
+    objects: &mut impl LfsObjects,
+    scratch: &std::path::Path,
+    repository: &str,
+) {
+    let out = ChannelWriter {
+        tx: tx.clone(),
+        buf: Vec::with_capacity(crate::http_stream::RESPONSE_CHUNK_BYTES),
+    };
+    let written = std::fs::create_dir_all(scratch)
+        .and_then(|()| rewrite_archive(input, out, format, objects, scratch))
+        .and_then(|mut out| out.flush());
+    if let Err(error) = written {
+        if tx.is_closed() {
+            tracing::debug!(
+                repo = %repository,
+                error = %error,
+                "nobody reads a repository archive any more"
+            );
+            return;
+        }
+        tracing::warn!(
+            repo = %repository,
+            error = %error,
+            "repository archive could not be rewritten with its LFS objects — breaking the body"
+        );
+        drop(tx.blocking_send(Err(error)));
+    }
 }
 
 /// git's async stdout, read from the blocking worker.
@@ -508,8 +573,9 @@ enum ZipKind {
     Symlink,
 }
 
-struct ZipRecord {
-    name: Vec<u8>,
+/// What the list at the end of a zip says of one entry.
+struct ZipRecord<'n> {
+    name: &'n [u8],
     crc: u32,
     compressed: u64,
     uncompressed: u64,
@@ -522,22 +588,29 @@ struct ZipRecord {
     zip64: bool,
 }
 
+/// What of the list at the end of a zip is held in memory; the rest of it waits
+/// in a temporary file without a name.
+const ZIP_LIST_IN_MEMORY: usize = 1024 * 1024;
+
 /// A zip written front to back: each entry carries a data descriptor after
 /// its data, so nothing already sent has to be rewritten.
 struct StreamingZip<W: Write> {
     out: Counting<W>,
-    records: Vec<ZipRecord>,
+    /// The records that go to the end, as they are written there.
+    list: io::BufWriter<tempfile::SpooledTempFile>,
+    entries: u64,
     comment: Vec<u8>,
 }
 
 impl<W: Write> StreamingZip<W> {
-    fn new(out: W) -> Self {
+    fn new(out: W, scratch: &std::path::Path) -> Self {
         Self {
             out: Counting {
                 inner: out,
                 written: 0,
             },
-            records: Vec::new(),
+            list: io::BufWriter::new(tempfile::spooled_tempfile_in(ZIP_LIST_IN_MEMORY, scratch)),
+            entries: 0,
             comment: Vec::new(),
         }
     }
@@ -647,8 +720,8 @@ impl<W: Write> StreamingZip<W> {
         }
         self.out.write_all(&descriptor)?;
 
-        self.records.push(ZipRecord {
-            name: name.into_bytes(),
+        self.list_entry(&ZipRecord {
+            name: name.as_bytes(),
             crc: crc.sum(),
             compressed,
             uncompressed,
@@ -659,53 +732,57 @@ impl<W: Write> StreamingZip<W> {
             mtime: mtime32,
             external,
             zip64,
-        });
-        Ok(())
+        })
+    }
+
+    fn list_entry(&mut self, record: &ZipRecord<'_>) -> io::Result<()> {
+        let needs64 = record.zip64
+            || record.offset >= ZIP_U32_MAX
+            || record.compressed >= ZIP_U32_MAX
+            || record.uncompressed >= ZIP_U32_MAX;
+        let mut extra = Vec::new();
+        if needs64 {
+            extra.extend_from_slice(&0x0001u16.to_le_bytes());
+            extra.extend_from_slice(&24u16.to_le_bytes());
+            extra.extend_from_slice(&record.uncompressed.to_le_bytes());
+            extra.extend_from_slice(&record.compressed.to_le_bytes());
+            extra.extend_from_slice(&record.offset.to_le_bytes());
+        }
+        push_timestamp_extra(&mut extra, record.mtime);
+        let version: u16 = if needs64 { 45 } else { 20 };
+        let clamp = |value: u64| if needs64 { u32::MAX } else { value as u32 };
+
+        let mut central = Vec::with_capacity(46 + record.name.len() + extra.len());
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&((3u16 << 8) | version).to_le_bytes()); // made by: unix
+        central.extend_from_slice(&version.to_le_bytes());
+        central.extend_from_slice(&((1u16 << 3) | (1 << 11)).to_le_bytes());
+        central.extend_from_slice(&record.method.to_le_bytes());
+        central.extend_from_slice(&record.dos_time.to_le_bytes());
+        central.extend_from_slice(&record.dos_date.to_le_bytes());
+        central.extend_from_slice(&record.crc.to_le_bytes());
+        central.extend_from_slice(&clamp(record.compressed).to_le_bytes());
+        central.extend_from_slice(&clamp(record.uncompressed).to_le_bytes());
+        central.extend_from_slice(&(record.name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
+        central.extend_from_slice(&record.external.to_le_bytes());
+        central.extend_from_slice(&clamp(record.offset).to_le_bytes());
+        central.extend_from_slice(record.name);
+        central.extend_from_slice(&extra);
+        self.entries += 1;
+        self.list.write_all(&central)
     }
 
     fn finish(mut self) -> io::Result<W> {
         let directory_start = self.out.written;
-        for record in &self.records {
-            let needs64 = record.zip64
-                || record.offset >= ZIP_U32_MAX
-                || record.compressed >= ZIP_U32_MAX
-                || record.uncompressed >= ZIP_U32_MAX;
-            let mut extra = Vec::new();
-            if needs64 {
-                extra.extend_from_slice(&0x0001u16.to_le_bytes());
-                extra.extend_from_slice(&24u16.to_le_bytes());
-                extra.extend_from_slice(&record.uncompressed.to_le_bytes());
-                extra.extend_from_slice(&record.compressed.to_le_bytes());
-                extra.extend_from_slice(&record.offset.to_le_bytes());
-            }
-            push_timestamp_extra(&mut extra, record.mtime);
-            let version: u16 = if needs64 { 45 } else { 20 };
-            let clamp = |value: u64| if needs64 { u32::MAX } else { value as u32 };
-
-            let mut central = Vec::with_capacity(46 + record.name.len() + extra.len());
-            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            central.extend_from_slice(&((3u16 << 8) | version).to_le_bytes()); // made by: unix
-            central.extend_from_slice(&version.to_le_bytes());
-            central.extend_from_slice(&((1u16 << 3) | (1 << 11)).to_le_bytes());
-            central.extend_from_slice(&record.method.to_le_bytes());
-            central.extend_from_slice(&record.dos_time.to_le_bytes());
-            central.extend_from_slice(&record.dos_date.to_le_bytes());
-            central.extend_from_slice(&record.crc.to_le_bytes());
-            central.extend_from_slice(&clamp(record.compressed).to_le_bytes());
-            central.extend_from_slice(&clamp(record.uncompressed).to_le_bytes());
-            central.extend_from_slice(&(record.name.len() as u16).to_le_bytes());
-            central.extend_from_slice(&(extra.len() as u16).to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes()); // comment
-            central.extend_from_slice(&0u16.to_le_bytes()); // disk
-            central.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
-            central.extend_from_slice(&record.external.to_le_bytes());
-            central.extend_from_slice(&clamp(record.offset).to_le_bytes());
-            central.extend_from_slice(&record.name);
-            central.extend_from_slice(&extra);
-            self.out.write_all(&central)?;
-        }
+        let mut list = self.list.into_inner().map_err(|error| error.into_error())?;
+        list.rewind()?;
+        io::copy(&mut list, &mut self.out)?;
         let directory_size = self.out.written - directory_start;
-        let entries = self.records.len() as u64;
+        let entries = self.entries;
         let needs64 =
             entries >= 0xFFFF || directory_start >= ZIP_U32_MAX || directory_size >= ZIP_U32_MAX;
 
@@ -894,11 +971,120 @@ mod tests {
         seen
     }
 
+    /// A tar goes on after its end: git fills up its last block with zeros. A
+    /// reader that leaves them lying closes the pipe on a git that still writes,
+    /// and a git that fails breaks off an archive that was complete.
+    #[test]
+    fn what_git_writes_after_the_end_of_its_tar_is_read_too() {
+        for format in [ArchiveFormat::Zip, ArchiveFormat::TarGz] {
+            let (mut tar, mut store, _) = fixture();
+            tar.resize(tar.len() + 8 * 1024, 0);
+            let mut left = tar.as_slice();
+            rewrite_archive(
+                &mut left,
+                Vec::new(),
+                format,
+                &mut store,
+                &std::env::temp_dir(),
+            )
+            .unwrap();
+            assert_eq!(left.len(), 0, "bytes git could not get rid of");
+        }
+    }
+
+    /// The last block of git is 10 KiB. What goes on and on is no such block, and
+    /// the thread that reads it is not to be had for good.
+    #[test]
+    fn what_comes_after_the_end_of_a_tar_has_an_end_too() {
+        const MORE: u64 = 16 * 1024 * 1024;
+        for format in [ArchiveFormat::Zip, ArchiveFormat::TarGz] {
+            let (tar, mut store, _) = fixture();
+            let mut rest = io::repeat(0).take(MORE);
+            let input = tar.as_slice().chain(&mut rest);
+            let written =
+                rewrite_archive(input, Vec::new(), format, &mut store, &std::env::temp_dir());
+            assert!(written.is_err(), "{format:?}");
+            let read = MORE - rest.limit();
+            assert!(read < 128 * 1024, "{format:?}: {read} bytes were read");
+        }
+    }
+
+    /// The log at the level of a warning, of an archive that is not finished
+    /// because `client` or the store went away.
+    fn logged_of(client_reads: bool, mut objects: impl LfsObjects) -> String {
+        #[derive(Clone, Default)]
+        struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Logs {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (tar, ..) = fixture();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        if !client_reads {
+            rx.close();
+        }
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            rewrite_into(
+                tx,
+                tar.as_slice(),
+                ArchiveFormat::TarGz,
+                &mut objects,
+                &std::env::temp_dir(),
+                "alice/site",
+            );
+        });
+        let mut last = None;
+        while let Ok(chunk) = rx.try_recv() {
+            last = Some(chunk);
+        }
+        assert_eq!(
+            last.is_some_and(|chunk| chunk.is_err()),
+            client_reads,
+            "a client that reads learns that the archive is not whole"
+        );
+        let logged = logs.0.lock().unwrap().clone();
+        String::from_utf8(logged).unwrap()
+    }
+
+    /// Somebody who closes the tab is no failure of the server.
+    #[test]
+    fn a_client_that_leaves_is_not_logged_as_a_broken_archive() {
+        struct Broken;
+        impl LfsObjects for Broken {
+            fn resolve(&mut self, _: &rg_core::lfs::pointer::LfsPointer) -> io::Result<LfsContent> {
+                Err(io::Error::other("the store is gone"))
+            }
+        }
+
+        let failed = logged_of(true, Broken);
+        assert!(failed.contains("the store is gone"), "{failed}");
+        let (_, store, _) = fixture();
+        assert_eq!(logged_of(false, store), "");
+    }
+
     #[test]
     fn a_tar_gz_carries_the_object_where_the_pointer_was() {
         let (tar, mut store, object) = fixture();
-        let out =
-            rewrite_archive(tar.as_slice(), Vec::new(), ArchiveFormat::TarGz, &mut store).unwrap();
+        let out = rewrite_archive(
+            tar.as_slice(),
+            Vec::new(),
+            ArchiveFormat::TarGz,
+            &mut store,
+            &std::env::temp_dir(),
+        )
+        .unwrap();
         let entries = untar_gz(&out);
         assert_eq!(entries["assets/model.bin"].1, object);
         assert_eq!(entries["README.md"].1, b"plain text\n");
@@ -930,8 +1116,14 @@ mod tests {
     #[test]
     fn a_zip_carries_the_object_and_reads_back_with_a_stock_reader() {
         let (tar, mut store, object) = fixture();
-        let out =
-            rewrite_archive(tar.as_slice(), Vec::new(), ArchiveFormat::Zip, &mut store).unwrap();
+        let out = rewrite_archive(
+            tar.as_slice(),
+            Vec::new(),
+            ArchiveFormat::Zip,
+            &mut store,
+            &std::env::temp_dir(),
+        )
+        .unwrap();
         let mut zip = zip::ZipArchive::new(io::Cursor::new(out)).unwrap();
         assert_eq!(
             zip.comment(),
@@ -954,12 +1146,54 @@ mod tests {
         assert!(zip.by_name("assets/").unwrap().is_dir());
     }
 
+    /// A tree of a few objects may name one pointer millions of times.
+    #[test]
+    fn the_list_of_missing_objects_has_an_end_and_says_so() {
+        let paths: Vec<String> = (0..30_000)
+            .map(|n| format!("assets/of-a-longer-name/{n:05}.bin"))
+            .collect();
+        let missing = pointer(OID, 300_000);
+        let files: Vec<_> = paths
+            .iter()
+            .map(|path| (path.as_str(), missing.as_bytes(), 0o664))
+            .collect();
+        let tar = git_like_tar(&files);
+        let mut empty = Store(HashMap::new());
+        let out = rewrite_archive(
+            tar.as_slice(),
+            Vec::new(),
+            ArchiveFormat::TarGz,
+            &mut empty,
+            &std::env::temp_dir(),
+        )
+        .unwrap();
+        let entries = untar_gz(&out);
+        assert_eq!(entries[&paths[29_999]].1, missing.as_bytes());
+
+        let note = String::from_utf8(entries[MISSING_NOTE].1.clone()).unwrap();
+        assert!(note.len() <= 1024 * 1024 + 200, "{} bytes", note.len());
+        let listed = note.lines().filter(|line| line.contains(OID)).count();
+        assert!(listed > 1_000, "{listed} are listed");
+        assert!(
+            note.ends_with(&format!("... and {} more\n", 30_000 - listed)),
+            "{:?}",
+            note.lines().last()
+        );
+    }
+
     #[test]
     fn a_missing_object_stays_a_pointer_and_the_archive_says_so() {
         for format in [ArchiveFormat::TarGz, ArchiveFormat::Zip] {
             let (tar, _, object) = fixture();
             let mut empty = Store(HashMap::new());
-            let out = rewrite_archive(tar.as_slice(), Vec::new(), format, &mut empty).unwrap();
+            let out = rewrite_archive(
+                tar.as_slice(),
+                Vec::new(),
+                format,
+                &mut empty,
+                &std::env::temp_dir(),
+            )
+            .unwrap();
             let (model, note) = match format {
                 ArchiveFormat::TarGz => {
                     let entries = untar_gz(&out);
@@ -1003,15 +1237,21 @@ mod tests {
         }
         for format in [ArchiveFormat::TarGz, ArchiveFormat::Zip] {
             let (tar, _, _) = fixture();
-            let error = rewrite_archive(tar.as_slice(), Vec::new(), format, &mut Short)
-                .expect_err("a short object must fail the archive");
+            let error = rewrite_archive(
+                tar.as_slice(),
+                Vec::new(),
+                format,
+                &mut Short,
+                &std::env::temp_dir(),
+            )
+            .expect_err("a short object must fail the archive");
             assert!(error.to_string().contains("short"), "{error}");
         }
     }
 
     #[test]
     fn a_zip_past_the_32_bit_entry_count_reads_back() {
-        let mut zip = StreamingZip::new(Vec::new());
+        let mut zip = StreamingZip::new(Vec::new(), &std::env::temp_dir());
         // Directories: the subject is the zip64 end record, not deflate.
         for index in 0..70_000u32 {
             zip.add(
@@ -1026,5 +1266,48 @@ mod tests {
         let out = zip.finish().unwrap();
         let read = zip::ZipArchive::new(io::Cursor::new(out)).unwrap();
         assert_eq!(read.len(), 70_000);
+    }
+
+    /// The list of entries stands at the end of a zip, and it is as long as the
+    /// archive has paths.
+    #[cfg_attr(not(target_os = "linux"), ignore = "reads /proc/self/status")]
+    #[test]
+    fn the_list_of_a_zip_is_not_held_in_memory() {
+        const ENTRIES: usize = 200_000;
+
+        fn peak() -> u64 {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+            let kib = line.split_whitespace().nth(1).unwrap();
+            kib.parse::<u64>().unwrap() * 1024
+        }
+
+        let mut zip = StreamingZip::new(io::sink(), &std::env::temp_dir());
+        let long = "n".repeat(200);
+        let before = peak();
+        for index in 0..ENTRIES {
+            let name = format!("{index}-{long}");
+            zip.add(&name, ZipKind::Symlink, 0, 1, &mut &b"x"[..])
+                .unwrap();
+        }
+        zip.finish().unwrap();
+        let grew = peak() - before;
+        assert!(
+            grew < 16 * 1024 * 1024,
+            "{ENTRIES} entries took {grew} bytes"
+        );
+    }
+
+    /// What does not fit into memory goes to the directory it is given, and to no
+    /// other: a `/tmp` may be memory as well.
+    #[test]
+    fn the_list_of_a_zip_waits_in_the_directory_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zip = StreamingZip::new(io::sink(), &dir.path().join("not there"));
+        let name = "n".repeat(ZIP_LIST_IN_MEMORY / 1024);
+        let added: io::Result<()> =
+            (0..2 * 1024).try_for_each(|_| zip.add(&name, ZipKind::Symlink, 0, 1, &mut &b"x"[..]));
+        let error = added.expect_err("there is no such directory");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
     }
 }

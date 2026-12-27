@@ -8,6 +8,7 @@
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import DiffFileList from '#lib/components/DiffFileList.svelte';
   import { pulls, repos } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import type { CompareResult } from '#lib/api/pulls';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { formatHeadRef, newPullHref, parseCompareSpec, type CompareSpec } from '#lib/pullHeadRef';
@@ -119,7 +120,7 @@
   </div>
 
   {#if error}
-    <div class="error-banner" role="alert">{error}</div>
+    <ErrorBanner message={error} />
   {:else if loading}
     <p class="text-secondary">{t('common.loading')}</p>
   {:else if result}
@@ -182,15 +183,15 @@
   }
   .btn-primary {
     padding: 6px 16px;
-    background: var(--accent);
-    color: #fff;
-    border: 1px solid var(--accent);
+    background: var(--fill-accent);
+    color: var(--on-fill);
+    border: 1px solid var(--fill-accent);
     border-radius: var(--radius);
     font-size: 14px;
     font-weight: 600;
     text-decoration: none;
   }
-  .btn-primary:hover { background: var(--accent-hover); text-decoration: none; }
+  .btn-primary:hover { background: var(--fill-accent-hover); text-decoration: none; }
   .compare-commits { padding: 12px 16px; margin-bottom: 16px; }
   .commit-list { list-style: none; margin: 0; padding: 0; }
   .commit-row {

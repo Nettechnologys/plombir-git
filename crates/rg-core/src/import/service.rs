@@ -38,10 +38,10 @@
 //! The PAT the user hands us for the source platform lives in memory only, for
 //! exactly as long as the import runs: [`start_import`] passes it straight to
 //! the worker it spawns and never writes it to the task row. It is not stored
-//! because nothing would ever read it back — an interrupted import is failed by
-//! the watchdog, never resumed — and a stored copy is a copy that outlives its
-//! purpose, in the DB and in every polled status response. See the note on
-//! `rg_db::entities::import_task`.
+//! because nothing would ever read it back — an interrupted import is failed
+//! ([`crate::import::abandoned`]), never resumed — and a stored copy is a copy
+//! that outlives its purpose, in the DB and in every polled status response. See
+//! the note on `rg_db::entities::import_task`.
 //!
 //! For the same reason a failure reason goes through
 //! [`mask_source_credentials`] before it is persisted or logged: the token
@@ -185,6 +185,9 @@ pub struct ImportStats {
     /// What was imported under a shorter name than the source gives it, or with
     /// a shorter description, because the column holds 255 characters.
     pub shortened: Vec<ImportedObjectFailure>,
+    /// Milestones imported without their due date, because it lies in no year
+    /// a database keeps.
+    pub due_dates_left_out: Vec<ImportedObjectFailure>,
     /// What the source listed, gathered for the receipt as it is read.
     #[serde(skip)]
     pub inventory: crate::import::receipt::SourceInventory,
@@ -492,7 +495,7 @@ mod release_import_tests {
                 sea_orm::DatabaseBackend::Sqlite,
                 format!(
                     "INSERT INTO users(id, username, email, password_hash, is_admin, is_active, created_at, updated_at) \
-                     VALUES({id}, '{username}', '{username}@example.invalid', 'x', 0, 1, '2024-01-01', '2024-01-01')"
+                     VALUES({id}, '{username}', '{username}@example.invalid', 'x', 0, 1, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')"
                 ),
             ))
             .await
@@ -1098,6 +1101,12 @@ impl ImportStats {
                 self.shortened.len()
             ));
         }
+        if !self.due_dates_left_out.is_empty() {
+            missing.push(format!(
+                "{} due date(s) outside the years 1000 to 9999 were left out",
+                self.due_dates_left_out.len()
+            ));
+        }
         let not_imported: Vec<String> = [
             (self.labels_failed.len(), "label"),
             (self.milestones_failed.len(), "milestone"),
@@ -1216,7 +1225,7 @@ pub const MAX_STORED_STATS_BYTES: usize = 48 * 1024;
 const MAX_STORED_FAILURE_FIELD_CHARS: usize = 512;
 
 /// The [`ImportStats`] fields whose length the source decides.
-const STORED_FAILURE_LISTS: [&str; 12] = [
+const STORED_FAILURE_LISTS: [&str; 13] = [
     "labels_failed",
     "milestones_failed",
     "issues_failed",
@@ -1229,6 +1238,7 @@ const STORED_FAILURE_LISTS: [&str; 12] = [
     "lfs_objects_failed",
     "release_links_kept",
     "shortened",
+    "due_dates_left_out",
 ];
 
 /// `value` with every string longer than [`MAX_STORED_FAILURE_FIELD_CHARS`]
@@ -1264,6 +1274,8 @@ fn shorten_strings(value: serde_json::Value) -> serde_json::Value {
 #[derive(Clone, Default)]
 pub struct ImportWorkerRegistry {
     workers: Arc<Mutex<HashMap<i64, WorkerControl>>>,
+    /// Cancelled for good once the server stops.
+    stopped: CancellationToken,
 }
 
 #[derive(Clone)]
@@ -1276,10 +1288,31 @@ struct WorkerGuard {
     registry: ImportWorkerRegistry,
     task_id: i64,
     finished: CancellationToken,
+    /// Says to every server that the import is being worked on, until it is over.
+    at_work: Option<OperationLock>,
+}
+
+impl WorkerGuard {
+    fn new(
+        registry: &ImportWorkerRegistry,
+        task_id: i64,
+        finished: CancellationToken,
+        at_work: OperationLock,
+    ) -> Self {
+        Self {
+            registry: registry.clone(),
+            task_id,
+            finished,
+            at_work: Some(at_work),
+        }
+    }
 }
 
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
+        // First: whoever waited for the end finds the lock free.
+        drop(self.at_work.take());
+
         // Unlike a one-shot notification, a cancelled token remembers the
         // signal, so DELETE cannot miss a worker that finished just before it
         // began waiting.
@@ -1298,7 +1331,7 @@ impl Drop for WorkerGuard {
 }
 
 impl ImportWorkerRegistry {
-    fn spawn<F>(&self, task_id: i64, worker: F) -> Result<()>
+    fn spawn<F>(&self, task_id: i64, at_work: OperationLock, worker: F) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -1314,17 +1347,16 @@ impl ImportWorkerRegistry {
                 .workers
                 .lock()
                 .map_err(|_| anyhow::anyhow!("import worker registry lock poisoned"))?;
+            if self.stopped.is_cancelled() {
+                return Err(crate::blocking::stopping());
+            }
             if workers.contains_key(&task_id) {
                 anyhow::bail!("import worker already registered: {task_id}");
             }
             workers.insert(task_id, control);
         }
 
-        let guard = Arc::new(WorkerGuard {
-            registry: self.clone(),
-            task_id,
-            finished,
-        });
+        let guard = Arc::new(WorkerGuard::new(self, task_id, finished, at_work));
         // A change git is making to the repository outlives the worker, and
         // keeps the guard until it is made.
         tokio::spawn(crate::blocking::witnessed(guard, async move {
@@ -1343,7 +1375,7 @@ impl ImportWorkerRegistry {
     /// Cancel a live worker, if this process owns one, and wait for it to stop.
     ///
     /// `Ok(false)` means the worker already finished (or belonged to a previous
-    /// process and was recovered by the watchdog). In either case nothing in
+    /// process and was declared over since). In either case nothing in
     /// this process, a change already handed to a blocking thread included,
     /// writes to the repository after this method returns.
     pub async fn cancel_and_wait(&self, task_id: i64) -> Result<bool> {
@@ -1360,6 +1392,30 @@ impl ImportWorkerRegistry {
         control.cancellation.cancel();
         control.finished.cancelled().await;
         Ok(true)
+    }
+
+    /// Cancel every import for the server to stop, and wait until the last of
+    /// them is over, its git included. No other one begins from here on.
+    ///
+    /// Their rows stay in progress. Nobody holds the locks of these imports any
+    /// more, so the next start declares them interrupted
+    /// ([`crate::import::abandoned`]).
+    pub async fn stop(&self) {
+        let running: Vec<_> = {
+            // As in `WorkerGuard`: poison breaks no invariant of this map.
+            let workers = self
+                .workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.stopped.cancel();
+            workers.values().cloned().collect()
+        };
+        for control in &running {
+            control.cancellation.cancel();
+        }
+        for control in &running {
+            control.finished.cancelled().await;
+        }
     }
 }
 
@@ -1410,6 +1466,7 @@ pub async fn run_import(
     trusted_origins.check_url_static(&task.source_url)?;
 
     let auth_token = auth_token.unwrap_or("");
+    importer_stands(db, task.user_id).await?;
 
     match task.platform.as_str() {
         "github" => {
@@ -1631,6 +1688,7 @@ async fn fetch_lfs_objects(
     let mut outcome = crate::lfs::fetch::LfsFetchOutcome::default();
     let mut done = 0;
     for chunk in pointers.chunks(crate::lfs::fetch::BATCH_SIZE) {
+        importer_stands(db, task.user_id).await?;
         outcome.absorb(fetcher.fetch(chunk).await?);
         done += chunk.len();
         update_stage(
@@ -1722,6 +1780,7 @@ async fn clone_into_target_with_destination(
         &task.target_name,
         source_credentials(&task.platform, &task.source_url, token),
         SourcePullHeads::for_task(task),
+        importer_stands(db, task.user_id),
     ))
     .await?;
     stats.inventory.refs = source_refs;
@@ -1953,9 +2012,7 @@ async fn run_git_import(
         new_target_visibility,
     )
     .await?;
-    import_task_ops::set_repo_id(db, task.id, repo_id)
-        .await
-        .context("failed to link the import task to its target repository")?;
+    link_to_target(db, task.id, repo_id).await?;
     stats.inventory.repo_id = Some(repo_id);
 
     let turn = take_turn(db, task, repo_root, repo_id).await?;
@@ -2299,9 +2356,7 @@ async fn run_github_import(
     .await?;
 
     // Update task with repo_id
-    import_task_ops::set_repo_id(db, task.id, repo_id)
-        .await
-        .context("failed to link the import task to its target repository")?;
+    link_to_target(db, task.id, repo_id).await?;
     stats.inventory.repo_id = Some(repo_id);
 
     let turn = take_turn(db, task, repo_root, repo_id).await?;
@@ -2335,6 +2390,7 @@ async fn run_github_import(
             .listed(SourceFeature::LabelsAndMilestones, labels, stats)
             .await?;
         stats.inventory.labels = Some(labels.iter().map(|label| label.name.clone()).collect());
+        importer_stands(db, task.user_id).await?;
         stats.labels_imported = import_github_labels(db, repo_id, &labels, stats).await?;
         update_stage(
             db,
@@ -2365,6 +2421,7 @@ async fn run_github_import(
                 .map(|milestone| milestone.title.clone())
                 .collect(),
         );
+        importer_stands(db, task.user_id).await?;
         stats.milestones_imported =
             import_github_milestones(db, repo_id, &milestones, &mut milestone_map, stats).await?;
         update_stage(
@@ -2399,6 +2456,7 @@ async fn run_github_import(
             // GitHub lists pull requests as issues too; they are read as what
             // they are.
             page.retain(|issue| issue.pull_request.is_none() && listed.is_new(issue.number));
+            importer_stands(db, task.user_id).await?;
             if let Some(label_map) = &mut label_map {
                 let carried = page.iter().flat_map(|issue| &issue.labels).collect();
                 import_unlisted_labels(db, repo_id, carried, label_map, stats).await?;
@@ -2425,6 +2483,7 @@ async fn run_github_import(
                     .list_issue_comments(&gh_owner, &gh_repo, issue.number)
                     .await?;
                 *stats.inventory.comments.get_or_insert(0) += comments.len();
+                importer_stands(db, task.user_id).await?;
                 import_github_issue(
                     db,
                     repo_id,
@@ -2468,6 +2527,7 @@ async fn run_github_import(
                 .await?;
             let Some(mut page) = page else { break };
             page.retain(|pr| listed.is_new(pr.number));
+            importer_stands(db, task.user_id).await?;
             if let Some(label_map) = &mut label_map {
                 let carried = page.iter().flat_map(|pr| &pr.labels).collect();
                 import_unlisted_labels(db, repo_id, carried, label_map, stats).await?;
@@ -2534,6 +2594,7 @@ async fn run_github_import(
                             .is_some_and(|review| drafts.contains(&review))
                     })
                     .count();
+                importer_stands(db, task.user_id).await?;
                 // Last before the row: the head as it is here, not as the source
                 // names it.
                 let head = heads.place(SourceHead::from(pr)).await?;
@@ -2735,9 +2796,7 @@ async fn run_gitlab_import(
     )
     .await?;
 
-    import_task_ops::set_repo_id(db, task.id, repo_id)
-        .await
-        .context("failed to link the import task to its target repository")?;
+    link_to_target(db, task.id, repo_id).await?;
     stats.inventory.repo_id = Some(repo_id);
 
     let turn = take_turn(db, task, repo_root, repo_id).await?;
@@ -2779,6 +2838,7 @@ async fn run_gitlab_import(
         update_stage(db, task.id, "importing", 15, "Importing labels...").await?;
         let labels = client.list_labels(&project_path).await?;
         stats.inventory.labels = Some(labels.iter().map(|label| label.name.clone()).collect());
+        importer_stands(db, task.user_id).await?;
         stats.labels_imported = import_gitlab_labels(db, repo_id, &labels, stats).await?;
         update_stage(
             db,
@@ -2806,6 +2866,7 @@ async fn run_gitlab_import(
                 .map(|milestone| milestone.title.clone())
                 .collect(),
         );
+        importer_stands(db, task.user_id).await?;
         stats.milestones_imported =
             import_gitlab_milestones(db, repo_id, &milestones, &mut milestone_map, stats).await?;
         update_stage(
@@ -2855,6 +2916,7 @@ async fn run_gitlab_import(
                 }
                 let notes = client.list_issue_notes(&project_path, issue.iid).await?;
                 *stats.inventory.comments.get_or_insert(0) += notes.len();
+                importer_stands(db, task.user_id).await?;
                 import_gitlab_issue(
                     db,
                     repo_id,
@@ -2935,6 +2997,7 @@ async fn run_gitlab_import(
                     .await?
                     .approved_by;
                 *stats.inventory.reviews.get_or_insert(0) += approvals.len();
+                importer_stands(db, task.user_id).await?;
                 // Last before the row: the head as it is here, not as the source
                 // names it.
                 let head = heads.place(SourceHead::from(mr)).await?;
@@ -3448,9 +3511,18 @@ async fn clone_repo(
     name: &str,
     credentials: Option<GitCredentials>,
 ) -> Result<CloneOutcome> {
-    clone_repo_with_pull_heads(remote, repo_root, owner, name, credentials, None)
-        .await
-        .map(|cloned| cloned.outcome)
+    let may_install = std::future::ready(Ok(()));
+    clone_repo_with_pull_heads(
+        remote,
+        repo_root,
+        owner,
+        name,
+        credentials,
+        None,
+        may_install,
+    )
+    .await
+    .map(|cloned| cloned.outcome)
 }
 
 /// Clone the source into `<owner>/<name>.git`, and — with `pull_heads` — keep
@@ -3460,6 +3532,10 @@ async fn clone_repo(
 /// the same pinned invocation and under the same disk budget as the clone: the
 /// checked destination is good for one consumer, and one pass's git half is
 /// what the budget bounds.
+///
+/// `may_install` is asked once the clone is there and before it takes the place
+/// of the repository: the clone is the longest step of an import, and a refusal
+/// leaves the repository as it was.
 async fn clone_repo_with_pull_heads(
     remote: crate::net::GuardedGitRemote,
     repo_root: &Path,
@@ -3467,6 +3543,7 @@ async fn clone_repo_with_pull_heads(
     name: &str,
     credentials: Option<GitCredentials>,
     pull_heads: Option<SourcePullHeads>,
+    may_install: impl Future<Output = Result<()>>,
 ) -> Result<ClonedRepository> {
     // Admission guard before any filesystem touch. The blocking closure repeats
     // it at the final sink so a future direct caller or derived clone URL cannot
@@ -3497,10 +3574,7 @@ async fn clone_repo_with_pull_heads(
     let target_for_clone = target_dir.clone();
     let parent_for_clone = parent.clone();
     let staging_for_clone = staging.clone();
-    let prepared = crate::blocking::run_blocking_git("import repository clone", move || {
-        // Lock the stable owner directory before reading the target and keep
-        // the lock through installation. Two imports of the same target must
-        // not both see the empty skeleton and install over one another.
+    let prepared = crate::blocking::change_repository("import repository clone", move || {
         std::fs::create_dir_all(&parent_for_clone).map_err(|error| {
             path_error(
                 "import target directory",
@@ -3509,17 +3583,6 @@ async fn clone_repo_with_pull_heads(
                 REPO_ROOT_HINT,
             )
         })?;
-        let import_lock = std::fs::File::open(&parent_for_clone).map_err(|error| {
-            path_error(
-                "import target directory",
-                &parent_for_clone,
-                &error,
-                REPO_ROOT_HINT,
-            )
-        })?;
-        import_lock
-            .lock()
-            .context("failed to lock import target directory")?;
         if target_holds_history(&target_for_clone) {
             return Ok(None);
         }
@@ -3539,9 +3602,9 @@ async fn clone_repo_with_pull_heads(
         // removed with the rest of the staging on the way out.
         let budget = remote.clone_budget();
         invocation
-            .run_under_disk_budget(
+            .transfer(
                 git,
-                &["clone", "--bare", remote.url(), &destination],
+                &["clone", "--bare", "--progress", remote.url(), &destination],
                 None,
                 budget
                     .and_then(|budget| budget.for_clone(&staged_clone.path))
@@ -3585,22 +3648,29 @@ async fn clone_repo_with_pull_heads(
                 None,
             )
         });
-        Ok(Some((import_lock, staged_clone, pull_heads, source_refs)))
+        Ok(Some((staged_clone, pull_heads, source_refs)))
     })
     .await?;
-    let (_import_lock, mut staged_clone, pull_heads, source_refs) = match prepared {
-        Some(prepared) => prepared,
-        None => {
-            tracing::info!(
-                path = %target_dir.display(),
-                "Import target already holds a repository, skipping clone"
-            );
-            return Ok(ClonedRepository {
-                outcome: CloneOutcome::Skipped,
-                pull_heads: None,
-                source_refs: None,
-            });
-        }
+    let skipped = || {
+        tracing::info!(
+            path = %target_dir.display(),
+            "Import target already holds a repository, skipping clone"
+        );
+        Ok(ClonedRepository {
+            outcome: CloneOutcome::Skipped,
+            pull_heads: None,
+            source_refs: None,
+        })
+    };
+    let Some((mut staged_clone, pull_heads, source_refs)) = prepared else {
+        return skipped();
+    };
+
+    // A refusal drops `staged_clone`, and the clone with it.
+    may_install.await?;
+
+    let Some(_import_lock) = lock_vacant_target(parent, target_dir.clone()).await? else {
+        return skipped();
     };
 
     // The skeleton is about to leave its live name by rename, and a rename is
@@ -3609,7 +3679,7 @@ async fn clone_repo_with_pull_heads(
     // between the two renames below, the repository's row is live, names
     // `<owner>/<name>.git`, and there is nothing on that path — every Git
     // operation fails while the owner sees an ordinary repository in the list.
-    // `recover_stuck_imports` does not close this: it fails the import task row
+    // `import::abandoned` does not close this: it fails the import task row
     // and touches neither the directory nor the repository.
     let journal = crate::deletion_recovery::journal_at(repo_root);
     let occupied = target_dir.exists();
@@ -3674,6 +3744,26 @@ async fn clone_repo_with_pull_heads(
         pull_heads,
         source_refs: Some(source_refs),
     })
+}
+
+/// Take the lock an import installs its clone under, unless `target` holds a
+/// repository by now.
+///
+/// Two imports of the same target must not both see the empty skeleton and
+/// install over one another. The lock is on `parent`, the directory of the owner,
+/// whose other imports take it too, so it is not held during the clone, which can
+/// take hours.
+async fn lock_vacant_target(parent: PathBuf, target: PathBuf) -> Result<Option<std::fs::File>> {
+    crate::blocking::change_repository("import target lock", move || {
+        let import_lock = std::fs::File::open(&parent).map_err(|error| {
+            path_error("import target directory", &parent, &error, REPO_ROOT_HINT)
+        })?;
+        import_lock
+            .lock()
+            .context("failed to lock import target directory")?;
+        Ok((!target_holds_history(&target)).then_some(import_lock))
+    })
+    .await
 }
 
 /// Put what the imported pull requests are shown from — the merges among it —
@@ -3758,6 +3848,7 @@ async fn bring_new_pull_heads(
     let held_before = heads.kept.held_before;
     let credentials = source_credentials(&task.platform, &task.source_url, token);
     let remote = trusted_origins.git_destination(clone_url).await?;
+    importer_stands(db, task.user_id).await?;
     let fetch = crate::blocking::change_repository("import pull request heads", move || {
         crate::import::trust::ImportTransportPolicy::require_confidential_transport(remote.url())?;
         let git = global_gateway()
@@ -3855,10 +3946,11 @@ fn fetch_source_pull_heads(
         }
     };
     let fetched = invocation
-        .run_under_disk_budget(
+        .transfer(
             git,
             &[
                 "fetch",
+                "--progress",
                 "--no-tags",
                 "--no-write-fetch-head",
                 remote_url,
@@ -4417,7 +4509,7 @@ async fn import_wiki_pages_from_destination(
 
     let staged_clone = StagedImportClone::new(staging);
     let (remote, credentials, outcome) =
-        crate::blocking::run_blocking_git("wiki import Git phase", move || {
+        crate::blocking::change_repository("wiki import Git phase", move || {
             let parent = staged_clone
                 .path
                 .parent()
@@ -4436,11 +4528,12 @@ async fn import_wiki_pages_from_destination(
             // nowhere to put the source's.
             let budget = remote.clone_budget();
             let cloned = invocation
-                .run_under_disk_budget(
+                .transfer(
                     git,
                     &[
                         "clone",
                         "--bare",
+                        "--progress",
                         "--depth",
                         "1",
                         remote.url(),
@@ -4503,6 +4596,18 @@ async fn import_wiki_pages_from_destination(
 
     let mut imported = 0usize;
     for page in &pages {
+        if let Err(error) = crate::wiki::service::check_title(&page.title) {
+            tracing::warn!(
+                repo_id,
+                title = %page.title.escape_debug(),
+                "a source wiki page has a name a page here cannot have and was not imported: \
+                 {error}"
+            );
+            continue;
+        }
+        if let Some(author_id) = author_id {
+            importer_stands(db, author_id).await?;
+        }
         match crate::wiki::service::create_page(
             db,
             repo_id,
@@ -4858,6 +4963,26 @@ fn parse_optional_import_date(
         .transpose()
 }
 
+/// `due` when a database can keep it. Otherwise the milestone is imported
+/// without it, and `stats` say so.
+fn kept_due_date(
+    due: Option<chrono::DateTime<Utc>>,
+    milestone: &str,
+    stats: &mut ImportStats,
+) -> Option<chrono::DateTime<Utc>> {
+    use chrono::Datelike as _;
+
+    let due = due?;
+    if (1000..=9999).contains(&due.year()) {
+        return Some(due);
+    }
+    stats.due_dates_left_out.push(ImportedObjectFailure {
+        source: milestone.to_string(),
+        reason: "its due date is outside the years 1000 to 9999 and was left out",
+    });
+    None
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // Import helpers — GitHub
 // ═══════════════════════════════════════════════════════════════════════
@@ -5062,7 +5187,7 @@ async fn import_github_milestones(
             title: Set(title.to_string()),
             description: Set(gm.description.clone()),
             state: Set(state.as_str().to_string()),
-            due_date: Set(due_date),
+            due_date: Set(kept_due_date(due_date, &gm.title, stats).map(Into::into)),
             created_at: Set(created_at),
             updated_at: Set(updated_at),
         };
@@ -5985,6 +6110,7 @@ async fn import_github_releases(
         )
     });
     for (published_at, release) in releases {
+        importer_stands(db, importer_id).await?;
         let title = release_title(release.name.as_deref(), &release.tag_name);
         let is_draft = release.draft;
         let is_prerelease = release.prerelease;
@@ -6166,7 +6292,7 @@ async fn import_gitlab_milestones(
             title: Set(title.to_string()),
             description: Set(gm.description.clone()),
             state: Set(state.as_str().to_string()),
-            due_date: Set(due_date),
+            due_date: Set(kept_due_date(due_date, &gm.title, stats).map(Into::into)),
             created_at: Set(created_at),
             updated_at: Set(updated_at),
         };
@@ -6646,6 +6772,7 @@ async fn import_gitlab_releases(
         )
     });
     for (published_at, release) in releases {
+        importer_stands(db, importer_id).await?;
         let title = release_title(release.name.as_deref(), &release.tag_name);
         // `assets.sources` are the archives GitLab builds from the tag; this
         // server builds its own. `assets.links` are what the author attached.
@@ -6739,7 +6866,43 @@ async fn update_stage(
     progress: i32,
     stage: &str,
 ) -> Result<()> {
-    import_task_ops::update_progress(db, task_id, status, progress, Some(stage)).await?;
+    let written =
+        import_task_ops::update_progress(db, task_id, status, progress, Some(stage)).await?;
+    still_running(written)
+}
+
+/// Name the repository the import goes into in its row.
+async fn link_to_target(db: &DatabaseConnection, task_id: i64, repo_id: i64) -> Result<()> {
+    let written = import_task_ops::set_repo_id(db, task_id, repo_id)
+        .await
+        .context("failed to link the import task to its target repository")?;
+    still_running(written)
+}
+
+/// Stop an import whose importer can no longer act: they were disabled or
+/// deleted since it began, or are a bot whose owner was.
+///
+/// An import reads for minutes and writes in the importer's name, so this is
+/// asked right before each thing it writes, after the source has answered. What
+/// is there already stays; started again, the import goes on from it.
+async fn importer_stands(db: &DatabaseConnection, importer_id: i64) -> Result<()> {
+    let importer = user_ops::finalize_standing_credential_owner(db, importer_id).await?;
+    if importer.is_some_and(|importer| importer.is_usable()) {
+        return Ok(());
+    }
+    Err(crate::error::forbidden(
+        "the account that started this import is no longer active; what was imported before that \
+         stays, and nothing was written after it",
+    ))
+}
+
+/// Stop an import whose row says that it is over: its repository may be deleted
+/// from that moment on.
+fn still_running(written: bool) -> Result<()> {
+    anyhow::ensure!(
+        written,
+        "this import was declared over, or its record deleted, while it was at work"
+    );
     Ok(())
 }
 
@@ -6915,11 +7078,11 @@ pub async fn start_import(
     let repo_root_clone = repo_root.to_path_buf();
     let trusted_origins = trusted_origins.clone();
     let transport_policy = transport_policy.clone();
-    if let Err(error) = workers.spawn(task.id, async move {
-        // These two are the last writes the task will ever get — there is no
-        // caller left to notice a failure and no later pass that revisits the
-        // row. Losing one leaves the task in `running` forever, which the UI
-        // renders as an import that never finishes.
+    let worker = async move {
+        // These two are the last writes of the worker, and there is no caller
+        // left to notice a failure. An import whose end could not be written
+        // stays in progress until the pass over the abandoned ones declares it
+        // failed ([`crate::import::abandoned`]).
         match run_import(
             &db_clone,
             &task_clone,
@@ -6934,7 +7097,7 @@ pub async fn start_import(
         {
             Ok(stats) => {
                 let stats_json = stats.stored_json();
-                if let Err(error) = import_task_ops::mark_completed(
+                match import_task_ops::mark_completed(
                     &db_clone,
                     task_clone.id,
                     &stats_json,
@@ -6942,12 +7105,16 @@ pub async fn start_import(
                 )
                 .await
                 {
-                    tracing::error!(
+                    Ok(true) => {}
+                    Ok(false) => tracing::warn!(
+                        task_id = task_clone.id,
+                        "import finished after it had been declared over; its record stays as it is"
+                    ),
+                    Err(error) => tracing::error!(
                         task_id = task_clone.id,
                         error = %format!("{error:#}"),
-                        "import finished but could not be marked completed; \
-                         the task is stuck in `running`"
-                    );
+                        "import finished but could not be marked completed"
+                    ),
                 }
             }
             Err(e) => {
@@ -6967,21 +7134,23 @@ pub async fn start_import(
                     tracing::error!(
                         task_id = task_clone.id,
                         error = %format!("{error:#}"),
-                        "import failed and could not be marked failed either; \
-                         the task is stuck in `running` and its reason is lost"
+                        "import failed and could not be marked failed either; its reason is lost"
                     );
                 }
             }
         }
-    }) {
+    };
+    let at_work = crate::import::abandoned::take_to_work(repo_root, task.id).await;
+    let started = at_work.and_then(|at_work| workers.spawn(task.id, at_work, worker));
+    if let Err(error) = started {
         if let Err(cleanup_error) = import_task_ops::delete_by_id(db, task.id).await {
             tracing::error!(
                 task_id = task.id,
                 error = %format!("{cleanup_error:#}"),
-                "import worker registration failed and its task row could not be removed"
+                "an import could not begin and its task row could not be removed"
             );
         }
-        return Err(error.context("failed to register import worker"));
+        return Err(error.context("failed to start the import worker"));
     }
 
     // Re-fetch to get the persisted record
@@ -9333,6 +9502,72 @@ mod tests {
         );
     }
 
+    /// Go writes "no date" as the year 1, and an offset can carry the last day of
+    /// 9999 into the next year. Neither costs a project its milestone.
+    #[tokio::test]
+    async fn a_milestone_due_in_no_year_a_database_keeps_is_imported_without_it() {
+        let db = test_db().await;
+        let mut stats = ImportStats::default();
+        let due = [
+            ("zero", "0001-01-01T00:00:00Z"),
+            ("beyond", "9999-12-31T23:59:59-01:00"),
+            ("kept", "9999-12-31T00:00:00Z"),
+        ];
+        let milestones = due.map(|(title, due_on)| GitHubMilestone {
+            number: 31,
+            title: title.to_string(),
+            description: None,
+            state: "open".to_string(),
+            due_on: Some(due_on.to_string()),
+            created_at: "2024-02-01T02:03:04Z".to_string(),
+            updated_at: None,
+            closed_at: None,
+        });
+        let count = import_github_milestones(&db, 1, &milestones, &mut HashMap::new(), &mut stats)
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
+        let gitlab = [crate::import::gitlab_client::GitLabMilestone {
+            id: 7,
+            iid: 1,
+            title: "day zero".to_string(),
+            description: None,
+            state: "active".to_string(),
+            due_date: Some("0001-01-01".to_string()),
+            start_date: None,
+            created_at: "2024-02-01T02:03:04Z".to_string(),
+            updated_at: "2024-02-01T02:03:04Z".to_string(),
+        }];
+        let count = import_gitlab_milestones(&db, 1, &gitlab, &mut HashMap::new(), &mut stats)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let mut dated: Vec<_> = milestone_ops::list_by_repo(&db, 1, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|milestone| milestone.due_date.is_some())
+            .map(|milestone| milestone.title)
+            .collect();
+        dated.sort();
+        assert_eq!(dated, ["kept"]);
+        let stored: serde_json::Value = serde_json::from_str(&stats.stored_json()).unwrap();
+        let left_out: Vec<_> = stored["due_dates_left_out"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| entry["source"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(left_out, ["zero", "beyond", "day zero"]);
+        assert!(
+            stats.completion_stage().contains("3 due date(s)"),
+            "{}",
+            stats.completion_stage()
+        );
+    }
+
     /// A label or a milestone is told by its name, so one that would become the
     /// name of another is left out, and what had it comes without it.
     #[tokio::test]
@@ -9466,6 +9701,85 @@ mod tests {
             .unwrap();
         for row in &receipt.objects[..2] {
             assert_eq!((row.imported, row.not_imported), (2, 2), "{row:?}");
+        }
+    }
+
+    /// card_b4d057ac5a87: an import reads the milestones once and writes for as
+    /// long as it takes. What it brought after somebody had deleted one of them
+    /// named a milestone that was gone.
+    #[tokio::test]
+    async fn a_milestone_deleted_while_the_import_runs_is_named_by_nothing() {
+        let db = test_db().await;
+        let mut stats = ImportStats::default();
+        let milestone = |number: i64, title: &str| GitHubMilestone {
+            number,
+            title: title.to_string(),
+            description: None,
+            state: "open".to_string(),
+            due_on: None,
+            created_at: "2024-02-01T02:03:04Z".to_string(),
+            updated_at: None,
+            closed_at: None,
+        };
+        let milestones = [milestone(1, "kept"), milestone(2, "deleted")];
+        stats.inventory.repo_id = Some(1);
+        stats.inventory.milestones = Some(vec!["kept".to_string(), "deleted".to_string()]);
+        let mut milestone_map = HashMap::new();
+        import_github_milestones(&db, 1, &milestones, &mut milestone_map, &mut stats)
+            .await
+            .unwrap();
+        milestone_ops::delete_by_id(&db, milestone_map["deleted"])
+            .await
+            .unwrap();
+
+        for (nth, milestone) in milestones.into_iter().enumerate() {
+            let expected = (milestone.title == "kept").then(|| milestone_map["kept"]);
+            let mut issue = github_issue(issue_labels(&["bug"]).remove(0));
+            issue.number += nth as i64;
+            issue.labels.clear();
+            issue.milestone = Some(milestone.clone());
+            import_github_issue(
+                &db,
+                1,
+                "importer",
+                "imported",
+                &issue,
+                &[],
+                IMPORTER_ID,
+                &SourceOrigin::github_com(),
+                &milestone_map,
+                None,
+                &mut stats,
+            )
+            .await
+            .unwrap();
+            let issue = issue_ops::find_by_repo_and_number(&db, 1, issue.number)
+                .await
+                .unwrap()
+                .expect("the issue comes over either way");
+            assert_eq!(issue.milestone_id, expected);
+
+            let mut pull = github_pr();
+            pull.number += nth as i64;
+            pull.milestone = Some(milestone);
+            import_github_pr(
+                &db,
+                1,
+                &pull,
+                &[],
+                &[],
+                IMPORTER_ID,
+                &SourceOrigin::github_com(),
+                &milestone_map,
+                &mut stats,
+            )
+            .await
+            .unwrap();
+            let pull = rg_db::ops::pull_request_ops::find_by_repo_and_number(&db, 1, pull.number)
+                .await
+                .unwrap()
+                .expect("the pull request comes over either way");
+            assert_eq!(pull.milestone_id, expected);
         }
     }
 
@@ -10567,6 +10881,7 @@ mod clone_effect_tests {
                 "site",
                 None,
                 Some(source),
+                std::future::ready(Ok(())),
             )
             .await
             .expect("the import clones");
@@ -10599,6 +10914,214 @@ mod clone_effect_tests {
         }
     }
 
+    /// A source with a lot to send and a pull request, at `directory`.
+    fn big_upstream(directory: &Path) -> std::path::PathBuf {
+        let upstream = directory.join("upstream.git");
+        upstream_with_a_commit(&upstream);
+        upstream_pull_head(&upstream, "refs/pull/7/head");
+        let worktree = directory.join("work");
+        let path = Some(worktree.as_path());
+        let upstream_arg = upstream.to_str().unwrap();
+        git(
+            &["clone", "-q", upstream_arg, worktree.to_str().unwrap()],
+            None,
+        );
+        crate::test_support::write_a_lot(&worktree);
+        git(&["config", "user.name", "Import fixture"], path);
+        git(
+            &["config", "user.email", "import-fixture@example.invalid"],
+            path,
+        );
+        git(&["add", "."], path);
+        git(&["commit", "-qm", "a lot"], path);
+        git(&["push", "-q", "origin", "main"], path);
+        upstream
+    }
+
+    async fn clone_without_hurry(
+        upstream: &Path,
+        repo_root: &Path,
+        silent_after: Option<usize>,
+    ) -> Result<ClonedRepository> {
+        clone_repo_with_pull_heads(
+            crate::net::GuardedGitRemote::unbound_for_test(
+                &crate::test_support::spawn_unhurried_git_remote(upstream, silent_after),
+            ),
+            repo_root,
+            "importer",
+            "site",
+            None,
+            Some(SourcePullHeads::GitHub),
+            std::future::ready(Ok(())),
+        )
+        .await
+    }
+
+    /// card_4daf63cdfe5d: a big source could never be imported, because its
+    /// clone got the time of any git command.
+    #[tokio::test]
+    async fn an_import_may_take_longer_than_a_command_as_long_as_it_moves() {
+        crate::test_support::hurry_git();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let upstream = big_upstream(directory.path());
+        let started = std::time::Instant::now();
+        let cloned = clone_without_hurry(&upstream, &directory.path().join("repos"), None)
+            .await
+            .expect("the source was sending all the time");
+        assert_eq!(cloned.outcome, CloneOutcome::Cloned);
+        assert_eq!(cloned.pull_heads, Some(PullHeadsFetch::Fetched(1)));
+        assert!(started.elapsed() > std::time::Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn an_import_whose_source_fell_silent_is_stopped() {
+        crate::test_support::hurry_git();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let upstream = big_upstream(directory.path());
+        let started = std::time::Instant::now();
+        let error =
+            clone_without_hurry(&upstream, &directory.path().join("repos"), Some(64 * 1024))
+                .await
+                .err()
+                .expect("the source never sent the rest");
+        assert!(
+            format!("{error:#}").contains("sent and took nothing for 3s"),
+            "{error:#}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    /// Whoever cancels an import, or stops the server, does not wait for the
+    /// source to finish.
+    #[tokio::test]
+    async fn a_clone_nobody_waits_for_any_more_is_stopped() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let upstream = big_upstream(directory.path());
+        let repo_root = directory.path().join("repos");
+        let staged = || {
+            std::fs::read_dir(repo_root.join("importer"))
+                .map(|entries| entries.count())
+                .unwrap_or_default()
+        };
+        let import = tokio::spawn({
+            let repo_root = repo_root.clone();
+            async move { clone_without_hurry(&upstream, &repo_root, Some(64 * 1024)).await }
+        });
+        let wait_for = |count: usize| async move {
+            for _ in 0..200 {
+                if staged() == count {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            false
+        };
+        assert!(wait_for(1).await, "the clone never began");
+        import.abort();
+        assert!(wait_for(0).await, "git is still at it");
+    }
+
+    /// The next start takes an import whose lock is free for interrupted, so
+    /// its git has to be over by then.
+    #[tokio::test]
+    async fn an_import_is_stopped_with_its_server() {
+        use crate::operation_lock::{attempt, Subject};
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let upstream = big_upstream(directory.path());
+        let repo_root = directory.path().join("repos");
+        let staged = || {
+            std::fs::read_dir(repo_root.join("importer"))
+                .map(|entries| entries.count())
+                .unwrap_or_default()
+        };
+        let workers = ImportWorkerRegistry::default();
+        let at_work = |id| crate::import::abandoned::take_to_work(&repo_root, id);
+        let import = {
+            let repo_root = repo_root.clone();
+            async move {
+                clone_without_hurry(&upstream, &repo_root, Some(64 * 1024))
+                    .await
+                    .map(drop)
+                    .expect("nobody is to hear how it went");
+            }
+        };
+        workers
+            .spawn(1, at_work(1).await.expect("lock"), import)
+            .expect("begin");
+        for _ in 0..200 {
+            if staged() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(staged(), 1, "the clone never began");
+
+        tokio::time::timeout(std::time::Duration::from_secs(20), workers.stop())
+            .await
+            .expect("the server waits for the source");
+        assert_eq!(staged(), 0, "git was still at it");
+        let free = attempt(&repo_root, Subject::Import(1)).await.expect("ask");
+        assert!(free.is_some(), "the next start would wait for it");
+        let late = workers.spawn(2, at_work(2).await.expect("lock"), async {});
+        assert!(late.is_err(), "it would run without the database");
+    }
+
+    /// The word that an import is over comes from a thread of its own as a rule, and
+    /// whoever waits for it goes on beside that thread. Here it stops in between.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_import_that_is_over_has_let_go_of_its_lock() {
+        use crate::operation_lock::{attempt, Subject};
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let registry = ImportWorkerRegistry::default();
+        let at_work = crate::import::abandoned::take_to_work(directory.path(), 1).await;
+        let finished = CancellationToken::new();
+        let guard = WorkerGuard::new(&registry, 1, finished.clone(), at_work.expect("lock"));
+
+        let workers = registry.workers.lock().expect("workers");
+        let ending = std::thread::spawn(move || drop(guard));
+        finished.cancelled().await;
+        let free = attempt(directory.path(), Subject::Import(1)).await;
+        drop(workers);
+        ending.join().expect("the import ends");
+        assert!(free.expect("ask").is_some(), "it still holds the lock");
+    }
+
+    /// One import can take hours now, and the next one into the same account
+    /// neither waits for it nor is refused its cancelling meanwhile.
+    #[tokio::test]
+    async fn a_long_import_does_not_hold_up_another_one_of_its_owner() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let upstream = big_upstream(directory.path());
+        let repo_root = directory.path().join("repos");
+        let long = tokio::spawn({
+            let (upstream, repo_root) = (upstream.clone(), repo_root.clone());
+            async move { clone_without_hurry(&upstream, &repo_root, Some(64 * 1024)).await }
+        });
+        for _ in 0..200 {
+            let begun = std::fs::read_dir(repo_root.join("importer"))
+                .is_ok_and(|mut entries| entries.next().is_some());
+            if begun {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let other = clone_repo(
+            crate::net::GuardedGitRemote::unbound_for_test(upstream.to_str().unwrap()),
+            &repo_root,
+            "importer",
+            "other",
+            None,
+        );
+        let other = tokio::time::timeout(std::time::Duration::from_secs(20), other).await;
+        assert!(!long.is_finished(), "the long one was to be under way");
+        long.abort();
+        let other = other.expect("the other import waits for the long one");
+        assert_eq!(other.expect("clone"), CloneOutcome::Cloned);
+    }
+
     /// Without pull requests to import there is nothing for a head to belong
     /// to, and the clone stays what `git clone --bare` makes.
     #[tokio::test]
@@ -10622,6 +11145,7 @@ mod clone_effect_tests {
             "site",
             None,
             None,
+            std::future::ready(Ok(())),
         )
         .await
         .expect("the import clones");
@@ -11071,19 +11595,22 @@ mod clone_effect_tests {
 
     async fn prove_import_adoption_waits_for_settings(db: DatabaseConnection, owner: String) {
         let directory = tempfile::tempdir().expect("tempdir");
-        let upstream = directory.path().join("upstream.git");
-        let sha = upstream_with_a_commit_on(&upstream, "master");
-        git(&["update-ref", "refs/heads/dev", &sha], Some(&upstream));
+        let repo_root = directory.path().join("repo_root");
         let repo_id = resolve_or_create_target_repo(
             &db,
             None,
             &owner,
             "settings-race",
-            &directory.path().join("repo_root"),
+            &repo_root,
             Default::default(),
         )
         .await
         .unwrap();
+        // What an import does: the clone takes the place of the new repository.
+        let upstream = repo_root.join(format!("{owner}/settings-race.git"));
+        std::fs::remove_dir_all(&upstream).unwrap();
+        let sha = upstream_with_a_commit_on(&upstream, "master");
+        git(&["update-ref", "refs/heads/dev", &sha], Some(&upstream));
 
         let lock = crate::repo::service::lock_default_branch(&upstream)
             .await
@@ -11099,7 +11626,6 @@ mod clone_effect_tests {
         )
         .await;
         let settings_db = db.clone();
-        let settings_path = upstream.clone();
         let settings_repo = rg_db::ops::repo_ops::find_by_id(&db, repo_id)
             .await
             .unwrap()
@@ -11107,7 +11633,7 @@ mod clone_effect_tests {
         let settings = tokio::spawn(async move {
             crate::repo::service::update_repo_settings(
                 &settings_db,
-                &settings_path,
+                &repo_root,
                 &settings_repo,
                 crate::repo::service::RepoSettingsChange {
                     default_branch: Some("dev".into()),
@@ -11488,6 +12014,78 @@ mod clone_path_tests {
         );
     }
 
+    /// Dropping an import does not stop the git that clones for it. Until that git
+    /// is done, nobody may move or delete the repository it is for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_clone_keeps_its_repository_where_it_is() {
+        use crate::operation_lock::{take, Subject};
+        use std::time::Duration;
+
+        for what in ["the repository", "its wiki"] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("repos");
+            std::fs::create_dir(&root).unwrap();
+            // Whoever reads this source waits for the test to be done with it.
+            let source = directory.path().join("source.git");
+            let made = rg_git::cli_gateway::global_gateway()
+                .as_ref()
+                .unwrap()
+                .run(&["init", "-q", "--bare", source.to_str().unwrap()], None);
+            assert!(made.unwrap().success());
+            let head = source.join("HEAD");
+            std::fs::remove_file(&head).unwrap();
+            let made = std::process::Command::new("mkfifo").arg(&head).status();
+            assert!(made.expect("run mkfifo").success());
+
+            let repository = Subject::Repository(1);
+            let turn = take(&root, repository).await.unwrap();
+            let import = tokio::spawn({
+                let root = root.clone();
+                async move {
+                    let clone = async {
+                        if what == "its wiki" {
+                            let db = sea_orm::DatabaseConnection::default();
+                            let staging = root.join("wiki-staging.git");
+                            import_wiki_pages_from_local_path(&db, 1, &source, staging, None, None)
+                                .await
+                                .map(drop)
+                        } else {
+                            let remote = crate::net::GuardedGitRemote::local_path(&source)?;
+                            clone_repo(remote, &root, "alice", "site", None)
+                                .await
+                                .map(drop)
+                        }
+                    };
+                    turn.scope(clone).await
+                }
+            });
+            let cloning = tokio::task::spawn_blocking(move || {
+                std::fs::File::options().write(true).open(&head)
+            });
+            let cloning = tokio::time::timeout(Duration::from_secs(60), cloning)
+                .await
+                .unwrap_or_else(|_| panic!("nobody clones {what}"))
+                .unwrap()
+                .unwrap();
+            import.abort();
+            assert!(import.await.unwrap_err().is_cancelled());
+
+            assert!(
+                take(&root, repository).await.is_err(),
+                "the repository was given away while {what} was still being cloned"
+            );
+            drop(cloning);
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while take(&root, repository).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("nobody clones {what} any more"));
+        }
+    }
+
     /// An import into an unusable `repo_root` is the failure an operator meets
     /// first, and until this test it reported the errno alone — the directory
     /// the clone tried to create was computed here and never left the function.
@@ -11518,7 +12116,7 @@ mod clone_path_tests {
     /// one directory, and rolls the first back if the second fails. The
     /// rollback runs only in a process that lives to run it — killed in
     /// between, the `repos` row is live, names `<owner>/<name>.git`, and there
-    /// is nothing on that path. `recover_stuck_imports` fails the import task
+    /// is nothing on that path. `import::abandoned` fails the import task
     /// row and touches neither the directory nor the repository, so the broken
     /// repository and the failed import are two independent facts and the owner
     /// sees only the second.

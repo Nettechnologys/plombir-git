@@ -179,7 +179,7 @@ where
 ///
 /// The whole pipe is read even once the cap is reached: the point of the drain
 /// is that git never blocks writing to it.
-async fn drain_bounded<R>(stderr: Option<R>) -> Vec<u8>
+pub(super) async fn drain_bounded<R>(stderr: Option<R>) -> Vec<u8>
 where
     R: AsyncRead + Unpin,
 {
@@ -198,7 +198,7 @@ where
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, "failed to drain git pack-objects stderr");
+                tracing::warn!(%error, "failed to drain the stderr of git");
                 break;
             }
         }

@@ -290,17 +290,19 @@ fn glob_any_case(ch: char) -> String {
 
 /// SELECT expression for a highlighted snippet of `content` in code search.
 ///
-/// * SQLite uses FTS5 `snippet()` (HTML-bold markers).
+/// * SQLite uses FTS5 `snippet()` (HTML-bold markers): twenty words. A word has
+///   no end of its own, and in a file made by a tool it may be the whole file,
+///   so the snippet has one.
 /// * Postgres / MySQL return a plain substring — no HTML highlight. The caller
 ///   stores the result in the `snippet` field. `has_query` should be `false`
-///   when there is no FTS predicate (e.g. empty query), in which case we just
-///   return the raw `content` column.
+///   when there is no FTS predicate (e.g. empty query): the snippet is then the
+///   beginning of the file on SQLite too.
 pub fn code_fts_snippet_expr(backend: DatabaseBackend, table: &str, has_query: bool) -> String {
-    if !has_query {
-        return format!("{table}.content");
-    }
     match backend {
-        DatabaseBackend::Sqlite => format!("snippet({table}, 3, '<b>', '</b>', '...', 20)"),
+        DatabaseBackend::Sqlite if has_query => {
+            format!("SUBSTR(snippet({table}, 3, '<b>', '</b>', '...', 20), 1, 2000)")
+        }
+        DatabaseBackend::Sqlite => format!("SUBSTR({table}.content, 1, 200)"),
         DatabaseBackend::Postgres | DatabaseBackend::MySql => {
             format!("SUBSTRING({table}.content, 1, 200)")
         }

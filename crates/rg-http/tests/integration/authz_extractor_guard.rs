@@ -404,9 +404,10 @@ const WORKSPACE_SIGNED_OFF: &[(&str, &str)] = &[
 ///
 /// A whole-file entry in [`WORKSPACE_SIGNED_OFF`] would be too broad for a
 /// service module: the next unrelated function in that file would inherit the
-/// exemption. `merge_pr` is different from the ordinary HTTP-handler case
-/// because auto-merge and merge-queue call it without an extractor; the core
-/// mutation boundary must therefore re-read current write access itself.
+/// exemption. A merge is different from the ordinary HTTP-handler case because
+/// auto-merge and merge-queue ask for it without an extractor; the core
+/// mutation boundary must therefore re-read current write access itself, which
+/// [`every_merge_asks_who_is_merging`] holds it to.
 const WORKSPACE_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
     (
         "rg-core/src/notification/dispatch.rs",
@@ -423,9 +424,10 @@ const WORKSPACE_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
     ),
     (
         "rg-core/src/pull_request/service.rs",
-        "merge_pr",
-        "public core mutation boundary shared by REST, auto-merge and merge-queue; it revalidates \
-         the durable actor before branch protection and Git writes",
+        "refuse_who_may_not_merge",
+        "the question `merge_pr`, the boundary shared by REST, auto-merge and merge-queue, asks \
+         about the durable actor before branch protection and Git writes, and the merge queue \
+         before it builds a merge group",
     ),
     (
         "rg-core/src/branch_protection/service.rs",
@@ -1113,6 +1115,24 @@ fn function_signoff_covers(
                 rel == *allowed_file && function.name == *allowed_fn
             })
     })
+}
+
+/// The sign-off of `refuse_who_may_not_merge` says that it is asked. A merge
+/// that stopped asking would leave the function, and the sign-off, in place.
+#[test]
+fn every_merge_asks_who_is_merging() {
+    for (rel, function_name) in [
+        ("rg-core/src/pull_request/service.rs", "merge_pr"),
+        ("rg-core/src/pull_request/merge_queue.rs", "process_entry"),
+    ] {
+        let text = fs::read_to_string(workspace_crates().join(rel)).expect("read the merge");
+        let asks = functions(&text)
+            .iter()
+            .filter(|function| function.name == function_name)
+            .map(|function| gate_call_lines(&function.body, &["refuse_who_may_not_merge"]).len())
+            .collect::<Vec<_>>();
+        assert_eq!(asks, [1], "{rel}::{function_name}");
+    }
 }
 
 #[test]

@@ -35,7 +35,11 @@
 //   4. the root Dockerfile's `# syntax=` directive is the `dockerfile-frontend`
 //      pin;
 //   5. the reverse-proxy script and the live import script pin no digest of
-//      their own and read their images out of the pin file.
+//      their own and read their images out of the pin file;
+//   6. the root Dockerfile builds on the Rust image of the version
+//      `rust-toolchain.toml` names. Dependabot bumps the image alone, and then
+//      every image build downloads a second compiler and needs the network for it
+//      (card_d7ce7958f733).
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -52,6 +56,7 @@ const PIN_DIRECTORY = '/ci/images';
 const PROXY_SCRIPT = 'scripts/check-reverse-proxy-examples.sh';
 const LIVE_IMPORT_SCRIPT = 'scripts/gitea-import-live.sh';
 const ROOT_DOCKERFILE = 'Dockerfile';
+const TOOLCHAIN_FILE = 'rust-toolchain.toml';
 
 // The stages the pin file must declare, and why each is there. A new pin is a
 // new entry here, so the reader that consumes it is named in review.
@@ -229,6 +234,26 @@ for (const [script, stages] of [
   for (const stage of stages) {
     if (!new RegExp(`\\bci_image ${stage}\\b`).test(code)) {
       failures.push(`${script} no longer reads the \`${stage}\` pin (\`ci_image ${stage}\`)`);
+    }
+  }
+}
+
+// ── 6. The builder image holds the compiler the build uses ──
+const toolchain = read(TOOLCHAIN_FILE);
+if (toolchain !== null && rootDockerfile !== null) {
+  const channel = /^\s*channel\s*=\s*"([^"]+)"/m.exec(toolchain)?.[1];
+  const builders = rootDockerfile
+    .split('\n')
+    .map((line, index) => ({ line: index + 1, version: /^\s*FROM\s+(?:--\S+\s+)*rust:(\d+\.\d+\.\d+)[-@\s]/i.exec(line)?.[1] }))
+    .filter(({ version }) => version !== undefined);
+  if (channel === undefined) failures.push(`${TOOLCHAIN_FILE} names no \`channel\``);
+  if (builders.length === 0) failures.push(`${ROOT_DOCKERFILE} has no \`FROM rust:<x.y.z>\` stage this check can read`);
+  for (const { line, version } of builders) {
+    if (channel !== undefined && version !== channel) {
+      failures.push(
+        `${ROOT_DOCKERFILE}:${line} builds on Rust ${version}, ${TOOLCHAIN_FILE} names ${channel} — `
+          + 'move both in one commit, or the build downloads the second compiler every time',
+      );
     }
   }
 }

@@ -4,6 +4,7 @@ pub mod cron;
 pub mod embedded_runners;
 pub mod log_write_queue;
 pub mod schedule;
+pub mod tool_caches;
 pub mod workspaces;
 
 use anyhow::{Context, Result};
@@ -342,12 +343,36 @@ impl NoMatchingCiJobs {
 /// while a user-controlled value can still replace it on the other.
 pub const BUILTIN_CI_VARIABLES: [&str; 16] = rg_process::job_environment::RUNNER_OWNED_VARIABLES;
 
+/// What the jobs and the calls a job needs left, by the alias it reads them with.
+/// The inner `Err` is why what a call left cannot be read.
+pub async fn needed_jobs(
+    db: &impl sea_orm::ConnectionTrait,
+    pipeline_id: i64,
+    needs: &std::collections::BTreeMap<String, String>,
+    calls: &NeededCalls,
+) -> anyhow::Result<Result<std::collections::BTreeMap<String, NeededJob>, String>> {
+    let read =
+        rg_db::ops::pipeline_step_ops::needs_context(db, pipeline_id, &calls.reads(needs)).await?;
+    let read = read
+        .into_iter()
+        .map(|(alias, needed)| {
+            let needed = NeededJob {
+                result: needed.result,
+                outputs: needed.outputs,
+            };
+            (alias, needed)
+        })
+        .collect();
+    Ok(calls.fill(read))
+}
+
 /// The runner protocol of the step model, for the HTTP layer that hands jobs
 /// out — see [`rg_process::ci_steps::STEPS_PROTOCOL`].
 pub use rg_process::ci_steps::{
-    takes_an_output, BUILT_IN_CONDITIONS_PROTOCOL, COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER,
-    EGRESS_PROTOCOL, JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER,
-    SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL, STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
+    reads_too_much_of_needs, takes_an_output, NeededCalls, NeededJob, BUILT_IN_CONDITIONS_PROTOCOL,
+    COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER, EGRESS_PROTOCOL, JS_ACTIONS_PROTOCOL,
+    MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER, SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL,
+    STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
 };
 
 /// How an external runner names its jobs and their attempts, for the HTTP layer
@@ -385,7 +410,10 @@ pub fn is_builtin_ci_variable(name: &str) -> bool {
 
 /// `github.ref_name` of a ref — `CI_REF_NAME` in its jobs. See
 /// [`rg_process::ci_condition::ref_name_short`].
-pub use rg_process::ci_condition::{answered_otherwise_before, ref_name_short};
+pub use rg_process::ci_condition::{
+    answered_otherwise_before, names as names_in_condition, readable_before, ref_name_short,
+    same_name,
+};
 
 /// `github.head_ref` and `github.base_ref` of a run — `CI_HEAD_REF` and
 /// `CI_BASE_REF` in its jobs: the branch a pull request comes from and the one

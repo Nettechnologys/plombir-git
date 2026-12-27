@@ -1321,14 +1321,14 @@ const repoPullMirror = privileged(
     await context.navigate(settingsPage(context, 'mirror'));
     await context.fill('#mirror-url', context.fixture.browserPullMirrorUrl);
     await context.click('form.mirror-form button[type="submit"]');
-    await context.waitForText('.success-box', 'Mirror configured.');
+    await context.waitForText('.success-banner', 'Mirror configured.');
     await context.click('form.mirror-form button[type="submit"]');
-    await context.waitForText('.success-box', 'Mirror settings saved.');
+    await context.waitForText('.success-banner', 'Mirror settings saved.');
     await context.clickByText('form.mirror-form button', 'Sync now');
-    await context.waitForText('.success-box', 'Mirror sync requested.');
+    await context.waitForText('.success-banner', 'Mirror sync requested.');
     await context.clickByText('form.mirror-form button', 'Delete mirror');
     await context.click('.confirm-modal-accept');
-    await context.waitForText('.success-box', 'Mirror deleted.');
+    await context.waitForText('.success-banner', 'Mirror deleted.');
   },
   (context) => requestSequence(context, [
     [settingsApi(context, '/mirror')],
@@ -1352,9 +1352,9 @@ const repoPushMirrors = privileged(
     await context.click('form.mirror-form button[type="submit"]');
     await context.waitForText('.mirror-url', context.fixture.browserPushMirrorUrl);
     await context.clickWithin('li.mirror', context.fixture.pushMirrorUrl, 'button', 'Push now');
-    await context.waitForText('.success-box', 'Push queued.');
+    await context.waitForText('.success-banner', 'Push queued.');
     await context.clickWithin('li.mirror', context.fixture.pushMirrorUrl, 'button', 'Disable');
-    await context.waitForText('.success-box', 'Push mirror updated.');
+    await context.waitForText('.success-banner', 'Push mirror updated.');
     await context.clickWithin('li.mirror', context.fixture.pushMirrorUrl, 'button', 'Delete');
     await context.click('.confirm-modal-accept');
     await context.waitForTextAbsent('.mirror-url', context.fixture.pushMirrorUrl);

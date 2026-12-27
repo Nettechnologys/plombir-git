@@ -87,7 +87,8 @@ pub struct Model {
     pub bot_owner_id: Option<i64>,
     /// The password was chosen by an administrator — a new account, or a reset
     /// handed over by hand — and must be replaced before it opens a session.
-    /// Cleared by the holder's own password change.
+    /// Cleared by the holder's own password change, or by a new password chosen
+    /// through a mailed link.
     #[sea_orm(default_value = false)]
     pub password_change_required: bool,
     /// When the account last proved, by following a mailed link, that it

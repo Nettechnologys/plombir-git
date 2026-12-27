@@ -887,6 +887,13 @@ pub async fn run_cleanup_loop(
                 tracing::error!(error = %format!("{error:#}"), "CI retention cleanup failed")
             }
         }
+        match rg_core::ci::tool_caches::sweep(&state.db, &state.repo_root).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "deleted unused CI tool caches"),
+            Err(error) => {
+                tracing::error!(error = %format!("{error:#}"), "CI tool cache cleanup failed")
+            }
+        }
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_secs(3600)) => {}
             _ = shutdown_rx.changed() => {

@@ -1,6 +1,6 @@
 //! LFS objects for a pull mirror.
 //!
-//! `git remote update` moves pointer files and nothing they point at, so a
+//! `git fetch` moves pointer files and nothing they point at, so a
 //! mirror of a repository with LFS used to serve pointers whose objects were
 //! nowhere on this server (card_f4bc7fe93859). After every pass that moved the
 //! clone's refs, the objects the new history points at are fetched from the
@@ -26,7 +26,7 @@
 //! history (card_9cf91536748a).
 //!
 //! The file lives in the clone directory, not in a ref: the clone is a
-//! `--mirror` and `git remote update --prune` deletes every local ref the
+//! `--mirror` and `git fetch --prune` deletes every local ref the
 //! upstream does not have.
 
 use std::path::Path;
@@ -100,7 +100,8 @@ pub(crate) async fn fetch_new_objects(
         )?
         .with_pass_allowance(allowance);
         for chunk in pointers.chunks(crate::lfs::fetch::BATCH_SIZE) {
-            outcome.absorb(fetcher.fetch(chunk).await?);
+            let fetched = crate::blocking::unless_stopping(fetcher.fetch(chunk));
+            outcome.absorb(fetched.await?);
         }
     }
 

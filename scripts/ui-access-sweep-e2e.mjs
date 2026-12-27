@@ -1004,7 +1004,7 @@ async function runScenarioForPersona({
       path: location.pathname + location.search,
       headings: [...document.querySelectorAll('h1, h2, .error-page .status')].slice(0, 8).map(e => e.textContent.trim().slice(0, 160)),
       buttons: [...document.querySelectorAll('button')].slice(0, 30).map(e => e.textContent.trim().slice(0, 80)),
-      errors: [...document.querySelectorAll('.error, .error-message, .delete-error')].slice(0, 4).map(e => e.textContent.trim().slice(0, 240))
+      errors: [...document.querySelectorAll('.error-banner, .error-message')].slice(0, 4).map(e => e.textContent.trim().slice(0, 240))
     })`).catch(() => null);
     const responses = tab.responses.slice(-20).map((response) => ({
       method: response.method,

@@ -1145,7 +1145,7 @@ pub async fn create_milestone(
         title: sea_orm::Set(body.title),
         description: sea_orm::Set(body.description),
         state: sea_orm::Set(milestone_state.as_str().to_string()),
-        due_date: sea_orm::Set(due_date),
+        due_date: sea_orm::Set(due_date.map(Into::into)),
         created_at: sea_orm::Set(now),
         updated_at: sea_orm::Set(now),
     };

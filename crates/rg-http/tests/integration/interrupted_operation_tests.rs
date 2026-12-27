@@ -892,6 +892,13 @@ impl Move {
             Self::Rename => (OWNER, format!("{name}-renamed")),
         }
     }
+
+    fn audited_as(self) -> &'static str {
+        match self {
+            Self::Transfer => "repo.transfer",
+            Self::Rename => "repo.rename",
+        }
+    }
 }
 
 impl Fixture {
@@ -941,6 +948,11 @@ impl Fixture {
         let name = name.to_string();
         async move {
             let (destination, new_name) = how.destination(&name);
+            // One that is refused may be about a repository that is not there.
+            let repo_id = rg_core::repo::service::find_repo_by_owner_name(&state.db, OWNER, &name)
+                .await?
+                .map_or(0, |repo| repo.id);
+            let audit = asked_for_by(&state, OWNER, how.audited_as(), "repo", repo_id).await;
             match how {
                 Move::Transfer => {
                     rg_core::repo::service::transfer_repo(
@@ -952,6 +964,7 @@ impl Fixture {
                         &state.repo_root,
                         state.blob_storage.as_ref(),
                         state.oci_storage.as_ref(),
+                        &audit,
                     )
                     .await
                 }
@@ -961,9 +974,11 @@ impl Fixture {
                         OWNER,
                         &name,
                         &new_name,
+                        Default::default(),
                         &state.repo_root,
                         state.blob_storage.as_ref(),
                         state.oci_storage.as_ref(),
+                        &audit,
                     )
                     .await
                 }
@@ -1065,7 +1080,14 @@ impl Fixture {
             };
             let at =
                 format!("{how:?} killed before call {nth_call} ({call}), recovered as {report:?}");
-            if self.has_moved(repo_id, &name).await {
+            let moved = self.has_moved(repo_id, &name).await;
+            // Whoever finished it, it is in the audit log if it happened.
+            assert_eq!(
+                self.audited(how.audited_as(), repo_id).await,
+                vec![Some(OWNER.to_string()); usize::from(moved)],
+                "{at}"
+            );
+            if moved {
                 finished += 1;
                 self.assert_whole_at((destination, &new_name), (OWNER, &name), &at)
                     .await;
@@ -2368,22 +2390,25 @@ async fn a_repository_being_moved_is_neither_moved_nor_deleted() {
 /// open it would give up a deletion that has already taken other repositories.
 #[tokio::test]
 async fn a_retirement_waits_for_a_repository_somebody_is_working_on() {
+    use rg_core::operation_lock::Subject;
+
     let fixture = Fixture::new().await;
-    for (name, how) in [
-        ("patient", Retirement::OwnAccount),
-        ("patient-org", Retirement::OwnOrganization),
+    // The git of a mirror pass can have outlived the same server.
+    let at_work = [Subject::Repository, Subject::MirrorClone];
+    for (name, how, subject) in [
+        ("patient", Retirement::OwnAccount, at_work[0]),
+        ("patient-org", Retirement::OwnOrganization, at_work[0]),
+        ("patient-git", Retirement::OwnAccount, at_work[1]),
+        ("patient-git-org", Retirement::OwnOrganization, at_work[1]),
     ] {
         let doomed = fixture.doomed(how, name).await;
         fixture
             .kill_only(fixture.retirement(&doomed), 1)
             .await
             .expect("the namespace is claimed");
-        let busy = rg_core::operation_lock::take(
-            &fixture.state.repo_root,
-            rg_core::operation_lock::Subject::Repository(doomed.repo_id),
-        )
-        .await
-        .expect("take the lock of its repository");
+        let busy = rg_core::operation_lock::take(&fixture.state.repo_root, subject(doomed.repo_id))
+            .await
+            .expect("take the lock of its repository");
 
         let report = fixture.watch().await;
         assert_eq!(report.finished_retirements, 0, "{name}: {report:?}");

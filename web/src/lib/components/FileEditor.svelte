@@ -259,7 +259,7 @@
   </div>
 
   {#if error}
-    <div class:error-message={!conflict} class:conflict-message={conflict}>
+    <div class:error-message={!conflict} class:conflict-message={conflict} role="alert">
       <span>{error}</span>
       {#if conflict}
         <button type="button" class="btn-link" onclick={() => location.reload()}>
@@ -449,7 +449,7 @@
     width: 100%;
     min-height: var(--control-height);
     padding: 8px 10px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     background: var(--bg-primary);
     color: var(--text-primary);
@@ -555,13 +555,6 @@
     opacity: 0.72;
   }
 
-  .file-editor:focus,
-  .path-input:focus,
-  .text-input:focus {
-    outline: 2px solid color-mix(in srgb, var(--accent) 35%, transparent);
-    outline-offset: 1px;
-  }
-
   .preview-pane,
   .diff-pane {
     min-height: 360px;
@@ -619,11 +612,11 @@
   }
 
   .diff-pane tr.add {
-    background: color-mix(in srgb, #2da44e 13%, transparent);
+    background: var(--success-bg);
   }
 
   .diff-pane tr.del {
-    background: color-mix(in srgb, #cf222e 12%, transparent);
+    background: var(--danger-bg);
   }
 
   .line-number {
@@ -674,9 +667,9 @@
   }
 
   .btn-primary {
-    border: 1px solid #1f883d;
-    background: #1f883d;
-    color: white;
+    border: 1px solid var(--fill-green);
+    background: var(--fill-green);
+    color: var(--on-fill);
     font-weight: 600;
   }
 
@@ -715,9 +708,9 @@
   }
 
   .error-message {
-    border: 1px solid color-mix(in srgb, #cf222e 30%, transparent);
-    background: color-mix(in srgb, #cf222e 9%, transparent);
-    color: #cf222e;
+    border: 1px solid var(--error-border);
+    background: var(--error-bg);
+    color: var(--danger-text);
   }
 
   .conflict-message,

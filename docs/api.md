@@ -98,6 +98,14 @@ an access token are limited to 300 a minute per client
 as a login and shares the budget of the web login, so use an access token for
 `docker login` on a build host.
 
+A registry token lives five minutes and ends earlier with the credential it was
+issued for: with an access token when that is revoked or expires, with a password
+when it is changed or reset or the account signs out. The next request with it is
+refused with `401`, to a public repository as well, and the client asks for a new
+token with the credential it has. Turning on a second factor signs nobody out and
+ends no registry token either; the password gets no new one from then on. A signed
+address of a Git LFS object follows the same rules.
+
 A package client signs in with a personal access token with the `repo` scope as
 the password; the account password is not accepted. For cargo the token is the
 whole credential, and a registry that requires signing in — the `config.json` of
@@ -205,6 +213,10 @@ curl -H "Authorization: Bearer ${TOKEN}" "$BASE_URL/api-docs/openapi.json"
 A request over the rate limit answers `429` with `Retry-After`, the seconds until
 the budget is whole again. The limit of a bot account answers the same way.
 
+A request that met other changes to the same data for too long answers `503` with
+the code `TRY_AGAIN` and `Retry-After`. Nothing of it was stored, and the same
+request may be sent again.
+
 A personal or bot token with an `expires_at` in the past, and a webhook with no
 events, are refused with `400`: neither would ever have worked.
 
@@ -246,6 +258,9 @@ end, also when the client closes the connection before the answer: the comment i
 saved and the people it names are told, the bot it calls is started, the webhooks go
 out and the audit log has its row. So a request that ended without an answer may have
 been carried out; look before sending it again.
+
+Any other request ends with its connection. If a token was refused something, the
+audit log has the row for it all the same.
 
 A request the client did not finish sending is cut short. A runner that stops waiting
 for work is not given a job.
@@ -312,6 +327,21 @@ Two differences are left. On MySQL, a code search made up only of words that
 MySQL does not index — shorter than three letters, or as common as `for` — finds
 nothing; add a longer word. On PostgreSQL, a file name or an address inside a
 text, `src/login.rs`, is one word: search for it as it is written.
+
+### Wiki pages
+
+A page is read, edited and deleted at `/repos/{owner}/{name}/wiki/{title}`, so
+`POST /repos/{owner}/{name}/wiki` answers `400` for a title that is no part of an
+address: an empty one, `.`, `..`, or one with `/`, a line break or another control
+character. An import leaves such a page out and says so in the log. A page that got
+such a title earlier has `"addressable": false` in the list
+(`GET /repos/{owner}/{name}/wiki`) and is deleted with
+`DELETE /repos/{owner}/{name}/wiki?title=…`.
+
+A page has a `version`, which every edit raises. Send the one you read with the
+`PATCH`: if somebody edited the page since, the answer is `409` and the page stays
+as they left it. Without `version` the page is overwritten; what was there is in
+its history either way.
 
 ### Writing and deleting a file
 
@@ -436,8 +466,8 @@ author and stays. `?revoke_left_access=true` on the matching `DELETE` removes th
 person and everything in `left` in one transaction and answers `200` with `revoked`.
 Without the parameter both `DELETE`s behave as before. Any change that takes access
 away (these two, a lowered permission or role, leaving an organization, a deleted
-team or team member, a deactivated account, a changed or deleted agent profile) also
-ends the agent runs that rested on it. If one of them could not be ended with the
+team or team member, a deactivated or deleted account or bot, a changed or deleted
+agent profile) also ends the agent runs that rested on it. If one of them could not be ended with the
 change, the answer is `202` with `agent_runs_stopping: true` beside its usual body:
 the change is made, and the run ends within a minute. Webhooks and mirrors carry
 `created_by_id`, `null` when their author is not known. The right to remove a member

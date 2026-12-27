@@ -42,16 +42,12 @@ pub async fn is_initialized(db: &impl ConnectionTrait, package_id: i64) -> Resul
 
 /// Set or move one tag atomically.  Concurrent writers serialize at the
 /// database's `(package_id, tag)` unique key; the last committed write wins.
-///
-/// `false` when the database takes `tag` for another one of the package, as MySQL
-/// does with two that only look the same. The statement has then moved that other
-/// tag, and the caller has to roll its transaction back.
 pub async fn upsert(
     db: &impl ConnectionTrait,
     package_id: i64,
     tag: &str,
     version_id: i64,
-) -> Result<bool, DbErr> {
+) -> Result<(), DbErr> {
     npm_dist_tag::Entity::insert(npm_dist_tag::ActiveModel {
         id: NotSet,
         package_id: Set(package_id),
@@ -69,19 +65,7 @@ pub async fn upsert(
     )
     .exec_without_returning(db)
     .await?;
-    if db.get_database_backend() != DbBackend::MySql {
-        return Ok(true);
-    }
-    let set = npm_dist_tag::Entity::find()
-        .filter(npm_dist_tag::Column::PackageId.eq(package_id))
-        .filter(exact::eq(
-            db.get_database_backend(),
-            npm_dist_tag::Column::Tag,
-            tag,
-        ))
-        .one(db)
-        .await?;
-    Ok(set.is_some())
+    Ok(())
 }
 
 pub async fn delete(db: &impl ConnectionTrait, package_id: i64, tag: &str) -> Result<bool, DbErr> {

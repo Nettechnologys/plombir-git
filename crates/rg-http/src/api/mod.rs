@@ -16,6 +16,7 @@ pub mod branch_protection;
 pub(crate) mod browser_notifications;
 pub mod ci;
 pub mod ci_environments;
+pub(crate) mod ci_gates;
 pub mod ci_oidc;
 pub mod ci_retention;
 pub mod ci_secrets;

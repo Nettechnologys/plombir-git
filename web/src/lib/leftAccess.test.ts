@@ -154,7 +154,7 @@ describe('what somebody leaves behind', () => {
 			collaborators.remove.mockResolvedValue(answer);
 			await askToRemoveCollaborator();
 			await answerConfirm();
-			const said = element(rendered!.container, '.success-box').textContent ?? '';
+			const said = element(rendered!.container, '.success-banner').textContent ?? '';
 			expect(said.includes('is still going'), said).toBe(going);
 			await rendered!.destroy();
 			rendered = undefined;

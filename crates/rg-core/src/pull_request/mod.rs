@@ -5,6 +5,7 @@ pub mod external_head;
 pub(crate) mod fork_source;
 pub mod held_commits;
 pub mod merge_queue;
+mod replay;
 mod scratch_ref;
 pub mod service;
 

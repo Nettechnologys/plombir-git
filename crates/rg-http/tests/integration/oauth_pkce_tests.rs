@@ -690,9 +690,13 @@ async fn linking_and_unlinking_an_external_identity_are_journalled_without_its_t
     .await
     .expect("give the account a passkey");
 
+    // Unlinking asks for a recent confirmation, which a provider login is not.
+    let claims = rg_core::auth::jwt::validate_token(&session, "test-secret-key").unwrap();
+    let confirmed =
+        rg_core::auth::jwt::reissue_with_sudo(&claims, None, "test-secret-key").unwrap();
     let unlink = client
         .delete(format!("{base}/api/v1/auth/sso/oidc-journal/unlink"))
-        .bearer_auth(&session)
+        .bearer_auth(&confirmed)
         .send()
         .await
         .unwrap();

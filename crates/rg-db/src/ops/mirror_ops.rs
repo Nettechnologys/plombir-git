@@ -338,17 +338,11 @@ async fn delete_by_id_unless_syncing_once(
 /// them (card_3d4c7b8b27c8). A row that has never synced sorts first: `NULL` is
 /// "due since forever", and it is the only state in which the mirror has not
 /// run at all.
+///
+/// A mirror that a pass is at is left out. That pass can take hours, and the
+/// mirror stays the one that has waited longest until it ends.
 pub async fn list_due_sync(db: &DatabaseConnection, limit: u64) -> Result<Vec<Model>> {
-    let now = Utc::now();
-    MirrorEntity::find()
-        .inner_join(repository::Entity)
-        .filter(repository::Column::DeletedAt.is_null())
-        .filter(mirror::Column::Status.ne(mirror::STATUS_INACTIVE))
-        .filter(
-            mirror::Column::NextSyncAt
-                .is_null()
-                .or(mirror::Column::NextSyncAt.lte(now)),
-        )
+    due_sync()
         // `NULL` sorts first on SQLite and MySQL but last on PostgreSQL, so the
         // "never synced" case is lifted into the ordering itself rather than
         // left to the backend's null placement.
@@ -359,6 +353,35 @@ pub async fn list_due_sync(db: &DatabaseConnection, limit: u64) -> Result<Vec<Mo
         .all(db)
         .await
         .context("db: list due sync mirrors")
+}
+
+/// The mirror as it is now, when it is among [`list_due_sync`] still.
+pub async fn still_due(db: &DatabaseConnection, id: i64) -> Result<Option<Model>> {
+    due_sync()
+        .filter(mirror::Column::Id.eq(id))
+        .one(db)
+        .await
+        .context("db: look again at a due sync mirror")
+}
+
+fn due_sync() -> Select<MirrorEntity> {
+    let now = Utc::now();
+    let under_way = mirror_sync_lease::Entity::find()
+        .select_only()
+        .column(mirror_sync_lease::Column::RepoId)
+        .filter(mirror_sync_lease::Column::Since.gte(now - SYNC_LEASE_STALE_AFTER))
+        .into_query();
+    MirrorEntity::find()
+        .inner_join(repository::Entity)
+        .filter(repository::Column::DeletedAt.is_null())
+        .filter(super::repo_ops::acts_by_itself())
+        .filter(mirror::Column::Status.ne(mirror::STATUS_INACTIVE))
+        .filter(
+            mirror::Column::NextSyncAt
+                .is_null()
+                .or(mirror::Column::NextSyncAt.lte(now)),
+        )
+        .filter(mirror::Column::RepoId.not_in_subquery(under_way))
 }
 
 // ── Sync lease ──────────────────────────────────────────────────────────────

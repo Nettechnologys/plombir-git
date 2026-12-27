@@ -27,8 +27,11 @@
 //! job, and downloads the workspace of the actual commit. It is stopped while
 //! that job is `running` and its own script has not returned. Anything less
 //! would prove the deregistration call happens, not that the job it was holding
-//! comes back — and "comes back *without the watchdog*" is the half an operator
+//! is settled — and "settled *without the watchdog*" is the half an operator
 //! feels.
+//!
+//! The job used to go back to the pool. It has begun, and nobody knows how far
+//! it got, so it fails now and a person runs it again (card_a1952ba0d806).
 //!
 //! ## Why the runner is started twice
 //!
@@ -37,7 +40,7 @@
 //! same `runner.toml` — was answered `401` on every poll, and CI stood still
 //! until somebody re-registered the machine (card_ffdc32984243). The second
 //! start below is that restart: same id, same token, and it has to take the job
-//! the first process handed back.
+//! that waits by then.
 
 use crate::common::{register_full, spawn_test_app_with_db};
 
@@ -48,7 +51,15 @@ use crate::common::{register_full, spawn_test_app_with_db};
 /// environment — the shell would fall back to its built-in default, and a script
 /// whose first assertion depends on that is one platform away from failing for a
 /// reason that has nothing to do with this test.
-const BLOCKING_SCRIPT: &str = "PATH=/usr/bin:/bin; exec sleep 120";
+///
+/// It makes `begun` first: a job is `running` before its script is, and one
+/// that is stopped in between goes back to the pool.
+fn blocking_script(begun: &std::path::Path) -> String {
+    format!(
+        "PATH=/usr/bin:/bin; : > '{}'; exec sleep 120",
+        begun.display()
+    )
+}
 
 /// How long the test waits for a state the runner has to reach on its own.
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(20);
@@ -81,6 +92,7 @@ async fn repo_with_a_blocking_job(
     base: &str,
     db: &rg_db::DatabaseConnection,
     owner: &str,
+    begun: &std::path::Path,
 ) -> (i64, i64) {
     let (token, _owner_id) = register_full(base, owner, &format!("{owner}@example.com")).await;
     let client = reqwest::Client::new();
@@ -112,10 +124,21 @@ async fn repo_with_a_blocking_job(
         .unwrap()
         .to_owned();
 
+    let job_id = blocking_job(db, repo_id, &sha, begun).await;
+    (repo_id, job_id)
+}
+
+/// A pipeline of one pending job that will not finish on its own.
+async fn blocking_job(
+    db: &rg_db::DatabaseConnection,
+    repo_id: i64,
+    sha: &str,
+    begun: &std::path::Path,
+) -> i64 {
     let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
         db,
         repo_id,
-        &sha,
+        sha,
         "refs/heads/main",
         "manual",
         None,
@@ -129,7 +152,7 @@ async fn repo_with_a_blocking_job(
         db,
         stage.id,
         "blocking",
-        BLOCKING_SCRIPT,
+        &blocking_script(begun),
         None,
         None,
         None,
@@ -143,13 +166,15 @@ async fn repo_with_a_blocking_job(
     )
     .await
     .unwrap();
-    (repo_id, job.id)
+    job.id
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stopping_runner_hands_its_job_back_and_restarts_with_the_same_token() {
+async fn a_stopping_runner_settles_its_job_and_restarts_with_the_same_token() {
     let (base, db) = spawn_test_app_with_db().await;
-    let (repo_id, job_id) = repo_with_a_blocking_job(&base, &db, "stopping-owner").await;
+    let scratch = tempfile::tempdir().unwrap();
+    let begun = scratch.path().join("begun");
+    let (repo_id, job_id) = repo_with_a_blocking_job(&base, &db, "stopping-owner", &begun).await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
         repo_id,
@@ -192,6 +217,15 @@ async fn a_stopping_runner_hands_its_job_back_and_restarts_with_the_same_token()
         "the job is running but not on this runner — the fixture, not the stop path, is what broke"
     );
 
+    let deadline = tokio::time::Instant::now() + SETTLE;
+    while !begun.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the script never began"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
     stop.send(()).expect("the runner is still listening");
     tokio::time::timeout(SETTLE, agent)
         .await
@@ -209,36 +243,40 @@ async fn a_stopping_runner_hands_its_job_back_and_restarts_with_the_same_token()
         "the runner stopped without telling the server, so it stays listed as taking work"
     );
 
-    // (b) …and it took the job with it, back to the pool. Nothing else could
-    // have done this: the stuck-job sweep is not running in this test, and the
-    // script was still executing when the runner was interrupted.
-    let returned = rg_db::ops::pipeline_ops::get_job(&db, job_id)
+    // (b) …and it settled the job it interrupted. Nothing else could have done
+    // this: no sweep is running in this test.
+    let interrupted = rg_db::ops::pipeline_ops::get_job(&db, job_id)
         .await
         .expect("read the job row")
         .expect("the job row exists");
     assert_eq!(
-        returned.status, "pending",
-        "the job the runner was holding is `{}`, so it waits out the ten-minute stuck-job sweep \
-         instead of being picked up by the next runner",
-        returned.status
-    );
-    assert_eq!(
-        returned.runner_id, None,
-        "the job is pending but still points at the runner that stopped"
+        interrupted.status, "failed",
+        "the job the runner was holding is `{}`",
+        interrupted.status
     );
 
     // (c) The restart: the same runner, the same token. It has to be accepted
-    // and take the job back — a revoked token would leave the job pending.
+    // and take the next job — a revoked token would leave that one pending.
+    let stage = rg_db::ops::pipeline_ops::get_stage_by_id(&db, interrupted.stage_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let commit = rg_db::ops::pipeline_ops::get_pipeline(&db, stage.pipeline_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .commit_sha;
+    let next = blocking_job(&db, repo_id, &commit, &begun).await;
     let (stop, agent) = start(runner_token);
-    wait_for_job_status(&db, job_id, "running").await;
-    let retaken = rg_db::ops::pipeline_ops::get_job(&db, job_id)
+    wait_for_job_status(&db, next, "running").await;
+    let taken = rg_db::ops::pipeline_ops::get_job(&db, next)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        retaken.runner_id,
+        taken.runner_id,
         Some(runner.id),
-        "the restarted runner did not take the job it handed back"
+        "the restarted runner did not take the next job"
     );
     stop.send(())
         .expect("the restarted runner is still listening");

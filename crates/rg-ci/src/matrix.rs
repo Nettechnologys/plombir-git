@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::budget::Budget;
+
 /// GitHub's cap on the variants one matrix job expands to.
 pub(crate) const MAX_MATRIX_VARIANTS: usize = 256;
 
@@ -271,7 +273,17 @@ pub(crate) fn value_string(value: &Value) -> String {
 }
 
 /// One variant: its coordinates in the order the variant is labelled with.
-pub(crate) type Combination = Vec<(String, String)>;
+pub(crate) type Combination = Vec<(String, Value)>;
+
+/// The type of a matrix value as a condition is told of it
+/// ([`rg_process::ci_condition::matrix_type_entry`]).
+pub(crate) fn value_type(value: &Value) -> &'static str {
+    match value {
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        _ => "string",
+    }
+}
 
 /// Expand a matrix mapping the way GitHub does.
 ///
@@ -287,6 +299,7 @@ pub(crate) type Combination = Vec<(String, String)>;
 /// values, nothing left at all, or more than [`MAX_MATRIX_VARIANTS`].
 pub(crate) fn combinations(
     matrix: &serde_json::Map<String, Value>,
+    budget: &Budget,
 ) -> Result<Vec<Combination>, String> {
     let list = |key: &str| -> Vec<&Value> {
         matrix
@@ -298,37 +311,22 @@ pub(crate) fn combinations(
     let dimensions = matrix
         .iter()
         .filter(|(key, _)| !matches!(key.as_str(), "include" | "exclude"))
-        .map(|(key, values)| (key.clone(), values.as_array().cloned().unwrap_or_default()))
+        .map(|(key, _)| (key.as_str(), list(key)))
         .collect::<BTreeMap<_, _>>();
     if let Some((key, _)) = dimensions.iter().find(|(_, values)| values.is_empty()) {
         return Err(format!("matrix dimension `{key}` has no values"));
     }
 
-    let mut product: Vec<Vec<(String, Value)>> = if dimensions.is_empty() {
+    let mut product: Vec<Combination> = if dimensions.is_empty() {
         Vec::new()
     } else {
-        let count = dimensions
-            .values()
-            .try_fold(1usize, |total, values| total.checked_mul(values.len()))
-            .filter(|count| *count <= MAX_MATRIX_VARIANTS * 4)
-            .ok_or_else(|| {
-                format!("matrix is too large to expand; maximum is {MAX_MATRIX_VARIANTS} variants")
-            })?;
-        let mut product = vec![Vec::with_capacity(dimensions.len())];
-        product.reserve(count);
-        for (key, values) in &dimensions {
-            product = product
-                .into_iter()
-                .flat_map(|combination| {
-                    values.iter().map(move |value| {
-                        let mut combination = combination.clone();
-                        combination.push((key.clone(), value.clone()));
-                        combination
-                    })
-                })
-                .collect();
-        }
-        product
+        product(
+            dimensions
+                .iter()
+                .map(|(key, values)| (*key, values.iter().copied())),
+            MAX_MATRIX_VARIANTS * 4,
+            budget,
+        )?
     };
 
     let matches = |combination: &[(String, Value)], entry: &serde_json::Map<String, Value>| {
@@ -344,7 +342,7 @@ pub(crate) fn combinations(
         }
     }
 
-    let original = dimensions.keys().cloned().collect::<BTreeSet<_>>();
+    let original = dimensions.keys().copied().collect::<BTreeSet<_>>();
     let mut extra = Vec::new();
     for include in list("include") {
         let Some(include) = include.as_object() else {
@@ -364,6 +362,7 @@ pub(crate) fn combinations(
             }
             fitted = true;
             for (key, value) in &fields {
+                budget.text(size_of_coordinate(key, value))?;
                 match combination.iter_mut().find(|(name, _)| name == *key) {
                     Some((_, existing)) => *existing = (*value).clone(),
                     None => combination.push(((*key).clone(), (*value).clone())),
@@ -390,15 +389,55 @@ pub(crate) fn combinations(
             product.len()
         ));
     }
-    Ok(product
-        .into_iter()
-        .map(|combination| {
-            combination
-                .into_iter()
-                .map(|(key, value)| (key, value_string(&value)))
-                .collect()
-        })
-        .collect())
+    Ok(product)
+}
+
+/// What one coordinate of one variant takes.
+fn size_of_coordinate(key: &str, value: &Value) -> usize {
+    crate::budget::entry(key, value.as_str().unwrap_or_default())
+}
+
+/// Every combination of one value of each of `dimensions`, none of which is
+/// empty, or the reason there are more than `most`. The budget is charged first:
+/// a key and a value are written again for each combination they stand in, and
+/// either may be as long as the file, or as what a job left.
+pub(crate) fn product<'a, V>(
+    dimensions: impl Iterator<Item = (&'a str, V)>,
+    most: usize,
+    budget: &Budget,
+) -> Result<Vec<Combination>, String>
+where
+    V: Iterator<Item = &'a Value>,
+{
+    let dimensions = dimensions
+        .map(|(key, values)| (key, values.collect::<Vec<_>>()))
+        .collect::<Vec<_>>();
+    let count = dimensions
+        .iter()
+        .try_fold(1usize, |total, (_, values)| total.checked_mul(values.len()))
+        .filter(|count| *count <= most)
+        .ok_or_else(|| {
+            format!("matrix is too large to expand; maximum is {MAX_MATRIX_VARIANTS} variants")
+        })?;
+    for (key, values) in &dimensions {
+        for value in values {
+            budget.texts(size_of_coordinate(key, value), count / values.len())?;
+        }
+    }
+    let mut product = vec![Combination::with_capacity(dimensions.len())];
+    for (key, values) in dimensions {
+        product = product
+            .iter()
+            .flat_map(|combination| {
+                values.iter().map(move |value| {
+                    let mut combination = combination.clone();
+                    combination.push((key.to_owned(), (*value).clone()));
+                    combination
+                })
+            })
+            .collect();
+    }
+    Ok(product)
 }
 
 /// How a matrix job's variants run beside each other.
@@ -424,12 +463,24 @@ impl Default for MatrixStrategy {
 mod tests {
     use super::*;
 
-    fn expand(yaml: &str) -> Result<Vec<Combination>, String> {
+    fn expand(yaml: &str) -> Result<Vec<Vec<(String, String)>>, String> {
         let value: Value = rg_core::yaml::from_str(yaml).unwrap();
-        combinations(value.as_object().unwrap())
+        combinations(value.as_object().unwrap(), &Budget::default()).map(as_text)
     }
 
-    fn pairs(combination: &[(&str, &str)]) -> Combination {
+    fn as_text(combinations: Vec<Combination>) -> Vec<Vec<(String, String)>> {
+        combinations
+            .into_iter()
+            .map(|combination| {
+                combination
+                    .into_iter()
+                    .map(|(key, value)| (key, value_string(&value)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn pairs(combination: &[(&str, &str)]) -> Vec<(String, String)> {
         combination
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -538,6 +589,19 @@ mod tests {
             .contains("too large to expand"),
             "a product far past the cap is refused before it is built"
         );
+        let long = "x".repeat(400 * 1024);
+        for matrix in [
+            format!("a: [{wide}]\nb: [{long}]\n"),
+            format!("a: [{wide}]\ninclude:\n  - note: {long}\n"),
+        ] {
+            let error = expand(&matrix).unwrap_err();
+            assert!(error.contains("at most 32 MiB of text"), "{error}");
+        }
+        // One that fits no combination is there once.
+        expand(&format!(
+            "a: [{wide}]\ninclude:\n  - a: x\n    note: {long}\n"
+        ))
+        .unwrap();
     }
 
     #[test]
@@ -580,7 +644,7 @@ mod tests {
             .resolve(|_| Some(r#"["linux", "mac"]"#.into()))
             .unwrap();
         assert_eq!(
-            combinations(&resolved).unwrap(),
+            as_text(combinations(&resolved, &Budget::default()).unwrap()),
             [
                 pairs(&[("os", "linux"), ("big", "true")]),
                 pairs(&[("os", "mac")]),

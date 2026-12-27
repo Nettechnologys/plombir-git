@@ -38,6 +38,10 @@ pub async fn list_by_user(db: &DatabaseConnection, user_id: i64) -> Result<Vec<S
 
 /// Create a new SSH key.
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<SshKey> {
+    crate::contention::retry_transaction("add an SSH key", || create_once(db, model.clone())).await
+}
+
+async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<SshKey> {
     let txn = db.begin().await?;
     let key = model.insert(&txn).await.context("db: create ssh key")?;
     super::notification_delivery_ops::account_event(

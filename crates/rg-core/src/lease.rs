@@ -5,9 +5,12 @@
 //! everybody else waits or is refused. Giving it back used to be the last line
 //! of the work, and there are two ways never to get there.
 //!
-//! - **The work is dropped.** hyper drops a request's future when its client is
-//!   gone. A [`LeaseHold`] is armed before the lease is asked for and gives it
-//!   back when it is dropped itself, unless told that this has been done.
+//! - **The work is dropped.** A server that stops does not wait for ever, and
+//!   hyper drops a request's future when its client is gone. The requests that
+//!   take a lease today are carried out without their client, but nothing here
+//!   relies on it. A [`LeaseHold`] is armed before the lease is asked for and
+//!   gives it back when it is dropped itself, unless told that this has been
+//!   done.
 //! - **The server dies.** Every running server holds the lock of a file of its
 //!   own ([`Subject::Server`]) and begins its tokens with the number in that
 //!   file's name. A lock that can be taken is one whose server is gone, and

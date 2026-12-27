@@ -7,16 +7,14 @@ To only try Plombir Git, the [one-command trial](../README.md#try-it-in-one-comm
 Tagged builds are available under [GitHub Releases](https://github.com/Nettechnologys/plombir-git/releases).
 Each release includes Linux x86_64 and aarch64 archives, SHA-256 checksums,
 SPDX SBOMs, a multi-architecture image at
-`ghcr.io/nettechnologys/plombir-git:v0.3.0` (substitute the desired tag), and
-from v0.2.0 on a `plombir-git-deploy-<tag>.tar.gz` with a
-compose file pinned to that image's digest
+`ghcr.io/nettechnologys/plombir-git:<tag>`, and from v0.2.0 on a
+`plombir-git-deploy-<tag>.tar.gz` with a compose file pinned to that image's digest
 ([how to run it](../deploy/README.md#-published-release--no-source-tree)).
 This page and `deploy/README.md` describe `main`: for a release, read them at
 its tag (`https://github.com/Nettechnologys/plombir-git/blob/<tag>/README.md`).
 What [CHANGELOG.md](../CHANGELOG.md) lists under *Unreleased* is in no release
-yet. Read the [v0.3.0 release notes](releases/v0.3.0.md) before upgrading
-a v0.2.0 instance, and the [v0.2.0 notes](releases/v0.2.0.md) first for a
-v0.1.1 one.
+yet. Before an upgrade read the [release notes](releases/) of every version after
+the one you run, the oldest first.
 Run an unpacked binary from its archive directory so its bundled `web/build`
 is found by the default configuration.
 `plombir-git --version`, `plombir-git-runner --version` and
@@ -28,14 +26,19 @@ running server.
 ### Requirements
 
 - Rust 1.89+ — the oldest compiler the crates build with, checked in CI.
-  The repository's `rust-toolchain.toml` pins the toolchain the gates run
-  (1.99.1), and rustup installs it on the first `cargo` call in this tree.
+  The repository's `rust-toolchain.toml` pins the toolchain the gates run,
+  and rustup installs it on the first `cargo` call in this tree.
 - `git` 2.38 or newer on `PATH`. A few pack / diff operations are still
   delegated to the CLI, and outbound clones (imports, pull mirrors) pin the
   remote's checked address through `http.curloptResolve`, which git before
   2.38 silently ignores — the server refuses to start on an older git rather
   than clone through an unpinned resolver. Debian 12, Ubuntu 24.04 and current
   macOS ship a new enough git; Ubuntu 22.04 (2.34) needs the `git-core` PPA.
+- SQLite, which is built in, or a PostgreSQL, MySQL or MariaDB server. MySQL
+  has to be 8.0 or newer and MariaDB 10.10.1 or newer: older ones cannot tell
+  branch `Feature` from `feature`, and the server refuses them before it creates
+  anything. MySQL needs one setting besides, see
+  [MySQL and MariaDB](#mysql-and-mariadb).
 - Linux or macOS
 - Node.js and npm (to build the web UI), plus `curl` and `jq` for the API examples
 
@@ -138,6 +141,45 @@ tokens. Every flag in the table above has a config-file equivalent (named in
 `plombir-git serve --help`), and values resolve as **CLI arg > config file >
 built-in default** — so a config-only deployment needs no flags at all.
 
+### MySQL and MariaDB
+
+Give the server a database and a user of its own, and pass
+`--db-url mysql://plombir_git:<password>@<host>:3306/plombir_git`.
+
+The migrations create triggers. MySQL 8 writes a binary log by default, and
+then lets a user without `SUPER` create a trigger only when one setting is on.
+MariaDB does the same once its binary log is on. Turn the setting on as an
+administrator of the database server before the first start:
+
+```sql
+SET PERSIST log_bin_trust_function_creators = 1;
+```
+
+MariaDB has no `SET PERSIST`: use `SET GLOBAL`, and put the setting under
+`[mysqld]` in its configuration too. On a managed database it is a parameter of
+the instance. In Docker Compose it is an option of the database:
+
+```yaml
+services:
+  mysql:
+    image: mysql:8.4
+    command: --log-bin-trust-function-creators=1
+    environment:
+      MYSQL_DATABASE: plombir_git
+      MYSQL_USER: plombir_git
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set it in .env}
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    volumes:
+      - mysql-data:/var/lib/mysql
+
+volumes:
+  mysql-data:
+```
+
+Without it the server stops before the first migration and names the setting; the
+database stays empty. Turn it on and start again. An instance that is already
+installed does not need the setting for this upgrade.
+
 ### Passkeys need one canonical public URL
 
 Set `[server].external_url` before anyone registers a passkey:
@@ -215,6 +257,9 @@ key — before it can be verified outside this server.
 ./target/release/plombir-git revoke-instance-key <legacy kid> --config plombir-git.toml --yes
 ```
 
+If `serve` is started with `--host-key` and the config file does not name that
+key, pass the same `--host-key` to these commands and to `rotate-encryption-key`.
+
 Pick the command by what leaked. After the 0.4.3 upgrade the active key is
 always random, so a leaked JWT secret is answered by revoking the retired
 `legacy_derived` key, not by rotating the active one.
@@ -230,7 +275,8 @@ ciphertext has to be re-encrypted — so it has its own command. It refuses to
 start while a Plombir Git server runs on the database, be it SQLite, PostgreSQL
 or MySQL: a handler writing an encrypted column mid-pass would leave a value
 under the old key. (On SQLite the pass also holds the single write lock for its
-whole duration.) Stop every server first, and look before you leap:
+whole duration.) A server of v0.4.6 or older on PostgreSQL or MySQL is not
+noticed. Stop every server first, and look before you leap:
 
 ```bash
 ./target/release/plombir-git rotate-encryption-key --config plombir-git.toml \

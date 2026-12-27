@@ -9,6 +9,7 @@
   } from '#lib/api/client.svelte';
   import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import { isAuthReady, isLoggedIn } from '#lib/stores/auth.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
 
   // The bot's owner reads every run of it here (ADR-0001 D10,
@@ -86,7 +87,7 @@
   </header>
 
   {#if error}
-    <div class="error-box" role="alert">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}

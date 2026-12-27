@@ -15,9 +15,14 @@ rule whose pattern matches applies; the strictest answer wins.
 Approvals and status checks belong to a pull request, so a rule that asks for
 them without `require_pr` is refused with `400`: anyone who can push would
 change the branch directly and never be asked. So is a count of zero or less.
-A rule like that saved by an earlier version keeps working as it did, with two
-differences: a stored count below 1 is read as 1, and the settings page marks a
-rule direct pushes go around. Its next edit has to mend it.
+A rule like that saved by an earlier version keeps working as it did, except
+that a stored count below 1 is read as 1. Its next edit has to mend it.
+
+Direct pushes go around such a rule. The settings page marks it, the API answers
+`"direct_push_bypasses": true` for it, and the server names its repository in a
+warning at every start. A later release will turn `require_pr` on in these
+rules. Do it yourself before that, and add the people who should go on pushing
+directly to `allowed_push_users`: the upgrade adds nobody.
 
 A pull request is opened only into a branch that exists.
 

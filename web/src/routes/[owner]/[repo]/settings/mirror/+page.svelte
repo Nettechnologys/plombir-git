@@ -5,6 +5,7 @@
   import { createT, formatDateTime } from '#lib/i18n';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -202,11 +203,11 @@
   </div>
 
   {#if success}
-    <div class="success-box">{success}</div>
+    <div class="success-banner" role="status">{success}</div>
   {/if}
 
   {#if error}
-    <div class="error-box">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -378,16 +379,11 @@
 
   input {
     padding: 0.65rem 0.75rem;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     background: var(--bg-primary);
     color: var(--text-primary);
     font-size: 0.95rem;
-  }
-
-  input:focus {
-    outline: none;
-    border-color: var(--accent);
   }
 
   .actions {
@@ -412,15 +408,15 @@
   }
 
   .btn-primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: white;
+    background: var(--fill-accent);
+    border-color: var(--fill-accent);
+    color: var(--on-fill);
   }
 
   .btn-danger {
-    background: var(--red-dim);
-    border-color: var(--red-dim);
-    color: white;
+    background: var(--fill-red);
+    border-color: var(--fill-red);
+    color: var(--on-fill);
   }
 
   .status-grid {
@@ -455,8 +451,6 @@
     font-weight: 600;
   }
 
-  .success-box,
-  .error-box,
   .empty-state,
   .loading,
   .error-detail {
@@ -465,15 +459,9 @@
     margin-bottom: 1rem;
   }
 
-  .success-box {
-    background: rgba(63, 185, 80, 0.12);
-    color: var(--green);
-  }
-
-  .error-box,
   .error-detail {
-    background: rgba(248, 81, 73, 0.12);
-    color: var(--red);
+    background: var(--danger-bg);
+    color: var(--danger-text);
   }
 
   .empty-state,

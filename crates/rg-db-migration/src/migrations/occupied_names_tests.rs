@@ -14,7 +14,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, T
 use sea_orm_migration::prelude::*;
 
 use super::interrupted_start_tests::{
-    applied, difference, names, seed_before, snapshot, tables, wipe,
+    applied, difference, is_seeded, names, seed_before, snapshot, tables, wipe,
 };
 use super::m20260813_000003_oci_tags_name_manifests::move_the_tags_on_mysql;
 use super::m20261226_000003_identifiers_keep_their_case_mysql::case_sensitive_collation;
@@ -46,6 +46,9 @@ const OAUTH_UNIQUE: &str = "m20260608_000002_oauth_accounts_unique";
 const INTEGRATION_AUTHOR: &str = "m20261226_000004_integrations_name_their_author";
 const PACKAGE_NAME_KEY: &str = "m20261226_000005_package_name_key";
 const IMPORTED_OBJECTS: &str = "m20261226_000007_imported_objects";
+const NAMES_BY_BYTES: &str = "m20261226_000018_names_unique_by_their_bytes_mysql";
+const WITHHELD_PUSHES: &str = "m20261226_000013_withheld_pushes_and_concurrency_keys";
+const QUEUE_OF_A_REPOSITORY: &str = "m20261226_000015_queue_of_a_repository";
 
 const FOREIGN: &[Occupied] = &[
     Occupied {
@@ -180,22 +183,125 @@ const FOREIGN: &[Occupied] = &[
         named: "idx_users_retired",
     },
     Occupied {
-        migration: "m20261226_000015_queue_of_a_repository",
+        migration: QUEUE_OF_A_REPOSITORY,
         by: &["ALTER TABLE pipeline_jobs ADD COLUMN repo_id INTEGER NOT NULL DEFAULT 0"],
         named: "repo_id",
     },
+    // The name a migration comes to last. What it does before that would stay
+    // on MySQL (card_4b9f18cf0011).
+    Occupied {
+        migration: INTEGRATION_AUTHOR,
+        by: &["CREATE INDEX idx_push_mirrors_created_by ON push_mirrors (id)"],
+        named: "idx_push_mirrors_created_by",
+    },
+    Occupied {
+        migration: PACKAGE_NAME_KEY,
+        by: &["CREATE INDEX uq_packages_registry_protocol_name_key ON packages (id)"],
+        named: "uq_packages_registry_protocol_name_key",
+    },
+    Occupied {
+        migration: "m20261226_000011_pipeline_job_attempts",
+        by: &["ALTER TABLE pipeline_jobs ADD COLUMN log_kept_bytes VARCHAR(20) NULL"],
+        named: "log_kept_bytes",
+    },
+    Occupied {
+        migration: WITHHELD_PUSHES,
+        by: &["ALTER TABLE pipelines ADD COLUMN concurrency_key BIGINT NULL"],
+        named: "concurrency_key",
+    },
+    Occupied {
+        migration: WITHHELD_PUSHES,
+        by: &["CREATE INDEX idx_pipelines_repo_concurrency_key ON pipelines (id)"],
+        named: "idx_pipelines_repo_concurrency_key",
+    },
+    Occupied {
+        migration: QUEUE_OF_A_REPOSITORY,
+        by: &["CREATE INDEX idx_pipeline_jobs_repo_status ON pipeline_jobs (id)"],
+        named: "idx_pipeline_jobs_repo_status",
+    },
+    // A table somebody else made. It has the columns of the index, and not the
+    // ones the server is going to write.
+    Occupied {
+        migration: "m20261226_000002_branch_pushes",
+        by: &[
+            "CREATE TABLE branch_pushes (id BIGINT NOT NULL PRIMARY KEY, \
+               repository_id BIGINT NOT NULL, new_sha VARCHAR(64) NOT NULL)",
+        ],
+        named: "branch_pushes",
+    },
+    Occupied {
+        migration: WITHHELD_PUSHES,
+        by: &[
+            "CREATE TABLE withheld_pushes (id BIGINT NOT NULL PRIMARY KEY, \
+               repository_id BIGINT NOT NULL, commit_sha VARCHAR(64) NOT NULL, \
+               ref_key VARCHAR(64) NOT NULL)",
+        ],
+        named: "withheld_pushes",
+    },
+    Occupied {
+        migration: "m20261226_000016_runner_job_stops",
+        by: &[
+            "CREATE TABLE runner_job_stops (job_id BIGINT NOT NULL PRIMARY KEY, \
+               repo_id BIGINT NOT NULL, concurrency_key VARCHAR(64) NOT NULL, \
+               held_until TIMESTAMP NOT NULL)",
+        ],
+        named: "runner_job_stops",
+    },
 ];
 
-/// The key in a collation that takes `JSONStream` and `jsonstream` for one name,
-/// which only MySQL has.
-const FOLDED_NAME_KEY: Occupied = Occupied {
-    migration: PACKAGE_NAME_KEY,
-    by: &[
-        "ALTER TABLE packages ADD COLUMN protocol_name_key VARCHAR(255) \
-           CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL",
-    ],
-    named: "protocol_name_key",
-};
+/// What only MySQL has, or only there gets in the way of a migration.
+const ON_MYSQL: &[Occupied] = &[
+    // The key in a collation that takes `JSONStream` and `jsonstream` for one
+    // name.
+    Occupied {
+        migration: PACKAGE_NAME_KEY,
+        by: &[
+            "ALTER TABLE packages ADD COLUMN protocol_name_key VARCHAR(255) \
+               CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL",
+        ],
+        named: "protocol_name_key",
+    },
+    // Bytes nobody computes, too few of them, and those of something else.
+    Occupied {
+        migration: NAMES_BY_BYTES,
+        by: &["ALTER TABLE wiki_pages ADD COLUMN title_exact VARBINARY(1020) NULL"],
+        named: "title_exact",
+    },
+    Occupied {
+        migration: NAMES_BY_BYTES,
+        by: &[
+            "ALTER TABLE wiki_pages ADD COLUMN title_exact VARBINARY(100) \
+               GENERATED ALWAYS AS (CAST(title AS BINARY)) VIRTUAL",
+        ],
+        named: "title_exact",
+    },
+    Occupied {
+        migration: NAMES_BY_BYTES,
+        by: &[
+            "ALTER TABLE wiki_pages ADD COLUMN title_exact VARBINARY(1020) \
+               GENERATED ALWAYS AS (CAST(LOWER(title) AS BINARY)) VIRTUAL",
+        ],
+        named: "title_exact",
+    },
+    // An index that refuses no second name. The table is the last one the
+    // migration comes to, and the first ones have to stay as they were too.
+    Occupied {
+        migration: NAMES_BY_BYTES,
+        by: &[
+            "ALTER TABLE wiki_pages ADD COLUMN title_exact VARBINARY(1020) \
+               GENERATED ALWAYS AS (CAST(title AS BINARY)) VIRTUAL",
+            "CREATE INDEX idx_wiki_repo_title_exact ON wiki_pages (repo_id, title_exact)",
+        ],
+        named: "idx_wiki_repo_title_exact",
+    },
+    // The index the migration takes the uniqueness from, over other columns.
+    Occupied {
+        migration: NAMES_BY_BYTES,
+        by: &["ALTER TABLE wiki_pages DROP INDEX idx_wiki_repo_title, \
+               ADD INDEX idx_wiki_repo_title (repo_id)"],
+        named: "idx_wiki_repo_title",
+    },
+];
 
 /// `oci_tag` as an interrupted run leaves it, except that `latest` names
 /// another image than `oci_manifest` says.
@@ -223,13 +329,21 @@ async fn migrate_up_to(db: &DatabaseConnection, migration: &str) -> usize {
         .iter()
         .position(|name| name == migration)
         .unwrap_or_else(|| panic!("{migration} is not a migration"));
-    Migrator::up(
-        db,
-        Some(<u32 as TryFrom<_>>::try_from(before).expect("fewer than 2^32")),
-    )
-    .await
-    .unwrap_or_else(|error| panic!("apply the migrations before {migration}: {error}"));
-    seed_before(db, migration).await;
+    // The rows of one seed refer to those of the seeds before it.
+    let mut applied = 0;
+    for (stop, name) in names.iter().enumerate().take(before + 1) {
+        if stop != before && !(is_seeded(migration) && is_seeded(name)) {
+            continue;
+        }
+        if stop > applied {
+            let steps = <u32 as TryFrom<_>>::try_from(stop - applied).expect("fewer than 2^32");
+            Migrator::up(db, Some(steps))
+                .await
+                .unwrap_or_else(|error| panic!("apply what is before {migration}: {error}"));
+        }
+        applied = stop;
+        seed_before(db, name).await;
+    }
     before
 }
 
@@ -441,8 +555,11 @@ async fn a_server_database_keeps_what_it_finds_under_a_migrations_name() {
     accept_a_default_of_null(&db).await;
     wipe(&db).await;
     let mut wrong = Vec::new();
-    let folded = (db.get_database_backend() == DatabaseBackend::MySql).then_some(&FOLDED_NAME_KEY);
-    for case in FOREIGN.iter().chain([&OTHER_TAG]).chain(folded) {
+    let on_mysql = match db.get_database_backend() {
+        DatabaseBackend::MySql => ON_MYSQL,
+        _ => &[],
+    };
+    for case in FOREIGN.iter().chain([&OTHER_TAG]).chain(on_mysql) {
         wrong.extend(check_refusal(&db, case).await.err());
         wipe(&db).await;
     }

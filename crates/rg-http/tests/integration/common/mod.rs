@@ -481,6 +481,7 @@ pub fn build_test_app_state_with(
         mirror_transport_policy: overrides.mirror_transport_policy.unwrap_or_default(),
         webhook_transport_policy: overrides.webhook_transport_policy.unwrap_or_default(),
         import_workers: Default::default(),
+        stopping: Default::default(),
         package_upload_max_bytes: overrides
             .package_upload_max_bytes
             .unwrap_or(rg_http::DEFAULT_PACKAGE_UPLOAD_MAX_BYTES),
@@ -644,6 +645,24 @@ pub async fn spawn_test_app_with_routes_and_db_and_repo_root() -> (
 #[allow(dead_code)]
 pub async fn spawn_test_app_with_db() -> (String, rg_db::DatabaseConnection) {
     spawn_test_app_with_overrides(StateOverrides::default()).await
+}
+
+/// Put a runner in the state a test begins from, whatever would lead to it.
+#[allow(dead_code)]
+pub async fn set_runner_status(
+    db: &rg_db::DatabaseConnection,
+    runner_id: i64,
+    status: &str,
+) -> Result<(), sea_orm::DbErr> {
+    use rg_db::entities::runner::{Column, Entity};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    Entity::update_many()
+        .col_expr(Column::Status, sea_orm::sea_query::Expr::value(status))
+        .filter(Column::Id.eq(runner_id))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 /// Spawn the test app with handles for independently mutating both the database

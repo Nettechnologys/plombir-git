@@ -7,6 +7,7 @@
   import { pulls, repos } from '#lib/api/client.svelte';
   import type { RepositoryFork } from '#lib/api/repos';
   import { getUser } from '#lib/stores/auth.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { compareHref, parseHeadRef } from '#lib/pullHeadRef';
   import {
     LatestRepositoryRequestFence,
@@ -378,17 +379,17 @@
     <div class="create-form gh-card">
       <h2>{t('pulls.create_form.title')}</h2>
       {#if branchesError}
-        <div class="error-banner branch-load-error" role="alert">
+        <ErrorBanner class="branch-load-error">
           <span>{t('pulls.create_form.branches_unavailable')}</span>
           <button
             type="button"
-            class="btn-secondary"
+            class="btn btn-sm btn-outline"
             onclick={() => loadBranches(owner, repo, routeGeneration)}
             disabled={branchesLoading}
           >
             {t('common.retry')}
           </button>
-        </div>
+        </ErrorBanner>
       {/if}
       <form onsubmit={handleCreate}>
         <div class="head-repo-row">
@@ -413,17 +414,17 @@
           {/if}
         </div>
         {#if headIsFork && headBranchesError}
-          <div class="error-banner branch-load-error head-branch-error" role="alert">
+          <ErrorBanner class="branch-load-error head-branch-error">
             <span>{t('pulls.create_form.fork_branches_unavailable')}</span>
             <button
               type="button"
-              class="btn-secondary"
+              class="btn btn-sm btn-outline"
               onclick={() => loadHeadBranches(headRepoOwner, owner, repo, routeGeneration)}
               disabled={headBranchesLoading}
             >
               {t('common.retry')}
             </button>
-          </div>
+          </ErrorBanner>
         {/if}
         <div class="branch-row">
           <label>
@@ -477,7 +478,7 @@
   {/if}
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -528,15 +529,15 @@
 
   .btn-primary {
     padding: 6px 16px;
-    background: var(--accent);
-    color: #fff;
-    border: 1px solid var(--accent);
+    background: var(--fill-accent);
+    color: var(--on-fill);
+    border: 1px solid var(--fill-accent);
     border-radius: var(--radius);
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
   }
-  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-primary:hover { background: var(--fill-accent-hover); }
   .btn-primary:disabled { opacity: 0.5; }
 
   .btn-secondary {
@@ -552,13 +553,6 @@
   .create-form {
     padding: 20px;
     margin-bottom: 24px;
-  }
-  .branch-load-error {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 14px;
   }
   h2 { font-size: 18px; margin-bottom: 16px; }
   form { display: flex; flex-direction: column; gap: 14px; }

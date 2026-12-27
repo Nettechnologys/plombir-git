@@ -1239,18 +1239,9 @@ async fn fetch_code(
         "code_fts.id"
     };
     let order = ordered_by(&rank_order, id_column);
-    let snippet = if text.is_empty() {
-        "SUBSTR(code_fts.content, 1, 200)".to_string()
-    } else {
-        code_fts_snippet_expr(backend, "code_fts", true)
-    };
-    let content = if text.is_empty() {
-        "NULL"
-    } else {
-        "code_fts.content"
-    };
+    let snippet = code_fts_snippet_expr(backend, "code_fts", !text.is_empty());
     let sql = format!(
-        "SELECT {id_column}, code_fts.file_path, {snippet}, {content}, r.name, \
+        "SELECT {id_column}, code_fts.file_path, {snippet}, r.name, \
          COALESCE(o.name, u.username) {} WHERE {predicate} {order} LIMIT {limit} OFFSET {offset}",
         code_from()
     );
@@ -1259,26 +1250,48 @@ async fn fetch_code(
         .query_all(Statement::from_sql_and_values(backend, &sql, params))
         .await
         .context("search indexed code")?;
-    rows.into_iter()
-        .map(|row| {
-            let path: String = decode_required(&row, 1, "search code", "file_path")?;
-            let content: Option<String> = decode_optional(&row, 3, "search code", "content")?;
-            Ok(SearchResult {
-                result_type: "code".to_string(),
-                id: decode_required(&row, 0, "search code", "id")?,
-                title: path.clone(),
-                excerpt: decode_optional(&row, 2, "search code", "snippet")?,
-                repo_name: decode_optional(&row, 4, "search code", "repo_name")?,
-                repo_owner: decode_optional(&row, 5, "search code", "owner_name")?,
-                state: None,
-                number: None,
-                file_path: Some(path),
-                line: content
-                    .as_deref()
-                    .and_then(|body| content_match_line(body, text)),
-            })
-        })
-        .collect()
+    // The files themselves are read one at a time: a page of them is a hundred
+    // megabytes, and only the number of a line is wanted (card_a0ecc78d44d1).
+    let content_sql = rg_db::prepare_sql(
+        backend,
+        &format!("SELECT code_fts.content FROM code_fts WHERE {id_column} = ?"),
+    );
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id: i64 = decode_required(&row, 0, "search code", "id")?;
+        let path: String = decode_required(&row, 1, "search code", "file_path")?;
+        let line = if text.is_empty() {
+            None
+        } else {
+            // Gone when the repository was indexed anew in between.
+            let file = db
+                .query_one(Statement::from_sql_and_values(
+                    backend,
+                    &content_sql,
+                    [id.into()],
+                ))
+                .await
+                .context("read an indexed file")?;
+            let content: Option<String> = match &file {
+                Some(file) => decode_optional(file, 0, "search code", "content")?,
+                None => None,
+            };
+            content.and_then(|body| content_match_line(&body, text))
+        };
+        results.push(SearchResult {
+            result_type: "code".to_string(),
+            id,
+            title: path.clone(),
+            excerpt: decode_optional(&row, 2, "search code", "snippet")?,
+            repo_name: decode_optional(&row, 3, "search code", "repo_name")?,
+            repo_owner: decode_optional(&row, 4, "search code", "owner_name")?,
+            state: None,
+            number: None,
+            file_path: Some(path),
+            line,
+        });
+    }
+    Ok(results)
 }
 
 async fn count_code(
@@ -1595,6 +1608,55 @@ mod tests {
             .expect("wiki search and count");
         assert_eq!(count, 1);
         assert_eq!(wiki[0].repo_owner.as_deref(), Some("acme"));
+    }
+
+    /// A page has up to a hundred hits, and an indexed file up to a megabyte.
+    #[cfg_attr(not(target_os = "linux"), ignore = "reads /proc/self/status")]
+    #[tokio::test]
+    async fn a_page_of_large_files_is_not_held_in_memory() {
+        fn peak() -> u64 {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+            let kib = line.split_whitespace().nth(1).unwrap();
+            kib.parse::<u64>().unwrap() * 1024
+        }
+
+        let mut options = sea_orm::ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1);
+        let db = Database::connect(options).await.unwrap();
+        for sql in [
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT)",
+            "CREATE TABLE organizations (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE repositories (id INTEGER PRIMARY KEY, owner_id INTEGER, org_id INTEGER, name TEXT, is_private BOOLEAN, deleted_at TEXT)",
+            "CREATE TABLE code_index_snapshots (repo_id INTEGER PRIMARY KEY, published_key INTEGER UNIQUE)",
+            "CREATE VIRTUAL TABLE code_fts USING fts5(repo_id, file_path, file_name, content, language)",
+            "INSERT INTO users VALUES (1, 'alice')",
+            "INSERT INTO repositories VALUES (1, 1, NULL, 'app', 0, NULL)",
+            // A second line that is one word, as in a file made by a tool.
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
+             INSERT INTO code_fts(repo_id, file_path, file_name, content, language) \
+             SELECT 1, 'src/' || i || '.rs', i || '.rs', \
+             char(10) || 'needle' || char(10) || replace(hex(zeroblob(512 * 1024)), '0', 'x'), \
+             'Rust' FROM n",
+        ] {
+            db.execute_unprepared(sql).await.expect(sql);
+        }
+
+        let before = peak();
+        let (found, count) = search(&db, "needle", "code", None, 1, 100).await.unwrap();
+        let grown = peak() - before;
+        assert_eq!((found.len(), count), (100, 100));
+        assert!(found.iter().all(|hit| hit.line == Some(2)));
+        let longest = found
+            .iter()
+            .filter_map(|hit| hit.excerpt.as_ref())
+            .map(String::len)
+            .max();
+        assert!(longest <= Some(4_000), "an excerpt of {longest:?} bytes");
+        assert!(
+            grown < 32 * 1024 * 1024,
+            "a page of results took {grown} bytes"
+        );
     }
 
     /// card_52a7ff1102ac: every hit of a code search looks its repository up by

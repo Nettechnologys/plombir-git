@@ -94,7 +94,7 @@ const SAMPLE_BY_NAME = {
   action: 'close',
   org: 'demoorg',
   name_: 'demo',
-  target: 'refs/heads/main',
+  target: 'main',
   visibility: 'public',
 };
 

@@ -9,7 +9,7 @@
 //!
 //! An upload is known by its repository and not by its account: a signed upload
 //! URL names no account. So a push may be waited for because of a colleague's
-//! upload, which costs its own account a place among the git sessions until that
+//! upload, which costs its own account a place among the open pushes until that
 //! upload ends.
 //!
 //! The record is the process's own. Another server on the same storage does not
@@ -173,5 +173,15 @@ mod tests {
         assert!(repositories.contains_key(&5));
         assert!(!repositories.contains_key(&6));
         drop(held);
+    }
+
+    /// One panic must not end every upload after it.
+    #[tokio::test]
+    async fn a_panic_under_a_lock_does_not_stop_the_uploads_after_it() {
+        crate::test_support::poison(&REPOSITORIES);
+        let activity = UploadActivity::of(9);
+        crate::test_support::poison(&activity.0);
+        activity.progressed();
+        assert!(activity.uploads().last.is_some());
     }
 }

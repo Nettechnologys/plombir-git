@@ -456,6 +456,7 @@ pub(crate) fn stamp_security(
         crate::api::wiki::create_page,
         crate::api::wiki::update_page,
         crate::api::wiki::delete_page,
+        crate::api::wiki::delete_page_by_title,
         crate::api::wiki::list_revisions,
         crate::api::wiki::get_revision,
         // LFS

@@ -258,7 +258,7 @@ describe('stored status-check list parsing', () => {
 
     await submit(element(rendered.container, '.rule-form'));
     expect(branchProtections.update).not.toHaveBeenCalled();
-    expect(element(rendered.container, '.error-box').textContent).toContain('cannot be saved');
+    expect(element(rendered.container, '.error-banner').textContent).toContain('cannot be saved');
 
     await click(element(rendered.container, '.replace-unreadable-checks'));
     expect(rendered.container.querySelectorAll('.status-check-row')).toHaveLength(0);
@@ -334,7 +334,7 @@ describe('a rule says what it does', () => {
     await click(button(rendered.container, 'Edit'));
     await submit(element(rendered.container, '.rule-form'));
     expect(branchProtections.update).not.toHaveBeenCalled();
-    expect(element(rendered.container, '.error-box').textContent).toContain('Require pull request');
+    expect(element(rendered.container, '.error-banner').textContent).toContain('Require pull request');
   });
 });
 

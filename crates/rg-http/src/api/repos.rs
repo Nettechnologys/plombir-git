@@ -807,7 +807,7 @@ pub async fn delete_repo_handler(
     let operation = state.clone();
     let deleted = state
         .tracked_ref_operation(async move {
-            rg_core::repo::service::delete_repo_with_audit(
+            let done = rg_core::repo::service::delete_repo_with_audit(
                 &operation.db,
                 &operation.repo_root,
                 operation.blob_storage.as_ref(),
@@ -815,7 +815,9 @@ pub async fn delete_repo_handler(
                 &repo,
                 &audit,
             )
-            .await
+            .await;
+            operation.notification_hub.access_changed();
+            done
         })
         .await;
 
@@ -1053,7 +1055,7 @@ pub async fn transfer_repo_handler(
     // elsewhere — but the extractor makes the route state the level it needs
     // instead of the route table asserting `RepoOwner` while the only
     // enforcement lives three calls down.
-    RepoOwner { .. }: RepoOwner,
+    RepoOwner { repo, .. }: RepoOwner,
     super::auth::SudoUser(_): super::auth::SudoUser,
     // `NamespaceCreate` gates the *destination*, which is the half nobody was
     // asking about: `new_owner` arrives in the payload, so no path extractor
@@ -1075,13 +1077,27 @@ pub async fn transfer_repo_handler(
         Err(error) => return AppError::from(error).into_response(),
     };
 
+    let audit = rg_core::audit::AuditEvent::new(
+        &audit_actor,
+        "repo.transfer",
+        Some("repo"),
+        Some(repo.id),
+        Some(&format!("{}/{name}", body.new_owner)),
+        Some(&headers),
+        Some(serde_json::json!({
+            "old_owner": owner,
+            "new_owner": body.new_owner,
+            "name": name
+        })),
+    );
+
     // The bytes move before the row does, and until both have the repository
     // answers `500` at either address: one operation, whoever is still waiting
     // for the answer (F72).
     let operation = state.clone();
     let transferred = state
         .tracked_ref_operation(async move {
-            let repo = rg_core::repo::service::transfer_repo(
+            let done = rg_core::repo::service::transfer_repo(
                 &operation.db,
                 user_id,
                 &owner,
@@ -1090,26 +1106,11 @@ pub async fn transfer_repo_handler(
                 &operation.repo_root,
                 operation.blob_storage.as_ref(),
                 operation.oci_storage.as_ref(),
-            )
-            .await?;
-            let details = serde_json::json!({
-                "old_owner": owner,
-                "new_owner": body.new_owner,
-                "name": name
-            });
-            let resource_name = format!("{}/{}", body.new_owner, name);
-            rg_core::audit::record(
-                &operation.db,
-                &audit_actor,
-                "repo.transfer",
-                Some("repo"),
-                Some(repo.id),
-                Some(&resource_name),
-                Some(&headers),
-                Some(details),
+                &audit,
             )
             .await;
-            Ok(repo)
+            operation.notification_hub.access_changed();
+            done
         })
         .await;
 
@@ -1147,8 +1148,9 @@ pub struct UpdateRepoRequest {
 /// PATCH /api/v1/repos/:owner/:name
 ///
 /// The repository's description, visibility, default branch and name
-/// (card_3625a7b89abb). Repository administrators only. A visibility change and
-/// a rename are written to the audit log.
+/// (card_3625a7b89abb). Repository administrators only. What one request asks
+/// for is changed together or not at all. A visibility change and a rename are
+/// written to the audit log with it.
 #[utoipa::path(
     patch,
     path = "/repos/{owner}/{name}",
@@ -1204,75 +1206,73 @@ pub async fn update_repo_handler(
         Ok(actor) => actor,
         Err(error) => return AppError::from(error).into_response(),
     };
-    let repo_path = state.repo_root.join(format!("{owner}/{name}.git"));
     let was_private = repo.is_private;
-    let updated = match rg_core::repo::service::update_repo_settings(
-        &state.db,
-        &repo_path,
-        &repo,
-        rg_core::repo::service::RepoSettingsChange {
-            description: body.description,
-            is_private: body.is_private,
-            default_branch: body.default_branch,
-        },
-    )
-    .await
-    {
-        Ok(updated) => updated,
-        Err(e) => return AppError::from(e).into_response(),
+    let settings = rg_core::repo::service::RepoSettingsChange {
+        description: body.description,
+        is_private: body.is_private,
+        default_branch: body.default_branch,
+        visibility_audit: body.is_private.map(|is_private| {
+            rg_core::audit::AuditEvent::new(
+                &audit_actor,
+                "repo.visibility_change",
+                Some("repo"),
+                Some(repo.id),
+                Some(&format!("{owner}/{name}")),
+                Some(&headers),
+                Some(serde_json::json!({ "is_private": is_private })),
+            )
+        }),
     };
-    if updated.is_private != was_private {
-        state.notification_hub.access_changed();
-        rg_core::audit::record(
-            &state.db,
-            &audit_actor,
-            "repo.visibility_change",
-            Some("repo"),
-            Some(updated.id),
-            Some(&format!("{owner}/{name}")),
-            Some(&headers),
-            Some(serde_json::json!({ "is_private": updated.is_private })),
-        )
-        .await;
-    }
+    let answer = |updated: anyhow::Result<rg_db::entities::repository::Model>| match updated {
+        Ok(updated) => {
+            if updated.is_private != was_private {
+                state.notification_hub.access_changed();
+            }
+            (StatusCode::OK, Json(serde_json::json!(updated))).into_response()
+        }
+        Err(e) => AppError::from(e).into_response(),
+    };
 
     let Some(new_name) = body.name.filter(|new_name| *new_name != name) else {
-        return (StatusCode::OK, Json(serde_json::json!(updated))).into_response();
+        return answer(
+            rg_core::repo::service::update_repo_settings(
+                &state.db,
+                &state.repo_root,
+                &repo,
+                settings,
+            )
+            .await,
+        );
     };
+    let audit = rg_core::audit::AuditEvent::new(
+        &audit_actor,
+        "repo.rename",
+        Some("repo"),
+        Some(repo.id),
+        Some(&format!("{owner}/{new_name}")),
+        Some(&headers),
+        Some(serde_json::json!({ "old_name": name, "new_name": new_name })),
+    );
     // A rename is a transfer that stays in its namespace, and is cut the same
     // way when its client leaves.
     let operation = state.clone();
     let renamed = state
         .tracked_ref_operation(async move {
-            let renamed = rg_core::repo::service::rename_repo(
+            rg_core::repo::service::rename_repo(
                 &operation.db,
                 &owner,
                 &name,
                 &new_name,
+                settings,
                 &operation.repo_root,
                 operation.blob_storage.as_ref(),
                 operation.oci_storage.as_ref(),
+                &audit,
             )
-            .await?;
-            rg_core::audit::record(
-                &operation.db,
-                &audit_actor,
-                "repo.rename",
-                Some("repo"),
-                Some(renamed.id),
-                Some(&format!("{owner}/{new_name}")),
-                Some(&headers),
-                Some(serde_json::json!({ "old_name": name, "new_name": new_name })),
-            )
-            .await;
-            Ok(renamed)
+            .await
         })
         .await;
-
-    match renamed {
-        Ok(renamed) => (StatusCode::OK, Json(serde_json::json!(renamed))).into_response(),
-        Err(e) => AppError::from(e).into_response(),
-    }
+    answer(renamed)
 }
 
 // ── Commit Status handlers ─────────────────────────────────────────────
@@ -1305,7 +1305,6 @@ pub struct CreateCommitStatusRequest {
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request, or a `context` that reads like another name", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
-        (status = 409, description = "The database cannot tell `context` from another check of the commit", body = serde_json::Value),
     ),
 )]
 pub async fn create_commit_status(

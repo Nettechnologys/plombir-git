@@ -19,7 +19,9 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use sea_orm::{ActiveModelTrait, DatabaseConnection, DatabaseTransaction, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue, DatabaseConnection, DatabaseTransaction, Set, TransactionTrait,
+};
 
 use rg_db::contention::ContentionBudget;
 use rg_db::entities::{
@@ -27,7 +29,7 @@ use rg_db::entities::{
 };
 use rg_db::ops::imported_assignment_ops::{self, AssignedObject, SourcePerson};
 use rg_db::ops::imported_object_ops::{self, ObjectKind, SourceRepository};
-use rg_db::ops::{issue_label_ops, pr_review_ops, review_comment_ops};
+use rg_db::ops::{issue_label_ops, milestone_ops, pr_review_ops, review_comment_ops};
 
 use super::service::OriginalAuthor;
 use crate::db_retry::{classify_anyhow, Retry};
@@ -211,15 +213,31 @@ async fn go_again(error: anyhow::Error, budget: &ContentionBudget, attempt: usiz
     Ok(())
 }
 
+/// Leave out a milestone that is gone, and keep one that is here until `txn`
+/// ends: the import read the milestones when it began, and somebody may have
+/// deleted this one since. First in `txn`, as [`milestone_ops::hold`] asks.
+async fn hold_milestone(
+    txn: &DatabaseTransaction,
+    id: &mut ActiveValue<Option<i64>>,
+) -> Result<()> {
+    if let Some(milestone) = id.try_as_ref().copied().flatten() {
+        if !milestone_ops::hold(txn, milestone).await? {
+            *id = Set(None);
+        }
+    }
+    Ok(())
+}
+
 async fn write_issue_rows(
     txn: &DatabaseTransaction,
     source: &SourceRepository<'_>,
     new: &NewIssue,
 ) -> Result<issue::Model> {
+    let mut row = new.row.clone();
+    hold_milestone(txn, &mut row.milestone_id).await?;
     let record =
         imported_object_ops::begin(txn, source, ObjectKind::Issue, &new.number.to_string()).await?;
-    let saved =
-        crate::issue::service::insert_with_source_number(txn, new.number, new.row.clone()).await?;
+    let saved = crate::issue::service::insert_with_source_number(txn, new.number, row).await?;
     let parts = async {
         issue_label_ops::set_labels(txn, saved.id, new.label_ids.clone()).await?;
         record_people(txn, AssignedObject::Issue(saved.id), &new.people).await?;
@@ -240,11 +258,12 @@ async fn write_pull_request_rows(
     source: &SourceRepository<'_>,
     new: &NewPullRequest,
 ) -> Result<pull_request::Model> {
+    let mut row = new.row.clone();
+    hold_milestone(txn, &mut row.milestone_id).await?;
     let number = new.number.to_string();
     let record = imported_object_ops::begin(txn, source, ObjectKind::PullRequest, &number).await?;
     let saved =
-        crate::pull_request::service::insert_with_source_number(txn, new.number, new.row.clone())
-            .await?;
+        crate::pull_request::service::insert_with_source_number(txn, new.number, row).await?;
     let parts = async {
         record_people(txn, AssignedObject::PullRequest(saved.id), &new.people).await?;
         let mut reviews = Vec::with_capacity(new.reviews.len());

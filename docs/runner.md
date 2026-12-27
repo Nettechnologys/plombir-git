@@ -18,7 +18,12 @@ newer). An image already present is reused as `docker run` would; with
 `DOCKER_CONTENT_TRUST=1` in the runner's environment it is pulled again for
 every job, so its signature is checked each time. Rootful and rootless Docker
 both work; on a rootless daemon the runner must run as the daemon's user (see
-[`image`](ci.md#image)).
+[`image`](ci.md#image)). There a job of steps is root in its container without the
+right to change owners, so it starts with `TAR_OPTIONS=--no-same-owner`: GNU tar
+then unpacks an archive with the files of another owner, as `setup-node` does. A
+value the image, the job or the step sets counts instead. Other commands that
+change owners still fail there: `chown`, or `apt`, which switches to its `_apt`
+user.
 
 The server hands jobs to registered runners only with `external_runners = true`
 under `[ci]`. With the default `false` it keeps running every job in-process, and
@@ -81,16 +86,33 @@ token included. So never give a runner the server's `.env` or data directory:
 they hold the keys to the whole instance.
 
 Stopping the runner is a first-class operation, not a kill: on `SIGTERM` (what
-`docker stop`, `docker compose down` and systemd send) or Ctrl-C it drops the job
-it is holding, removes that job's container, and tells the server it is going
-offline. The server hands the job straight back to the pool, so the next runner
-picks it up immediately instead of it waiting out the stuck-job sweep. Give the
-container at least a few seconds of stop grace so this can finish.
+`docker stop`, `docker compose down` and systemd send) or Ctrl-C it stops the job
+it is holding, removes that job's container, tells the server what became of the
+job and goes offline. Give the container at least a few seconds of stop grace so
+this can finish.
+
+What becomes of the job depends on how far it got:
+
+- its script or its first step has begun: it ends as `failed`, its log says that
+  the runner was stopped, and it is not run again by itself, as on GitHub. Nobody
+  knows how far a deploy got, so retry it by hand once you do;
+- the runner was still fetching the sources, the cache or the services: it goes
+  straight back to the queue for the next runner;
+- its container could not be removed: the runner says nothing of the job, and it
+  ends as lost, as below. The next runner on this machine removes the container
+  before it asks for work.
+
+To update a runner without losing a job, stop it while it has none.
 
 A stop keeps the registration, as GitHub's self-hosted runner and `act_runner`
 do: after a restart or a reboot the runner starts again with the same
 `runner.toml` and the same token. Only an administrator removing the runner
-(`DELETE /api/v1/admin/runners/{id}`, or the admin page) revokes its token.
+(`DELETE /api/v1/admin/runners/{id}`, or the admin page) revokes its token. A job
+the removed runner had started ends as `failed`, its log says so, and it is not
+run again by itself; one it had not started goes back to the queue. The runner
+learns of its removal within fifteen seconds and stops the job then, but it cannot
+report that any more, so the next pipeline of the same `concurrency.group` waits
+five minutes.
 
 A job that has ended is not handed back, even when the server has not taken its
 result yet: the runner reports it once more and stops. If that report does not
@@ -128,6 +150,12 @@ need the same `TMPDIR` and the same user. A job of a runner that is alive is
 never touched, even in the same directory. Until the next runner starts, the job
 goes on.
 
+A runner reports the end of a job that it stopped, because the job was canceled or
+ran out of time, once the job's container is gone. While Docker does not remove
+the container, the runner keeps trying for five minutes and takes no other job.
+Then it reports the end all the same. A runner that is told to stop meanwhile
+reports nothing: a job out of time then ends as lost.
+
 When something cannot be stopped, for example because Docker does not answer, the
 runner says so in its log, takes work all the same and tries again before each
 question for a job. If the container is gone for good, delete the job's
@@ -139,10 +167,45 @@ question for a job. If the container is gone for good, delete the job's
 - anything on a file system without file locks. The runner warns about it when
   the job starts.
 
-An older runner works with a newer server as before, except that a job it had
-started also ends as `failed` when it stops answering, where it used to go back
-to the queue. While it answers, the server cannot tell that it lost a job, so
-upgrade it. A newer runner works with an older server, which ignores the names.
+A runner also removes, when it starts and before each job in Docker, the
+containers of jobs that a reboot of its machine ended. It knows its machine by the
+host name and `/etc/machine-id`, because several machines may share one Docker
+daemon. Without that file it leaves such containers to you:
+
+- a runner that itself runs in a container with a fixed `hostname:` needs the file
+  of its host, `-v /etc/machine-id:/etc/machine-id:ro`;
+- a machine cloned from another needs an id of its own, or the two are one here
+  if they also have one host name.
+
+An older runner works with a newer server as before, with these exceptions, so
+upgrade it together with the server:
+
+- A job it had started ends as `failed` when it stops answering or is stopped,
+  where it used to go back to the queue. It counts a job as started before it
+  fetches the sources and does not say how far it got, so a job it was only
+  preparing ends too.
+- Below protocol 9, which v0.4.6 is, it reports the end of a job three times
+  within two seconds and then gives up. When the server is down longer than that,
+  for example while it is upgraded, the result and the log of the job are lost,
+  and the job ends as `failed` about ten minutes after the last word about it. So
+  let the jobs of such runners finish before you stop the server.
+- Below protocol 9 give every process a registration of its own. Two processes
+  with one `runner.toml` are one runner here, and such a runner does not say which
+  job a heartbeat is for. A job whose process spends more than ten minutes on
+  fetching the sources or a cache would end as `failed` while it runs.
+- Below protocol 8, which v0.4.6 is, it is not handed a job that puts
+  `steps.*.outputs.*` or `needs.*.outputs.*` into `env:` or `working-directory`.
+  The job's log names the runner to upgrade.
+- Below protocol 10 it runs the jobs it ran before as it did. The job's log says
+  what differs from a current runner.
+
+A newer runner works with an older server, which ignores the names and the
+attempts. Such a server (v0.4.6 and older) does run a job again by itself: a stop
+of the runner would put every job it still has there back in the queue at once. So
+a runner that could not remove a container, or whose result was not taken, leaves
+such a server without a word. The server still puts the job back in the queue
+about two minutes later, when it misses the runner. Upgrade the server before its
+runners.
 
 ### Agent runs
 

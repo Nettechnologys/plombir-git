@@ -163,7 +163,7 @@ that reads its history or its locale has to know which one it got.
 
 | | Embedded runner, on the host | Embedded runner, in a container | External runner (`forgekeep-runner`) |
 |---|---|---|---|
-| Workspace | `git worktree add --detach` of the repository at the pipeline's commit, with the full history | The same worktree, mounted at `/workspace` | A **snapshot** of the commit's tree (`git archive`): the files only, **no `.git`** |
+| Workspace | `git worktree add --detach` of the repository at the pipeline's commit, with the full history | The same worktree, mounted at `/workspace` | A **snapshot** of the commit's tree (`git archive`): the files as they are committed, `export-subst` not applied, and **no `.git`** |
 | `git rev-parse HEAD`, `git log`, `git ls-files` | Work | Fail: the worktree's `.git` is a link to the server's repository on the host, which is not mounted into the container | Fail with "not a git repository" |
 
 Wherever `git` cannot see the workspace, `CI_COMMIT_SHA` is the commit and the
@@ -184,6 +184,23 @@ reach a container, for the reason given there. A job that needs UTF-8 exports
 the locale on the first line of its script (`export LC_ALL=C.UTF-8`); a check
 that asserts something about `HOME` — "the temporary directory is not inside
 the home directory" — sees `/tmp` as both in a container.
+
+### How large the commit may be
+
+A job works on the whole commit, laid out on the disk of the runner. The operator
+sets how much that may be, in `[ci]` of the server's configuration, for the
+server's own runner and for external ones alike:
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `workspace_max_files` | `2000000` | Files and directories of the commit. `0` removes the limit. |
+| `workspace_max_mb` | `20480` | The bytes of its files together, in MiB. `0` removes the limit. |
+
+The size is taken before anything is written. A commit past a limit fails its
+jobs, and the log says how large it is, what is allowed and which key allows it.
+Submodules and LFS objects are not laid out, so a submodule counts as one empty
+directory and an LFS file as its pointer. While `workspace_max_files` is on, the
+paths together may be 512 MiB at most.
 
 ### `image`
 
@@ -266,9 +283,30 @@ fired.
 ### `when`
 
 `on_success` (the default) runs the job as part of the pipeline. `manual` holds
-it until someone starts it from the UI or the API, which is possible once the
-stages before it have finished. Any other value is refused
-with a message naming the job and the two accepted values.
+it until someone with write access starts it from the UI or the API, which is
+possible once the stages before it have finished. Until then the pipeline page
+shows what the job waits for in place of the button, and the API answers `409`.
+The manual jobs of one stage are started one after another: the next can be once
+the one before it has finished. Any other value is refused with a message naming
+the job and the two accepted values.
+
+A job that waits for a person has a `gate` in the API's answer for its pipeline
+and for the job itself. It says what the job waits for (`action`: `play` or
+`approve`), whether the caller may do that now (`allowed`), and why not
+(`reason`):
+
+| `reason` | |
+|---|---|
+| `not_reached` | The pipeline does not wait at this job yet, or not any more. |
+| `sign_in` | The caller is not signed in. |
+| `no_write_access` | Only somebody with write access starts a manual job. |
+| `not_an_approver` | The caller may not approve this [environment](#environment). |
+| `needs_person` | The caller is a bot, and an environment is approved by a person. |
+| `already_approved` | The caller has approved, and more approvals are needed. |
+| `held_code` | Nobody with write access has approved CI of this code, which comes from outside the repository or from an agent. |
+| `no_environment` | The environment was deleted or is no longer protected. |
+
+It does not say who else could approve.
 
 ### `if`
 
@@ -279,11 +317,16 @@ accepted as a synonym.
 - Contexts: `github.ref`, `github.ref_name`, `github.event_name`, `github.sha`,
   `github.repository`, `github.repository_owner`; plus `env.NAME` for the job's
   variables and `matrix.NAME` for the current matrix variant.
-- Operators: `==`, `!=`, `&&`, `||`, `!`, parentheses; string literals in single
-  quotes, a quote inside one doubled (`'it''s'`) as on GitHub, a backslash an
-  ordinary character; `true` / `false`. Two texts are compared without regard to
-  case, a text and a boolean as numbers, as on GitHub: `true == 'true'` is false.
-- Functions: `startsWith(a, b)`, `endsWith(a, b)`, `contains(a, b)`, `success()`.
+- Operators: `!`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `&&`, `||`, parentheses;
+  numbers, `null`, `true` / `false`, and string literals in single quotes, a quote
+  inside one doubled (`'it''s'`) as on GitHub, a backslash an ordinary character.
+  Two texts are compared without regard to case, values of different types as
+  numbers, as on GitHub: `true == 'true'` is false. A `matrix.NAME` is a text here
+  that also equals the boolean it spells.
+- Functions: `startsWith(a, b)`, `endsWith(a, b)`, `contains(a, b)`,
+  `format('{0}', a)`, `join(list, ',')`, `fromJSON(text)`,
+  `case(condition, value, …, otherwise)`, `success()`. What each does is described
+  with the [`if:` of a workflow](gitea-actions.md#if).
 
 Anything else — an unknown context name, an unsupported function — is refused
 when the pipeline is triggered, naming the job and the reason.
@@ -292,7 +335,9 @@ when the pipeline is triggered, naming the job and the reason.
 
 The name of an environment **the repository already has**, 1–255 characters, no
 control characters. If that environment is marked protected, the job waits for
-an approval instead of running. The job reads that environment's
+an approval instead of running. The approval can be given once the stages before
+it have finished; until then the pipeline page says what the job waits for, and
+the API answers `409`. The job reads that environment's
 [secrets](#secrets-and-workload-identity), and its OIDC token names the
 environment instead of the ref.
 
@@ -413,8 +458,11 @@ workspace. When it cannot show that they are gone, the pipeline waits and its
 first waiting job says so in its log. That is so when Docker does not answer, and
 when the containers were started by another daemon: a server on another host with
 the same storage, for one. A daemon is told by its ID; one that has none, such as
-Podman, by the address in the Docker context or `DOCKER_HOST` and the name of
-this machine, and one without either is never taken for the same. If the
+Podman, by the address in the Docker context or `DOCKER_HOST`, the name of this
+machine, and its `/etc/machine-id`. Without that file, which a server in a
+container has only when its host's is mounted into it
+(`-v /etc/machine-id:/etc/machine-id:ro`), such a daemon is known until the next
+reboot. One without an ID and an address is never taken for the same. If the
 containers are gone for good, delete the `.containers` file and the pipeline
 goes on. The containers of a pipeline that was canceled in the meantime are
 removed as well, at the start of the server or within a minute or so.
@@ -432,6 +480,10 @@ A job on an external runner outlives a restart of the server. When the runner
 itself is killed in the middle, the job ends as `failed` with the reason in its
 log and is not run again by itself: see
 [When a runner loses a job](runner.md#when-a-runner-loses-a-job).
+
+Upgrade the server before its runners. A server of v0.4.6 or older puts the job of
+a runner it no longer hears of back in the queue after about two minutes, whatever
+the version of the runner, so a deploy may run twice there.
 
 ## Secrets and workload identity
 
@@ -532,6 +584,8 @@ test:
   too.
 - The product is capped at **256 variants**, and a dimension with an empty list
   is refused — both name the job in the error.
+- A pipeline has at most **1024 jobs**, every variant counted, and its jobs are
+  stored in at most 32 MiB, everything a job says counted once for each variant.
 
 ## Cache
 
@@ -658,9 +712,10 @@ deploy:
   log of its jobs.
 - A group is also busy while a registered runner stops a job of a canceled
   pipeline, or one that `fail-fast` canceled. The runner hears of it within
-  fifteen seconds and reports when the job has stopped. If no report comes, the
-  group is free five minutes after the cancellation: the runner was killed, or
-  is older than this check, and a job it left may still be at work then.
+  fifteen seconds and reports when the job has stopped; a job in Docker has when
+  its container is gone. If no report comes, the group is free five minutes after
+  the cancellation: the runner was killed, is older than this check, or cannot
+  remove the container, and the job may still be at work then.
 - The embedded runner also waits until what a canceled pipeline of the group
   started has stopped: a job that is canceled while it runs is stopped within
   half a minute, and one whose server was killed may have left a container or a

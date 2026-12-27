@@ -3,6 +3,7 @@
   import { page } from '$app/state';
   import FileEditor from '#lib/components/FileEditor.svelte';
   import { repos } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import {
     LatestRepositoryResourceRequestFence,
     type RepositoryResourceRequestClaim,
@@ -226,7 +227,7 @@
 {#if loading || !branchResolved}
   <div class="loading">{t('common.loading')}</div>
 {:else if error}
-  <div class="editor-error">{error}</div>
+  <ErrorBanner message={error} />
 {:else if blobData}
   {#key editorKey}
     <FileEditor
@@ -246,15 +247,10 @@
 {/if}
 
 <style>
-  .loading,
-  .editor-error {
+  .loading{
     max-width: 900px;
     margin: 0 auto;
     padding: 32px 24px;
     color: var(--text-secondary);
-  }
-
-  .editor-error {
-    color: #cf222e;
   }
 </style>

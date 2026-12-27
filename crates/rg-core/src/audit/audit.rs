@@ -206,6 +206,11 @@ fn with_clipped_texts(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// The field of the details with the credential a request came through.
+const CREDENTIAL: &str = "credential";
+/// The field that marks what a start of the server finished.
+const AFTER_RESTART: &str = "finished_after_restart";
+
 /// One line of the audit log before it is written: who does what, from where,
 /// and with which credential.
 ///
@@ -255,6 +260,38 @@ impl AuditEvent {
         }
     }
 
+    /// The same event about the row `id`, which only the change itself has found.
+    pub(crate) fn about(&self, id: i64) -> Self {
+        Self {
+            resource_id: Some(id),
+            ..self.clone()
+        }
+    }
+
+    /// The same event with details that only the change itself knows. They are
+    /// cut to size with those it has, and the credential is kept whatever goes.
+    pub(crate) fn with_details<const N: usize>(
+        &self,
+        more: [(&str, serde_json::Value); N],
+    ) -> Self {
+        let mut details = self.details.clone();
+        for (name, value) in more {
+            details = Some(with_field(details, name, value));
+        }
+        let credential = details
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|details| details.remove(CREDENTIAL));
+        let mut details = details.map(bounded_details);
+        if let Some(credential) = credential {
+            details = Some(with_field(details, CREDENTIAL, credential));
+        }
+        Self {
+            details,
+            ..self.clone()
+        }
+    }
+
     /// For a test of a deletion that is not about its line.
     #[cfg(test)]
     pub(crate) fn of_a_test() -> Self {
@@ -264,20 +301,59 @@ impl AuditEvent {
     /// The same event, brought about by a start of the server after the process
     /// that was asked for it had died.
     pub(crate) fn finished_after_restart(mut self) -> Self {
-        self.details = Some(with_field(
-            self.details,
-            "finished_after_restart",
-            true.into(),
-        ));
+        self.details = Some(with_field(self.details, AFTER_RESTART, true.into()));
         self
     }
 
+    /// The deletion of repository `owner/name` as a part of this event, which is
+    /// the deletion of the account or organization it belonged to. It says so, and
+    /// is otherwise the doing of the same person in the same way.
+    ///
+    /// This event may never be written: a deletion that is refused at a later
+    /// repository leaves the account, and the repositories before it are gone.
+    pub(crate) fn deleting_repository(&self, repo_id: i64, owner: &str, name: &str) -> Self {
+        let mut details = serde_json::json!({
+            "owner": owner,
+            "name": name,
+            "deleted_with": {
+                "action": self.action,
+                "type": self.resource_type,
+                "id": self.resource_id,
+                "name": self.resource_name,
+            },
+        });
+        for how in [CREDENTIAL, AFTER_RESTART] {
+            if let Some(how_it_was_done) = self.details.as_ref().and_then(|whole| whole.get(how)) {
+                details[how] = how_it_was_done.clone();
+            }
+        }
+        Self {
+            action: "repo.delete".to_string(),
+            resource_type: Some("repo".to_string()),
+            resource_id: Some(repo_id),
+            resource_name: Some(clipped(&format!("{owner}/{name}"), RESOURCE_NAME_MAX_CHARS)),
+            details: Some(details),
+            ..self.clone()
+        }
+    }
+
     /// The line as of now, for a transaction to write.
-    pub(crate) fn entry(&self) -> AuditEntry {
+    pub fn entry(&self) -> AuditEntry {
         AuditEntry::new(self.row())
     }
 
+    /// Every line is made here, and so is the check that it will be written: a
+    /// client that hangs up between an action and its line would leave the one
+    /// without the other. Built with debug assertions, as the tests are, the
+    /// server refuses to.
     fn row(&self) -> audit_log::ActiveModel {
+        debug_assert!(
+            crate::task_tracker::may_be_dropped().is_none(),
+            "the line about `{}` is lost if the client hangs up now: do the action and \
+             write its line in one task (`AppState::tracked_ref_operation`, or a route \
+             of a table with `carried_out_on`)",
+            self.action
+        );
         audit_log::ActiveModel {
             id: NotSet,
             user_id: Set(self.user_id),
@@ -304,7 +380,8 @@ impl AuditEvent {
 /// therefore the *only* trace such an event leaves, so it names what the event
 /// was about rather than merely that a write failed.
 ///
-/// A deletion does not go through here: see [`AuditEvent`].
+/// What moves or deletes stored bytes does not go through here: see
+/// [`AuditEvent`].
 #[tracing::instrument(skip(db, headers, details, resource_name), fields(action = %action))]
 #[allow(clippy::too_many_arguments)]
 pub async fn record(
@@ -326,13 +403,17 @@ pub async fn record(
         headers,
         details,
     );
+    record_event(db, &event).await;
+}
 
+/// [`record`] for an event that is put together already.
+pub async fn record_event(db: &DatabaseConnection, event: &AuditEvent) {
     if let Err(error) = audit_log::Entity::insert(event.row()).exec(db).await {
         tracing::warn!(
-            %action,
-            user_id = ?actor.id,
-            resource_type = ?resource_type,
-            resource_id = ?resource_id,
+            action = %event.action,
+            user_id = ?event.user_id,
+            resource_type = ?event.resource_type,
+            resource_id = ?event.resource_id,
             resource_name = ?event.resource_name,
             error = %format!("{error:#}"),
             "audit event not written — this action leaves no trace in the audit log"
@@ -364,7 +445,7 @@ fn with_credential(
     }
     Some(with_field(
         details,
-        "credential",
+        CREDENTIAL,
         serde_json::Value::Object(stamp),
     ))
 }

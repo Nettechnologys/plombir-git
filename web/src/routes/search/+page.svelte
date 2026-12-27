@@ -3,6 +3,7 @@
   import { goto } from '$app/navigation';
   import { createT, formatTranslationFallback } from '#lib/i18n';
   import { search, type SearchResult } from '#lib/api/client.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { LatestRequestFence } from '#lib/asyncStateOwnership';
   import { highlightText } from '#lib/utils/search';
   import { onMount, untrack } from 'svelte';
@@ -273,9 +274,7 @@
         <span>{t('common.loading')}</span>
       </div>
     {:else if searchError}
-      <div class="error-state">
-        <p>{searchError}</p>
-      </div>
+      <ErrorBanner message={searchError} />
     {:else if !hasSearched}
       <div class="empty-state">
         <svg class="empty-icon" viewBox="0 0 16 16" width="48" height="48" fill="currentColor">
@@ -429,7 +428,7 @@
     min-width: 0;
     gap: 0;
     background: var(--bg-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     overflow: hidden;
   }
@@ -451,20 +450,11 @@
     min-height: 0;
     background: none;
     border: none;
-    outline: none;
+    /* Inside the wrapper, which clips and turns its own border blue. */
+    --focus-offset: -2px;
     padding: 0 12px;
     font-size: 15px;
     color: var(--text-primary);
-  }
-
-  .search-input:focus {
-    /* The wrapper already announces focus by turning its border blue. The
-       global `input:focus` rule in app.css adds a 3px glow around the *input*,
-       which lands inside that wrapper and stops exactly where the magnifier
-       icon and the Search button begin — reading as a pair of stray brackets
-       clipped against them. The navbar's composed field switches the same ring
-       off for the same reason. */
-    box-shadow: none;
   }
 
   .search-input::placeholder {
@@ -571,21 +561,21 @@
   }
 
   .state-badge-open {
-    background: #2da44e20;
-    color: #2da44e;
-    border: 1px solid #2da44e40;
+    background: var(--success-bg);
+    color: var(--success-text);
+    border: 1px solid var(--success-border);
   }
 
   .state-badge-closed {
-    background: #8250df20;
-    color: #8250df;
-    border: 1px solid #8250df40;
+    background: var(--purple-bg);
+    color: var(--purple-text);
+    border: 1px solid var(--purple);
   }
 
   .state-badge-merged {
-    background: #826b0020;
-    color: #826b00;
-    border: 1px solid #826b0040;
+    background: var(--warning-bg);
+    color: var(--warning-text);
+    border: 1px solid var(--warning-border);
   }
 
   .keyboard-hint {
@@ -672,19 +662,6 @@
 
   .empty-state p {
     font-size: 15px;
-  }
-
-  .error-state {
-    padding: 16px;
-    color: var(--red);
-    background: color-mix(in srgb, var(--red) 10%, transparent);
-    border: 1px solid color-mix(in srgb, var(--red) 30%, transparent);
-    border-radius: var(--radius);
-  }
-
-  .error-state p {
-    margin: 0;
-    font-size: 14px;
   }
 
   .results-info {
@@ -810,8 +787,8 @@
   }
 
   :global(.search-highlight) {
-    background: #fef08a;
-    color: #1a1a2e;
+    background: var(--mark-bg);
+    color: var(--mark-text);
     padding: 1px 3px;
     border-radius: 2px;
     font-weight: 600;

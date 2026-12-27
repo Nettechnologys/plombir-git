@@ -5,6 +5,7 @@
 use sea_orm::*;
 
 use crate::entities::audit_log::{ActiveModel, Column, Entity, Model};
+use crate::far_date::FarDate;
 
 /// The line about a change, for the transaction that makes the change to write.
 ///
@@ -23,7 +24,7 @@ impl AuditEntry {
 ///
 /// An error is the caller's to roll back for: the two are one change, and
 /// neither is to be there without the other.
-pub(crate) async fn insert_with(
+pub async fn insert_with(
     connection: &impl ConnectionTrait,
     entry: Option<&AuditEntry>,
 ) -> anyhow::Result<()> {
@@ -67,10 +68,10 @@ pub async fn list_paginated(
         query = query.filter(Column::ResourceType.eq(rt));
     }
     if let Some(st) = start_time {
-        query = query.filter(Column::CreatedAt.gte(st));
+        query = query.filter(Column::CreatedAt.gte(FarDate::bound(db.get_database_backend(), st)));
     }
     if let Some(et) = end_time {
-        query = query.filter(Column::CreatedAt.lte(et));
+        query = query.filter(Column::CreatedAt.lte(FarDate::bound(db.get_database_backend(), et)));
     }
 
     let total = query.clone().count(db).await?;

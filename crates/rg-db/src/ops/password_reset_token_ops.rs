@@ -198,6 +198,9 @@ pub async fn complete_password_reset(
                     user::Column::PasswordHash,
                     Expr::value(password_hash.to_string()),
                 )
+                // Whoever holds the link chose this password: what an
+                // administrator's temporary one was owed is paid.
+                .col_expr(user::Column::PasswordChangeRequired, Expr::value(false))
                 .col_expr(
                     user::Column::SessionVersion,
                     Expr::col(user::Column::SessionVersion).add(1),

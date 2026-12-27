@@ -1472,4 +1472,27 @@ mod tests {
         // Public IP literal passes without DNS.
         assert!(guard_git_url("https://1.1.1.1/r.git").await.is_ok());
     }
+
+    /// A proxy would look the host up itself, and the check of the address
+    /// would be of one nobody connects to.
+    #[tokio::test]
+    async fn an_address_a_user_named_is_never_reached_through_a_proxy() {
+        let Some(port) = crate::test_support::past_the_proxy_to().await else {
+            return crate::test_support::assert_goes_past_a_proxy(
+                "net::tests::an_address_a_user_named_is_never_reached_through_a_proxy",
+            );
+        };
+        let resolver = SequencedResolver::new(
+            vec![vec![SocketAddr::from(([127, 0, 0, 1], 0))]],
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let answer = ssrf_bound_outbound_client_builder_with_resolver(resolver, |_| false)
+            .build()
+            .unwrap()
+            .get(format!("http://hooks.example.test:{port}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 200);
+    }
 }

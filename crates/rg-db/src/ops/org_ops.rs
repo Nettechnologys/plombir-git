@@ -66,6 +66,19 @@ pub async fn create_org(
         updated_at: Set(now),
         ..Default::default()
     };
+    // Like the creation of an account, which takes a name of the same kind.
+    crate::contention::retry_transaction("create an organization", || {
+        create_org_once(db, model.clone(), owner_id, now)
+    })
+    .await
+}
+
+async fn create_org_once(
+    db: &DatabaseConnection,
+    model: organization::ActiveModel,
+    owner_id: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<organization::Model> {
     // One transaction: the creator's `owner` membership is the only thing that
     // makes the organization manageable — `organizations.owner_id` grants
     // nothing — so a failure between the two inserts used to leave an
@@ -522,6 +535,18 @@ pub async fn org_is_active(db: &DatabaseConnection, id: i64) -> Result<bool> {
 
 /// Add a member to an organization.
 pub async fn add_org_member(
+    db: &DatabaseConnection,
+    org_id: i64,
+    user_id: i64,
+    role: &str,
+) -> Result<organization_member::Model> {
+    crate::contention::retry_transaction("add an organization member", || {
+        add_org_member_once(db, org_id, user_id, role)
+    })
+    .await
+}
+
+async fn add_org_member_once(
     db: &DatabaseConnection,
     org_id: i64,
     user_id: i64,
@@ -1220,6 +1245,17 @@ pub async fn create_team(
         updated_at: Set(now),
         ..Default::default()
     };
+    crate::contention::retry_transaction("create a team", || {
+        create_team_once(db, model.clone(), org_id)
+    })
+    .await
+}
+
+async fn create_team_once(
+    db: &DatabaseConnection,
+    model: team::ActiveModel,
+    org_id: i64,
+) -> Result<team::Model> {
     let transaction = db.begin().await?;
     let team = model
         .insert(&transaction)
@@ -1324,6 +1360,18 @@ pub async fn delete_team(db: &DatabaseConnection, id: i64) -> Result<bool> {
 
 /// Add a member to a team.
 pub async fn add_team_member(
+    db: &DatabaseConnection,
+    team_id: i64,
+    user_id: i64,
+    role: &str,
+) -> Result<team_member::Model> {
+    crate::contention::retry_transaction("add a team member", || {
+        add_team_member_once(db, team_id, user_id, role)
+    })
+    .await
+}
+
+async fn add_team_member_once(
     db: &DatabaseConnection,
     team_id: i64,
     user_id: i64,

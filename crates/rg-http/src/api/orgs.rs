@@ -416,7 +416,7 @@ pub async fn delete_org(
     let operation = state.clone();
     let deleted = state
         .tracked_ref_operation(async move {
-            rg_core::org::delete_org(
+            let deleted = rg_core::org::delete_org(
                 &operation.db,
                 &operation.repo_root,
                 operation.blob_storage.as_ref(),
@@ -425,7 +425,9 @@ pub async fn delete_org(
                 rg_core::org::OrgDeleteActor::Owner(actor_id),
                 &audit,
             )
-            .await
+            .await;
+            operation.notification_hub.access_changed();
+            deleted
         })
         .await;
     match deleted {
@@ -1073,6 +1075,7 @@ pub async fn delete_team(
 
     match rg_core::org::delete_team(&state.db, team.id).await {
         Ok(()) => {
+            state.notification_hub.access_changed();
             let people: Vec<i64> = members.iter().map(|member| member.user_id).collect();
             let runs = rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
             for member in &members {
@@ -1297,6 +1300,7 @@ pub async fn remove_team_member(
 
     match rg_core::org::remove_team_member(&state.db, team.id, user_id).await {
         Ok(()) => {
+            state.notification_hub.access_changed();
             let runs =
                 rg_core::left_access::end_runs(&state.db_pools(), &[user_id], actor_id).await;
             rg_core::audit::record(

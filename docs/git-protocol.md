@@ -230,14 +230,12 @@ position 46 (`"want " + 40-char SHA + space`).
 ### Pack generation
 
 ```bash
-git -C <repo_path> pack-objects --all --stdout
+git -C <repo_path> pack-objects --revs --stdout
 ```
 
-Standard input accepts object SHAs (`--all` means pack every object).
-
-> Note: V1 upload-pack does not prune objects precisely against `wants`/`haves` — it packs
-> everything with `--all`. This is simple but bandwidth-unfriendly for large repos; replacing
-> it with gix-native pack generation is tracked as a `TODO(gix)` in the code.
+Standard input takes the wanted commits, one per line, and `^<sha>` for each commit
+the client already has. Every want has been checked against the refs the client is
+shown.
 
 The pack is **never collected**. `git pack-objects` streams it out as it builds it, and
 `protocol::pack_stream::stream_pack_objects` is the one place that reads it: one 65515-byte
@@ -287,7 +285,7 @@ Client                          Server
 
 Special SHAs:
 - `old_sha` all zeros: create a new ref
-- `new_sha` all zeros: delete a ref (not yet supported in Phase 1)
+- `new_sha` all zeros: delete a ref
 
 ### Thin pack handling
 
@@ -328,14 +326,20 @@ whole and `index-pack` streams it. Only the native indexer holds it in memory.
 What a push is held to before any ref moves — complete objects, fast-forward rules,
 required signatures, LFS locks — is asked about all of its refs together
 (`protocol/push_checks.rs`), so the number of git processes does not grow with the number
-of refs (card_b66ea260e2d8). Two things still cost more: every new commit under a
-required-signature rule is verified by itself, and a push that fails the completeness or
-the lock check is searched for the refs that are to blame.
+of refs (card_b66ea260e2d8). A push that fails the completeness or the lock check costs
+more: it is searched for the refs that are to blame.
 
 That search asks at most 64 times. Up to 33 bad refs are always told apart, and so is one
 among thousands; past that, the refs not settled are refused with *"too many refs of this
 push are incomplete to tell which"* (or *"… change locked paths …"*). Some of them may be
 good: push fewer at once.
+
+The signatures under a required-signature rule are checked by one `git log` for the whole
+push (card_455e0b5ad45b), which starts `gpg` or `ssh-keygen` for every signed commit. That
+has two minutes. A ref with a commit that was not reached by then is refused with *"too many
+commits to verify their signatures in the time allowed; push fewer of them at once"*, unless
+one of its commits is already known to have no good signature: then that commit is named. The
+check ends early when the client leaves.
 
 ### Report-status response format (critical!)
 
@@ -654,7 +658,7 @@ Client                          Server
   |                               |
   | version 2                     | <- version declaration
   | ls-refs                       | <- supported capabilities
-  | fetch=shallow                 |
+  | fetch=shallow filter          |
   | object-format=sha1            |
   | 0000                          |
   |<------------------------------|
@@ -703,7 +707,7 @@ The server responds with the V2 capability advertisement, then the client sends 
 <length>version 2\n
 <length>agent=plombir-git/0.1\n
 <length>ls-refs\n
-<length>fetch=shallow\n
+<length>fetch=shallow filter\n
 <length>object-format=sha1\n
 <length>server-option\n
 0000
@@ -736,6 +740,35 @@ deepen 10\n
 done\n
 0000
 ```
+
+What a client may ask for is what it is shown, over V0/V1 as well:
+
+- a `want` that is no advertised tip is served if it is a commit an advertised
+  ref reaches; a tag is held to the rule for the commit it leads to. A tree or a
+  blob is refused if only the refs the server keeps for itself reach it;
+- the filters are `blob:none`, `blob:limit=<n>[kmg]` and `tree:<n>`;
+- a command that is not advertised, `object-info` among them, is refused.
+
+What one request may cost does not grow with what it names (card_9bc785ad81e7):
+
+| Limit | Value |
+|---|---|
+| lines of one negotiation (`want`, `have`, `shallow`, …) | 100 000, and 16 MiB |
+| git processes that check the wants | one for all commits, one for everything else |
+| time to check them | 60 s |
+| commands in one HTTP request | one, like git's `--stateless-rpc` |
+
+A refusal reaches the client as an `ERR` packet.
+
+A fetch ends with its client: when the connection goes away, or the SSH channel
+is closed, whatever git works for it is killed at once and its place among the
+git sessions is free again, also while nothing is sent. A push is not cut short:
+what the server has received in full it finishes without the client.
+
+A pack with a shallow boundary has to stay a thin one if the client asks for it.
+Without `--thin`, `pack-objects` looks at nothing the client has when the boundary
+parts it from the new commit: one commit on, `fetch --depth 1` of this repository
+is 12 MB instead of 29 KB.
 
 ### Implementation location
 

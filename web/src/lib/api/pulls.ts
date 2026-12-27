@@ -26,8 +26,15 @@ export type DiffTruncation = 'too_many_files' | 'diff_too_large' | 'file_too_lar
 export type DiffContent = {
   /** The first ones by path; see `files_complete`. */
   files_changed: FileDiff[];
-  /** `files_changed` counts every file, listed or not. */
-  stats: { total_additions: number; total_deletions: number; files_changed: number };
+  /** `files_changed` counts every file, listed or not; `at_least` says there are still more.
+   * `attributes_ignored`: the lines of files marked as binary are counted too. */
+  stats: {
+    total_additions: number;
+    total_deletions: number;
+    files_changed: number;
+    at_least?: boolean;
+    attributes_ignored?: boolean;
+  };
   /** A file or a patch was left out. */
   truncated?: boolean;
   truncation_reason?: DiffTruncation | null;

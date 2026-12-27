@@ -83,7 +83,40 @@ pub struct TokenResponse {
     expires_at: i64,
 }
 
-#[utoipa::path(get, path = "/ci/oidc/token", tag = "CI/CD", params(("audience" = String, Query, description = "Intended relying party")), responses((status = 200, description = "Short-lived workload identity token"), (status = 401, description = "Invalid CI job token"), (status = 403, description = "Job is not running, or its token lacks id-token:write")))]
+/// Who the token says set the job going, if anybody did.
+///
+/// The job goes on when they are disabled, because the repository is not theirs
+/// alone. A new identity in their name is another matter: whatever trusts it
+/// lets them in once more. The same holds for a personal repository, which is
+/// its owner's.
+///
+/// A lookup that failed is a failed request, not an absent actor: a token must
+/// not state less than it should because the database hiccuped.
+async fn standing_actor(
+    state: &AppState,
+    pipeline: &rg_db::entities::pipeline::Model,
+) -> Result<Option<String>, AppError> {
+    let refused = |who: &str| {
+        AppError::forbidden(format!(
+            "{who} is disabled; the job gets no new workload identity"
+        ))
+    };
+    let repository = rg_db::ops::repo_ops::find_by_id(&state.db, pipeline.repo_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("repository not found"))?;
+    if !rg_db::ops::repo_ops::may_act_by_itself(&state.db, &repository).await? {
+        return Err(refused("the account this repository belongs to"));
+    }
+    let Some(user_id) = pipeline.triggered_by else {
+        return Ok(None);
+    };
+    match rg_db::ops::user_ops::finalize_standing_credential_owner(&state.db, user_id).await? {
+        Some(actor) if actor.is_usable() => Ok(Some(actor.username)),
+        _ => Err(refused("the account that started this pipeline")),
+    }
+}
+
+#[utoipa::path(get, path = "/ci/oidc/token", tag = "CI/CD", params(("audience" = String, Query, description = "Intended relying party")), responses((status = 200, description = "Short-lived workload identity token"), (status = 401, description = "Invalid CI job token"), (status = 403, description = "Job is not running, its token lacks id-token:write, or the account it runs for is disabled")))]
 pub async fn token(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -128,14 +161,9 @@ pub async fn token(
             Ok(identity) => identity,
             Err(error) => return AppError::from(error).into_response(),
         };
-    // A lookup that failed is a failed request, not an absent actor: a token
-    // must not state less than it should because the database hiccuped.
-    let actor = match pipeline.triggered_by {
-        Some(user_id) => match rg_db::ops::user_ops::find_by_id(&state.db, user_id).await {
-            Ok(user) => user.map(|user| user.username),
-            Err(error) => return AppError::from(error).into_response(),
-        },
-        None => None,
+    let actor = match standing_actor(&state, &pipeline).await {
+        Ok(actor) => actor,
+        Err(error) => return error.into_response(),
     };
     // The name the job was attached under, whose gate released it — not the
     // environment row's current name, which a later rename could point at a

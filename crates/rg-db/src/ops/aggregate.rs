@@ -23,12 +23,31 @@ use sea_orm::{
 /// fail loudly instead of wrapping, which no byte or minute counter here can
 /// reach.
 pub(crate) fn sum_i64(backend: DbBackend, column: impl ColumnTrait) -> SimpleExpr {
-    let sum: SimpleExpr = Func::sum(Expr::col(column)).into();
+    sum_i64_of(backend, Expr::col(column))
+}
+
+/// [`sum_i64`] of any integer.
+pub(crate) fn sum_i64_of(backend: DbBackend, value: impl Into<SimpleExpr>) -> SimpleExpr {
+    let sum: SimpleExpr = Func::sum(value).into();
     match backend {
         DbBackend::Postgres => Func::cast_as(sum, Alias::new("BIGINT")).into(),
         DbBackend::MySql => Func::cast_as(sum, Alias::new("SIGNED")).into(),
         DbBackend::Sqlite => sum,
     }
+}
+
+/// How many bytes a text column takes, `0` where it is `NULL`.
+///
+/// `LENGTH` counts letters on SQLite and PostgreSQL and bytes on MySQL, and
+/// SQLite has `OCTET_LENGTH` only since 3.43.
+pub(crate) fn bytes_of(backend: DbBackend, text: impl Into<SimpleExpr>) -> SimpleExpr {
+    let bytes: SimpleExpr = match backend {
+        DbBackend::Postgres | DbBackend::MySql => {
+            Func::cust(Alias::new("OCTET_LENGTH")).arg(text).into()
+        }
+        DbBackend::Sqlite => Func::char_length(Func::cast_as(text, Alias::new("BLOB"))).into(),
+    };
+    Func::coalesce([bytes, Expr::val(0).into()]).into()
 }
 
 /// How many rows `select` matches, and the `SUM` of `size` over them, decoded
@@ -64,7 +83,7 @@ pub(crate) async fn count_and_sum<E: EntityTrait>(
 
 #[cfg(test)]
 mod tests {
-    use super::sum_i64;
+    use super::{bytes_of, sum_i64};
     use crate::entities::lfs_object;
     use sea_orm::{DbBackend, EntityTrait, QuerySelect, QueryTrait};
 
@@ -91,5 +110,22 @@ mod tests {
         let sqlite = rendered(DbBackend::Sqlite);
         assert!(sqlite.contains(r#"SUM("size")"#), "{sqlite}");
         assert!(!sqlite.contains("CAST"), "{sqlite}");
+    }
+
+    #[test]
+    fn a_text_is_measured_in_bytes_on_every_backend() {
+        use sea_orm::sea_query::Expr;
+        for (backend, measured) in [
+            (DbBackend::Postgres, r#"OCTET_LENGTH("oid")"#),
+            (DbBackend::MySql, "OCTET_LENGTH(`oid`)"),
+            (DbBackend::Sqlite, r#"LENGTH(CAST("oid" AS BLOB))"#),
+        ] {
+            let query = lfs_object::Entity::find()
+                .select_only()
+                .expr_as(bytes_of(backend, Expr::col(lfs_object::Column::Oid)), "n")
+                .build(backend)
+                .to_string();
+            assert!(query.contains(measured), "{query}");
+        }
     }
 }

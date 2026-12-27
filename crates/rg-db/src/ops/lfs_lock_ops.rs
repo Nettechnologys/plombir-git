@@ -51,8 +51,7 @@ pub async fn create(
     anyhow::bail!("db: the lock on an LFS path kept changing hands while it was being taken")
 }
 
-/// The lock that keeps `path` in `repo_id` from being locked, if there is one. On
-/// MySQL it can be the lock on a path that only looks like it; its row says which.
+/// The lock on `path` in `repo_id`, if there is one.
 pub async fn find_by_path(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -60,10 +59,28 @@ pub async fn find_by_path(
 ) -> Result<Option<LfsLock>> {
     LfsLockEntity::find()
         .filter(lfs_lock::Column::RepoId.eq(repo_id))
-        .filter(exact::taken_for(lfs_lock::Column::Path, path))
+        .filter(exact::eq(
+            db.get_database_backend(),
+            lfs_lock::Column::Path,
+            path,
+        ))
         .one(db)
         .await
         .context("db: find LFS lock by path")
+}
+
+/// How many locks each person has in `repo_id`, as `(owner, locks)`.
+pub async fn count_by_owner(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<(i64, i64)>> {
+    LfsLockEntity::find()
+        .select_only()
+        .column(lfs_lock::Column::OwnerId)
+        .column_as(lfs_lock::Column::Id.count(), "locks")
+        .filter(lfs_lock::Column::RepoId.eq(repo_id))
+        .group_by(lfs_lock::Column::OwnerId)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: count the LFS locks of a repository")
 }
 
 /// The lock `id`, if it exists and belongs to `repo_id`.

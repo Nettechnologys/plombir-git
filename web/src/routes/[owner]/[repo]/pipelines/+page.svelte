@@ -15,22 +15,21 @@
   import { createT, formatDate } from '#lib/i18n';
   import { linkedId } from '#lib/htmlUrlTargets';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
-  import { getUser } from '#lib/stores/auth.svelte';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { parseServerTime } from '#lib/serverTime';
+  import { personGate, type PersonGate } from '#lib/pipelineGate';
 
   const t = createT();
   const confirmer = createConfirmer();
 
   let owner = $derived(page.params.owner!);
   let repo = $derived(page.params.repo!);
-  // Running, retrying, cancelling, playing a manual job and deleting an
-  // artifact are `RepoWrite`; approving an environment is `RepoAuthRead` and
-  // the server checks the reviewer list itself (card_270a0a77fd79).
+  // Running, retrying, cancelling and deleting an artifact are `RepoWrite`. Who
+  // may play or approve a job that waits is in the job's `gate`.
   const permission = viewerPermission(() => owner, () => repo);
   const canWrite = $derived(permission.canWrite);
-  const signedIn = $derived(Boolean(getUser()));
   let pipelineList = $state<PipelineSummary[]>([]);
   let selectedPipeline = $state<any>(null);
   let selectedPipelineId = $state<number | null>(null);
@@ -60,7 +59,6 @@
   let logSyncingClaim: RepositoryResourceRequestClaim<string> | null = null;
   let logSyncRequestedClaim: RepositoryResourceRequestClaim<string> | null = null;
   let activeLogClaim: RepositoryResourceRequestClaim<string> | null = null;
-  let approvedJobs = $state<number[]>([]);
   let artifactList = $state<CiArtifact[]>([]);
   let artifactsLoading = $state(false);
   let artifactsError = $state('');
@@ -118,7 +116,6 @@
     logContent = '';
     logOffset = 0;
     activeLogClaim = null;
-    approvedJobs = [];
     artifactList = [];
     artifactsLoading = false;
     artifactsError = '';
@@ -447,7 +444,6 @@
     selectedJob = null;
     busyPipelineIds = new Set();
     busyJobIds = new Set();
-    approvedJobs = [];
     showLogPanel = false;
     artifactRequests.begin(expectedOwner, expectedRepo, id);
     artifactList = [];
@@ -536,6 +532,22 @@
     }
   }
 
+  function waitText({ waitsFor, name }: Exclude<PersonGate, { ready: true }>): string {
+    switch (waitsFor) {
+      case 'stage': return t('pipeline.job_waits.stage', { name });
+      case 'jobs': return t('pipeline.job_waits.jobs', { name });
+      case 'approval': return t('pipeline.job_waits.approval', { name });
+      case 'pipeline': return t('pipeline.job_waits.pipeline', { name });
+      case 'sign_in': return t('pipeline.job_waits.sign_in');
+      case 'no_write_access': return t('pipeline.job_waits.no_write_access');
+      case 'not_an_approver': return t('pipeline.job_waits.not_an_approver');
+      case 'already_approved': return t('pipeline.job_waits.already_approved');
+      case 'held_code': return t('pipeline.job_waits.held_code');
+      case 'no_environment': return t('pipeline.job_waits.no_environment');
+      default: return t('pipeline.job_waits.turn');
+    }
+  }
+
   async function handlePlay(jobId: number) {
     if (!selectedPipeline || !claimJob(jobId)) return;
     const expectedOwner = owner;
@@ -564,9 +576,8 @@
     const expectedSelection = selectionGeneration;
     pipelineDetailRequests.begin(expectedOwner, expectedRepo, expectedPipelineId);
     try {
-      const result = await pipelines.approve(expectedOwner, expectedRepo, expectedPipelineId, jobId);
+      await pipelines.approve(expectedOwner, expectedRepo, expectedPipelineId, jobId);
       if (!isCurrentSelection(expectedOwner, expectedRepo, expectedPipelineId, expectedRoute, expectedSelection)) return;
-      if (!result.released && !approvedJobs.includes(jobId)) approvedJobs = [...approvedJobs, jobId];
       await selectPipeline(expectedPipelineId, expectedOwner, expectedRepo, expectedRoute);
     } catch (e: any) {
       if (isCurrentSelection(expectedOwner, expectedRepo, expectedPipelineId, expectedRoute, expectedSelection)) error = e.message;
@@ -920,7 +931,7 @@
   {/if}
 
   {#if error}
-    <div class="error-banner">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   {#if loading}
@@ -1008,6 +1019,7 @@
                   <!-- Jobs in this stage -->
                   <div class="jobs-flow">
                     {#each stage.jobs as job}
+                      {@const gate = personGate(selectedPipeline, stage, job)}
                       <div class="job-card" class:running={job.status === 'running'} class:failed={job.status === 'failed' || job.status === 'failure' || job.status === 'error'} onclick={() => viewJobLog(job.id)} onkeydown={(e) => openJobByKey(e, job.id)} role="button" tabindex="0">
                         <div class="job-status-icon" style="color:{statusColor(job.status)}">
                           {#if job.status === 'running'}
@@ -1032,11 +1044,14 @@
                         {#if job.exit_code !== null}
                           <span class="exit-code">{job.exit_code}</span>
                         {/if}
-                        {#if job.status === 'manual' && canWrite}
+                        {#if gate?.ready && job.status === 'manual'}
                           <button class="play-job" disabled={busyJobIds.has(job.id)} onclick={(event) => { event.stopPropagation(); handlePlay(job.id); }}>{t('pipeline.play_manual')}</button>
                         {/if}
-                        {#if job.status === 'waiting_approval' && signedIn}
-                          <button class="play-job" disabled={busyJobIds.has(job.id) || approvedJobs.includes(job.id)} onclick={(event) => { event.stopPropagation(); handleApprove(job.id); }}>{approvedJobs.includes(job.id) ? t('pipeline.approval_recorded') : t('pipeline.approve_environment')}</button>
+                        {#if gate?.ready && job.status === 'waiting_approval'}
+                          <button class="play-job" disabled={busyJobIds.has(job.id)} onclick={(event) => { event.stopPropagation(); handleApprove(job.id); }}>{t('pipeline.approve_environment')}</button>
+                        {/if}
+                        {#if gate && !gate.ready}
+                          <span class="job-waits">{waitText(gate)}</span>
                         {/if}
                       </div>
                     {/each}
@@ -1052,7 +1067,7 @@
           <section class="artifacts">
             <h3>{t('pipeline.artifacts')}</h3>
             {#if artifactsError}
-              <p class="artifacts-error">{t('pipeline.artifacts_load_failed', { reason: artifactsError })}</p>
+              <ErrorBanner class="artifacts-error" message={t('pipeline.artifacts_load_failed', { reason: artifactsError })} />
             {/if}
             {#if artifactsLoading && artifactList.length === 0}
               <p class="text-secondary">{t('common.loading')}</p>
@@ -1113,7 +1128,7 @@
           {:else if logStreamStatus === 'closed'}
             <span class="log-live">{t('pipeline.log.closed')}</span>
           {:else if logStreamStatus === 'error'}
-            <span class="log-live error">{logStreamError || t('common.offline')}</span>
+            <span class="log-live error" role="alert">{logStreamError || t('common.offline')}</span>
           {/if}
         </div>
         <button class="btn-close" onclick={closeLog} aria-label={t('common.close')}>✕</button>
@@ -1178,7 +1193,7 @@
   .pipeline-trigger select {
     min-width: 240px;
     padding: 7px 10px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius);
     background: var(--bg-primary);
     color: var(--text-primary);
@@ -1259,7 +1274,8 @@
     border-radius: var(--radius); color: var(--text-primary); font-size: 12px; cursor: pointer;
   }
   .btn-outline:hover { background: var(--bg-hover); }
-  .btn-danger { border-color: var(--red-dim); color: var(--red); }
+  .btn-danger { background: none; border-color: var(--red-dim); color: var(--red); }
+  .btn-outline.btn-danger:hover:not(:disabled) { background: var(--danger-bg); border-color: var(--red-dim); color: var(--danger-text); }
 
   .detail-info {
     display: flex; gap: 24px; font-size: 13px; margin-bottom: 20px;
@@ -1316,8 +1332,9 @@
 
   .job-card {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
+    gap: 2px 10px;
     padding: 8px 12px;
     border-radius: 4px;
     border: none;
@@ -1329,8 +1346,8 @@
     transition: background 0.15s;
   }
   .job-card:hover { background: var(--bg-hover); }
-  .job-card.running { background: rgba(88, 166, 255, 0.08); }
-  .job-card.failed { background: rgba(248, 81, 73, 0.06); }
+  .job-card.running { background: var(--accent-weak); }
+  .job-card.failed { background: var(--danger-bg); }
 
   .job-status-icon { width: 20px; text-align: center; font-size: 14px; flex-shrink: 0; }
 
@@ -1349,7 +1366,7 @@
     padding: 0 5px;
   }
   .job-condition.condition-skipped { border-color: var(--text-muted); color: var(--text-muted); }
-  .job-dur { font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); white-space: nowrap; }
+  .job-dur { font-size: 11px; color: var(--text-secondary); font-family: var(--font-mono); white-space: nowrap; }
 
   .exit-code {
     font-size: 11px;
@@ -1363,7 +1380,9 @@
     padding: 3px 9px; border: 1px solid var(--accent); border-radius: 4px;
     color: var(--accent); background: transparent; cursor: pointer; font-size: 11px;
   }
-  .play-job:hover { background: rgba(88, 166, 255, 0.1); }
+  .play-job:hover { background: var(--accent-weak); color: var(--accent-weak-text); }
+  /* A line of its own, under the job's name and past its status icon. */
+  .job-waits { flex-basis: 100%; padding-left: 30px; font-size: 12px; color: var(--text-secondary); }
   .play-job:disabled { opacity: .6; cursor: default; }
 
   .spin { display: inline-block; animation: spin 1.5s linear infinite; }
@@ -1420,7 +1439,7 @@
     font-size: 13px;
   }
   .log-step:hover { background: var(--bg-secondary); }
-  .log-step.active { background: var(--bg-tertiary, var(--bg-secondary)); font-weight: 600; }
+  .log-step.active { background: var(--bg-tertiary); font-weight: 600; }
   .log-step-name { overflow-wrap: anywhere; }
   .log-step-note { color: var(--text-secondary); font-size: 12px; }
   .log-live {
@@ -1445,8 +1464,8 @@
     margin: 0;
     font-size: 12px;
     line-height: 1.5;
-    background: #1a1a2e;
-    color: #e0e0e0;
+    background: var(--terminal-bg);
+    color: var(--terminal-text);
     border-radius: 0 0 var(--radius-lg) var(--radius-lg);
     white-space: pre-wrap;
     word-break: break-all;
@@ -1456,7 +1475,6 @@
   /* ── Artifacts ─────────────────────────────────────────────── */
   .artifacts { margin-top: 20px; }
   .artifacts h3 { margin: 0 0 8px; font-size: 14px; }
-  .artifacts-error { color: var(--red); margin: 0 0 8px; font-size: 13px; }
   .artifact-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
   .artifact-row {
     display: flex;

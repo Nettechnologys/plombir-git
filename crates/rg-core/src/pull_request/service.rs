@@ -14,7 +14,9 @@ use crate::db::DbPools;
 use crate::error::NotFound;
 use crate::lfs::service::LfsRepository;
 use crate::operation_lock::{self, OperationLock, Subject};
+use rg_git::attribute_files::AttributeFiles;
 use rg_git::protocol::receive_pack::RefUpdate;
+use rg_git::tree_walk::{changed_entries, for_each_changed_file, is_submodule_change};
 
 use rg_db::entities::pull_request::{self, Model as PullRequest};
 use rg_db::entities::repository as repo_entity;
@@ -24,6 +26,7 @@ use super::diff_limits::{
     json_len, DiffCompleteness, DiffLimits, DiffTruncation, PatchReader, DIFF_LIMITS,
 };
 use super::held_commits::{LandedMerge, MergeMarks, MergeOutcome};
+use super::replay::{replay_commits, Replayed};
 use super::scratch_ref::ScratchRef;
 
 // ── PR CRUD ─────────────────────────────────────────────────────────────
@@ -167,13 +170,16 @@ pub async fn create_pr(
     // then on neither a force-push nor deleting the branch or the whole fork
     // takes the head away. A fork may have moved since it was read; what was
     // brought over is the head.
-    let head = match &fork_path {
-        Some(fork_path) => {
-            super::held_commits::bring_from_fork(&target_path, fork_path, &head_branch, None).await
+    let held = crate::repo::objects::while_kept(repo_root, repo_id, async {
+        match &fork_path {
+            Some(fork_path) => {
+                super::held_commits::bring_from_fork(&target_path, fork_path, &head_branch, None)
+                    .await
+            }
+            None => super::held_commits::PendingCommit::local(&target_path, head_sha).await,
         }
-        None => super::held_commits::PendingCommit::local(&target_path, head_sha).await,
-    }
-    .context("hold the head of a new pull request")?;
+    });
+    let head = held.await.context("hold the head of a new pull request")?;
 
     let head_is_external = head_repo_id.is_none()
         && super::external_head::is_external(db, repo_id, &head_branch).await?;
@@ -1016,6 +1022,12 @@ pub struct DiffStats {
     pub total_deletions: i64,
     /// All of them, listed or not.
     pub files_changed: i64,
+    /// `files_changed` counts only those the server looked at: there are more, and
+    /// the listed ones are not the first.
+    pub at_least: bool,
+    /// The `.gitattributes` were too much to be read, so the lines are counted of
+    /// files, too, that are marked as binary.
+    pub attributes_ignored: bool,
 }
 
 // A diff can contain megabytes of patches. Bound both count and total wire
@@ -1124,7 +1136,24 @@ pub async fn compute_diff(
             (base_repo_path.clone(), None)
         };
 
-    crate::blocking::run_blocking_git("diffing a pull request", move || {
+    // The commits of a fork are brought over for the length of the diff, unless
+    // the pull request is over and they are here.
+    if head_namespace.is_some() && pr.state != "open" {
+        let (base, pr) = (base_repo_path.clone(), pr.clone());
+        let settled =
+            crate::blocking::run_blocking_git("diffing a settled pull request", move || {
+                settled_diff(&base, &pr)
+            });
+        // Whatever is wrong with the repository is told below.
+        if let Ok(Some(diff)) = settled.await {
+            return Ok(diff);
+        }
+    }
+    let objects = match &head_namespace {
+        Some(_) => Some(crate::repo::objects::keep(repo_root, pr.repo_id).await?),
+        None => None,
+    };
+    let diff = crate::blocking::change_repository("diffing a pull request", move || {
         if !base_repo_path.exists() {
             bail!("repository path does not exist: {:?}", base_repo_path);
         }
@@ -1138,33 +1167,7 @@ pub async fn compute_diff(
             diff.head_source_unavailable = true;
             return Ok(diff);
         }
-        // A merged or closed pull request is read from the commits it recorded,
-        // not from its branches: deleting the branch is how a pull request
-        // ordinarily ends, and after a merge the base's tip already holds the
-        // head, so `base...head` measured now is empty (card_95b947a371fc).
-        if let Some((base_sha, head_sha)) = settled_diff_revs(&base_repo_path, &pr)? {
-            let key = DiffCacheKey {
-                base_repo: base_repo_path.clone(),
-                head_repo: base_repo_path.clone(),
-                base_branch: pr.base_branch.clone(),
-                head_branch: pr.head_branch.clone(),
-                base_sha: base_sha.clone(),
-                head_sha: head_sha.clone(),
-                reviewed_head_sha: pr.head_sha.clone(),
-            };
-            if let Some(diff) = pr_diff_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
-            {
-                return Ok(diff);
-            }
-            // Two commits, both immutable: nothing can move under this entry.
-            let diff = diff_between(&base_repo_path, &pr, &base_sha, &head_sha)?;
-            pr_diff_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, diff.clone());
+        if let Some(diff) = settled_diff(&base_repo_path, &pr)? {
             return Ok(diff);
         }
         require_pull_request_branch(&base_repo_path, "base", &pr.base_branch)?;
@@ -1226,8 +1229,46 @@ pub async fn compute_diff(
                 .insert(key, diff.clone());
         }
         Ok(diff)
-    })
-    .await
+    });
+    match objects {
+        Some(objects) => objects.scope(diff).await,
+        None => diff.await,
+    }
+}
+
+/// The diff of a pull request that is no longer open.
+///
+/// It is read from the commits the pull request recorded, not from its branches:
+/// deleting the branch is how a pull request ordinarily ends, and after a merge
+/// the base's tip already holds the head, so `base...head` measured now is empty
+/// (card_95b947a371fc). `None` leaves it to the branches.
+fn settled_diff(base_repo_path: &std::path::Path, pr: &PullRequest) -> Result<Option<PrDiff>> {
+    if let Some((base_sha, head_sha)) = settled_diff_revs(base_repo_path, pr)? {
+        let key = DiffCacheKey {
+            base_repo: base_repo_path.to_path_buf(),
+            head_repo: base_repo_path.to_path_buf(),
+            base_branch: pr.base_branch.clone(),
+            head_branch: pr.head_branch.clone(),
+            base_sha: base_sha.clone(),
+            head_sha: head_sha.clone(),
+            reviewed_head_sha: pr.head_sha.clone(),
+        };
+        if let Some(diff) = pr_diff_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(Some(diff));
+        }
+        // Two commits, both immutable: nothing can move under this entry.
+        let diff = diff_between(base_repo_path, pr, &base_sha, &head_sha)?;
+        pr_diff_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, diff.clone());
+        return Ok(Some(diff));
+    }
+    Ok(None)
 }
 
 /// The two commits a pull request that is no longer open is diffed between,
@@ -1567,15 +1608,20 @@ fn diff_between(
     // Get unified diff patch via gateway (TODO(gix): replace with gix blob-diff
     // when byte-identical output is achievable — see plan.md Phase 3)
     let reader = PatchReader::new(files_changed, &stats, DIFF_LIMITS);
-    let files = plombir_git_patch_text(
-        repo_path,
-        &old_rev,
-        &new_rev,
-        &reader.left_out(),
-        reader,
-        PatchReader::read,
-    )?
-    .finish();
+    // git holds every changed file in memory before it prints the first.
+    let files = if stats.at_least {
+        reader.finish()
+    } else {
+        plombir_git_patch_text(
+            repo_path,
+            &old_rev,
+            &new_rev,
+            &reader.left_out(),
+            reader,
+            PatchReader::read,
+        )?
+        .finish()
+    };
 
     Ok(PrDiff {
         base_branch: pr.base_branch.clone(),
@@ -1609,15 +1655,20 @@ fn compute_cross_repo_diff(
 
     // Get unified diff patch via gateway (TODO(gix): replace with gix blob-diff when feasible)
     let reader = PatchReader::new(files_changed, &stats, DIFF_LIMITS);
-    let files = plombir_git_patch_text(
-        repo_path,
-        &old_rev,
-        &new_rev,
-        &reader.left_out(),
-        reader,
-        PatchReader::read,
-    )?
-    .finish();
+    // git holds every changed file in memory before it prints the first.
+    let files = if stats.at_least {
+        reader.finish()
+    } else {
+        plombir_git_patch_text(
+            repo_path,
+            &old_rev,
+            &new_rev,
+            &reader.left_out(),
+            reader,
+            PatchReader::read,
+        )?
+        .finish()
+    };
 
     Ok(PrDiff {
         base_branch: pr.base_branch.clone(),
@@ -1723,7 +1774,12 @@ pub async fn compare_branches(
         };
     let base = base.to_string();
     let same_repo = head_path == base_path;
-    crate::blocking::run_blocking_git("comparing branches", move || {
+    // The commits of a fork are brought over for the length of the comparison.
+    let objects = match same_repo {
+        true => None,
+        false => Some(crate::repo::objects::keep(repo_root, base_repo.id).await?),
+    };
+    let comparison = crate::blocking::change_repository("comparing branches", move || {
         let resolve_head = |name: &str| {
             if same_repo {
                 resolve_compared_rev(&head_path, name)
@@ -1802,8 +1858,11 @@ pub async fn compare_branches(
                 .insert(key, comparison.clone());
         }
         Ok(comparison)
-    })
-    .await
+    });
+    match objects {
+        Some(objects) => objects.scope(comparison).await,
+        None => comparison.await,
+    }
 }
 
 /// The commit id `name` stands for on one side of a comparison: the commit with
@@ -1902,15 +1961,20 @@ fn compare_in(
             ..DIFF_LIMITS
         },
     );
-    let files = plombir_git_patch_text(
-        repo_path,
-        &old_rev,
-        &new_rev,
-        &reader.left_out(),
-        reader,
-        PatchReader::read,
-    )?
-    .finish();
+    // git holds every changed file in memory before it prints the first.
+    let files = if stats.at_least {
+        reader.finish()
+    } else {
+        plombir_git_patch_text(
+            repo_path,
+            &old_rev,
+            &new_rev,
+            &reader.left_out(),
+            reader,
+            PatchReader::read,
+        )?
+        .finish()
+    };
 
     let repo = rg_git::repository::open(repo_path)
         .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
@@ -2087,15 +2151,20 @@ pub async fn commit_diff(
             .unwrap_or_else(|| gix::ObjectId::empty_tree(git_repo.object_hash()))
             .to_string();
         let reader = PatchReader::new(files, &stats, DIFF_LIMITS);
-        let files = plombir_git_patch_text(
-            &repo_path,
-            &old_rev,
-            &object_id.to_string(),
-            &reader.left_out(),
-            reader,
-            PatchReader::read,
-        )?
-        .finish();
+        // git holds every changed file in memory before it prints the first.
+        let files = if stats.at_least {
+            reader.finish()
+        } else {
+            plombir_git_patch_text(
+                &repo_path,
+                &old_rev,
+                &object_id.to_string(),
+                &reader.left_out(),
+                reader,
+                PatchReader::read,
+            )?
+            .finish()
+        };
 
         let diff = CommitDiff {
             sha: object_id.to_string(),
@@ -2120,6 +2189,8 @@ fn attach_patches(files: &mut Vec<FileDiff>, unified_diff: &str) {
         total_additions: 0,
         total_deletions: 0,
         files_changed: files.len() as i64,
+        at_least: false,
+        attributes_ignored: false,
     };
     let mut reader = PatchReader::new(std::mem::take(files), &stats, DIFF_LIMITS);
     assert!(reader.read(unified_diff.as_bytes()).is_continue());
@@ -2448,8 +2519,13 @@ const PLOMBIR_GIT_LARGE_FILE_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
 /// Only attributes committed in the repository participate. In particular,
 /// `core.attributesFile` and `$GIT_DIR/info/attributes` are deployment state,
 /// not repository content, so neither is admitted into a server-owned answer.
-fn plombir_git_committed_attribute_stack(repo: &gix::Repository) -> Result<gix::worktree::Stack> {
-    let index = repo.index_or_load_from_head_or_empty()?;
+///
+/// `files` are the ones there are, found by whoever counted the changes: an index
+/// of the tree they are in would have every path of the repository in memory.
+fn plombir_git_committed_attribute_stack(
+    repo: &gix::Repository,
+    files: AttributeFiles,
+) -> Result<gix::worktree::Stack> {
     let mut attribute_buffer = Vec::new();
     let mut attribute_collection = gix::attrs::search::MetadataCollection::default();
     let attribute_globals = gix::attrs::Search::new_globals(
@@ -2463,13 +2539,22 @@ fn plombir_git_committed_attribute_stack(repo: &gix::Repository) -> Result<gix::
         gix::worktree::stack::state::attributes::Source::IdMapping,
         attribute_collection,
     );
-    Ok(gix::worktree::Stack::from_state_and_ignore_case(
+    Ok(gix::worktree::Stack::new(
         repo.workdir().unwrap_or_else(|| repo.git_dir()),
-        false,
         gix::worktree::stack::State::AttributesStack(attributes),
-        &index,
-        index.path_backing(),
+        gix::glob::pattern::Case::Sensitive,
+        Vec::with_capacity(512),
+        files.into_files(),
     ))
+}
+
+/// The tree whose `.gitattributes` a diff goes by: the one of `HEAD`, which is the
+/// default branch.
+fn attributes_tree(repo: &gix::Repository) -> Result<gix::ObjectId> {
+    let tree = repo
+        .head_tree_id_or_empty()
+        .context("failed to resolve the tree of HEAD")?;
+    Ok(tree.detach())
 }
 
 /// Build the blob-diff platform from the parts Plombir Git owns.
@@ -2481,14 +2566,17 @@ fn plombir_git_committed_attribute_stack(repo: &gix::Repository) -> Result<gix::
 /// deployment state rather than committed repository content, and an isolated
 /// open still loads it.
 ///
-/// Keep the built-in `binary` macro and `.gitattributes` from the repository's
-/// current index, matching gix's tree-diff convention, but admit no external
+/// Keep the built-in `binary` macro and the `.gitattributes` that `HEAD` has
+/// ([`AttributeFiles`]), matching gix's tree-diff convention, but admit no external
 /// attribute files or configured drivers. The explicit 512 MiB threshold is
 /// gix's unconfigured default, so ordinary instances retain their old boundary
 /// without allowing `.git/config` to turn an arbitrary text blob into a binary
 /// zero-count.
-fn plombir_git_diff_resource_cache(repo: &gix::Repository) -> Result<gix::diff::blob::Platform> {
-    let attribute_stack = plombir_git_committed_attribute_stack(repo)?;
+fn plombir_git_diff_resource_cache(
+    repo: &gix::Repository,
+    attributes: AttributeFiles,
+) -> Result<gix::diff::blob::Platform> {
+    let attribute_stack = plombir_git_committed_attribute_stack(repo, attributes)?;
 
     let worktree_filter = gix::filter::plumbing::Pipeline::new(
         Default::default(),
@@ -2548,6 +2636,8 @@ fn gix_diff_numstat(
                 total_additions: 0,
                 total_deletions: 0,
                 files_changed: 0,
+                at_least: false,
+                attributes_ignored: false,
             },
         ));
     }
@@ -2564,105 +2654,22 @@ fn gix_diff_numstat(
     gix_tree_numstat(&repo, &old_tree, &new_tree, &DIFF_LIMITS)
 }
 
-type TreeChange<'a, 'old, 'new> = gix::object::tree::diff::Change<'a, 'old, 'new>;
-
-/// One side of a changed path: what it is, and the object it is.
-type ChangedEntry = (gix::object::tree::EntryMode, gix::ObjectId);
-
-/// Both sides of `change`, the old one only where the path was there before.
-fn changed_entries(change: &TreeChange<'_, '_, '_>) -> (Option<ChangedEntry>, ChangedEntry) {
-    use gix::object::tree::diff::Change;
-    match change {
-        Change::Addition { entry_mode, id, .. } => (None, (*entry_mode, id.detach())),
-        Change::Deletion { entry_mode, id, .. } => (None, (*entry_mode, id.detach())),
-        Change::Modification {
-            previous_entry_mode,
-            previous_id,
-            entry_mode,
-            id,
-            ..
-        } => (
-            Some((*previous_entry_mode, previous_id.detach())),
-            (*entry_mode, id.detach()),
-        ),
-        Change::Rewrite {
-            source_entry_mode,
-            source_id,
-            entry_mode,
-            id,
-            ..
-        } => (
-            Some((*source_entry_mode, source_id.detach())),
-            (*entry_mode, id.detach()),
-        ),
-    }
+/// The paths a change touches, for a reader that goes by all of them: a [`PrDiff`]
+/// lists only so many.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedPaths {
+    pub paths: Vec<String>,
+    /// `false` when there are more than were looked at. Who decides by `paths` then
+    /// has to decide as if any other path had changed too.
+    pub complete: bool,
 }
 
-/// Whether `change` is one of a submodule.
-///
-/// `Change::diff` handles blobs and symlinks only. Two other shapes come out of a
-/// tree diff and gix rejects both with the same "Can only diff blobs and links" —
-/// but they need opposite handling.
-///
-/// A directory is dropped by [`for_each_changed_file`]: it has no blob
-/// representation, and the leaf children that follow it are the file-level changes
-/// we expose to callers.
-///
-/// A submodule is recorded as a gitlink (mode `160000`) and has no children — it
-/// IS the leaf. git reports it as a changed path spelled `Subproject commit <sha>`,
-/// so it is kept, and counted without a blob diff.
-///
-/// Both sides are inspected, so a path that changes shape — `file -> submodule`
-/// and back — is classified by the side that cannot be diffed rather than by the
-/// other one.
-fn is_submodule_change(change: &TreeChange<'_, '_, '_>) -> bool {
-    let (old, new) = changed_entries(change);
-    std::iter::once(new)
-        .chain(old)
-        .any(|(mode, _)| mode.is_commit())
-}
-
-/// Call `each` with every file and submodule that differs between two trees, in no
-/// particular order. Reads trees only.
-fn for_each_changed_file(
-    old_tree: &gix::Tree<'_>,
-    new_tree: &gix::Tree<'_>,
-    mut each: impl FnMut(TreeChange<'_, '_, '_>),
-) -> Result<()> {
-    let mut platform = old_tree.changes()?;
-    platform.options(|opts| {
-        opts.track_rewrites(None);
-    });
-    platform
-        .for_each_to_obtain_tree(
-            new_tree,
-            |change| -> gix::Result<std::ops::ControlFlow<()>> {
-                let (old, new) = changed_entries(&change);
-                // The gitlink is asked about first: a `directory -> submodule`
-                // change carries both shapes at once, and dropping it as a
-                // directory would lose the only event that path ever gets.
-                let is_directory = !is_submodule_change(&change)
-                    && std::iter::once(new)
-                        .chain(old)
-                        .any(|(mode, _)| mode.is_tree());
-                if !is_directory {
-                    each(change);
-                }
-                Ok(std::ops::ControlFlow::Continue(()))
-            },
-        )
-        .map_err(anyhow::Error::from)
-        .context("tree-diff failed")?;
-    Ok(())
-}
-
-/// Every path that differs between two commits of `repo_path`, for a reader that
-/// has to know them all: a [`PrDiff`] lists only so many.
+/// What differs between two commits of `repo_path`.
 pub async fn changed_paths(
     repo_path: &std::path::Path,
     base_sha: &str,
     head_sha: &str,
-) -> Result<Vec<String>> {
+) -> Result<ChangedPaths> {
     let repo_path = repo_path.to_path_buf();
     let revs = [base_sha.to_string(), head_sha.to_string()];
     crate::blocking::run_blocking_git("listing the changed files", move || {
@@ -2676,10 +2683,10 @@ pub async fn changed_paths(
                 .map_err(|_| anyhow::anyhow!("{rev} is not a tree-ish"))
         };
         let mut paths = Vec::new();
-        for_each_changed_file(&tree_of(&revs[0])?, &tree_of(&revs[1])?, |change| {
+        let complete = for_each_changed_file(&tree_of(&revs[0])?, &tree_of(&revs[1])?, |change| {
             paths.push(change.location().to_string());
         })?;
-        Ok(paths)
+        Ok(ChangedPaths { paths, complete })
     })
     .await
 }
@@ -2705,7 +2712,7 @@ fn gix_tree_numstat(
     // path keeps two changes of one path apart.
     let mut changes: BTreeMap<(Vec<u8>, i64), ChangeDetached> = BTreeMap::new();
     let mut files_changed = 0i64;
-    for_each_changed_file(old_tree, new_tree, |change| {
+    let is_whole = for_each_changed_file(old_tree, new_tree, |change| {
         files_changed += 1;
         let location: &[u8] = change.location();
         if changes.len() >= limits.files
@@ -2727,8 +2734,13 @@ fn gix_tree_numstat(
     // Half of the answer may be paths, so that some of it is left for patches.
     let mut listed_json = limits.json_bytes / 2;
     let mut readable_bytes = limits.read_bytes;
-    let mut is_full = false;
-    let mut resource_cache = plombir_git_diff_resource_cache(repo)?;
+    // Trees with too many differences are not worth reading files for: these are
+    // only some of the changes, and not the first ones either.
+    let mut is_full = !is_whole;
+    let paths: Vec<&[u8]> = changes.keys().map(|(path, _)| path.as_slice()).collect();
+    let attributes = AttributeFiles::of_paths(repo, attributes_tree(repo)?, &paths)?;
+    let attributes_ignored = attributes.is_none();
+    let mut resource_cache = plombir_git_diff_resource_cache(repo, attributes.unwrap_or_default())?;
 
     for change in changes.values() {
         let change = change.attach(repo, repo);
@@ -2832,6 +2844,8 @@ fn gix_tree_numstat(
             total_additions,
             total_deletions,
             files_changed,
+            at_least: !is_whole,
+            attributes_ignored,
         },
     ))
 }
@@ -2952,6 +2966,45 @@ mod diff_tests {
         std::fs::remove_file(work.join(".git/objects").join(&oid[..2]).join(&oid[2..])).unwrap();
     }
 
+    /// card_519ef64ed404: for the attributes of the changed files the whole tree of
+    /// `HEAD` was laid out in memory, and a few objects are any number of paths.
+    #[test]
+    fn only_the_directories_of_the_changed_files_are_read_for_attributes() {
+        let (_dir, work) = repo_that_adds(&[
+            ("src/.gitattributes", "*.dat -diff\n"),
+            ("src/deep/data.dat", "one\ntwo\n"),
+        ]);
+        std::fs::remove_file(work.join(".git/index")).unwrap();
+        // Both sides have the same `assets`, so nobody has to look into it.
+        forget_blob(&work, "assets");
+
+        let (files, _) = numstat(&work).expect("the diff of two other files");
+        let counted: Vec<_> = files
+            .iter()
+            .map(|file| (file.path.as_str(), file.additions))
+            .collect();
+        assert_eq!(
+            counted,
+            [("src/.gitattributes", 1), ("src/deep/data.dat", 0)],
+            "a file marked `-diff` has no lines to count"
+        );
+    }
+
+    /// Past the limit the diff is shown all the same, and says what it lacks.
+    #[test]
+    fn a_diff_without_its_attributes_says_so() {
+        let attributes = format!("*.dat -diff\n#{}\n", "x".repeat(5 << 20));
+        for (attributes, is_ignored) in [("*.dat -diff\n", false), (attributes.as_str(), true)] {
+            let (_dir, work) =
+                repo_that_adds(&[(".gitattributes", attributes), ("data.dat", "one\ntwo\n")]);
+            let (files, stats) = numstat(&work).expect("the diff");
+            assert_eq!(files[1].path, "data.dat");
+            assert_eq!(files[1].additions, if is_ignored { 2 } else { 0 });
+            let stats = serde_json::to_value(&stats).unwrap();
+            assert_eq!(stats["attributes_ignored"], is_ignored, "{stats}");
+        }
+    }
+
     /// Listed are the first files in the order git prints them, `a-b` before
     /// `a/x`; the others are counted, and nothing of theirs is read.
     #[test]
@@ -2989,8 +3042,9 @@ mod diff_tests {
         let mut paths = changed_paths(&work, "refs/heads/main", "refs/heads/feature")
             .await
             .unwrap();
-        paths.sort_unstable();
-        assert_eq!(paths, ["a/x.txt", "b.txt"]);
+        paths.paths.sort_unstable();
+        assert_eq!(paths.paths, ["a/x.txt", "b.txt"]);
+        assert!(paths.complete);
     }
 
     #[test]
@@ -5253,6 +5307,35 @@ async fn head_mover_keeps_merge_consent(
     }
 }
 
+/// Call off the auto-merge of `pr` when whoever enabled it is disabled or gone,
+/// or is a bot whose owner is; `None` when they stand.
+async fn call_off_without_account(
+    db: &DatabaseConnection,
+    pr: &PullRequest,
+) -> Result<Option<AutoMergeOutcome>> {
+    let Some(actor_id) = pr.auto_merge_enabled_by_id else {
+        return Ok(None);
+    };
+    let actor = rg_db::ops::user_ops::finalize_standing_credential_owner(db, actor_id).await?;
+    if actor.is_some_and(|actor| actor.is_usable()) {
+        return Ok(None);
+    }
+    pull_request_ops::call_off_auto_merge(db, pr).await?;
+    tracing::info!(
+        pr_id = pr.id,
+        actor_id,
+        "auto-merge called off: whoever enabled it has no active account"
+    );
+    Ok(Some(AutoMergeOutcome {
+        status: "disabled".into(),
+        reason: Some(NEEDS_ACTIVE_ACCOUNT.into()),
+        merge: None,
+    }))
+}
+
+/// Why nothing is merged for somebody who is disabled or gone.
+const NEEDS_ACTIVE_ACCOUNT: &str = "pull request merge requires an active account";
+
 /// How often an auto-merge goes for a base branch that others keep moving.
 const AUTO_MERGE_ATTEMPTS: u32 = 5;
 
@@ -5284,6 +5367,11 @@ pub async fn try_auto_merge(
             reason: Some("pull request is not open and ready for review".into()),
             merge: None,
         });
+    }
+    // Before anything is waited for: no approval and no check brings the account
+    // back, and every one of them would come here to be refused again.
+    if let Some(called_off) = call_off_without_account(db, &pr).await? {
+        return Ok(called_off);
     }
     if let Err(error) = crate::branch_protection::service::check_merge_allowed(
         db,
@@ -5382,6 +5470,17 @@ pub async fn try_auto_merge(
             Ok(merge) => break merge,
             Err(error) => error,
         };
+        // Disabled since it was asked above, perhaps: then there is nothing to
+        // put back. If that cannot be found out the next attempt asks again.
+        match call_off_without_account(db, &pr).await {
+            Ok(Some(called_off)) => return Ok(called_off),
+            Ok(None) => {}
+            Err(unread) => tracing::warn!(
+                pr_id = pr.id,
+                error = %format!("{unread:#}"),
+                "could not find out whether an auto-merge still has an account behind it"
+            ),
+        }
         if let Err(restore_error) = pull_request_ops::restore_auto_merge(db, &pr).await {
             tracing::error!(pr_id = pr.id, %restore_error, "failed to restore auto-merge after merge error");
         }
@@ -5558,6 +5657,29 @@ fn base_ref_update(base_branch: &str, before: &str, after: &str) -> Option<RefUp
     })
 }
 
+/// Refuse a merge `actor_id` asked for and may not make, now.
+///
+/// Nobody may be at the other end any more: a merge that was queued, or waited
+/// for its checks, runs long after it was asked for. A bot stands while its
+/// owner does, which the read of the account asks too.
+pub(super) async fn refuse_who_may_not_merge(
+    db: &DatabaseConnection,
+    owner: &str,
+    repo_name: &str,
+    actor_id: i64,
+) -> Result<()> {
+    let actor = rg_db::ops::user_ops::finalize_standing_credential_owner(db, actor_id).await?;
+    if actor.is_none_or(|actor| !actor.is_usable()) {
+        return Err(crate::error::forbidden(NEEDS_ACTIVE_ACCOUNT));
+    }
+    if !crate::repo::service::can_write(db, owner, repo_name, Some(actor_id)).await? {
+        return Err(crate::error::forbidden(
+            "write access denied for pull request merge",
+        ));
+    }
+    Ok(())
+}
+
 /// Merge a pull request using the specified strategy.
 /// Supports cross-repository (fork) PRs by fetching the head branch first.
 /// `actor_id` is revalidated here for account standing and current repository
@@ -5597,17 +5719,7 @@ pub async fn merge_pr(
     let db = pools.read();
     let pr = get_pr(db, owner, repo_name, number).await?;
 
-    let actor = rg_db::ops::user_ops::find_by_id(db, actor_id).await?;
-    if actor.is_none_or(|actor| !actor.is_usable()) {
-        return Err(crate::error::forbidden(
-            "pull request merge requires an active account",
-        ));
-    }
-    if !crate::repo::service::can_write(db, owner, repo_name, Some(actor_id)).await? {
-        return Err(crate::error::forbidden(
-            "write access denied for pull request merge",
-        ));
-    }
+    refuse_who_may_not_merge(db, owner, repo_name, actor_id).await?;
 
     // Held from before the claim until the row is settled, by the thread that
     // moves the branch too: a merge is somebody else's to look after only when
@@ -5704,13 +5816,16 @@ async fn merge_under_lock(
     super::held_commits::forget_merge_attempts(&repo_path, pr.id)
         .await
         .context("forget what an earlier attempt to merge left")?;
+    // A merge finds much of what it writes in the repository already, a tree
+    // that nothing reached until now among it.
+    let objects = crate::repo::objects::keep(repo_root, pr.repo_id).await?;
     if !pull_request_ops::claim_merge(db, pr.id, strategy.as_str()).await? {
         return Err(crate::error::conflict(
             "the pull request changed while its merge began; retry the merge",
         ));
     }
 
-    let attempt = merge_claimed_pr(
+    let merge = merge_claimed_pr(
         pools,
         repo_root,
         owner,
@@ -5721,8 +5836,9 @@ async fn merge_under_lock(
         pinned_head.as_deref(),
         delivery_tracker,
         storage_limits,
-    )
-    .await;
+    );
+    let attempt = objects.scope(merge).await;
+    drop(objects);
     let result = match attempt {
         Ok(merged) => merged,
         // An error does not say that the base branch did not move: a push may
@@ -6307,17 +6423,15 @@ async fn refuse_locked_paths(
     head_sha: &str,
     foreign_locks: &[rg_git::protocol::receive_pack::ForeignLock],
 ) -> Result<()> {
-    match rg_git::protocol::receive_pack::first_foreign_lock_changed(
+    let checked = rg_git::protocol::receive_pack::first_foreign_lock_changed(
         repo_path,
         head_sha,
         foreign_locks,
     )
-    .await
-    .context("failed to check the pull request against LFS locks")?
-    {
-        Some(lock) => Err(crate::error::conflict(lock.refusal())),
-        None => Ok(()),
-    }
+    .await;
+    crate::lfs::locks::refuse_changed_lock(checked, || {
+        "failed to check the pull request against LFS locks".to_string()
+    })
 }
 
 /// [`merge_head_rev`], with the commits the merge is shown from on refs that
@@ -6424,7 +6538,7 @@ struct MergeIdentity {
 
 /// One name/email pair as git writes it into a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct GitPerson {
+pub(super) struct GitPerson {
     name: String,
     email: String,
 }
@@ -6449,7 +6563,7 @@ impl GitPerson {
     }
 
     /// Stamped at `time`, the raw `<seconds> <offset>` form gix borrows.
-    fn signature<'a>(&'a self, time: &'a str) -> gix::actor::SignatureRef<'a> {
+    pub(super) fn signature<'a>(&'a self, time: &'a str) -> gix::actor::SignatureRef<'a> {
         gix::actor::SignatureRef {
             name: self.name.as_str().into(),
             email: self.email.as_str().into(),
@@ -6966,23 +7080,23 @@ fn git_rebase_merge(
         committer,
     )? {
         RebaseReplay::Replayed { upstream_sha } => upstream_sha,
-        // A rebase git stopped on is the same *state* outcome the merge and
+        // A rebase that stopped is the same *state* outcome the merge and
         // squash strategies already report as a `409`: the request was
         // correct, the server understood it, and the author has something to
         // do about it. Only the strategy differed, so the status must not.
-        // The stderr stays in the log — a `Conflict` renders verbatim to the
-        // client and must not carry a git command line (H-05).
-        RebaseReplay::Conflicted { git_output } => {
+        // What it stopped on stays in the log.
+        RebaseReplay::Conflicted { details } => {
             tracing::warn!(
                 base_branch,
                 head_ref,
-                stderr = %git_output,
+                %details,
                 "rebase merge stopped on a conflict"
             );
             return Err(crate::error::conflict(
                 "rebase conflict: the pull request no longer applies onto the base branch",
             ));
         }
+        RebaseReplay::TooLarge => return Err(crate::error::conflict(MERGE_TOO_LARGE)),
     };
 
     let rebased = bring_replay_home(&git, &canonical_repo, worktree.path())?;
@@ -7079,10 +7193,11 @@ pub(super) enum MergeGroupRebase {
     /// The replay finished: this is the tree it left behind, and the group
     /// commit the queue puts under CI carries it.
     Tree(String),
-    /// The replay stopped on something a human has to resolve. The text is
-    /// git's own account of it, for the operator log only — it names
-    /// server-side paths and must not reach a pull request (H-05).
+    /// The replay stopped on something a human has to resolve. The text says
+    /// where, for the operator log only.
     Conflict(String),
+    /// See [`MERGE_TOO_LARGE`].
+    TooLarge,
 }
 
 /// Replay `head_sha` onto `base_sha` the way the `rebase` strategy will, and
@@ -7118,7 +7233,8 @@ pub(super) fn rebase_group_tree(
         head_sha,
         &GitPerson::server(),
     )? {
-        RebaseReplay::Conflicted { git_output } => Ok(MergeGroupRebase::Conflict(git_output)),
+        RebaseReplay::Conflicted { details } => Ok(MergeGroupRebase::Conflict(details)),
+        RebaseReplay::TooLarge => Ok(MergeGroupRebase::TooLarge),
         RebaseReplay::Replayed { .. } => {
             // The caller builds the group commit inside the served repository,
             // so the objects have to be there. They are unreferenced until that
@@ -7135,20 +7251,22 @@ pub(super) fn rebase_group_tree(
 
 /// How a replay ended.
 enum RebaseReplay {
-    /// git replayed every commit. The worktree's detached `HEAD` is the result,
-    /// and `upstream_sha` is where the replay was built from.
+    /// Every commit was replayed. The clone's detached `HEAD` is the result, and
+    /// `upstream_sha` is where the replay was built from.
     Replayed { upstream_sha: String },
-    /// git stopped on something only a human can resolve; the string is its own
-    /// stderr, for an operator log.
-    Conflicted { git_output: String },
+    /// It stopped on something only a human can resolve; the string says where,
+    /// for an operator log.
+    Conflicted { details: String },
+    /// It was not made, or not to its end: see [`MERGE_TOO_LARGE`].
+    TooLarge,
 }
 
 /// Clone the served repository into `worktree` and replay `head_sha` onto
 /// `upstream` there.
 ///
-/// `git rebase` cannot run directly inside a bare repository. Cloning into a
-/// unique temporary worktree also keeps an interrupted/conflicting rebase from
-/// leaving mutable index state in the served repository.
+/// The clone keeps what an interrupted or conflicting replay wrote out of the
+/// served repository. Nothing is checked out in it: [`replay_commits`] merges
+/// trees, however many files they are.
 ///
 /// The clone borrows the objects of the served repository. Copied, they are read
 /// file by file from a directory others write to, and git gives up on the first
@@ -7160,14 +7278,12 @@ enum RebaseReplay {
 /// object id, which no ref in this repository names.
 ///
 /// Every step runs through [`rg_git::invocation::local`], the subprocess twin of the isolated
-/// open the `gix` strategies use: what a replay produces has to be a property of Plombir Git and
+/// open the replay itself uses: what it produces has to be a property of Plombir Git and
 /// not of `/etc/gitconfig`, of the `~/.gitconfig` of the account the server runs under, or of
-/// the server process's own `GIT_*` (card_dfee2b7016b9). The identity below already said *who*
-/// signed the replay; the policy says what the replay is.
+/// the server process's own `GIT_*` (card_dfee2b7016b9).
 ///
-/// `committer` is whoever merged ([`MergeIdentity`]). git keeps each replayed
-/// commit's own author whatever the environment says, so the `GIT_AUTHOR_*`
-/// pair only satisfies git's identity check; the committer is what lands.
+/// `committer` is whoever merged ([`MergeIdentity`]); each replayed commit keeps
+/// its own author.
 fn replay_rebase(
     git: &rg_git::invocation::LocalGitInvocation<'_>,
     canonical_repo: &std::path::Path,
@@ -7191,41 +7307,18 @@ fn replay_rebase(
     .ensure_success()
     .context("failed to create temporary rebase worktree")?;
 
-    git.run(&["checkout", "--detach", head_sha], Some(worktree))?
-        .ensure_success()
-        .context("failed to check out rebase head")?;
-
     let upstream_sha =
         resolve_commit(git, worktree, upstream).context("failed to resolve the rebase upstream")?;
-
-    let rebase = git.run_with_env(
-        &["rebase", upstream],
-        Some(worktree),
-        &[
-            ("GIT_AUTHOR_NAME", committer.name.as_str()),
-            ("GIT_AUTHOR_EMAIL", committer.email.as_str()),
-            ("GIT_COMMITTER_NAME", committer.name.as_str()),
-            ("GIT_COMMITTER_EMAIL", committer.email.as_str()),
-        ],
-    )?;
-    if rebase.success() {
-        return Ok(RebaseReplay::Replayed { upstream_sha });
-    }
-    if rebase_stopped_on_conflict(git, worktree) {
-        // The merge backend puts its conflict listing on stdout and its "could
-        // not apply" line on stderr, so both are carried: an operator reading
-        // the log gets what git said, whichever stream it chose.
-        return Ok(RebaseReplay::Conflicted {
-            git_output: format!(
-                "{}\n{}",
-                rebase.stdout_str().trim(),
-                rebase.stderr_str().trim()
-            )
-            .trim()
-            .to_string(),
-        });
-    }
-    bail!("rebase merge failed: {}", rebase.stderr_str());
+    let id = |sha: &str| gix::ObjectId::from_hex(sha.as_bytes()).context("not a commit id");
+    let head = match replay_commits(git, worktree, id(&upstream_sha)?, id(head_sha)?, committer)? {
+        Replayed::At(head) => head.to_string(),
+        Replayed::Conflicted(details) => return Ok(RebaseReplay::Conflicted { details }),
+        Replayed::TooLarge => return Ok(RebaseReplay::TooLarge),
+    };
+    git.run(&["update-ref", "--no-deref", "HEAD", &head], Some(worktree))?
+        .ensure_success()
+        .context("failed to detach the clone at the replayed head")?;
+    Ok(RebaseReplay::Replayed { upstream_sha })
 }
 
 /// The commit `rev` names inside `repo`, as a full object id.
@@ -7281,31 +7374,6 @@ impl Drop for RebaseWorktree {
             }
         }
     }
-}
-
-/// Did `git rebase` stop because a human has to resolve something?
-///
-/// Asked of git's own state rather than of its message: a rebase that started
-/// and could not finish leaves its state directory in place and unmerged stages
-/// in the index, while a rebase that never started (an unreachable upstream, a
-/// broken object store) leaves neither. Matching on stderr would make the status
-/// a property of git's wording — the antipattern this whole error family exists
-/// to remove — and the two backends word it differently.
-///
-/// A failure to ask counts as "not a conflict": an unclassified rebase failure
-/// stays a `500`, which is the honest answer when we could not find out.
-fn rebase_stopped_on_conflict(
-    git: &rg_git::invocation::LocalGitInvocation<'_>,
-    worktree: &std::path::Path,
-) -> bool {
-    let git_dir = worktree.join(".git");
-    if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
-        return true;
-    }
-
-    git.run(&["ls-files", "--unmerged"], Some(worktree))
-        .map(|output| output.success() && !output.stdout_str().trim().is_empty())
-        .unwrap_or(false)
 }
 
 /// The commit `origin` currently has for `branch`, or `None` if it has no such
@@ -7376,7 +7444,7 @@ const MERGE_SIGNATURE_EMAIL: &str = "noreply@plombir-git.local";
 /// than borrowed from a config file. UTC, because the server's local zone is an
 /// operator's deployment choice and must not end up inside the object a merge
 /// produces. Kept separate so the caller owns the string the signature borrows.
-fn merge_signature_time() -> String {
+pub(super) fn merge_signature_time() -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
@@ -7840,7 +7908,10 @@ fn plombir_git_merge_options() -> gix::merge::commit::Options {
 /// must instead depend only on committed attributes and the explicit options
 /// below. Named attributes still select gix's built-in `text`, `binary` and
 /// `union` drivers; no command from `.git/config` is admitted.
-fn plombir_git_merge_resource_cache(repo: &gix::Repository) -> Result<gix::merge::blob::Platform> {
+fn plombir_git_merge_resource_cache(
+    repo: &gix::Repository,
+    attributes: AttributeFiles,
+) -> Result<gix::merge::blob::Platform> {
     let worktree_filter = gix::filter::plumbing::Pipeline::new(
         Default::default(),
         repo.object_hash(),
@@ -7857,7 +7928,7 @@ fn plombir_git_merge_resource_cache(repo: &gix::Repository) -> Result<gix::merge
     Ok(gix::merge::blob::Platform::new(
         filter,
         gix::merge::blob::pipeline::Mode::ToGit,
-        plombir_git_committed_attribute_stack(repo)?,
+        plombir_git_committed_attribute_stack(repo, attributes)?,
         Vec::new(),
         Default::default(),
     ))
@@ -7869,11 +7940,12 @@ fn plombir_git_merge_commits<'repo>(
     our_commit: gix::Id<'repo>,
     their_commit: gix::Id<'repo>,
     labels: gix::merge::blob::builtin_driver::text::Labels<'_>,
+    attributes: AttributeFiles,
 ) -> Result<gix::merge::plumbing::commit::Outcome<'repo>> {
     use gix::prelude::ObjectIdExt as _;
 
-    let mut diff_cache = plombir_git_diff_resource_cache(repo)?;
-    let mut blob_merge = plombir_git_merge_resource_cache(repo)?;
+    let mut diff_cache = plombir_git_diff_resource_cache(repo, attributes.clone())?;
+    let mut blob_merge = plombir_git_merge_resource_cache(repo, attributes)?;
     let commit_graph = repo.commit_graph_if_enabled()?;
     let mut graph = repo.revision_graph(commit_graph.as_ref());
 
@@ -7889,6 +7961,70 @@ fn plombir_git_merge_commits<'repo>(
         plombir_git_merge_options().into(),
     )?)
 }
+
+/// What [`plombir_git_merge_trees`] made.
+pub(super) enum TreeMerge {
+    /// The merged tree, written.
+    Clean(gix::ObjectId),
+    /// Nothing to be written: so many conflicts need a person.
+    Conflicted(usize),
+}
+
+/// Merge two trees by what each changes in `base`, the way
+/// [`plombir_git_merge_commits`] merges two commits.
+pub(super) fn plombir_git_merge_trees(
+    repo: &gix::Repository,
+    base: gix::ObjectId,
+    ours: gix::ObjectId,
+    theirs: gix::ObjectId,
+    attributes: AttributeFiles,
+) -> Result<TreeMerge> {
+    let options: gix::merge::plumbing::commit::Options = plombir_git_merge_options().into();
+    let mut diff_cache = plombir_git_diff_resource_cache(repo, attributes.clone())?;
+    let mut blob_merge = plombir_git_merge_resource_cache(repo, attributes)?;
+    let outcome = gix::merge::plumbing::tree(
+        &base,
+        &ours,
+        &theirs,
+        // Only a conflict would show them, and none is written.
+        Default::default(),
+        repo,
+        |blob| gix::objs::Write::write_buf(repo, gix::objs::Kind::Blob, blob),
+        &mut Default::default(),
+        &mut diff_cache,
+        &mut blob_merge,
+        options.tree_merge,
+    )
+    .map_err(|e| anyhow::anyhow!("merge failed: {}", e))?;
+    write_merged_tree(repo, outcome)
+}
+
+/// Write the tree of a merge that left nothing to a person.
+///
+/// What git would leave to one is asked for by name: gix lists the conflicts it
+/// has resolved, too (see [`gix_merge_commits_to_tree`]).
+fn write_merged_tree(
+    repo: &gix::Repository,
+    mut outcome: gix::merge::plumbing::tree::Outcome<'_>,
+) -> Result<TreeMerge> {
+    let unresolved = gix::merge::tree::TreatAsUnresolved::git();
+    let conflicts = outcome.conflicts.iter();
+    let count = conflicts.filter(|it| it.is_unresolved(unresolved)).count();
+    if count > 0 {
+        return Ok(TreeMerge::Conflicted(count));
+    }
+    let tree = outcome
+        .tree
+        .write(|tree| repo.write_object(tree).map(|id| id.detach()))
+        .map_err(|e| anyhow::anyhow!("failed to write merged tree: {}", e))?;
+    Ok(TreeMerge::Clean(tree))
+}
+
+/// Why a merge past [`rg_git::merge_walk::attributes_within_limits`] was not made.
+pub(super) const MERGE_TOO_LARGE: &str =
+    "the merge could not be checked: the pull request and its base branch change too many files \
+     for the server to merge them, or the attributes of these files are too large; merge them in \
+     a clone and push the result";
 
 /// Core merge logic: merge two commits and write the merged tree.
 ///
@@ -7909,43 +8045,35 @@ fn gix_merge_commits_to_tree<'repo>(
     their_commit: gix::Id<'repo>,
     their_label: &str,
 ) -> Result<gix::Id<'repo>> {
-    use gix::merge::blob::builtin_driver::text::Labels;
-    use gix::merge::tree::TreatAsUnresolved;
     use gix::prelude::ObjectIdExt as _;
 
-    let labels = Labels {
+    let Some(attributes) = rg_git::merge_walk::attributes_within_limits(
+        repo,
+        our_commit.detach(),
+        their_commit.detach(),
+    )?
+    else {
+        return Err(crate::error::conflict(MERGE_TOO_LARGE));
+    };
+
+    let labels = gix::merge::blob::builtin_driver::text::Labels {
         current: Some("HEAD".into()),
         other: Some(their_label.into()),
         ancestor: None, // auto-determined from merge-base
     };
 
-    let mut outcome = plombir_git_merge_commits(repo, our_commit, their_commit, labels)
+    let outcome = plombir_git_merge_commits(repo, our_commit, their_commit, labels, attributes)
         .map_err(|e| anyhow::anyhow!("merge failed: {}", e))?;
-
-    // Check for conflicts git would leave to a human — see the note above for
-    // why the auto-resolved ones in the same list do not count.
-    let unresolved = TreatAsUnresolved::git();
-    if outcome.tree_merge.has_unresolved_conflicts(unresolved) {
-        let count = outcome
-            .tree_merge
-            .conflicts
-            .iter()
-            .filter(|conflict| conflict.is_unresolved(unresolved))
-            .count();
-        tracing::warn!("merge has {} unresolved conflict(s)", count);
-        return Err(crate::error::conflict(format!(
-            "merge conflict detected: {} files with conflicts",
-            count
-        )));
+    match write_merged_tree(repo, outcome.tree_merge)? {
+        TreeMerge::Clean(tree) => Ok(tree.attach(repo)),
+        TreeMerge::Conflicted(count) => {
+            tracing::warn!("merge has {} unresolved conflict(s)", count);
+            Err(crate::error::conflict(format!(
+                "merge conflict detected: {} files with conflicts",
+                count
+            )))
+        }
     }
-
-    // Write the merged tree to the object database
-    let tree_id = outcome
-        .tree_merge
-        .tree
-        .write(|tree| repo.write_object(tree).map(|id| id.detach()))
-        .map_err(|e| anyhow::anyhow!("failed to write merged tree: {}", e))?;
-    Ok(tree_id.attach(repo))
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────
@@ -8684,10 +8812,11 @@ mod merge_configuration_ownership_tests {
 /// machine an instance is deployed on.
 ///
 /// The module above answers that question for the `gix` strategies. This is the
-/// subprocess half: `git rebase` runs as a child process, and a child process
-/// reads `/etc/gitconfig`, the `~/.gitconfig` of the account the server runs
-/// under, and the server's own `GIT_*`. The identity that signs the replay was
-/// already Plombir Git's; what the replay *is* was the host's.
+/// subprocess half: the replay was a `git rebase`, and git still clones, compares
+/// the commits and pushes. A child process reads `/etc/gitconfig`, the
+/// `~/.gitconfig` of the account the server runs under, and the server's own
+/// `GIT_*`. The identity that signs the replay was already Plombir Git's; what the
+/// replay *is* was the host's.
 ///
 /// The two knobs the card proposed — `merge.conflictStyle = diff3` and
 /// `core.autocrlf = true` — were measured on git 2.43.0 and change nothing
@@ -9253,6 +9382,142 @@ mod merge_conflict_gate_tests {
     const BOTH: [(&str, MergeHolding); 2] =
         [("merge", merge_no_ff_holding), ("squash", squash_holding)];
 
+    #[allow(dead_code)]
+    mod repeated_tree {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/support/repeated_tree.rs"
+        ));
+    }
+
+    /// card_827c94afd43c: a hundred thousand paths are a few objects, and a merge
+    /// of two sides that both change them holds every one. It is refused as what
+    /// the person can do something about, and the base branch stays.
+    #[test]
+    fn a_merge_of_too_many_paths_is_refused_before_it_begins() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let worktree = init_fixture(dir.path());
+        git(&worktree, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let repo = rg_git::repository::open(&worktree).expect("open the fixture");
+        let base = repo.head_id().expect("a head").detach();
+        for (branch, text) in [("main", "ours"), ("feature", "theirs")] {
+            let blob = repo.write_blob(text).expect("a blob").detach();
+            let tree = repeated_tree::large_tree(&repo, blob);
+            let commit = repeated_tree::commit_with(&repo, base, tree, false);
+            let branch = format!("refs/heads/{branch}");
+            git(&worktree, &["update-ref", &branch, &commit]);
+        }
+        let before = main_of(&worktree);
+        for (strategy, merge) in BOTH {
+            let error = merge(&worktree, "main", "feature", "many", &|_, _| Ok(()))
+                .expect_err("neither side is the merge of both");
+            let refusal = error
+                .downcast_ref::<crate::error::Conflict>()
+                .unwrap_or_else(|| panic!("{strategy}: {error:#}"));
+            assert!(
+                refusal.to_string().contains("too many files"),
+                "{strategy}: {refusal}"
+            );
+            assert_eq!(main_of(&worktree), before, "{strategy}");
+        }
+    }
+
+    /// Both branches append to `lists/deep/log`, with `attributes` for the files of
+    /// `lists`, and neither touches `other`.
+    fn appended_list_fixture(root: &Path, attributes: &str) -> PathBuf {
+        let worktree = init_fixture(root);
+        for directory in ["lists/deep", "other"] {
+            std::fs::create_dir_all(worktree.join(directory)).expect("a directory");
+        }
+        let log = worktree.join("lists/deep/log");
+        std::fs::write(worktree.join("lists/.gitattributes"), attributes).expect("attributes");
+        std::fs::write(worktree.join("other/file"), "other\n").expect("a file");
+        std::fs::write(&log, "start\n").expect("the list");
+        git(&worktree, &["add", "-A"]);
+        git(&worktree, &["commit", "-q", "-m", "base"]);
+        git(&worktree, &["branch", "feature"]);
+        for (branch, line) in [("feature", "theirs"), ("main", "ours")] {
+            git(&worktree, &["checkout", "-q", branch]);
+            std::fs::write(&log, format!("start\n{line}\n")).expect("the list");
+            git(&worktree, &["commit", "-q", "-am", line]);
+        }
+        worktree
+    }
+
+    /// card_519ef64ed404: for the attributes of the merged files the whole tree of
+    /// `HEAD` was laid out in memory, and a few objects are any number of paths.
+    #[test]
+    fn only_the_directories_of_the_merged_files_are_read_for_attributes() {
+        for (strategy, merge) in BOTH {
+            let dir = tempfile::tempdir().expect("fixture directory");
+            let worktree = appended_list_fixture(dir.path(), "log merge=union\n");
+            let repo = rg_git::repository::open(&worktree).expect("open the fixture");
+            let other = repo
+                .rev_parse_single("main:other")
+                .expect("the directory that stays")
+                .to_string();
+            let objects = worktree.join(".git/objects");
+            std::fs::remove_file(objects.join(&other[..2]).join(&other[2..])).expect("forget it");
+            std::fs::remove_file(worktree.join(".git/index")).expect("the index");
+
+            merge(&worktree, "main", "feature", "both lines", &|_, _| Ok(()))
+                .unwrap_or_else(|error| panic!("{strategy}: {error:#}"));
+            assert_eq!(
+                file_at(&worktree, "main", "lists/deep/log"),
+                "start\nours\ntheirs\n",
+                "{strategy}"
+            );
+        }
+    }
+
+    /// A `merge=` that was passed over makes a wrong merge, so there is none.
+    #[test]
+    fn a_merge_goes_by_the_attributes_of_the_branch_it_is_made_into() {
+        for (strategy, merge) in BOTH {
+            for on_target in [true, false] {
+                let dir = tempfile::tempdir().expect("fixture directory");
+                let union = "log merge=union\n";
+                let worktree =
+                    appended_list_fixture(dir.path(), if on_target { union } else { "" });
+                // The default branch says the opposite of the one merged into.
+                git(&worktree, &["checkout", "-q", "-b", "default"]);
+                let attributes = worktree.join("lists/.gitattributes");
+                std::fs::write(attributes, if on_target { "" } else { union }).expect("attributes");
+                git(&worktree, &["commit", "-q", "-am", "other attributes"]);
+
+                let merged = merge(&worktree, "main", "feature", "both lines", &|_, _| Ok(()));
+                assert_eq!(merged.is_ok(), on_target, "{strategy}: {merged:?}");
+                if on_target {
+                    assert_eq!(
+                        file_at(&worktree, "main", "lists/deep/log"),
+                        "start\nours\ntheirs\n",
+                        "{strategy}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_merge_without_its_attributes_is_refused() {
+        let attributes = format!("log merge=union\n#{}\n", "x".repeat(5 << 20));
+        for (strategy, merge) in BOTH {
+            let dir = tempfile::tempdir().expect("fixture directory");
+            let worktree = appended_list_fixture(dir.path(), &attributes);
+            let before = main_of(&worktree);
+            let error = merge(&worktree, "main", "feature", "both lines", &|_, _| Ok(()))
+                .expect_err("the attributes are too large to be read");
+            let refusal = error
+                .downcast_ref::<crate::error::Conflict>()
+                .unwrap_or_else(|| panic!("{strategy}: {error:#}"));
+            assert!(
+                refusal.to_string().contains("attributes"),
+                "{strategy}: {refusal}"
+            );
+            assert_eq!(main_of(&worktree), before, "{strategy}");
+        }
+    }
+
     fn main_of(worktree: &Path) -> String {
         rg_git::cli_gateway::global_gateway()
             .as_ref()
@@ -9626,6 +9891,270 @@ mod rebase_merge_status_tests {
         let base = git_stdout(&bare, &["rev-parse", "refs/heads/main"]);
         let (folder, file) = base.split_at(2);
         assert!(!replay.join(".git/objects").join(folder).join(file).exists());
+    }
+
+    #[allow(dead_code)]
+    mod repeated_tree {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/support/repeated_tree.rs"
+        ));
+    }
+
+    fn replay(bare: &Path, scratch: &Path) -> anyhow::Result<super::RebaseReplay> {
+        let gateway = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .expect("git gateway must initialize");
+        super::replay_rebase(
+            &rg_git::invocation::local(gateway),
+            &std::fs::canonicalize(bare).expect("served repository"),
+            scratch,
+            "origin/main",
+            &git_stdout(bare, &["rev-parse", "refs/heads/feature"]),
+            &super::GitPerson::server(),
+        )
+    }
+
+    /// card_4f3cc56605bf: a rebase wrote the whole tree of the head to the disk,
+    /// and a few objects are any number of files.
+    #[test]
+    fn a_replay_lays_no_file_out() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let worktree = content_merge_fixture(dir.path());
+        let bare = dir.path().join("served.git");
+        serve_bare(&worktree, &bare);
+        let scratch = dir.path().join("replay");
+
+        let replayed = replay(&bare, &scratch).expect("the replay");
+        assert!(matches!(replayed, super::RebaseReplay::Replayed { .. }));
+        let laid_out: Vec<_> = std::fs::read_dir(&scratch)
+            .expect("the clone")
+            .map(|entry| entry.expect("an entry").file_name())
+            .filter(|name| name != ".git")
+            .collect();
+        assert!(laid_out.is_empty(), "{laid_out:?}");
+        assert_eq!(
+            git_stdout(&scratch, &["show", "HEAD:file.txt"]),
+            "ONE\ntwo\nthree\nfour\nfive\nSIX"
+        );
+    }
+
+    /// The limit of a merge holds for each commit that is replayed: what one of
+    /// them does and a later one takes back is not to be seen at the ends.
+    #[test]
+    fn a_rebase_of_too_many_paths_is_refused_whichever_commit_has_them() {
+        for taken_back in [false, true] {
+            let dir = tempfile::tempdir().expect("fixture directory");
+            let worktree = content_merge_fixture(dir.path());
+            let bare = dir.path().join("served.git");
+            serve_bare(&worktree, &bare);
+            let repo = rg_git::repository::open(&bare).expect("open the fixture");
+            for (branch, text) in [("main", "ours"), ("feature", "theirs")] {
+                let branch = format!("refs/heads/{branch}");
+                let tip = git_stdout(&bare, &["rev-parse", &branch]);
+                let id = gix::ObjectId::from_hex(tip.as_bytes()).expect("a commit");
+                let blob = repo.write_blob(text).expect("a blob").detach();
+                let many = repeated_tree::large_tree(&repo, blob);
+                let mut tip_now = repeated_tree::commit_with(&repo, id, many, false);
+                if taken_back && text == "theirs" {
+                    let tree = format!("{tip}^{{tree}}");
+                    tip_now = git_stdout(
+                        &bare,
+                        &[
+                            "-c",
+                            "user.name=Fixture",
+                            "-c",
+                            "user.email=fixture@example.invalid",
+                            "commit-tree",
+                            "-p",
+                            &tip_now,
+                            "-m",
+                            "take them back",
+                            &tree,
+                        ],
+                    );
+                }
+                git(&bare, &["update-ref", &branch, &tip_now]);
+            }
+            let before = git_stdout(&bare, &["rev-parse", "refs/heads/main"]);
+
+            let error = super::git_rebase_merge(
+                &bare,
+                "main",
+                "refs/heads/feature",
+                &super::GitPerson::server(),
+                &|_, _| Ok(()),
+                &super::MergeMarks::of(&bare, 1),
+            )
+            .expect_err("both sides change a hundred thousand files");
+            let message = expect_conflict(&error, "a rebase of too many paths");
+            assert_eq!(message, super::MERGE_TOO_LARGE);
+            assert_no_internals(&message, &bare);
+            assert_eq!(git_stdout(&bare, &["rev-parse", "refs/heads/main"]), before);
+            let beside: Vec<_> = std::fs::read_dir(dir.path())
+                .expect("the directory of the repository")
+                .map(|entry| entry.expect("an entry").file_name())
+                .filter(|name| name != "served.git" && *name != *worktree.file_name().unwrap())
+                .collect();
+            assert!(beside.is_empty(), "left behind: {beside:?}");
+        }
+    }
+
+    /// What `git rebase` makes of a history, this replay makes of it: which
+    /// commits are left out, whose they are, what they say, and their files.
+    #[test]
+    fn a_replay_ends_as_git_rebase_does() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let worktree = content_merge_fixture(dir.path());
+        let commit = |files: &[(&str, &str)], message: &str| {
+            for (name, content) in files {
+                std::fs::write(worktree.join(name), content).expect("a file");
+            }
+            git(&worktree, &["add", "-A"]);
+            git(
+                &worktree,
+                &[
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "--cleanup=verbatim",
+                    "--author=Somebody Else <else@example.invalid>",
+                    "--date=2020-02-02T02:02:02+0200",
+                    "-m",
+                    message,
+                ],
+            );
+        };
+        let checkout = |branch: &str| git(&worktree, &["checkout", "-q", branch]);
+        let lines = |change: &str| format!("a\nb\nc\nd\n{change}\n");
+
+        // Where both start: a list that both sides append to, and a file each.
+        checkout("feature");
+        git(&worktree, &["reset", "-q", "--hard", "main~1"]);
+        let moved = lines("e");
+        let start = [
+            (".gitattributes", "list merge=union\n"),
+            ("list", "start\n"),
+            ("moved", moved.as_str()),
+            ("same", "old\n"),
+        ];
+        commit(&start, "start");
+        git(&worktree, &["branch", "-f", "side"]);
+        checkout("main");
+        git(&worktree, &["reset", "-q", "--hard", "feature"]);
+        commit(&[("picked", "picked\n")], "picked on main");
+        commit(&[("list", "start\nmain\n")], "list on main");
+        commit(
+            &[("same", "new\n"), ("more", "x\n")],
+            "same end, other patch",
+        );
+        commit(&[("moved", lines("E").as_str())], "edit what is moved");
+
+        checkout("side");
+        commit(&[("side", "side\n")], "on a side branch");
+        checkout("feature");
+        commit(&[("picked", "picked\n")], "the patch that main has");
+        commit(&[], "empty from the start");
+        commit(
+            &[("list", "start\nfeature\n")],
+            "  list on feature  \n\n# not a comment\n\n\ntrailer: yes\n\n",
+        );
+        git(&worktree, &["merge", "-q", "--no-edit", "side"]);
+        commit(&[("same", "new\n")], "nothing left of it");
+        std::fs::rename(worktree.join("moved"), worktree.join("renamed")).expect("rename");
+        commit(&[], "rename");
+
+        let bare = dir.path().join("served.git");
+        serve_bare(&worktree, &bare);
+        let scratch = dir.path().join("replay");
+        let replayed = replay(&bare, &scratch).expect("the replay");
+        assert!(matches!(replayed, super::RebaseReplay::Replayed { .. }));
+
+        git(&worktree, &["rebase", "-q", "main"]);
+        let of = |repo: &Path, range: &str| {
+            let format = "--format=%T%n%an <%ae> %ad%n%B%n--";
+            git_stdout(repo, &["log", "--reverse", format, range])
+        };
+        let by_git = of(&worktree, "main..feature");
+        assert_eq!(of(&scratch, "origin/main..HEAD"), by_git);
+        assert!(by_git.contains("empty from the start"), "{by_git}");
+        assert!(by_git.contains("on a side branch"), "{by_git}");
+        for left_out in ["the patch that main has", "nothing left of it", "Merge"] {
+            assert!(!by_git.contains(left_out), "{by_git}");
+        }
+        assert_eq!(
+            git_stdout(&scratch, &["log", "-1", "--format=%cn", "HEAD"]),
+            super::GitPerson::server().name
+        );
+
+        // On top of the base already, the commits stay what they are.
+        let feature = git_stdout(&worktree, &["rev-parse", "feature"]);
+        let source = worktree.to_string_lossy();
+        git(&bare, &["fetch", "-q", &source, "+feature:feature"]);
+        let scratch = dir.path().join("again");
+        replay(&bare, &scratch).expect("the replay");
+        assert_eq!(git_stdout(&scratch, &["rev-parse", "HEAD"]), feature);
+    }
+
+    /// A commit in the middle that does not apply ends the replay where it ends
+    /// `git rebase`, although a later one takes the change back and a merge of the
+    /// two branches would be clean.
+    #[test]
+    fn a_replay_stops_at_the_commit_that_git_rebase_stops_at() {
+        for deleted in [false, true] {
+            let dir = tempfile::tempdir().expect("fixture directory");
+            let worktree = content_merge_fixture(dir.path());
+            if deleted {
+                git(&worktree, &["rm", "-q", "file.txt"]);
+                git(&worktree, &["commit", "-q", "-m", "delete the file"]);
+            }
+            git(&worktree, &["checkout", "-q", "feature"]);
+            git(&worktree, &["reset", "-q", "--hard", "main~1"]);
+            if deleted {
+                git(&worktree, &["reset", "-q", "--hard", "main~2"]);
+            }
+            let before = std::fs::read_to_string(worktree.join("file.txt")).expect("the file");
+            let commit = |name: &str, content: &str| {
+                std::fs::write(worktree.join(name), content).expect("a file");
+                git(&worktree, &["add", "-A"]);
+                git(&worktree, &["commit", "-q", "-m", "one of three"]);
+                git_stdout(&worktree, &["rev-parse", "HEAD"])
+            };
+            commit("first.txt", "applies\n");
+            let stops = commit("file.txt", &before.replace("one", "1"));
+            commit("file.txt", &before);
+
+            let bare = dir.path().join("served.git");
+            serve_bare(&worktree, &bare);
+            let main = git_stdout(&bare, &["rev-parse", "refs/heads/main"]);
+            let replayed = replay(&bare, &dir.path().join("replay")).expect("the replay");
+            let super::RebaseReplay::Conflicted { details } = replayed else {
+                panic!("the commit in the middle was taken, deleted: {deleted}");
+            };
+            assert!(details.contains(&stops), "{details}");
+
+            let by_git = rg_git::cli_gateway::global_gateway()
+                .as_ref()
+                .expect("git gateway must initialize")
+                .run(&["rebase", "main"], Some(&worktree))
+                .expect("git must run");
+            assert!(!by_git.success(), "deleted: {deleted}");
+            assert_eq!(git_stdout(&worktree, &["rev-parse", "REBASE_HEAD"]), stops);
+
+            let error = super::git_rebase_merge(
+                &bare,
+                "main",
+                "refs/heads/feature",
+                &super::GitPerson::server(),
+                &|_, _| Ok(()),
+                &super::MergeMarks::of(&bare, 1),
+            )
+            .expect_err("a commit in the middle does not apply");
+            let message = expect_conflict(&error, "a conflict in the middle");
+            assert!(message.contains("rebase conflict"), "{message}");
+            assert_no_internals(&message, &bare);
+            assert_eq!(git_stdout(&bare, &["rev-parse", "refs/heads/main"]), main);
+        }
     }
 
     /// Whoever moves a ref holds its lock file for a moment. A merge that meets it

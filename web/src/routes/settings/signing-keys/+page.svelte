@@ -6,6 +6,7 @@
   import { isAuthReady, isLoggedIn } from '#lib/stores/auth.svelte';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const confirmer = createConfirmer();
   const listRequests = new LatestRequestFence<'signing-keys'>();
@@ -100,8 +101,8 @@
     <p>{t('signing_keys.description')}</p>
   </header>
 
-  {#if error}<div class="message error-box" role="alert">{error}</div>{/if}
-  {#if success}<div class="message success-box">{success}</div>{/if}
+  {#if error}<ErrorBanner message={error} />{/if}
+  {#if success}<div class="success-banner" role="status">{success}</div>{/if}
 
   <section class="section">
     <h2>{t('signing_keys.add_title')}</h2>
@@ -155,10 +156,8 @@
   .create-form { display: grid; gap: 8px; }
   label { margin-top: 8px; color: var(--text-secondary); font-size: 13px; font-weight: 600; }
   input, textarea, select { width: 100%; padding: 8px 10px; }
-  textarea { resize: vertical; font-family: var(--font-mono, monospace); }
-  .message, .empty-state { margin-bottom: 20px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius); }
-  .error-box { color: var(--red); background: color-mix(in srgb, var(--red) 10%, transparent); }
-  .success-box { color: var(--green); background: color-mix(in srgb, var(--green) 10%, transparent); }
+  textarea { resize: vertical; font-family: var(--font-mono); }
+  .empty-state { margin-bottom: 20px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius); }
   .key-list { display: grid; gap: 12px; }
   .key-card { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius); }
   .key-main { min-width: 0; }

@@ -442,3 +442,92 @@ async fn a_clone_that_cannot_be_removed_is_not_reported_as_a_deletion() {
          no longer exercising the path it names"
     );
 }
+
+/// W14L-R2: a server that is killed leaves the git of its pass at work, and the
+/// next one gives the lease away at once. The lock of the clone is what is left
+/// to say so, and the mirror, the repository, its account and its organization
+/// all stay until it is free.
+#[tokio::test]
+async fn nothing_takes_a_clone_from_under_a_git_that_outlived_its_server() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let (base, db, state) = spawn_test_app_with_state().await;
+    let (admin, _) = register_full(&base, "left-admin", "left-admin@example.com").await;
+    let (token, account) = register_full(&base, "left-git", "left-git@example.com").await;
+    let create = |path: &str, body: serde_json::Value| {
+        let request = reqwest::Client::new()
+            .post(format!("{base}/api/v1/{path}"))
+            .bearer_auth(&admin)
+            .json(&body);
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 201, "{body}");
+            let created: serde_json::Value = response.json().await.unwrap();
+            created["id"].as_i64().unwrap()
+        }
+    };
+    create("orgs", serde_json::json!({ "name": "left-org" })).await;
+    let cases = [
+        (
+            create_repo(&base, &admin, "one").await,
+            "left-admin/one",
+            "repos/left-admin/one/mirror".to_string(),
+            &admin,
+        ),
+        (
+            create_repo(&base, &admin, "two").await,
+            "left-admin/two",
+            "repos/left-admin/two".to_string(),
+            &admin,
+        ),
+        (
+            create_repo(&base, &token, "three").await,
+            "left-git/three",
+            format!("admin/users/{account}"),
+            &token,
+        ),
+        (
+            create(
+                "repos",
+                serde_json::json!({ "name": "four", "org": "left-org" }),
+            )
+            .await,
+            "left-org/four",
+            "orgs/left-org".to_string(),
+            &admin,
+        ),
+    ];
+    for (repo_id, address, target, owner_token) in cases {
+        let (owner, name) = address.split_once('/').unwrap();
+        let root = &state.repo_root;
+        let clone = seed_mirror(&base, owner_token, root, owner, name, repo_id, REMOTE).await;
+        let delete = || async {
+            let response = reqwest::Client::new()
+                .delete(format!("{base}/api/v1/{target}"))
+                .bearer_auth(&admin)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (status, response.text().await.unwrap())
+        };
+
+        let git = take(root, Subject::MirrorClone(repo_id)).await.unwrap();
+        let (status, body) = delete().await;
+        assert_eq!(status, 409, "{target}: {body}");
+        assert!(body.contains("syncing right now"), "{target}: {body}");
+        assert!(clone.join("objects/pack-payload").exists(), "{target}");
+        assert!(root.join(format!("{address}.git/HEAD")).exists());
+        let mirror = rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id).await;
+        assert!(mirror.unwrap().is_some(), "{target}: the row is gone");
+        let journal = rg_core::deletion_recovery::journal_at(root);
+        let entries = rg_core::deletion_recovery::journalled_deletion_ids(&journal).await;
+        assert!(entries.unwrap().is_empty(), "{target}");
+
+        drop(git);
+        let (status, body) = delete().await;
+        assert!((200..300).contains(&status), "{target}: {status} {body}");
+        assert!(!clone.exists(), "{target}: the clone was left");
+        assert_eq!(tombstones(root, repo_id), Vec::<String>::new());
+    }
+}

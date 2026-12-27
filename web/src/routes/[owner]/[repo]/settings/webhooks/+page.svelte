@@ -9,6 +9,7 @@
   } from '#lib/api/webhookDelivery';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
+  import ErrorBanner from '#lib/components/ErrorBanner.svelte';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -385,11 +386,11 @@
   </div>
 
   {#if success}
-    <div class="success-box">{success}</div>
+    <div class="success-banner" role="status">{success}</div>
   {/if}
 
   {#if error}
-    <div class="error-box">{error}</div>
+    <ErrorBanner message={error} />
   {/if}
 
   <section class="section">
@@ -641,16 +642,10 @@
   select {
     padding: 0.6rem 0.75rem;
     background: var(--bg-primary);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: 6px;
     color: var(--text-primary);
     font-size: 0.9rem;
-  }
-
-  input:focus,
-  select:focus {
-    outline: none;
-    border-color: var(--accent);
   }
 
   .event-grid {
@@ -696,19 +691,19 @@
   }
 
   .btn-primary {
-    background: var(--accent);
-    color: white;
+    background: var(--fill-accent);
+    color: var(--on-fill);
   }
 
   .btn-secondary {
-    background: var(--bg-tertiary, var(--bg-primary));
+    background: var(--bg-tertiary);
     border: 1px solid var(--border);
     color: var(--text-primary);
   }
 
   .btn-danger {
-    background: var(--red, #ff4444);
-    color: white;
+    background: var(--fill-red);
+    color: var(--on-fill);
   }
 
   .hook-list {
@@ -806,13 +801,13 @@
   }
 
   .delivery-status.success {
-    background: rgba(63, 185, 80, 0.14);
-    color: var(--green, #28a745);
+    background: var(--success-bg);
+    color: var(--success-text);
   }
 
   .delivery-status.failure {
-    background: rgba(248, 81, 73, 0.14);
-    color: var(--red, #ff4444);
+    background: var(--danger-bg);
+    color: var(--danger-text);
   }
 
   .delivery-status.pending {
@@ -862,26 +857,6 @@
     color: var(--text-secondary);
     background: var(--bg-secondary);
     border-radius: 6px;
-  }
-
-  .error-box,
-  .success-box {
-    padding: 0.75rem;
-    border-radius: 6px;
-    font-size: 0.9rem;
-    margin-bottom: 1rem;
-  }
-
-  .error-box {
-    background: rgba(255, 0, 0, 0.1);
-    border: 1px solid var(--red, #ff4444);
-    color: var(--red, #ff4444);
-  }
-
-  .success-box {
-    background: rgba(0, 255, 0, 0.1);
-    border: 1px solid var(--green, #28a745);
-    color: var(--green, #28a745);
   }
 
   @media (max-width: 720px) {

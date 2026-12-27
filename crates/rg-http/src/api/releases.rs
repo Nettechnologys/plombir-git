@@ -214,8 +214,8 @@ async fn asset_and_release_in_repo(
 /// registries journal the same class of change; see `supply_chain_journal_census`.
 ///
 /// Written after the change and never turned into an error, like the registry
-/// rows: the mutation is done, and a retry prompted by a journal failure would
-/// only hit a release or asset that is no longer there.
+/// rows: the mutation is done. A deletion is not written here but with its row,
+/// from the same [`release_event`].
 #[allow(clippy::too_many_arguments)]
 async fn record_release_event(
     state: &AppState,
@@ -228,6 +228,28 @@ async fn record_release_event(
     extra: serde_json::Value,
 ) {
     let actor = rg_core::audit::AuditActor::resolve_after_the_fact(&state.db, actor_id).await;
+    let event = release_event(
+        &actor,
+        headers,
+        action,
+        (owner, name),
+        release,
+        asset,
+        extra,
+    );
+    rg_core::audit::record_event(&state.db, &event).await;
+}
+
+/// What the journal says about `action` on `release`, or on its `asset`.
+fn release_event(
+    actor: &rg_core::audit::AuditActor,
+    headers: &HeaderMap,
+    action: &str,
+    (owner, name): (&str, &str),
+    release: &rg_db::entities::release::Model,
+    asset: Option<&rg_db::entities::release_asset::Model>,
+    extra: serde_json::Value,
+) -> rg_core::audit::AuditEvent {
     let mut details = serde_json::json!({
         "repo": format!("{owner}/{name}"),
         "tag": release.tag_name,
@@ -251,9 +273,8 @@ async fn record_release_event(
     if let (Some(details), serde_json::Value::Object(extra)) = (details.as_object_mut(), extra) {
         details.extend(extra);
     }
-    rg_core::audit::record(
-        &state.db,
-        &actor,
+    rg_core::audit::AuditEvent::new(
+        actor,
         action,
         Some(resource_type),
         Some(resource_id),
@@ -261,7 +282,6 @@ async fn record_release_event(
         Some(headers),
         Some(details),
     )
-    .await;
 }
 
 /// Request body for creating a release.
@@ -558,7 +578,7 @@ pub async fn update_release(
                 }
             }
             rg_core::release::service::update_release(
-                &owned_state.db,
+                &rg_core::db::Db::new(owned_state.db.clone(), owned_state.db_write.clone()),
                 release.id,
                 body.title.as_deref(),
                 body.body.as_deref(),
@@ -643,43 +663,34 @@ pub async fn delete_release(
         Ok(release) => release,
         Err(e) => return e.into_response(),
     };
-    // Read before the delete takes them: the rows are what says which files
-    // the tag stopped serving.
-    let assets = match rg_core::release::service::list_assets(&state.db, release.id).await {
-        Ok(assets) => assets,
-        Err(e) => return AppError::from(e).into_response(),
+    let actor = match rg_core::audit::AuditActor::resolve(&state.db, actor_id).await {
+        Ok(actor) => actor,
+        Err(error) => return AppError::from(error).into_response(),
     };
+    let audit = release_event(
+        &actor,
+        &headers,
+        "release.delete",
+        (&owner, &name),
+        &release,
+        None,
+        serde_json::json!({}),
+    );
 
     match rg_core::release::service::delete_release(
         &rg_core::db::Db::new(state.db.clone(), state.db_write.clone()),
         release.id,
         state.blob_storage.as_ref(),
         &state.repo_root,
+        &audit,
     )
     .await
     {
-        Ok(()) => {
-            let assets: Vec<_> = assets
-                .iter()
-                .map(|asset| serde_json::json!({ "filename": asset.filename, "sha256": asset.sha256 }))
-                .collect();
-            record_release_event(
-                &state,
-                actor_id,
-                &headers,
-                "release.delete",
-                (&owner, &name),
-                &release,
-                None,
-                serde_json::json!({ "assets": assets }),
-            )
-            .await;
-            (
-                StatusCode::NO_CONTENT,
-                Json(serde_json::json!({ "deleted": true })),
-            )
-                .into_response()
-        }
+        Ok(()) => (
+            StatusCode::NO_CONTENT,
+            Json(serde_json::json!({ "deleted": true })),
+        )
+            .into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
 }
@@ -1227,32 +1238,34 @@ pub async fn delete_asset(
             Err(e) => return e.into_response(),
         };
 
+    let actor = match rg_core::audit::AuditActor::resolve(&state.db, actor_id).await {
+        Ok(actor) => actor,
+        Err(error) => return AppError::from(error).into_response(),
+    };
+    let audit = release_event(
+        &actor,
+        &headers,
+        "release.asset.delete",
+        (&owner, &name),
+        &release,
+        Some(&asset),
+        serde_json::json!({}),
+    );
+
     match rg_core::release::service::delete_asset(
         &state.db,
         asset.id,
         state.blob_storage.as_ref(),
         &state.repo_root,
+        &audit,
     )
     .await
     {
-        Ok(()) => {
-            record_release_event(
-                &state,
-                actor_id,
-                &headers,
-                "release.asset.delete",
-                (&owner, &name),
-                &release,
-                Some(&asset),
-                serde_json::json!({}),
-            )
-            .await;
-            (
-                StatusCode::NO_CONTENT,
-                Json(serde_json::json!({ "deleted": true })),
-            )
-                .into_response()
-        }
+        Ok(()) => (
+            StatusCode::NO_CONTENT,
+            Json(serde_json::json!({ "deleted": true })),
+        )
+            .into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
 }

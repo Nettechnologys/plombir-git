@@ -284,6 +284,78 @@ async fn the_owner_is_sent_to_the_public_url_with_a_grant_for_their_key() {
     h.server.abort();
 }
 
+/// A clone made before a rename keeps its old address, and Git follows it. The
+/// LFS address it is sent to is the present one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clone_from_before_a_rename_is_sent_to_the_present_address() {
+    let h = harness(true).await;
+    let db = rg_db::connect_with_pool(
+        &format!("sqlite://{}", h._dir.path().join("test.db").display()),
+        rg_db::TEST_CONNECT_TIMEOUT_SECS,
+        60,
+        2,
+    )
+    .await
+    .unwrap();
+    let repo_root = h._dir.path().join("repos");
+    let blobs = Arc::new(rg_core::blob_storage::LocalBlobStorage::new(&repo_root));
+    let oci = rg_core::package_registry::oci::storage::OciStorage::from_backend(
+        blobs.clone(),
+        repo_root.join("_oci-uploads"),
+        None,
+    );
+    rg_core::repo::service::rename_repo(
+        &db,
+        OWNER,
+        REPO,
+        "renamed",
+        Default::default(),
+        &repo_root,
+        blobs.as_ref(),
+        &oci,
+        &rg_core::audit::AuditEvent::new(
+            &rg_core::audit::AuditActor::none(),
+            "repo.rename",
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+
+    let session = connect_as(&h.server, &h.owner_key).await;
+    for operation in ["download", "upload"] {
+        let command = format!("git-lfs-authenticate /{OWNER}/{REPO}.git {operation}");
+        let (answer, grant) = granted(&exec(&session, &command).await);
+        assert_eq!(
+            answer["href"],
+            format!("https://git.example.test:8443/api/v1/repos/{OWNER}/renamed/lfs"),
+            "{operation}"
+        );
+        assert_eq!(grant.repo_id, h.repo_id);
+    }
+
+    // Who may not read it is not told that it has another name now.
+    let outsider = connect_as(&h.server, &h.outsider_key).await;
+    let refused = exec(
+        &outsider,
+        &format!("git-lfs-authenticate /{OWNER}/{REPO}.git download"),
+    )
+    .await;
+    assert_eq!(refused.exit_status, Some(1));
+    assert_eq!(refused.stdout, "");
+    assert!(
+        refused.stderr.contains("repository not found") && !refused.stderr.contains("renamed"),
+        "{}",
+        refused.stderr
+    );
+
+    h.server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_grant_is_minted_only_past_the_git_gate() {
     let h = harness(true).await;

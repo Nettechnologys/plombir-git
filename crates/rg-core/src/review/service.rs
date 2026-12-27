@@ -933,23 +933,24 @@ pub async fn apply_suggestions(
         .collect();
     let held = crate::lfs::hold::ObjectHold::of_written_files(db, source_repo.id, &written).await?;
     let head_sha_for_git = head_sha.to_string();
-    let commit_sha =
-        crate::blocking::run_blocking_git("committing review suggestions", move || {
-            held.ensure_live()?;
-            crate::repo::service::update_files_in_commit(
-                &source_namespace_for_git,
-                &source_repo_name_for_git,
-                &head_branch_for_git,
-                &head_sha_for_git,
-                &file_updates,
-                &commit_message,
-                &actor_username_for_git,
-                &actor_email_for_git,
-                &repo_root_for_git,
-                &push_policy,
-            )
-        })
-        .await?;
+    let objects = crate::repo::objects::keep(repo_root, source_repo.id).await?;
+    let commit = crate::blocking::change_repository("committing review suggestions", move || {
+        held.ensure_live()?;
+        crate::repo::service::update_files_in_commit(
+            &source_namespace_for_git,
+            &source_repo_name_for_git,
+            &head_branch_for_git,
+            &head_sha_for_git,
+            &file_updates,
+            &commit_message,
+            &actor_username_for_git,
+            &actor_email_for_git,
+            &repo_root_for_git,
+            &push_policy,
+        )
+    });
+    let commit_sha = objects.scope(commit).await?;
+    drop(objects);
 
     // ── Point of no return ────────────────────────────────────────────
     //

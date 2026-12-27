@@ -155,6 +155,11 @@ const SEEDS: &[Seed] = &[
     },
 ];
 
+/// Whether there are rows to put in place before `migration`.
+pub(super) fn is_seeded(migration: &str) -> bool {
+    SEEDS.iter().any(|seed| seed.before == migration)
+}
+
 /// Put the rows for `next` in place, unless they already are. One transaction,
 /// so a crash image holds all of them or none.
 pub(super) async fn seed_before(db: &DatabaseConnection, next: &str) {
@@ -343,10 +348,23 @@ const ROWS: &[(&str, &[&str])] = &[
 /// schema, and the rows the migrations themselves write.
 pub(super) async fn snapshot(db: &DatabaseConnection) -> Vec<String> {
     let backend = db.get_database_backend();
+    let is_mariadb = match backend {
+        DatabaseBackend::MySql => {
+            let version = Statement::from_string(backend, "SELECT VERSION()");
+            let row = db.query_one(version).await.expect("ask for the version");
+            words(&row.expect("a version")).contains("MariaDB")
+        }
+        _ => false,
+    };
     let mut lines = Vec::new();
     for query in catalogue(backend) {
+        // MariaDB has no index over an expression, and no column to name one in.
+        let query = match is_mariadb {
+            true => query.replace(" EXPRESSION,", " NULL,"),
+            false => (*query).to_owned(),
+        };
         let rows = db
-            .query_all(Statement::from_string(backend, (*query).to_owned()))
+            .query_all(Statement::from_string(backend, query.clone()))
             .await
             .unwrap_or_else(|error| panic!("`{query}`: {error}"));
         lines.extend(rows.iter().map(words));
@@ -357,10 +375,14 @@ pub(super) async fn snapshot(db: &DatabaseConnection) -> Vec<String> {
     };
     for (table, columns) in ROWS {
         let name = format!(" {table} ");
+        // A whole word: an index may carry the name of a column in its own.
         let has = |column: &&str| {
-            lines
-                .iter()
-                .any(|line| line.contains(&name) && line.contains(*column))
+            lines.iter().any(|line| {
+                line.contains(&name)
+                    && line
+                        .split(|c: char| c != '_' && !c.is_alphanumeric())
+                        .any(|word| word == *column)
+            })
         };
         if !columns.iter().all(has) {
             continue;

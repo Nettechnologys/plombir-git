@@ -102,19 +102,6 @@ pub async fn find_owned_bot(
         .filter(|user| user.bot_owner_id == Some(owner_id)))
 }
 
-/// Whether the owner of `bot` can still act — a bot answers for nothing on its
-/// own, so it stops authenticating the moment its owner does.
-///
-/// `Ok(true)` for a human account, which has no owner to consult.
-pub async fn owner_is_usable(db: &DatabaseConnection, account: &User) -> Result<bool> {
-    let Some(owner_id) = account.bot_owner_id else {
-        return Ok(true);
-    };
-    Ok(user_ops::find_by_id(db, owner_id)
-        .await?
-        .is_some_and(|owner| owner.is_usable()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,11 +249,11 @@ mod tests {
             .unwrap()
             .is_none());
 
-        assert!(owner_is_usable(&db, &bot).await.unwrap());
+        assert!(user_ops::bot_owner_is_usable(&db, &bot).await.unwrap());
         user_ops::update_by_id(&db, alice.id, None, None, None, Some(false))
             .await
             .unwrap();
-        assert!(!owner_is_usable(&db, &bot).await.unwrap());
-        assert!(owner_is_usable(&db, &mallory).await.unwrap());
+        assert!(!user_ops::bot_owner_is_usable(&db, &bot).await.unwrap());
+        assert!(user_ops::bot_owner_is_usable(&db, &mallory).await.unwrap());
     }
 }
