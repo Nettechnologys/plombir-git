@@ -3111,7 +3111,8 @@ impl GiteaWorkflow {
                 let input_type = definition.input_type.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("workflow_dispatch.inputs.{name}.type is required")
                 })?;
-                // The field of the form left as it was.
+                // A field left blank is one nobody filled in: it has the `default`
+                // of the input, as on GitHub, and is empty without one.
                 if value.is_empty() && *input_type == GiteaInputType::Number {
                     continue;
                 }
@@ -3134,7 +3135,8 @@ impl GiteaWorkflow {
             if let GiteaInputValue::Number(number) = value {
                 let default = definitions.and_then(|inputs| inputs[name].default.as_ref());
                 let default = default.map(|_| number.to_string());
-                let typed = provided.get(name).cloned().or(default);
+                let typed = provided.get(name).filter(|text| !text.is_empty());
+                let typed = typed.cloned().or(default);
                 *value = GiteaInputValue::String(typed.unwrap_or_default());
                 numbers.insert(name.clone());
             }

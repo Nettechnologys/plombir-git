@@ -5589,11 +5589,12 @@ on:
       blank: { type: number }
       sent: { type: number }
       given: { type: number, default: 5 }
+      cleared: { type: number, default: 5 }
 jobs:
   read:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "[${{ inputs.blank }}|${{ github.event.inputs.blank }}|${{ inputs.sent }}|${{ inputs.given }}]"
+      - run: echo "[${{ inputs.blank }}|${{ github.event.inputs.blank }}|${{ inputs.sent }}|${{ inputs.given }}|${{ inputs.cleared }}]"
       - if: inputs.blank
         run: echo count""ed
       - if: inputs.given == 5
@@ -5605,19 +5606,25 @@ jobs:
     uses: ./.gitea/workflows/called.yml
     with:
       count: ${{ inputs.blank }}
+  hand-default-on:
+    uses: ./.gitea/workflows/called.yml
+    with:
+      count: ${{ fromJSON(inputs.cleared) }}
 "#;
     let files = [("/ran/ci/contents/.gitea/workflows/called.yml", CALLED)];
     for runner in RUNNERS {
-        let started = Started::Dispatch(&[("sent", "")]);
+        // W20CI-R1: a field left blank has the default of its input, as on GitHub.
+        let started = Started::Dispatch(&[("sent", ""), ("cleared", "")]);
         let ran = run_beside_files(runner, &files, WORKFLOW, started).await;
         let log = ran.log("read");
-        assert!(log.contains("[|||5]"), "{runner}: {log}");
+        assert!(log.contains("[|||5|5]"), "{runner}: {log}");
         assert!(!log.contains("counted"), "{runner}: {log}");
         assert!(log.contains("five"), "{runner}: {log}");
         let log = ran.log("call/show [count=3, flag=true]");
         assert!(log.contains("a number and a boolean"), "{runner}: {log}");
         let shown = ran.jobs.keys().filter(|name| name.starts_with("call/"));
         assert_eq!(shown.count(), 1, "{runner}: the 7 is excluded");
+        let _ = ran.log("hand-default-on/show [count=5, flag=false]");
         let refused = ran.jobs.keys().find(|name| name.starts_with("hand-on/"));
         let log = ran.log(refused.expect("the call is refused, not the file"));
         assert!(

@@ -713,8 +713,8 @@ inputs.deploy` is false for an unticked box, and `inputs.deploy == true` reads
 as written. A `number` of `workflow_call` is a number, so `if: inputs.count` is
 false for `0`, and for one the caller left out. A `number` of `workflow_dispatch`
 is a text there and here, the one that was typed, and a text is false only when it
-is empty: write `if: inputs.count > 0`. One left blank, without a `default`, is
-empty. A `string`, a `choice` and an
+is empty: write `if: inputs.count > 0`. One left blank in the form has the `default`
+of the input, and is empty without one. A `string`, a `choice` and an
 `environment` are texts too, `'0'` and `'false'` among them.
 `github.event.inputs.NAME` is the
 `workflow_dispatch` input as the event carries it — always text, so a boolean
