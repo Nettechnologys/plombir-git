@@ -224,7 +224,7 @@ pub async fn cleanup_expired_storage(
             }
         };
         let result = if lease.exclusive() {
-            let collection = cleanup_oci_repository(state, &lease, oci_repo.id, owner, repo);
+            let collection = cleanup_oci_repository(state, &lease, &oci_repo, owner, repo);
             lock.scope(lease.scope(collection)).await
         } else {
             // The previous holder might still be writing after lease expiry.
@@ -452,10 +452,15 @@ async fn keep_registry_in_place(
 /// The caller holds `metadata`, the lease that keeps new manifests out. What is in
 /// use is read once, so it is asked for again before every deletion: nothing goes
 /// once somebody else could have pushed an image in between.
+///
+/// Each deletion has the objects of the repository to itself
+/// ([`Subject::Objects`]): whoever publishes the same content would find it in
+/// place, and the lease on its key can run out while it is being deleted. One that
+/// meets a push is left for the next pass.
 async fn cleanup_oci_repository(
     state: &AppState,
     metadata: &PublicationLease,
-    oci_repo_id: i64,
+    oci_repo: &oci_repository::Model,
     owner: &str,
     repo: &str,
 ) -> anyhow::Result<(u64, u64)> {
@@ -463,6 +468,13 @@ async fn cleanup_oci_repository(
         acquire_publication_lease, release_publication_lease, renew_publication_lease,
         ParsedManifest,
     };
+    /// Between two deletions. Whoever waits for the lock asks every 10 ms, and
+    /// would lose to a collection that takes it again at once.
+    const PAUSE: Duration = Duration::from_millis(20);
+
+    let oci_repo_id = oci_repo.id;
+    let alone =
+        || operation_lock::take_if_free(&state.repo_root, Subject::Objects(oci_repo.repo_id));
     let mut referenced = HashSet::new();
     let mut live = HashSet::new();
     let mut cursor = 0;
@@ -495,6 +507,9 @@ async fn cleanup_oci_repository(
                 if !lease.exclusive() {
                     return Ok(false);
                 }
+                let Some(objects) = alone().await? else {
+                    return Ok(false);
+                };
                 let current =
                     rg_db::ops::oci_ops::find_blob(&state.db, oci_repo_id, &candidate.digest)
                         .await?;
@@ -508,24 +523,24 @@ async fn cleanup_oci_repository(
                 if !rg_db::ops::oci_ops::delete_blob_by_id(&state.db, candidate.id).await? {
                     return Ok(false);
                 }
-                state
+                let deletion = state
                     .oci_storage
-                    .discard_published_object(&candidate.storage_path)
-                    .await?;
+                    .discard_published_object(&candidate.storage_path);
+                objects.scope(deletion).await?;
                 Ok::<_, anyhow::Error>(true)
             })
             .await;
         release_publication_lease(&state.db, &lease).await;
         if result? {
             removed_blobs += 1;
+            tokio::time::sleep(PAUSE).await;
         }
     }
 
     // A crash between metadata deletion and byte deletion can leave an object
     // with no row. Sweep only old objects and re-check under their key lease.
-    for blob in
-        rg_db::ops::oci_ops::list_mature_blobs(&state.db, oci_repo_id, chrono::Utc::now()).await?
-    {
+    // Every row counts, however new: another server's clock can be ahead.
+    for blob in rg_db::ops::oci_ops::list_blobs(&state.db, oci_repo_id).await? {
         live.insert(blob.storage_path);
     }
     let mut removed_orphans = 0;
@@ -549,24 +564,18 @@ async fn cleanup_oci_repository(
                 if !lease.exclusive() {
                     return Ok(false);
                 }
+                let Some(objects) = alone().await? else {
+                    return Ok(false);
+                };
                 // A blob finalizer can publish while the repository lease is held,
                 // but its key lease forces it to finish before this recheck.
-                let current_blobs = rg_db::ops::oci_ops::list_mature_blobs(
-                    &state.db,
-                    oci_repo_id,
-                    chrono::Utc::now(),
-                )
-                .await?;
+                let current_blobs = rg_db::ops::oci_ops::list_blobs(&state.db, oci_repo_id).await?;
                 if current_blobs.iter().any(|blob| blob.storage_path == key) {
                     return Ok(false);
                 }
                 renew_publication_lease(&state.db, metadata).await?;
-                if state
-                    .oci_storage
-                    .discard_published_object(key)
-                    .await
-                    .is_err()
-                {
+                let deletion = state.oci_storage.discard_published_object(key);
+                if objects.scope(deletion).await.is_err() {
                     return Err(anyhow::anyhow!("could not remove orphan OCI object {key}"));
                 }
                 Ok::<_, anyhow::Error>(true)
@@ -575,6 +584,7 @@ async fn cleanup_oci_repository(
         release_publication_lease(&state.db, &lease).await;
         if result? {
             removed_orphans += 1;
+            tokio::time::sleep(PAUSE).await;
         }
     }
     Ok((removed_blobs, removed_orphans))

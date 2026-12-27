@@ -783,7 +783,7 @@ fn rfc3339(lock: &LockView) -> String {
 
 /// The status a core error is answered with, the way the HTTP API answers it.
 fn refusal_for(error: &anyhow::Error) -> Refusal {
-    use crate::error::{Conflict, Forbidden, InvalidRequest, NotFound, PayloadTooLarge};
+    use crate::error::{Conflict, Forbidden, InvalidRequest, NotFound, PayloadTooLarge, TryAgain};
     if let Some(invalid) = error.downcast_ref::<InvalidRequest>() {
         return Refusal::new(400, invalid.message.clone());
     }
@@ -798,6 +798,12 @@ fn refusal_for(error: &anyhow::Error) -> Refusal {
     }
     if let Some(in_use) = error.downcast_ref::<crate::operation_lock::RepositoryInUse>() {
         return Refusal::new(503, in_use.to_string());
+    }
+    if let Some(busy) = error.downcast_ref::<TryAgain>() {
+        return Refusal::new(503, busy.to_string());
+    }
+    if let Some(busy) = error.downcast_ref::<crate::lfs::service::LfsPublicationBusy>() {
+        return Refusal::new(503, busy.to_string());
     }
     if error.downcast_ref::<NotFound>().is_some()
         || matches!(
@@ -1342,6 +1348,13 @@ mod tests {
     fn an_object_for_a_repository_in_use_is_to_be_sent_again() {
         let in_use = anyhow::Error::from(crate::operation_lock::RepositoryInUse).context("store");
         assert_eq!(refusal_for(&in_use).code, 503);
+        let cleaned_up = crate::error::try_again("objects are being cleaned up").context("store");
+        assert_eq!(refusal_for(&cleaned_up).code, 503);
+        let publishing = crate::lfs::service::LfsPublicationBusy {
+            oid: "a".repeat(64),
+            waited_seconds: 120,
+        };
+        assert_eq!(refusal_for(&publishing.into()).code, 503);
     }
 
     #[tokio::test]

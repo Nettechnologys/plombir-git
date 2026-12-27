@@ -1791,21 +1791,27 @@ async fn create_variant_jobs(
         let own =
             condition_when_written(job_config.condition.as_deref(), &needs, &condition_context)?;
         let call_context = job_condition_context(rows, &Default::default(), &Default::default());
-        let mut should_run = own != Some(false);
+        let mut should_run = true;
+        // What stands behind a call that cannot be made decides nothing.
+        let mut call_refused = false;
         let mut calls = Vec::with_capacity(job_config.calls.len());
         for call in &job_config.calls {
             let answer =
                 condition_when_written(call.condition.as_deref(), &call.needs, &call_context)?;
-            should_run &= answer != Some(false);
+            should_run &= call_refused || answer != Some(false);
+            call_refused |= call.refused.is_some();
             calls.push(config::CallGate {
                 condition: call.condition.clone().filter(|_| answer.is_none()),
                 ..call.clone()
             });
         }
-        let start = if should_run && (waits_for_a_job(job_config) || refused.is_some()) {
+        should_run &= call_refused || own != Some(false);
+        let must_not_start = call_refused || refused.is_some();
+        let start = if should_run && (waits_for_a_job(job_config) || must_not_start) {
             // Held until its stage is reached: then it runs, or is skipped
             // because its condition is false or a job it depends on failed or was
-            // skipped, or fails for a value its script cannot be given.
+            // skipped, or fails for a value its script, or the call that brings
+            // it, cannot be given.
             // Its environment is attached only if it runs, so a job that is
             // skipped never asks anyone for an approval.
             let condition = job_config.condition.clone().filter(|_| own.is_none());
@@ -1854,10 +1860,12 @@ async fn create_variant_jobs(
             cache_key: paid_if(cache_key)?,
             cache_paths: paid_if(cache_paths)?,
             artifacts: paid_if(artifacts)?,
-            allow_failure: fields
-                .allow_failure
-                .or(job_config.allow_failure)
-                .unwrap_or(DEFAULT_ALLOW_FAILURE),
+            // A `continue-on-error` is about what the job runs.
+            allow_failure: !call_refused
+                && fields
+                    .allow_failure
+                    .or(job_config.allow_failure)
+                    .unwrap_or(DEFAULT_ALLOW_FAILURE),
             timeout_seconds: job_config.timeout_seconds,
             when: paid_if(job_when(job_config).map(str::to_owned))?,
             condition: paid_if(shown_condition(job_config))?,
@@ -2710,6 +2718,8 @@ struct ConditionScope<'a> {
     needed_calls: &'a rg_process::ci_steps::NeededCalls,
     /// The calling job whose condition this is; `None` for the job's own.
     call: Option<&'a str>,
+    /// Why that call cannot be made, once nothing leaves it out.
+    refused: Option<&'a str>,
     /// The call the condition's workflow was brought by. Its status functions
     /// speak of the jobs of that workflow: what ran before the call was the
     /// call's to judge.
@@ -2739,6 +2749,7 @@ fn condition_scopes<'a>(
             needs: &call.needs,
             needed_calls: &call.needed_calls,
             call: Some(call.job.as_str()),
+            refused: call.refused.as_deref(),
             within,
         });
         within = Some(call.job.as_str());
@@ -2748,6 +2759,7 @@ fn condition_scopes<'a>(
         needs,
         needed_calls,
         call: None,
+        refused: None,
         within,
     });
     scopes
@@ -2902,8 +2914,8 @@ async fn decide_scope(
 /// Decide a job held until the jobs it needs have finished, now that its stage
 /// is reached: skip it when a job it depends on failed or was skipped and no `if:`
 /// of its asks to run then, or when its `if:` or that of a call it came through
-/// is false; fail it when a script of its cannot be given a value; and otherwise
-/// release it to run, attaching its environment.
+/// is false; fail it when such a call, or a script of its own, cannot be given a
+/// value; and otherwise release it to run, attaching its environment.
 ///
 /// A condition with no answer, or an environment that is gone, is the
 /// workflow's to fix: the job fails with the reason in its log, rather than the
@@ -2928,7 +2940,10 @@ pub async fn decide_deferred_condition(
         .with_context(|| format!("pipeline {} of a held job is gone", stage.pipeline_id))?;
     for scope in held.scopes() {
         let (settled, log) = match decide_scope(db, pipeline.id, &scope, &held.context).await? {
-            ScopeVerdict::Run => continue,
+            ScopeVerdict::Run => match scope.refused {
+                Some(reason) => ("failed", reason.to_owned()),
+                None => continue,
+            },
             ScopeVerdict::Skip(log) => ("skipped", log),
             ScopeVerdict::Fail(log) => ("failed", log),
         };
@@ -19079,6 +19094,319 @@ jobs:
                 assert!(log.contains("to=[staging]"), "{log}");
             }
         }
+    }
+
+    /// card_78273db5f5d7: a called workflow reads its input in the type it
+    /// declares, as on GitHub: a `number` of `0` is false, and so is one the
+    /// call left out, while the text `0` is not empty and so is true.
+    #[tokio::test]
+    async fn a_called_workflow_reads_its_inputs_in_their_types() {
+        let called = r#"on:
+  workflow_call:
+    inputs:
+      count:
+        type: number
+      dry:
+        type: boolean
+      label:
+        type: string
+jobs:
+  number:
+    if: inputs.count
+    steps:
+      - run: echo number
+  boolean:
+    if: ${{ inputs.dry }}
+    steps:
+      - run: echo boolean
+  text:
+    if: inputs.label
+    steps:
+      - run: echo text
+  steps:
+    steps:
+      - name: Number
+        if: inputs.count
+        run: echo "count=[${{ inputs.count }}]"
+      - name: More
+        if: ${{ inputs.count > 2 && inputs.count == '3' }}
+        run: echo more
+"#;
+        let ran = |ran: bool| if ran { "success" } else { "skipped" };
+        for (with, number, boolean, text, more) in [
+            ("count: 3", true, false, false, true),
+            ("count: -0.5", true, false, false, false),
+            ("count: 0", false, false, false, false),
+            ("count: 0.0", false, false, false, false),
+            ("dry: true", false, true, false, false),
+            ("dry: false", false, false, false, false),
+            ("label: '0'", false, false, true, false),
+            ("label: 'false'", false, false, true, false),
+        ] {
+            let caller = format!(
+                "on: push\njobs:\n  call:\n    uses: ./.gitea/workflows/called.yml\n    with:\n      {with}\n"
+            );
+            let (jobs, pipeline, db, _temp) = run_workflows_for(
+                &[("build.yml", &caller), ("called.yml", called)],
+                TestEvent::on("push", None),
+            )
+            .await;
+            assert_eq!(pipeline.status, "success", "{with}");
+            for (name, expected) in [("number", number), ("boolean", boolean), ("text", text)] {
+                assert_eq!(
+                    jobs[&format!("build/call/{name}")].status,
+                    ran(expected),
+                    "{name} with {with}"
+                );
+            }
+            let rows = step_rows(&db, jobs["build/call/steps"].id).await;
+            assert_eq!(
+                [rows[0].1.as_str(), rows[1].1.as_str()],
+                [ran(number), ran(more)],
+                "{with}: {rows:?}"
+            );
+        }
+    }
+
+    /// The `inputs` of a run started by hand keep the type of a boolean alone:
+    /// GitHub says that a `number` is a text there, so `if: inputs.count` is
+    /// true for `0`, as it is for a `choice` or an `environment` that reads
+    /// `0` or `false`. It is the text that was typed, and a workflow it is
+    /// passed on to reads it in the type that one declares.
+    #[tokio::test]
+    async fn a_dispatched_number_is_a_text_until_a_call_declares_it_a_number() {
+        let called = r#"on:
+  workflow_call:
+    inputs:
+      count:
+        type: number
+      label:
+        type: string
+jobs:
+  number:
+    if: inputs.count
+    steps:
+      - run: echo number
+  text:
+    if: inputs.label
+    steps:
+      - run: echo "label=[${{ inputs.label }}]"
+"#;
+        let caller = r#"on:
+  workflow_dispatch:
+    inputs:
+      count:
+        type: number
+      level:
+        type: choice
+        options: ['0', 'false', '2']
+      where:
+        type: environment
+jobs:
+  number:
+    if: inputs.count
+    steps:
+      - run: echo "count=[${{ inputs.count }}] event=[${{ github.event.inputs.count }}]"
+  compared:
+    if: inputs.count > 2
+    steps:
+      - run: echo compared
+  spelled:
+    if: inputs.count == '1e3' && startsWith(inputs.count, '1e')
+    steps:
+      - run: echo spelled
+  choice:
+    if: inputs.level
+    steps:
+      - run: echo choice
+  environment:
+    if: inputs.where
+    steps:
+      - run: echo environment
+  call:
+    uses: ./.gitea/workflows/called.yml
+    with:
+      count: ${{ inputs.count }}
+      label: ${{ inputs.count }}
+"#;
+        for (count, level, compared, spelled, called_number) in [
+            ("0", "0", "skipped", "skipped", "skipped"),
+            ("1e3", "false", "success", "success", "success"),
+            ("2", "2", "skipped", "skipped", "success"),
+        ] {
+            let (jobs, pipeline, _db, _temp) = run_workflows_for(
+                &[("build.yml", caller), ("called.yml", called)],
+                TestEvent::on(
+                    rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    Some(&[("count", count), ("level", level), ("where", "false")]),
+                ),
+            )
+            .await;
+            assert_eq!(pipeline.status, "success", "{count}");
+            for (name, expected) in [
+                ("number", "success"),
+                ("compared", compared),
+                ("spelled", spelled),
+                ("choice", "success"),
+                ("environment", "success"),
+                ("call/number", called_number),
+                ("call/text", "success"),
+            ] {
+                assert_eq!(
+                    jobs[&format!("build/{name}")].status,
+                    expected,
+                    "{name} with {count}"
+                );
+            }
+            for (name, line) in [
+                ("number", format!("count=[{count}] event=[{count}]")),
+                ("call/text", format!("label=[{count}]")),
+            ] {
+                let log = jobs[&format!("build/{name}")].log.clone();
+                assert!(log.unwrap_or_default().contains(&line), "{line}");
+            }
+        }
+    }
+
+    /// Only an input the caller declares a `number` is read as one: a text is
+    /// refused where the called workflow declares a number, whatever it spells.
+    #[tokio::test]
+    async fn a_text_that_is_no_number_is_refused_by_a_call_that_wants_one() {
+        let called = "on:\n  workflow_call:\n    inputs:\n      count:\n        type: number\njobs:\n  ship:\n    steps:\n      - run: echo ship\n";
+        for (with, label) in [
+            ("${{ inputs.label }}", "many"),
+            ("${{ inputs.label }}", "5"),
+            ("'5'", "5"),
+        ] {
+            let caller = format!(
+                "on:\n  workflow_dispatch:\n    inputs:\n      label:\n        type: string\njobs:\n  call:\n    uses: ./.gitea/workflows/called.yml\n    with:\n      count: {with}\n"
+            );
+            let error = publish_workflows_for(
+                &[("build.yml", &caller), ("called.yml", called)],
+                &[],
+                TestEvent::on(
+                    rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    Some(&[("label", label)]),
+                ),
+            )
+            .await
+            .map(|_| ())
+            .expect_err(with);
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("input 'count' must have type number"),
+                "{with}: {message}"
+            );
+        }
+    }
+
+    /// card_b7ef2c44ac27: a push of a workflow that hands its own input on. The
+    /// input is empty there, as GitHub reads a property a context does not have,
+    /// and an empty text is what a `string` of the called workflow gets, not its
+    /// default. The name is read in any case.
+    #[tokio::test]
+    async fn a_push_hands_an_empty_input_on_as_an_empty_text() {
+        let called = "on:\n  workflow_call:\n    inputs:\n      target:\n        type: string\n        required: true\n      label:\n        type: string\n        default: none\njobs:\n  ship:\n    steps:\n      - run: echo \"to=[${{ inputs.target }}] as=[${{ inputs.label }}]\"\n  gated:\n    if: inputs.target\n    steps:\n      - run: echo gated\n";
+        let caller = "on:\n  push:\n  workflow_dispatch:\n    inputs:\n      target:\n        type: choice\n        options: [staging, production]\n      label:\n        type: string\njobs:\n  test:\n    steps:\n      - run: echo test\n  call:\n    uses: ./.gitea/workflows/called.yml\n    with:\n      target: ${{ inputs.Target }}\n      label: ${{ inputs.label }}\n";
+        for (event, inputs, line, gated) in [
+            ("push", None, "to=[] as=[]", "skipped"),
+            (
+                rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                Some(&[("target", "production"), ("label", "v1")][..]),
+                "to=[production] as=[v1]",
+                "success",
+            ),
+        ] {
+            let (jobs, pipeline, _db, _temp) = run_workflows_for(
+                &[("build.yml", caller), ("called.yml", called)],
+                TestEvent::on(event, inputs),
+            )
+            .await;
+            assert_eq!(pipeline.status, "success", "{event}");
+            assert_eq!(jobs["build/test"].status, "success", "{event}");
+            assert_eq!(jobs["build/call/gated"].status, gated, "{event}");
+            let log = jobs["build/call/ship"].log.clone().unwrap_or_default();
+            assert!(log.contains(line), "{event}: {log}");
+        }
+    }
+
+    /// An empty text is neither a number nor a boolean, and GitHub refuses the
+    /// call then. Only that call fails here, every job of it with the reason,
+    /// whatever the job's own `if:` and `continue-on-error` say; the other jobs
+    /// of the push run. A call its own `if:` leaves out is skipped.
+    #[tokio::test]
+    async fn a_call_that_gets_nothing_for_a_typed_input_fails_alone() {
+        let called = "on:\n  workflow_call:\n    inputs:\n      value:\n        type: TYPE\njobs:\n  ship:\n    continue-on-error: true\n    steps:\n      - run: echo shipped\n  gated:\n    if: inputs.value\n    steps:\n      - run: echo gated\n  after:\n    needs: ship\n    if: always()\n    steps:\n      - run: echo after\n";
+        let caller = "on:\n  push:\n  workflow_dispatch:\n    inputs:\n      value:\n        type: TYPE\njobs:\n  test:\n    steps:\n      - run: echo test\n  after-test:\n    needs: test\n    steps:\n      - run: echo after\n  call:\n    uses: ./.gitea/workflows/called.yml\n    with:\n      value: ${{ inputs.value }}\n  by-hand:\n    if: github.event_name == 'workflow_dispatch'\n    uses: ./.gitea/workflows/called.yml\n    with:\n      value: ${{ inputs.value }}\n  needs-the-call:\n    needs: call\n    steps:\n      - run: echo never\n  reports:\n    needs: call\n    if: always()\n    steps:\n      - run: echo \"call=[${{ needs.call.result }}]\"\n";
+        for (kind, given) in [("number", "3"), ("boolean", "true")] {
+            let [called, caller] = [called, caller].map(|file| file.replace("TYPE", kind));
+            let files = [
+                ("build.yml", caller.as_str()),
+                ("called.yml", called.as_str()),
+            ];
+            let (jobs, pipeline, _db, _temp) =
+                run_workflows_for(&files, TestEvent::on("push", None)).await;
+            assert_eq!(pipeline.status, "failed", "{kind}");
+            for (name, expected) in [
+                ("test", "success"),
+                ("after-test", "success"),
+                ("call/ship", "failed"),
+                ("call/gated", "failed"),
+                ("call/after", "failed"),
+                ("by-hand/ship", "skipped"),
+                ("by-hand/after", "skipped"),
+                ("needs-the-call", "skipped"),
+                ("reports", "success"),
+            ] {
+                let job = &jobs[&format!("build/{name}")];
+                assert_eq!(job.status, expected, "{kind} {name}: {:?}", job.log);
+                if name.starts_with("call/") {
+                    let log = job.log.clone().unwrap_or_default();
+                    assert!(
+                        log.contains("`inputs.value`")
+                            && log.contains(&format!("`{kind}`"))
+                            && log.contains("called.yml"),
+                        "{kind} {name}: {log}"
+                    );
+                }
+            }
+            let log = jobs["build/reports"].log.clone().unwrap_or_default();
+            assert!(log.contains("call=[failure]"), "{kind}: {log}");
+
+            let (jobs, pipeline, _db, _temp) = run_workflows_for(
+                &files,
+                TestEvent::on(
+                    rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    Some(&[("value", given)]),
+                ),
+            )
+            .await;
+            assert_eq!(pipeline.status, "success", "{kind}");
+            for name in ["call/ship", "by-hand/gated", "needs-the-call"] {
+                assert_eq!(jobs[&format!("build/{name}")].status, "success", "{name}");
+            }
+        }
+    }
+
+    /// An input the calling workflow does not declare is refused by name on any
+    /// event, as it is in an `if:`.
+    #[tokio::test]
+    async fn an_input_the_caller_does_not_declare_is_not_handed_on() {
+        let called = "on:\n  workflow_call:\n    inputs:\n      target:\n        type: string\njobs:\n  ship:\n    steps:\n      - run: echo ship\n";
+        let caller = "on:\n  push:\n  workflow_dispatch:\n    inputs:\n      target:\n        type: string\njobs:\n  call:\n    uses: ./.gitea/workflows/called.yml\n    with:\n      target: ${{ inputs.tarqet }}\n";
+        let error = publish_workflows_for(
+            &[("build.yml", caller), ("called.yml", called)],
+            &[],
+            TestEvent::on("push", None),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("a typo");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("undeclared caller input 'tarqet'"),
+            "{message}"
+        );
     }
 
     /// The condition of a calling job is judged like any other: a name it

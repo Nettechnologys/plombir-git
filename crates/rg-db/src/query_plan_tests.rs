@@ -187,6 +187,17 @@ async fn lookups_of_a_few_rows_read_only_those() {
     }
 }
 
+/// An older runner's poll asks which waiting jobs are agent runs'. The answer
+/// takes the waiting jobs and the pipeline of each, and nothing of their stages'
+/// order or of who else is in line.
+#[tokio::test]
+async fn an_older_runners_poll_reads_the_pending_jobs_and_their_pipelines() {
+    let db = migrated().await;
+    let plan = plan(&db, pipeline_ops::pending_agent_jobs_query(1)).await;
+    assert_ordered_by_index("agent jobs", &plan, "idx_pipeline_jobs_repo_status");
+    assert_eq!(plan.len(), 3, "one step for each table — {plan:#?}");
+}
+
 /// The runner poll runs every three seconds per runner. It must start from the
 /// pending jobs, not from the repository's pipelines — those grow with every
 /// push for as long as the repository exists.

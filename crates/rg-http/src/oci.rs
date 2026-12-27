@@ -360,10 +360,10 @@ impl OciDbStatus for anyhow::Error {
             return StatusCode::SERVICE_UNAVAILABLE;
         }
         // The repository is being renamed, moved, deleted or imported into, and
-        // the upload could not wait for the end of it.
-        if self
-            .downcast_ref::<rg_core::operation_lock::RepositoryInUse>()
-            .is_some()
+        // the upload could not wait for the end of it. Or the collector is deleting
+        // something in it.
+        if self.is::<rg_core::operation_lock::RepositoryInUse>()
+            || self.is::<rg_core::error::TryAgain>()
         {
             return StatusCode::SERVICE_UNAVAILABLE;
         }
@@ -1807,30 +1807,36 @@ pub async fn put_manifest(
             release_publication_lease(&state.db, &metadata_lease).await;
             return refusal;
         }
-        let lease = match acquire_publication_lease(&state.db, &manifest_key).await {
-            Ok(lease) => lease,
+        let kept = async {
+            // Last, so that a collection that stands still over one object does not
+            // hold off the push that takes its lease over.
+            let (objects, _) = keep_for_publication(&state, storage_namespace.repo_id).await?;
+            let lease = acquire_publication_lease(&state.db, &manifest_key).await?;
+            anyhow::Ok((objects, lease))
+        };
+        let (objects, lease) = match kept.await {
+            Ok(kept) => kept,
             Err(e) => {
                 release_publication_lease(&state.db, &metadata_lease).await;
                 return oci_failure(&e);
             }
         };
-        let response = lease
-            .scope(put_manifest_under_lease(
-                &state,
-                &headers,
-                &owner,
-                &repo,
-                &storage_namespace,
-                &rf,
-                &parsed,
-                content_type,
-                &body,
-                oci_repo.id,
-                user_id,
-                &referenced_blobs,
-                &lease,
-            ))
-            .await;
+        let work = lease.scope(put_manifest_under_lease(
+            &state,
+            &headers,
+            &owner,
+            &repo,
+            &storage_namespace,
+            &rf,
+            &parsed,
+            content_type,
+            &body,
+            oci_repo.id,
+            user_id,
+            &referenced_blobs,
+            &lease,
+        ));
+        let response = objects.scope(work).await;
         release_publication_lease(&state.db, &lease).await;
         release_publication_lease(&state.db, &metadata_lease).await;
         response
@@ -2584,7 +2590,7 @@ async fn handle_mount(
     // publishes into the destination repository's content-addressed key, so a
     // concurrent push of that digest is racing for the same bytes.
     let mounted = async {
-        let (lock, destination) = keep_for_upload(state, storage_namespace.repo_id).await?;
+        let (lock, destination) = keep_for_publication(state, storage_namespace.repo_id).await?;
         let mounted = async {
             let (lock, source) = match keep_for_upload(state, source_namespace.repo_id).await {
                 Ok(kept) => kept,
@@ -3410,12 +3416,13 @@ pub async fn complete_upload(
 
     // The repository can have another name since the body began to arrive. The
     // staging went along, and the blob is stored where both are now.
-    let (lock, storage_namespace) = match keep_for_upload(&state, storage_namespace.repo_id).await {
-        Ok(kept) => kept,
-        Err(error) => {
-            return refuse_after_append(&upload_guard, recorded, oci_not_kept(&error)).await;
-        }
-    };
+    let (lock, storage_namespace) =
+        match keep_for_publication(&state, storage_namespace.repo_id).await {
+            Ok(kept) => kept,
+            Err(error) => {
+                return refuse_after_append(&upload_guard, recorded, oci_not_kept(&error)).await;
+            }
+        };
     let file_path =
         state
             .oci_storage
@@ -3893,14 +3900,31 @@ async fn keep_for_upload(
     repo_id: i64,
 ) -> anyhow::Result<(rg_core::operation_lock::OperationLock, StorageNamespace)> {
     let place =
-        rg_core::repo::service::keep_storage_for_upload(&state.db, &state.repo_root, repo_id)
-            .await?;
+        rg_core::repo::service::keep_storage_for_upload(&state.db, &state.repo_root, repo_id);
+    Ok(kept_at(repo_id, place.await?))
+}
+
+/// [`keep_for_upload`] for what is about to be published. The collector may find
+/// that it was there already and nobody needed it: it deletes nothing meanwhile.
+async fn keep_for_publication(
+    state: &AppState,
+    repo_id: i64,
+) -> anyhow::Result<(rg_core::operation_lock::OperationLock, StorageNamespace)> {
+    let place =
+        rg_core::repo::service::keep_objects_for_upload(&state.db, &state.repo_root, repo_id);
+    Ok(kept_at(repo_id, place.await?))
+}
+
+fn kept_at(
+    repo_id: i64,
+    place: rg_core::repo::service::StorageInPlace,
+) -> (rg_core::operation_lock::OperationLock, StorageNamespace) {
     let namespace = StorageNamespace {
         repo_id,
         owner: place.owner,
         repo: place.name,
     };
-    Ok((place.lock, namespace))
+    (place.lock, namespace)
 }
 
 /// Whether [`keep_for_upload`] found the repository deleted.
@@ -3921,10 +3945,22 @@ fn oci_not_kept(error: &anyhow::Error) -> Response {
 }
 
 /// The answer to a request that failed on our side, with the time to come back
-/// at when somebody else only has to finish first.
+/// at when somebody else only has to finish first. An error that has words for
+/// the client says those, and what is behind them goes to the log.
 fn oci_failure(error: &anyhow::Error) -> Response {
-    let mut refusal = oci_err(oci_status_for(error), "UNKNOWN", &format!("{error:#}"));
-    if error.is::<rg_core::operation_lock::RepositoryInUse>() || error.is::<OciPublicationBusy>() {
+    let chain = format!("{error:#}");
+    let message = match rg_core::error::client_facing_message(error) {
+        Some(message) => {
+            tracing::warn!(error = %chain, "a request to the registry was refused");
+            message
+        }
+        None => chain,
+    };
+    let mut refusal = oci_err(oci_status_for(error), "UNKNOWN", &message);
+    if error.is::<rg_core::operation_lock::RepositoryInUse>()
+        || error.is::<rg_core::error::TryAgain>()
+        || error.is::<OciPublicationBusy>()
+    {
         refusal
             .headers_mut()
             .insert(header::RETRY_AFTER, crate::error::TRY_AGAIN_AFTER_SECS);
@@ -4295,6 +4331,11 @@ mod repository_in_use_tests {
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
 
+        let collecting = rg_core::error::try_again("objects are being cleaned up");
+        let refused = oci_not_kept(&collecting.context("keep the objects"));
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[header::RETRY_AFTER], "60");
+
         // Somebody else is publishing the same content.
         let busy = anyhow::Error::new(OciPublicationBusy {
             key: "blob".to_string(),
@@ -4308,6 +4349,22 @@ mod repository_in_use_tests {
         let broken = oci_not_kept(&anyhow::anyhow!("the disk is gone"));
         assert_eq!(broken.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(!broken.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    /// card_033274aa098f: where the server keeps its locks is for its log.
+    #[tokio::test]
+    async fn who_is_told_to_come_back_does_not_hear_where_the_lock_is() {
+        let message = "the objects could not be locked right now";
+        let failed = anyhow::Error::new(std::io::Error::other("no locks available"))
+            .context("failed to lock /srv/repos/.locks/objects-7.lock")
+            .context(rg_core::error::TryAgain {
+                message: message.to_string(),
+            })
+            .context("keep the objects");
+        let body = oci_not_kept(&failed).into_body();
+        let body = axum::body::to_bytes(body, 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["errors"][0]["message"], message);
     }
 }
 

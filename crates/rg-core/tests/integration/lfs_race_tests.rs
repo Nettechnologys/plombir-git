@@ -42,6 +42,8 @@ struct Interrupted {
     before_delete: Mutex<Option<Hook>>,
     before_share: Mutex<Option<Hook>>,
     refuses_to_delete: AtomicBool,
+    /// How long every deletion takes.
+    deletes_in: std::time::Duration,
 }
 
 impl Interrupted {
@@ -51,6 +53,7 @@ impl Interrupted {
             before_delete: Mutex::new(None),
             before_share: Mutex::new(None),
             refuses_to_delete: AtomicBool::new(false),
+            deletes_in: std::time::Duration::ZERO,
         }
     }
 
@@ -105,6 +108,7 @@ impl BlobStorage for Interrupted {
     fn delete<'a>(&'a self, key: &'a BlobKey) -> BoxFuture<'a, Stored<bool>> {
         Box::pin(async move {
             Self::run(&self.before_delete).await;
+            tokio::time::sleep(self.deletes_in).await;
             if self.refuses_to_delete.load(Ordering::SeqCst) {
                 return Err(BlobStorageError::io(
                     "blob file",
@@ -271,10 +275,17 @@ async fn a_pointer_committed_while_objects_are_removed_keeps_its_object() {
     }
     let storage = Interrupted::new(&fixture.repo_root);
     let committing = fixture.clone();
+    let (commit, committed) = tokio::sync::oneshot::channel();
     *storage.before_delete.lock().unwrap() = Some(Box::new(move || {
         Box::pin(async move {
-            // Refused or not, whichever the server likes better.
-            drop(committing.commit("wanted.bin", &pointer_to(wanted)).await);
+            let mut work =
+                tokio::spawn(
+                    async move { committing.commit("wanted.bin", &pointer_to(wanted)).await },
+                );
+            // It is done by now, or waits for the clean-up.
+            let soon = std::time::Duration::from_secs(2);
+            drop(tokio::time::timeout(soon, &mut work).await);
+            commit.send(work).ok();
         })
     }));
 
@@ -299,6 +310,11 @@ async fn a_pointer_committed_while_objects_are_removed_keeps_its_object() {
         storage.before_delete.lock().unwrap().is_none(),
         "nothing was removed, so nothing was interrupted"
     );
+    // Refused or not, whichever the server likes better.
+    let committed = committed.await.unwrap();
+    if !committed.is_finished() {
+        drop(committed.await.unwrap());
+    }
     let committed = fixture.head() != before;
     assert!(
         !committed || fixture.serves("source", fixture.repo.id, wanted).await,
@@ -402,6 +418,211 @@ async fn a_removal_cut_short_at_the_bytes_leaves_a_row_that_promises_nothing() {
     assert!(
         !object().await.uploaded,
         "the row still promises bytes that may be gone"
+    );
+}
+
+/// card_033274aa098f: a pass of a mirror that began right after the clean-up had
+/// asked for one went on beside it.
+#[tokio::test]
+async fn no_pass_of_a_mirror_begins_while_objects_are_removed() {
+    use rg_core::operation_lock::{take_if_free, Subject};
+
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = fixture(directory.path()).await;
+    let row = fixture.store(b"an object nobody needs").await;
+    let storage = Interrupted::new(&fixture.repo_root);
+    let (tell, could_begin) = tokio::sync::oneshot::channel();
+    let clone = Subject::MirrorClone(fixture.repo.id);
+    let repo_root = fixture.repo_root.clone();
+    *storage.before_delete.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let pass = take_if_free(&repo_root, clone).await.unwrap();
+            tell.send(pass.is_some()).ok();
+        })
+    }));
+    let pruned = rg_core::lfs::gc::prune(
+        &fixture.db,
+        &storage,
+        &fixture.repo_root,
+        LfsRepository {
+            id: fixture.repo.id,
+            owner: "source",
+            name: REPO,
+        },
+        &fixture.repo_root.join(format!("source/{REPO}.git")),
+        std::slice::from_ref(&row.oid),
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pruned.deleted, [row.oid]);
+    assert!(!could_begin.await.unwrap(), "a pass could begin meanwhile");
+    let after = take_if_free(&fixture.repo_root, clone).await.unwrap();
+    assert!(after.is_some(), "the clone is not given back");
+}
+
+/// card_033274aa098f: a store that is slow to delete kept everybody out until a
+/// hundred objects had gone, longer than anybody waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_clean_up_lets_others_in_between() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = fixture(directory.path()).await;
+    let mut oids = Vec::new();
+    for payload in [b"one".as_slice(), b"two", b"three", b"four"] {
+        oids.push(fixture.store(payload).await.oid);
+    }
+    let mut storage = Interrupted::new(&fixture.repo_root);
+    // Two keys an object: more than a second for each of them.
+    storage.deletes_in = std::time::Duration::from_millis(600);
+    let committing = fixture.clone();
+    let (commit, committed) = tokio::sync::oneshot::channel();
+    *storage.before_delete.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let work = async move {
+                committing.commit("notes.md", "written meanwhile\n").await?;
+                let left = lfs_object_ops::list_by_repo(&committing.db, committing.repo.id);
+                Ok::<_, anyhow::Error>(left.await?.len())
+            };
+            commit.send(tokio::spawn(work)).ok();
+        })
+    }));
+    let pruned = rg_core::lfs::gc::prune(
+        &fixture.db,
+        &storage,
+        &fixture.repo_root,
+        LfsRepository {
+            id: fixture.repo.id,
+            owner: "source",
+            name: REPO,
+        },
+        &fixture.repo_root.join(format!("source/{REPO}.git")),
+        &oids,
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let left = committed.await.unwrap().await.unwrap().unwrap();
+    assert!(left > 0, "the commit waited for the whole clean-up");
+    // What was left goes in the end, or hears why not.
+    assert_eq!(pruned.deleted.len() + pruned.kept.len(), oids.len());
+    assert!(!pruned.deleted.is_empty(), "{pruned:?}");
+}
+
+/// Where the process of the test below that cleans up finds the instance.
+const CLEANS_UP_IN: &str = "PLOMBIR_TEST_LFS_CLEANS_UP_IN";
+
+/// card_033274aa098f: a clean-up that stands still where the bytes go outlives
+/// its lease. An upload on another server took the lease over, stored the object
+/// again, and lost it when the clean-up went on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_stored_again_outlives_a_stalled_clean_up_of_another_server() {
+    const PAYLOAD: &[u8] = b"needed again after all";
+    const SOON: std::time::Duration = std::time::Duration::from_secs(60);
+    async fn appears(file: PathBuf) {
+        while !file.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    if let Some(directory) = std::env::var_os(CLEANS_UP_IN) {
+        let directory = PathBuf::from(directory);
+        let db = rg_db::connect_with_pool(
+            &format!("sqlite://{}", directory.join("test.db").display()),
+            rg_db::TEST_CONNECT_TIMEOUT_SECS,
+            60,
+            4,
+        )
+        .await
+        .unwrap();
+        let repo_root = directory.join("repos");
+        let repo = rg_core::repo::service::find_repo_by_owner_name(&db, "source", REPO)
+            .await
+            .unwrap()
+            .unwrap();
+        let storage = Interrupted::new(&repo_root);
+        *storage.before_delete.lock().unwrap() = Some(Box::new(move || {
+            Box::pin(async move {
+                std::fs::write(directory.join("started"), "").unwrap();
+                tokio::time::timeout(SOON, appears(directory.join("finish")))
+                    .await
+                    .expect("the test is over");
+            })
+        }));
+        let pruned = rg_core::lfs::gc::prune(
+            &db,
+            &storage,
+            &repo_root,
+            LfsRepository {
+                id: repo.id,
+                owner: "source",
+                name: REPO,
+            },
+            &repo_root.join(format!("source/{REPO}.git")),
+            &[oid_of(PAYLOAD)],
+            chrono::Utc::now(),
+        )
+        .await;
+        pruned.unwrap();
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = fixture(directory.path()).await;
+    fixture.store(PAYLOAD).await;
+    let mut server = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "lfs_race_tests::an_object_stored_again_outlives_a_stalled_clean_up_of_another_server",
+        ])
+        .env(CLEANS_UP_IN, directory.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(SOON, appears(directory.path().join("started")))
+        .await
+        .expect("the other server never got to the bytes");
+    fixture
+        .db
+        .execute_unprepared("UPDATE lfs_objects SET publisher_since = '2020-01-01T00:00:00Z'")
+        .await
+        .unwrap();
+
+    let spool = fixture.repo_root.join("upload.tmp");
+    std::fs::write(&spool, PAYLOAD).unwrap();
+    let uploading = fixture.clone();
+    let mut upload = tokio::spawn(async move {
+        rg_core::lfs::service::store_object_from_file(
+            &uploading.db,
+            uploading.repo.id,
+            &LocalBlobStorage::new(&uploading.repo_root),
+            &uploading.repo_root,
+            &oid_of(PAYLOAD),
+            &spool,
+            PAYLOAD.len() as i64,
+        )
+        .await
+    });
+    // It waits for the clean-up, or is done before that goes on.
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut upload).await;
+    std::fs::write(directory.path().join("finish"), "").unwrap();
+    assert!(server.wait().unwrap().success(), "the clean-up failed");
+    match early {
+        Ok(stored) => stored,
+        Err(_) => upload.await,
+    }
+    .unwrap()
+    .expect("the upload is taken");
+
+    let row = lfs_object_ops::find_by_repo_and_oid(&fixture.db, fixture.repo.id, &oid_of(PAYLOAD))
+        .await
+        .unwrap()
+        .expect("the upload recorded the object");
+    assert!(row.uploaded);
+    let key = lfs_object_key("source", REPO, &oid_of(PAYLOAD), true).unwrap();
+    let stored = LocalBlobStorage::new(&fixture.repo_root).exists(&key).await;
+    assert!(
+        stored.unwrap(),
+        "the row promises an object that the clean-up deleted after it was stored again"
     );
 }
 

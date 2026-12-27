@@ -266,6 +266,31 @@ button {
   vertical-align: middle;
 }
 
+/* Without .btn and without a rule of the page's own, these were the browser's
+   gray boxes. `:where` weighs nothing, so what a page says still wins. */
+:where(.btn-primary, .btn-secondary, .btn-outline, .btn-danger) {
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+:where(.btn-secondary) {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+
+:where(.btn-secondary):where(:hover:not(:disabled)) {
+  background: var(--bg-hover);
+}
+
+:where(.btn-secondary):where(:disabled) {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;
@@ -480,6 +505,7 @@ main > .search-page {
 
 main > .login-page,
 main > .reset-page {
+  display: flex;
   min-height: calc(100vh - 62px);
   align-items: center !important;
   justify-content: center !important;

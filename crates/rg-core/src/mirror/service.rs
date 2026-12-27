@@ -956,6 +956,7 @@ async fn finish_pass(
         return Ok(SyncOutcome::OwnerDisabled);
     }
     let mut published = None;
+    let mut arrived = None;
     // `{e}` printed the outermost `.context(...)` only, both in the persisted
     // field the UI shows and in the log — under it sits the `git clone
     // --mirror` failure that actually explains the outage (card_a997f30c142c).
@@ -994,6 +995,7 @@ async fn finish_pass(
                             "fetched the LFS objects a mirror pass brought pointers for"
                         );
                     }
+                    arrived = Some(pass);
                     None
                 }
                 Ok(pass) => Some(super::lfs::describe_shortfall(&pass.failed)),
@@ -1012,6 +1014,17 @@ async fn finish_pass(
             match publish_mirrored_refs(db, repo_root, mirror.repo_id, clone_path).await {
                 Ok(moved) => {
                     published = Some(moved);
+                    let remembered = match arrived {
+                        Some(pass) => pass.remember(clone_path).await,
+                        None => Ok(()),
+                    };
+                    if let Err(error) = remembered {
+                        tracing::warn!(
+                            repo_id = mirror.repo_id,
+                            error = %format!("{error:#}"),
+                            "the next pass of a mirror reads the same history for LFS objects again"
+                        );
+                    }
                     lfs
                 }
                 Err(e) => Some(match lfs {
@@ -2757,6 +2770,53 @@ mod tests {
         );
         git_out(&checkout, &["pull", "-q"]);
         assert_eq!(git_out(&checkout, &["rev-parse", "HEAD"]), second);
+    }
+
+    /// card_033274aa098f: the record that the objects of these refs had arrived was
+    /// written before the refs were published. When that failed for a day, the
+    /// clean-up took the objects no ref named, and no later pass asked for them.
+    #[tokio::test]
+    async fn objects_are_asked_for_again_until_their_refs_are_published() {
+        let (db, repo_id, _) = update_fixture().await;
+        let mirror = rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let repo_root = directory.path().join("repos");
+        let served = repo_root.join("mirror-race-owner/mirror-race-repo.git");
+        let (upstream, _) = small_upstream(directory.path());
+        std::fs::create_dir_all(&repo_root).unwrap();
+        let clone = mirror_clone_path(&repo_root, repo_id);
+        let (from, to) = (upstream.to_str().unwrap(), clone.to_str().unwrap());
+        git_out(&repo_root, &["clone", "--mirror", "-q", from, to]);
+        let record = clone.join(super::super::lfs::SYNCED_TIPS_FILE);
+
+        for (published, status) in [(false, STATUS_ERROR), (true, STATUS_ACTIVE)] {
+            if published {
+                std::fs::create_dir_all(&served).unwrap();
+                git_out(&served, &["init", "-q", "--bare", "-b", "main"]);
+            }
+            finish_pass(
+                &db,
+                &mirror,
+                &repo_root,
+                &clone,
+                None,
+                Ok(0),
+                MirrorTransportPolicy::default(),
+                &crate::storage_quota::StorageLimits::default(),
+                None,
+            )
+            .await
+            .expect("finish the pass");
+            let row = rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.status, status, "{:?}", row.last_sync_error);
+            assert_eq!(record.exists(), published);
+        }
     }
 
     /// Counts every question the hooks put to CI, so a mirror pass can be

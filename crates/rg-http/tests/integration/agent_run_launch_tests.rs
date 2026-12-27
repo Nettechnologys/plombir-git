@@ -3558,6 +3558,106 @@ async fn an_external_runner_gets_the_key_and_token_and_no_secret() {
     assert!(!api.contains(MODEL_KEY) && !api.contains(&token), "{api}");
 }
 
+/// card_56d217c67ca2: an agent run's job keeps an older runner from no other.
+/// A runner that cannot start the egress proxy is handed the next job it can
+/// run, one that knows no steps the next without them, and either is told to
+/// upgrade only when none is left. The run's job stays for a newer one.
+#[tokio::test]
+async fn an_older_runner_is_handed_the_jobs_behind_an_agent_runs() {
+    use rg_db::ops::pipeline_ops;
+    let f = fixture().await;
+    f.assign_in_core(f.alice_id).await;
+    let run = f.runs().await.remove(0);
+    let attempt = f.attempts(run.id).await.remove(0);
+    let agent = pipeline_ops::create_stage(&f.db, attempt.pipeline_id.expect("queued"), "a", 0)
+        .await
+        .unwrap();
+    let pushed = pipeline_ops::create_pipeline(
+        &f.db,
+        f.repo_id,
+        &f.main_sha,
+        "refs/heads/main",
+        "push",
+        None,
+    )
+    .await
+    .unwrap();
+    let build = pipeline_ops::create_stage(&f.db, pushed.id, "build", 0)
+        .await
+        .unwrap();
+    let mut jobs = Vec::new();
+    for (stage, name) in [
+        (agent.id, "agent"),
+        (build.id, "stepped"),
+        (build.id, "plain"),
+        (build.id, "last"),
+    ] {
+        let job = pipeline_ops::create_job(
+            &f.db, stage, name, "true", None, None, None, None, None, None, false, None, None, None,
+        )
+        .await
+        .unwrap();
+        jobs.push(job.id);
+    }
+    let &[agent, stepped, plain, last] = &jobs[..] else {
+        panic!("four jobs");
+    };
+    rg_db::ops::pipeline_step_ops::create_job_steps(
+        &f.db,
+        stepped,
+        &serde_json::json!([{ "name": "One", "run": "true" }]).to_string(),
+        &["One".to_string()],
+    )
+    .await
+    .unwrap();
+    let (runner, token) =
+        rg_db::ops::runner_ops::register_runner(&f.db, f.repo_id, "old", "[]", None, None, None)
+            .await
+            .unwrap();
+
+    for (protocol, handed) in [
+        (1, Some(plain)),
+        (rg_core::ci::COMPOSITE_FILES_PROTOCOL, Some(stepped)),
+        (1, Some(last)),
+        (rg_core::ci::COMPOSITE_FILES_PROTOCOL, None),
+        (1, None),
+    ] {
+        let response = f
+            .http
+            .get(format!(
+                "{}/api/v1/runners/{}/jobs/poll?timeout=2",
+                f.base, runner.id
+            ))
+            .bearer_auth(&token)
+            .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, protocol.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap();
+        match handed {
+            Some(job) => assert_eq!(
+                (status.as_u16(), body["job_id"].as_i64()),
+                (200, Some(job)),
+                "protocol {protocol}: {body}"
+            ),
+            None => {
+                let error = body["error"].as_str().unwrap_or_default();
+                assert_eq!(status, 426, "protocol {protocol}: {body}");
+                assert!(
+                    error.contains(&format!("job #{agent} ")) && error.contains("egress proxy"),
+                    "protocol {protocol}: {error}"
+                );
+            }
+        }
+    }
+    let waiting = pipeline_ops::get_job(&f.db, agent).await.unwrap().unwrap();
+    assert_eq!(
+        (waiting.status.as_str(), waiting.runner_id),
+        ("pending", None)
+    );
+}
+
 /// A job of an attempt the run has finished is handed to nobody: the poll
 /// says why, and the pipeline is settled failed instead of offered again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

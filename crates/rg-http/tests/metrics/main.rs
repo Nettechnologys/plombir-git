@@ -30,6 +30,7 @@ use std::sync::LazyLock;
 #[path = "../integration/common/mod.rs"]
 mod common;
 
+mod credential_table_tests;
 mod import_metric_funnel_tests;
 mod method_label_tests;
 mod repo_deletion_metric_tests;

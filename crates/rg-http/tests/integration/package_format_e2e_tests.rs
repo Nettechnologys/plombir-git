@@ -192,12 +192,12 @@ pub(crate) fn zip_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
     output.into_inner()
 }
 
-struct PackageCase {
-    package_type: &'static str,
-    name: &'static str,
-    version: &'static str,
-    filename: &'static str,
-    body: Vec<u8>,
+pub(crate) struct PackageCase {
+    pub(crate) package_type: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) version: &'static str,
+    pub(crate) filename: &'static str,
+    pub(crate) body: Vec<u8>,
 }
 
 enum YankedIndexEncoding {
@@ -212,9 +212,9 @@ enum YankedIndexEncoding {
     },
 }
 
-struct ProtocolIndexCase {
+pub(crate) struct ProtocolIndexCase {
     package_type: &'static str,
-    segments: &'static [&'static str],
+    pub(crate) segments: &'static [&'static str],
     live_marker: &'static str,
     yanked: YankedIndexEncoding,
 }
@@ -225,7 +225,7 @@ struct ProtocolIndexCase {
 /// The census below derives the expected package types independently from the
 /// production adapters, so adding a protocol endpoint without choosing one of
 /// these two yank encodings makes the test fail.
-fn protocol_index_cases() -> [ProtocolIndexCase; 8] {
+pub(crate) fn protocol_index_cases() -> [ProtocolIndexCase; 8] {
     [
         ProtocolIndexCase {
             package_type: "cargo",
@@ -299,7 +299,7 @@ fn protocol_index_cases() -> [ProtocolIndexCase; 8] {
     ]
 }
 
-fn package_cases() -> Vec<PackageCase> {
+pub(crate) fn package_cases() -> Vec<PackageCase> {
     let cargo_toml = br#"[package]
 name = "matrix-cargo"
 version = "1.0.0"

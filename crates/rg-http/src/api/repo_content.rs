@@ -2312,33 +2312,6 @@ async fn commit_author(
 
 // ── File creation/update/delete handlers ──────────────────────────
 
-/// The commit a branch an edit creates starts from. `from` is read as `?ref=` of
-/// the page the author was looking at is, so that the branch starts from what
-/// they saw.
-fn new_branch_start(repo_path: &std::path::Path, from: &str) -> anyhow::Result<String> {
-    let nothing = || {
-        rg_core::error::invalid_request("`from` names no branch, tag or commit of this repository")
-    };
-    let repo = rg_git::repository::open(repo_path)
-        .map_err(|e| crate::error::repository_storage_open_error(repo_path, e))?;
-    let id = match resolve_client_ref(&repo, from, repo_path) {
-        Ok(id) => id,
-        Err(error) if error.is::<rg_core::error::NotFound>() => return Err(nothing()),
-        Err(error) => return Err(error),
-    };
-    let object = id.object().with_context(|| {
-        format!(
-            "reading the start '{from}' of a new branch in {}",
-            repo_path.display()
-        )
-    })?;
-    // A tag may name a tree or a file.
-    if object.kind != gix::object::Kind::Commit {
-        return Err(nothing());
-    }
-    Ok(id.to_string())
-}
-
 /// Create or update a file in a repository.
 /// POST /api/v1/repos/:owner/:name/contents/:path
 #[utoipa::path(
@@ -2390,22 +2363,6 @@ pub async fn create_or_update_file(
     let branch = req.branch.unwrap_or(repo_model.default_branch.clone());
     let repo_path = state.repo_root.join(format!("{}/{}.git", owner, repo));
 
-    let new_branch_from = match req.from.clone() {
-        Some(from) => {
-            let repo_path = repo_path.clone();
-            match rg_core::blocking::run_blocking_git(
-                "reading what a new branch starts from",
-                move || new_branch_start(&repo_path, &from),
-            )
-            .await
-            {
-                Ok(commit) => Some(commit),
-                Err(e) => return AppError::from(e).into_response(),
-            }
-        }
-        None => None,
-    };
-
     // Only such content can be a lossy reading, so ordinary edits cost nothing.
     if let Some(replaced_sha) = req.sha.clone().filter(|_| req.content.contains('\u{FFFD}')) {
         let (repo_path, path) = (repo_path.clone(), path.clone());
@@ -2430,7 +2387,7 @@ pub async fn create_or_update_file(
         &req.content,
         &req.message,
         &branch,
-        new_branch_from.as_deref(),
+        req.from.as_deref(),
         req.sha.as_deref(),
         &user.username,
         &user.email,

@@ -505,6 +505,22 @@ pub async fn keep_storage_for_upload(
     storage_under(db, repo_id, lock).await
 }
 
+/// [`keep_storage_for_upload`] for a large file, an LFS object or a layer of an
+/// image. None of the repository is deleted either while this is held
+/// ([`super::objects`]): what is stored may be there already, and about to go as
+/// unused. Waited for a while, and refused as [`crate::error::TryAgain`].
+pub async fn keep_objects_for_upload(
+    db: &DatabaseConnection,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+) -> Result<StorageInPlace> {
+    let mut place = keep_storage_for_upload(db, repo_root, repo_id).await?;
+    let objects = super::objects::keep(repo_root, repo_id);
+    // Taken under the first, which it holds along.
+    place.lock = place.lock.scope(objects).await?;
+    Ok(place)
+}
+
 async fn storage_under(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -5664,8 +5680,10 @@ pub struct FileEditOutcome {
 /// - `content`: File content (UTF-8 string)
 /// - `message`: Commit message
 /// - `branch`: Target branch
-/// - `new_branch_from`: The full id of the commit a new `branch` starts from.
-///   Without it the branch has to exist, except in a repository with none.
+/// - `new_branch_from`: The branch, tag or commit a new `branch` starts from, read
+///   as `?ref=` of the page the author was looking at is, so that it starts from
+///   what they saw. Without it the branch has to exist, except in a repository
+///   with none.
 /// - `sha`: Blob SHA of the file being updated (required for updates to prevent overwrites)
 // Wide by design: threads the full write-a-commit context (repo identity, path, content, author).
 #[allow(clippy::too_many_arguments)]
@@ -5716,6 +5734,11 @@ pub async fn create_or_update_file(
         if !repo_path.exists() {
             bail!("repository path not found: {:?}", repo_path);
         }
+        // Only now that the objects are kept: what the start alone needed would go
+        // with the ref that names it.
+        let new_branch_from = new_branch_from
+            .map(|from| new_branch_start(&repo_path, &from))
+            .transpose()?;
         let previous_head_sha = try_get_branch_sha(&repo_path, &branch)?;
         // The commit the edit is made on top of. For a branch the edit creates
         // it is the one the author was looking at, and so the tree the file is
@@ -5816,6 +5839,31 @@ pub async fn create_or_update_file(
         })
     });
     objects.scope(edit).await
+}
+
+/// The commit that `from` names, for a branch an edit creates.
+fn new_branch_start(repo_path: &std::path::Path, from: &str) -> Result<String> {
+    let nothing = || {
+        crate::error::invalid_request("`from` names no branch, tag or commit of this repository")
+    };
+    let repo = rg_git::repository::open(repo_path)
+        .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
+    let id = match super::refs::resolve_client_ref(&repo, from, repo_path) {
+        Ok(id) => id,
+        Err(error) if error.is::<crate::error::NotFound>() => return Err(nothing()),
+        Err(error) => return Err(error),
+    };
+    let object = id.object().with_context(|| {
+        format!(
+            "reading the start '{from}' of a new branch in {}",
+            repo_path.display()
+        )
+    })?;
+    // A tag may name a tree or a file.
+    if object.kind != gix::object::Kind::Commit {
+        return Err(nothing());
+    }
+    Ok(id.to_string())
 }
 
 #[derive(Debug, Clone)]

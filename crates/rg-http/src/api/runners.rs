@@ -889,7 +889,7 @@ pub async fn poll_job(
     let timeout_secs = query.timeout.unwrap_or(30).min(300);
     let protocol = runner_protocol(&headers);
     let runs_steps = protocol >= rg_core::ci::STEPS_PROTOCOL;
-    let confines_egress = protocol >= rg_core::ci::EGRESS_PROTOCOL;
+    let confines_egress = confines_egress(protocol);
 
     // Use tokio::time::timeout to wrap a polling loop
     let poll_future = async {
@@ -936,7 +936,8 @@ pub async fn poll_job(
                     let (resp, encrypted_mask, run_token) =
                         prepare_dispatch(&state, runner_id, protocol, job.clone()).await?;
                     // A runner that cannot hold an agent run's job to its
-                    // allowlist would run it with an open network.
+                    // allowlist would run it with an open network. It is here
+                    // when nothing it could run is behind ([`runnable_from`]).
                     if resp.egress.is_some() && !confines_egress {
                         return Err(egress_protocol_refusal(runner_id, &job));
                     }
@@ -1340,6 +1341,12 @@ fn runner_protocol(headers: &HeaderMap) -> u32 {
         .unwrap_or(0)
 }
 
+/// Whether a runner of `protocol` holds an agent run's job to its network
+/// allowlist (ADR-0001 D8).
+fn confines_egress(protocol: u32) -> bool {
+    protocol >= rg_core::ci::EGRESS_PROTOCOL
+}
+
 /// The runner a poll came from.
 struct PollingRunner<'a> {
     id: i64,
@@ -1349,9 +1356,11 @@ struct PollingRunner<'a> {
     protocol: u32,
 }
 
-/// What a job of steps needs that the polling runner is too old for.
+/// What a job needs that the polling runner is too old for.
 #[derive(Clone, Copy, PartialEq)]
 enum Lacking {
+    Egress,
+    Steps,
     Services,
     ScopedSecrets,
     JavascriptActions,
@@ -1363,6 +1372,8 @@ enum Lacking {
 impl Lacking {
     fn refusal(self, runner_id: i64, job: &rg_db::entities::pipeline_job::Model) -> Response {
         match self {
+            Self::Egress => egress_protocol_refusal(runner_id, job),
+            Self::Steps => steps_protocol_refusal(runner_id, job),
             Self::Services => services_protocol_refusal(runner_id, job),
             Self::ScopedSecrets => scoped_secrets_protocol_refusal(runner_id, job),
             Self::JavascriptActions => javascript_protocol_refusal(runner_id, job),
@@ -1389,18 +1400,29 @@ impl Lacking {
     }
 }
 
-/// What a runner of `protocol` lacks for `job`, read off the job's row alone,
-/// so a job can be passed over before anything is prepared for it. A column
-/// that cannot be read lacks nothing: [`prepare_dispatch`] refuses the job.
+/// What a runner of `protocol` lacks for `job`, read off the job's row and
+/// whether it is one of `agent_jobs`, so a job can be passed over before anything
+/// is prepared for it. A column that cannot be read lacks nothing:
+/// [`prepare_dispatch`] refuses the job.
 ///
 /// Of what came with [`rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL`] a job waits
 /// only for expressions that no workflow could have before
 /// ([`asks_in_new_words`]). The rest older runners did in their own way in
 /// workflows that ran then, and still do; the log of such a job names it
 /// ([`StoredJobContext::done_otherwise_by`]).
-fn lacking(job: &rg_db::entities::pipeline_job::Model, protocol: u32) -> Option<Lacking> {
+fn lacking(
+    job: &rg_db::entities::pipeline_job::Model,
+    protocol: u32,
+    agent_jobs: &std::collections::HashSet<i64>,
+) -> Option<Lacking> {
     if protocol >= rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL {
         return None;
+    }
+    if !confines_egress(protocol) && agent_jobs.contains(&job.id) {
+        return Some(Lacking::Egress);
+    }
+    if protocol < rg_core::ci::STEPS_PROTOCOL && job.steps.is_some() {
+        return Some(Lacking::Steps);
     }
     let steps: Vec<serde_json::Value> = stored(job.steps.as_deref());
     let context: StoredJobContext = stored(job.job_context.as_deref());
@@ -1442,14 +1464,29 @@ fn stored<T: serde::de::DeserializeOwned + Default>(column: Option<&str>) -> T {
 
 /// `first`, the oldest job `runner` could be handed, or the next one behind it
 /// that the runner is new enough for. With none in reach, `426` naming `first`
-/// (card_201c1acaec2e). A job passed over says in its log why it waits, where
-/// [`Lacking::said_in_the_log`] has it.
+/// (card_201c1acaec2e), or `first` itself when it is an agent run's. A job passed
+/// over says in its log why it waits, where [`Lacking::said_in_the_log`] has it.
 async fn runnable_from(
     state: &AppState,
     first: rg_db::entities::pipeline_job::Model,
     runner: &PollingRunner<'_>,
 ) -> Result<rg_db::entities::pipeline_job::Model, Response> {
-    let Some(lack) = lacking(&first, runner.protocol) else {
+    // That a job is an agent run's is in its pipeline, not in its row.
+    let agent_jobs = if confines_egress(runner.protocol) {
+        Default::default()
+    } else {
+        rg_db::ops::pipeline_ops::pending_agent_jobs(&state.db, runner.repo_id)
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    runner_id = runner.id,
+                    error = %format!("{error:#}"),
+                    "poll_job: the waiting jobs of agent runs could not be read"
+                );
+                AppError::from(error).into_response()
+            })?
+    };
+    let Some(lack) = lacking(&first, runner.protocol, &agent_jobs) else {
         return Ok(first);
     };
     // Each line is a write, and a poll comes every three seconds: past the first
@@ -1465,7 +1502,7 @@ async fn runnable_from(
         runner.labels,
         first.id,
         |job| {
-            let lack = lacking(job, runner.protocol);
+            let lack = lacking(job, runner.protocol, &agent_jobs);
             if let Some(why) = lack.and_then(Lacking::said_in_the_log) {
                 if to_explain.len() < EXPLAINED_AT_ONCE {
                     to_explain.push((job.id, why));
@@ -1480,6 +1517,9 @@ async fn runnable_from(
     }
     match next {
         Ok(Some(job)) => Ok(job),
+        // The poll refuses it, once `prepare_dispatch` has settled the job of an
+        // attempt that has ended.
+        Ok(None) if lack == Lacking::Egress => Ok(first),
         Ok(None) => Err(lack.refusal(runner.id, &first)),
         Err(error) => {
             tracing::error!(

@@ -26,29 +26,30 @@
 //!   afterwards, so until then the object looks exactly like an old orphan.
 //!
 //! Nothing is removed on the strength of an old answer: [`prune`] reads the
-//! refs again itself, after the administrator chose, and each object goes only
-//! under its row's publication lease, taken by a conditional `UPDATE` that
-//! repeats the age and lease checks. The lease is held while the bytes are
-//! deleted and the row goes last, so an upload of the same object in that
-//! window waits and publishes fresh bytes rather than reusing ones about to
-//! disappear (card_10864c45e31e).
+//! refs again itself, after the administrator chose, and the history behind them
+//! as they were at that moment.
 //!
-//! The refs are read once more with the leases taken. If one has moved since the
-//! history was read, the leases are given back and the history is read again; a
-//! repository whose refs do not hold still keeps the object. What is published
-//! after that has asked first: a commit made through the API or by applying a
-//! suggestion marks the objects it names (`crate::lfs::hold`) and is refused
-//! while one of them is leased (card_a4d189b0974c). A push that points a branch
-//! back at old history without the LFS client's batch request marks nothing, and
-//! in that last moment can still name an object that goes.
+//! ## Beside everything else that goes on
 //!
-//! Nor does a lease outlast a removal that stalls. It is renewed before each
-//! object, not while that object's bytes are being deleted. A removal held up
-//! there for longer than an upload waits before it takes a lease over can wake
-//! up and delete the bytes that upload has just stored or reused. The row then
-//! stays, because the lease is no longer the removal's, but it names bytes that
-//! are gone until somebody uploads them again. Closing either window takes a
-//! lock on the objects that the server's writers share with the clean-up.
+//! The history takes long to read, and is read while others go on working. Then
+//! the objects go, a few at a time, and only while the clean-up has the lock on
+//! the objects of the repository to itself ([`crate::repo::objects`]). Whoever
+//! moves a ref shares it, a push without git-lfs among them, and so does whoever
+//! stores an LFS object. So with the lock in hand
+//!
+//! * the refs stand still. If one leads to something that was not read, nothing
+//!   is removed and the history is read again;
+//! * nobody stores or reuses an object that is being removed, however long that
+//!   takes. An upload waits, and then stores its bytes anew.
+//!
+//! The clean-up never waits for the lock. While somebody else has it, or it cannot
+//! be had, the objects stay, and the answer says why.
+//!
+//! The batch API takes no lock to say that an object is stored: it claims the row
+//! ([`crate::lfs::service::claim_stored_object`]). So a removal begins with the
+//! row's publication lease, taken by one `UPDATE` that repeats the checks of age,
+//! and ends with the row (card_10864c45e31e). Cut short in between it leaves a row
+//! that promises nothing.
 //!
 //! ## Shared objects
 //!
@@ -59,7 +60,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -68,7 +69,9 @@ use serde::Serialize;
 
 use crate::blob_storage::BlobStorage;
 use crate::lease::LeaseHold;
+use crate::lfs::pointer::Roots;
 use crate::lfs::service::LfsRepository;
+use crate::operation_lock::{self, OperationLock, Subject};
 use rg_db::entities::lfs_object::Model as LfsObject;
 
 /// How old an object nothing points at must be before it may be removed.
@@ -197,15 +200,24 @@ pub struct KeptObject {
     pub reason: &'static str,
 }
 
-/// Objects leased at a time by [`prune`], and so how many uploads and pushes of
-/// them can meet a lease at once.
+/// Objects [`prune`] removes before it lets others go on.
 const REMOVAL_BATCH: usize = 100;
+
+/// How long it goes on with one batch: whoever writes waits half a minute, and a
+/// slow store can take longer than that over a hundred objects.
+const REMOVAL_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long it leaves them. Whoever waits for the lock asks every 10 ms.
+const PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// How often [`prune`] reads the history again because the refs moved.
 const PRUNE_ATTEMPTS: usize = 3;
 
 /// Remove the objects named in `oids` that are, as of `now`, orphans — and
 /// keep, with a reason, every one that is not.
+///
+/// The caller keeps the repository where it is
+/// ([`crate::repo::service::keep_storage_in_place`]).
 pub async fn prune(
     db: &DatabaseConnection,
     storage: &dyn BlobStorage,
@@ -218,7 +230,7 @@ pub async fn prune(
     Removal {
         db,
         storage,
-        legacy_root: crate::lfs::service::lfs_root(repo_root, repo.owner, repo.name),
+        repo_root,
         repo,
         repo_path,
         cutoff: now - ORPHAN_GRACE,
@@ -232,7 +244,7 @@ pub async fn prune(
 struct Removal<'a> {
     db: &'a DatabaseConnection,
     storage: &'a dyn BlobStorage,
-    legacy_root: PathBuf,
+    repo_root: &'a Path,
     repo: LfsRepository<'a>,
     repo_path: &'a Path,
     cutoff: DateTime<Utc>,
@@ -240,8 +252,8 @@ struct Removal<'a> {
 }
 
 impl Removal<'_> {
-    /// `history_read` runs each time between reading the history and taking
-    /// the first lease; tests move a ref there.
+    /// `history_read` runs each time between reading the history and asking for
+    /// the lock; tests move a ref there.
     async fn run<F, Fut>(
         mut self,
         wanted: BTreeSet<String>,
@@ -256,12 +268,9 @@ impl Removal<'_> {
             if pending.is_empty() {
                 break;
             }
-            // The refs before the history behind them, so that a ref that moves
-            // while it is being read shows up as a change.
-            let refs = self.refs().await?;
-            let unused = self.unused(&pending).await?;
+            let (roots, unused) = self.unused(&pending).await?;
             history_read().await;
-            pending = self.remove(unused, &refs).await?;
+            pending = self.remove(&unused, &roots).await?;
         }
         for oid in &pending {
             self.keep(
@@ -283,24 +292,21 @@ impl Removal<'_> {
         });
     }
 
-    /// Every ref with the object it names.
-    async fn refs(&self) -> Result<Vec<(String, String)>> {
-        let path = self.repo_path.to_path_buf();
-        let mut refs = crate::blocking::run_blocking_git("LFS clean-up ref reading", move || {
-            Ok(rg_git::ref_advertisement::collect(&path)?.refs)
-        })
-        .await
-        .context("failed to read the refs an LFS clean-up depends on")?;
-        refs.sort();
-        Ok(refs)
-    }
-
-    /// The rows of those of `wanted` that nothing needs. The others are kept.
+    /// What the refs lead to now, and the rows of those of `wanted` that nothing
+    /// there needs. The others are kept.
     ///
     /// Read now, after the administrator chose: the list they chose from is
     /// minutes old, and a push may have pointed a ref at one of them since.
-    async fn unused(&mut self, wanted: &BTreeSet<String>) -> Result<Vec<LfsObject>> {
-        let referenced = referenced_oids(self.repo_path, wanted.clone()).await?;
+    async fn unused(&mut self, wanted: &BTreeSet<String>) -> Result<(Roots, Vec<LfsObject>)> {
+        let (path, candidates) = (self.repo_path.to_path_buf(), wanted.clone());
+        let read = crate::blocking::run_blocking_git("LFS reference scan", move || {
+            let roots = Roots::of(&path)?;
+            let referenced = crate::lfs::pointer::oids_needed_by(&path, &roots, &candidates)?;
+            Ok((roots, referenced))
+        });
+        let (roots, referenced) = read
+            .await
+            .context("failed to read which LFS objects the repository's refs point at")?;
         let mut rows: HashMap<String, LfsObject> =
             rg_db::ops::lfs_object_ops::list_by_repo(self.db, self.repo.id)
                 .await?
@@ -329,117 +335,132 @@ impl Removal<'_> {
                 unused.push(row);
             }
         }
-        Ok(unused)
+        Ok((roots, unused))
     }
 
-    /// Remove `unused`, as long as the refs are the ones its history was read
-    /// from. Returns the objects that were not judged because they are not.
-    ///
-    /// The refs are compared after the leases are taken. Whoever marks an
-    /// object before pointing a ref at it ([`crate::lfs::hold`], a push's batch
-    /// request) then either came before the lease, which was refused, or finds
-    /// the lease and does not point the ref. Whoever marks nothing has moved
-    /// the ref by now and is seen here.
-    async fn remove(
-        &mut self,
-        unused: Vec<LfsObject>,
-        refs: &[(String, String)],
-    ) -> Result<BTreeSet<String>> {
-        for (index, batch) in unused.chunks(REMOVAL_BATCH).enumerate() {
-            let token = crate::lease::new_token();
-            let mut leased = Vec::with_capacity(batch.len());
-            for row in batch {
-                let hold = lease_hold(self.db, row.id, &token);
-                match rg_db::ops::lfs_object_ops::lease_unused_for_removal(
-                    self.db,
-                    self.repo.id,
-                    row.id,
-                    &token,
-                    self.cutoff,
-                )
-                .await
-                {
-                    Ok(true) => leased.push((row, hold)),
-                    Ok(false) => {
-                        hold.forget();
-                        self.keep(&row.oid, "an upload or a push of it is in progress");
+    /// Remove `unused`, as long as the refs lead to nothing but `roots`, which its
+    /// history was read from. Returns the objects that have to be judged again
+    /// because a ref leads elsewhere by now.
+    async fn remove(&mut self, unused: &[LfsObject], roots: &Roots) -> Result<BTreeSet<String>> {
+        let mut left = unused;
+        while !left.is_empty() {
+            if left.len() < unused.len() {
+                tokio::time::sleep(PAUSE).await;
+            }
+            let batch = &left[..left.len().min(REMOVAL_BATCH)];
+            let done = match self.alone().await {
+                Ok(objects) => objects.scope(self.remove_batch(batch, roots)).await?,
+                Err(reason) => {
+                    for row in batch {
+                        self.keep(&row.oid, reason);
                     }
-                    Err(error) => {
-                        self.release(&leased, &token).await;
-                        return Err(error);
-                    }
+                    Some(batch.len())
                 }
-            }
-            if leased.is_empty() {
-                continue;
-            }
-            let unchanged = self.refs().await.map(|now| now == refs);
-            if !matches!(unchanged, Ok(true)) {
-                self.release(&leased, &token).await;
-                unchanged?;
-                return Ok(leased
-                    .into_iter()
-                    .map(|(row, _)| row)
-                    .chain(unused.iter().skip((index + 1) * REMOVAL_BATCH))
-                    .map(|row| row.oid.clone())
-                    .collect());
-            }
-            for (position, (row, hold)) in leased.iter().enumerate() {
-                if let Err(error) = self.remove_leased(row, hold, &token).await {
-                    self.release(&leased[position + 1..], &token).await;
-                    return Err(error);
-                }
-            }
+            };
+            let Some(done) = done else {
+                return Ok(left.iter().map(|row| row.oid.clone()).collect());
+            };
+            left = &left[done..];
         }
         Ok(BTreeSet::new())
     }
 
-    /// Delete one object under its row's publication lease, held from before
-    /// the bytes go until the row does: a new upload of the same object waits
-    /// for it instead of finding the old bytes still in place, reusing them and
-    /// losing them a moment later (card_10864c45e31e), and no push is told the
-    /// object is stored.
+    /// The lock on the objects of the repository, or why nothing can be removed.
+    async fn alone(&self) -> std::result::Result<OperationLock, &'static str> {
+        // A pass of a mirror stores its objects first and moves the refs when it
+        // has them all, which can take longer than an object without a ref is
+        // kept. None begins while this is held: the lock on the objects holds it
+        // along.
+        let clone = self.if_free(
+            Subject::MirrorClone(self.repo.id),
+            "its mirror is being synced right now; try again once that is done",
+        );
+        let objects = self.if_free(
+            Subject::Objects(self.repo.id),
+            "something is being pushed to this repository, or stored or changed in it, right \
+             now; try again",
+        );
+        clone.await?.scope(objects).await
+    }
+
+    async fn if_free(
+        &self,
+        subject: Subject,
+        busy: &'static str,
+    ) -> std::result::Result<OperationLock, &'static str> {
+        match operation_lock::take_if_free(self.repo_root, subject).await {
+            Ok(lock) => lock.ok_or(busy),
+            Err(error) => {
+                tracing::warn!(
+                    repo_id = self.repo.id,
+                    error = %format!("{error:#}"),
+                    "unused LFS objects were not removed: nothing tells whether somebody is at \
+                     work in the repository"
+                );
+                Err("the server could not lock the repository's objects; its log says why")
+            }
+        }
+    }
+
+    /// Remove `batch` with the objects of the repository to itself, and say how much
+    /// of it there was time for. Nothing if the refs lead to something else than
+    /// `roots`.
+    async fn remove_batch(&mut self, batch: &[LfsObject], roots: &Roots) -> Result<Option<usize>> {
+        let began = std::time::Instant::now();
+        let path = self.repo_path.to_path_buf();
+        let now =
+            crate::blocking::run_blocking_git("LFS clean-up ref reading", move || Roots::of(&path));
+        let now = now
+            .await
+            .context("failed to read the refs an LFS clean-up depends on")?;
+        if !roots.include(&now) {
+            return Ok(None);
+        }
+        for (done, row) in batch.iter().enumerate() {
+            // At least one, or it would never come to an end.
+            if done > 0 && began.elapsed() >= REMOVAL_TIME {
+                return Ok(Some(done));
+            }
+            self.remove_object(row).await?;
+        }
+        Ok(Some(batch.len()))
+    }
+
+    /// Delete one object under its row's publication lease, held from before the
+    /// bytes go until the row does: meanwhile no push is told that the object is
+    /// stored.
     ///
     /// Cut short from here on, it leaves a row that no longer promises the
     /// bytes: nobody can tell how many of them had gone.
-    async fn remove_leased(
-        &mut self,
-        row: &LfsObject,
-        lease: &LeaseHold,
-        token: &str,
-    ) -> Result<()> {
+    async fn remove_object(&mut self, row: &LfsObject) -> Result<()> {
         use rg_db::ops::lfs_object_ops;
 
-        let removing = lfs_object_ops::removing_token(token);
-        let removal = removal_hold(self.db, row.id, &removing);
-        // The others of the batch went first, however long that took. The
-        // lease runs out for all of them at once unless it is renewed here.
-        let begun = lfs_object_ops::begin_removal(self.db, row.id, token).await?;
-        lease.forget();
-        if !begun {
-            removal.forget();
+        let removing = lfs_object_ops::removing_token(&crate::lease::new_token());
+        let hold = removal_hold(self.db, row.id, &removing);
+        let leased = lfs_object_ops::lease_unused_for_removal(
+            self.db,
+            self.repo.id,
+            row.id,
+            &removing,
+            self.cutoff,
+        );
+        if !leased.await? {
+            hold.forget();
             self.keep(&row.oid, "an upload or a push of it is in progress");
             return Ok(());
         }
-        removal
-            .scope(remove_stored_bytes(
-                self.storage,
-                &self.legacy_root,
-                self.repo,
-                &row.oid,
-            ))
-            .await;
+        let stored = remove_stored_bytes(self.storage, self.repo_root, self.repo, &row.oid);
+        hold.scope(stored).await;
         let deleted =
             lfs_object_ops::delete_leased(self.db, self.repo.id, row.id, &removing).await?;
-        removal.forget();
+        hold.forget();
         if !deleted {
-            // Only a takeover of a lease held past its expiry gets here. The
-            // bytes are gone and the row still promises them, so say so.
+            // Nobody takes the lease of a removal that has the lock.
             tracing::error!(
                 repo_id = self.repo.id,
                 oid = %row.oid,
-                "the lease of an LFS object being removed was taken over before its row went: \
-                 the stored bytes are already deleted"
+                "the row of an LFS object changed while it was removed: the stored bytes are \
+                 already deleted"
             );
             self.keep(&row.oid, "its removal was interrupted; upload it again");
             return Ok(());
@@ -447,32 +468,6 @@ impl Removal<'_> {
         self.outcome.deleted.push(row.oid.clone());
         Ok(())
     }
-
-    /// Give back this removal's own leases. One that cannot be given back runs
-    /// out by itself, and the object's next upload takes it over.
-    async fn release(&self, leased: &[(&LfsObject, LeaseHold)], token: &str) {
-        for (row, hold) in leased {
-            match rg_db::ops::lfs_object_ops::release_publication_lease(self.db, row.id, token)
-                .await
-            {
-                Ok(_) => hold.forget(),
-                Err(error) => tracing::warn!(
-                    repo_id = self.repo.id,
-                    oid = %row.oid,
-                    error = %format!("{error:#}"),
-                    "failed to release the lease of an LFS object that is not removed after all"
-                ),
-            }
-        }
-    }
-}
-
-/// Gives back the lease of an object nothing has been deleted of yet.
-fn lease_hold(db: &DatabaseConnection, id: i64, token: &str) -> LeaseHold {
-    let (db, token) = (db.clone(), token.to_string());
-    LeaseHold::new("the lease of an unused LFS object", async move {
-        rg_db::ops::lfs_object_ops::release_publication_lease(&db, id, &token).await
-    })
 }
 
 /// Leaves an object whose bytes were being deleted as one that is not stored.
@@ -489,7 +484,7 @@ fn removal_hold(db: &DatabaseConnection, id: i64, removing: &str) -> LeaseHold {
 /// caller could repair.
 async fn remove_stored_bytes(
     storage: &dyn BlobStorage,
-    legacy_root: &Path,
+    repo_root: &Path,
     repo: LfsRepository<'_>,
     oid: &str,
 ) {
@@ -513,15 +508,27 @@ async fn remove_stored_bytes(
             );
         }
     }
-    let legacy = legacy_root.join(&oid[..2]).join(oid);
+    let legacy = crate::lfs::service::lfs_root(repo_root, repo.owner, repo.name)
+        .join(&oid[..2])
+        .join(oid);
     for path in [legacy.with_extension("zst"), legacy] {
-        crate::platform::fs::discard_file_async("unused LFS object", &path).await;
+        match operation_lock::remove_file(&path).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => tracing::warn!(
+                repo_id = repo.id,
+                oid,
+                path = %path.display(),
+                %error,
+                "an unused LFS object's file could not be removed; it stays behind once its row goes"
+            ),
+            _ => {}
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn row(oid: &str, age_hours: i64, publishing: bool, now: DateTime<Utc>) -> LfsObject {
         LfsObject {
@@ -537,29 +544,24 @@ mod tests {
         }
     }
 
+    fn git(args: &[&str], cwd: &Path) -> String {
+        let who = [
+            ("GIT_AUTHOR_NAME", "gc"),
+            ("GIT_AUTHOR_EMAIL", "gc@example.invalid"),
+            ("GIT_COMMITTER_NAME", "gc"),
+            ("GIT_COMMITTER_EMAIL", "gc@example.invalid"),
+        ];
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let output = git.run_with_env(args, Some(cwd), &who).unwrap();
+        output.ensure_success().unwrap();
+        output.stdout_str().trim().to_string()
+    }
+
     /// A bare repository with one empty commit and an old stored object no ref
     /// names, and a commit on no ref whose file points at that object.
     async fn repository_with_an_orphan(
         dir: &Path,
     ) -> (DatabaseConnection, PathBuf, LfsObject, String) {
-        let git = |args: &[&str], cwd: &Path| {
-            let output = rg_git::cli_gateway::global_gateway()
-                .as_ref()
-                .unwrap()
-                .run_with_env(
-                    args,
-                    Some(cwd),
-                    &[
-                        ("GIT_AUTHOR_NAME", "gc"),
-                        ("GIT_AUTHOR_EMAIL", "gc@example.invalid"),
-                        ("GIT_COMMITTER_NAME", "gc"),
-                        ("GIT_COMMITTER_EMAIL", "gc@example.invalid"),
-                    ],
-                )
-                .unwrap();
-            output.ensure_success().unwrap();
-            output.stdout_str().trim().to_string()
-        };
         let db = crate::test_support::migrated_memory_database().await;
         let oid = "a".repeat(64);
         let mut old = row(&oid, 48, false, Utc::now());
@@ -615,7 +617,7 @@ mod tests {
         Removal {
             db,
             storage,
-            legacy_root: bare.join("legacy"),
+            repo_root: bare.parent().unwrap(),
             repo: LfsRepository {
                 id: 1,
                 owner: "owner",
@@ -628,18 +630,11 @@ mod tests {
     }
 
     fn point(bare: &Path, name: &str, commit: &str) {
-        rg_git::cli_gateway::global_gateway()
-            .as_ref()
-            .unwrap()
-            .run(&["update-ref", name, commit], Some(bare))
-            .unwrap()
-            .ensure_success()
-            .unwrap();
+        git(&["update-ref", name, commit], bare);
     }
 
     /// card_a4d189b0974c: the history says nothing needs the object, and then
-    /// a ref that does appears. The leases are taken by then; the refs, read
-    /// again, tell.
+    /// a ref that does appears. The refs, read again under the lock, tell.
     #[tokio::test]
     async fn a_ref_that_appears_after_the_history_was_read_keeps_the_object() {
         let dir = tempfile::tempdir().unwrap();
@@ -670,6 +665,82 @@ mod tests {
         assert_eq!(outcome.deleted, [object.oid]);
     }
 
+    /// Where the process of the test below that pushes finds its repository.
+    const PUSHES_IN: &str = "PLOMBIR_TEST_LFS_PUSHES_IN";
+
+    /// card_033274aa098f: a push of old history without git-lfs asks for nothing
+    /// and marks nothing. Here another server is about to move the ref while this
+    /// one cleans up.
+    #[tokio::test]
+    async fn a_push_through_another_server_keeps_the_object_it_names() {
+        if let Some(root) = std::env::var_os(PUSHES_IN) {
+            let root = PathBuf::from(root);
+            let inside = root.clone();
+            let push = crate::blocking::change_repository("pushing", move || {
+                let pointer = std::fs::read_to_string(inside.join("pointer"))?;
+                std::fs::write(inside.join("started"), "")?;
+                while !inside.join("finish").exists() {
+                    anyhow::ensure!(inside.exists(), "the test is over");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                point(&inside.join("repo.git"), "refs/heads/back", &pointer);
+                Ok(())
+            });
+            crate::repo::objects::while_kept(&root, 1, push)
+                .await
+                .unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (db, bare, object, pointer) = repository_with_an_orphan(root).await;
+        std::fs::write(root.join("pointer"), pointer).unwrap();
+        let storage = crate::blob_storage::LocalBlobStorage::new(root);
+        let repo = LfsRepository {
+            id: 1,
+            owner: "owner",
+            name: "repo",
+        };
+        let oids = [object.oid.clone()];
+        let clean_up = || prune(&db, &storage, root, repo, &bare, &oids, Utc::now());
+
+        let mut server = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lfs::gc::tests::a_push_through_another_server_keeps_the_object_it_names",
+            ])
+            .env(PUSHES_IN, root)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !root.join("started").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the other server never got to the push");
+        let meanwhile = clean_up().await.unwrap();
+        std::fs::write(root.join("finish"), "").unwrap();
+        assert!(server.wait().unwrap().success());
+
+        assert_eq!(
+            meanwhile.deleted,
+            Vec::<String>::new(),
+            "the branch was given a file whose object is gone"
+        );
+        assert!(
+            meanwhile.kept[0].reason.contains("try again"),
+            "{meanwhile:?}"
+        );
+        let after = clean_up().await.unwrap();
+        assert_eq!(after.kept[0].reason, "a ref's history points at it");
+        // The control: it goes with the branch, and the lock was given back.
+        point(&bare, "refs/heads/back", "refs/heads/main");
+        assert_eq!(clean_up().await.unwrap().deleted, oids);
+    }
+
     /// Refs that never hold still say nothing about what they need.
     #[tokio::test]
     async fn an_object_is_kept_while_the_refs_keep_changing() {
@@ -682,7 +753,14 @@ mod tests {
             .run(BTreeSet::from([object.oid.clone()]), || async {
                 readings.set(readings.get() + 1);
                 let name = format!("refs/heads/unrelated-{}", readings.get());
-                point(&bare, &name, "refs/heads/main");
+                // One that is there already leads to nothing new.
+                point(&bare, "refs/heads/same", "refs/heads/main");
+                let tree = "refs/heads/main^{tree}";
+                point(
+                    &bare,
+                    &name,
+                    &git(&["commit-tree", tree, "-m", &name], &bare),
+                );
             })
             .await
             .unwrap();
@@ -690,6 +768,44 @@ mod tests {
         assert_eq!(readings.get(), PRUNE_ATTEMPTS);
         assert_eq!(outcome.deleted, Vec::<String>::new());
         assert!(outcome.kept[0].reason.contains("kept changing"));
+    }
+
+    /// The other reasons to leave an object for later: a pass of the mirror, which
+    /// may have stored it days ago for refs it has yet to publish, and a file
+    /// system that is out of locks. One that never had any has a single server on
+    /// it, which knows what it is doing itself.
+    #[tokio::test]
+    async fn an_object_is_kept_while_the_lock_cannot_be_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (db, bare, object, _) = repository_with_an_orphan(root).await;
+        let storage = crate::blob_storage::LocalBlobStorage::new(root.join("blobs"));
+        let clean_up = || async {
+            let wanted = BTreeSet::from([object.oid.clone()]);
+            let run = removal(&db, &storage, &bare).run(wanted, || async {});
+            run.await.unwrap()
+        };
+
+        let pass = operation_lock::take(root, Subject::MirrorClone(1));
+        let pass = pass.await.unwrap();
+        let outcome = clean_up().await;
+        assert!(outcome.kept[0].reason.contains("mirror"), "{outcome:?}");
+        drop(pass);
+
+        #[cfg(unix)]
+        {
+            operation_lock::faults::refuse(root, libc::ENOLCK);
+            let outcome = clean_up().await;
+            assert!(outcome.kept[0].reason.contains("lock"), "{outcome:?}");
+            operation_lock::faults::refuse(root, libc::EOPNOTSUPP);
+            let writer = crate::repo::objects::keep(root, 1).await.unwrap();
+            let outcome = clean_up().await;
+            assert!(outcome.kept[0].reason.contains("pushed"), "{outcome:?}");
+            drop(writer);
+        }
+        assert_eq!(clean_up().await.deleted, [object.oid.as_str()]);
+        #[cfg(unix)]
+        operation_lock::faults::clear(root);
     }
 
     #[test]

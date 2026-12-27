@@ -3826,6 +3826,53 @@ async fn commit_status_parent_delete_is_portable() {
     exercise_commit_status_parent_delete_contract(&db, repo.id, owner.id).await;
 }
 
+/// card_033274aa098f: a layer that is pushed again is new to the collector of
+/// unused ones, and its row stays the one there is.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn an_image_layer_pushed_again_is_a_day_younger() {
+    use rg_db::ops::oci_ops::{find_blob, find_or_create_repo, insert_blob};
+
+    let database_url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    let db = rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 2)
+        .await
+        .expect("connect to test database");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let name = format!("layers{}", &suffix[..10]);
+    let mail = format!("{name}@example.invalid");
+    let owner = rg_db::ops::user_ops::create_user(&db, &name, &mail, "unused", "Layers")
+        .await
+        .unwrap();
+    let repo = rg_db::ops::repo_ops::create(&db, namespace_repo(owner.id, None, &name))
+        .await
+        .unwrap();
+    let images = find_or_create_repo(&db, repo.id, &format!("{name}/{name}"), owner.id)
+        .await
+        .unwrap()
+        .id;
+    let push = || insert_blob(&db, images, "sha256:layer", "layer", 5, "oci/layer");
+    push().await.unwrap();
+    let first = find_blob(&db, images, "sha256:layer").await.unwrap();
+    let first = first.unwrap();
+    let day_ago = first.created_at - chrono::Duration::days(1);
+    let mut aged: rg_db::entities::oci_blob::ActiveModel = first.clone().into();
+    aged.created_at = Set(day_ago);
+    aged.update(&db).await.unwrap();
+
+    push().await.unwrap();
+    let again = find_blob(&db, images, "sha256:layer").await.unwrap();
+    let again = again.unwrap();
+    assert_eq!((again.id, again.size), (first.id, first.size));
+    assert!(
+        again.created_at >= first.created_at,
+        "{} is not after {}",
+        again.created_at,
+        first.created_at
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
 async fn retention_and_watch_parent_deletes_are_portable() {
@@ -9572,6 +9619,35 @@ async fn held_jobs_are_portable() {
     assert!(pipeline_ops::assign_job(&db, released, runner.id)
         .await
         .unwrap());
+
+    // An older runner passes over the jobs of agent runs, which their pipeline
+    // tells and not their row: all that wait, and no other job.
+    let mut waiting = Vec::new();
+    for (trigger, stages) in [("push", 1), (pipeline_ops::AGENT_RUN_TRIGGER, 2)] {
+        let pipeline = pipeline_ops::create_pipeline(
+            &db,
+            repo.id,
+            "2123456789012345678901234567890123456789",
+            "refs/heads/main",
+            trigger,
+            None,
+        )
+        .await
+        .unwrap();
+        for order in 0..stages {
+            let stage = pipeline_ops::create_stage(&db, pipeline.id, "work", order)
+                .await
+                .unwrap();
+            waiting.push(job(stage.id, "work").await);
+        }
+    }
+    let mut agent_jobs = pipeline_ops::pending_agent_jobs(&db, repo.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>();
+    agent_jobs.sort_unstable();
+    assert_eq!(agent_jobs, waiting[1..]);
 }
 
 /// Put `main` and `feature` into a bare repository at `repo_root/<owner>/<name>.git`

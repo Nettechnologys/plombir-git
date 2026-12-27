@@ -61,3 +61,49 @@ describe('CSS custom properties', () => {
 		expect(root).toContain('color-scheme: dark;');
 	});
 });
+
+// What a walk through the pages in a browser showed: each of these looked
+// broken without anything failing.
+describe('Page styles', () => {
+	const read = (path: string) => readFileSync(join(src, path), 'utf8');
+	/** The declarations of every rule whose selector list has `selector`. */
+	const declarations = (css: string, selector: string) =>
+		[...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+			.filter(([, selectors]) =>
+				selectors.replace(/\/\*[\s\S]*?\*\//g, '').split(',').some((one) => one.trim() === selector),
+			)
+			.map(([, , body]) => body)
+			.join('');
+	const pull = 'routes/[owner]/[repo]/pulls/[number]/+page.svelte';
+
+	it('put the sign-in and reset cards in the middle of the page', () => {
+		const css = read('lib/app.css');
+		for (const page of ['main > .login-page', 'main > .reset-page']) {
+			// `align-items` and `justify-content` say nothing to a block.
+			expect(declarations(css, page), page).toMatch(/display:\s*flex/);
+		}
+	});
+
+	it('give a button with a variant class alone the look of a button', () => {
+		const shared = read('lib/app.css').match(/:where\(\.btn-primary, \.btn-secondary, \.btn-outline, \.btn-danger\) \{([^}]*)\}/)?.[1];
+		for (const property of ['padding', 'border', 'border-radius', 'font-size']) {
+			expect(shared, property).toMatch(new RegExp(`(^|\\s)${property}:`));
+		}
+		expect(read('lib/app.css')).toMatch(/:where\(\.btn-secondary\) \{[^}]*background:[^}]*color:/);
+	});
+
+	it('show how to comment on a line without a mouse over it', () => {
+		const css = read(pull);
+		expect(declarations(css, '.comment-gutter button:focus-visible')).toMatch(/color: var\(--on-fill\)/);
+		expect(css).toMatch(/@media \(hover: none\) \{\s*\.comment-gutter button \{ color: var\(--accent\); \}/);
+	});
+
+	it('keep the branches of a new pull request inside its form', () => {
+		expect(declarations(read('routes/[owner]/[repo]/pulls/+page.svelte'), '.branch-row')).toMatch(/flex-wrap:\s*wrap/);
+	});
+
+	it('count one changed file in words that fit one', () => {
+		const en = JSON.parse(read('lib/i18n/translations/en.json'));
+		expect(en.pulls.files_changed).toBe(en.pulls.compare.files_changed);
+	});
+});

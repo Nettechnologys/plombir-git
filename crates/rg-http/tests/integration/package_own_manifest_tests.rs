@@ -88,6 +88,78 @@ fn zip_with_a_symlink(path: &str) -> Vec<u8> {
     output.into_inner()
 }
 
+/// `archive` with `more` bytes of members listed and nothing in them.
+///
+/// Each is a long comment, so that it takes few to fill the space.
+fn zip_with_a_directory_of(archive: &[u8], more: usize) -> Vec<u8> {
+    const COMMENT: usize = u16::MAX as usize;
+    let end = archive.len() - 22;
+    assert!(
+        archive[end..].starts_with(b"PK\x05\x06"),
+        "no archive comment"
+    );
+    let number = |at: usize| u32::from_le_bytes(archive[at..at + 4].try_into().unwrap());
+    let (size, listed) = (number(end + 12), number(end + 8) >> 16);
+    let mut padded = archive[..end].to_vec();
+    let added = more / COMMENT;
+    for nth in 0..added {
+        let name = format!("filler-{nth}");
+        let mut record = [0_u8; 46];
+        record[..4].copy_from_slice(b"PK\x01\x02");
+        record[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        record[32..34].copy_from_slice(&u16::MAX.to_le_bytes());
+        padded.extend_from_slice(&record);
+        padded.extend_from_slice(name.as_bytes());
+        padded.resize(padded.len() + COMMENT, b' ');
+    }
+    let size = size + (padded.len() - end) as u32;
+    let listed = u16::try_from(listed as usize + added)
+        .unwrap()
+        .to_le_bytes();
+    let mut tail = archive[end..].to_vec();
+    tail[8..10].copy_from_slice(&listed);
+    tail[10..12].copy_from_slice(&listed);
+    tail[12..16].copy_from_slice(&size.to_le_bytes());
+    padded.extend(tail);
+    padded
+}
+
+/// What the end of a ZIP64 archive says about its list of members.
+struct Claims {
+    /// The length the record gives itself.
+    record: u64,
+    members: u64,
+    size: u64,
+    offset: u64,
+}
+
+/// `archive` with its end written the ZIP64 way, and `lie` applied to it.
+fn zip64(archive: &[u8], lie: impl Fn(&mut Claims)) -> Vec<u8> {
+    let end = archive.len() - 22;
+    let number = |at: usize| u32::from_le_bytes(archive[at..at + 4].try_into().unwrap());
+    let mut claims = Claims {
+        record: 44,
+        members: u64::from(number(end + 8) >> 16),
+        size: u64::from(number(end + 12)),
+        offset: u64::from(number(end + 16)),
+    };
+    lie(&mut claims);
+    let mut out = archive[..end].to_vec();
+    out.extend(b"PK\x06\x06");
+    out.extend(claims.record.to_le_bytes());
+    out.extend([45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    for claim in [claims.members, claims.members, claims.size, claims.offset] {
+        out.extend(claim.to_le_bytes());
+    }
+    out.extend(b"PK\x06\x07\0\0\0\0");
+    out.extend((end as u64).to_le_bytes());
+    out.extend(1_u32.to_le_bytes());
+    out.extend(b"PK\x05\x06\0\0\0\0");
+    out.extend([0xff; 12]);
+    out.extend([0, 0]);
+    out
+}
+
 struct Format {
     name: &'static str,
     package: &'static str,
@@ -319,6 +391,93 @@ async fn a_zip_with_two_manifests_of_its_own_is_refused() {
         registry
             .refuses(format, "two candidates", archive, "more than one")
             .await;
+    }
+}
+
+/// The list of members is held in memory whole, and it can be all there is to
+/// an archive.
+#[tokio::test]
+async fn a_zip_lists_only_so_much() {
+    const MIB: usize = 1024 * 1024;
+    let (base, token) = registry().await;
+    let registry = Registry { base, token };
+    for format in &ZIPS {
+        let archive = zip_archive(&[(format.manifest, format.own)]);
+        registry
+            .refuses(
+                format,
+                "a list of 48 MiB",
+                zip_with_a_directory_of(&archive, 48 * MIB),
+                "lists more",
+            )
+            .await;
+        // Many times the list of any package there is.
+        let (status, answer) = registry
+            .publish(format, zip_with_a_directory_of(&archive, 12 * MIB))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{}: {answer}", format.filename);
+    }
+}
+
+/// It is the list that is bounded, not the package.
+#[tokio::test]
+async fn a_large_zip_with_a_short_list_is_published() {
+    let (base, token) = registry().await;
+    let registry = Registry { base, token };
+    let library = vec![0x5a_u8; 40 * 1024 * 1024];
+    for format in &ZIPS {
+        let archive = zip_archive(&[("lib/native.so", &library), (format.manifest, format.own)]);
+        let (status, answer) = registry.publish(format, archive).await;
+        assert_eq!(status, StatusCode::CREATED, "{}: {answer}", format.filename);
+    }
+}
+
+#[tokio::test]
+async fn a_zip64_archive_is_held_to_what_it_says() {
+    let (base, token) = registry().await;
+    let registry = Registry { base, token };
+    type Lie = fn(&mut Claims);
+    let lies: [(&str, Lie); 6] = [
+        ("a record that goes on", |claims| claims.record = 1 << 40),
+        ("members without number", |claims| claims.members = u64::MAX),
+        ("more members than fit", |claims| claims.members = 1000),
+        ("a list without end", |claims| claims.size = u64::MAX),
+        ("a list longer than the archive", |claims| {
+            claims.size = 1 << 20
+        }),
+        ("a list past the end", |claims| claims.offset = 1 << 40),
+    ];
+    for format in &ZIPS {
+        let archive = zip_archive(&[(format.manifest, format.own)]);
+        for (what, lie) in lies {
+            registry
+                .refuses(format, what, zip64(&archive, lie), "ZIP archive")
+                .await;
+        }
+        let (status, answer) = registry.publish(format, zip64(&archive, |_| ())).await;
+        assert_eq!(status, StatusCode::CREATED, "{}: {answer}", format.filename);
+    }
+}
+
+/// Offsets in an archive count from its own beginning, which need not be the
+/// file's. A package has to open as a ZIP archive all the same.
+#[tokio::test]
+async fn a_zip_may_begin_after_something_else() {
+    let (base, token) = registry().await;
+    let registry = Registry { base, token };
+    for format in &ZIPS {
+        let archive = zip_archive(&[(format.manifest, format.own)]);
+        let after = |stub: &[u8]| [stub, &[0; 1000], &archive].concat();
+        registry
+            .refuses(
+                format,
+                "a script in front",
+                after(b"#!/bin/sh\n"),
+                "invalid",
+            )
+            .await;
+        let (status, answer) = registry.publish(format, after(b"PK\x03\x04")).await;
+        assert_eq!(status, StatusCode::CREATED, "{}: {answer}", format.filename);
     }
 }
 

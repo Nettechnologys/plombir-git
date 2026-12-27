@@ -14,6 +14,8 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use gix::refs::transaction::PreviousValue;
+use gix::refs::Target;
 
 /// Point every `(refname, commit)` of `refs` at its commit, all or none.
 ///
@@ -23,13 +25,64 @@ use anyhow::{Context, Result};
 /// Blocking, and so is every `_blocking` function here: the thread they run on goes
 /// on when its caller is gone, and has to keep the right to write to the repository
 /// for that long. Only the caller has that right to give.
+///
+/// Whatever the refs held before is let go of. Where somebody else may write one of
+/// them at the same time that is their commit: [`keep_new_blocking`] and
+/// [`replace_blocking`] are for those.
 pub fn keep_all_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<()> {
+    keep_if_blocking(repo_path, refs, &PreviousValue::Any)
+}
+
+/// [`keep_all_blocking`], refused if one of the refs is at another commit already.
+pub fn keep_new_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<()> {
+    keep_if_blocking(repo_path, refs, &PreviousValue::MustNotExist)
+}
+
+/// Point `refname` at `commit`, provided that it is still at `was`, or still
+/// missing for `None`. `false` if it is not: somebody else has written it since, and
+/// what they wrote stands.
+pub fn replace_blocking(
+    repo_path: &Path,
+    refname: &str,
+    commit: &str,
+    was: Option<&str>,
+) -> Result<bool> {
+    let expected = match was {
+        Some(was) => PreviousValue::MustExistAndMatch(Target::Object(object_id(was)?)),
+        None => PreviousValue::MustNotExist,
+    };
+    let refs = [(refname.to_string(), commit.to_string())];
+    let Err(error) = keep_if_blocking(repo_path, &refs, &expected) else {
+        return Ok(true);
+    };
+    // Asked of the ref and not of the error: whoever is writing it may as well have
+    // been in the way of its lock.
+    let now = open(repo_path)?
+        .try_find_reference(refname)
+        .with_context(|| format!("failed to read {refname}"))?
+        .and_then(|reference| reference.target().try_id().map(|id| id.to_string()));
+    if now.as_deref() == was {
+        Err(error)
+    } else {
+        Ok(false)
+    }
+}
+
+fn object_id(commit: &str) -> Result<gix::ObjectId> {
+    gix::ObjectId::from_hex(commit.as_bytes())
+        .with_context(|| format!("{commit} is not an object id"))
+}
+
+fn keep_if_blocking(
+    repo_path: &Path,
+    refs: &[(String, String)],
+    expected: &PreviousValue,
+) -> Result<()> {
     if refs.is_empty() {
         return Ok(());
     }
     for (_, commit) in refs {
-        gix::ObjectId::from_hex(commit.as_bytes())
-            .with_context(|| format!("{commit} is not an object id"))?;
+        object_id(commit)?;
     }
     let mut args = vec!["rev-list", "--objects", "--quiet"];
     args.extend(refs.iter().map(|(_, commit)| commit.as_str()));
@@ -46,6 +99,7 @@ pub fn keep_all_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<
         &repo,
         refs.iter()
             .map(|(name, commit)| (name.as_str(), Some(commit.as_str()))),
+        expected,
     )
 }
 
@@ -83,6 +137,7 @@ pub fn release_blocking(repo_path: &Path, refnames: &[String]) -> Result<()> {
     write_refs(
         &open(repo_path)?,
         refnames.iter().map(|name| (name.as_str(), None)),
+        &PreviousValue::Any,
     )
 }
 
@@ -165,12 +220,14 @@ fn open(repo_path: &Path) -> Result<gix::Repository> {
         .with_context(|| format!("failed to open repository: {}", repo_path.display()))
 }
 
-/// Set each ref to its object, or delete it for `None`, in one transaction.
+/// Set each ref to its object, or delete it for `None`, in one transaction, which
+/// is refused if one of them is not as `expected`.
 fn write_refs<'a>(
     repo: &gix::Repository,
     refs: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    expected: &PreviousValue,
 ) -> Result<()> {
-    use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
+    use gix::refs::transaction::{Change, LogChange, RefEdit, RefLog};
 
     let edits = refs
         .map(|(name, object)| {
@@ -181,14 +238,11 @@ fn write_refs<'a>(
             let change = match object {
                 Some(object) => Change::Update {
                     log: LogChange::default(),
-                    expected: PreviousValue::Any,
-                    new: gix::refs::Target::Object(
-                        gix::ObjectId::from_hex(object.as_bytes())
-                            .with_context(|| format!("{object} is not an object id"))?,
-                    ),
+                    expected: expected.clone(),
+                    new: Target::Object(object_id(object)?),
                 },
                 None => Change::Delete {
-                    expected: PreviousValue::Any,
+                    expected: expected.clone(),
                     log: RefLog::AndReference,
                 },
             };
@@ -246,6 +300,43 @@ mod tests {
         git(&bare, &["update-ref", "refs/heads/main", &main]);
         let unreached = commit(&bare, None, "head of a closed pull request");
         (bare, unreached)
+    }
+
+    /// Written only where it was read: another commit there, a ref that has gone and
+    /// one that has come stay as they are. A ref that nobody has changed and that
+    /// still cannot be written is a failure, and not somebody else's turn.
+    #[test]
+    fn a_ref_is_replaced_only_where_it_was_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, first) = repository(temp.path());
+        let [second, third] = ["second", "third"].map(|message| commit(&bare, None, message));
+        let (first, second, third) = (first.as_str(), second.as_str(), third.as_str());
+        let held = || {
+            let refs = under_blocking(&bare, REF).unwrap();
+            refs.into_iter().next().map(|(_, commit)| commit)
+        };
+        let replace = |commit, was| replace_blocking(&bare, REF, commit, was);
+
+        assert!(!replace(second, Some(first)).unwrap(), "there was no ref");
+        assert_eq!(held(), None);
+        assert!(replace(first, None).unwrap());
+        assert!(!replace(second, None).unwrap(), "there was one");
+        assert!(replace(second, Some(first)).unwrap());
+        assert!(!replace(third, Some(first)).unwrap(), "it was at another");
+        assert!(replace(second, Some(second)).unwrap());
+        assert_eq!(held().as_deref(), Some(second));
+
+        git(&bare, &["pack-refs", "--all"]);
+        assert!(!replace(third, Some(first)).unwrap());
+        assert!(!replace(third, None).unwrap(), "a packed ref is one too");
+
+        let lock = bare.join(format!("{REF}.lock"));
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "").unwrap();
+        assert!(replace(third, Some(second)).is_err());
+        assert!(!replace(third, Some(first)).unwrap());
+        assert!(keep_new_blocking(&bare, &[(REF.to_string(), third.to_string())]).is_err());
+        assert_eq!(held().as_deref(), Some(second));
     }
 
     #[tokio::test]

@@ -681,7 +681,7 @@ nothing and is neither less nor more than anything. Two texts are ordered as
 text: `'18' < '9'`. An output and a variable are text, so
 `steps.a.outputs.changed == true` is never true — write `== 'true'` — and
 `inputs.deploy == 'true'` is not either for a `boolean` input. An input of type
-`number` is its text here, which compares with a number as one.
+`number` compares with a number as one, be it a number or its text.
 
 A `matrix.NAME` has the type the matrix gives it. With `on: [true]` write
 `if: matrix.on` or `matrix.on == true`: `matrix.on == 'true'` is false. With
@@ -708,7 +708,12 @@ both are `''`, as on GitHub.
 of the run, in a job's `if:` and a step's alike. `inputs.NAME` keeps the input's
 type, as on GitHub: a `boolean` input is `true` or `false`, so `if:
 inputs.deploy` is false for an unticked box, and `inputs.deploy == true` reads
-as written; every other input is its text. `github.event.inputs.NAME` is the
+as written. A `number` of `workflow_call` is a number, so `if: inputs.count` is
+false for `0`, and for one the caller left out. A `number` of `workflow_dispatch`
+is a text there and here, the one that was typed, and a text is false only when it
+is empty: write `if: inputs.count > 0`. A `string`, a `choice` and an
+`environment` are texts too, `'0'` and `'false'` among them.
+`github.event.inputs.NAME` is the
 `workflow_dispatch` input as the event carries it — always text, so a boolean
 is `'true'` / `'false'`, and `if: github.event.inputs.deploy` alone is true for
 both: compare it, `github.event.inputs.deploy == 'true'`. In a run that was not
@@ -955,8 +960,8 @@ Native `.plombir-git-ci.yml` jobs run on either.
 
 A runner too old for one job is handed the next one it can run, in the order of
 the queue; `426` is its answer only when there is none anywhere behind the first.
-An agent run's job is the exception: a runner that cannot
-start its egress proxy is answered `426` as soon as it is that job's turn.
+An agent run's job is passed over in the same way by a runner that cannot start
+its egress proxy.
 
 #### External runners of an older version
 
@@ -2102,7 +2107,17 @@ The rules:
   `owner/repo/.gitea/workflows/x.yml@ref` is refused; there is no fetcher for it.
 - The called file must declare `on: workflow_call`, and its inputs are checked
   against `with:` — an undeclared input, a missing required one and a wrong type
-  are all refusals.
+  are all refusals. A `workflow_dispatch` input of type `number` may be passed on
+  to a `number` as well as to a `string`; GitHub, for which it is a text, refuses
+  the first. An input of any other type is a text here too, whatever it spells.
+- `with: target: ${{ inputs.target }}` hands on an input of the caller, its name in
+  any case. In a run that has no such input — a `push` of a workflow that declares
+  it for `workflow_dispatch` — it is empty, and a `string` gets the empty text, not
+  its `default`. A `number` or a `boolean` cannot be given one, and GitHub refuses
+  the call: here every job of that call fails with the reason in its log, and the
+  other jobs of the run are not affected. Leave the call out of such a run with
+  `if: github.event_name == 'workflow_dispatch'` on the calling job. An input the
+  caller does not declare is refused by name.
 - `secrets:` accepts only `inherit`. Repository secrets are already scoped to
   every job, so named remapping would be a promise with no mechanism behind it.
 - The called workflow may not declare `concurrency:` — declare it in the caller,

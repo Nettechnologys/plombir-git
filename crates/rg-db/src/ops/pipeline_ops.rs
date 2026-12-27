@@ -1777,6 +1777,38 @@ pub async fn next_pending_job(
         .0)
 }
 
+/// Which of the repository's waiting jobs are agent runs', whether or not their
+/// turn has come.
+pub async fn pending_agent_jobs(
+    db: &DatabaseConnection,
+    repo_id: i64,
+) -> Result<std::collections::HashSet<i64>> {
+    let jobs: Vec<i64> = pending_agent_jobs_query(repo_id)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: find the pending jobs of agent runs")?;
+    Ok(jobs.into_iter().collect())
+}
+
+pub(crate) fn pending_agent_jobs_query(repo_id: i64) -> Select<pipeline_job::Entity> {
+    pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .join(
+            JoinType::InnerJoin,
+            pipeline_job::Relation::PipelineStage.def(),
+        )
+        .join(
+            JoinType::InnerJoin,
+            pipeline_stage::Relation::Pipeline.def(),
+        )
+        .filter(pipeline_job::Column::Status.eq("pending"))
+        .filter(pipeline_job::Column::RunnerId.is_null())
+        .filter(pipeline_job::Column::RepoId.eq(repo_id))
+        .filter(pipeline::Column::TriggerType.eq(AGENT_RUN_TRIGGER))
+}
+
 /// How many jobs a poll reads at first, and how many at most when none of those
 /// is for the runner. Nearly every poll ends in the first page.
 const FIRST_PAGE: u64 = 50;

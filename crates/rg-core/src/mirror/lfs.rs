@@ -14,10 +14,11 @@
 //! refs, the commits its refs pointed at after the last pass whose objects all
 //! arrived ([`SYNCED_TIPS_FILE`]). A pass whose refs still point there costs
 //! no scan and no request at all; one that moved them reads only the commits
-//! since. The file is rewritten only when nothing is missing, so an object the
-//! upstream did not give is asked for again on the next pass, and a server that
-//! stopped between the fetch of the refs and the fetch of the objects starts
-//! the next pass from the old tips rather than from the new ones.
+//! since. The file is rewritten only when nothing is missing and the refs are
+//! published, so an object the upstream did not give is asked for again on the
+//! next pass, one that the clean-up took because no ref named it yet is too, and a
+//! server that stopped between the fetch of the refs and the fetch of the objects
+//! starts the next pass from the old tips rather than from the new ones.
 //!
 //! What was read is only as good as the reading, so the file begins with the
 //! number of it ([`crate::lfs::pointer::READING`]). A record of an earlier
@@ -48,6 +49,26 @@ pub(crate) struct MirrorLfsPass {
     pub fetched: usize,
     /// Objects the new history points at that are still not on this server.
     pub failed: Vec<LfsFetchFailure>,
+    /// The tips whose history was read, if all of its objects are here.
+    complete: Option<Vec<String>>,
+}
+
+impl MirrorLfsPass {
+    /// Let the next pass begin where this one ended. Only once the refs are
+    /// published: until then nothing in the repository names the objects, and an
+    /// unused one goes after a day.
+    pub(crate) async fn remember(self, clone: &Path) -> Result<()> {
+        let Some(tips) = self.complete else {
+            return Ok(());
+        };
+        let clone = clone.to_path_buf();
+        let lease = crate::lease::current();
+        crate::blocking::run_blocking_git("mirror LFS tips record", move || {
+            let _lease = lease;
+            record_synced_tips(&clone, &tips)
+        })
+        .await
+    }
 }
 
 /// Give the mirror's repository the LFS objects that the history its clone
@@ -105,17 +126,9 @@ pub(crate) async fn fetch_new_objects(
         }
     }
 
-    if outcome.failed.is_empty() {
-        let tips_path = clone.to_path_buf();
-        let lease = crate::lease::current();
-        crate::blocking::run_blocking_git("mirror LFS tips record", move || {
-            let _lease = lease;
-            record_synced_tips(&tips_path, &tips)
-        })
-        .await?;
-    }
     Ok(MirrorLfsPass {
         fetched: outcome.fetched,
+        complete: outcome.failed.is_empty().then_some(tips),
         failed: outcome.failed,
     })
 }
@@ -648,11 +661,13 @@ mod tests {
                 .expect("a pass that only the upstream can fail")
             }
         };
+        let published = async |pass: MirrorLfsPass| pass.remember(&clone).await.unwrap();
 
         let outcome = pass(None).await;
         assert_eq!((outcome.fetched, outcome.failed.len()), (1, 0));
         assert_eq!(served(&repo_root, first).await.as_deref(), Some(first));
         assert_eq!(source.batches(), vec![vec![oid_of(first)]]);
+        published(outcome).await;
 
         // Nothing moved upstream: no scan, and not one request.
         assert_eq!(scanned_oids(&clone), None);
@@ -700,6 +715,8 @@ mod tests {
             "the mirror's status must name the missing object: {message}"
         );
 
+        published(outcome).await;
+
         // The pass fell short, so the next one starts from the same tips and
         // asks again — for the missing object only.
         assert_eq!(scanned_oids(&clone), Some(expected));
@@ -708,6 +725,7 @@ mod tests {
         assert_eq!((outcome.fetched, outcome.failed.len()), (1, 0));
         assert_eq!(served(&repo_root, missing).await.as_deref(), Some(missing));
         assert_eq!(source.batches().last(), Some(&vec![oid_of(missing)]));
+        published(outcome).await;
         assert_eq!(scanned_oids(&clone), None);
     }
 
@@ -762,6 +780,7 @@ mod tests {
             .expect("a pass that only the upstream can fail");
             assert_eq!(outcome.fetched, fetched, "{pass} pass");
             assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+            outcome.remember(&clone).await.unwrap();
         }
         assert_eq!(served(&repo_root, payload).await.as_deref(), Some(payload));
         assert_eq!(scanned_oids(&clone), None);

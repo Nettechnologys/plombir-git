@@ -49,13 +49,15 @@
 //!   look at the database and one write, and is waited for ([`wait`]). It is
 //!   taken after every other lock and never inside a database transaction.
 //! - **And the one that everybody shares.** [`Subject::Objects`] is shared by
-//!   whoever puts a ref on objects of a repository, and is for whoever deletes
-//!   some to hold alone ([`crate::repo::objects`]). It is taken after the lock of
-//!   a merge and before [`Subject::Bases`]. A merge from a fork then shares the
-//!   locks of both repositories, for the LFS objects it takes over. That is the
-//!   other way round, and nobody waits in a circle for two reasons: whoever has a
-//!   repository to itself never asks for the lock of a merge, and whoever is to
-//!   have the objects alone takes them only if they are free that moment.
+//!   whoever puts a ref on objects of a repository or stores an LFS object or a
+//!   layer in it, and is for whoever deletes some to hold alone
+//!   ([`crate::repo::objects`]). It is taken after the lock of a merge and before
+//!   [`Subject::Bases`]. A merge from a fork then shares the locks of both
+//!   repositories and of their objects, for the LFS objects it takes over. That
+//!   is the other way round, and nobody waits in a circle for two reasons:
+//!   whoever has a repository to itself never asks for the lock of a merge, and
+//!   whoever is to have the objects alone takes them only if they are free that
+//!   moment ([`take_if_free`]).
 //! - **A pass of a mirror goes the other way round too.** It holds the clone
 //!   ([`Subject::MirrorClone`]) to its end, and shares the lock of the repository
 //!   for each LFS object it stores and that of the objects for its refs, waiting
@@ -83,7 +85,8 @@
 //! entries that no lock speaks for them. Recovery has nothing to go by and changes
 //! nothing; what an interrupted operation left is settled by the next one on the
 //! same repository. Any other failure to lock is no answer at all, and nothing
-//! begins on it, except what only wants to share [`Subject::Objects`].
+//! begins on it: a lock manager that has none for one server can have given it to
+//! another. Whoever wants to share [`Subject::Objects`] is told to come back.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -124,7 +127,8 @@ pub enum Subject {
     /// deletes a branch, and whoever opens a pull request, looks at both under
     /// it ([`wait`]).
     Bases(i64),
-    /// The git objects of one repository ([`crate::repo::objects`]).
+    /// The objects of one repository, git's, those of Git LFS and the layers of its
+    /// images ([`crate::repo::objects`]).
     Objects(i64),
     /// The clone a mirror keeps of its upstream, by its repository: for a pass
     /// from its fetch to its end, and for whoever moves or deletes the clone,
@@ -180,13 +184,13 @@ impl Subject {
     }
 }
 
-/// Marks a refusal that says nothing but that somebody else is at work.
+/// Marks a refusal that says nothing but that somebody else is at work, or can be.
 #[derive(Debug, thiserror::Error)]
 #[error("another operation is under way")]
 struct Busy;
 
-/// Whether `error` comes from a lock that somebody else holds, and trying again
-/// later is all there is to do about it.
+/// Whether `error` comes from a lock that somebody else holds, or may hold, and
+/// trying again later is all there is to do about it.
 pub(crate) fn is_busy(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Busy>().is_some()
 }
@@ -403,7 +407,7 @@ pub(crate) async fn attempt(
         Answer::Unsupported(_, error) => {
             Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display())))
         }
-        Answer::Failed(_, error) => Err(could_not_lock(&path, error)),
+        Answer::Failed(error) => Err(could_not_lock(&path, error)),
     }
 }
 
@@ -433,6 +437,15 @@ pub async fn share_if_free(
     hold(repo_root, subject, Sharing::Together).await
 }
 
+/// [`take`], for a clean-up, which can come back later: nothing while somebody is
+/// at work.
+pub async fn take_if_free(
+    repo_root: &Path,
+    subject: Subject,
+) -> anyhow::Result<Option<OperationLock>> {
+    hold(repo_root, subject, Sharing::Alone).await
+}
+
 /// The lock of `subject`, or nothing if it is held in a way that excludes
 /// `sharing`. Where there are no file locks the word of this process has to do.
 async fn hold(
@@ -442,7 +455,7 @@ async fn hold(
 ) -> anyhow::Result<Option<OperationLock>> {
     let path = subject.path(repo_root);
     let answer = lock_file(path.clone(), sharing).await;
-    match answer.with_context(|| format!("failed to lock {}", path.display()))? {
+    match answer.map_err(|error| no_answer(&path, subject, sharing, error))? {
         Answer::Locked(at_work, file) => Ok(Some(OperationLock::new(subject, at_work, Some(file)))),
         Answer::Busy => Ok(None),
         Answer::Unsupported(at_work, error) => {
@@ -460,19 +473,32 @@ async fn hold(
             );
             Ok(Some(OperationLock::new(subject, at_work, None)))
         }
-        // An NFS lock manager out of locks must not stop every push for a danger
-        // there is not: no other process deletes an object of a repository, and
-        // one that comes to do so gets no lock either ([`attempt`]).
-        Answer::Failed(at_work, error) if matches!(subject, Subject::Objects(_)) => {
-            tracing::warn!(path = %path.display(), %error, "a repository is written to without a file lock");
-            Ok(Some(OperationLock::new(subject, at_work, None)))
-        }
-        Answer::Failed(_, error) => Err(could_not_lock(&path, error)),
+        Answer::Failed(error) => Err(no_answer(&path, subject, sharing, error)),
     }
 }
 
 fn could_not_lock(path: &Path, error: io::Error) -> anyhow::Error {
     anyhow::Error::new(error).context(format!("failed to lock {}", path.display()))
+}
+
+/// [`could_not_lock`], in words for whoever only wants to write to a repository:
+/// every push and every edit asks for the lock on its objects, and it can be there
+/// again by the next one.
+fn no_answer(path: &Path, subject: Subject, sharing: Sharing, error: io::Error) -> anyhow::Error {
+    let error = could_not_lock(path, error);
+    if !matches!(subject, Subject::Objects(_)) || sharing == Sharing::Alone {
+        return error;
+    }
+    tracing::warn!(
+        error = %format!("{error:#}"),
+        "nothing can be written to a repository whose objects cannot be locked"
+    );
+    let message = "the objects of this repository could not be locked right now; try again in a \
+                   minute";
+    let refusal = crate::error::TryAgain {
+        message: message.to_string(),
+    };
+    error.context(refusal).context(Busy)
 }
 
 /// How long [`wait`] and [`share_for_upload`] ask for a lock.
@@ -509,7 +535,8 @@ pub(crate) async fn share_for_upload(
     })
 }
 
-/// Ask until the lock is free, or somebody has held it for `patience`.
+/// Ask until the lock is free, or somebody has held it for `patience`. Nobody
+/// waits for a lock that could not be asked for.
 async fn ask_again<F>(
     patience: std::time::Duration,
     ask: impl Fn() -> F,
@@ -520,7 +547,11 @@ where
     let until = tokio::time::Instant::now() + patience;
     loop {
         match ask().await {
-            Err(error) if is_busy(&error) && tokio::time::Instant::now() < until => {
+            Err(error)
+                if is_busy(&error)
+                    && !error.is::<io::Error>()
+                    && tokio::time::Instant::now() < until =>
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             answer => return answer,
@@ -573,7 +604,7 @@ enum Answer {
     Unsupported(AtWork, io::Error),
     /// Nobody else in this process has it, and the file system did not say
     /// whether another one does.
-    Failed(AtWork, io::Error),
+    Failed(io::Error),
 }
 
 /// Open the file at `path`, creating it, and lock it without waiting.
@@ -599,7 +630,7 @@ async fn lock_file(path: PathBuf, sharing: Sharing) -> io::Result<Answer> {
             Err(TryLockError::Error(error)) if locks_are_unsupported(&error) => {
                 Ok(Answer::Unsupported(at_work, error))
             }
-            Err(TryLockError::Error(error)) => Ok(Answer::Failed(at_work, error)),
+            Err(TryLockError::Error(error)) => Ok(Answer::Failed(error)),
         }
     })
     .await

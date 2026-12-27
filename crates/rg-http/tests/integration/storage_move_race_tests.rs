@@ -18,7 +18,9 @@ use sha2::Digest as _;
 
 use crate::common::{
     assert_blob_push_created, create_initialised_repo, create_repo,
-    fault::{fail_db_writes, spawn_test_app_for_fault_sweep, DbWrite, FaultSweepApp, StoreStep},
+    fault::{
+        fail_db_writes, spawn_test_app_for_fault_sweep, DbWrite, FaultSweepApp, Pause, StoreStep,
+    },
     register_full,
 };
 
@@ -144,6 +146,19 @@ impl Fixture {
         pushed.status().as_u16()
     }
 
+    /// The same, as a client does it that comes back when it is told to: the first
+    /// push takes the lease of a stalled collection over, and is refused.
+    async fn push_image_until_taken(&self, repo: &str, layer: &str, size: usize) {
+        let mut answer = 503;
+        for _ in 0..3 {
+            answer = self.push_image(repo, layer, size).await;
+            if answer != 503 {
+                break;
+            }
+        }
+        assert_eq!(answer, 201);
+    }
+
     /// What pulling the `latest` image of `repo` answers: its manifest, and `layer`.
     async fn pull(&self, repo: &str, layer: &str) -> [u16; 2] {
         let mut answers = [0; 2];
@@ -232,6 +247,27 @@ fn age_files(root: &Path) {
     }
 }
 
+/// The files under `root`. A directory stays when its last file goes.
+fn count_files(root: &Path) -> usize {
+    let entries = std::fs::read_dir(root).unwrap().map(|entry| entry.unwrap());
+    let count = |path: std::path::PathBuf| match path.is_dir() {
+        true => count_files(&path),
+        false => 1,
+    };
+    entries.map(|entry| count(entry.path())).sum()
+}
+
+/// Let `push` finish while a collection stands still at `pause`, or let the
+/// collection go on once the push is waiting for it.
+async fn go_on_unless_done(pause: &Pause, push: impl std::future::Future<Output = ()>) {
+    let mut push = std::pin::pin!(push);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(3), &mut push).await;
+    pause.go_on();
+    if early.is_err() {
+        push.await;
+    }
+}
+
 /// The collector looks once which layers are in use, under a lease of fifteen
 /// minutes. When it took longer, an image could be pushed over a layer already
 /// on its list, and the layer went after it.
@@ -277,20 +313,149 @@ async fn a_collection_that_outlives_its_lease_leaves_a_new_image_alone() {
         }
     }
     let (layer, payload) = left.expect("the collector takes one layer after the other");
-    let mut pushed = fixture.push_image("app", layer, payload.len()).await;
-    if pushed == 503 {
-        // The lease was taken over, and the client tries again.
-        pushed = fixture.push_image("app", layer, payload.len()).await;
-    }
-    assert_eq!(pushed, 201);
-
-    pause.go_on();
+    let push = fixture.push_image_until_taken("app", layer, payload.len());
+    go_on_unless_done(&pause, push).await;
     let summary = collection.await.unwrap();
     assert_eq!(
         fixture.pull("app", layer).await,
         [200, 200],
         "the collector deleted a layer of an image pushed meanwhile: {summary}"
     );
+}
+
+/// card_033274aa098f: one that stood still where the bytes go went on after its
+/// lease had run out. What was pushed again meanwhile had found them in place,
+/// and lost them.
+#[tokio::test]
+async fn what_is_pushed_again_outlives_a_collection_that_stalled() {
+    for what in ["blobs", "manifests"] {
+        let fixture = Fixture::new().await;
+        create_repo(&fixture.app.base, &fixture.token, "app").await;
+        let payload = b"needed again after all";
+        let layer = fixture.push_blob("app", payload).await;
+        let oci = fixture.app.repo_root.join("oci");
+        if what == "blobs" {
+            let repo_id = fixture.repo_id("app").await;
+            fixture.age_blob(repo_id, &layer).await;
+        } else {
+            assert_eq!(fixture.push_image("app", &layer, payload.len()).await, 201);
+            let db = &fixture.app.db;
+            for table in ["oci_tag", "oci_manifest"] {
+                let forget = format!("DELETE FROM {table}");
+                db.execute_unprepared(&forget).await.unwrap();
+            }
+            age_files(&oci);
+        }
+
+        let prefix = format!("oci/{OWNER}/app/{what}/");
+        let pause = fixture.app.blob_faults.pause(StoreStep::Delete, &prefix);
+        let collection = fixture.collect("app");
+        pause.reached().await;
+        // Fifteen minutes later.
+        fixture
+            .app
+            .db
+            .execute_unprepared("UPDATE oci_publication_lease SET since = '2020-01-01T00:00:00Z'")
+            .await
+            .unwrap();
+
+        let push = async {
+            if what == "blobs" {
+                fixture.push_blob("app", payload).await;
+                return;
+            }
+            fixture
+                .push_image_until_taken("app", &layer, payload.len())
+                .await;
+        };
+        go_on_unless_done(&pause, push).await;
+        let summary = collection.await.unwrap();
+
+        if what == "blobs" {
+            let [_, blob] = fixture.pull("app", &layer).await;
+            assert_eq!(blob, 200, "the collector deleted the layer: {summary}");
+        } else {
+            // A pull is answered from the row, and would not notice.
+            let stored = oci.join(OWNER).join("app/manifests/sha256");
+            let stored = std::fs::read_dir(stored).map_or(0, |files| files.count());
+            assert_eq!(stored, 1, "the collector deleted the manifest: {summary}");
+        }
+    }
+}
+
+/// card_033274aa098f: the server that recorded a layer can be ahead of the one
+/// that collects. A row from the future was none to the collector, and the bytes
+/// it names went as if nobody had recorded them.
+#[tokio::test]
+async fn a_collection_keeps_what_a_clock_that_is_ahead_recorded() {
+    let fixture = Fixture::new().await;
+    let db = &fixture.app.db;
+    create_repo(&fixture.app.base, &fixture.token, "app").await;
+    let repo_id = fixture.repo_id("app").await;
+    let mut layers = Vec::new();
+    for payload in [b"one".as_slice(), b"two"] {
+        layers.push(fixture.push_blob("app", payload).await);
+    }
+    age_files(&fixture.app.repo_root.join("oci"));
+    let registry = rg_db::ops::oci_ops::find_repo_by_id(db, repo_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let ahead = chrono::Utc::now() + chrono::Duration::hours(1);
+    let mut rows = Vec::new();
+    for layer in &layers {
+        let row = rg_db::ops::oci_ops::find_blob(db, registry.id, layer).await;
+        let mut row: rg_db::entities::oci_blob::ActiveModel = row.unwrap().unwrap().into();
+        row.created_at = Set(ahead);
+        rows.push(row.update(db).await.unwrap());
+    }
+    let blobs = fixture
+        .app
+        .repo_root
+        .join("oci")
+        .join(OWNER)
+        .join("app/blobs");
+    let stored = || count_files(&blobs);
+    assert_eq!(stored(), 2);
+    let summary = fixture.collect("app").await.unwrap();
+    assert_eq!(stored(), 2, "it did not see the rows: {summary}");
+
+    // Recorded while the collector is at work on the first of two objects that no
+    // row named when it began.
+    db.execute_unprepared("DELETE FROM oci_blob").await.unwrap();
+    let pause = fixture
+        .app
+        .blob_faults
+        .pause(StoreStep::Delete, &format!("oci/{OWNER}/app/blobs/"));
+    let mut collection = fixture.collect("app");
+    tokio::select! {
+        () = pause.reached() => {}
+        done = &mut collection => panic!("it deleted nothing: {}", done.unwrap()),
+    }
+    for row in rows {
+        let row: rg_db::entities::oci_blob::ActiveModel = row.into();
+        let row = row.reset_all();
+        row.insert(db).await.unwrap();
+    }
+    pause.go_on();
+    let summary = collection.await.unwrap();
+    assert_eq!(stored(), 1, "it did not look again: {summary}");
+}
+
+/// card_033274aa098f: a layer nobody used for a day was pushed again for a new
+/// image, and collected before the image named it.
+#[tokio::test]
+async fn a_layer_pushed_again_is_not_collected_before_its_image_comes() {
+    let fixture = Fixture::new().await;
+    create_repo(&fixture.app.base, &fixture.token, "app").await;
+    let payload = b"unused for two days";
+    let layer = fixture.push_blob("app", payload).await;
+    fixture.age_blob(fixture.repo_id("app").await, &layer).await;
+    fixture.push_blob("app", payload).await;
+    let summary = fixture.collect("app").await.unwrap();
+    let pushed = fixture.push_image("app", &layer, payload.len()).await;
+    assert_eq!(pushed, 201, "the layer was collected: {summary}");
+    assert_eq!(fixture.pull("app", &layer).await, [200, 200]);
 }
 
 /// The collector looks for objects no row names under the name the repository

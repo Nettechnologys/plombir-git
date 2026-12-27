@@ -84,7 +84,9 @@ async fn cached_is_live(
 ///
 /// `hold` puts the new head of one pull request on a ref that keeps it, right
 /// before its row is moved, and says whether the consent to merge it covers that
-/// head. A row whose head could not be held, or whose consent could not be
+/// head. It is asked about a branch that is gone (`None`) as well, and only it can
+/// tell that the branch was read before the row and has moved on since
+/// ([`HeadConsent::Superseded`]). A row whose head could not be held, or whose consent could not be
 /// withdrawn, stays at the one it had and is returned as `unheld`, for the caller
 /// to try again.
 ///
@@ -104,7 +106,7 @@ where
     let prs = pull_request_ops::list_open_with_head(db, source_repo_id, head_branch).await?;
     let mut stale_rows = 0;
     let mut unheld = HashSet::new();
-    let mut moved = HashSet::new();
+    let mut moved = HashMap::new();
     let mut verdicts = HashMap::new();
     for pr in prs {
         if !cached_is_live(db, &pr, &mut verdicts).await? || pr.head_sha.as_deref() == head_sha {
@@ -112,18 +114,13 @@ where
         }
         let pr_id = pr.id;
         let applied = async {
-            let consent = match head_sha {
-                Some(_) => hold(pr.clone()).await?,
-                // Without a branch there is nothing to merge. Whoever brings it
-                // back is asked about then.
-                None => HeadConsent::Stands,
-            };
+            let consent = hold(pr.clone()).await?;
             move_head(db, &pr, head_sha, consent).await
         }
         .await;
         match applied {
             Ok(true) => {
-                moved.insert(pr_id);
+                moved.insert(pr_id, pr.head_sha);
             }
             Ok(false) => stale_rows += 1,
             Err(error) => {
@@ -158,6 +155,8 @@ pub enum HeadConsent<'c> {
         /// Where the ref of a merge group nobody needs any more is.
         repo_root: &'c Path,
     },
+    /// It is not going to get that head: the branch is at another one by now.
+    Superseded,
 }
 
 impl<'c> HeadConsent<'c> {
@@ -170,7 +169,8 @@ impl<'c> HeadConsent<'c> {
 }
 
 /// Move the row of `pr` to `head_sha`, and withdraw the consent that does not
-/// cover it in the same transaction. `false` is a lost compare-and-swap.
+/// cover it in the same transaction. `false` is a lost compare-and-swap, or a head
+/// that would have been one.
 async fn move_head(
     db: &DatabaseConnection,
     pr: &pull_request::Model,
@@ -184,6 +184,7 @@ async fn move_head(
                 .await
         }
         HeadConsent::Withdrawn { cause, repo_root } => (cause, repo_root),
+        HeadConsent::Superseded => return Ok(false),
     };
     let reason = cause.details().to_string();
     let Some(withdrawn) =
