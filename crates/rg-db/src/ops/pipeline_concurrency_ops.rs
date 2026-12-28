@@ -18,7 +18,7 @@
 //! before it begins ([`finished_ahead_of`]).
 //!
 //! Two pipelines are of one group when they have one
-//! [`concurrency_key`](crate::concurrency_key::concurrency_key). Everything here
+//! [`concurrency_key`]. Everything here
 //! and the group's lock compare that key; the name is what people read.
 //!
 //! As on GitHub, one pipeline waits at most: a newer one takes the place of
