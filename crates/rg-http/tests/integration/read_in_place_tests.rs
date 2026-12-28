@@ -274,6 +274,14 @@ async fn what_is_read_from_a_fork_is_from_that_fork() {
     copy_directory(&at("app"), &at("other"));
     mark(&at("app"), &work.path().join("app"), OURS);
     mark(&at("other"), &work.path().join("other"), THEIRS);
+    for name in ["app", "other"] {
+        let made = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .expect("git gateway")
+            .run_with_env(&["branch", "feat", "main"], Some(&at(name)), &[])
+            .expect("run git");
+        assert!(made.success(), "{name}: {}", made.stderr_str());
+    }
     repository::ActiveModel {
         id: Set(secret),
         is_private: Set(true),
@@ -286,12 +294,12 @@ async fn what_is_read_from_a_fork_is_from_that_fork() {
         reqwest::Method::POST,
         "alice/app/pulls",
         &bob,
-        serde_json::json!({ "title": "one", "head_branch": "bob:main", "base_branch": "main" }),
+        serde_json::json!({ "title": "one", "head": "bob:feat", "base": "main" }),
     )
     .await;
     assert_eq!(status, 201, "{said}");
 
-    for path in ["compare?base=main&head=bob:main", "pulls/1/diff"] {
+    for path in ["compare?base=main&head=bob:feat", "pulls/1/diff"] {
         let ask = || {
             let request = http
                 .get(format!("{base}/api/v1/repos/alice/app/{path}"))
