@@ -65,7 +65,7 @@ pub mod merge_walk;
 pub mod pkt_line;
 pub mod protocol;
 pub mod ref_advertisement;
-mod ref_deletion;
+pub mod ref_transaction;
 pub mod refname;
 pub mod repository;
 pub mod sideband;

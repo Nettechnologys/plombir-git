@@ -87,6 +87,10 @@ const OWNED_SETTINGS: &[&str] = &[
     // A name this code spells out: `clone.defaultRemoteName` on the host would
     // rename the remote the fetch and push below go on to address as `origin`.
     "clone.defaultRemoteName=origin",
+    // How long to wait for the lock of a ref, and of the file of the packed ones:
+    // `crate::kept_refs::REF_LOCK_WAIT`, as everywhere in this server.
+    "core.filesRefLockTimeout=5000",
+    "core.packedRefsTimeout=5000",
 ];
 
 /// One complete invocation policy for `git` run against Plombir Git's own
@@ -109,8 +113,9 @@ pub struct LocalGitInvocation<'a> {
 /// locks of the refs against whoever comes next.
 pub fn receive_pack_option() -> String {
     format!(
-        "--receive-pack=git -c core.filesRefLockTimeout={} -c receive.autoGC=false receive-pack",
-        crate::kept_refs::REF_LOCK_WAIT.as_millis()
+        "--receive-pack=git -c core.filesRefLockTimeout={wait} -c core.packedRefsTimeout={wait} \
+         -c receive.autoGC=false receive-pack",
+        wait = crate::kept_refs::REF_LOCK_WAIT.as_millis()
     )
 }
 
@@ -161,6 +166,20 @@ impl LocalGitInvocation<'_> {
 
         self.git.run_with_env(&full_args, repo_path, env)
     }
+
+    /// [`Self::run_with_env`] for a command that reads `input`.
+    pub(crate) fn run_with_input(
+        &self,
+        args: &[&str],
+        repo_path: Option<&Path>,
+        env: &[(&str, &str)],
+        input: &[u8],
+    ) -> Result<GitOutput> {
+        let mut full_args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        full_args.extend_from_slice(args);
+
+        self.git.run_with_input(&full_args, repo_path, env, input)
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +200,16 @@ mod tests {
                 "`{setting}` is not a `section.key` name"
             );
             assert!(!value.is_empty(), "`{setting}` assigns an empty value");
+        }
+    }
+
+    #[test]
+    fn a_lock_is_waited_for_as_long_as_everywhere() {
+        let wait = crate::kept_refs::REF_LOCK_WAIT.as_millis();
+        for key in ["core.filesRefLockTimeout", "core.packedRefsTimeout"] {
+            let setting = format!("{key}={wait}");
+            assert!(OWNED_SETTINGS.contains(&setting.as_str()), "{setting}");
+            assert!(receive_pack_option().contains(&setting), "{setting}");
         }
     }
 

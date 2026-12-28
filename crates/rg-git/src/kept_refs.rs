@@ -12,11 +12,11 @@
 //! [`keep_all_blocking`] walks a commit's history before it writes the ref.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use gix::refs::transaction::PreviousValue;
-use gix::refs::Target;
+
+use crate::ref_transaction::{change_refs, RefChange, Was};
 
 /// How long the server waits for whoever has the lock file of a ref, or of all the
 /// packed ones. Moving a ref takes a moment and packing them not much longer, so a
@@ -44,12 +44,29 @@ pub const SKIP_GONE_REFS: (&str, &str) = ("GIT_REF_PARANOIA", "0");
 /// them at the same time that is their commit: [`keep_new_blocking`] and
 /// [`replace_blocking`] are for those.
 pub fn keep_all_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<()> {
-    keep_if_blocking(repo_path, refs, &PreviousValue::Any)
+    keep_if_blocking(repo_path, refs, Was::Anything)
 }
 
 /// [`keep_all_blocking`], refused if one of the refs is at another commit already.
 pub fn keep_new_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<()> {
-    keep_if_blocking(repo_path, refs, &PreviousValue::MustNotExist)
+    let missing = || -> Result<Vec<(String, String)>> {
+        let mut missing = refs.to_vec();
+        let repo = open(repo_path)?;
+        for (name, commit) in refs {
+            if at(&repo, name)?.as_ref() == Some(commit) {
+                missing.retain(|(other, _)| other != name);
+            }
+        }
+        Ok(missing)
+    };
+    let Err(error) = keep_if_blocking(repo_path, &missing()?, Was::Missing) else {
+        return Ok(());
+    };
+    // Somebody may have kept the same meanwhile.
+    if missing()?.is_empty() {
+        return Ok(());
+    }
+    Err(error)
 }
 
 /// Point `refname` at `commit`, provided that it is still at `was`, or still
@@ -61,25 +78,28 @@ pub fn replace_blocking(
     commit: &str,
     was: Option<&str>,
 ) -> Result<bool> {
-    let expected = match was {
-        Some(was) => PreviousValue::MustExistAndMatch(Target::Object(object_id(was)?)),
-        None => PreviousValue::MustNotExist,
-    };
+    let expected = was.map_or(Was::Missing, Was::At);
     let refs = [(refname.to_string(), commit.to_string())];
-    let Err(error) = keep_if_blocking(repo_path, &refs, &expected) else {
+    let Err(error) = keep_if_blocking(repo_path, &refs, expected) else {
         return Ok(true);
     };
     // Asked of the ref and not of the error: whoever is writing it may as well have
     // been in the way of its lock.
-    let now = open(repo_path)?
-        .try_find_reference(refname)
-        .with_context(|| format!("failed to read {refname}"))?
-        .and_then(|reference| reference.target().try_id().map(|id| id.to_string()));
+    let now = at(&open(repo_path)?, refname)?;
     if now.as_deref() == was {
         Err(error)
     } else {
-        Ok(false)
+        // Kept at this very commit by somebody else, it is kept.
+        Ok(was.is_none() && now.as_deref() == Some(commit))
     }
+}
+
+/// The object `refname` is at, if it is there.
+fn at(repo: &gix::Repository, refname: &str) -> Result<Option<String>> {
+    Ok(repo
+        .try_find_reference(refname)
+        .with_context(|| format!("failed to read {refname}"))?
+        .and_then(|reference| reference.target().try_id().map(|id| id.to_string())))
 }
 
 fn object_id(commit: &str) -> Result<gix::ObjectId> {
@@ -87,11 +107,7 @@ fn object_id(commit: &str) -> Result<gix::ObjectId> {
         .with_context(|| format!("{commit} is not an object id"))
 }
 
-fn keep_if_blocking(
-    repo_path: &Path,
-    refs: &[(String, String)],
-    expected: &PreviousValue,
-) -> Result<()> {
+fn keep_if_blocking(repo_path: &Path, refs: &[(String, String)], was: Was<'_>) -> Result<()> {
     if refs.is_empty() {
         return Ok(());
     }
@@ -108,13 +124,8 @@ fn keep_if_blocking(
         .run_with_env(&args, Some(repo_path), &[SKIP_GONE_REFS])?
         .ensure_success()
         .context("a commit to keep is not here with its whole history")?;
-    let repo = open(repo_path)?;
-    write_refs(
-        &repo,
-        refs.iter()
-            .map(|(name, commit)| (name.as_str(), commit.as_str())),
-        expected,
-    )
+    let refs = refs.iter().map(|(name, commit)| (&**name, Some(&**commit)));
+    write_refs(repo_path, refs, was)
 }
 
 /// [`under_blocking`] on a thread of its own.
@@ -148,11 +159,8 @@ pub fn release_blocking(repo_path: &Path, refnames: &[String]) -> Result<()> {
     if refnames.is_empty() {
         return Ok(());
     }
-    for name in refnames {
-        ensure_ours(name)?;
-    }
-    let refs: Vec<_> = refnames.iter().map(|name| (name.as_str(), None)).collect();
-    crate::ref_deletion::delete_refs(repo_path, &refs)
+    let refs = refnames.iter().map(|name| (&**name, None));
+    write_refs(repo_path, refs, Was::Anything)
 }
 
 /// Which of `commits` this repository holds as commits.
@@ -234,50 +242,24 @@ fn open(repo_path: &Path) -> Result<gix::Repository> {
         .with_context(|| format!("failed to open repository: {}", repo_path.display()))
 }
 
-fn ensure_ours(name: &str) -> Result<()> {
-    anyhow::ensure!(
-        crate::ref_advertisement::is_server_private(name),
-        "{name} is not a ref of the server's own"
-    );
-    Ok(())
-}
-
-/// Set each ref to its object in one transaction, which
-/// is refused if one of them is not as `expected`. Waits for a lock that somebody
-/// else has ([`REF_LOCK_WAIT`]): nothing is written before all of them are taken.
+/// Point each ref at its commit, or delete it for `None`: all of them if every one is
+/// as `was` says, or none.
 fn write_refs<'a>(
-    repo: &gix::Repository,
-    refs: impl Iterator<Item = (&'a str, &'a str)>,
-    expected: &PreviousValue,
+    repo_path: &Path,
+    refs: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    was: Was<'a>,
 ) -> Result<()> {
-    use gix::refs::transaction::{Change, LogChange, RefEdit};
-
-    let edits = refs
-        .map(|(name, object)| {
-            ensure_ours(name)?;
-            Ok(RefEdit {
-                change: Change::Update {
-                    log: LogChange::default(),
-                    expected: expected.clone(),
-                    new: Target::Object(object_id(object)?),
-                },
-                name: name
-                    .try_into()
-                    .map_err(|error| anyhow::anyhow!("invalid refname {name}: {error}"))?,
-                deref: false,
-            })
+    let changes = refs
+        .map(|(name, to)| {
+            anyhow::ensure!(
+                crate::ref_advertisement::is_server_private(name),
+                "{name} is not a ref of the server's own"
+            );
+            Ok(RefChange { name, to, was })
         })
         .collect::<Result<Vec<_>>>()?;
-    let give_up = Instant::now() + REF_LOCK_WAIT;
-    while let Err(error) = repo.edit_references(edits.clone()) {
-        if !error.is_retryable() || Instant::now() >= give_up {
-            return Err(anyhow::anyhow!(
-                "failed to write the server's own refs: {error}"
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(())
+    change_refs(repo_path, &changes, "kept by the server", None)
+        .context("failed to write the server's own refs")
 }
 
 #[cfg(test)]
