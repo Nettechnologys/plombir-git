@@ -195,7 +195,7 @@ impl GivenAndBack {
     }
 
     /// Let the claim go on, and see the other attempt.
-    async fn is_seen(self) {
+    async fn seen(self) {
         self.holder.commit().await.unwrap();
     }
 
@@ -303,7 +303,7 @@ pub(crate) async fn the_job_was_given_and_came_back_before_the_claim(
     let given_and_back = GivenAndBack::of(db, &seeded).await;
     let (polled, ()) = tokio::join!(seeded.poll(base, "none"), async {
         given_and_back.claim_waits().await;
-        given_and_back.is_seen().await;
+        given_and_back.seen().await;
     });
     let told = polled.expect("the job is there")["attempt"]
         .as_i64()
@@ -346,7 +346,7 @@ pub(crate) async fn the_job_came_back_and_the_runner_left(
     }
     // The server is to know that the connection is gone.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    given_and_back.is_seen().await;
+    given_and_back.seen().await;
     assert_eq!(
         handed_out(seeded.poll(base, "none").await),
         Some(seeded.job_id),
