@@ -20,6 +20,7 @@ const check = path.join(scriptsDir, 'server-side-ref-policy-contract-check.mjs')
 const fixture = scratchDir(path.join(tmpdir(), 'plombir-git-ref-policy-'));
 const sources = [
   'crates/rg-git/src/protocol/receive_pack.rs',
+  'crates/rg-git/src/protocol/receive_pack/arrived.rs',
   'crates/rg-git/src/kept_refs.rs',
   'crates/rg-git/src/ref_transaction.rs',
   'crates/rg-core/src/repo/service.rs',
@@ -232,6 +233,11 @@ try {
     ['branch_protection/push_rules.rs', 'Some(Arc::new(crate::repo::objects::ObjectsOf(repo_id)))', 'None'],
     ['../../rg-git/src/protocol/receive_pack.rs', 'under(kept, receive)', 'receive'],
     ['../../rg-git/src/protocol/receive_pack.rs', 'under(kept, publish)', 'publish'],
+    [
+      '../../rg-git/src/protocol/receive_pack/arrived.rs',
+      'carry_out(repo_path, &mut pack, self.commands, policy, applied)',
+      'receive_and_publish(repo_path, &mut pack, self.commands, policy, applied)',
+    ],
   ]) {
     const full = path.join(fixture, 'crates/rg-core/src', file);
     const clean = readFileSync(full, 'utf8');

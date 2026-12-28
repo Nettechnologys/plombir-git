@@ -45,7 +45,7 @@
 //! - **But for an upload that has arrived.** Refusing it means sending all of it
 //!   again, and a rename is over in a moment, so it asks for a while before it is
 //!   refused ([`share_for_upload`]). It holds no lock on a repository meanwhile.
-//!   A push over HTTP is one too, until its refs are written.
+//!   A push is one too, until its refs are written.
 //! - **And for the one that is held for a moment.** [`Subject::Bases`] covers a
 //!   look at the database and one write, and is waited for ([`wait`]). It is
 //!   taken after every other lock and never inside a database transaction.

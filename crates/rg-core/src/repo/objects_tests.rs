@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use rg_git::io_timeout::IdleTimeout;
 use rg_git::protocol::receive_pack::{
-    apply_server_ref_updates, handle_receive_pack_stream_with_rejections, AppliedRefUpdates,
-    BeforePublish, HeldWhilePublishing, PushPolicy, RefUpdate,
+    apply_server_ref_updates, AppliedRefUpdates, ArrivedPush, BeforePublish, HeldWhilePublishing,
+    PushPolicy, ReceivePackOutcome, RefUpdate,
 };
 use sea_orm::DatabaseConnection;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -165,9 +165,25 @@ async fn a_deletion_in_the_middle_of_a_push_leaves_it_whole() {
     assert!(is_free(&f.root, f.objects()).await);
 }
 
-/// Over SSH the pack comes as slowly as its sender likes, and the lock is held
-/// from before its first byte is indexed. It goes with the push, whichever way
-/// that ends.
+/// A push over SSH, as its transport does it.
+async fn push_over_ssh<S>(
+    bare: &std::path::Path,
+    stream: &mut S,
+    policy: PushPolicy,
+) -> anyhow::Result<ReceivePackOutcome>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let staging = tempfile::tempdir()?;
+    let arrived = ArrivedPush::receive(bare, stream, staging.path(), &policy).await?;
+    let applied = AppliedRefUpdates::default();
+    let published = arrived.publish(bare, &policy, &applied).await?;
+    Ok(published.report(stream).await)
+}
+
+/// Over SSH the pack comes as slowly as its sender likes. The lock is asked for once
+/// all of it is there, so a push that never ends keeps nobody from deleting objects,
+/// whichever way it ends after all.
 #[tokio::test]
 async fn a_push_that_never_ends_does_not_keep_the_lock() {
     let f = fixture("push-never-ends").await;
@@ -191,21 +207,15 @@ async fn a_push_that_never_ends_does_not_keep_the_lock() {
         let (bare, policy) = (f.bare.clone(), f.policy().await);
         let push = tokio::spawn(async move {
             let mut server = IdleTimeout::new(server, idle);
-            let applied = AppliedRefUpdates::default();
-            let push =
-                handle_receive_pack_stream_with_rejections(&bare, &mut server, policy, &applied);
-            tokio::time::timeout(budget, push)
+            tokio::time::timeout(budget, push_over_ssh(&bare, &mut server, policy))
                 .await
                 .map(|pushed| pushed.is_ok())
         });
         client.write_all(&request).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while is_free(&f.root, f.objects()).await {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{end}: the pack is read without the lock"));
+        for _ in 0..50 {
+            assert!(is_free(&f.root, f.objects()).await, "{end}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         if end == "the client goes" {
             drop(client);
@@ -580,12 +590,7 @@ async fn push_what_is_there(bare: PathBuf, policy: PushPolicy, sha: String) -> S
     ]);
     let (client, mut server) = tokio::io::duplex(64 * 1024);
     let (mut hear, mut say) = tokio::io::split(client);
-    let push = async move {
-        let applied = AppliedRefUpdates::default();
-        handle_receive_pack_stream_with_rejections(&bare, &mut server, policy, &applied)
-            .await
-            .map(drop)
-    };
+    let push = async move { push_over_ssh(&bare, &mut server, policy).await.map(drop) };
     let client = async move {
         say.write_all(&request).await.unwrap();
         say.shutdown().await.unwrap();

@@ -29,6 +29,7 @@ mod ssh_mfa_password_tests;
 mod ssh_push_current_rules_tests;
 mod ssh_push_hook_tests;
 mod ssh_push_policy_tests;
+mod ssh_push_storage_tests;
 mod ssh_push_tests;
 mod ssh_push_waits_for_lfs_tests;
 mod ssh_resource_limit_tests;
