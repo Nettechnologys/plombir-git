@@ -3505,30 +3505,13 @@ pub async fn download_workspace(
         Ok(None) => return AppError::not_found("pipeline not found").into_response(),
         Err(error) => return AppError::from(error).into_response(),
     };
-    let repository = match rg_db::ops::repo_ops::find_by_id(&state.db, pipeline.repo_id).await {
-        Ok(Some(repository)) => repository,
-        Ok(None) => return AppError::not_found("repository not found").into_response(),
+    let directory =
+        rg_core::repo::reading::hold_directory_of(&state.db, &state.repo_root, pipeline.repo_id);
+    let directory = match directory.await {
+        Ok(directory) => directory,
         Err(error) => return AppError::from(error).into_response(),
     };
-    let namespace = if let Some(org_id) = repository.org_id {
-        match rg_db::ops::org_ops::get_org(&state.db, org_id).await {
-            Ok(Some(org)) => org.name,
-            Ok(None) => {
-                return AppError::not_found("repository organization not found").into_response()
-            }
-            Err(error) => return AppError::from(error).into_response(),
-        }
-    } else {
-        match rg_db::ops::user_ops::find_by_id(&state.db, repository.owner_id).await {
-            Ok(Some(user)) => user.username,
-            Ok(None) => return AppError::not_found("repository owner not found").into_response(),
-            Err(error) => return AppError::from(error).into_response(),
-        }
-    };
-    let repo_path = state
-        .repo_root
-        .join(namespace)
-        .join(format!("{}.git", repository.name));
+    let repo_path = directory.path().to_path_buf();
     let commit_sha = pipeline.commit_sha.clone();
 
     // Before the first byte: past it, the only refusal is a tar that breaks off.
@@ -3571,6 +3554,7 @@ pub async fn download_workspace(
     let stream = match crate::http_stream::split_git_child(child) {
         Ok(stream) => crate::http_stream::GitChildStream {
             whole_tree: Some(whole),
+            directory: Some(directory),
             ..stream
         },
         Err(error) => return AppError::internal(format!("{error}")).into_response(),

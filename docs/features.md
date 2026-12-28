@@ -545,6 +545,11 @@ What the API reads from the files and commits of a repository is from the one th
 request was let in to. If that is renamed or transferred before the answer is there,
 the answer is `404`, as at any address without a repository.
 
+A clone, a fetch, an archive and the download of a large file can take hours, and do not
+keep a repository from being renamed. One that has begun goes on from the repository it
+began with, on a server that runs on Linux. One whose repository loses its name while it
+is let in is answered as at an address without a repository.
+
 ## Tech stack
 
 | Layer | Choice | Version |

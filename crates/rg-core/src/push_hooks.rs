@@ -1435,12 +1435,29 @@ fn refresh_code_index_for_push(
     let ref_name = target.default_branch.clone();
 
     params.delivery_tracker.spawn(async move {
-        let Some(target) = resolve_hook_target(&db, &repo_root, repo_id).await else {
+        // Waits for a rename under way.
+        if resolve_hook_target(&db, &repo_root, repo_id)
+            .await
+            .is_none()
+        {
             return;
+        }
+        let held = crate::repo::reading::hold_directory_of(&db, &repo_root, repo_id).await;
+        let directory = match held {
+            Ok(directory) => directory,
+            Err(error) => {
+                let error = format!("{error:#}");
+                tracing::error!(
+                    repo_id,
+                    error,
+                    "Post-push: no directory to index for code search"
+                );
+                return;
+            }
         };
         let indexer = crate::search::code_indexer::CodeIndexer::new(db).with_write_pool(db_write);
         match indexer
-            .refresh_repository(repo_id, &target.path, &ref_name)
+            .refresh_repository(repo_id, directory.path(), &ref_name)
             .await
         {
             // Never indexed — see "refresh, not build" above.

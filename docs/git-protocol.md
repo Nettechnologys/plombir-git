@@ -161,6 +161,13 @@ Client                          Server
 In SSH mode the `GET /info/refs` step is skipped; a bidirectional stream is established
 directly via `exec_request`.
 
+No lock is held while a repository is read, so it can be renamed meanwhile. The server
+opens its directory, checks that the repository the client was let in to still has that
+address, and reads everything through what it has open (`HeldDirectory`,
+`/proc/<pid>/fd/<n>`): refs, objects, and what a `git` it starts is given. That needs
+Linux; elsewhere the address is checked once and the directory read by its name. Forks
+have all their objects themselves, so nothing is read from another repository.
+
 ### Ref advertisement format
 
 ```

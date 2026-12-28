@@ -87,9 +87,12 @@ pub async fn download_archive(
     };
 
     let repo_path = state.repo_root.join(format!("{}/{}.git", owner, name));
-    if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
-        return AppError::from(e).into_response();
-    }
+    // Whose it is, `answer_in_place` asks once the answer has begun. The rest of the
+    // archive is still read from this one then.
+    let directory = match crate::error::hold_repository_storage(&repo_path) {
+        Ok(directory) => directory,
+        Err(e) => return AppError::from(e).into_response(),
+    };
 
     let format_flag = match ext {
         "zip" => "zip",
@@ -142,7 +145,7 @@ pub async fn download_archive(
     // is handed the commit it resolved to (card_7443e2b0ba2c). A name the
     // resolver refuses keeps this endpoint's `400`.
     let (tree_ish, refs) = {
-        let repo_path = repo_path.clone();
+        let repo_path = directory.path().to_path_buf();
         let name = sha.clone();
         let scratch = rg_core::staging::StagingArea::ArchiveRefs.path_in(&state.repo_root);
         let resolved = tokio::task::spawn_blocking(move || {
@@ -198,7 +201,7 @@ pub async fn download_archive(
     let child = match git
         .spawn_async_with_env(
             &["archive", &format!("--format={git_format}"), &tree_ish],
-            Some(&repo_path),
+            Some(directory.path()),
             refs.as_ref()
                 .map(ClientRefs::env)
                 .as_ref()
@@ -218,6 +221,7 @@ pub async fn download_archive(
     };
     stream.session = Some(session);
     stream.refs = refs;
+    stream.directory = Some(directory);
 
     // Read the first chunk before answering. Streaming and honest status codes
     // pull in opposite directions — once a byte of body is on the wire the
