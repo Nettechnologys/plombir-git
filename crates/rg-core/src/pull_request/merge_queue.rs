@@ -343,6 +343,18 @@ pub(super) async fn after_cancel(
     }
 }
 
+/// What follows once a pull request was deleted while it waited in the queue as
+/// `entry`, which went with it: the pipeline and the ref of its merge group go too.
+pub(crate) async fn after_deletion(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repository: &repository::Model,
+    entry: &merge_queue_entry::Model,
+) {
+    release_merge_group_pipeline(db, entry, "the pull request was deleted").await;
+    cleanup_merge_group_ref(db, repo_root, repository, entry, None).await;
+}
+
 /// Put `entry` back whose merge did not take place and may be tried again.
 /// `false` if it does not wait any more: `pr` got a head meanwhile that nobody
 /// agreed to merge, or somebody else has settled the entry. `cut_short` is that
@@ -650,7 +662,9 @@ async fn cleanup_merge_group_ref(
                 Ok(Some(current)) => {
                     current.id == entry.id && current.attempt_number == entry.attempt_number
                 }
-                Ok(None) => false,
+                // Deleted with its pull request. No attempt comes after that, and
+                // the ref is named after an id that is not given out again.
+                Ok(None) => true,
                 Err(error) => {
                     tracing::warn!(
                         entry_id = entry.id,

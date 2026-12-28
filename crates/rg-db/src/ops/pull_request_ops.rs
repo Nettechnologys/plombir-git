@@ -1609,16 +1609,23 @@ mod head_sha_refresh_tests {
 }
 
 /// What [`delete_with_dependents`] found when it held the row.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PrDeletion {
     /// The pull request and its dependents are gone. What is left of its
-    /// attachments are the files under these keys of the blob storage.
-    Deleted { blob_keys: Vec<String> },
+    /// attachments are the files under these keys of the blob storage, and of
+    /// `queued`, the entry it was waiting in the merge queue with, what was built
+    /// for that attempt.
+    Deleted {
+        blob_keys: Vec<String>,
+        queued: Option<Box<crate::entities::merge_queue_entry::Model>>,
+    },
     /// No such pull request — already deleted.
     Gone,
     /// The pull request is being merged or was merged: its commits are, or are
     /// about to be, in its base branch, and it stays as their record.
     Refused { state: String },
+    /// The merge queue has taken it for a merge, which nothing calls back.
+    AlreadyMerging,
 }
 
 /// Delete an `open` or `closed` pull request and every row that hangs off it —
@@ -1657,6 +1664,20 @@ pub async fn delete_with_dependents(
         if pr.was_merged() || (pr.state != "open" && pr.state != "closed") {
             return Ok(PrDeletion::Refused { state: pr.state });
         }
+        // Held as well: nobody takes it for a merge from here on.
+        let entry = merge_queue_entry::Entity::find()
+            .filter(merge_queue_entry::Column::PrId.eq(pr_id))
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .context("db: lock the merge queue entry of a PR")?;
+        if entry
+            .as_ref()
+            .is_some_and(|entry| entry.status == "running")
+        {
+            return Ok(PrDeletion::AlreadyMerging);
+        }
+        let queued = entry.filter(|entry| entry.status == "queued").map(Box::new);
         crate::ops::repo_number_floor_ops::retire(
             &txn,
             pr.repo_id,
@@ -1709,7 +1730,7 @@ pub async fn delete_with_dependents(
             .await
             .context("db: delete PR")?;
         txn.commit().await.context("db: commit PR delete")?;
-        Ok(PrDeletion::Deleted { blob_keys })
+        Ok(PrDeletion::Deleted { blob_keys, queued })
     })
     .await
 }

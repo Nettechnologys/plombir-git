@@ -226,16 +226,6 @@ pub async fn delete_issue(
         .ok_or_else(|| crate::error::not_found("issue"))?;
     let removal =
         Removal::declare(db, storage, rg_db::ops::attachment_ops::in_issue(issue.id)).await?;
-    // Spent before the row goes: if the delete then fails the number is
-    // merely skipped, never handed to the next issue while links to this one
-    // still exist.
-    rg_db::ops::repo_number_floor_ops::retire(
-        db,
-        repo_id,
-        rg_db::ops::repo_number_floor_ops::NumberSpace::Issue,
-        issue.number,
-    )
-    .await?;
     let deletion =
         rg_db::ops::issue_ops::delete_with_attachments(db, Some(actor_id), repo_id, issue.id).await;
     let (deletion, removal) = unless_refused(deletion, removal).await?;
@@ -284,9 +274,10 @@ pub enum PullRequestRemoval {
 /// for this one while it holds its own, cannot block it. The deleting transaction
 /// looks at the state once more, for servers that know nothing of the lock.
 ///
-/// Two kinds of refs go with it: a queued entry's `refs/merge-queue/<id>`, which
-/// cancelling the entry removes, and the ones that keep its commits
-/// ([`crate::pull_request::held_commits`]), removed once the row is gone.
+/// Everything outside the database follows that transaction: whoever may not delete
+/// any more has not cancelled anything either, and the pull request still waits in the
+/// queue with its CI. Two kinds of refs go: a queued entry's `refs/merge-queue/<id>`
+/// and the ones that keep its commits ([`crate::pull_request::held_commits`]).
 /// `refs/pull/N/head` is only the name its pipelines are recorded under.
 pub async fn delete_pull_request(
     db: &impl crate::db::DbPools,
@@ -297,7 +288,6 @@ pub async fn delete_pull_request(
     actor_id: i64,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<PullRequestRemoval> {
-    use crate::pull_request::merge_queue::{self, CancelOutcome};
     use crate::pull_request::StateChange;
     use rg_db::ops::pull_request_ops::PrDeletion;
 
@@ -319,15 +309,6 @@ pub async fn delete_pull_request(
     if pr.was_merged() || (pr.state != "open" && pr.state != "closed") {
         return Err(crate::error::conflict(MERGED_PR_IS_NOT_DELETABLE));
     }
-    if merge_queue::cancel(db, repo_root, repository, &pr, actor_id).await?
-        == CancelOutcome::AlreadyMerging
-    {
-        return Err(crate::error::conflict(
-            "the merge queue is merging this pull request; wait for it to finish",
-        ));
-    }
-    crate::pull_request::ci::cancel_pull_request_ci(db, &pr, "the pull request was deleted").await;
-
     let namespace =
         crate::repo::service::repository_namespace_name(db, repository.owner_id, repository.org_id)
             .await?;
@@ -346,8 +327,11 @@ pub async fn delete_pull_request(
     )
     .await;
     let (deletion, removal) = unless_refused(deletion, removal).await?;
-    match deletion {
-        PrDeletion::Deleted { blob_keys } => removal.finish(blob_keys).await,
+    let queued = match deletion {
+        PrDeletion::Deleted { blob_keys, queued } => {
+            removal.finish(blob_keys).await;
+            queued
+        }
         PrDeletion::Gone => {
             removal.withdraw().await;
             return Err(crate::error::not_found("pull request"));
@@ -356,7 +340,17 @@ pub async fn delete_pull_request(
             removal.withdraw().await;
             return Err(crate::error::conflict(MERGED_PR_IS_NOT_DELETABLE));
         }
+        PrDeletion::AlreadyMerging => {
+            removal.withdraw().await;
+            return Err(crate::error::conflict(
+                "the merge queue is merging this pull request; wait for it to finish",
+            ));
+        }
+    };
+    if let Some(entry) = queued {
+        crate::pull_request::merge_queue::after_deletion(db, repo_root, repository, &entry).await;
     }
+    crate::pull_request::ci::cancel_pull_request_ci(db, &pr, "the pull request was deleted").await;
     no_merge
         .scope(crate::pull_request::held_commits::forget(&repo_path, pr.id))
         .await;

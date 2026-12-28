@@ -587,6 +587,110 @@ async fn leaving_the_queue_cancels_the_merge_group_pipeline() {
     );
 }
 
+/// Deleting a queued pull request ends its CI and its place in the queue, and only
+/// deleting it does: whoever lost the right to while the request was under way has
+/// changed nothing, and neither has a deletion that came after the queue took the pull
+/// request for its merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_deletion_that_takes_place_ends_what_the_pull_request_has_running() {
+    use rg_db::ops::{pipeline_ops, pr_event_ops, repo_collaborator_ops};
+    use rg_db::sea_orm::{ConnectionTrait as _, NotSet, Set, TransactionTrait as _};
+
+    let fixture = QueueFixture::build("queue-delete-owner", "deleted").await;
+    let client = reqwest::Client::new();
+    let queue_url = fixture.queue_url("queue-delete-owner", "deleted");
+    let pull_url = queue_url.trim_end_matches("/merge-queue").to_string();
+    let (eve, eve_id) = register_full(&fixture.base, "queue-eve", "queue-eve@example.com").await;
+    let grant = rg_db::entities::repo_collaborator::ActiveModel {
+        id: NotSet,
+        repo_id: Set(fixture.repo_id),
+        user_id: Set(eve_id),
+        permission: Set("admin".to_string()),
+        created_at: Set(chrono::Utc::now()),
+    };
+    repo_collaborator_ops::create(&fixture.db, grant)
+        .await
+        .unwrap();
+
+    let queued = client
+        .put(&queue_url)
+        .bearer_auth(&fixture.token)
+        .json(&merge_of(&queue_url, &fixture.token).await)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(queued.status(), 200, "{}", queued.text().await.unwrap());
+    let entry = fixture.entry().await;
+    let of_the_group = entry
+        .merge_group_pipeline_id
+        .expect("a merge-group pipeline");
+    let of_the_pull = pipeline_ops::create_pipeline(
+        &fixture.db,
+        fixture.repo_id,
+        &"a".repeat(40),
+        "refs/pull/1/head",
+        "pull_request",
+        None,
+    )
+    .await
+    .unwrap()
+    .id;
+    let group_ref = format!("refs/merge-queue/{}", entry.id);
+    let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+    let has_ref = || {
+        git.run(&["rev-parse", "--verify", &group_ref], Some(&fixture.bare))
+            .unwrap()
+            .success()
+    };
+    let events = async || {
+        let events = pr_event_ops::list_by_pr(&fixture.db, fixture.pr_id).await;
+        events.unwrap().len()
+    };
+    let told = events().await;
+    let goes_on = async |status: &str, why: &str| {
+        assert_eq!(fixture.entry().await.status, status, "{why}");
+        for pipeline in [of_the_group, of_the_pull] {
+            assert_eq!(fixture.pipeline_status(pipeline).await, "pending", "{why}");
+        }
+        assert!(has_ref(), "{why}");
+        assert_eq!(events().await, told, "{why}");
+    };
+    let delete = |token: &str| client.delete(&pull_url).bearer_auth(token).send();
+
+    // The request is past the gate when the right goes.
+    let withdrawal = fixture.db.begin().await.unwrap();
+    withdrawal
+        .execute_unprepared(&format!(
+            "UPDATE repo_collaborators SET permission = 'read' WHERE user_id = {eve_id}"
+        ))
+        .await
+        .unwrap();
+    let refused = tokio::spawn(delete(&eve));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!refused.is_finished(), "it did not wait for its turn");
+    withdrawal.commit().await.unwrap();
+    let refused = refused.await.unwrap().unwrap();
+    assert_eq!(refused.status(), 403, "{}", refused.text().await.unwrap());
+    goes_on("queued", "after a refused deletion").await;
+
+    let set_status = async |status: &str| {
+        let update = format!("UPDATE merge_queue_entries SET status = '{status}'");
+        fixture.db.execute_unprepared(&update).await.unwrap();
+    };
+    set_status("running").await;
+    let late = delete(&fixture.token).await.unwrap();
+    assert_eq!(late.status(), 409, "{}", late.text().await.unwrap());
+    goes_on("running", "while the queue merges it").await;
+    set_status("queued").await;
+
+    let deleted = delete(&fixture.token).await.unwrap();
+    assert_eq!(deleted.status(), 204, "{}", deleted.text().await.unwrap());
+    for pipeline in [of_the_group, of_the_pull] {
+        assert_eq!(fixture.pipeline_status(pipeline).await, "canceled");
+    }
+    assert!(!has_ref(), "the ref of its merge group is left");
+}
+
 /// The cancellation query cannot cancel a graph that has not been inserted
 /// yet. The producer must therefore prove that the exact queue attempt it
 /// started for still owns the result, and compensate only its own graph when a
