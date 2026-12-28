@@ -11,6 +11,7 @@
   import ImportedBadge from '#lib/components/ImportedBadge.svelte';
   import ImportedPeople from '#lib/components/ImportedPeople.svelte';
   import Modal from '#lib/components/Modal.svelte';
+  import PullRequestMilestone from '#lib/components/PullRequestMilestone.svelte';
   import ThreadSubscription from '#lib/components/ThreadSubscription.svelte';
   import { pulls, reviews } from '#lib/api/client.svelte';
   import { confirmUser, getUser } from '#lib/stores/auth.svelte';
@@ -561,10 +562,18 @@
     await runOnWhatIsShown(
       async (route) => {
         const next = await pulls.update(route.owner, route.repo, route.number, { draft: nextDraft });
-        if (isCurrentRoute(route)) pr = next;
+        // It answers with the row, without who wrote it.
+        if (isCurrentRoute(route)) pr = { ...pr, ...next };
       },
       (busy) => updatingDraft = busy,
     );
+  }
+
+  async function setMilestone(milestoneId: number | null) {
+    await runOnWhatIsShown(async (route) => {
+      const next = await pulls.update(route.owner, route.repo, route.number, { milestone_id: milestoneId });
+      if (isCurrentRoute(route)) pr = { ...pr, ...next };
+    });
   }
 
   async function approveForkCi() {
@@ -785,7 +794,7 @@
       async (route) => {
         const next = await pulls.disableAutoMerge(route.owner, route.repo, route.number);
         if (!isCurrentRoute(route)) return;
-        pr = next;
+        pr = { ...pr, ...next };
         autoMergeReason = '';
       },
       (busy) => managingAutoMerge = busy,
@@ -961,6 +970,15 @@
       {#if activeTab === 'conversation'}
         <div class="conversation">
           <ThreadSubscription {owner} {repo} kind="pulls" {number} {reads} />
+          <PullRequestMilestone
+            {owner}
+            {repo}
+            milestoneId={pr.milestone_id ?? null}
+            canWrite={permission.canWrite}
+            disabled={mutationBusy || loading}
+            {reads}
+            choose={setMilestone}
+          />
           <section class="reviewers-box">
             <h3>{t('pulls.reviewers.title')}</h3>
             {#if requestedReviewers.length === 0}
