@@ -282,7 +282,8 @@ the disk that `[server].repo_root` is on, or 20 GiB if that is more. Those to wh
 nothing has come for an hour make room for others of the same account. One more is
 refused with `503`, and what would take more space with `429 TOOMANYREQUESTS`, whose
 message `docker push` prints. Whoever pushes, no layers are received when less than 5 % of
-the disk or 1 GiB would stay free. Layers have to arrive at the rate of other uploads.
+the disk or 1 GiB would stay free, unless what the same account has given up makes enough
+room. Layers have to arrive at the rate of other uploads.
 
 What runners report of their jobs has 32 MiB of its own. A report waits up to 30
 seconds for room before it is answered `503`, and the runner sends it again.

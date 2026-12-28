@@ -5,7 +5,11 @@
 
 use sea_orm_migration::prelude::*;
 
-use super::resumable::{add_column_if_absent, has_this_column};
+use super::resumable::{
+    add_column_if_absent, create_index_if_absent, has_this_column, has_this_index,
+};
+
+const INDEX: &str = "idx_oci_upload_account_id";
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;
@@ -13,16 +17,30 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let index = Index::create()
+            .name(INDEX)
+            .table(OciUpload::Table)
+            .col(OciUpload::AccountId)
+            .to_owned();
         let mut column = ColumnDef::new(OciUpload::AccountId)
             .big_integer()
             .null()
             .to_owned();
+        // Both are looked for before the first one is made: a refusal leaves the
+        // database as it was.
         has_this_column(manager, "oci_upload", &column, None).await?;
+        has_this_index(manager, "oci_upload", INDEX, &index).await?;
         add_column_if_absent(manager, OciUpload::Table, &mut column).await?;
+        create_index_if_absent(manager, OciUpload::Table, INDEX, index).await?;
         Ok(())
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        if manager.has_index("oci_upload", INDEX).await? {
+            manager
+                .drop_index(Index::drop().name(INDEX).table(OciUpload::Table).to_owned())
+                .await?;
+        }
         manager
             .alter_table(
                 Table::alter()

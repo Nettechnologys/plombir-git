@@ -260,13 +260,14 @@ async fn stage_multipart_artifact(
 async fn stage_request_artifact(
     state: &AppState,
     account: i64,
+    headers: &axum::http::HeaderMap,
     body: Body,
     max_request_bytes: usize,
 ) -> Result<(PackageArtifact, UploadPlace), axum::response::Response> {
     let source = rg_core::git_sessions::SessionSource::Account(account);
     let room = &state.upload_rooms.packages;
     let (body, place) = room
-        .receive(state, Some(source), body)
+        .receive(state, Some(source), headers, body)
         .await
         .map_err(|refused| refused.told(PACKAGES).into_response())?;
     stage_package_upload(body, &state.repo_root, max_request_bytes)
@@ -651,10 +652,11 @@ pub async fn publish(
 ) -> axum::response::Response {
     let filename = filename_from_disposition(&headers);
     let max_bytes = state.package_upload_max_bytes;
-    let (body, _place) = match stage_request_artifact(&state, user_id, body, max_bytes).await {
-        Ok(staged) => staged,
-        Err(response) => return response,
-    };
+    let (body, _place) =
+        match stage_request_artifact(&state, user_id, &headers, body, max_bytes).await {
+            Ok(staged) => staged,
+            Err(response) => return response,
+        };
     publish_package(
         state,
         user_id,
@@ -1190,10 +1192,11 @@ pub async fn publish_npm(
     body: Body,
 ) -> axum::response::Response {
     let max_bytes = state.package_upload_max_bytes;
-    let (body, _place) = match stage_request_artifact(&state, user_id, body, max_bytes).await {
-        Ok(staged) => staged,
-        Err(response) => return response,
-    };
+    let (body, _place) =
+        match stage_request_artifact(&state, user_id, &headers, body, max_bytes).await {
+            Ok(staged) => staged,
+            Err(response) => return response,
+        };
     let filename = filename_from_disposition(&headers);
     publish_package(
         state,
@@ -1248,7 +1251,7 @@ pub async fn publish_npm_packument(
     body: Body,
 ) -> axum::response::Response {
     let limit = package_upload_envelope_limit(state.package_upload_max_bytes);
-    let received = receive_npm_packument(&state, user_id, body, limit).await;
+    let received = receive_npm_packument(&state, user_id, &headers, body, limit).await;
     let (staged, _place) = match received {
         Ok(staged) => staged,
         Err(response) => return response,

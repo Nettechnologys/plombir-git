@@ -252,6 +252,7 @@ pub async fn cargo_publish_new(
     let (body, _place) = match stage_request_artifact(
         &state,
         user_id,
+        &headers,
         body,
         package_upload_envelope_limit(state.package_upload_max_bytes),
     )

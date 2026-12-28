@@ -56,8 +56,9 @@ fn space_on_disk(path: &Path) -> io::Result<Space> {
 
 pub struct LayerRoom {
     limits: LayerLimits,
-    /// Held from counting the uploads of an account until there is one more.
-    starting: tokio::sync::Mutex<()>,
+    /// One is held from counting the uploads of an account until there is one more. Accounts
+    /// share them, so that they need not be cleared away.
+    starting: [tokio::sync::Mutex<()>; 64],
     /// What of each account is being received and not in the database yet.
     coming: Mutex<HashMap<i64, u64>>,
     /// When it was last said that the space of the volume cannot be told.
@@ -93,7 +94,7 @@ impl LayerRoom {
     pub fn new(limits: LayerLimits) -> Self {
         Self {
             limits,
-            starting: tokio::sync::Mutex::default(),
+            starting: std::array::from_fn(|_| tokio::sync::Mutex::default()),
             coming: Mutex::default(),
             complained: Mutex::default(),
         }
@@ -122,8 +123,10 @@ impl LayerRoom {
         account: Option<i64>,
         start: impl std::future::Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
-        let _one_at_a_time = self.starting.lock().await;
+        let mut _one_at_a_time = None;
         if let Some(account) = account {
+            let its = account.unsigned_abs() % self.starting.len() as u64;
+            _one_at_a_time = Some(self.starting[its as usize].lock().await);
             let (open, _) = rg_db::ops::oci_ops::account_upload_usage(&state.db, account).await?;
             if open >= self.limits.open {
                 tracing::warn!(
@@ -227,11 +230,16 @@ impl<'a> Meter<'a> {
         }
 
         let path = self.state.oci_storage.upload_root();
-        let Some(space) = room.space_of(path).await else {
+        let Some(mut space) = room.space_of(path).await else {
             return Ok(());
         };
         let keep_free = (space.total / 20).max(room.limits.least_free);
-        if space.free < keep_free.saturating_add(step) {
+        let needed = keep_free.saturating_add(step);
+        if let Some(account) = self.account.filter(|_| space.free < needed) {
+            room.discard_idle(self.state, account).await?;
+            space = room.space_of(path).await.unwrap_or(space);
+        }
+        if space.free < needed {
             tracing::error!(
                 path = %path.display(),
                 free = space.free,

@@ -752,10 +752,11 @@ pub async fn rubygems_push(
     body: Body,
 ) -> axum::response::Response {
     let max_bytes = state.package_upload_max_bytes;
-    let (body, _place) = match stage_request_artifact(&state, user_id, body, max_bytes).await {
-        Ok(staged) => staged,
-        Err(response) => return response,
-    };
+    let (body, _place) =
+        match stage_request_artifact(&state, user_id, &headers, body, max_bytes).await {
+            Ok(staged) => staged,
+            Err(response) => return response,
+        };
     let Some(adapter) = rg_core::package_registry::get_adapter("rubygems") else {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,

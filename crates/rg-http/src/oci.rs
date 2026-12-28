@@ -3738,7 +3738,7 @@ struct StagedWrite {
 /// staging no longer matches the acknowledged offset would hide server damage
 /// behind the client's oversized request.
 async fn rollback_staged_append(
-    mut file: tokio::fs::File,
+    file: &mut tokio::fs::File,
     staging: &UploadFileLock,
     original_len: u64,
     error: anyhow::Error,
@@ -3785,16 +3785,69 @@ async fn stream_body_to_file(
     body: Body,
     staging: &UploadFileLock,
     max_total: Option<u64>,
-    mut meter: Option<&mut Meter<'_>>,
+    meter: Option<&mut Meter<'_>>,
 ) -> anyhow::Result<StagedWrite> {
-    let staged = |error: &std::io::Error| staging.error(error);
-
     let mut file = staging.file()?;
     let original_len = file
         .seek(std::io::SeekFrom::End(0))
         .await
-        .map_err(|error| staged(&error))?;
+        .map_err(|error| staging.error(&error))?;
+    let mut appending = Appending {
+        file: None,
+        original_len,
+    };
+    let file = appending.file.insert(file);
+    let appended = append_body(body, file, staging, original_len, max_total, meter).await;
+    let answer = match appended {
+        Ok(written) => Ok(written),
+        Err(error) => Err(rollback_staged_append(file, staging, original_len, error).await),
+    };
+    appending.file = None;
+    answer
+}
 
+/// A staging file while something is added to it. A request that is given up in the
+/// middle, as with a stream that HTTP/2 resets, leaves nothing in it that its session does
+/// not know of, and nothing that counts for nobody.
+struct Appending {
+    file: Option<tokio::fs::File>,
+    original_len: u64,
+}
+
+impl Drop for Appending {
+    fn drop(&mut self) {
+        let Some(mut file) = self.file.take() else {
+            return;
+        };
+        let original_len = self.original_len;
+        // What was being written is waited for. The lock is on this file too, so the next
+        // request has it only after that.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            file.flush().await.ok();
+            if let Err(error) = file.set_len(original_len).await {
+                tracing::warn!(
+                    %error,
+                    original_len,
+                    "what a request that was given up had added to an image upload stays"
+                );
+            }
+        });
+    }
+}
+
+/// Add `body` to `file`, which is `original_len` long.
+async fn append_body(
+    body: Body,
+    file: &mut tokio::fs::File,
+    staging: &UploadFileLock,
+    original_len: u64,
+    max_total: Option<u64>,
+    mut meter: Option<&mut Meter<'_>>,
+) -> anyhow::Result<StagedWrite> {
+    let staged = |error: &std::io::Error| staging.error(error);
     use futures::StreamExt;
     let mut stream = body.into_data_stream();
     let mut written = 0_i64;
@@ -3803,7 +3856,7 @@ async fn stream_body_to_file(
             Ok(data) => data,
             Err(error) => {
                 let error = anyhow::Error::new(error).context("body stream error");
-                return Err(rollback_staged_append(file, staging, original_len, error).await);
+                return Err(error);
             }
         };
         if let Some(limit) = max_total {
@@ -3815,17 +3868,17 @@ async fn stream_body_to_file(
                     limit,
                     staged: after,
                 });
-                return Err(rollback_staged_append(file, staging, original_len, error).await);
+                return Err(error);
             }
         }
         if let Some(meter) = &mut meter {
             if let Err(error) = meter.admit(data.len() as u64).await {
-                return Err(rollback_staged_append(file, staging, original_len, error).await);
+                return Err(error);
             }
         }
         if let Err(error) = file.write_all(&data).await {
             let error = staged(&error);
-            return Err(rollback_staged_append(file, staging, original_len, error).await);
+            return Err(error);
         }
         written += data.len() as i64;
     }
@@ -3839,14 +3892,14 @@ async fn stream_body_to_file(
     // it already sent, and the push dies at the digest — as the client's fault.
     if let Err(error) = file.flush().await {
         let error = staged(&error);
-        return Err(rollback_staged_append(file, staging, original_len, error).await);
+        return Err(error);
     }
 
     let total = match file.metadata().await {
         Ok(metadata) => metadata.len() as i64,
         Err(error) => {
             let error = staged(&error);
-            return Err(rollback_staged_append(file, staging, original_len, error).await);
+            return Err(error);
         }
     };
     Ok(StagedWrite { written, total })
@@ -4303,6 +4356,34 @@ mod upload_body_error_tests {
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"acknowledged");
+    }
+
+    /// A stream that is reset takes its request with it, wherever that is.
+    #[tokio::test]
+    async fn a_request_that_is_given_up_leaves_nothing_in_the_staging_file() {
+        use futures::StreamExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("upload");
+        tokio::fs::write(&path, b"acknowledged").await.unwrap();
+        let sent = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from(vec![7; 1 << 20]))]);
+        let body = Body::from_stream(sent.chain(futures::stream::pending()));
+
+        let staging = staging_at(&path).await;
+        let request = tokio::spawn(async move {
+            let written = stream_body_to_file(body, &staging, None, None).await;
+            written.map(drop)
+        });
+        let began = std::time::Instant::now();
+        while std::fs::metadata(&path).unwrap().len() < 1 << 20 {
+            assert!(began.elapsed() < std::time::Duration::from_secs(10));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+
+        // The next request finds the file as it was.
+        let _next = staging_at(&path).await;
+        assert_eq!(std::fs::read(&path).unwrap(), b"acknowledged");
     }
 
     #[tokio::test]

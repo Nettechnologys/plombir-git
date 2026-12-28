@@ -286,10 +286,17 @@ pub async fn maven_upload_metadata(
     State(state): State<AppState>,
     RepoWrite { actor_id, .. }: RepoWrite,
     _params: axum::extract::RawPathParams,
+    headers: axum::http::HeaderMap,
     body: Body,
 ) -> axum::response::Response {
-    if let Err(response) =
-        stage_request_artifact(&state, actor_id, body, state.package_upload_max_bytes).await
+    if let Err(response) = stage_request_artifact(
+        &state,
+        actor_id,
+        &headers,
+        body,
+        state.package_upload_max_bytes,
+    )
+    .await
     {
         return response;
     }
@@ -333,10 +340,11 @@ pub async fn maven_upload(
     body: Body,
 ) -> axum::response::Response {
     let max_bytes = state.package_upload_max_bytes;
-    let (body, _place) = match stage_request_artifact(&state, user_id, body, max_bytes).await {
-        Ok(staged) => staged,
-        Err(response) => return response,
-    };
+    let (body, _place) =
+        match stage_request_artifact(&state, user_id, &headers, body, max_bytes).await {
+            Ok(staged) => staged,
+            Err(response) => return response,
+        };
     let request = MavenRequest::from_params(&params);
 
     let Some((filename, head)) = request.segments.split_last() else {

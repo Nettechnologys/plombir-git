@@ -307,6 +307,11 @@ const FOREIGN: &[Occupied] = &[
         by: &["ALTER TABLE oci_upload ADD COLUMN account_id VARCHAR(20) NULL"],
         named: "account_id",
     },
+    Occupied {
+        migration: "m20261228_000072_oci_upload_account",
+        by: &["CREATE INDEX idx_oci_upload_account_id ON oci_upload (id)"],
+        named: "idx_oci_upload_account_id",
+    },
 ];
 
 /// What only MySQL has, or only there gets in the way of a migration.

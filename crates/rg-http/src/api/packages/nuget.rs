@@ -83,6 +83,7 @@ pub async fn nuget_publish(
         let (body, place) = match stage_request_artifact(
             &state,
             user_id,
+            &headers,
             request.into_body(),
             state.package_upload_max_bytes,
         )

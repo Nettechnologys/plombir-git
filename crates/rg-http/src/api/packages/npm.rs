@@ -1160,10 +1160,11 @@ pub(crate) fn npm_packument_error_response(error: NpmPackumentError) -> axum::re
 pub(crate) async fn receive_npm_packument(
     state: &AppState,
     account: i64,
+    headers: &axum::http::HeaderMap,
     body: Body,
     limit: usize,
 ) -> Result<(StagedNpmPackument, UploadPlace), axum::response::Response> {
-    let (body, place) = stage_request_artifact(state, account, body, limit).await?;
+    let (body, place) = stage_request_artifact(state, account, headers, body, limit).await?;
     match tokio::task::spawn_blocking(move || parse_staged_npm_packument(body)).await {
         Ok(Ok(parsed)) => Ok((parsed, place)),
         Ok(Err(refused)) => Err(npm_packument_error_response(refused)),
@@ -1403,7 +1404,7 @@ pub async fn npm_unpublish_version(
     body: Body,
 ) -> axum::response::Response {
     let most = MAX_NPM_PACKUMENT_METADATA_BYTES;
-    let received = receive_npm_packument(&state, actor_id, body, most).await;
+    let received = receive_npm_packument(&state, actor_id, &headers, body, most).await;
     let (staged, _place) = match received {
         Ok(staged) => staged,
         Err(response) => return response,

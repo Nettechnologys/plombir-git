@@ -600,7 +600,12 @@ pub async fn upload_object(
         actor_id
     };
     let source = crate::upload_room::source_of(account, &headers);
-    let (body, _place) = match state.upload_rooms.lfs.receive(&state, source, body).await {
+    let (body, _place) = match state
+        .upload_rooms
+        .lfs
+        .receive(&state, source, &headers, body)
+        .await
+    {
         Ok(received) => received,
         Err(refused) => return refused.told_to_git_lfs(),
     };

@@ -841,7 +841,7 @@ pub async fn upload_asset(
 
     let room = &state.upload_rooms.packages;
     let source = rg_core::git_sessions::SessionSource::Account(user_id);
-    let (body, _place) = match room.receive(&state, Some(source), body).await {
+    let (body, _place) = match room.receive(&state, Some(source), &headers, body).await {
         Ok(received) => received,
         Err(refused) => return refused.told("packages and release files").into_response(),
     };

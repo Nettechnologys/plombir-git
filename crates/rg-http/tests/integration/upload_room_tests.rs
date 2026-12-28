@@ -415,3 +415,74 @@ async fn a_place_is_kept_until_the_package_is_published() {
     let next = one.package("1.2.0", some_bytes(3)).send().await.unwrap();
     assert_eq!(next.status(), StatusCode::CREATED);
 }
+
+/// Whoever asks first whether to send is not asked for anything while there is no place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_asks_first_sends_nothing_without_a_place() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let server = server(1, 1, Duration::from_secs(2)).await;
+    let someone = server.someone("asks_first").await;
+    let (address, path) = (
+        server.base.trim_start_matches("http://"),
+        someone.api.trim_start_matches(&server.base),
+    );
+    let ask = |version: &str| {
+        format!(
+            "POST {path}/packages/generic/publish?name=sample&version={version} HTTP/1.1\r\n\
+             Host: {address}\r\nAuthorization: Bearer {}\r\n\
+             Content-Disposition: attachment; filename=\"a.bin\"\r\n\
+             Content-Length: {LARGE}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+            someone.token
+        )
+    };
+    let slow = Slow::begin(some_bytes(1), LARGE / 2, |body| {
+        someone.package("1.0.0", body)
+    });
+    server
+        .until("the first one is on the disk", |it| it.arriving() == 1)
+        .await;
+
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    client.write_all(ask("2.0.0").as_bytes()).await.unwrap();
+    let mut said = [0; 12];
+    client.read_exact(&mut said).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&said), "HTTP/1.1 503");
+
+    // With a place it is.
+    assert!(slow.ends().await.is_success());
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    client.write_all(ask("3.0.0").as_bytes()).await.unwrap();
+    client.read_exact(&mut said).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&said), "HTTP/1.1 100");
+    client.write_all(&some_bytes(3)).await.unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.contains("HTTP/1.1 201"), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_upload_and_what_is_no_form_do_not_wait() {
+    const SMALL: usize = 64 * 1024;
+    let server = server(1, 1, Duration::from_secs(30)).await;
+    let someone = server.someone("does_not_wait").await;
+    let slow = Slow::begin(some_bytes(1), LARGE / 2, |body| {
+        someone.package("1.0.0", body)
+    });
+    server
+        .until("the first one is on the disk", |it| it.arriving() == 1)
+        .await;
+    let began = Instant::now();
+
+    // Exactly as much as needs no place, by a client that does not say how much it is.
+    let small = futures::stream::iter([Ok::<_, std::io::Error>(vec![2; SMALL])]);
+    let small = someone.package("2.0.0", reqwest::Body::wrap_stream(small));
+    assert!(small.send().await.unwrap().status().is_success());
+    let no_form = someone.request(Method::POST, "/packages/pypi/legacy/", some_bytes(3));
+    let refused = no_form.send().await.unwrap().status();
+    assert!(refused.is_client_error(), "{refused}");
+    assert!(
+        began.elapsed() < Duration::from_secs(15),
+        "one of them waited"
+    );
+    assert!(slow.ends().await.is_success());
+}

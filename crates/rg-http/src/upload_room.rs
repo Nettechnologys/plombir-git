@@ -8,7 +8,8 @@
 //!
 //! `git lfs push` sends eight files at once, and on many servers all of CI is one
 //! account. So an upload that finds no place waits for one before it is refused, reading
-//! no more than [`READ_AHEAD_BYTES`]: enough to notice most clients that leave. Those
+//! little more than [`READ_AHEAD_BYTES`]: enough to notice most clients that leave. Of one
+//! that asks first whether to send (`Expect: 100-continue`) nothing is read. Those
 //! that wait have nothing but a connection, whose number is bounded by
 //! `[server].max_http_connections`.
 //!
@@ -160,6 +161,7 @@ impl UploadRoom {
         &self,
         state: &AppState,
         source: Option<SessionSource>,
+        headers: &HeaderMap,
         body: Body,
     ) -> Result<(Body, UploadPlace), NotReceived> {
         let is_small = |body: &Body| {
@@ -167,6 +169,7 @@ impl UploadRoom {
             most.is_some_and(|most| most <= READ_AHEAD_BYTES as u64)
         };
         let mut arriving = Arriving::of(body);
+        arriving.is_held_back = expects_continue(headers);
         let taken = if arriving.rest.as_ref().is_some_and(is_small) {
             None
         } else {
@@ -220,8 +223,13 @@ impl UploadRoom {
     ) -> Result<(Multipart, UploadPlace), Response> {
         let source = source_of(Some(account), request.headers());
         let (parts, body) = request.into_parts();
+        // What is no form is told so at once.
+        let empty = Request::from_parts(parts.clone(), Body::empty());
+        Multipart::from_request(empty, state)
+            .await
+            .map_err(axum::response::IntoResponse::into_response)?;
         let (body, place) = self
-            .receive(state, source, body)
+            .receive(state, source, &parts.headers, body)
             .await
             .map_err(|refused| refused.told(what).into_response())?;
         let form = Multipart::from_request(Request::from_parts(parts, body), state)
@@ -229,6 +237,13 @@ impl UploadRoom {
             .map_err(axum::response::IntoResponse::into_response)?;
         Ok((form, place))
     }
+}
+
+/// Whether the client sends the body only once it is asked for it, which the first look at
+/// the body does.
+fn expects_continue(headers: &HeaderMap) -> bool {
+    let expected = headers.get(header::EXPECT);
+    expected.is_some_and(|it| it.as_bytes().eq_ignore_ascii_case(b"100-continue"))
 }
 
 /// `body` as something that fails when it does not arrive at the rate of a [`Pace`].
@@ -240,6 +255,8 @@ pub(crate) fn paced(body: Body, idle_secs: u64) -> Body {
 struct Arriving {
     ahead: VecDeque<Bytes>,
     ahead_bytes: usize,
+    /// Whether nothing is read ahead, because the client would begin to send it all.
+    is_held_back: bool,
     /// Nothing once all of it was read.
     rest: Option<Body>,
 }
@@ -249,16 +266,18 @@ impl Arriving {
         Self {
             ahead: VecDeque::new(),
             ahead_bytes: 0,
+            is_held_back: false,
             rest: Some(body),
         }
     }
 
-    /// Read the next piece, unless [`READ_AHEAD_BYTES`] are here: then this does not end.
+    /// Read the next piece, unless more than [`READ_AHEAD_BYTES`] are here or the client
+    /// waits to be asked: then this does not end.
     async fn read_ahead(&mut self) -> Result<(), String> {
         let Some(rest) = self
             .rest
             .as_mut()
-            .filter(|_| self.ahead_bytes < READ_AHEAD_BYTES)
+            .filter(|_| !self.is_held_back && self.ahead_bytes <= READ_AHEAD_BYTES)
         else {
             return std::future::pending().await;
         };

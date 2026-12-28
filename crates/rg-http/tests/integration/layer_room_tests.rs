@@ -308,6 +308,53 @@ async fn a_disk_that_is_almost_full_takes_no_layers() {
     assert_eq!(one.patch(&at, 5 * KIB).await.status(), StatusCode::ACCEPTED);
 }
 
+fn size_of(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return std::fs::metadata(path).map_or(0, |file| file.len());
+    };
+    entries.map(|entry| size_of(&entry.unwrap().path())).sum()
+}
+
+/// What an account has given up makes room for its next push, also where the volume has
+/// too little and not its share.
+#[tokio::test]
+async fn a_full_disk_is_first_cleared_of_what_the_account_gave_up() {
+    // A volume with nothing on it but the uploads.
+    let limits = LayerLimits {
+        least_free: 0,
+        least_share: 1 << 40,
+        space_of: |uploads| {
+            let total = 1000 * KIB;
+            Ok(Space {
+                total,
+                free: total.saturating_sub(size_of(uploads)),
+            })
+        },
+        ..Default::default()
+    };
+    let registry = registry(limits).await;
+    let one = registry.someone("layers_gave_up").await;
+    let other = registry.someone("layers_beside").await;
+    let given_up = one.upload().await;
+    assert_eq!(
+        one.patch(&given_up, 900 * KIB).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let at = one.upload().await;
+    let why = "too little disk space";
+    assert_refused(one.patch(&at, 100 * KIB).await, why).await;
+    registry.forget(&one, &given_up).await;
+    let beside = other.upload().await;
+    assert_refused(other.patch(&beside, 100 * KIB).await, why).await;
+    assert!(registry.is_open(&one, &given_up).await);
+
+    assert_eq!(
+        one.patch(&at, 100 * KIB).await.status(),
+        StatusCode::ACCEPTED
+    );
+    assert!(!registry.is_open(&one, &given_up).await);
+}
+
 #[tokio::test]
 async fn layers_are_received_where_the_space_cannot_be_told() {
     let limits = LayerLimits {
