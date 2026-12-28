@@ -858,13 +858,13 @@ impl PipelineRunner {
                 pipeline_id = self.pipeline_id,
                 "server is stopping — interrupted CI job handed back as pending"
             ),
-            Ok(HandBack::Ended(_)) => {
+            Ok(HandBack::Ended(ended)) => {
                 tracing::info!(
                     job_id = job.id,
                     pipeline_id = self.pipeline_id,
                     "server is stopping — the interrupted agent run ended with it"
                 );
-                self.announce_failed_pipeline().await;
+                self.announce_ended_job(&ended).await;
             }
             Ok(HandBack::Left) => tracing::info!(
                 job_id = job.id,
@@ -1220,6 +1220,17 @@ impl PipelineRunner {
         }
     }
 
+    /// What follows the end of an agent run's job that was not started over: the
+    /// job is counted, and its pipeline is announced if it is this that ended it.
+    async fn announce_ended_job(&self, ended: &pipeline_ops::EndedJob) {
+        if ended.transition.job_completed_now {
+            rg_core::metrics_hook::record_ci_job_finished("failed", None);
+        }
+        if ended.transition.pipeline_completed_now {
+            self.announce_failed_pipeline().await;
+        }
+    }
+
     /// Hand back the jobs an earlier embedded runner of this pipeline was on
     /// when it ended without a word. This one holds the lock that runner had, so
     /// no process of theirs is left.
@@ -1251,7 +1262,7 @@ impl PipelineRunner {
                     HandBack::Queued => {
                         rg_core::metrics_hook::record_ci_job_finished("timeout", None);
                     }
-                    HandBack::Ended(_) => self.announce_failed_pipeline().await,
+                    HandBack::Ended(ended) => self.announce_ended_job(&ended).await,
                     HandBack::Left => {}
                 }
             }
@@ -8071,7 +8082,22 @@ esac
     async fn an_agent_run_that_ends_with_its_server_is_announced_once() {
         use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
 
-        for (slug, killed) in [("agent-stopped", false), ("agent-killed", true)] {
+        if crate::isolated_observer_test(
+            "runner::tests::an_agent_run_that_ends_with_its_server_is_announced_once",
+        ) {
+            return;
+        }
+        rg_core::metrics_hook::set_ci_job_finished_observer(observe_job_outcome);
+        rg_core::metrics_hook::set_ci_pipeline_finished_observer(observe_pipeline_outcome);
+        // Somebody else ended the pipeline, and its job was left as it was.
+        for (slug, killed, over) in [
+            ("agent-stopped", false, false),
+            ("agent-killed", true, false),
+            ("agent-over-stopped", false, true),
+            ("agent-over-killed", true, true),
+        ] {
+            JOB_OUTCOMES.lock().unwrap().clear();
+            PIPELINE_OUTCOMES.lock().unwrap().clear();
             let temp = tempfile::tempdir().unwrap();
             let (runner, db, job) =
                 runner_with_one_job(temp.path(), slug, "sleep 600", None, 60).await;
@@ -8105,6 +8131,17 @@ esac
                     .await
                     .unwrap()
             );
+            if over {
+                rg_db::entities::pipeline::Entity::update_many()
+                    .col_expr(
+                        rg_db::entities::pipeline::Column::Status,
+                        sea_orm::sea_query::Expr::value("failed"),
+                    )
+                    .filter(rg_db::entities::pipeline::Column::Id.eq(runner.pipeline_id))
+                    .exec(&db)
+                    .await
+                    .unwrap();
+            }
             if killed {
                 runner.take_back().await.unwrap();
                 runner.take_back().await.unwrap();
@@ -8124,12 +8161,25 @@ esac
             let told = rg_core::webhook::service::list_deliveries(&db, webhook.id)
                 .await
                 .unwrap();
-            assert_eq!(told.len(), 1, "{slug}");
-            let job = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            let once = usize::from(!over);
+            assert_eq!(told.len(), once, "{slug}");
+            assert_eq!(
+                *JOB_OUTCOMES.lock().unwrap(),
+                vec![("failed".to_string(), None); once],
+                "{slug}"
+            );
+            assert_eq!(
+                *PIPELINE_OUTCOMES.lock().unwrap(),
+                vec!["failed"; once],
+                "{slug}"
+            );
+            let after = rg_db::ops::pipeline_ops::get_job(&db, job.id)
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(job.status, "failed", "{slug}");
+            let status = if over { "running" } else { "failed" };
+            assert_eq!(after.status, status, "{slug}");
+            assert_eq!(after.log_length > 0, !over, "{slug}");
         }
     }
 

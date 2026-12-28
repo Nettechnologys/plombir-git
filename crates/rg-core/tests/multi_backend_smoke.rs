@@ -10734,6 +10734,49 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
         "it ended twice: {again:?}"
     );
 
+    // A pipeline that somebody else ended was not ended by whoever finds a job of
+    // it, and nothing is written about it.
+    let (_, _, pipeline, job) = queue_run("over before its job").await;
+    assert!(pipeline_ops::assign_job(&db, job.id, runner.id)
+        .await
+        .unwrap());
+    rg_db::entities::pipeline::Entity::update_many()
+        .col_expr(
+            rg_db::entities::pipeline::Column::Status,
+            sea_orm::sea_query::Expr::value("canceled"),
+        )
+        .filter(rg_db::entities::pipeline::Column::Id.eq(pipeline.id))
+        .exec(&db)
+        .await
+        .unwrap();
+    let assigned = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+    let left = pipeline_ops::hand_back_unstarted_job(&db, &assigned)
+        .await
+        .unwrap();
+    assert!(
+        matches!(left, pipeline_ops::HandBack::Left),
+        "the end of somebody else's: {left:?}"
+    );
+    rg_db::entities::pipeline_job::Entity::update_many()
+        .col_expr(
+            rg_db::entities::pipeline_job::Column::Status,
+            sea_orm::sea_query::Expr::value("running"),
+        )
+        .filter(rg_db::entities::pipeline_job::Column::Id.eq(job.id))
+        .exec(&db)
+        .await
+        .unwrap();
+    let running = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+    assert_eq!(running.log_length, assigned.log_length);
+    assert!(pipeline_ops::fail_lost_job(&db, &running, "nobody answers")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        pipeline_ops::get_job(&db, job.id).await.unwrap(),
+        Some(running)
+    );
+
     a_runner_is_locked_after_its_jobs(&db, repo.id).await;
 }
 
