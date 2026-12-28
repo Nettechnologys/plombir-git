@@ -70,8 +70,11 @@ This project records user-facing changes here. The format follows
   also when the server was killed in the middle of a change. It looks at every
   repository when it starts, and once a day.
 - `plombir-git-runner` compiles for Windows again.
-- Refs are deleted under git's own lock: a branch can no longer disappear when its
-  repository is collected while another ref is being deleted.
+- Refs are changed under git's own lock: a branch can no longer disappear when its
+  repository is collected while another ref is being deleted, and of two pushes to one
+  branch at that moment the second is refused instead of replacing the first.
+- A push that names one ref twice is refused for that ref, as in git. It may still be
+  deleted and created anew.
 - A pull request whose merge lost a race against another one is open again and can be
   merged, instead of staying in the state `merging`.
 - A pull request that is opened again goes to the tip its branch has by then, also from
