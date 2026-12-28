@@ -350,6 +350,9 @@ label_images = { "ubuntu-latest" = "node:22-bookworm" }
 - A job **without** an `image` (`container:` in an Actions workflow) that asks for
   the label, in `runs-on:` or in [`tags`](#tags), runs in that image. An image the
   job names itself comes first.
+- The label must also be among `ci.runner_labels`, or the server's own runner does not
+  take the job. `self-hosted`, `ubuntu-latest` and the other `ubuntu-*` are there unless
+  the setting names others.
 - Of several labels the first one in the job's own order that has an image decides.
   Upper and lower case are the same, and two entries that differ in nothing else stop
   the start, as an entry does that is no image.
