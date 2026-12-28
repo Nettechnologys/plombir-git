@@ -377,7 +377,9 @@ It ends at once if there was nothing to run from the start, and the answer to
 comes first: the pipeline is `failed` or `canceled`.
 
 - A [branch rule](branch-protection.md#a-pipeline-that-ran-nothing) that asks for a
-  green pipeline and names no checks does not accept it, and it starts no auto-merge.
+  green pipeline and names no checks does not accept it, and auto-merge stays pending.
+- A rule that names its checks is judged by them, and an auto-merge that waits for one
+  is tried again when the pipeline is over, whatever it came to.
 - The [merge queue](features.md#merge-queue) fails the entry, with the reason, and
   goes on with the next one.
 - The webhook `ci.status` is sent once with `"status": "skipped"`, and the metric

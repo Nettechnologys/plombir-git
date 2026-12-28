@@ -412,19 +412,19 @@ impl PostPushContext {
         self.spawn_for_merged_refs(db, actor_id, merged);
     }
 
-    /// Let the merge queue go on after `pipeline` was canceled, if it is one of its
-    /// own. Detached, for whoever canceled it waits for no merge.
+    /// Look again at the merges that wait for the commit of `pipeline`, now that it was
+    /// canceled. Detached, for whoever canceled it waits for no merge.
     ///
     /// For whoever cancels a pipeline that is somebody else's: a person, or a new
     /// pipeline of its concurrency group. A pipeline that comes to its end by
     /// itself is announced by its runner. The queue does not call this for what it
     /// cancels in the middle of a pass, which goes on anyway.
-    pub fn spawn_queue_after_cancel(
+    pub fn spawn_merges_after_cancel(
         &self,
         db: &DatabaseConnection,
         pipeline: &rg_db::entities::pipeline::Model,
     ) {
-        if pipeline.trigger_type != rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER {
+        if !crate::ci::checks_the_commit(&pipeline.trigger_type) {
             return;
         }
         let (context, db) = (self.clone(), db.clone());
