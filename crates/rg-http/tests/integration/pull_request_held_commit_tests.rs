@@ -939,6 +939,52 @@ async fn two_merges_at_once_are_both_answered() {
     assert_eq!(arrived, merged, "{files}");
 }
 
+/// card_589d9c711863: a merge that lost the race knows that it was not made, also
+/// when a lock keeps its mark where it is. The pull request is open again, and can be
+/// merged once the lock is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_that_lost_the_race_opens_again_though_its_mark_stays() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let owner = Person::register(&base, "held_owner").await;
+    owner.create_repo().await;
+    let root = tempfile::tempdir().unwrap();
+    let work = owner.clone_repo(root.path(), "held_owner").await;
+    let bare = repo_root.join("held_owner/proj.git");
+    push(&work, "other", "other.txt", &[]).await;
+    in_work(&work, &["reset", "-q", "--hard", "origin/main"]).await;
+    push(&work, "late", "late.txt", &[]).await;
+    let number = owner.open("late").await;
+    // Somebody else moves the branch and packs the refs just as the push arrives. A
+    // hook may not write refs with git.
+    let other = git(&bare, &["rev-parse", "refs/heads/other"]);
+    let hook = bare.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncat >/dev/null\necho {} >refs/heads/main\n: >packed-refs.lock\nexit 1\n",
+        other.trim()
+    );
+    std::fs::write(&hook, script).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (status, body) = owner.merge(number, "rebase").await;
+
+    assert_eq!(status, 409, "{body}");
+    let mark = only_pull_request_refs(&bare).join("publishing");
+    assert!(mark.exists(), "the lock was to keep the mark");
+    assert_eq!(owner.pull_request(number).await["state"], "open");
+    std::fs::remove_file(hook).unwrap();
+    std::fs::remove_file(bare.join("packed-refs.lock")).unwrap();
+    let (status, body) = owner.merge(number, "rebase").await;
+    assert_eq!(status, 200, "{body}");
+    let files = git(&bare, &["ls-tree", "--name-only", "main"]);
+    assert!(
+        files.contains("other.txt") && files.contains("late.txt"),
+        "{files}"
+    );
+}
+
 /// The control: the same with the branch still holding the merge is no question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_merge_the_base_branch_holds_is_finished_without_a_word_that_it_landed() {

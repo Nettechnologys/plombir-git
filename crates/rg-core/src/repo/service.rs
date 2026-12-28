@@ -1821,7 +1821,17 @@ fn auto_init_repo(
         let refspec = format!("{}:{}", default_branch, default_branch);
 
         let output = gateway
-            .run(&["push", "--quiet", &push_url, &refspec], Some(&tmp))
+            .run_with_env(
+                &[
+                    "push",
+                    "--quiet",
+                    &rg_git::invocation::receive_pack_option(),
+                    &push_url,
+                    &refspec,
+                ],
+                Some(&tmp),
+                &[rg_git::kept_refs::SKIP_GONE_REFS],
+            )
             .context("git push failed")?;
         if !output.success() {
             bail!("git push to bare repo failed: {}", output.stderr_str());
@@ -6431,9 +6441,17 @@ fn push_branch_with_lease(
         None => format!("--force-with-lease=refs/heads/{branch}:"),
     };
     let output = gateway
-        .run(
-            &["push", &lease, &push_url, "--", &destination],
+        .run_with_env(
+            &[
+                "push",
+                &lease,
+                &rg_git::invocation::receive_pack_option(),
+                &push_url,
+                "--",
+                &destination,
+            ],
             Some(working_tree),
+            &[rg_git::kept_refs::SKIP_GONE_REFS],
         )
         .context("git push failed")?;
     if output.success() {

@@ -43,6 +43,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use rg_db::entities::pull_request::Model as PullRequest;
@@ -548,10 +550,16 @@ pub(super) fn hold_merge(
 /// Git has no way to change two refs in one step that a crash cannot divide. So
 /// `publishing` is there before the branch moves and `landed` only after it, and
 /// what lies between them is a state of its own ([`MergeOutcome::Unknown`]).
+///
+/// They are for whoever comes after a crash. The attempt itself knows more, and
+/// `publishing` can outlast it where a lock is in the way of its removal: every clone
+/// of these marks tells whether the branch may have moved.
+#[derive(Clone)]
 pub(super) struct MergeMarks {
     repo_path: PathBuf,
     pub(super) publishing: String,
     pub(super) landed: String,
+    may_have_moved: Arc<AtomicBool>,
 }
 
 impl MergeMarks {
@@ -560,6 +568,7 @@ impl MergeMarks {
             repo_path: repo_path.to_path_buf(),
             publishing: format!("{}publishing", refs_of(pr_id)),
             landed: format!("{}landed", refs_of(pr_id)),
+            may_have_moved: Arc::default(),
         }
     }
 
@@ -569,7 +578,24 @@ impl MergeMarks {
             &self.repo_path,
             &[(self.publishing.clone(), merge.to_string())],
         )
-        .context("write down that a merge is about to be published")
+        .context("write down that a merge is about to be published")?;
+        self.moves_the_branch();
+        Ok(())
+    }
+
+    /// From here on an error does not say that the base branch stayed.
+    pub(super) fn moves_the_branch(&self) {
+        self.may_have_moved.store(true, Ordering::SeqCst);
+    }
+
+    /// The base branch is known to have stayed where it was.
+    pub(super) fn refused(&self) {
+        self.may_have_moved.store(false, Ordering::SeqCst);
+        self.clear();
+    }
+
+    pub(super) fn may_have_moved_the_branch(&self) -> bool {
+        self.may_have_moved.load(Ordering::SeqCst)
     }
 
     /// The push went through. The merge stands even if that cannot be written

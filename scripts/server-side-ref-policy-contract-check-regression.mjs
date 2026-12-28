@@ -108,6 +108,7 @@ try {
   for (const [what, call] of [
     ['transfer', 'invocation.transfer(git, &args, Some(path), None)'],
     ['run', 'git.run(&args, Some(path))'],
+    ['run in an environment', 'git.run_with_env(&args, Some(path), &[("GIT_REF_PARANOIA", "0")])'],
     ['run without a repository', 'git.run_or_bail(args.as_slice(), None)'],
   ]) {
     writeFileSync(repoService, cleanRepoService);

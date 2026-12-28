@@ -12,10 +12,24 @@
 //! [`keep_all_blocking`] walks a commit's history before it writes the ref.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gix::refs::transaction::PreviousValue;
 use gix::refs::Target;
+
+/// How long the server waits for whoever has the lock file of a ref, or of all the
+/// packed ones. Moving a ref takes a moment and packing them not much longer, so a
+/// lock that is there for longer was left behind. Git by itself gives up on a ref
+/// after a tenth of a second.
+pub const REF_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// For a `git rev-list … --not --all` of a repository whose refs others delete: one
+/// that is gone between being listed and being read is broken to git, which then
+/// refuses to walk at all. Left out, it only makes the walk longer. The side that
+/// receives a push does such a walk, too. Not for a walk that finds something by the
+/// refs it reads, let alone deletes what they do not reach.
+pub const SKIP_GONE_REFS: (&str, &str) = ("GIT_REF_PARANOIA", "0");
 
 /// Point every `(refname, commit)` of `refs` at its commit, all or none.
 ///
@@ -91,7 +105,7 @@ fn keep_if_blocking(
     crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error}"))?
-        .run(&args, Some(repo_path))?
+        .run_with_env(&args, Some(repo_path), &[SKIP_GONE_REFS])?
         .ensure_success()
         .context("a commit to keep is not here with its whole history")?;
     let repo = open(repo_path)?;
@@ -221,7 +235,8 @@ fn open(repo_path: &Path) -> Result<gix::Repository> {
 }
 
 /// Set each ref to its object, or delete it for `None`, in one transaction, which
-/// is refused if one of them is not as `expected`.
+/// is refused if one of them is not as `expected`. Waits for a lock that somebody
+/// else has ([`REF_LOCK_WAIT`]): nothing is written before all of them are taken.
 fn write_refs<'a>(
     repo: &gix::Repository,
     refs: impl Iterator<Item = (&'a str, Option<&'a str>)>,
@@ -255,8 +270,15 @@ fn write_refs<'a>(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    repo.edit_references(edits)
-        .map_err(|error| anyhow::anyhow!("failed to write the server's own refs: {error}"))?;
+    let give_up = Instant::now() + REF_LOCK_WAIT;
+    while let Err(error) = repo.edit_references(edits.clone()) {
+        if !error.is_retryable() || Instant::now() >= give_up {
+            return Err(anyhow::anyhow!(
+                "failed to write the server's own refs: {error}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     Ok(())
 }
 
@@ -300,6 +322,48 @@ mod tests {
         git(&bare, &["update-ref", "refs/heads/main", &main]);
         let unreached = commit(&bare, None, "head of a closed pull request");
         (bare, unreached)
+    }
+
+    /// card_589d9c711863: a ref another operation deletes meanwhile is listed and then
+    /// not there to be read, which to git is the same as this one.
+    #[test]
+    fn a_ref_that_cannot_be_read_is_not_a_hole_in_the_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, commit) = repository(temp.path());
+        let gone = bare.join("refs/plombir/pr/2/publishing");
+        std::fs::create_dir_all(gone.parent().unwrap()).unwrap();
+        std::fs::write(gone, "").unwrap();
+
+        keep_all_blocking(&bare, &[(REF.to_string(), commit)]).unwrap();
+    }
+
+    /// card_589d9c711863: git packs refs in the background, and has this lock for as
+    /// long as that takes.
+    #[test]
+    fn a_ref_is_written_and_deleted_once_the_lock_is_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, commit) = repository(temp.path());
+        git(&bare, &["pack-refs", "--all"]);
+        let while_locked = |lock: &str, work: &dyn Fn() -> Result<()>| {
+            let lock = bare.join(lock);
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(&lock, "").unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    std::fs::remove_file(&lock).expect("the lock was not respected");
+                });
+                work().unwrap();
+            });
+        };
+        for lock in ["packed-refs.lock".to_string(), format!("{REF}.lock")] {
+            while_locked(&lock, &|| {
+                keep_all_blocking(&bare, &[(REF.to_string(), commit.clone())])
+            });
+            assert_eq!(under_blocking(&bare, REF).unwrap().len(), 1, "{lock}");
+            while_locked(&lock, &|| release_blocking(&bare, &[REF.to_string()]));
+            assert_eq!(under_blocking(&bare, REF).unwrap(), [], "{lock}");
+        }
     }
 
     /// Written only where it was read: another commit there, a ref that has gone and

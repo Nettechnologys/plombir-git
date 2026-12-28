@@ -2301,6 +2301,7 @@ fn tips_connected(repo_path: &Path, tips: &[String], env: &[(&str, &str)]) -> Re
     // blobs included, and dies on a missing one — git's own `check_connected`
     // runs exactly this. `--verify-objects` would additionally inflate every
     // blob, which costs a second read of the whole push for nothing more.
+    let env = [env, &[crate::kept_refs::SKIP_GONE_REFS]].concat();
     let output = crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -2314,7 +2315,7 @@ fn tips_connected(repo_path: &Path, tips: &[String], env: &[(&str, &str)]) -> Re
                 "--all",
             ],
             Some(repo_path),
-            env,
+            &env,
             (tips.join("\n") + "\n").as_bytes(),
         )?;
     Ok(output.success())

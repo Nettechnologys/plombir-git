@@ -76,7 +76,6 @@ const CLASSIFIED_MOVERS = new Map(
     ['crates/rg-core/src/repo/service.rs', 'prepare_edit_worktree', 'git:reset', 'scratch_clone'],
     ['crates/rg-core/src/pull_request/service.rs', 'git_rebase_merge', 'git:push', 'pull_request_merge_policy'],
     ['crates/rg-core/src/pull_request/service.rs', 'advance_base_branch', 'gix:edit_references_as', 'pull_request_merge_policy'],
-    ['crates/rg-core/src/pull_request/service.rs', 'gix_delete_ref', 'gix:edit_reference', 'pull_request_merge_policy'],
     ['crates/rg-core/src/pull_request/service.rs', 'run_fork_fetch', 'git:fetch', 'server_scratch_ref'],
     // The commits a pull request needs, under the server-private
     // `refs/plombir/`; `write_refs` refuses any other name (card_67ac65da9504).
@@ -158,7 +157,6 @@ const OBJECTS_KEPT_BY = new Map([
   ['service.rs:prepare_edit_worktree', EDITORS],
   ['service.rs:git_rebase_merge', [MERGE]],
   ['service.rs:advance_base_branch', [MERGE]],
-  ['service.rs:gix_delete_ref', 'deletion'],
   ['service.rs:run_fork_fetch', [
     MERGE,
     [`${CORE}/pull_request/service.rs`, 'compute_diff', 'repo::objects::keep(', 'objects.scope(diff)'],
@@ -211,6 +209,7 @@ const ARGUMENTS_IN_A_VARIABLE = new Map([
   ['crates/rg-git/src/maintenance.rs:run_gc', []], // gc
   ['crates/rg-git/src/protocol/push_checks.rs:shared_ancestor', []], // merge-base
   ['crates/rg-git/src/protocol/upload_pack.rs:send_packfile', []], // pack-objects
+  ['crates/rg-git/src/protocol/v2.rs:load_commit_graph', []], // rev-list
   ['crates/rg-git/src/protocol/v2.rs:stream_packfile', []], // pack-objects
   ['crates/rg-git/src/protocol/want_check.rs:first_beyond_public', []], // rev-list
   ['crates/rg-git/src/ref_advertisement.rs:reachable_from_advertised_refs', []], // rev-list
@@ -331,12 +330,17 @@ function discoverMovers(file) {
   };
 
   // The argument list is the first `&[...]` / `&vec![...]` argument: a plain
-  // gateway call takes it first, an `Invocation` takes the gateway first.
+  // gateway call takes it first, an `Invocation` takes the gateway first. A list
+  // behind the repository is the environment, and says nothing of the command.
   const runCall = /\.(?:run\w*|transfer|spawn_async)\s*\(/g;
   for (const match of code.matchAll(runCall)) {
     const open = code.indexOf('(', match.index);
     const args = callArguments(source, code, open);
-    const list = args?.find((arg) => /^&\s*(?:vec!\s*)?\[/s.test(arg));
+    const repository = args?.findIndex((arg) => /^(?:None$|Some\s*\()/.test(arg)) ?? -1;
+    const list = args?.find(
+      (arg, position) =>
+        (repository < 0 || position < repository) && /^&\s*(?:vec!\s*)?\[/s.test(arg),
+    );
     if (!list && args) recordVariable(match.index, args);
     const command = list?.match(/^&\s*(?:vec!\s*)?\[\s*"([a-z-]+)"/s)?.[1];
     if (command && GIT_REF_COMMANDS.includes(command)) {
