@@ -160,9 +160,16 @@ impl<'a> Arriving<'a> {
     }
 
     fn start_the_clock(&mut self) {
-        let idle_secs = self.staging.idle_secs;
-        self.pace
-            .get_or_insert_with(|| rg_git::protocol::pace::Pace::from_now(idle_secs));
+        use rg_git::protocol::pace::Pace;
+        let Staging {
+            idle_secs,
+            is_ready,
+            ..
+        } = *self.staging;
+        self.pace.get_or_insert_with(|| match is_ready {
+            true => Pace::of_what_is_ready(),
+            false => Pace::from_now(idle_secs),
+        });
     }
 
     fn take_place(&mut self) -> Result<(), NotStaged> {
@@ -2400,7 +2407,7 @@ mod tests {
         let coding = super::RequestCoding::Identity;
         let staged = super::stage_git_body(body, coding, staging).await;
         assert_eq!(refused(staged), StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(started.elapsed().as_secs(), 60 + 30);
+        assert_eq!(started.elapsed().as_secs(), 60);
     }
 
     /// The log has the path that failed; the client does not.
