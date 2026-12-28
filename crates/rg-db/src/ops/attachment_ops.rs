@@ -208,19 +208,43 @@ pub async fn blob_keys<C: ConnectionTrait>(db: &C, these: Condition) -> Result<V
         .context("db: list the files of attachments")
 }
 
-/// Delete `these` attachments with what they hang on, whose rows the
-/// transaction holds, and return the keys of their files.
+/// Delete the attachments that hang on `rows`, and return the keys of their files.
+/// Each of `rows` is a column that names what an attachment hangs on, with the ids
+/// of that; the transaction holds those rows.
+///
+/// One column at a time, as each has an index. For a condition that joins two of
+/// them with OR MySQL uses neither, reads every attachment there is and keeps them
+/// locked until the transaction ends. They are locked as they are read, because a
+/// plain read may answer from before the rows they hang on were held.
 pub(crate) async fn delete_all(
     transaction: &DatabaseTransaction,
-    these: Condition,
+    rows: &[(attachment::Column, &[i64])],
 ) -> Result<Vec<String>> {
-    let keys = blob_keys(transaction, these.clone()).await?;
-    AttachmentEntity::delete_many()
-        .filter(these)
-        .exec(transaction)
-        .await
-        .context("db: delete attachments with what they hang on")?;
-    Ok(keys)
+    let mut found = std::collections::BTreeMap::new();
+    for (column, ids) in rows {
+        for ids in ids.chunks(COMMENTS_PER_QUERY) {
+            let hanging: Vec<(i64, String)> = AttachmentEntity::find()
+                .select_only()
+                .column(attachment::Column::Id)
+                .column(attachment::Column::BlobKey)
+                .filter(column.is_in(ids.iter().copied()))
+                .lock_exclusive()
+                .into_tuple()
+                .all(transaction)
+                .await
+                .context("db: lock attachments with what they hang on")?;
+            found.extend(hanging);
+        }
+    }
+    let ids: Vec<i64> = found.keys().copied().collect();
+    for ids in ids.chunks(COMMENTS_PER_QUERY) {
+        AttachmentEntity::delete_many()
+            .filter(attachment::Column::Id.is_in(ids.iter().copied()))
+            .exec(transaction)
+            .await
+            .context("db: delete attachments with what they hang on")?;
+    }
+    Ok(found.into_values().collect())
 }
 
 pub async fn repo_size(db: &DatabaseConnection, repo_id: i64) -> Result<i64> {
