@@ -555,6 +555,70 @@ fn stands(turn: &pipeline_job_turn::Model) -> (i64, i64) {
     (turn.after_pipeline, turn.place)
 }
 
+/// Who holds up others in some groups: by repository and group, each place with the
+/// pipeline that stands there or whose job does. An active one, or one left to stop.
+type Queues = HashMap<(i64, String), Vec<((i64, i64), i64)>>;
+
+/// The [`Queues`] of all `groups`, read at once.
+async fn queues(
+    db: &impl ConnectionTrait,
+    groups: impl IntoIterator<Item = (i64, &str)>,
+) -> Result<Queues> {
+    let (repos, keys): (BTreeSet<i64>, BTreeSet<&str>) = groups.into_iter().unzip();
+    let mut queues = Queues::new();
+    if keys.is_empty() {
+        return Ok(queues);
+    }
+    let active: Vec<(i64, i64, String)> = pipeline::Entity::find()
+        .select_only()
+        .column(pipeline::Column::Id)
+        .column(pipeline::Column::RepoId)
+        .column(pipeline::Column::ConcurrencyKey)
+        .filter(pipeline::Column::RepoId.is_in(repos.iter().copied()))
+        .filter(pipeline::Column::ConcurrencyKey.is_in(keys.iter().copied()))
+        .filter(pipeline::Column::Status.is_in(ACTIVE_WORK_STATUSES))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: find the pipelines that hold a concurrency group")?;
+    for (id, repo_id, key) in active {
+        let queue = queues.entry((repo_id, key)).or_default();
+        queue.push(((id, 0), id));
+    }
+    let stopping: Vec<runner_job_stop::Model> = runner_job_stop::Entity::find()
+        .filter(runner_job_stop::Column::RepoId.is_in(repos.iter().copied()))
+        .filter(runner_job_stop::Column::ConcurrencyKey.is_in(keys.iter().copied()))
+        .filter(is_holding(Utc::now()))
+        .all(db)
+        .await
+        .context("db: find the jobs left to stop in a concurrency group")?;
+    for stop in stopping {
+        let queue = queues.entry((stop.repo_id, stop.concurrency_key));
+        let id = stop.pipeline_id;
+        queue.or_default().push(((id, 0), id));
+    }
+    let turns = pipeline_job_turn::Entity::find()
+        .filter(pipeline_job_turn::Column::RepoId.is_in(repos))
+        .filter(pipeline_job_turn::Column::ConcurrencyKey.is_in(keys))
+        .filter(counts(&Alias::new("pipeline_job_turns")))
+        .all(db)
+        .await
+        .context("db: find the jobs that hold a concurrency group")?;
+    for turn in turns {
+        let place = stands(&turn);
+        let queue = queues.entry((turn.repo_id, turn.concurrency_key));
+        queue.or_default().push((place, turn.pipeline_id));
+    }
+    Ok(queues)
+}
+
+/// The pipeline that holds the group `key` before the place `stands`, if one does.
+fn holder(queues: &Queues, repo_id: i64, key: &str, stands: (i64, i64)) -> Option<i64> {
+    let queue = queues.get(&(repo_id, key.to_owned()))?;
+    let first = queue.iter().min_by_key(|(place, _)| *place)?;
+    (first.0 < stands).then_some(first.1)
+}
+
 /// For each of `pipelines` that waits for its group, the pipeline that holds
 /// the group: an active one, one with a job left to stop, or the one whose job
 /// holds it.
@@ -567,60 +631,10 @@ pub async fn waits_for(
         .filter(|pipeline| pipeline_ops::is_active_pipeline_work(&pipeline.status))
         .filter_map(|pipeline| Some((pipeline, pipeline.concurrency_key.as_deref()?)))
         .collect();
-    if waiting.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let repos: BTreeSet<i64> = waiting.iter().map(|(row, _)| row.repo_id).collect();
-    let keys: BTreeSet<&str> = waiting.iter().map(|(_, key)| *key).collect();
-    // The last pipeline it does not come before, the pipeline, and the group.
-    let mut holders: Vec<(i64, i64, i64, Option<String>)> = pipeline::Entity::find()
-        .select_only()
-        .column(pipeline::Column::Id)
-        .column(pipeline::Column::RepoId)
-        .column(pipeline::Column::ConcurrencyKey)
-        .filter(pipeline::Column::RepoId.is_in(repos.iter().copied()))
-        .filter(pipeline::Column::ConcurrencyKey.is_in(keys.iter().copied()))
-        .filter(pipeline::Column::Status.is_in(ACTIVE_WORK_STATUSES))
-        .into_tuple::<(i64, i64, Option<String>)>()
-        .all(db)
-        .await
-        .context("db: find the pipelines that hold a concurrency group")?
-        .into_iter()
-        .map(|(id, repo_id, key)| (id, id, repo_id, key))
-        .collect();
-    let stopping: Vec<runner_job_stop::Model> = runner_job_stop::Entity::find()
-        .filter(runner_job_stop::Column::RepoId.is_in(repos.iter().copied()))
-        .filter(runner_job_stop::Column::ConcurrencyKey.is_in(keys.iter().copied()))
-        .filter(is_holding(Utc::now()))
-        .all(db)
-        .await
-        .context("db: find the jobs left to stop in a concurrency group")?;
-    holders.extend(stopping.into_iter().map(|stop| {
-        let id = stop.pipeline_id;
-        (id, id, stop.repo_id, Some(stop.concurrency_key))
-    }));
-    let turns = pipeline_job_turn::Entity::find()
-        .filter(pipeline_job_turn::Column::RepoId.is_in(repos))
-        .filter(pipeline_job_turn::Column::ConcurrencyKey.is_in(keys))
-        .filter(counts(&Alias::new("pipeline_job_turns")))
-        .all(db)
-        .await
-        .context("db: find the jobs that hold a concurrency group")?;
-    holders.extend(turns.into_iter().map(|turn| {
-        let key = Some(turn.concurrency_key);
-        (turn.after_pipeline, turn.pipeline_id, turn.repo_id, key)
-    }));
+    let queues = queues(db, waiting.iter().map(|(row, key)| (row.repo_id, *key))).await?;
     Ok(waiting
         .into_iter()
-        .filter_map(|(row, key)| {
-            holders
-                .iter()
-                .filter(|(stands, _, repo_id, held)| {
-                    *stands < row.id && *repo_id == row.repo_id && held.as_deref() == Some(key)
-                })
-                .min_by_key(|(stands, ..)| *stands)
-                .map(|(_, holder, ..)| (row.id, *holder))
-        })
+        .filter_map(|(row, key)| Some((row.id, holder(&queues, row.repo_id, key, (row.id, 0))?)))
         .collect())
 }
 
@@ -634,25 +648,20 @@ pub async fn jobs_wait_for(
         .inner_join(pipeline_job::Entity)
         .filter(pipeline_job_turn::Column::JobId.is_in(jobs))
         .filter(pipeline_job::Column::Status.is_in(ACTIVE_WORK_STATUSES))
-        .filter(job_has_its_turn().not())
         .all(db)
         .await
-        .context("db: find the jobs that wait for a concurrency group")?;
-    let mut holders = HashMap::with_capacity(waiting.len());
-    for turn in waiting {
-        let ahead = members(db, turn.repo_id, &turn.concurrency_key)
-            .await?
-            .into_iter()
-            .find(|member| member.stands < stands(&turn))
-            .map(|member| member.pipeline_id);
-        let holder = match ahead {
-            Some(holder) => Some(holder),
-            None => left_to_stop_ahead_of(db, &turn).await?,
-        };
-        // Whoever it was may have ended since.
-        holders.extend(holder.map(|holder| (turn.job_id, holder)));
-    }
-    Ok(holders)
+        .context("db: find the jobs that joined a concurrency group")?;
+    let groups = waiting
+        .iter()
+        .map(|turn| (turn.repo_id, turn.concurrency_key.as_str()));
+    let queues = queues(db, groups).await?;
+    Ok(waiting
+        .iter()
+        .filter_map(|turn| {
+            let holder = holder(&queues, turn.repo_id, &turn.concurrency_key, stands(turn));
+            Some((turn.job_id, holder?))
+        })
+        .collect())
 }
 
 /// Whether nothing more happens to a pipeline that shows no gate unless somebody
@@ -690,35 +699,6 @@ pub async fn waits_only_for_an_approval(
     Ok(others
         .iter()
         .all(|(id, _)| holders.get(id) == Some(&pipeline_id)))
-}
-
-/// A pipeline before `turn` in its group with a job left to stop.
-async fn left_to_stop_ahead_of(
-    db: &impl ConnectionTrait,
-    turn: &pipeline_job_turn::Model,
-) -> Result<Option<i64>> {
-    let of_a_pipeline = runner_job_stop::Entity::find()
-        .filter(runner_job_stop::Column::RepoId.eq(turn.repo_id))
-        .filter(runner_job_stop::Column::ConcurrencyKey.eq(turn.concurrency_key.as_str()))
-        .filter(runner_job_stop::Column::PipelineId.lte(turn.after_pipeline))
-        .filter(is_holding(Utc::now()))
-        .order_by_asc(runner_job_stop::Column::PipelineId)
-        .one(db)
-        .await
-        .context("db: find a job left to stop ahead of another")?;
-    if let Some(stop) = of_a_pipeline {
-        return Ok(Some(stop.pipeline_id));
-    }
-    let of_a_job = pipeline_job_turn::Entity::find()
-        .filter(pipeline_job_turn::Column::RepoId.eq(turn.repo_id))
-        .filter(pipeline_job_turn::Column::ConcurrencyKey.eq(turn.concurrency_key.as_str()))
-        .filter(pipeline_job_turn::Column::Place.lt(turn.place))
-        .filter(counts(&Alias::new("pipeline_job_turns")))
-        .order_by_asc(pipeline_job_turn::Column::Place)
-        .one(db)
-        .await
-        .context("db: find a job of the group left to stop ahead of another")?;
-    Ok(of_a_job.map(|turn| turn.pipeline_id))
 }
 
 /// The place of the job `job_id` in the group it [joined](join), if it did.
