@@ -234,6 +234,11 @@ pub struct MergeQueueEntryResponse {
     pub status: String,
     pub enqueued_by_id: i64,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Why no pipeline checks the merge itself: no CI file names `merge_group`.
+    /// Until the queue has built the merge, that is as the base branch has them.
+    /// Absent when one does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_pipeline: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -1314,7 +1319,7 @@ pub async fn approve_pr_ci(
 )]
 pub async fn list_merge_queue(
     State(state): State<AppState>,
-    Path((_, _)): Path<(String, String)>,
+    Path((owner, _)): Path<(String, String)>,
     RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
     let entries = match rg_db::ops::merge_queue_ops::list_by_repo(&state.db, repository.id).await {
@@ -1322,6 +1327,7 @@ pub async fn list_merge_queue(
         Err(error) => return AppError::from(error).into_response(),
     };
     let mut response = Vec::with_capacity(entries.len());
+    let mut unchecked = std::collections::HashMap::new();
     for (index, entry) in entries.into_iter().enumerate() {
         let pr = match rg_db::entities::pull_request::Entity::find_by_id(entry.pr_id)
             .one(&state.db)
@@ -1330,6 +1336,16 @@ pub async fn list_merge_queue(
             Ok(Some(pr)) if pr.repo_id == repository.id => pr,
             Ok(_) => continue,
             Err(error) => return AppError::from(error).into_response(),
+        };
+        let checked = entry
+            .merge_group_sha
+            .unwrap_or_else(|| format!("refs/heads/{}", pr.base_branch));
+        let no_pipeline = match unchecked.entry(checked) {
+            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+            std::collections::hash_map::Entry::Vacant(place) => {
+                let why = why_no_merge_group(&state, &repository, &owner, place.key()).await;
+                place.insert(why)
+            }
         };
         response.push(MergeQueueEntryResponse {
             id: entry.id,
@@ -1341,9 +1357,47 @@ pub async fn list_merge_queue(
             status: entry.status,
             enqueued_by_id: entry.enqueued_by_id,
             created_at: entry.created_at,
+            no_pipeline: no_pipeline.clone(),
         });
     }
     (StatusCode::OK, Json(response)).into_response()
+}
+
+/// Why the merge queue gets no pipeline for a merge, when no CI file at `revision`
+/// names the event. The queue is shown without that when it cannot be told.
+async fn why_no_merge_group(
+    state: &AppState,
+    repository: &rg_db::entities::repository::Model,
+    owner: &str,
+    revision: &str,
+) -> Option<String> {
+    let found = async {
+        let namespace =
+            crate::api::ci::resolve_repo_storage_owner(state, repository, owner).await?;
+        let repo_path = state
+            .repo_root
+            .join(format!("{namespace}/{}.git", repository.name));
+        let commit = crate::api::ci::resolve_commit_sha(&repo_path, revision);
+        let Some(commit) = commit.await? else {
+            return Ok(None);
+        };
+        let why = state
+            .ci_engine
+            .unnamed_event_async(&repo_path, &commit, "merge_group");
+        Ok::<_, AppError>(why.await?)
+    };
+    match found.await {
+        Ok(why) => why,
+        Err(error) => {
+            tracing::warn!(
+                repo_id = repository.id,
+                revision,
+                error = %format!("{error:?}"),
+                "it could not be read whether the merge queue gets a pipeline"
+            );
+            None
+        }
+    }
 }
 
 #[utoipa::path(

@@ -200,16 +200,16 @@ pub(super) async fn merge_of(url: &str, token: &str) -> serde_json::Value {
 
 /// A repository with `main`, a `feature` branch one commit ahead, and an open
 /// PR between them — the state every merge-queue question starts from.
-pub(super) struct QueueFixture {
-    pub(super) db: rg_db::DatabaseConnection,
-    pub(super) base: String,
-    pub(super) token: String,
-    pub(super) repo_id: i64,
-    pub(super) pr_id: i64,
-    pub(super) bare: std::path::PathBuf,
-    pub(super) worktree: tempfile::TempDir,
+pub(crate) struct QueueFixture {
+    pub(crate) db: rg_db::DatabaseConnection,
+    pub(crate) base: String,
+    pub(crate) token: String,
+    pub(crate) repo_id: i64,
+    pub(crate) pr_id: i64,
+    pub(crate) bare: std::path::PathBuf,
+    pub(crate) worktree: tempfile::TempDir,
     /// The state the server runs with, for what it does by itself.
-    pub(super) state: rg_http::AppState,
+    pub(crate) state: rg_http::AppState,
 }
 
 impl QueueFixture {
@@ -227,7 +227,7 @@ impl QueueFixture {
 
     /// The fixture with `files` on both branches, on a server that is set up
     /// some other way.
-    pub(super) async fn build_on(
+    pub(crate) async fn build_on(
         owner: &str,
         repo: &str,
         files: &[(&str, &str)],
@@ -355,7 +355,7 @@ impl QueueFixture {
     /// Looked up by PR rather than listed by repository: `list_by_repo` shows
     /// only `queued`/`running` rows, and half of what these tests assert is
     /// what a *finished* entry left behind.
-    pub(super) async fn entry(&self) -> rg_db::entities::merge_queue_entry::Model {
+    pub(crate) async fn entry(&self) -> rg_db::entities::merge_queue_entry::Model {
         rg_db::ops::merge_queue_ops::find_by_pr(&self.db, self.pr_id)
             .await
             .unwrap()
@@ -2577,7 +2577,7 @@ async fn served_by_runners(owner: &str, workflow: &str) -> QueueFixture {
 }
 
 impl QueueFixture {
-    pub(super) async fn runner(&self, name: &str) -> super::runner_lost_job_tests::Seeded {
+    pub(crate) async fn runner(&self, name: &str) -> super::runner_lost_job_tests::Seeded {
         let (runner, token) = rg_db::ops::runner_ops::register_runner(
             &self.db,
             None,
@@ -2641,7 +2641,7 @@ impl QueueFixture {
             .unwrap_or_else(|| panic!("no pipeline in {body}"))
     }
 
-    async fn enqueue(&self, owner: &str) -> i64 {
+    pub(crate) async fn enqueue(&self, owner: &str) -> i64 {
         let url = self.queue_url(owner, "group");
         let queued = reqwest::Client::new()
             .put(&url)
@@ -2671,7 +2671,7 @@ impl QueueFixture {
         .expect("nobody looked at the queue")
     }
 
-    async fn read(&self, path: &str) -> serde_json::Value {
+    pub(crate) async fn read(&self, path: &str) -> serde_json::Value {
         let answer = reqwest::Client::new()
             .get(format!("{}/api/v1/repos/{path}", self.base))
             .bearer_auth(&self.token)

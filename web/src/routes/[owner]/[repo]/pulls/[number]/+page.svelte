@@ -1061,6 +1061,7 @@
                   <div>
                     <strong>{t('pulls.merge.queue_position', { position: queuedEntry.position })}</strong>
                     <span>{t('pulls.merge.queue_waiting', { strategy: queuedEntry.strategy })}</span>
+                    {#if queuedEntry.no_pipeline}<small class="queue-unchecked">{t('pulls.merge.queue_unchecked', { reason: queuedEntry.no_pipeline })}</small>{/if}
                   </div>
                   {#if permission.canWrite}
                     <button class="btn-secondary" onclick={cancelQueuedMerge} disabled={mutationBusy || loading || managingMergeQueue || queuedEntry.status === 'running'}>

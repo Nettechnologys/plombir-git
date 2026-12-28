@@ -56,7 +56,9 @@ pub struct CiConfig {
     ///
     /// In the order of the file, which the jobs are written, handed out and shown
     /// in: who comes first into a `concurrency` group is not left to chance.
-    #[serde(flatten)]
+    ///
+    /// Not an `on:` that names events: [`crate::native`] reads that one.
+    #[serde(flatten, deserialize_with = "crate::native::jobs")]
     pub jobs: IndexMap<String, JobConfig>,
 
     /// Whether this config was translated from a Gitea/GitHub Actions workflow
@@ -188,6 +190,8 @@ impl CiConfig {
         self.stand_before_all();
         let name = job_about(&file);
         if let Some(other) = self.jobs.get_mut(&name) {
+            // It is of more than one file, and goes with none of them.
+            other.workflow_file = None;
             let noted = other.not_started.take();
             let told = other.refused.get_or_insert(noted.unwrap_or_default());
             told.push('\n');
@@ -210,6 +214,7 @@ impl CiConfig {
         self.stand_before_all();
         let name = job_about(&file);
         if let Some(other) = self.jobs.get_mut(&name) {
+            other.workflow_file = None;
             let told = other.not_started.get_or_insert_default();
             told.push('\n');
             told.push_str(&reason);
@@ -233,7 +238,9 @@ impl CiConfig {
         if !stages.iter().any(|stage| stage == REFUSED_STAGE) {
             stages.insert(0, REFUSED_STAGE.to_owned());
         }
-        for job in self.jobs.values_mut() {
+        // The stages of a native file are its author's order.
+        let of_workflows = |job: &&mut JobConfig| job.workflow_file.is_some();
+        for job in self.jobs.values_mut().filter(of_workflows) {
             job.after_other_workflows = true;
         }
     }
@@ -1041,8 +1048,8 @@ pub struct CacheConfig {
     const NAMED_BY_THE_READER: [(&str, &str, &str); 1] = [(
         "CiConfig",
         "jobs",
-        "flattened: every top-level key that is not `stages` or `concurrency` \
-         is a job, and the names are the author's own — the document describes \
+        "flattened: every top-level key that is not `stages`, `concurrency` or the \
+         events of `on` is a job, and the names are the author's own — the document describes \
          the shape instead of a key",
     )];
 
@@ -1630,6 +1637,43 @@ pub struct CacheConfig {
     /// The string-bearing twin of [`production_code`], byte-aligned with it.
     fn production_source(text: &str) -> String {
         rust_source::production_rust_source(text)
+    }
+
+    #[test]
+    fn what_is_told_of_two_workflow_files_under_one_name_outlives_either() {
+        const JOB: &str = "build: { script: [echo] }";
+        let named = |last: &str| format!("{}{last}.yml", "a".repeat(200));
+        let (first, second) = (named("1"), named("2"));
+        let note = |file: &str| super::WorkflowNote {
+            file: file.to_owned(),
+            reason: format!("a note of {file}"),
+        };
+        let refused = |file: &str| super::RefusedWorkflow {
+            file: file.to_owned(),
+            reason: format!("a refusal of {file}"),
+        };
+        let told = |config: &CiConfig| {
+            let jobs = config.jobs.values();
+            let told = jobs.filter_map(|job| job.refused.clone().or(job.not_started.clone()));
+            told.collect::<Vec<_>>().join("\n")
+        };
+
+        let mut config: CiConfig = rg_core::yaml::from_str(JOB).unwrap();
+        config.note_workflow(note(&first));
+        config.refuse_workflow(refused(&second));
+        config.refuse_workflow(refused(&first));
+        assert_eq!(config.reasons_refused().len(), 1);
+        let said = told(&config);
+        assert!(said.contains(&refused(&second).reason), "{said}");
+        assert!(said.contains(&refused(&first).reason), "{said}");
+
+        let mut config: CiConfig = rg_core::yaml::from_str(JOB).unwrap();
+        config.note_workflow(note(&first));
+        config.note_workflow(note(&second));
+        config.refuse_workflow(refused(&first));
+        let said = told(&config);
+        assert!(said.contains(&note(&second).reason), "{said}");
+        assert!(said.contains(&refused(&first).reason), "{said}");
     }
 
     /// The four values `docs/ci.md` promises for keys an author leaves out.

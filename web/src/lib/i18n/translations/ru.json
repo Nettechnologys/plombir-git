@@ -1052,6 +1052,7 @@
       "queue_title": "Очередь слияния репозитория",
       "queue_position": "Позиция в очереди слияния: {position}",
       "queue_waiting": "Слияние способом «{strategy}», когда пул-реквест окажется первым в очереди и будут выполнены правила защиты.",
+      "queue_unchecked": "Результат слияния не проверит ни один пайплайн: {reason}",
       "queue_entry": "№{position} · PR №{number} · {title}"
     },
     "verdict": {

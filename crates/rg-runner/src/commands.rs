@@ -183,6 +183,25 @@ fn mask_polled_job_token(log: &str, variables: Option<&serde_json::Value>) -> St
 }
 
 #[cfg(test)]
+mod unsaved_cache_tests {
+    use super::{unsaved_cache, Canceled, OutOfTime};
+
+    /// A job canceled over its cache is told of as one canceled over its artifact.
+    #[test]
+    fn only_a_canceled_job_is_not_successful_without_its_cache() {
+        let canceled = unsaved_cache(1, "deps", &Canceled.into());
+        assert!(canceled.fails_the_job);
+        assert!(!canceled.said.contains("successful"), "{}", canceled.said);
+        assert!(canceled.said.contains("canceled"), "{}", canceled.said);
+        for error in [OutOfTime { seconds: 3 }.into(), anyhow::anyhow!("no disk")] {
+            let unsaved = unsaved_cache(1, "deps", &error);
+            assert!(!unsaved.fails_the_job);
+            assert!(unsaved.said.contains("remains successful"));
+        }
+    }
+}
+
+#[cfg(test)]
 mod token_mask_tests {
     use super::mask_polled_job_token;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -504,7 +523,38 @@ async fn publish_job_artifact(
     }
 }
 
-/// An artifact that was not published.
+/// What comes of a cache that was not saved.
+///
+/// The job stays successful: a cache is an optimisation, not a result. The notice goes
+/// into the job log for the same reason the artifact one does: whoever has to act on a
+/// build that keeps recompiling from scratch is reading the pipeline, not this
+/// process's stderr. Only a job that was canceled meanwhile has not succeeded.
+fn unsaved_cache(job_id: i64, key: &str, error: &anyhow::Error) -> Unpublished {
+    if error.is::<Canceled>() {
+        tracing::info!(job_id, cache_key = %key, "the cache was given up: {error}");
+        return Unpublished {
+            said: format!("CI cache '{key}' was not saved: {error}"),
+            fails_the_job: true,
+        };
+    }
+    tracing::warn!(
+        job_id,
+        cache_key = %key,
+        error = %format!("{error:#}"),
+        "cache save failed; job remains successful"
+    );
+    let why = match rg_process::archive_limit::refusal(error) {
+        Some(refusal) => format!("its archive {refusal}"),
+        None if error.is::<OutOfTime>() => format!("its archive {error}"),
+        None => format!("{error:#}"),
+    };
+    Unpublished {
+        said: format!("CI cache '{key}' was not saved; job remains successful: {why}"),
+        fails_the_job: false,
+    }
+}
+
+/// An artifact or a cache that was not published.
 struct Unpublished {
     /// The line for the log of the job.
     said: String,
@@ -1595,32 +1645,15 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             )
                             .await
                             {
-                                tracing::warn!(
-                                    job_id = job.job_id,
-                                    cache_key = %key,
-                                    error = %format!("{error:#}"),
-                                    "cache save failed; job remains successful"
-                                );
-                                // The job stays successful — a cache is an
-                                // optimisation, not a result — but the notice
-                                // goes into the job log for the same reason the
-                                // artifact one does: whoever has to act on a
-                                // build that keeps recompiling from scratch is
-                                // reading the pipeline, not this process's
-                                // stderr.
-                                let why = match rg_process::archive_limit::refusal(&error) {
-                                    Some(refusal) => format!("its archive {refusal}"),
-                                    None if error.is::<OutOfTime>() => {
-                                        format!("its archive {error}")
-                                    }
-                                    None => format!("{error:#}"),
-                                };
+                                let unsaved = unsaved_cache(job.job_id, key, &error);
                                 if !log.is_empty() {
                                     log.push('\n');
                                 }
-                                log.push_str(&format!(
-                                    "CI cache '{key}' was not saved; job remains successful: {why}"
-                                ));
+                                log.push_str(&unsaved.said);
+                                if unsaved.fails_the_job {
+                                    end = JobEnd::of(1, end.outputs);
+                                    held.ended(&end);
+                                }
                             }
                         }
                     }

@@ -1540,7 +1540,7 @@ pub(crate) async fn pipeline_in_repo(
     }
 }
 
-async fn resolve_repo_storage_owner(
+pub(crate) async fn resolve_repo_storage_owner(
     state: &AppState,
     repo: &rg_db::entities::repository::Model,
     route_owner: &str,
@@ -1799,7 +1799,7 @@ async fn resolve_named_ref(
     Ok(None)
 }
 
-async fn resolve_commit_sha(
+pub(crate) async fn resolve_commit_sha(
     repo_path: &std::path::Path,
     ref_name: &str,
 ) -> anyhow::Result<Option<String>> {

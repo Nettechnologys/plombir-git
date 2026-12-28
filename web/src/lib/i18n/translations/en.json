@@ -1052,6 +1052,7 @@
       "queue_title": "Repository merge queue",
       "queue_position": "Position {position} in the merge queue",
       "queue_waiting": "Merge with {strategy} when this request reaches the head and protection rules pass.",
+      "queue_unchecked": "No pipeline checks the merged result: {reason}",
       "queue_entry": "#{position} · PR #{number} · {title}"
     },
     "verdict": {

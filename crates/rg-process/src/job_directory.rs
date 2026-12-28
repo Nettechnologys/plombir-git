@@ -398,7 +398,8 @@ pub(crate) mod unix {
             }
             Ok(Found::Directory(match entered.pop() {
                 Some(directory) => directory,
-                // Opened anew: a copy of the handle is read from where this one was left.
+                // Opened anew: a copy of the handle has its position too, though
+                // `names` does not go by that.
                 None => self.directory(OsStr::new("."))?,
             }))
         }

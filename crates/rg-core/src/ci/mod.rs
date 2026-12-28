@@ -822,7 +822,8 @@ pub struct WorkflowDispatchSchema {
     pub workflows: Vec<WorkflowDispatchWorkflow>,
     /// Deterministically name-sorted, compatible union used to render inputs.
     pub inputs: Vec<WorkflowDispatchInput>,
-    /// Of the workflow files that name an event this server never emits.
+    /// Of the workflow files that name an event this server never emits, and of a
+    /// native file that a manual run does not start.
     pub notes: Vec<WorkflowNote>,
 }
 
@@ -1210,14 +1211,14 @@ pub trait CiTrigger: Send + Sync {
         Box::pin(async move { answer })
     }
 
-    /// Whether a workflow at `commit_sha` is actually triggered by `event`.
+    /// Whether a workflow or the native file at `commit_sha` is actually triggered
+    /// by `event`.
     ///
-    /// The gate for events the *native* `.plombir-git-ci.yml` format has no notion
-    /// of. [`has_ci_config`](Self::has_ci_config) answers the weaker question
+    /// [`has_ci_config`](Self::has_ci_config) answers the weaker question
     /// "is there a pipeline definition here at all", which for `pull_request`
-    /// is a false yes on every repository driving CI from a native config: it
-    /// describes one push pipeline and would be run a second time, identically,
-    /// on every PR open and every PR sync.
+    /// is a false yes on every repository whose native config does not name it in
+    /// `on:`: that one describes a push pipeline, which would be run a second time,
+    /// identically, on every PR open and every PR sync.
     ///
     /// `base_branch` is the PR's target branch (see
     /// [`TriggerPipelineParams::base_branch`]); `None` for events without one.
@@ -1263,6 +1264,17 @@ pub trait CiTrigger: Send + Sync {
         query: WorkflowEventQuery<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
         self.has_ci_config_checked_async(query.repo_path, query.commit_sha)
+    }
+
+    /// Why nothing at the commit runs for `event`, when no CI file there names it;
+    /// `None` when one does, and when that cannot be told.
+    fn unnamed_event_async<'a>(
+        &'a self,
+        _repo_path: &'a Path,
+        _commit_sha: &'a str,
+        _event: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send + 'a>> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     /// Return the validated manual-run form at an immutable commit.
