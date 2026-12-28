@@ -344,6 +344,7 @@ mod undecodable_allow_list_tests;
 mod undecodable_status_check_tests;
 mod undecodable_stored_blob_tests;
 mod unmatched_route_tests;
+mod unread_body_tests;
 mod unrestored_deletion_tests;
 mod upload_content_type_tests;
 mod upload_failure_status_tests;
