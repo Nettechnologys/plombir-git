@@ -1085,166 +1085,191 @@ async fn trigger_pipeline_with_barrier_and_engine(
     // manual run has them: every other event reaches this function with
     // `inputs: None`, and an empty map is the documented spelling of "none".
     let dispatch_inputs = persisted_dispatch_inputs(trigger_type, inputs)?;
-    let tx = db
-        .begin()
-        .await
-        .context("db: begin pipeline concurrency/publication transaction")?;
-    let published = match async {
-        let mut late = None;
-        // Before the group's lock, like every claim: two requests for one push
-        // meet here and nowhere else.
-        if withheld_push {
-            rg_core::ci::WithheldPushTaken::unless_claimed(&tx, repo_id, ref_name, commit_sha)
-                .await?;
-        }
-        if let (Some(concurrency), Some(group)) = (config.concurrency.as_ref(), &concurrency_group)
-        {
-            if let Some(barrier) = before_concurrency_lock {
-                barrier.wait().await;
+    let mut before_concurrency_lock = before_concurrency_lock;
+    let mut looks = 0;
+    let published = loop {
+        looks += 1;
+        let seen = match &concurrency_group {
+            Some(group) => late_run::look(db, started_for, group).await?,
+            None => late_run::Seen::default(),
+        };
+        let tx = db
+            .begin()
+            .await
+            .context("db: begin pipeline concurrency/publication transaction")?;
+        let published = match async {
+            let mut late = None;
+            // Before the group's lock, like every claim: two requests for one push
+            // meet here and nowhere else.
+            if withheld_push {
+                rg_core::ci::WithheldPushTaken::unless_claimed(&tx, repo_id, ref_name, commit_sha)
+                    .await?;
             }
-            // An absent pipeline row cannot lock an empty group. The stable
-            // `(repo_id, group)` row can: its UPSERT comes before every read of
-            // this transaction, so another process targeting the same group
-            // cannot perform the active read until this transaction commits.
-            // Different groups use different rows on server databases; SQLite
-            // retains its normal single-writer behavior without an additional
-            // process-global mutex.
-            rg_db::ops::pipeline_ops::acquire_pipeline_concurrency_lock(&tx, repo_id, group)
-                .await?;
-            match late_run::arrival(&tx, started_for, group).await? {
-                late_run::Arrival::InTime => {}
-                late_run::Arrival::Started(pipeline_id) => {
-                    return Ok(Published::ByAnother(pipeline_id));
+            if let (Some(concurrency), Some(group)) =
+                (config.concurrency.as_ref(), &concurrency_group)
+            {
+                if let Some(barrier) = before_concurrency_lock.take() {
+                    barrier.wait().await;
                 }
-                // The queue would take a canceled pipeline for the verdict on its
-                // entry.
-                late_run::Arrival::Late(reason)
-                    if trigger_type == rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER =>
-                {
-                    return Err(anyhow::Error::new(rg_core::ci::MergeGroupOutdated {
-                        commit_sha: commit_sha.to_string(),
-                        reason,
-                    }));
+                // An absent pipeline row cannot lock an empty group. The stable
+                // `(repo_id, group)` row can: its UPSERT comes before every read of
+                // this transaction, so another process targeting the same group
+                // cannot perform the active read until this transaction commits.
+                // Different groups use different rows on server databases; SQLite
+                // retains its normal single-writer behavior without an additional
+                // process-global mutex.
+                rg_db::ops::pipeline_ops::acquire_pipeline_concurrency_lock(&tx, repo_id, group)
+                    .await?;
+                match late_run::arrival(&tx, started_for, group, &seen).await? {
+                    late_run::Arrival::InTime => {}
+                    late_run::Arrival::Unseen if looks < late_run::LOOKS => {
+                        return Ok(None);
+                    }
+                    late_run::Arrival::Unseen => {}
+                    late_run::Arrival::Started(pipeline_id) => {
+                        return Ok(Some(Published::ByAnother(pipeline_id)));
+                    }
+                    // The queue would take a canceled pipeline for the verdict on its
+                    // entry.
+                    late_run::Arrival::Late(reason)
+                        if trigger_type == rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER =>
+                    {
+                        return Err(anyhow::Error::new(rg_core::ci::MergeGroupOutdated {
+                            commit_sha: commit_sha.to_string(),
+                            reason,
+                        }));
+                    }
+                    late_run::Arrival::Late(reason) => late = Some((group, reason)),
                 }
-                late_run::Arrival::Late(reason) => late = Some((group, reason)),
-            }
-            if late.is_some() {
-                // It is written down for people to see, and leaves the others alone.
-            } else if concurrency.cancel_in_progress {
-                let active =
-                    rg_db::ops::pipeline_ops::find_active_pipelines_by_group(&tx, repo_id, group)
-                        .await?;
-                if !active.is_empty() {
-                    tracing::info!(
-                        concurrency_group = %group,
-                        "Cancelling {} in-progress pipeline(s) for concurrency group",
-                        active.len()
-                    );
-                    // Cancellation and replacement share this transaction. A
-                    // refused child update rolls the old graph back to active;
-                    // a failed replacement cannot commit a canceled predecessor
-                    // without the graph that was supposed to take its place.
-                    for pipeline in &active {
-                        rg_db::ops::pipeline_ops::cancel_pipeline_chain_in_transaction(
-                            &tx,
-                            pipeline.id,
-                        )
-                        .await
-                        .with_context(|| {
-                            format!(
+                if late.is_some() {
+                    // It is written down for people to see, and leaves the others alone.
+                } else if concurrency.cancel_in_progress {
+                    let active = rg_db::ops::pipeline_ops::find_active_pipelines_by_group(
+                        &tx, repo_id, group,
+                    )
+                    .await?;
+                    if !active.is_empty() {
+                        tracing::info!(
+                            concurrency_group = %group,
+                            "Cancelling {} in-progress pipeline(s) for concurrency group",
+                            active.len()
+                        );
+                        // Cancellation and replacement share this transaction. A
+                        // refused child update rolls the old graph back to active;
+                        // a failed replacement cannot commit a canceled predecessor
+                        // without the graph that was supposed to take its place.
+                        for pipeline in &active {
+                            rg_db::ops::pipeline_ops::cancel_pipeline_chain_in_transaction(
+                                &tx,
+                                pipeline.id,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!(
                                 "ci: cancel in-progress pipeline {} of concurrency group '{}' — \
                                  the replacement pipeline was not started",
                                 pipeline.id, group
                             )
-                        })?;
+                            })?;
+                        }
+                    }
+                } else {
+                    // The new pipeline waits behind the one that holds the group,
+                    // in the place of any that waited before it.
+                    let replaced = rg_db::ops::pipeline_concurrency_ops::take_place_in_queue(
+                        &tx, repo_id, group,
+                    )
+                    .await?;
+                    if !replaced.is_empty() {
+                        tracing::info!(
+                            concurrency_group = %group,
+                            ?replaced,
+                            "a newer pipeline took the place of those waiting for the group"
+                        );
                     }
                 }
-            } else {
-                // The new pipeline waits behind the one that holds the group,
-                // in the place of any that waited before it.
-                let replaced =
-                    rg_db::ops::pipeline_concurrency_ops::take_place_in_queue(&tx, repo_id, group)
-                        .await?;
-                if !replaced.is_empty() {
-                    tracing::info!(
-                        concurrency_group = %group,
-                        ?replaced,
-                        "a newer pipeline took the place of those waiting for the group"
+            }
+
+            // Every job row here is schedulable work, at once or when the group's
+            // turn comes. Keeping the entire graph under this transaction makes it
+            // visible all at once; for grouped workflows the same commit also
+            // publishes the concurrency decision that admitted it.
+            let pipeline_id = PipelineGraph {
+                repo_id,
+                repository: RepositoryName {
+                    owner: &repo_owner,
+                    name: &repo_name,
+                },
+                commit_sha,
+                ref_name,
+                trigger_type,
+                triggered_by,
+                concurrency_group: concurrency_group.as_deref(),
+                dispatch_inputs: dispatch_inputs.as_deref(),
+                base_branch: persisted_replay_value(base_branch),
+                head_branch: persisted_replay_value(head_branch),
+                previous_sha: persisted_replay_value(previous_sha),
+                schedule,
+                config: &config,
+            }
+            .create(&tx)
+            .await?;
+            if withheld_push {
+                rg_db::ops::withheld_push_ops::record_pipeline(
+                    &tx,
+                    repo_id,
+                    ref_name,
+                    commit_sha,
+                    pipeline_id,
+                )
+                .await?;
+            }
+            let Some((group, reason)) = late else {
+                return Ok(Some(Published::ToRun(pipeline_id)));
+            };
+            rg_db::ops::pipeline_concurrency_ops::give_way(&tx, pipeline_id, group, &reason)
+                .await?;
+            tracing::info!(
+                repo_id,
+                pipeline_id,
+                commit_sha,
+                ref_name,
+                concurrency_group = %group,
+                %reason,
+                "a pipeline that came late gave way to the others of its concurrency group"
+            );
+            Ok::<_, anyhow::Error>(Some(Published::Late(pipeline_id)))
+        }
+        .await
+        {
+            // The group has changed since it was looked at.
+            Ok(None) => {
+                tx.rollback()
+                    .await
+                    .context("db: look at a concurrency group once more")?;
+                continue;
+            }
+            Ok(Some(published)) => published,
+            Err(error) => {
+                // The caller only ever sees the error that triggered the rollback,
+                // so a rollback that fails can only be reported here.
+                if let Err(rollback_error) = tx.rollback().await {
+                    tracing::error!(
+                        repo_id,
+                        commit_sha,
+                        error = %format!("{rollback_error:#}"),
+                        "pipeline concurrency/publication failed and its transaction could not be rolled back — \
+                         the group may contain a partially updated graph"
                     );
                 }
+                return Err(error);
             }
-        }
-
-        // Every job row here is schedulable work, at once or when the group's
-        // turn comes. Keeping the entire graph under this transaction makes it
-        // visible all at once; for grouped workflows the same commit also
-        // publishes the concurrency decision that admitted it.
-        let pipeline_id = PipelineGraph {
-            repo_id,
-            repository: RepositoryName {
-                owner: &repo_owner,
-                name: &repo_name,
-            },
-            commit_sha,
-            ref_name,
-            trigger_type,
-            triggered_by,
-            concurrency_group: concurrency_group.as_deref(),
-            dispatch_inputs: dispatch_inputs.as_deref(),
-            base_branch: persisted_replay_value(base_branch),
-            head_branch: persisted_replay_value(head_branch),
-            previous_sha: persisted_replay_value(previous_sha),
-            schedule,
-            config: &config,
-        }
-        .create(&tx)
-        .await?;
-        if withheld_push {
-            rg_db::ops::withheld_push_ops::record_pipeline(
-                &tx,
-                repo_id,
-                ref_name,
-                commit_sha,
-                pipeline_id,
-            )
-            .await?;
-        }
-        let Some((group, reason)) = late else {
-            return Ok(Published::ToRun(pipeline_id));
         };
-        rg_db::ops::pipeline_concurrency_ops::give_way(&tx, pipeline_id, group, &reason).await?;
-        tracing::info!(
-            repo_id,
-            pipeline_id,
-            commit_sha,
-            ref_name,
-            concurrency_group = %group,
-            %reason,
-            "a pipeline that came late gave way to the others of its concurrency group"
-        );
-        Ok::<Published, anyhow::Error>(Published::Late(pipeline_id))
-    }
-    .await
-    {
-        Ok(published) => published,
-        Err(error) => {
-            // The caller only ever sees the error that triggered the rollback,
-            // so a rollback that fails can only be reported here.
-            if let Err(rollback_error) = tx.rollback().await {
-                tracing::error!(
-                    repo_id,
-                    commit_sha,
-                    error = %format!("{rollback_error:#}"),
-                    "pipeline concurrency/publication failed and its transaction could not be rolled back — \
-                     the group may contain a partially updated graph"
-                );
-            }
-            return Err(error);
-        }
+        tx.commit()
+            .await
+            .context("db: commit pipeline creation transaction")?;
+        break published;
     };
-    tx.commit()
-        .await
-        .context("db: commit pipeline creation transaction")?;
     let pipeline_id = match published {
         Published::ToRun(pipeline_id) => pipeline_id,
         Published::Late(pipeline_id) | Published::ByAnother(pipeline_id) => return Ok(pipeline_id),

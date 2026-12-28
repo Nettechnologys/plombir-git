@@ -6,12 +6,30 @@
 //! newer commit, or take its place in the queue, and nothing would start that
 //! one again. So under the group's lock it is asked whether the run is late, and
 //! one that is leaves the others alone.
+//!
+//! Git is read before that ([`look`]): the lock is the write lock of the whole
+//! database on SQLite. Under it ([`arrival`]) it only has to hold that nothing
+//! was published meanwhile that was not looked at.
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use rg_core::ci::TriggerPipelineParams;
 use sea_orm::ConnectionTrait;
+
+/// How often a run looks before it joins its group whatever comes in between.
+pub(crate) const LOOKS: usize = 5;
+
+/// What there was to see of a run and its group outside the group's lock.
+#[derive(Default)]
+pub(crate) struct Seen {
+    /// The pipelines the run may be late for.
+    others: Vec<i64>,
+    /// Those of them that are for a newer commit.
+    newer: Vec<i64>,
+    /// Whether the ref of the run is at its commit.
+    is_current: bool,
+}
 
 /// What a run that is about to join its group finds.
 pub(crate) enum Arrival {
@@ -21,22 +39,90 @@ pub(crate) enum Arrival {
     Late(String),
     /// Another request has started the run of this very merge group.
     Started(i64),
+    /// A pipeline has come that was not there to be [looked](look) at.
+    Unseen,
 }
 
-/// Look, under the lock of `group`, whether the run of `params` is late.
+/// Whether anything is to be read of git for the run.
+fn is_about_a_ref(params: &TriggerPipelineParams<'_>) -> bool {
+    !params.by_hand && params.trigger_type != rg_core::pull_request::PULL_REQUEST_EVENT
+}
+
+/// Read what [`arrival`] needs of git.
+pub(crate) async fn look(
+    db: &impl ConnectionTrait,
+    params: &TriggerPipelineParams<'_>,
+    group: &str,
+) -> Result<Seen> {
+    if !is_about_a_ref(params) {
+        return Ok(Seen::default());
+    }
+    // Before the ref, not after it: the pipeline of a commit that the ref is
+    // moved to in between is not among them, and counts as unseen.
+    let others = others_of_ref(db, params, group).await?;
+    if others.is_empty() && params.trigger_type != rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER {
+        return Ok(Seen::default());
+    }
+    let now_at = ids_at(params).await?;
+    let is_current = now_at.iter().any(|id| id == params.commit_sha);
+    let mut newer = Vec::new();
+    if !is_current {
+        for (id, commit_sha) in &others {
+            if now_at.contains(commit_sha) || comes_before(params, commit_sha).await {
+                newer.push(*id);
+            }
+        }
+    }
+    Ok(Seen {
+        others: others.into_iter().map(|(id, _)| id).collect(),
+        newer,
+        is_current,
+    })
+}
+
+/// Say, under the lock of `group`, whether the run of `params` is late.
 pub(crate) async fn arrival(
     tx: &impl ConnectionTrait,
     params: &TriggerPipelineParams<'_>,
     group: &str,
+    seen: &Seen,
 ) -> Result<Arrival> {
     if params.by_hand {
         return Ok(Arrival::InTime);
     }
-    match params.trigger_type {
-        rg_core::pull_request::PULL_REQUEST_EVENT => of_pull_request(tx, params).await,
-        rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER => of_merge_group(tx, params).await,
-        _ => of_ref(tx, params, group).await,
+    if !is_about_a_ref(params) {
+        return of_pull_request(tx, params).await;
     }
+    let others = others_of_ref(tx, params, group).await?;
+    if params.trigger_type == rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER {
+        // Two passes over the queue may build one entry at once. The ref of the
+        // entry is at the group built last.
+        if !seen.is_current {
+            return Ok(Arrival::Late("the merge group was built anew".to_string()));
+        }
+        let started = rg_db::ops::pipeline_ops::find_merge_group_pipeline(
+            tx,
+            params.repo_id,
+            params.commit_sha,
+        )
+        .await?;
+        if let Some(pipeline) = started {
+            return Ok(Arrival::Started(pipeline.id));
+        }
+    }
+    // That a branch or a tag has moved on does not make the run of a push late:
+    // the push that moved it may have nothing to run, and this one is all there
+    // is then. It is late if the pipeline of a newer commit is there already.
+    if let Some((id, _)) = others.iter().rev().find(|(id, _)| seen.newer.contains(id)) {
+        return Ok(Arrival::Late(format!(
+            "pipeline #{id} is for a newer commit of {}",
+            params.ref_name
+        )));
+    }
+    if others.iter().any(|(id, _)| !seen.others.contains(id)) {
+        return Ok(Arrival::Unseen);
+    }
+    Ok(Arrival::InTime)
 }
 
 /// The run of a pull request is about its head, and about nothing once that has
@@ -59,57 +145,29 @@ async fn of_pull_request(
     })
 }
 
-/// Two passes over the queue may build one entry at once. The ref of the entry
-/// is at the group built last.
-async fn of_merge_group(
-    tx: &impl ConnectionTrait,
-    params: &TriggerPipelineParams<'_>,
-) -> Result<Arrival> {
-    if !ids_at(params)
-        .await?
-        .iter()
-        .any(|id| id == params.commit_sha)
-    {
-        return Ok(Arrival::Late("the merge group was built anew".to_string()));
-    }
-    let started =
-        rg_db::ops::pipeline_ops::find_merge_group_pipeline(tx, params.repo_id, params.commit_sha)
-            .await?;
-    Ok(started.map_or(Arrival::InTime, |pipeline| Arrival::Started(pipeline.id)))
-}
-
-/// That a branch or a tag has moved on does not make the run of a push late: the
-/// push that moved it may have nothing to run, and this one is all there is
-/// then. It is late if the pipeline of a newer commit is there already.
-async fn of_ref(
-    tx: &impl ConnectionTrait,
+/// The active pipelines of the group that do the same work as the run for
+/// another commit of its ref, with that commit.
+///
+/// Another event starts other workflows, and so does another entry of the
+/// schedule: such a pipeline does not make up for the run, however new it is.
+async fn others_of_ref(
+    db: &impl ConnectionTrait,
     params: &TriggerPipelineParams<'_>,
     group: &str,
-) -> Result<Arrival> {
-    let others: Vec<_> =
-        rg_db::ops::pipeline_ops::find_active_pipelines_by_group(tx, params.repo_id, group)
-            .await?
-            .into_iter()
-            .filter(|other| {
-                other.ref_name == params.ref_name && other.commit_sha != params.commit_sha
-            })
-            .collect();
-    if others.is_empty() {
-        return Ok(Arrival::InTime);
-    }
-    let now_at = ids_at(params).await?;
-    if now_at.iter().any(|id| id == params.commit_sha) {
-        return Ok(Arrival::InTime);
-    }
-    for other in others.iter().rev() {
-        if now_at.contains(&other.commit_sha) || comes_before(params, &other.commit_sha).await {
-            return Ok(Arrival::Late(format!(
-                "pipeline #{} is for a newer commit of {}",
-                other.id, params.ref_name
-            )));
-        }
-    }
-    Ok(Arrival::InTime)
+) -> Result<Vec<(i64, String)>> {
+    let active =
+        rg_db::ops::pipeline_ops::find_active_pipelines_by_group(db, params.repo_id, group).await?;
+    Ok(active
+        .into_iter()
+        .filter(|other| {
+            other.ref_name == params.ref_name
+                && other.commit_sha != params.commit_sha
+                && other.trigger_type == params.trigger_type
+                && other.schedule_workflow.as_deref() == params.schedule.map(|run| run.workflow)
+                && other.schedule_cron.as_deref() == params.schedule.map(|run| run.cron)
+        })
+        .map(|other| (other.id, other.commit_sha))
+        .collect())
 }
 
 /// What the ref of the run is at now: its own target, which for an annotated tag
@@ -123,6 +181,10 @@ async fn ids_at(params: &TriggerPipelineParams<'_>) -> Result<Vec<String>> {
 }
 
 fn read_ids(repo_path: &Path, ref_name: &str) -> Result<Vec<String>> {
+    // Git takes no empty name, and a run without a ref has none that moved on.
+    if ref_name.is_empty() {
+        return Ok(Vec::new());
+    }
     let repo = rg_git::repository::open(repo_path)?;
     let Some(mut reference) = repo
         .try_find_reference(ref_name)
@@ -185,8 +247,11 @@ mod tests {
     impl Repo {
         /// `new` is a commit on top of `old`.
         async fn new(config: &'static [u8]) -> Self {
-            let (temp, old, db, user, repo) =
-                trigger_fixture(&[(".plombir-git-ci.yml", config)], "late.db").await;
+            Self::with(&[(".plombir-git-ci.yml", config)]).await
+        }
+
+        async fn with(files: &[(&str, &[u8])]) -> Self {
+            let (temp, old, db, user, repo) = trigger_fixture(files, "late.db").await;
             let mut repo = Self {
                 temp,
                 db,
@@ -362,6 +427,123 @@ mod tests {
         let current = current.expect("what the branch is at");
         assert_eq!(
             repo.statuses(&[undone, current]).await,
+            ["canceled", "pending"]
+        );
+    }
+
+    /// A pipeline of another event does not do the work of this one: the run of a
+    /// schedule has other workflows than a push, and than another entry of the schedule.
+    /// Its hour does not come again.
+    #[tokio::test]
+    async fn a_run_is_late_only_for_a_pipeline_of_its_own_kind() {
+        const WORKFLOW: &[u8] = b"on:\n  push:\n  schedule:\n    - cron: '0 3 * * *'\n    - cron: '0 4 * * *'\nconcurrency:\n  group: deploy\njobs:\n  build:\n    steps:\n      - run: echo one\n";
+        const REF: &str = "refs/heads/work";
+        let cron = |cron| {
+            let workflow = "ci.yml";
+            Some(rg_core::ci::ScheduledRun { workflow, cron })
+        };
+        let (push, three, four) = (None, cron("0 3 * * *"), cron("0 4 * * *"));
+        let mut found = Vec::new();
+        for (newer, late) in [
+            (push, three),
+            (three, push),
+            (four, three),
+            (three, three),
+            (push, push),
+        ] {
+            let files: &[(&str, &[u8])] = &[(".gitea/workflows/ci.yml", WORKFLOW)];
+            let repo = Repo::with(files).await;
+            repo.git(&["update-ref", REF, &repo.new]);
+            let run = |schedule: Option<rg_core::ci::ScheduledRun<'static>>, sha: String| {
+                let repo = &repo;
+                async move {
+                    let event = schedule.map_or("push", |_| rg_core::ci::SCHEDULE_EVENT);
+                    let of_event = concurrency_trigger(
+                        &repo.db,
+                        repo.temp.path(),
+                        repo.repo.id,
+                        &sha,
+                        repo.user.id,
+                        event,
+                    );
+                    let params = TriggerPipelineParams {
+                        ref_name: REF,
+                        schedule,
+                        ..of_event
+                    };
+                    let id = crate::trigger_pipeline(params, &Default::default()).await;
+                    id.expect("a pipeline is written down")
+                }
+            };
+            let newer = run(newer, repo.new.clone()).await;
+            let late = run(late, repo.old.clone()).await;
+            found.push(repo.statuses(&[newer, late]).await.join(", "));
+        }
+        assert_eq!(
+            found,
+            [
+                "pending, pending",
+                "pending, pending",
+                "pending, pending",
+                "pending, canceled",
+                "pending, canceled",
+            ]
+        );
+    }
+
+    /// While git is read for a run, others publish theirs: the group is not locked, nor is
+    /// the database. What came in between is looked at as well.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_reads_git_outside_the_lock_and_looks_again_at_what_came_meanwhile() {
+        const REF: &str = "refs/heads/work";
+        let repo = Repo::new(CANCELS).await;
+        repo.git(&["commit", "-q", "--allow-empty", "-m", "newest"]);
+        let newest = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["update-ref", REF, &repo.old]);
+        let oldest = repo.run("push", REF, &repo.old, false).await.unwrap();
+
+        // The branch is at the commit of the run, but takes its time to say so.
+        let file = [".git", ""]
+            .map(|dir| repo.temp.path().join(dir).join(REF))
+            .into_iter()
+            .find(|file| file.exists())
+            .expect("the ref has a file");
+        std::fs::remove_file(&file).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        let reader = {
+            let file = file.clone();
+            // Opens once somebody reads.
+            tokio::task::spawn_blocking(move || std::fs::File::options().write(true).open(file))
+        };
+        let meanwhile = async {
+            let mut slow = reader.await.unwrap().unwrap();
+            let moved = file.with_extension("moved");
+            std::fs::write(&moved, format!("{newest}\n")).unwrap();
+            std::fs::rename(&moved, &file).unwrap();
+            let published = repo.run("push", REF, &newest, false).await;
+            std::io::Write::write_all(&mut slow, format!("{}\n", repo.new).as_bytes()).unwrap();
+            published.expect("nobody holds the database")
+        };
+        let both = async { tokio::join!(repo.run("push", REF, &repo.new, false), meanwhile) };
+        let (late, current) = tokio::time::timeout(std::time::Duration::from_secs(60), both)
+            .await
+            .expect("the ref is read");
+        assert_eq!(
+            repo.statuses(&[oldest, current, late.unwrap()]).await,
+            ["canceled", "pending", "canceled"]
+        );
+    }
+
+    /// A run that names no ref has none that could have moved on.
+    #[tokio::test]
+    async fn a_run_without_a_ref_is_published() {
+        let repo = Repo::new(CANCELS).await;
+        let first = repo.run("push", "", &repo.old, false).await.unwrap();
+        let second = repo.run("push", "", &repo.new, false).await.unwrap();
+        assert_eq!(
+            repo.statuses(&[first, second]).await,
             ["canceled", "pending"]
         );
     }
