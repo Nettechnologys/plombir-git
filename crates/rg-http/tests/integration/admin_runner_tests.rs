@@ -168,7 +168,7 @@ async fn a_repository_admin_reads_its_runners_and_their_liveness() {
         async move {
             let polled = client
                 .get(format!(
-                    "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+                    "{base}/api/v1/runners/{}/jobs/poll?timeout=5",
                     runner.id
                 ))
                 .bearer_auth(&runner_token)

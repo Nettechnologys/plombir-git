@@ -12,7 +12,8 @@ pub struct Model {
     pub repo_id: i64,
     /// The workflow file name under `.gitea/workflows/`.
     pub workflow: String,
-    /// The `- cron:` value as the file spells it.
+    /// The `- cron:` value as the file spells it, and after a space the `timezone:` of
+    /// an entry that has one.
     pub cron: String,
     /// The last tick claimed for this entry, in whole minutes since the Unix
     /// epoch. Claiming the next one is a conditional `UPDATE` on this column.

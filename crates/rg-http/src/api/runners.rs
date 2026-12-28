@@ -252,16 +252,28 @@ impl StoredJobContext {
                 }
             }
         }
-        if !self.env_outputs.is_empty() {
-            let names = self.env_outputs.keys().cloned().collect::<Vec<_>>();
+        let is_the_url = |name: &str| name == rg_core::ci::ENVIRONMENT_URL;
+        let env_outputs = self.env_outputs.keys().filter(|name| !is_the_url(name));
+        let env_outputs = env_outputs.cloned().collect::<Vec<_>>();
+        if !env_outputs.is_empty() {
             done.push(format!(
                 "outputs: {} read the variables of the workflow's own env:, whatever a step \
                  wrote to $GITHUB_ENV",
-                names.join(", ")
+                env_outputs.join(", ")
             ));
         }
-        if !self.outputs.is_empty() || !self.env_outputs.is_empty() {
+        if self.outputs.keys().any(|name| !is_the_url(name)) || !env_outputs.is_empty() {
             done.push("if the job failed, its outputs: are empty".to_owned());
+        }
+        if let Some(url) = self.env_outputs.get(rg_core::ci::ENVIRONMENT_URL) {
+            if url.contains("${{ env.") {
+                done.push(
+                    "environment.url read the variables of the workflow's own env:, whatever a \
+                     step wrote to $GITHUB_ENV"
+                        .to_owned(),
+                );
+            }
+            done.push("if the job failed, it has no environment.url".to_owned());
         }
         // The first step has only what the workflow declares.
         let read = steps
@@ -948,11 +960,24 @@ pub async fn poll_job(
         .get(rg_core::ci::CONTAINERS_ONLY_HEADER)
         .is_some_and(|value| value.as_bytes().trim_ascii() == b"true");
 
-    // Use tokio::time::timeout to wrap a polling loop
-    let poll_future = async {
+    // How long the runner waits for a job to turn up and be prepared. A claim
+    // that has begun is not cut short: its transaction may have been committed
+    // by then, and the job would be the runner's without the runner knowing.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let nothing = || {
+        tracing::debug!(
+            runner_id,
+            timeout_secs,
+            "poll_job: long-poll elapsed without an available job"
+        );
+        (StatusCode::NO_CONTENT, Json(serde_json::json!({}))).into_response()
+    };
+    let polled: Result<_, Response> = async {
         let names_its_jobs = headers.contains_key(rg_core::ci::HELD_JOBS_HEADER);
         let (runner_repo_id, runner_labels, runner_name) =
-            poll_scope(&state, runner_id, names_its_jobs).await?;
+            tokio::time::timeout_at(deadline, poll_scope(&state, runner_id, names_its_jobs))
+                .await
+                .map_err(|_elapsed| nothing())??;
         let runner = PollingRunner {
             id: runner_id,
             name: &runner_name,
@@ -964,80 +989,68 @@ pub async fn poll_job(
         let mut told = std::collections::HashSet::new();
 
         loop {
-            still_asks(&state, runner_id).await?;
-            // A matrix that reads a needed job's outputs becomes its variants
-            // once its stage may run, and a job that needs others is decided
-            // then; only after that is there something to hand out.
-            settle_reached_jobs(&state, runner_repo_id).await;
-            if containers_only {
-                say_which_jobs_need_a_host(&state, &runner, &mut told).await;
-            }
-            match crate::metrics::time_db(
-                "pipeline.find_pending_job",
-                find_pending_job(&state, &runner),
-            )
-            .await
-            {
-                Ok(rg_db::ops::pipeline_ops::PendingPick::NeedsSteps(job)) => {
-                    return Err(steps_protocol_refusal(runner_id, &job));
-                }
-                Ok(rg_db::ops::pipeline_ops::PendingPick::Job(job)) => {
-                    let job = runnable_from(&state, job, &runner).await?;
-                    if fail_what_reads_too_much(&state, &job, protocol).await? {
-                        continue;
+            let prepare = async {
+                loop {
+                    still_asks(&state, runner_id).await?;
+                    // A matrix that reads a needed job's outputs becomes its variants
+                    // once its stage may run, and a job that needs others is decided
+                    // then; only after that is there something to hand out.
+                    settle_reached_jobs(&state, runner_repo_id).await;
+                    if containers_only {
+                        say_which_jobs_need_a_host(&state, &runner, &mut told).await;
                     }
-                    let (resp, encrypted_mask, run_token) =
-                        prepare_dispatch(&state, runner_id, protocol, job.clone()).await?;
-                    // A runner that cannot hold an agent run's job to its
-                    // allowlist would run it with an open network. It is here
-                    // when nothing it could run is behind ([`runnable_from`]).
-                    if resp.egress.is_some() && !confines_egress {
-                        return Err(egress_protocol_refusal(runner_id, &job));
-                    }
-                    // Everything the response needs is prepared before the
-                    // irreversible claim. The long-poll future can be dropped
-                    // at any `.await` (its own timeout, a disconnected client,
-                    // or server shutdown); claiming earlier stranded the row as
-                    // `assigned` while the only response carrying it vanished.
-                    // Keep this as the final await before returning the body.
-                    if claim_dispatched_job(
-                        &state,
-                        runner_id,
-                        resp.job_id,
-                        &encrypted_mask,
-                        run_token.as_ref(),
+                    match crate::metrics::time_db(
+                        "pipeline.find_pending_job",
+                        find_pending_job(&state, &runner),
                     )
-                    .await?
+                    .await
                     {
-                        return Ok((StatusCode::OK, Json(resp)));
+                        Ok(rg_db::ops::pipeline_ops::PendingPick::NeedsSteps(job)) => {
+                            return Err(steps_protocol_refusal(runner_id, &job));
+                        }
+                        Ok(rg_db::ops::pipeline_ops::PendingPick::Job(job)) => {
+                            let job = runnable_from(&state, job, &runner).await?;
+                            if fail_what_reads_too_much(&state, &job, protocol).await? {
+                                continue;
+                            }
+                            let (resp, encrypted_mask, run_token) =
+                                prepare_dispatch(&state, runner_id, protocol, job.clone()).await?;
+                            // A runner that cannot hold an agent run's job to its
+                            // allowlist would run it with an open network. It is here
+                            // when nothing it could run is behind ([`runnable_from`]).
+                            if resp.egress.is_some() && !confines_egress {
+                                return Err(egress_protocol_refusal(runner_id, &job));
+                            }
+                            return Ok((job, resp, encrypted_mask, run_token));
+                        }
+                        Ok(rg_db::ops::pipeline_ops::PendingPick::Nothing) => {
+                            // No job yet — wait and retry
+                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                        }
+                        Err(e) => {
+                            // H-05: Log the full error, return sanitized response
+                            tracing::error!(error = %format!("{e:#}"), "[poll_job] database error while finding pending job");
+                            return Err(AppError::from(e).into_response());
+                        }
                     }
-                    continue;
                 }
-                Ok(rg_db::ops::pipeline_ops::PendingPick::Nothing) => {
-                    // No job yet — wait and retry
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    continue;
-                }
-                Err(e) => {
-                    // H-05: Log the full error, return sanitized response
-                    tracing::error!(error = %format!("{e:#}"), "[poll_job] database error while finding pending job");
-                    return Err(AppError::from(e).into_response());
-                }
+            };
+            let (job, resp, encrypted_mask, run_token) = tokio::time::timeout_at(deadline, prepare)
+                .await
+                .map_err(|_elapsed| nothing())??;
+            // Everything the response needs is prepared before the claim, and this
+            // is the last await before the body is returned: a request that is
+            // dropped later than here has already been answered.
+            if claim_dispatched_job(&state, runner_id, job, encrypted_mask, run_token).await? {
+                return Ok((StatusCode::OK, Json(resp)));
             }
         }
-    };
+    }
+    .await;
 
-    match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), poll_future).await {
-        Ok(Ok(resp)) => resp.into_response(),
-        Ok(Err(resp)) => resp.into_response(),
-        Err(_elapsed) => {
-            tracing::debug!(
-                runner_id,
-                timeout_secs,
-                "poll_job: long-poll elapsed without an available job"
-            );
-            (StatusCode::NO_CONTENT, Json(serde_json::json!({}))).into_response()
-        }
+    match polled {
+        Ok(resp) => resp.into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -2690,7 +2703,7 @@ async fn prepare_dispatch(
     Ok((resp, encrypted_mask, agent.map(|agent| agent.token)))
 }
 
-/// Claim a prepared job for `runner_id`: `Ok(false)` when another poller, a
+/// Claim the prepared `job` for `runner_id`: `Ok(false)` when another poller, a
 /// cancellation or the end of the runner itself got there first.
 ///
 /// The candidate came from a snapshot, so `assign_job` re-asserts `pending AND
@@ -2698,26 +2711,42 @@ async fn prepare_dispatch(
 /// cancellation or poller. A refused claim needs no backoff: the candidate
 /// query can no longer return that row in the same state, or the runner is gone
 /// and the poll ends ([`still_asks`]).
+///
+/// The claim is a task of its own ([`claim_to_its_end`]), for the request is
+/// dropped with its connection, and a transaction that is dropped while it is
+/// being committed may be committed all the same. The caller answers the runner
+/// without another await once this has returned `Ok(true)`.
 async fn claim_dispatched_job(
     state: &AppState,
     runner_id: i64,
-    job_id: i64,
-    encrypted_mask: &str,
-    run_token: Option<&rg_core::agent::job::PreparedToken>,
+    job: rg_db::entities::pipeline_job::Model,
+    encrypted_mask: String,
+    run_token: Option<rg_core::agent::job::PreparedToken>,
 ) -> Result<bool, Response> {
-    // An agent run's token is written by the claim that wins, in its own
-    // transaction: a poller that lost never wrote one (card_47195d097b79).
-    let hand_out = run_token.map(|token| rg_core::agent::job::hand_out(token.clone()));
-    match rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(
-        &state.db,
-        job_id,
-        runner_id,
-        encrypted_mask,
-        hand_out.as_deref(),
-    )
-    .await
-    {
-        Ok(true) => Ok(true),
+    let (outcome, claimed) = tokio::sync::oneshot::channel();
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    let job_id = job.id;
+    crate::spawn_in_request_context(
+        &state.delivery_tracker,
+        claim_to_its_end(
+            state.db.clone(),
+            runner_id,
+            job,
+            encrypted_mask,
+            run_token,
+            outcome,
+            answer,
+        ),
+    );
+    let claimed = claimed
+        .await
+        .unwrap_or_else(|_dropped| Err(anyhow::anyhow!("the claim of a job was cut short")));
+    match claimed {
+        Ok(true) => {
+            // Nobody listens only if the runtime is being torn down.
+            answered.send(()).ok();
+            Ok(true)
+        }
         Ok(false) => {
             tracing::info!(
                 job_id,
@@ -2735,6 +2764,63 @@ async fn claim_dispatched_job(
             );
             Err(AppError::from(error).into_response())
         }
+    }
+}
+
+/// Claim `job` for `runner_id`, tell the request the `outcome`, and put the job
+/// back in the queue if the request is gone before its `answer`: the runner never
+/// hears of that job, and it would wait for the watchdog. One of an agent run is
+/// ended instead, as the watchdog would end it.
+///
+/// Only this hand-out is put back, and only unstarted. An answer that is lost on
+/// its way to the runner is the watchdog's.
+async fn claim_to_its_end(
+    db: rg_db::DatabaseConnection,
+    runner_id: i64,
+    mut job: rg_db::entities::pipeline_job::Model,
+    encrypted_mask: String,
+    run_token: Option<rg_core::agent::job::PreparedToken>,
+    outcome: tokio::sync::oneshot::Sender<anyhow::Result<bool>>,
+    answer: tokio::sync::oneshot::Receiver<()>,
+) {
+    // An agent run's token is written by the claim that wins, in its own
+    // transaction: a poller that lost never wrote one (card_47195d097b79).
+    let hand_out = run_token
+        .as_ref()
+        .map(|token| rg_core::agent::job::hand_out(token.clone()));
+    let claimed = rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(
+        &db,
+        &job,
+        runner_id,
+        &encrypted_mask,
+        hand_out.as_deref(),
+    )
+    .await;
+    let is_the_runners = matches!(claimed, Ok(true));
+    let told = outcome.send(claimed).is_ok();
+    if !is_the_runners || (told && answer.await.is_ok()) {
+        return;
+    }
+    job.runner_id = Some(runner_id);
+    job.attempt += 1;
+    match rg_db::ops::pipeline_ops::hand_back_unstarted_job(&db, &job).await {
+        Ok(true) => tracing::info!(
+            job_id = job.id,
+            runner_id,
+            "poll_job: the runner left while it was given a job, which is back in the queue"
+        ),
+        Ok(false) => tracing::info!(
+            job_id = job.id,
+            runner_id,
+            "poll_job: the runner left while it was given a job, which was not put back: it is \
+             an agent run's, or was changed meanwhile"
+        ),
+        Err(error) => tracing::error!(
+            job_id = job.id,
+            runner_id,
+            error = %format!("{error:#}"),
+            "poll_job: the job of a runner that left could not be put back; the watchdog will"
+        ),
     }
 }
 
@@ -4102,7 +4188,8 @@ pub async fn finish_job(
         Err(error) => return AppError::from(error).into_response(),
     };
     let mut exit_code = req.exit_code;
-    let mut not_kept = None;
+    // What the log says of what the job left and is not kept.
+    let mut notices = Vec::new();
 
     let job = match reported_job(&state, runner_id, job_id, &headers).await {
         Ok(job) => job,
@@ -4113,9 +4200,10 @@ pub async fn finish_job(
     // while it is still `running`, so it is in place before the roll-up below
     // can release the next stage.
     if !req.outputs.is_empty() {
-        let size = req
-            .outputs
-            .iter()
+        // The address of the environment travels with them and is none of them.
+        let outputs = req.outputs.iter();
+        let size = outputs
+            .filter(|(name, _)| *name != rg_core::ci::ENVIRONMENT_URL)
             .map(|(name, value)| name.len() + value.len())
             .sum::<usize>();
         // The runner already holds a job to GitHub's 1 MiB.
@@ -4131,31 +4219,47 @@ pub async fn finish_job(
             Ok(mask) => mask,
             Err(response) => return response,
         };
-        let masked: std::collections::BTreeMap<_, _> = req
+        let mut masked: std::collections::BTreeMap<_, _> = req
             .outputs
             .iter()
-            .map(|(name, value)| (name, mask.mask(value)))
+            .map(|(name, value)| (name.clone(), mask.mask(value)))
             .collect();
-        let json = match serde_json::to_string(&masked) {
-            Ok(json) => json,
-            Err(error) => return AppError::internal(error.to_string()).into_response(),
-        };
-        let left = json.len();
-        not_kept =
-            match rg_db::ops::pipeline_step_ops::run_outputs_refusal(&state.db, &job, left).await {
-                Ok(reason) => reason,
-                Err(error) => return AppError::from(error).into_response(),
-            };
-        if not_kept.is_some() {
-            // As a job whose own outputs pass the limit of a job.
-            if exit_code == 0 {
-                exit_code = -1;
+        let deployed_to = rg_core::ci::environment_url::take(&mut masked);
+        notices.extend(deployed_to.notice);
+        if let Some(url) = &deployed_to.address {
+            let recorded = rg_db::ops::pipeline_step_ops::record_runner_job_environment_url(
+                &state.db, &job, url,
+            );
+            if let Err(error) = recorded.await {
+                return AppError::from(error).into_response();
             }
-            reported = rg_core::ci::JobStatus::Failed;
-        } else if let Err(error) =
-            rg_db::ops::pipeline_step_ops::record_runner_job_outputs(&state.db, &job, &json).await
-        {
-            return AppError::from(error).into_response();
+        }
+        if !masked.is_empty() {
+            let json = match serde_json::to_string(&masked) {
+                Ok(json) => json,
+                Err(error) => return AppError::internal(error.to_string()).into_response(),
+            };
+            let left = json.len();
+            let not_kept =
+                match rg_db::ops::pipeline_step_ops::run_outputs_refusal(&state.db, &job, left)
+                    .await
+                {
+                    Ok(reason) => reason,
+                    Err(error) => return AppError::from(error).into_response(),
+                };
+            if let Some(reason) = not_kept {
+                notices.push(reason);
+                // As a job whose own outputs pass the limit of a job.
+                if exit_code == 0 {
+                    exit_code = -1;
+                }
+                reported = rg_core::ci::JobStatus::Failed;
+            } else if let Err(error) =
+                rg_db::ops::pipeline_step_ops::record_runner_job_outputs(&state.db, &job, &json)
+                    .await
+            {
+                return AppError::from(error).into_response();
+            }
         }
     }
 
@@ -4199,14 +4303,14 @@ pub async fn finish_job(
         .into_response();
     }
 
-    if let Some(reason) = not_kept.filter(|_| transition.job_completed_now) {
-        let line = format!("\n{reason}\n");
+    if !notices.is_empty() && transition.job_completed_now {
+        let line = format!("\n{}\n", notices.join("\n"));
         match state.log_write_queue.write(job.id, &line).await {
             Ok(()) => crate::ws::push_job_log(&state.notification_hub, job.id, &line).await,
             Err(error) => tracing::warn!(
                 job_id,
                 error = %format!("{error:#}"),
-                "failed to say in a job's log why its outputs were not kept"
+                "failed to say in a job's log what of it was not kept"
             ),
         }
     }
@@ -4803,13 +4907,18 @@ mod poll_job_delivery_tests {
     fn claim_is_the_last_await_before_delivery(source: &str) -> Result<(), String> {
         let code = rust_source::production_rust_code_only(source);
 
-        // The irreversible write lives in one helper and is that helper's last
-        // await: nothing fallible runs after it before the helper returns.
-        let claim = only_call(
-            source,
-            "claim_dispatched_job",
-            "assign_job_with_mask_snapshot",
-        )?;
+        // The irreversible write lives in a task of its own, which puts the job
+        // back when nobody is there to be answered.
+        let assigned = only_call(source, "claim_to_its_end", "assign_job_with_mask_snapshot")?;
+        let put_back = only_call(source, "claim_to_its_end", "hand_back_unstarted_job")?;
+        if put_back.open_paren < assigned.open_paren {
+            return Err("the job is put back before it is claimed".to_string());
+        }
+
+        // The helper starts that task and waits for its outcome: its last await,
+        // so nothing fallible runs after the claim before the helper returns.
+        let claim = only_call(source, "claim_dispatched_job", "claim_to_its_end")?;
+        only_call(source, "claim_dispatched_job", "spawn_in_request_context")?;
         let helper_end = code[claim.open_paren..]
             .find("\n}\n")
             .map(|end| claim.open_paren + end)
@@ -4822,7 +4931,7 @@ mod poll_job_delivery_tests {
                 claim.line
             ));
         }
-        for function in ["poll_job", "prepare_dispatch"] {
+        for function in ["poll_job", "prepare_dispatch", "claim_dispatched_job"] {
             if !rust_source::production_function_call_sites(
                 source,
                 function,
@@ -4831,7 +4940,7 @@ mod poll_job_delivery_tests {
             .is_empty()
             {
                 return Err(format!(
-                    "`{function}` claims the job itself instead of through `claim_dispatched_job`"
+                    "`{function}` claims the job itself instead of through `claim_to_its_end`"
                 ));
             }
         }
@@ -4857,6 +4966,22 @@ mod poll_job_delivery_tests {
                 claimed.line
             ));
         };
+        // The deadline of the poll covers the preparation and not the claim: the
+        // last one set is set on what prepares the response, and is over by then.
+        let deadlines = rust_source::production_function_call_sites(
+            source,
+            "poll_job",
+            &["timeout_at", "timeout"],
+        );
+        let preparation = deadlines
+            .iter()
+            .map(|deadline| deadline.open_paren)
+            .max()
+            .filter(|at| *at > prepared.open_paren && *at < claimed.open_paren)
+            .ok_or("the preparation has no deadline of its own")?;
+        if !code[preparation..].starts_with("(deadline, prepare)") {
+            return Err("a deadline is set around the claim or after it".to_string());
+        }
         let delivery_at = claimed.open_paren + relative_return;
         let awaits = code[claimed.open_paren..delivery_at]
             .match_indices(".await")
@@ -4870,10 +4995,10 @@ mod poll_job_delivery_tests {
         Ok(())
     }
 
-    /// A long-poll future is canceled when its timeout expires and when the
-    /// client disconnects. Once `assign_job_with_mask_snapshot` commits, no fallible async work may
-    /// remain between that point of no return and handing the prepared body to
-    /// Axum, or the row can be stranded without any runner learning its id.
+    /// A long-poll future is dropped when the client disconnects. Once
+    /// `assign_job_with_mask_snapshot` commits, no fallible async work may remain
+    /// between that point of no return and handing the prepared body to Axum, or
+    /// the runner is refused a job that is already its own.
     #[test]
     fn poll_job_claim_is_the_last_await_before_delivery() {
         claim_is_the_last_await_before_delivery(include_str!("runners.rs"))
@@ -4884,7 +5009,8 @@ mod poll_job_delivery_tests {
     /// one edit away from it.
     const FIXED: &str = r#"
 pub async fn poll_job() {
-    let (resp, mask) = prepare_dispatch().await?;
+    let prepare = async { prepare_dispatch().await };
+    let (resp, mask) = timeout_at(deadline, prepare).await??;
     if claim_dispatched_job(mask).await? {
         return Ok((StatusCode::OK, Json(resp)));
     }
@@ -4896,7 +5022,13 @@ async fn prepare_dispatch() {
 }
 
 async fn claim_dispatched_job() {
-    match assign_job_with_mask_snapshot().await {}
+    spawn_in_request_context(claim_to_its_end());
+    match claimed.await {}
+}
+
+async fn claim_to_its_end() {
+    let claimed = assign_job_with_mask_snapshot().await;
+    hand_back_unstarted_job().await;
 }
 "#;
 
@@ -4910,8 +5042,8 @@ async fn claim_dispatched_job() {
     #[test]
     fn guard_rejects_a_claim_moved_back_above_preparation() {
         let mutated = FIXED.replace(
-            "let (resp, mask) = prepare_dispatch().await?;\n    if claim_dispatched_job(mask).await? {",
-            "if claim_dispatched_job(mask).await? {\n    let (resp, mask) = prepare_dispatch().await?;",
+            "    let prepare = async { prepare_dispatch().await };\n    let (resp, mask) = timeout_at(deadline, prepare).await??;\n    if claim_dispatched_job(mask).await? {",
+            "    if claim_dispatched_job(mask).await? {\n    let prepare = async { prepare_dispatch().await };\n    let (resp, mask) = timeout_at(deadline, prepare).await??;",
         );
         assert_ne!(mutated, FIXED, "the mutation did not apply");
         assert!(
@@ -4923,8 +5055,8 @@ async fn claim_dispatched_job() {
     #[test]
     fn guard_rejects_async_work_after_the_claim_inside_the_helper() {
         let mutated = FIXED.replace(
-            "match assign_job_with_mask_snapshot().await {}",
-            "match assign_job_with_mask_snapshot().await {}\n    record_claim().await;",
+            "match claimed.await {}",
+            "match claimed.await {}\n    record_claim().await;",
         );
         assert_ne!(mutated, FIXED, "the mutation did not apply");
         assert!(
@@ -4936,13 +5068,49 @@ async fn claim_dispatched_job() {
     #[test]
     fn guard_rejects_a_claim_made_in_poll_job_itself() {
         let mutated = FIXED.replace(
-            "let (resp, mask) = prepare_dispatch().await?;",
-            "match assign_job_with_mask_snapshot().await {}\n    let (resp, mask) = prepare_dispatch().await?;",
+            "let prepare = async {",
+            "match assign_job_with_mask_snapshot().await {}\n    let prepare = async {",
         );
         assert_ne!(mutated, FIXED, "the mutation did not apply");
         assert!(
             claim_is_the_last_await_before_delivery(&mutated).is_err(),
             "a second, direct claim in `poll_job` must fail the guard"
+        );
+    }
+
+    #[test]
+    fn guard_rejects_a_deadline_around_the_claim() {
+        let mutated = FIXED.replace(
+            "if claim_dispatched_job(mask).await? {",
+            "if timeout_at(deadline, claim_dispatched_job(mask)).await?? {",
+        );
+        assert_ne!(mutated, FIXED, "the mutation did not apply");
+        assert!(
+            claim_is_the_last_await_before_delivery(&mutated).is_err(),
+            "a claim cut short by the deadline of the poll must fail the guard"
+        );
+    }
+
+    #[test]
+    fn guard_rejects_a_claim_that_ends_with_the_request() {
+        let mutated = FIXED.replace(
+            "spawn_in_request_context(claim_to_its_end());",
+            "claim_to_its_end().await;",
+        );
+        assert_ne!(mutated, FIXED, "the mutation did not apply");
+        assert!(
+            claim_is_the_last_await_before_delivery(&mutated).is_err(),
+            "a claim that is dropped with its request must fail the guard"
+        );
+    }
+
+    #[test]
+    fn guard_rejects_a_claim_nobody_takes_back() {
+        let mutated = FIXED.replace("    hand_back_unstarted_job().await;\n", "");
+        assert_ne!(mutated, FIXED, "the mutation did not apply");
+        assert!(
+            claim_is_the_last_await_before_delivery(&mutated).is_err(),
+            "a job whose runner has left must be put back"
         );
     }
 }

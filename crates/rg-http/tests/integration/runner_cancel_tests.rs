@@ -392,7 +392,7 @@ async fn the_server_refuses_to_publish_for_a_canceled_job_and_says_so() {
     let client = reqwest::Client::new();
     let polled = client
         .get(format!(
-            "{base}/api/v1/runners/{}/jobs/poll?timeout=5",
+            "{base}/api/v1/runners/{}/jobs/poll?timeout=30",
             runner.id
         ))
         .bearer_auth(&runner_token)

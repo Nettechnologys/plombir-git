@@ -75,7 +75,7 @@ async fn create_assigned_job(
     rg_db::ops::runner_ops::mark_polling_runner_online(db, runner_id)
         .await
         .unwrap();
-    rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(db, job.id, runner_id, &mask, None)
+    rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(db, &job, runner_id, &mask, None)
         .await
         .unwrap();
     job.id

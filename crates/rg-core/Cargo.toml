@@ -20,6 +20,8 @@ tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 futures = { workspace = true }
 chrono = { workspace = true }
+# The time zones of `on: schedule`, with the rules inside the binary.
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-fat", "tzdb-bundle-always"] }
 uuid = { workspace = true }
 unicode-normalization = { workspace = true }
 semver = { workspace = true }

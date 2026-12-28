@@ -390,6 +390,8 @@ pub async fn create_job(
         if_condition: Set(if_condition.map(str::to_string)),
         environment_id: Set(None),
         environment_name: Set(None),
+        environment_url: Set(None),
+        in_place_of: Set(None),
         image: Set(image.map(|s| s.to_string())),
         status: Set(if when_condition == "manual" {
             "manual".to_string()
@@ -1297,11 +1299,13 @@ pub async fn list_jobs_by_stage(
     db: &impl ConnectionTrait,
     stage_id: i64,
 ) -> Result<Vec<pipeline_job::Model>> {
-    pipeline_job::Entity::find()
+    let mut jobs = pipeline_job::Entity::find()
         .filter(pipeline_job::Column::StageId.eq(stage_id))
         .all(db)
         .await
-        .context("db: list jobs by stage")
+        .context("db: list jobs by stage")?;
+    jobs.sort_by_key(pipeline_job::Model::place);
+    Ok(jobs)
 }
 
 /// Fields used by the frequently polled pipeline detail. The log column is
@@ -1309,6 +1313,7 @@ pub async fn list_jobs_by_stage(
 #[derive(Debug, FromQueryResult)]
 pub struct PipelineJobSummary {
     pub id: i64,
+    pub in_place_of: Option<i64>,
     pub stage_id: i64,
     pub name: String,
     pub display_name: Option<String>,
@@ -1320,6 +1325,7 @@ pub struct PipelineJobSummary {
     pub timeout_seconds: Option<i64>,
     pub environment_id: Option<i64>,
     pub environment_name: Option<String>,
+    pub environment_url: Option<String>,
     pub status: String,
     pub exit_code: Option<i32>,
     pub has_log: bool,
@@ -1336,13 +1342,14 @@ pub async fn list_job_summaries_by_stage_ids(
     if stage_ids.is_empty() {
         return Ok(Vec::new());
     }
-    job_summaries_query()
+    let mut jobs = job_summaries_query()
         .filter(pipeline_job::Column::StageId.is_in(stage_ids.iter().copied()))
-        .order_by_asc(pipeline_job::Column::Id)
         .into_model::<PipelineJobSummary>()
         .all(db)
         .await
-        .context("db: list pipeline job summaries")
+        .context("db: list pipeline job summaries")?;
+    jobs.sort_by_key(|job| (job.in_place_of.unwrap_or(job.id), job.id));
+    Ok(jobs)
 }
 
 pub async fn get_job_summary(
@@ -1362,6 +1369,7 @@ fn job_summaries_query() -> Select<pipeline_job::Entity> {
         .select_only()
         .columns([
             pipeline_job::Column::Id,
+            pipeline_job::Column::InPlaceOf,
             pipeline_job::Column::StageId,
             pipeline_job::Column::Name,
             pipeline_job::Column::DisplayName,
@@ -1373,6 +1381,7 @@ fn job_summaries_query() -> Select<pipeline_job::Entity> {
             pipeline_job::Column::TimeoutSeconds,
             pipeline_job::Column::EnvironmentId,
             pipeline_job::Column::EnvironmentName,
+            pipeline_job::Column::EnvironmentUrl,
             pipeline_job::Column::Status,
             pipeline_job::Column::ExitCode,
             pipeline_job::Column::LogRemovedAt,
@@ -1554,11 +1563,13 @@ pub async fn list_jobs_by_pipeline(
         return Ok(Vec::new());
     }
 
-    pipeline_job::Entity::find()
+    let mut jobs = pipeline_job::Entity::find()
         .filter(pipeline_job::Column::StageId.is_in(stage_ids))
         .all(db)
         .await
-        .context("db: list jobs by pipeline")
+        .context("db: list jobs by pipeline")?;
+    jobs.sort_by_key(pipeline_job::Model::place);
+    Ok(jobs)
 }
 
 /// How many jobs a pipeline has, and how many bytes their rows hold of what
@@ -3694,27 +3705,32 @@ async fn settle_runner_work(
 /// makes it.
 pub async fn assign_job(db: &DatabaseConnection, job_id: i64, runner_id: i64) -> Result<bool> {
     crate::ops::runner_ops::mark_polling_runner_online(db, runner_id).await?;
-    assign_job_with_snapshot(db, job_id, runner_id, None).await
+    let Some(job) = get_job(db, job_id).await? else {
+        return Ok(false);
+    };
+    assign_job_with_snapshot(db, &job, runner_id, None).await
 }
 
 /// Claim a job and persist its sealed log mask in the same conditional write.
 /// The runner must never receive secret values without the matching durable
 /// snapshot; a refused claim stores neither ownership nor the snapshot.
 ///
+/// `job` is the row that the answer to the runner was prepared from. The answer
+/// names the attempt after that of `job`, so the claim is refused when the job was
+/// handed out and came back since.
+///
 /// `hand_out` is what an agent run's job writes when it is handed out — its
 /// token ([`assign_agent_job`]); `None` for every other job.
 pub async fn assign_job_with_mask_snapshot(
     db: &DatabaseConnection,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: &str,
     hand_out: Option<HandOut<'_>>,
 ) -> Result<bool> {
     match hand_out {
-        Some(hand_out) => {
-            assign_agent_job(db, job_id, runner_id, encrypted_snapshot, hand_out).await
-        }
-        None => assign_job_with_snapshot(db, job_id, runner_id, Some(encrypted_snapshot)).await,
+        Some(hand_out) => assign_agent_job(db, job, runner_id, encrypted_snapshot, hand_out).await,
+        None => assign_job_with_snapshot(db, job, runner_id, Some(encrypted_snapshot)).await,
     }
 }
 
@@ -3730,35 +3746,32 @@ pub type HandOut<'a> = &'a HandOutFn;
 
 async fn assign_job_with_snapshot(
     db: &DatabaseConnection,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: Option<&str>,
 ) -> Result<bool> {
-    keep_log_of_a_lost_attempt(db, job_id).await?;
+    keep_log_of_a_lost_attempt(db, job.id).await?;
     // A variant of a matrix with `max-parallel` is claimed under the graph
     // lock: two pollers that both saw one slot left must not both take it.
-    let limited = match get_job(db, job_id).await? {
-        Some(job) => match job.matrix_max_parallel {
-            Some(limit) => {
-                let stage = get_stage_by_id(db, job.stage_id)
-                    .await?
-                    .with_context(|| format!("stage {} of job {job_id} is gone", job.stage_id))?;
-                Some((limit, job.matrix_group, stage))
-            }
-            None => None,
-        },
+    let limited = match job.matrix_max_parallel {
+        Some(limit) => {
+            let stage = get_stage_by_id(db, job.stage_id)
+                .await?
+                .with_context(|| format!("stage {} of job {} is gone", job.stage_id, job.id))?;
+            Some((limit, stage))
+        }
         None => None,
     };
     crate::contention::retry_transaction("claim a job", || async {
         let tx = db.begin().await.context("db: begin job claim")?;
         let claimed = async {
-            if let Some((limit, group, stage)) = &limited {
+            if let Some((limit, stage)) = &limited {
                 lock_graph_for_stage_transition(&tx, stage.id, stage.pipeline_id, "matrix claim")
                     .await?;
                 let has_room = crate::ops::pipeline_matrix_ops::below_max_parallel(
                     &tx,
                     stage.id,
-                    group.as_deref(),
+                    job.matrix_group.as_deref(),
                     *limit,
                 )
                 .await?;
@@ -3766,7 +3779,7 @@ async fn assign_job_with_snapshot(
                     return Ok(false);
                 }
             }
-            claim_pending_job(&tx, job_id, runner_id, encrypted_snapshot).await
+            claim_pending_job(&tx, job, runner_id, encrypted_snapshot).await
         }
         .await;
         end_claim(tx, claimed).await
@@ -3774,7 +3787,7 @@ async fn assign_job_with_snapshot(
     .await
 }
 
-/// Claim agent run job `job_id` for `runner_id`, as
+/// Claim agent run job `job` for `runner_id`, as
 /// [`assign_job_with_mask_snapshot`] does, and — only when this claim is the
 /// one that wins — run `hand_out` in the same transaction: the run's token is
 /// written there, so a poller that lost the claim never wrote one, and the
@@ -3786,19 +3799,19 @@ async fn assign_job_with_snapshot(
 /// deletes the token the first one wrote.
 async fn assign_agent_job(
     db: &DatabaseConnection,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: &str,
     hand_out: HandOut<'_>,
 ) -> Result<bool> {
     crate::contention::retry_transaction("claim an agent run job", || async {
-        let run = super::agent_run_ops::run_id_of_job(db, job_id).await?;
+        let run = super::agent_run_ops::run_id_of_job(db, job.id).await?;
         let tx = db.begin().await.context("db: begin agent run job claim")?;
         let claimed = async {
             if let Some(run_id) = run {
                 super::agent_run_ops::lock_run(&tx, run_id).await?;
             }
-            if !claim_pending_job(&tx, job_id, runner_id, Some(encrypted_snapshot)).await? {
+            if !claim_pending_job(&tx, job, runner_id, Some(encrypted_snapshot)).await? {
                 return Ok(false);
             }
             hand_out(&tx).await?;
@@ -3821,7 +3834,8 @@ async fn end_claim(tx: DatabaseTransaction, claimed: Result<bool>) -> Result<boo
     claimed
 }
 
-/// Give `job_id` to the runner, in a transaction that [`end_claim`] ends.
+/// Give `job`, still at the attempt it was read at, to the runner, in a transaction
+/// that [`end_claim`] ends.
 ///
 /// The runner's row is locked after the job's and has to be there, not `offline`.
 /// The request that asks for work stays open for up to five minutes, and the
@@ -3830,13 +3844,14 @@ async fn end_claim(tx: DatabaseTransaction, claimed: Result<bool>) -> Result<boo
 /// looks at its jobs once more after that ([`took_no_more`]).
 async fn claim_pending_job(
     db: &DatabaseTransaction,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: Option<&str>,
 ) -> Result<bool> {
     let now = chrono::Utc::now().naive_utc();
     let result = pipeline_job::Entity::update_many()
-        .filter(pipeline_job::Column::Id.eq(job_id))
+        .filter(pipeline_job::Column::Id.eq(job.id))
+        .filter(pipeline_job::Column::Attempt.eq(job.attempt))
         .filter(pipeline_job::Column::Status.eq("pending"))
         .filter(pipeline_job::Column::RunnerId.is_null())
         // A held job or a matrix placeholder is never anyone's to run, even

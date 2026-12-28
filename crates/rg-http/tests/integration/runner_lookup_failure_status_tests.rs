@@ -168,7 +168,7 @@ async fn runner_lookup_failure_never_becomes_an_empty_label_set() {
 
     let request = axum::http::Request::builder()
         .uri(format!(
-            "/api/v1/runners/{}/jobs/poll?timeout=1",
+            "/api/v1/runners/{}/jobs/poll?timeout=30",
             seeded.runner_id
         ))
         .body(axum::body::Body::empty())
@@ -262,7 +262,7 @@ async fn assert_undecodable_job_column_is_refused_before_assignment(column: &str
 
     let response = reqwest::Client::new()
         .get(format!(
-            "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+            "{base}/api/v1/runners/{}/jobs/poll?timeout=30",
             seeded.runner_id
         ))
         .bearer_auth(&seeded.runner_token)
@@ -349,7 +349,7 @@ async fn poll_keeps_the_wire_contract_for_decodable_and_null_job_columns() {
 
         let response = reqwest::Client::new()
             .get(format!(
-                "{base}/api/v1/runners/{}/jobs/poll?timeout=5",
+                "{base}/api/v1/runners/{}/jobs/poll?timeout=30",
                 seeded.runner_id
             ))
             .bearer_auth(&seeded.runner_token)
@@ -471,7 +471,7 @@ async fn assert_poll_context_lookup_failure(target: &str) {
 
     let response = reqwest::Client::new()
         .get(format!(
-            "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+            "{base}/api/v1/runners/{}/jobs/poll?timeout=30",
             seeded.runner_id
         ))
         .bearer_auth(&seeded.runner_token)
@@ -1069,7 +1069,7 @@ async fn a_stop_returns_the_jobs_and_keeps_the_registration() {
     // The process that comes back after the restart reads the same token.
     let poll = client
         .get(format!(
-            "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+            "{base}/api/v1/runners/{}/jobs/poll?timeout=30",
             seeded.runner_id
         ))
         .bearer_auth(&seeded.runner_token)

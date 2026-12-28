@@ -445,11 +445,12 @@ pub async fn upload_artifact(
     // apart.
     // A canceled job's output is not published under the name a real run uses
     // (card_a0377b61860e) — see `assigned_active_job`.
-    let job =
-        match crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers).await {
-            Ok(job) => job,
-            Err(error) => return error.into_response(),
-        };
+    let still_its_job =
+        || crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers);
+    let job = match still_its_job().await {
+        Ok(job) => job,
+        Err(error) => return error.into_response(),
+    };
 
     let repo_id = match repo_id_for_job(&state, &job).await {
         Ok(repo_id) => repo_id,
@@ -464,6 +465,11 @@ pub async fn upload_artifact(
         Ok(upload) => upload,
         Err(e) => return e.into_response(),
     };
+    // Reading a gigabyte for its digest takes its time, as receiving it did.
+    if let Err(error) = still_its_job().await {
+        discard_staged_file(&upload.file_path).await;
+        return error.into_response();
+    }
 
     let published = rg_core::artifact::publish_from_file(
         &state.db,

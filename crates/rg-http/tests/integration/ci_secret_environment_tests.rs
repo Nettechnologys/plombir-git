@@ -103,15 +103,26 @@ async fn pending_job_under(
     .id
 }
 
+/// Ask for work that is there: the answer comes as soon as the job is found.
 async fn poll(
     client: &reqwest::Client,
     base: &str,
     runner_id: i64,
     token: &str,
 ) -> Option<serde_json::Value> {
+    poll_for(client, base, runner_id, token, 30).await
+}
+
+async fn poll_for(
+    client: &reqwest::Client,
+    base: &str,
+    runner_id: i64,
+    token: &str,
+    seconds: u8,
+) -> Option<serde_json::Value> {
     let response = client
         .get(format!(
-            "{base}/api/v1/runners/{runner_id}/jobs/poll?timeout=1"
+            "{base}/api/v1/runners/{runner_id}/jobs/poll?timeout={seconds}"
         ))
         .bearer_auth(token)
         .send()
@@ -307,7 +318,7 @@ async fn a_job_reads_its_own_environment_scope_and_the_environment_value_wins() 
         .await
         .unwrap();
     assert!(
-        poll(&client, &base, runner.id, &runner_token)
+        poll_for(&client, &base, runner.id, &runner_token, 1)
             .await
             .is_none(),
         "a job the protected environment is holding reached a runner"
@@ -381,7 +392,7 @@ async fn an_agent_run_job_reaches_a_runner_without_repository_secrets() {
     pending_job_under(&db, repo_id, "agent", rg_core::ci::AGENT_RUN_EVENT).await;
     let response = client
         .get(format!(
-            "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+            "{base}/api/v1/runners/{}/jobs/poll?timeout=30",
             runner.id
         ))
         .bearer_auth(&runner_token)
@@ -394,7 +405,7 @@ async fn an_agent_run_job_reaches_a_runner_without_repository_secrets() {
         "the secret's value travelled with the agent run's job"
     );
     assert!(
-        poll(&client, &base, runner.id, &runner_token)
+        poll_for(&client, &base, runner.id, &runner_token, 1)
             .await
             .is_none(),
         "the refused job was offered again"

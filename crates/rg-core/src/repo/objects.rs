@@ -99,7 +99,8 @@ impl KeepObjects for ObjectsOf {
 const UNFINISHED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Remove from every repository what a git that was killed had begun to write
-/// among its objects, a day after. Once a day, before the repack.
+/// among its objects, a day after. Once a day, before the repack, which takes in
+/// the packs of a killed one that still count.
 ///
 /// A repository in which something is under way, or that is being moved, is left
 /// for the next day, and so is one without a row, which somebody may be creating.

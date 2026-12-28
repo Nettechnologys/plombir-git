@@ -10580,7 +10580,7 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
         } else {
             assert!(pipeline_ops::assign_job_with_mask_snapshot(
                 &db,
-                job.id,
+                &job,
                 runner.id,
                 "mask",
                 Some(&*hand_out(token.clone())),
@@ -10601,20 +10601,20 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
                 .unwrap();
         }
         let mut wanted = {
-            let (db, job_id, runner_id) = (db.clone(), job.id, runner.id);
+            let (db, job, runner_id) = (db.clone(), job.clone(), runner.id);
             tokio::spawn(async move {
                 match crossing {
                     "handed out" => {
                         pipeline_ops::assign_job_with_mask_snapshot(
                             &db,
-                            job_id,
+                            &job,
                             runner_id,
                             "mask",
                             Some(&*hand_out(token)),
                         )
                         .await
                     }
-                    "handed back" => pipeline_ops::hand_back_active_job(&db, job_id).await,
+                    "handed back" => pipeline_ops::hand_back_active_job(&db, job.id).await,
                     _ => retire_as_read(&db, runner_id)
                         .await
                         .map(|handed_back| handed_back > Some(0)),
@@ -10671,11 +10671,11 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
         })
     };
     let handing_out = {
-        let (db, job_id, runner_id) = (db.clone(), job.id, runner.id);
+        let (db, job, runner_id) = (db.clone(), job.clone(), runner.id);
         tokio::spawn(async move {
             pipeline_ops::assign_job_with_mask_snapshot(
                 &db,
-                job_id,
+                &job,
                 runner_id,
                 "mask",
                 Some(&*paused),

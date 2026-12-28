@@ -297,6 +297,7 @@ on:
   schedule:
     - cron: '0 3 * * *'
     - cron: '30 12 * * MON-FRI'
+      timezone: Europe/Prague
 jobs:
   audit:
     runs-on: ubuntu-latest
@@ -312,9 +313,17 @@ jobs:
   week both written without `*` match on *either*: `0 0 1 * MON` is the 1st and
   every Monday. `N/step` without a range reads as `N-<max>/step`, as Gitea reads
   it. Refused by name: the `@daily` family (GitHub does not accept it either), a
-  sixth field, values out of range, an entry key other than `cron`, an entry
-  longer than 255 bytes, and a schedule that can never fire (`0 0 30 2 *`).
-- **Times are UTC.**
+  sixth field, values out of range, an entry key other than `cron` and `timezone`, an
+  entry longer than 255 bytes with its time zone, and a schedule that can never fire (`0 0 30 2 *`).
+- **Times are UTC, or those of the entry's `timezone`,** a name of the IANA time zone
+  database such as `Europe/Prague`, in upper or lower case. Any other text there, an empty one too, is refused
+  with the key and the text. The rules of the zones are those the server was built with.
+  - *The clock is put forward:* an entry whose time is skipped fires at the moment the
+    clock changes, as on GitHub: `30 2 * * *` runs at 3:00 that night. It runs once,
+    however many of its times were skipped.
+  - *The clock is put back:* an hour comes twice. GitHub does not document what it does.
+    Here an entry with an hour of its own (`30 1 * * *`) runs the first time only, and
+    one whose hour begins with `*` (`30 * * * *`) runs both times.
 - **The schedule is the default branch's.** Entries on any other branch schedule
   nothing, and neither do a pull mirror's: its workflows are its upstream's,
   which is also why a mirror sync runs no `push` pipeline. A push to the default branch that adds, changes or removes an entry
@@ -577,7 +586,7 @@ See [Values are text](#values-are-text).
 | `services` | map key→string or block | Containers the job's steps talk to, in Docker mode. See [Services](#services). |
 | `defaults` | block | `run:` defaults for this job. See [Defaults](#defaults). |
 | `strategy` | block | `matrix`, `fail-fast` and `max-parallel`. See [Matrix](#matrix). |
-| `environment` | string or `{ name: … }` | A deployment environment **the repository already has**; a protected one holds the job for approval, and only jobs that declare it read its [secrets](ci.md#secrets-and-workload-identity). |
+| `environment` | string or `{ name, url, deployment }` | A deployment environment **the repository already has**; a protected one holds the job for approval, and only jobs that declare it read its [secrets](ci.md#secrets-and-workload-identity). See [`environment:`](#environment). |
 | `timeout-minutes` | integer | Per-job timeout. Converted to seconds, and the result must land in `1`–`86400` — so `1`–`1440` minutes. |
 | `continue-on-error` | bool or expression | A failure of this job does not fail the pipeline. One that could not be started, because its `if:` has no answer, its matrix cannot be made or a field needs a value, still does. An expression is rendered for each matrix variant and must come out `true` or `false`; an empty one [fails the job](#a-value-a-run-does-not-have). See [`fail-fast` and `max-parallel`](#fail-fast-and-max-parallel). |
 | `outputs` | map string→string | What the job leaves for the jobs that need it, read from its steps after the last one. See [Outputs](#outputs). |
@@ -854,6 +863,64 @@ so it has all four status functions, and reads `matrix.*`, `steps.*` and
 `needs.*` ([Outputs](#outputs)). `steps.*` is not available in a
 job's `if:`, which is read before the job's first step runs.
 
+### `environment:`
+
+A name, or a mapping of these keys. Any other key is refused by name.
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `name` | string | An environment the repository already has. Required. |
+| `url` | string | Where the job deployed to: a link on the job and on the environment. |
+| `deployment` | bool or expression | `true` by default. With `false` the job uses the environment and is no deployment to it. |
+
+```yaml
+on: push
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.ship.outputs.page }}
+    steps:
+      - id: ship
+        run: ./deploy.sh && echo "page=https://www.example.org/$CI_SHA" >> "$GITHUB_OUTPUT"
+  check:
+    needs: deploy
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      deployment: false
+    steps:
+      - run: ./check.sh
+```
+
+**`url`** is read once the last step has ended, of a job that failed as well. It
+reads `steps.*`, `needs.*`, `env.*`, `vars.*`, `inputs.*`, `matrix.*` and the `github.*` of
+[Expressions](#expressions), one name in each `${{ … }}`. `secrets.*` is refused
+there, as on GitHub.
+
+- The job's page links to it as soon as the job has ended. The list of environments
+  shows the address of the job that succeeded in the environment last, and the API
+  gives them as `environment_url` of a job and `url` of an environment.
+- Only an absolute `http://` or `https://` address is kept, of at most 2048 bytes,
+  without a user name, a password or a control character in it. One that holds the value
+  of a secret is not kept either. The job does not fail for such an address: its log says
+  why there is no link. An empty one is none. It does not count towards the megabyte
+  that the job's `outputs:` may take.
+- A job that is run again starts without an address.
+- A `plombir-git-runner` older than the server gives the address of a job that
+  succeeded. It gives none when the job failed, and `env.*` in it is the
+  workflow's own `env:`, whatever a step wrote to `$GITHUB_ENV`. The job's log says so.
+
+**`deployment`** takes `true`, `false` or one expression over `github.*`, `inputs.*`,
+`vars.*`, `matrix.*`, `strategy.*` and the `needs.*` of the jobs this one needs. An
+expression that comes out anything but `true` or `false` fails the job. GitHub keeps
+a record of every deployment, and `false` is how a job asks for none. Plombir Git
+keeps no such record: what a deployment leaves here is its address, so with `false`
+the `url` is not read and neither the job nor the environment gets a link. All else is
+as without the key: the job waits for the approval of a protected environment and
+reads the environment's secrets.
+
 ## Steps
 
 | Key | Type | Meaning |
@@ -993,7 +1060,8 @@ says, and the job's log then names what was different:
 - `${{ env.NAME }}` in a `run:`, an `env:` and a `working-directory` is the
   workflow's own `env:` too;
 - `steps.<id>.*` of either action is empty, `cache-hit` included;
-- the `outputs:` of a job that failed are empty;
+- the `outputs:` of a job that failed are empty, and it has no `environment.url`; that
+  of another job reads `env.*` as its `outputs:` do;
 - the `if:` of a step may be answered otherwise: `contains`, `startsWith` and
   `endsWith` tell upper case from lower case there, `==` and `!=` take `true` and
   `'true'` for equal, and tell a letter beyond a–z from its capital.
@@ -1492,7 +1560,9 @@ and `actions/cache`'s `path` — only the first six `github.*` above, plus
 `matrix.NAME`, `inputs.NAME` and `github.event.inputs.NAME`; the two actions'
 inputs also read `env.NAME`, as text. `secrets.`, and `env.` in the other
 fields, have no value at that boundary; they are refused there by field and
-expression rather than left in the configuration as literal `${{ … }}`.
+expression rather than left in the configuration as literal `${{ … }}`. Of
+`environment` that is its `name`; what `url` and `deployment` read is said with
+[them](#environment).
 
 ### A value a run does not have
 
@@ -1924,6 +1994,12 @@ and are documented under [Matrix](ci.md#matrix); `matrix.NAME` reads a
 variant's coordinate in `runs-on`, `container.image`, `environment` and the
 job's `if:`, also for a key such as `node-version` that is no variable name.
 
+The variants are made in GitHub's order: that of the file, the last dimension
+changing fastest, and what `include` adds at the end. Above, with a second dimension
+`os: [linux, mac]` under `features`, that is `default` on `linux`, `default` on
+`mac`, then `all-features`. The name of a variant lists its coordinates by the
+alphabet all the same.
+
 A value may read `github.*`, `inputs.*`, `github.event.inputs.*` and `vars.*`:
 `ref: ["${{ github.ref_name }}", dev]`. An input with nothing around it keeps its
 type, so a `number` or a `boolean` of `workflow_call` is one in `matrix.NAME`,
@@ -2023,7 +2099,8 @@ The whole matrix, one dimension, `include` or `exclude` may be
 around it, naming a job this one lists under `needs:`. Such a job cannot be
 expanded when the workflow is read: until its stage is reached the pipeline
 shows it as one pending job under its own name, which is then replaced by its
-variants. What the needed job left is checked like a matrix in the file; when
+variants, in the same place. An external runner is handed them after the jobs of
+that stage that were there before. What the needed job left is checked like a matrix in the file; when
 it is not one — empty, not JSON, the wrong shape, more than 256 variants — that
 job fails with the reason in its log, and the pipeline fails with it. With
 `if: always()` or `failure()` the variants are made after another job it needs
@@ -2232,6 +2309,9 @@ jobs:
   `secrets.*` are refused by name, as is a job that `needs:` does not list. If the
   group then comes out empty or longer than 255 characters, or `cancel-in-progress`
   gives neither `true` nor `false`, that job fails with the reason in its log.
+- Jobs that could start at the same moment come to their group in the order of the
+  file, those of a called workflow where the call stands, and variants in the order of
+  their matrix.
 - Every variant of a matrix comes to its group by itself. Of four variants of one
   group the first runs, then the last, and the two between them are canceled. A
   `matrix.NAME` in the group lets them all run.

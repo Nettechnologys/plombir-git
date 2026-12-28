@@ -14913,6 +14913,16 @@
           "unresolved": false
         },
         {
+          "tag": "a",
+          "label": "",
+          "line": 1082,
+          "via": null,
+          "href": "job.environment_url",
+          "handler": "(event) => event.stopPropagation()",
+          "calls": [],
+          "unresolved": true
+        },
+        {
           "tag": "button",
           "label": "i18n:pipeline.play_manual",
           "line": 1097,
@@ -23359,7 +23369,7 @@
         {
           "tag": "form",
           "label": "i18n:settings.environments.name",
-          "line": 111,
+          "line": 112,
           "via": null,
           "href": null,
           "handler": "save",
@@ -23423,7 +23433,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 113,
+          "line": 114,
           "via": null,
           "href": null,
           "handler": null,
@@ -23433,7 +23443,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.environments.create",
-          "line": 116,
+          "line": 117,
           "via": null,
           "href": null,
           "handler": null,
@@ -23443,7 +23453,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 116,
+          "line": 117,
           "via": null,
           "href": null,
           "handler": "resetForm",
@@ -23451,9 +23461,19 @@
           "unresolved": true
         },
         {
+          "tag": "a",
+          "label": "",
+          "line": 119,
+          "via": null,
+          "href": "item.url",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 118,
+          "line": 119,
           "via": null,
           "href": null,
           "handler": "() => edit(item)",
@@ -23463,7 +23483,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 118,
+          "line": 119,
           "via": null,
           "href": null,
           "handler": "() => remove(item)",

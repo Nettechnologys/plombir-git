@@ -53,7 +53,7 @@ async fn assert_ended(base: &str, db: &rg_db::DatabaseConnection, job: &Seeded, 
     assert!(log.contains(reason), "{log:?}");
     assert!(log.contains("not run again by itself"), "{log:?}");
     let idle = another_runner(db, job, "idle-after").await;
-    assert_eq!(handed_out(idle.poll(base, "none").await), None);
+    assert_eq!(handed_out(idle.poll_briefly(base, "none").await), None);
 }
 
 #[tokio::test]
@@ -141,7 +141,7 @@ async fn a_group_waits_for_the_begun_job_of_a_removed_runner() {
     let idle = another_runner(&db, &next, "idle").await;
     assert_eq!(begun.job(&db).await.status, "failed");
     assert_eq!(
-        handed_out(idle.poll(&base, "none").await),
+        handed_out(idle.poll_briefly(&base, "none").await),
         None,
         "the next deploy began beside the one of the removed runner"
     );

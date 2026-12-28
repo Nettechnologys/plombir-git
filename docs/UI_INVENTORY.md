@@ -62,7 +62,7 @@
 | `/[owner]/[repo]/boards` | 43 | 15 | 15 |
 | `/[owner]/[repo]` | 34 | 5 | 17 |
 | `/orgs/[name]` | 34 | 12 | 5 |
-| `/[owner]/[repo]/pipelines` | 29 | 13 | 16 |
+| `/[owner]/[repo]/pipelines` | 30 | 13 | 16 |
 | `/[owner]/[repo]/pulls` | 29 | 9 | 13 |
 | `/[owner]/[repo]/releases` | 28 | 13 | 11 |
 | `/admin/users` 🔒 | 28 | 9 | 5 |
@@ -99,12 +99,12 @@
 | `/admin/hooks` 🔒 | 12 | 6 | 12 |
 | `/orgs/[name]/hooks` | 12 | 6 | 12 |
 | `/search` | 11 | 0 | 0 |
+| `/[owner]/[repo]/settings/environments` | 10 | 2 | 3 |
 | `/[owner]/[repo]/settings/labels` | 10 | 2 | 2 |
 | `/[owner]/[repo]/settings/push-mirrors` | 10 | 4 | 3 |
 | `/[owner]/[repo]/edit/[...path]` | 9 | 0 | 9 |
 | `/[owner]/[repo]/new` | 9 | 0 | 9 |
 | `/[owner]/[repo]/settings/collaborators` | 9 | 3 | 3 |
-| `/[owner]/[repo]/settings/environments` | 9 | 2 | 3 |
 | `/[owner]/[repo]/settings/mirror` | 9 | 4 | 3 |
 | `/admin/audit` 🔒 | 9 | 6 | 1 |
 | `/[owner]/[repo]/settings/ci-secrets` | 8 | 2 | 3 |
@@ -1001,11 +1001,11 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:settings.environments.name | :111 | `POST /api/v1/repos/{owner}/{name}/actions/environments` | `RepoAdmin` | rust+web+browser |
-| i18n:settings.environments.name | :111 | `PUT /api/v1/repos/{owner}/{name}/actions/environments/{id}` | `RepoAdmin` | web+browser |
-| i18n:settings.environments.name | :111 | `GET /api/v1/repos/{owner}/{name}/actions/environments` | `RepoRead` | rust+web+browser |
-| i18n:common.delete | :118 | `DELETE /api/v1/repos/{owner}/{name}/actions/environments/{id}` | `RepoAdmin` | rust+web+browser |
-| i18n:common.delete | :118 | `GET /api/v1/repos/{owner}/{name}/actions/environments` | `RepoRead` | rust+web |
+| i18n:settings.environments.name | :112 | `POST /api/v1/repos/{owner}/{name}/actions/environments` | `RepoAdmin` | rust+web+browser |
+| i18n:settings.environments.name | :112 | `PUT /api/v1/repos/{owner}/{name}/actions/environments/{id}` | `RepoAdmin` | web+browser |
+| i18n:settings.environments.name | :112 | `GET /api/v1/repos/{owner}/{name}/actions/environments` | `RepoRead` | rust+web+browser |
+| i18n:common.delete | :119 | `DELETE /api/v1/repos/{owner}/{name}/actions/environments/{id}` | `RepoAdmin` | rust+web+browser |
+| i18n:common.delete | :119 | `GET /api/v1/repos/{owner}/{name}/actions/environments` | `RepoRead` | rust+web |
 
 ### `/[owner]/[repo]/settings/labels`
 

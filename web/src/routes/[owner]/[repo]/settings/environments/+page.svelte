@@ -6,6 +6,7 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { hostOf, isHttpUrl } from '#lib/utils/url';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -115,9 +116,9 @@
     <label for="approvers">{t('settings.environments.allowed_approvers')} <span>{t('settings.environments.allowed_approvers_hint')}</span></label><input id="approvers" bind:value={approvers} placeholder="alice, bob" disabled={saving} />
     <div class="actions"><button class="btn btn-primary" disabled={saving} aria-busy={saving}>{editingId === null ? t('settings.environments.create') : t('settings.environments.save')}</button>{#if editingId !== null}<button type="button" class="btn" disabled={saving} onclick={resetForm}>{t('common.cancel')}</button>{/if}</div>
   </form></section>
-  <section><h2>{t('settings.environments.list_title')}</h2>{#if items.length === 0}<p>{t('settings.environments.empty')}</p>{:else}<div class="list">{#each items as item (item.id)}<article><div><strong>{item.name}</strong><p>{item.protected ? t('settings.environments.approvals_required', { count: item.required_approvals }) : t('settings.environments.unprotected')}{(item.allowed_approvers ?? []).length ? ` · ${t('settings.environments.reviewers', { users: (item.allowed_approvers ?? []).map(allowedUserLabel).join(', ') })}` : ''}</p></div><div class="actions"><button class="btn" disabled={isBusy(rowKey(item.id))} onclick={() => edit(item)}>{t('common.edit')}</button><button class="btn btn-danger" disabled={isBusy(rowKey(item.id))} aria-busy={isBusy(rowKey(item.id))} onclick={() => remove(item)}>{t('common.delete')}</button></div></article>{/each}</div>{/if}</section>
+  <section><h2>{t('settings.environments.list_title')}</h2>{#if items.length === 0}<p>{t('settings.environments.empty')}</p>{:else}<div class="list">{#each items as item (item.id)}<article><div><strong>{item.name}</strong>{#if isHttpUrl(item.url)} <a class="environment-url" href={item.url} target="_blank" rel="noopener noreferrer" title={item.url}>{hostOf(item.url)}</a>{/if}<p>{item.protected ? t('settings.environments.approvals_required', { count: item.required_approvals }) : t('settings.environments.unprotected')}{(item.allowed_approvers ?? []).length ? ` · ${t('settings.environments.reviewers', { users: (item.allowed_approvers ?? []).map(allowedUserLabel).join(', ') })}` : ''}</p></div><div class="actions"><button class="btn" disabled={isBusy(rowKey(item.id))} onclick={() => edit(item)}>{t('common.edit')}</button><button class="btn btn-danger" disabled={isBusy(rowKey(item.id))} aria-busy={isBusy(rowKey(item.id))} onclick={() => remove(item)}>{t('common.delete')}</button></div></article>{/each}</div>{/if}</section>
 </div>
 
 <ConfirmModal {confirmer} />
 
-<style>.settings-page{max-width:880px}header,section{margin-bottom:28px}header p,article p,label span{color:var(--text-secondary)}form{display:grid;gap:9px}input{padding:8px 10px}.check,.actions{display:flex;align-items:center;gap:8px}.check input{width:auto}.list{display:grid;gap:10px}article{display:flex;align-items:center;justify-content:space-between;padding:14px;border:1px solid var(--border);border-radius:var(--radius)}article p{margin:4px 0 0;font-size:13px}</style>
+<style>.settings-page{max-width:880px}header,section{margin-bottom:28px}header p,article p,label span{color:var(--text-secondary)}form{display:grid;gap:9px}input{padding:8px 10px}.check,.actions{display:flex;align-items:center;gap:8px}.check input{width:auto}.list{display:grid;gap:10px}article{display:flex;align-items:center;justify-content:space-between;padding:14px;border:1px solid var(--border);border-radius:var(--radius)}article p{margin:4px 0 0;font-size:13px}.environment-url{font-size:13px;overflow-wrap:anywhere}</style>

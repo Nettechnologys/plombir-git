@@ -1758,6 +1758,7 @@ impl PipelineGraph<'_> {
                 schedule_cron: schedule.map(|run| run.cron),
                 head_ref,
                 base_ref,
+                in_place_of: None,
             };
             create_variant_jobs(
                 tx,
@@ -1837,6 +1838,7 @@ fn fill_outputs(
     job_config: &config::JobConfig,
     variant: &MatrixVariant,
 ) -> Result<()> {
+    use rg_process::ci_steps::ENVIRONMENT_URL;
     if context.env_outputs.is_empty() {
         return Ok(());
     }
@@ -1844,8 +1846,8 @@ fn fill_outputs(
     let secrets = context.secrets.as_ref();
     let unset = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let filled = std::cell::Cell::new(0usize);
-    for name in context.env_outputs.keys() {
-        let Some(output) = context.outputs.get_mut(name) else {
+    for output_name in context.env_outputs.keys() {
+        let Some(output) = context.outputs.get_mut(output_name) else {
             continue;
         };
         let template = output.replace(SEALED_PERCENT, "%");
@@ -1859,12 +1861,56 @@ fn fill_outputs(
         for name in unset.take() {
             values.entry(name).or_default();
         }
-        *output = rg_process::ci_steps::fill_placeholders(&template, &values, |bytes| {
+        let of_a_url = (output_name == ENVIRONMENT_URL).then(|| {
+            let spelt = |(name, value): (&String, &String)| (name.clone(), url_text(value));
+            values.iter().map(spelt).collect()
+        });
+        let values = of_a_url.as_ref().unwrap_or(&values);
+        *output = rg_process::ci_steps::fill_placeholders(&template, values, |bytes| {
             filled.set(filled.get().saturating_add(bytes));
             variant.budget.has_room(filled.get())
         });
     }
+    if let Some(url) = context.env_outputs.get_mut(ENVIRONMENT_URL) {
+        *url = environment_url_for_the_runner(rows, variant, url);
+    }
     Ok(())
+}
+
+/// `text` as a part of an address the runner has yet to read: an expression in it is
+/// none. No address holds a `{` as it is.
+pub(crate) fn url_text(text: &str) -> String {
+    text.replace("${{", "$%7B%7B")
+}
+
+/// The job's `environment.url` with the values the server knows written in. What the
+/// steps and the needed jobs left stays an expression, and so does a variable, which a
+/// step may have written to `$GITHUB_ENV`.
+fn environment_url_for_the_runner(
+    rows: &JobRowContext<'_>,
+    variant: &MatrixVariant,
+    url: &str,
+) -> String {
+    let value_of = expression_values(rows, variant);
+    let mut out = String::with_capacity(url.len());
+    let mut rest = url;
+    while let Some(open) = rest.find("${{") {
+        let after = &rest[open + 3..];
+        let Some(close) = end_of_expression(after) else {
+            break;
+        };
+        let key = after[..close].trim();
+        out.push_str(&rest[..open]);
+        rest = &after[close + 2..];
+        if key.starts_with("env.") || rg_process::ci_steps::RuntimeKey::parse(key).is_some() {
+            out.push_str(&format!("${{{{ {key} }}}}"));
+            continue;
+        }
+        let value = variant.budget.fits(url_text(&value_of(key)));
+        out.push_str(&value.unwrap_or_default());
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether an input or a value of the matrix may be read from a variable `name`.
@@ -1886,6 +1932,8 @@ struct JobRowContext<'a> {
     /// `github.head_ref` / `github.base_ref` ([`rg_core::ci::pull_request_refs`]).
     head_ref: &'a str,
     base_ref: &'a str,
+    /// The row the jobs written are made of, if they take the place of one.
+    in_place_of: Option<i64>,
 }
 
 /// The job of a matrix nobody could make. It does not start, and what it would
@@ -2034,12 +2082,33 @@ async fn create_variant_jobs(
             Some(strategy) => Some((paid(job_name.to_owned())?, *strategy)),
             None => None,
         };
+        // Known now, unless it reads what a needed job leaves.
+        let mut is_a_deployment = true;
+        let mut deployment = job_config
+            .action_templates
+            .as_ref()
+            .and_then(|templates| templates.deployment.clone());
+        let strategy_values = strategy_values(job_config, variant_index, number_of_variants);
+        if let Some(written) = deployment.take_if(|written| !gitea_actions::reads_needs(written)) {
+            let mut context =
+                job_condition_context(rows, &Default::default(), &variant.in_conditions());
+            context.extend(strategy_values.clone());
+            match gitea_actions::choice_of_job(DEPLOYMENT, &written, &context) {
+                Ok(is_one) => is_a_deployment = is_one,
+                Err(reason) => {
+                    field_refused.get_or_insert_with(|| not_started(&reason));
+                }
+            }
+        }
         // A job of steps carries them beside its flat `script`, and one
         // `pending` row per step, so the job page lists the steps
         // before a runner takes it.
         let context = match &job_config.job_context {
             Some(context) => {
                 let mut context = data.context(context);
+                if !is_a_deployment {
+                    context.drop_environment_url();
+                }
                 fill_outputs(&mut context, rows, job_config, &variant)?;
                 read_unset_as_empty(&mut context, &variant);
                 let refused =
@@ -2202,24 +2271,16 @@ async fn create_variant_jobs(
             let reads_context =
                 condition.is_some() || calls.iter().any(|call| call.condition.is_some());
             let mut context = std::collections::BTreeMap::new();
-            if reads_context || concurrency.is_some() {
+            let decided_on_its_turn = concurrency.is_some() || deployment.is_some();
+            if reads_context || decided_on_its_turn {
                 context.extend(condition_context);
             }
             if !reads_context {
-                // No group reads one.
+                // Nothing else reads one.
                 context.retain(|name, _| !name.starts_with("env."));
             }
-            if concurrency.is_some() {
-                let strategy = job_config.matrix_strategy.unwrap_or_default();
-                let at_once = strategy.max_parallel.map(|most| most as usize);
-                let values = [
-                    strategy.fail_fast.to_string(),
-                    variant_index.to_string(),
-                    number_of_variants.to_string(),
-                    at_once.unwrap_or(number_of_variants).to_string(),
-                ];
-                let names = gitea_actions::STRATEGY_KEYS.map(str::to_owned);
-                context.extend(names.into_iter().zip(values));
+            if decided_on_its_turn {
+                context.extend(strategy_values);
             }
             let held = HeldJob {
                 condition,
@@ -2230,6 +2291,7 @@ async fn create_variant_jobs(
                 environment: environment.map(|(name, _)| name.into()),
                 refused,
                 concurrency,
+                deployment,
             };
             Start::Held(paid(
                 serde_json::to_string(&held).context("serialize a held job")?,
@@ -2275,6 +2337,7 @@ async fn create_variant_jobs(
             context,
             steps: steps_of_the_row,
             start,
+            in_place_of: rows.in_place_of,
         }
         .write(tx)
         .await?;
@@ -2757,6 +2820,7 @@ async fn create_deferred_matrix_job(
         context: None,
         steps: None,
         start: Start::Matrix(paid(stored)?),
+        in_place_of: None,
     }
     .write(tx)
     .await
@@ -2921,6 +2985,7 @@ pub async fn expand_deferred_matrix(
         schedule_cron: pipeline.schedule_cron.as_deref(),
         head_ref,
         base_ref,
+        in_place_of: Some(placeholder.id),
     };
     let expanded = rg_db::ops::pipeline_matrix_ops::expand_deferred_job(db, placeholder, |tx| {
         let (rows, job_name, job_config) = (&rows, &job_name, &job_config);
@@ -3117,6 +3182,9 @@ struct HeldJob {
     /// The group the job joins once nothing skips it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     concurrency: Option<config::JobGroup>,
+    /// Its `environment.deployment`, when that reads what a needed job left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deployment: Option<String>,
 }
 
 /// One of the conditions a held job waits for: its own, or that of a call it
@@ -3274,14 +3342,38 @@ async fn add_needed_jobs(
     Ok(Ok(()))
 }
 
-/// The name of the group a held job joins, and whether it cancels who is at work in
-/// it. The inner `Err` is why it can join none: the job fails for it.
-async fn group_to_join(
+const DEPLOYMENT: &str = "environment.deployment";
+
+/// What the log of a job says that fails for a field of it, instead of starting.
+fn not_started(reason: &str) -> String {
+    format!("The job could not be started: {reason}\n")
+}
+
+/// `strategy.*` of one variant of a job.
+fn strategy_values(
+    job_config: &config::JobConfig,
+    variant_index: usize,
+    number_of_variants: usize,
+) -> Vec<(String, String)> {
+    let strategy = job_config.matrix_strategy.unwrap_or_default();
+    let at_once = strategy.max_parallel.map(|most| most as usize);
+    let values = [
+        strategy.fail_fast.to_string(),
+        variant_index.to_string(),
+        number_of_variants.to_string(),
+        at_once.unwrap_or(number_of_variants).to_string(),
+    ];
+    let names = gitea_actions::STRATEGY_KEYS.map(str::to_owned);
+    names.into_iter().zip(values).collect()
+}
+
+/// What a held job reads once its turn comes, what the jobs it needs left included.
+/// The inner `Err` is why that cannot be read.
+async fn context_of_a_turn(
     db: &sea_orm::DatabaseConnection,
     pipeline_id: i64,
     held: &HeldJob,
-    concurrency: &config::JobGroup,
-) -> Result<std::result::Result<(String, bool), String>> {
+) -> Result<std::result::Result<std::collections::HashMap<String, String>, String>> {
     let mut context = held.context.clone().into_iter().collect();
     let read = add_needed_jobs(
         db,
@@ -3290,9 +3382,21 @@ async fn group_to_join(
         &held.needed_calls,
         &mut context,
     );
-    if let Err(reason) = read.await? {
-        return Ok(Err(format!("concurrency: {reason}")));
-    }
+    Ok(read.await?.map(|()| context))
+}
+
+/// The name of the group a held job joins, and whether it cancels who is at work in
+/// it. The inner `Err` is why it can join none: the job fails for it.
+async fn group_to_join(
+    db: &sea_orm::DatabaseConnection,
+    pipeline_id: i64,
+    held: &HeldJob,
+    concurrency: &config::JobGroup,
+) -> Result<std::result::Result<(String, bool), String>> {
+    let mut context = match context_of_a_turn(db, pipeline_id, held).await? {
+        Ok(context) => context,
+        Err(reason) => return Ok(Err(format!("concurrency: {reason}"))),
+    };
     context.insert("github.workflow".into(), concurrency.workflow.clone());
     Ok(named_group(concurrency, &context))
 }
@@ -3309,19 +3413,8 @@ fn named_group(
     }
     check_stored_name("concurrency.group", &group).map_err(|error| format!("{error:#}"))?;
     let written = &concurrency.cancel_in_progress;
-    let cancels = gitea_actions::expand_for_job(written, context)
-        .map_err(|reason| format!("concurrency.cancel-in-progress {reason}"))?;
-    match gitea_actions::boolean(&cancels) {
-        Some(cancels) => Ok((group, cancels)),
-        None if cancels.trim().is_empty() => Err(format!(
-            "concurrency.cancel-in-progress `{written}` is empty in this run, and must be true or \
-             false"
-        )),
-        None => Err(format!(
-            "concurrency.cancel-in-progress must be true or false, and `{written}` gives `{}`",
-            cancels.trim()
-        )),
-    }
+    let cancels = gitea_actions::choice_of_job("concurrency.cancel-in-progress", written, context)?;
+    Ok((group, cancels))
 }
 
 /// Answer one condition of a held job, now that the jobs it asks about have
@@ -3448,11 +3541,21 @@ pub async fn decide_deferred_condition(
     if let Some(reason) = held.refused.clone() {
         return settle("failed", reason).await;
     }
-    let not_started = |reason: String| format!("The job could not be started: {reason}\n");
+    let is_a_deployment = match &held.deployment {
+        Some(written) => match context_of_a_turn(db, pipeline.id, &held).await? {
+            Ok(context) => gitea_actions::choice_of_job(DEPLOYMENT, written, &context),
+            Err(reason) => Err(format!("{DEPLOYMENT}: {reason}")),
+        },
+        None => Ok(true),
+    };
+    let is_a_deployment = match is_a_deployment {
+        Ok(is_one) => is_one,
+        Err(reason) => return settle("failed", not_started(&reason)).await,
+    };
     let group = match &held.concurrency {
         Some(concurrency) => match group_to_join(db, pipeline.id, &held, concurrency).await? {
             Ok(group) => Some(group),
-            Err(reason) => return settle("failed", not_started(reason)).await,
+            Err(reason) => return settle("failed", not_started(&reason)).await,
         },
         None => None,
     };
@@ -3488,6 +3591,9 @@ pub async fn decide_deferred_condition(
                         rg_db::ops::ci_environment_ops::attach_job(&tx, job.id, Some(&found), name)
                             .await?;
                     }
+                    if !is_a_deployment {
+                        without_environment_url(&tx, job).await?;
+                    }
                     Ok(())
                 }
                 .await;
@@ -3510,16 +3616,33 @@ pub async fn decide_deferred_condition(
             )
             .await
         }
-        Ok(Release::Never(reason)) => settle("failed", not_started(format!("{reason}."))).await,
+        Ok(Release::Never(reason)) => settle("failed", not_started(&format!("{reason}."))).await,
         Err(error)
             if error
                 .downcast_ref::<rg_core::error::InvalidRequest>()
                 .is_some() =>
         {
-            settle("failed", not_started(format!("{error:#}"))).await
+            settle("failed", not_started(&format!("{error:#}"))).await
         }
         Err(error) => Err(error),
     }
+}
+
+/// Take the `environment.url` off a job that turned out to be no deployment.
+async fn without_environment_url(
+    tx: &sea_orm::DatabaseTransaction,
+    job: &rg_db::entities::pipeline_job::Model,
+) -> Result<()> {
+    let Some(stored) = &job.job_context else {
+        return Ok(());
+    };
+    let mut context: rg_process::ci_steps::JobContext =
+        serde_json::from_str(stored).context("a held job's context is unreadable")?;
+    if context.drop_environment_url() {
+        let context = serde_json::to_string(&context).context("serialize job context")?;
+        rg_db::ops::pipeline_step_ops::set_job_context(tx, job.id, &context).await?;
+    }
+    Ok(())
 }
 
 /// Resolve the environment a job names, refusing a name this repository has no
@@ -3929,12 +4052,7 @@ fn validate_runner_routing(
     if external_runners || config.actions_workflow {
         return Ok(());
     }
-    // Sorted, because `jobs` is a `HashMap`: a file with two tagged jobs would
-    // otherwise name a different one on each run, and a refusal the author
-    // cannot reproduce is one they cannot act on.
-    let mut named: Vec<_> = config.jobs.iter().collect();
-    named.sort_by_key(|(name, _)| name.as_str());
-    for (name, job) in named {
+    for (name, job) in &config.jobs {
         let Some(tags) = job.tags.as_deref().filter(|tags| !tags.is_empty()) else {
             continue;
         };
@@ -5759,11 +5877,11 @@ pub fn scheduled_workflows(
             );
             continue;
         }
-        let crons = workflow.schedules();
-        if !crons.is_empty() {
+        let entries = workflow.schedules();
+        if !entries.is_empty() {
             schedules.push(rg_core::ci::WorkflowSchedule {
                 workflow: name.clone(),
-                crons,
+                entries,
             });
         }
     }
@@ -6073,8 +6191,7 @@ fn try_read_gitea_workflows(
         None
     };
 
-    let mut all_jobs: std::collections::HashMap<String, config::JobConfig> =
-        std::collections::HashMap::new();
+    let mut all_jobs: indexmap::IndexMap<String, config::JobConfig> = indexmap::IndexMap::new();
     let mut all_stages: Vec<String> = Vec::new();
     // `(workflow file, resolved concurrency)` for every triggered workflow that
     // declared a `concurrency:` block. See `merge_concurrency` for why the list
@@ -6236,7 +6353,7 @@ fn try_read_gitea_workflows(
         // Prefix job names with workflow filename to avoid collisions
         let wf_prefix = workflow_prefix(&name);
         let after_other_workflows = !all_jobs.is_empty();
-        let mut renamed_jobs = std::collections::HashMap::new();
+        let mut renamed_jobs = indexmap::IndexMap::new();
         for (job_name, mut job) in wf_config.jobs {
             let new_name = format!("{}/{}", wf_prefix, job_name);
             job.after_other_workflows = after_other_workflows;
@@ -7042,7 +7159,7 @@ mod notification_wiring_tests {
 mod matrix_tests {
     use super::*;
     use sea_orm::{NotSet, Set};
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::HashMap;
 
     #[allow(dead_code)]
     pub(super) mod rust_source {
@@ -7052,7 +7169,7 @@ mod matrix_tests {
         ));
     }
 
-    fn config(matrix: BTreeMap<String, Vec<String>>) -> config::JobConfig {
+    fn config(matrix: indexmap::IndexMap<String, Vec<String>>) -> config::JobConfig {
         config::JobConfig {
             stage: Some("test".into()),
             script: vec!["echo ok".into()],
@@ -7085,7 +7202,7 @@ mod matrix_tests {
     /// asked for — not read as a job that has no cache.
     #[test]
     fn a_condition_of_a_built_in_action_that_cannot_be_read_is_an_error() {
-        let mut job = config(BTreeMap::new());
+        let mut job = config(indexmap::IndexMap::new());
         job.action_templates = Some(config::ActionJobTemplates {
             variant_actions: vec![config::VariantAction {
                 condition: "github.nobody == 'x'".into(),
@@ -7110,6 +7227,7 @@ mod matrix_tests {
             schedule_cron: None,
             head_ref: "",
             base_ref: "",
+            in_place_of: None,
         };
         let error = with_actions_of_variant(&rows, &job, &variants[0])
             .expect_err("the condition names a context nobody has");
@@ -7168,7 +7286,7 @@ mod matrix_tests {
     fn expands_cartesian_matrix_with_deterministic_names_and_variables() {
         let variants = expand_matrix(
             "test",
-            &config(BTreeMap::from([
+            &config(indexmap::IndexMap::from([
                 ("os".into(), vec!["linux".into(), "macos".into()]),
                 ("rust".into(), vec!["stable".into(), "beta".into()]),
             ])),
@@ -7185,7 +7303,7 @@ mod matrix_tests {
     fn rejects_excessive_matrix() {
         let error = expand_matrix(
             "huge",
-            &config(BTreeMap::from([
+            &config(indexmap::IndexMap::from([
                 ("a".into(), (0..17).map(|v| v.to_string()).collect()),
                 ("b".into(), (0..17).map(|v| v.to_string()).collect()),
             ])),
@@ -9667,6 +9785,7 @@ mod matrix_tests {
                     schedule_cron: schedule,
                     head_ref: head,
                     base_ref: base,
+                    in_place_of: None,
                 },
                 &std::collections::BTreeMap::new(),
                 &std::collections::BTreeMap::new(),
@@ -10359,7 +10478,13 @@ mod matrix_tests {
 
         assert_eq!(schedules.len(), 1, "{schedules:?}");
         assert_eq!(schedules[0].workflow, "nightly.yml");
-        assert_eq!(schedules[0].crons, vec!["0 3 * * *".to_string()]);
+        assert_eq!(
+            schedules[0].entries,
+            [rg_core::ci::ScheduleEntry {
+                cron: "0 3 * * *".into(),
+                timezone: None,
+            }]
+        );
     }
 
     /// The mode check must not swallow the case it sits in front of: an entry
@@ -11210,7 +11335,10 @@ mod matrix_tests {
     fn a_matrix_variant_name_too_long_for_its_column_is_refused() {
         let error = expand_matrix(
             "build",
-            &config(BTreeMap::from([("target".into(), vec!["t".repeat(250)])])),
+            &config(indexmap::IndexMap::from([(
+                "target".into(),
+                vec!["t".repeat(250)],
+            )])),
             &Budget::default(),
         )
         .expect_err("`build [target=t…]` is past 255 characters");
@@ -11223,7 +11351,10 @@ mod matrix_tests {
         let fits = 255 - "build [target=]".len();
         let variants = expand_matrix(
             "build",
-            &config(BTreeMap::from([("target".into(), vec!["t".repeat(fits)])])),
+            &config(indexmap::IndexMap::from([(
+                "target".into(),
+                vec!["t".repeat(fits)],
+            )])),
             &Budget::default(),
         )
         .expect("a variant name of exactly 255 characters fits");
@@ -11878,12 +12009,12 @@ mod matrix_tests {
     #[test]
     fn a_stage_no_file_declares_is_either_synthesized_or_refused_by_name() {
         let stageless = |stage: Option<&str>, stages: Option<Vec<String>>| {
-            let mut job = config(BTreeMap::new());
+            let mut job = config(indexmap::IndexMap::new());
             job.stage = stage.map(str::to_owned);
             CiConfig {
                 stages,
                 concurrency: None,
-                jobs: HashMap::from([("deploy".into(), job)]),
+                jobs: indexmap::IndexMap::from([("deploy".into(), job)]),
                 actions_workflow: false,
                 run_name: None,
             }
@@ -11952,7 +12083,7 @@ mod matrix_tests {
         let jobless = CiConfig {
             stages: Some(vec!["build".into()]),
             concurrency: None,
-            jobs: HashMap::new(),
+            jobs: indexmap::IndexMap::new(),
             actions_workflow: false,
             run_name: None,
         };
@@ -11964,12 +12095,12 @@ mod matrix_tests {
 
     #[test]
     fn manual_jobs_are_supported_and_invalid_execution_policies_fail_closed() {
-        let mut job = config(BTreeMap::new());
+        let mut job = config(indexmap::IndexMap::new());
         job.when = Some("manual".into());
         let config = CiConfig {
             stages: Some(vec!["test".into()]),
             concurrency: None,
-            jobs: HashMap::from([("deploy".into(), job.clone())]),
+            jobs: indexmap::IndexMap::from([("deploy".into(), job.clone())]),
             actions_workflow: false,
             run_name: None,
         };
@@ -11978,7 +12109,7 @@ mod matrix_tests {
         let invalid_when = CiConfig {
             stages: Some(vec!["test".into()]),
             concurrency: None,
-            jobs: HashMap::from([("deploy".into(), job.clone())]),
+            jobs: indexmap::IndexMap::from([("deploy".into(), job.clone())]),
             actions_workflow: false,
             run_name: None,
         };
@@ -11988,7 +12119,7 @@ mod matrix_tests {
         let config = CiConfig {
             stages: Some(vec!["test".into()]),
             concurrency: None,
-            jobs: HashMap::from([("deploy".into(), job)]),
+            jobs: indexmap::IndexMap::from([("deploy".into(), job)]),
             actions_workflow: false,
             run_name: None,
         };
@@ -12003,12 +12134,12 @@ mod matrix_tests {
     #[test]
     fn a_hand_written_tag_is_refused_when_this_instance_has_no_runner_to_honour_it() {
         let tagged = |tags: Option<Vec<String>>, actions_workflow: bool| {
-            let mut job = config(BTreeMap::new());
+            let mut job = config(indexmap::IndexMap::new());
             job.tags = tags;
             CiConfig {
                 stages: Some(vec!["test".into()]),
                 concurrency: None,
-                jobs: HashMap::from([("deploy".into(), job)]),
+                jobs: indexmap::IndexMap::from([("deploy".into(), job)]),
                 actions_workflow,
                 run_name: None,
             }
@@ -12063,12 +12194,12 @@ mod matrix_tests {
     /// Actions engine on a default instance.
     #[test]
     fn a_workflows_runs_on_is_not_read_as_a_routing_instruction() {
-        let mut job = config(BTreeMap::new());
+        let mut job = config(indexmap::IndexMap::new());
         job.tags = Some(vec!["ubuntu-latest".into()]);
         let translated = CiConfig {
             stages: Some(vec!["test".into()]),
             concurrency: None,
-            jobs: HashMap::from([("deploy".into(), job)]),
+            jobs: indexmap::IndexMap::from([("deploy".into(), job)]),
             actions_workflow: true,
             run_name: None,
         };
@@ -12080,12 +12211,12 @@ mod matrix_tests {
         // the workflow's other jobs down with it, for a key its author rarely
         // chose. That job is refused by the runner instead — see
         // `runner::tests::a_job_labelled_for_another_machine_is_refused_by_the_runner`.
-        let mut elsewhere = config(BTreeMap::new());
+        let mut elsewhere = config(indexmap::IndexMap::new());
         elsewhere.tags = Some(vec!["my-gpu-box".into()]);
         let translated = CiConfig {
             stages: Some(vec!["test".into()]),
             concurrency: None,
-            jobs: HashMap::from([("deploy".into(), elsewhere)]),
+            jobs: indexmap::IndexMap::from([("deploy".into(), elsewhere)]),
             actions_workflow: true,
             run_name: None,
         };
@@ -12095,12 +12226,12 @@ mod matrix_tests {
     }
 
     fn config_with_timeout(timeout: Option<i64>) -> CiConfig {
-        let mut job = config(BTreeMap::new());
+        let mut job = config(indexmap::IndexMap::new());
         job.timeout_seconds = timeout;
         CiConfig {
             stages: Some(vec!["test".into()]),
             concurrency: None,
-            jobs: HashMap::from([("deploy".into(), job)]),
+            jobs: indexmap::IndexMap::from([("deploy".into(), job)]),
             actions_workflow: false,
             run_name: None,
         }
@@ -12175,7 +12306,7 @@ mod matrix_tests {
             ("environment", "    environment: null\n"),
             (
                 "environment.url",
-                "    environment:\n      name: production\n      url: https://example.invalid\n",
+                "    environment:\n      name: production\n      url: 42\n",
             ),
         ] {
             let workflow = format!(
@@ -15567,6 +15698,59 @@ jobs:
         assert_eq!(jobs, [vec!["backup/dump"], vec!["nightly/audit"]]);
     }
 
+    /// card_1896cfed00da: an entry with a `timezone:` runs by the clock there, and beside
+    /// another with the same `cron:` it keeps its own place in the ledger. An entry given
+    /// another zone starts over.
+    #[tokio::test]
+    async fn an_entry_runs_by_the_clock_of_its_time_zone() {
+        let workflow = |entries: &str| {
+            format!("on:\n  schedule:\n{entries}jobs:\n  audit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ${{{{ github.event.schedule }}}}\n")
+        };
+        let both = workflow(
+            "    - cron: '0 3 * * *'\n    - cron: '0 3 * * *'\n      timezone: Europe/Prague\n",
+        );
+        let path = ".gitea/workflows/nightly.yml";
+        let fixture = fixture(&[(path, both.as_bytes())]).await;
+        let mut cache = rg_core::ci::schedule::ScheduleCache::default();
+        let mut ran = Vec::new();
+        // Summer time in Prague ends on 2026-10-25.
+        for now in [
+            "2026-10-24T00:00:00Z",
+            "2026-10-24T00:59:00Z",
+            "2026-10-24T01:00:30Z",
+            "2026-10-24T03:00:30Z",
+            "2026-10-26T01:00:30Z",
+            "2026-10-26T02:00:30Z",
+            "2026-10-26T03:00:30Z",
+        ] {
+            for run in fixture.pass(&mut cache, default_config(), now).await {
+                assert_eq!(run.cron, "0 3 * * *");
+                assert!(run.pipeline_id.is_some(), "{now}");
+                ran.push(format!("{}", run.tick.format("%dT%H:%M")));
+            }
+        }
+        // The first pass on the 26th still finds the ticks of the 25th.
+        assert_eq!(
+            ran,
+            ["24T01:00", "24T03:00", "25T03:00", "25T02:00", "26T02:00", "26T03:00"]
+        );
+        assert!(fixture
+            .pipelines()
+            .await
+            .iter()
+            .all(
+                |pipeline| pipeline.schedule_cron.as_deref() == Some("0 3 * * *")
+                    && pipeline.status != "failed"
+            ));
+
+        let moved = workflow("    - cron: '0 3 * * *'\n      timezone: Asia/Tokyo\n");
+        fixture.commit(&[(path, moved.as_bytes())]);
+        let mut pass = async |now| fixture.pass(&mut cache, default_config(), now).await.len();
+        assert_eq!(pass("2026-10-26T18:00:00Z").await, 0, "a new entry waits");
+        assert_eq!(pass("2026-10-27T03:00:00Z").await, 0);
+        assert_eq!(pass("2026-10-27T18:00:00Z").await, 1);
+    }
+
     /// The default branch is the schedule. A push that removes an entry stops
     /// it at once, and putting it back starts over — it does not run straight
     /// away for a tick that passed while it was gone.
@@ -16852,6 +17036,32 @@ jobs:
     /// cancelling superseded PR runs, plus a job that runs only for a pull
     /// request into `main` and a step that runs only for one from `feature`.
     const PULL_REQUEST_REFS: &str = "on: [push, pull_request]\nconcurrency:\n  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}\n  cancel-in-progress: true\njobs:\n  print:\n    steps:\n      - run: echo \"head=[${{ github.head_ref }}] base=[${{ github.base_ref }}]\"\n  into-main:\n    if: github.base_ref == 'main'\n    steps:\n      - run: echo into-main\n  from-feature:\n    steps:\n      - if: ${{ github.head_ref == 'feature' }}\n        run: echo from-feature\n";
+
+    /// card_1896cfed00da: the runner reads what is left of `environment.url` as
+    /// expressions, and a branch named like one is none.
+    #[tokio::test]
+    async fn a_branch_in_an_environment_url_is_no_expression() {
+        let workflow = "on: pull_request\njobs:\n  deploy:\n    environment:\n      name: site\n      url: https://example.org/${{ github.head_ref }}/${{ env.STAGE }}\n    steps:\n      - run: echo ok\n";
+        let event = TestEvent::pull_request("${{env.HOME}}", "main");
+        let (db, pipeline, _, _temp) = publish_pipeline_for(workflow, &[("site", false)], event)
+            .await
+            .unwrap();
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline)
+            .await
+            .unwrap();
+        let context: rg_process::ci_steps::JobContext =
+            serde_json::from_str(jobs[0].job_context.as_deref().unwrap()).unwrap();
+        let of_a_new_runner = &context.env_outputs[rg_process::ci_steps::ENVIRONMENT_URL];
+        assert_eq!(
+            of_a_new_runner,
+            "https://example.org/$%7B%7Benv.HOME}}/${{ env.STAGE }}"
+        );
+        let of_an_old_one = &context.outputs[rg_process::ci_steps::ENVIRONMENT_URL];
+        assert!(
+            of_an_old_one.starts_with("https://example.org/$%7B%7Benv.HOME}}/"),
+            "{of_an_old_one}"
+        );
+    }
 
     /// card_af3833480552's acceptance, through the embedded runner: a pull
     /// request is grouped by its source branch and a push by its ref; a job's
@@ -23217,6 +23427,18 @@ jobs:
             ("if: after another job", after_another, MANY),
             ("environment:", of_the_job("    environment: TEXT\n"), "invalid environment name"),
             (
+                "environment.url",
+                of_the_job("    environment:\n      name: ''\n      url: https://TEXT\n"),
+                MANY,
+            ),
+            (
+                "environment.deployment",
+                format!(
+                    "on: push\njobs:\n  first:\n{run}  a:\n    needs: first\n{matrix}    environment:\n      name: ''\n      deployment: ${{{{ needs.first.result != '{text}' }}}}\n{run}"
+                ),
+                MANY,
+            ),
+            (
                 "concurrency:",
                 of_the_job("    concurrency: ${{ 'TEXT' == matrix.n }}\n"),
                 MANY,
@@ -23294,6 +23516,227 @@ jobs:
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The names of the jobs of a pipeline as its page lists them, without the name
+    /// of the file.
+    async fn shown_jobs(db: &rg_db::DatabaseConnection, pipeline_id: i64) -> Vec<String> {
+        let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(db, pipeline_id)
+            .await
+            .unwrap();
+        let stages = stages.iter().map(|stage| stage.id).collect::<Vec<_>>();
+        let shown = rg_db::ops::pipeline_ops::list_job_summaries_by_stage_ids(db, &stages)
+            .await
+            .unwrap();
+        let read = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(db, pipeline_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            shown.iter().map(|job| job.id).collect::<Vec<_>>(),
+            read.iter().map(|job| job.id).collect::<Vec<_>>()
+        );
+        let names = shown.into_iter().map(|job| job.name);
+        names
+            .map(|name| name.strip_prefix("build/").unwrap_or(&name).to_owned())
+            .collect()
+    }
+
+    /// Who comes first into a concurrency group, which job a runner is handed and
+    /// where the page has it is the order of the file, not a chance: names out of
+    /// the alphabet, enough of them for no other order to pass.
+    #[tokio::test]
+    async fn jobs_stand_in_the_order_of_their_file() {
+        let job = |name: &str| format!("  {name}:\n    steps:\n      - run: echo ok\n");
+        let written = [
+            "on: push\njobs:\n",
+            &job("zulu"),
+            "  matrix:\n    strategy:\n      matrix:\n        os: [windows, linux]\n        \
+             include:\n          - { os: linux, more: 1 }\n          - os: mac\n        \
+             arch: [x64, arm]\n    steps:\n      - run: echo ok\n",
+            &job("mike"),
+            "  call:\n    uses: ./.gitea/workflows/called.yml\n",
+            &job("kilo"),
+            &job("alpha"),
+            &job("golf"),
+        ]
+        .concat();
+        let called = ["on: workflow_call\njobs:\n", &job("yankee"), &job("bravo")].concat();
+        let native = "zulu:\n  script: [echo ok]\nmatrix:\n  script: [echo ok]\n  matrix:\n    \
+                      os: [windows, linux]\n    arch: [x64, arm]\nmike:\n  script: [echo ok]\n\
+                      kilo:\n  script: [echo ok]\nalpha:\n  script: [echo ok]\ngolf:\n  \
+                      script: [echo ok]\n";
+
+        let (db, pipeline_id, repo_id, _temp) = publish_workflows_for(
+            &[("build.yml", &written), ("called.yml", &called)],
+            &[],
+            TestEvent::on("push", None),
+        )
+        .await
+        .unwrap();
+        let shown = shown_jobs(&db, pipeline_id).await;
+        assert_eq!(
+            shown,
+            [
+                "zulu",
+                "matrix [arch=x64, os=windows]",
+                "matrix [arch=arm, os=windows]",
+                "matrix [arch=x64, os=linux, more=1]",
+                "matrix [arch=arm, os=linux, more=1]",
+                "matrix [os=mac]",
+                "mike",
+                "call/yankee",
+                "call/bravo",
+                "kilo",
+                "alpha",
+                "golf",
+            ]
+        );
+        // A runner is handed them in that order.
+        let mut handed = Vec::new();
+        let mut after = 0;
+        while let Some(job) =
+            rg_db::ops::pipeline_ops::next_pending_job(&db, repo_id, &[], after, |_| true)
+                .await
+                .unwrap()
+        {
+            after = job.id;
+            handed.push(job.name.strip_prefix("build/").unwrap().to_owned());
+        }
+        assert_eq!(handed, shown);
+
+        let config: CiConfig = rg_core::yaml::from_str(native).unwrap();
+        let budget = Budget::default();
+        let made = config
+            .jobs
+            .iter()
+            .flat_map(|(name, job)| expand_matrix(name, job, &budget).unwrap())
+            .map(|variant| variant.name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            made,
+            [
+                "zulu",
+                "matrix [arch=x64, os=windows]",
+                "matrix [arch=arm, os=windows]",
+                "matrix [arch=x64, os=linux]",
+                "matrix [arch=arm, os=linux]",
+                "mike",
+                "kilo",
+                "alpha",
+                "golf",
+            ]
+        );
+    }
+
+    /// A matrix that waits for a job becomes its variants when the jobs behind it
+    /// in the file have long been written. They stand where it stood, on the page
+    /// and before a concurrency group, and in the order of what the job left.
+    #[tokio::test]
+    async fn the_variants_of_a_matrix_that_waited_stand_where_it_stood() {
+        let after_setup = |name: &str, matrix: &str| {
+            format!(
+                "  {name}:\n    needs: setup\n    concurrency: one\n{matrix}    steps:\n      \
+                 - run: echo ok\n"
+            )
+        };
+        let (db, pipeline_id, repo_id, _temp) = publish_pipeline(
+            &[
+                "on: push\njobs:\n  setup:\n    outputs:\n      m: ${{ steps.s.outputs.m }}\n    \
+                 steps:\n      - id: s\n        run: echo ok\n",
+                &after_setup("zulu", ""),
+                &after_setup(
+                    "test",
+                    "    strategy:\n      matrix: ${{ fromJSON(needs.setup.outputs.m) }}\n",
+                ),
+                &after_setup("alpha", ""),
+            ]
+            .concat(),
+        )
+        .await;
+        assert_eq!(
+            shown_jobs(&db, pipeline_id).await,
+            ["setup", "zulu", "test", "alpha"]
+        );
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap();
+        let setup = &jobs[0];
+        assert!(
+            rg_db::ops::pipeline_ops::start_job_if_active(&db, setup.id, None)
+                .await
+                .unwrap()
+        );
+        assert!(rg_db::ops::pipeline_step_ops::record_job_outputs(
+            &db,
+            setup.id,
+            r#"{"m":"{\"os\":[\"windows\",\"linux\"],\"arch\":[\"x64\",\"arm\"]}"}"#
+        )
+        .await
+        .unwrap());
+        rg_db::ops::pipeline_ops::finish_embedded_job(
+            &db,
+            pipeline_id,
+            setup.stage_id,
+            setup.id,
+            "success",
+            Some(0),
+            None,
+            Some(chrono::Utc::now().naive_utc()),
+        )
+        .await
+        .unwrap();
+        for placeholder in rg_db::ops::pipeline_matrix_ops::ready_deferred_jobs(&db, repo_id)
+            .await
+            .unwrap()
+        {
+            expand_deferred_matrix(&db, &placeholder).await.unwrap();
+        }
+
+        let expected = [
+            "setup",
+            "zulu",
+            "test [arch=x64, os=windows]",
+            "test [arch=arm, os=windows]",
+            "test [arch=x64, os=linux]",
+            "test [arch=arm, os=linux]",
+            "alpha",
+        ];
+        assert_eq!(shown_jobs(&db, pipeline_id).await, expected);
+        // Whoever is decided first is first in the group.
+        let stage = jobs[1].stage_id;
+        for held in [
+            rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(&db, repo_id).await,
+            rg_db::ops::pipeline_condition_ops::deferred_conditions_in_stage(&db, stage).await,
+        ] {
+            let held = held.unwrap().into_iter();
+            assert_eq!(
+                held.map(|job| job.name.strip_prefix("build/").unwrap().to_owned())
+                    .collect::<Vec<_>>(),
+                expected[1..]
+            );
+        }
+    }
+
+    /// What 0.5.1 left in the database for a matrix that waits: its mapping is
+    /// sorted, and says nothing of an order.
+    #[test]
+    fn a_matrix_held_before_the_order_counted_is_read() {
+        let held = r#"{"config":{"script":["true"],"matrix":null},"action_templates":null,
+            "steps":null,"job_context":null,"matrix":{"entries":{
+            "arch":{"value":["x64","arm"]},"on":{"from_run":{"written":"fromJSON(vars.ON)",
+            "reading":"","value":{"Ok":["b","a"]}}},
+            "os":{"from_needs":{"job":"setup","output":"os"}}}},"strategy":null}"#;
+        let held: DeferredMatrixJob = serde_json::from_str(held).unwrap();
+        let matrix = held.matrix.resolve(|_| Some(r#"["mac"]"#.into())).unwrap();
+        let made = matrix::combinations(&matrix, &Budget::default()).unwrap();
+        let made = made.iter().map(|variant| {
+            let values = variant.iter().map(|(_, value)| matrix::value_string(value));
+            values.collect::<Vec<_>>().join(" ")
+        });
+        assert_eq!(
+            made.collect::<Vec<_>>(),
+            ["x64 b mac", "x64 a mac", "arm b mac", "arm a mac"]
+        );
     }
 
     /// The external-runner path through the real engine: the placeholder of

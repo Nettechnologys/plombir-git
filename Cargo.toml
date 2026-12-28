@@ -105,6 +105,8 @@ windows-sys = { version = "0.61", features = [
 serde = { version = "1", features = ["derive"] }
 # 1.0.157 is a security floor (RUSTSEC-2026-0649, -0650, -0659).
 serde_json = "1.0.157"
+# Mappings of a CI file whose order is what a job runs and is shown in.
+indexmap = { version = "2", features = ["serde"] }
 # The one YAML parser for untrusted input; only `rg_core::yaml` calls it (see
 # clippy.toml). Pure Rust, with budgets and alias limits; it replaced
 # `serde_yaml`, which sat on C-translated, unmaintained libyaml.
