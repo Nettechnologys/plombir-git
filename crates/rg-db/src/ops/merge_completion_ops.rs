@@ -17,8 +17,8 @@
 use anyhow::{Context, Result};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait,
 };
 
 use super::pull_request_ops;
@@ -153,8 +153,11 @@ async fn attempt(
         }
     }
     let as_it_was = match &pr.closing_issues {
-        Some(closing) => pull_request::Column::ClosingIssues.eq(closing),
-        None => pull_request::Column::ClosingIssues.is_null(),
+        Some(closing) => {
+            let column = pull_request::Column::ClosingIssues;
+            crate::exact::eq(db.get_database_backend(), column, closing)
+        }
+        None => Condition::all().add(pull_request::Column::ClosingIssues.is_null()),
     };
     let written = pull_request::Entity::update_many()
         .set(changes.clone())
