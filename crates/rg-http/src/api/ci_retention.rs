@@ -867,7 +867,7 @@ async fn collect_in_turns(
 }
 
 async fn artifact_repo_id(state: &AppState, job_id: i64) -> anyhow::Result<Option<i64>> {
-    let Some(job) = rg_db::ops::pipeline_ops::get_job(&state.db, job_id).await? else {
+    let Some(job) = rg_db::ops::pipeline_ops::get_job_without_log(&state.db, job_id).await? else {
         return Ok(None);
     };
     let Some(stage) = rg_db::ops::pipeline_ops::get_stage_by_id(&state.db, job.stage_id).await?

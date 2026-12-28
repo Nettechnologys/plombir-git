@@ -1241,7 +1241,10 @@ impl PipelineRunner {
                  working in its workspace",
             ));
         }
-        for job in pipeline_ops::list_jobs_by_pipeline(&self.db_write, self.pipeline_id).await? {
+        for job in
+            pipeline_ops::list_jobs_by_pipeline_without_logs(&self.db_write, self.pipeline_id)
+                .await?
+        {
             if pipeline_ops::is_of_the_embedded_runner(&job) {
                 let handed_back = pipeline_ops::hand_back_active_job(&self.db_write, job.id)
                     .await
@@ -1265,7 +1268,8 @@ impl PipelineRunner {
     async fn say_what_the_pipeline_waits_for(&self, reason: &str) {
         let said = async {
             let jobs =
-                pipeline_ops::list_jobs_by_pipeline(&self.db_write, self.pipeline_id).await?;
+                pipeline_ops::list_jobs_by_pipeline_without_logs(&self.db_write, self.pipeline_id)
+                    .await?;
             let notice = format!("{JOB_NOTICE_PREFIX}This job is waiting: {reason}\n");
             if let Some(job) = jobs
                 .iter()
@@ -1676,7 +1680,7 @@ impl PipelineRunner {
         let mut outcome = Outcome::Success;
         let mut gate = None;
         let mut at_gate = Vec::new();
-        let jobs = pipeline_ops::list_jobs_by_stage(&self.db_write, stage.id).await?;
+        let jobs = pipeline_ops::list_jobs_by_stage_without_logs(&self.db_write, stage.id).await?;
         let mut jobs = std::collections::VecDeque::from_iter(jobs.iter().map(|job| job.id));
         // How many of the last ones in a row had to wait for their turn.
         let mut put_off = 0;
@@ -1685,7 +1689,7 @@ impl PipelineRunner {
         while let Some(id) = jobs.pop_front() {
             // Re-read: a variant that failed under `strategy.fail-fast` has
             // canceled the siblings after it since the list was taken.
-            let Some(job) = pipeline_ops::get_job(&self.db_write, id).await? else {
+            let Some(job) = pipeline_ops::get_job_without_log(&self.db_write, id).await? else {
                 continue;
             };
             let job = &job;
@@ -2759,7 +2763,7 @@ impl PipelineRunner {
         }
         if !left.is_empty() {
             let outputs = serde_json::to_string(&left).context("serialize the job's outputs")?;
-            let job = rg_db::ops::pipeline_ops::get_job(&self.db_write, job_id)
+            let job = rg_db::ops::pipeline_ops::get_job_without_log(&self.db_write, job_id)
                 .await?
                 .with_context(|| format!("job {job_id} is gone"))?;
             let left = outputs.len();
@@ -6143,6 +6147,61 @@ esac
         }
     }
 
+    /// card_1ef6c4e9e8cf: a pipeline that is taken up again has jobs that ended, each
+    /// with a log of megabytes. A log that cannot be read as text shows it was left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_logs_of_the_jobs_that_ended_are_not_read_to_run_the_rest() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runner, db, job) =
+            runner_with_one_job(temp.path(), "logs-left", "echo done", None, 60).await;
+        end_a_job_beside(&db, &job).await;
+
+        runner.run().await.unwrap();
+
+        let ran = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+        assert_eq!(ran.status, "success");
+        let pipeline = pipeline_ops::get_pipeline(&db, runner.pipeline_id).await;
+        assert_eq!(pipeline.unwrap().unwrap().status, "success");
+    }
+
+    /// A job in the stage of `job` that has ended, with a log that cannot be read as text.
+    #[cfg(unix)]
+    async fn end_a_job_beside(
+        db: &rg_db::DatabaseConnection,
+        job: &rg_db::entities::pipeline_job::Model,
+    ) {
+        use rg_db::sea_orm::ConnectionTrait as _;
+
+        let ended = pipeline_ops::create_job(
+            db,
+            job.stage_id,
+            "ended",
+            "true",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        pipeline_ops::update_job_result(db, ended.id, "success", Some(0), None, None, None)
+            .await
+            .unwrap();
+        db.execute_unprepared(&format!(
+            "UPDATE pipeline_jobs SET log = X'FF' WHERE id = {}",
+            ended.id
+        ))
+        .await
+        .unwrap();
+    }
+
     /// card_c81ec7f0461d: a job was put back in the queue before its containers
     /// were known to be gone, and a registered runner could take it beside them.
     /// It stays where it is, below what it had printed its log says once what it
@@ -6155,6 +6214,7 @@ esac
             let temp = tempfile::tempdir().unwrap();
             let (next, db, job, docker) =
                 container_that_outlived_its_server(temp.path(), "put-back", "first-host").await;
+            end_a_job_beside(&db, &job).await;
             pipeline_ops::append_job_log(&db, job.id, "said before\n")
                 .await
                 .unwrap();

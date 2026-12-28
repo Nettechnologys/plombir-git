@@ -1799,7 +1799,7 @@ pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
     }
     let mut stuck = Vec::new();
     for (job_id, word) in heard.silent_jobs(hearing::JOB_SILENCE) {
-        match rg_db::ops::pipeline_ops::get_job(&state.db, job_id).await {
+        match rg_db::ops::pipeline_ops::get_job_without_log(&state.db, job_id).await {
             // Something may have been said since.
             Ok(job) => stuck.extend(job.filter(|job| {
                 matches!(job.status.as_str(), "assigned" | "running")
@@ -2484,7 +2484,7 @@ async fn recover_one_pipeline(
     // own: the watchdog ends it, or puts it back, when the runner is silent. An
     // embedded runner cannot go past such a job, and is started after it.
     let held_by_a_registered_runner = !state.external_runners
-        && rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&state.db, pipeline.id)
+        && rg_db::ops::pipeline_ops::list_jobs_by_pipeline_without_logs(&state.db, pipeline.id)
             .await
             .context("list the jobs of an interrupted pipeline")?
             .iter()

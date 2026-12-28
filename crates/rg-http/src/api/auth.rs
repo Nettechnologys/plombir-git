@@ -756,7 +756,7 @@ pub(crate) async fn ci_job_binding(
 > {
     use crate::error::AppError;
 
-    let job = match rg_db::ops::pipeline_ops::get_job(&state.db, claims.job_id).await {
+    let job = match rg_db::ops::pipeline_ops::get_job_without_log(&state.db, claims.job_id).await {
         Ok(Some(job)) if matches!(job.status.as_str(), "assigned" | "running") => job,
         Ok(Some(_)) => return Err(AppError::forbidden("CI job is not running")),
         Ok(None) => return Err(AppError::unauthorized("CI job no longer exists")),

@@ -630,7 +630,10 @@ async fn a_runner_that_names_no_jobs_and_asks_for_work_has_let_go_of_its_job() {
     watchdog.listens_for(&db, 11).await;
     assert_eq!(beat().await.unwrap().status(), StatusCode::OK);
 
+    // The watchdog has no use for what the jobs logged.
+    crate::common::make_job_logs_unreadable(&db).await;
     rg_http::sweep_stuck_jobs(&state, &watchdog.hearing).await;
+    crate::common::empty_job_logs(&db).await;
     assert_eq!(lost.job(&db).await.status, "failed");
     assert_eq!(lost.pipeline_status(&db).await, "failed");
     let log = job_log(&db, lost.job_id).await;
@@ -1798,4 +1801,29 @@ async fn a_live_log_nobody_answers_does_not_fail_a_job_that_has_ended() {
     let log = job_log(&db, seeded.job_id).await;
     assert!(log.contains("began") && log.contains("ended"), "{log}");
     agent.stopped().await;
+}
+
+/// Every request of a runner asks for its job, and a job that runs again has the log of
+/// its earlier attempt.
+#[tokio::test]
+async fn a_runner_is_answered_without_the_log_of_its_job_being_read() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let job = seed(&base, &db, "unread", "echo deploy").await;
+    crate::common::make_job_logs_unreadable(&db).await;
+
+    let attempt = job.begin(&base).await;
+    let held = format!("{}/{attempt}", job.job_id);
+    job.heartbeat(&base, &held).await;
+    // One that counts no attempts names the job in the address alone.
+    let told = job
+        .call(
+            reqwest::Method::GET,
+            &base,
+            &format!("jobs/{}/status", job.job_id),
+            &held,
+        )
+        .await;
+    assert_eq!(told.status(), StatusCode::OK);
+    crate::common::empty_job_logs(&db).await;
+    assert_eq!(job.job(&db).await.status, "running");
 }

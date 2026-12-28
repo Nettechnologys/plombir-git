@@ -3957,7 +3957,7 @@ pub(crate) async fn assigned_job(
 ) -> Result<rg_db::entities::pipeline_job::Model, AppError> {
     let job = crate::metrics::time_db(
         "pipeline.get_job",
-        rg_db::ops::pipeline_ops::get_job(&state.db, job_id),
+        rg_db::ops::pipeline_ops::get_job_without_log(&state.db, job_id),
     )
     .await
     .map_err(|error| {
@@ -4677,7 +4677,7 @@ pub async fn authenticate_runner(
             if let Some(reported) = reported {
                 // The registration outlives a restart, so a late report of the
                 // process before it comes with the same id and token.
-                match rg_db::ops::pipeline_ops::get_job(&state.db, reported.id).await {
+                match rg_db::ops::pipeline_ops::get_job_without_log(&state.db, reported.id).await {
                     Ok(Some(job))
                         if job.runner_id == Some(runner_id) && reported.is(job.id, job.attempt) => {
                     }
@@ -4743,7 +4743,7 @@ pub async fn authenticate_runner(
                 // A runner that counts no attempts: what it sends of a job that is
                 // another's is not read either.
                 if let Some(job_id) = extract_job_id_from_path(request.uri().path()) {
-                    match rg_db::ops::pipeline_ops::get_job(&state.db, job_id).await {
+                    match rg_db::ops::pipeline_ops::get_job_without_log(&state.db, job_id).await {
                         Ok(Some(job)) if job.runner_id == Some(runner_id) => {}
                         Ok(_) => return AppError::not_found("job not found").into_response(),
                         Err(error) => return AppError::from(error).into_response(),

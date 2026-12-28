@@ -325,7 +325,7 @@ pub(crate) async fn cancel_fail_fast_siblings(
     else {
         return Ok(0);
     };
-    let siblings = pipeline_job::Entity::find()
+    let siblings = pipeline_ops::without_log(pipeline_job::Entity::find())
         .filter(pipeline_job::Column::StageId.eq(failed.stage_id))
         .filter(exact::eq(
             db.get_database_backend(),

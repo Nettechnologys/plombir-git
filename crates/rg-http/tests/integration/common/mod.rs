@@ -1044,6 +1044,27 @@ pub async fn create_issue(
     )
 }
 
+/// Give every job a log that cannot be read as text. Logs are megabytes: a request that
+/// has no use for one is not to read it, and one that does so now fails.
+pub async fn make_job_logs_unreadable(db: &rg_db::DatabaseConnection) {
+    set_job_logs(db, "X'FF'").await;
+}
+
+/// Undo [`make_job_logs_unreadable`], for a test that reads whole jobs itself.
+pub async fn empty_job_logs(db: &rg_db::DatabaseConnection) {
+    set_job_logs(db, "NULL").await;
+}
+
+async fn set_job_logs(db: &rg_db::DatabaseConnection, log: &str) {
+    use sea_orm::ConnectionTrait as _;
+
+    let written = db
+        .execute_unprepared(&format!("UPDATE pipeline_jobs SET log = {log}"))
+        .await
+        .expect("write the logs of the jobs");
+    assert!(written.rows_affected() > 0, "there is no job");
+}
+
 /// One artifact in `repo`, uploaded through the runner route so its bytes are on
 /// disk and the download route has something to serve. Returns its
 /// instance-wide id.

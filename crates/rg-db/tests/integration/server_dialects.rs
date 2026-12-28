@@ -34,6 +34,7 @@ use rg_db::sea_orm::{
 };
 
 mod job_turns;
+mod jobs_without_logs;
 
 struct Fixture {
     db: DatabaseConnection,
