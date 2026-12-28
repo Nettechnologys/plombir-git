@@ -133,7 +133,7 @@ async fn administrators_to_lock(db: &DatabaseConnection) -> Result<Vec<i64>> {
 /// be out of date: who has been demoted since does not count, and who has been
 /// promoted since is not counted, so that at worst a change is refused that the
 /// next request may make. `target` is always looked at: it may be the one that
-/// was promoted, and the last.
+/// was promoted, and the last. So is `by`, who asks.
 ///
 /// They are not locked by the condition itself. MySQL locks every row it reads
 /// on the way, and with no index to go by that is every account there is and the
@@ -154,6 +154,7 @@ async fn administrators_to_lock(db: &DatabaseConnection) -> Result<Vec<i64>> {
 async fn lock_administrators_and_touch(
     transaction: &DatabaseTransaction,
     known: &[i64],
+    by: Option<i64>,
     target: i64,
 ) -> Result<Vec<i64>> {
     if transaction.get_database_backend() == DbBackend::Sqlite {
@@ -176,9 +177,11 @@ async fn lock_administrators_and_touch(
             .await
             .context("db: read administrators");
     }
-    let locked =
-        crate::namespace_locks::lock_accounts(transaction, known.iter().copied().chain([target]))
-            .await?;
+    let locked = crate::namespace_locks::lock_accounts(
+        transaction,
+        known.iter().copied().chain(by).chain([target]),
+    )
+    .await?;
     let mut administrators: Vec<i64> = locked
         .into_values()
         .filter(is_open_administrator)
@@ -316,7 +319,7 @@ pub async fn begin_user_retirement_by_administrator(
 async fn claim_user_retirement(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
     let known = administrators_to_lock(db).await?;
     let txn = db.begin().await?;
-    let administrators = lock_administrators_and_touch(&txn, &known, id).await?;
+    let administrators = lock_administrators_and_touch(&txn, &known, by, id).await?;
     if by.is_some_and(|by| !administrators.contains(&by)) {
         return refused(txn, NotAdministrator::Instance.into()).await;
     }
@@ -781,7 +784,8 @@ async fn update_for(
         };
         let transaction = db.begin().await.context("db: begin admin user update")?;
         let administrators = if changes_authority {
-            let administrators = lock_administrators_and_touch(&transaction, &known, id).await?;
+            let administrators =
+                lock_administrators_and_touch(&transaction, &known, by, id).await?;
             if by.is_some_and(|by| !administrators.contains(&by)) {
                 return refused(transaction, NotAdministrator::Instance.into()).await;
             }

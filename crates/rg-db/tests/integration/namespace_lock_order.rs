@@ -1078,6 +1078,35 @@ async fn an_administrator_waits_for_an_older_account_without_their_own_on_a_serv
     );
 }
 
+/// Whoever asks is looked at once the accounts are held, also when they became an
+/// administrator after it was read who is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn an_administrator_since_a_moment_ago_may_take_a_right_on_a_server() {
+    let (db, _temp, suffix) = setup().await;
+    let target = account(&db, &format!("nly{suffix}")).await;
+    let by = account(&db, &format!("nlz{suffix}")).await;
+    let holder = db.begin().await.unwrap();
+    user::Entity::find_by_id(target)
+        .lock_exclusive()
+        .one(&holder)
+        .await
+        .unwrap();
+    let changing_db = db.clone();
+    let changing = tokio::spawn(async move {
+        user_ops::update_by_administrator(&changing_db, by, target, None, None, None, Some(false))
+            .await
+    });
+    tokio::time::sleep(SETTLED).await;
+    assert!(!changing.is_finished(), "baseline: the change waits");
+    set_administrator(&db, by, true).await;
+    holder.rollback().await.unwrap();
+    let changed = changing.await.unwrap();
+    set_administrator(&db, by, false).await;
+    let changed = changed.expect("an administrator changes an account");
+    assert!(changed.is_some_and(|account| !account.is_active));
+}
+
 async fn set_administrator(db: &DatabaseConnection, id: i64, is_admin: bool) {
     user::Entity::update_many()
         .col_expr(user::Column::IsAdmin, Expr::value(is_admin))
