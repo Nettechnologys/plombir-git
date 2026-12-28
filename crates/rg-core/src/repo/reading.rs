@@ -7,7 +7,9 @@
 //! have it, so a row that is still what it was says whose directory has been opened. The
 //! rest is read from what is open, whatever is called so by then.
 //!
-//! Not seen is a name that went and came back between the two.
+//! The directory may have been opened while the name was another repository's, which has
+//! given it back since. So the name is looked at once more, and has to lead to what is
+//! open.
 //!
 //! A rename moves the directory first and says so in the row last. Whoever comes in
 //! between finds nothing where the row says, and waits for the rename a little.
@@ -16,7 +18,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use rg_db::entities::repository;
 use sea_orm::DatabaseConnection;
 
@@ -27,15 +29,16 @@ use crate::platform::held_directory::HeldDirectory;
 /// can take any time.
 const PATIENCE: Duration = Duration::from_secs(2);
 
-/// How often a repository is looked for that has another name each time.
-const LOOKS: usize = 8;
+/// How often a repository is looked for that has another name each time, or a directory
+/// opened that is another one by the time the row was read.
+pub const LOOKS: usize = 8;
 
 fn unusable(directory: &Path, error: &io::Error) -> anyhow::Error {
     let hint = crate::platform::fs::REPO_ROOT_HINT;
     crate::platform::fs::path_error("repository directory", directory, error, hint)
 }
 
-fn is_moving() -> anyhow::Error {
+pub fn is_moving() -> anyhow::Error {
     crate::error::try_again("this repository is being renamed or moved right now; try again")
 }
 
@@ -51,6 +54,15 @@ async fn try_open(directory: &Path) -> io::Result<HeldDirectory> {
 pub async fn open_directory(directory: &Path) -> Result<HeldDirectory> {
     let held = try_open(directory).await;
     held.map_err(|error| unusable(directory, &error))
+}
+
+/// `held`, unless `directory` is another one by now. It was opened as that one then.
+async fn if_it_is_at(directory: &Path, held: HeldDirectory) -> Result<Option<HeldDirectory>> {
+    let directory = directory.to_path_buf();
+    let looked = tokio::task::spawn_blocking(move || held.is_at(&directory).then_some(held));
+    looked
+        .await
+        .context("could not look at a repository directory")
 }
 
 fn is_missing(held: &io::Result<HeldDirectory>) -> bool {
@@ -71,16 +83,17 @@ async fn settled(repo_root: &Path, repo_id: i64) -> Result<OperationLock> {
 }
 
 /// Wait until `directory` is there, or repository `repo_id` has come to rest without it.
-/// For whoever opens it by its name afterwards.
+/// For whoever opens it by its name afterwards. Whether it was there at once.
 pub async fn wait_until_it_is_there(
     repo_root: &Path,
     directory: &Path,
     repo_id: i64,
-) -> Result<()> {
-    if is_missing(&try_open(directory).await) {
+) -> Result<bool> {
+    let was_there = !is_missing(&try_open(directory).await);
+    if !was_there {
         settled(repo_root, repo_id).await?;
     }
-    Ok(())
+    Ok(was_there)
 }
 
 /// Open the `directory` of the repository a request was let in to, whose row was `found`
@@ -92,17 +105,25 @@ pub async fn hold_directory(
     directory: &Path,
     found: &repository::Model,
 ) -> Result<HeldDirectory> {
-    let mut held = try_open(directory).await;
-    let mut in_place = rg_db::ops::repo_ops::is_where_it_was(db, found).await?;
-    if in_place && is_missing(&held) {
-        let _settled = settled(repo_root, found.id).await?;
-        held = try_open(directory).await;
-        in_place = rg_db::ops::repo_ops::is_where_it_was(db, found).await?;
+    let mut at_rest = None;
+    for _ in 0..LOOKS {
+        let held = try_open(directory).await;
+        if !rg_db::ops::repo_ops::is_where_it_was(db, found).await? {
+            return Err(crate::error::not_found("repository"));
+        }
+        match held {
+            Ok(held) => {
+                if let Some(held) = if_it_is_at(directory, held).await? {
+                    return Ok(held);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && at_rest.is_none() => {
+                at_rest = Some(settled(repo_root, found.id).await?);
+            }
+            Err(error) => return Err(unusable(directory, &error)),
+        }
     }
-    if !in_place {
-        return Err(crate::error::not_found("repository"));
-    }
-    held.map_err(|error| unusable(directory, &error))
+    Err(is_moving())
 }
 
 /// Open the directory of repository `repo_id`, for whoever knows it by its id. A new
@@ -124,11 +145,18 @@ pub async fn hold_directory_of(
         let then = address().await?;
         if then != now {
             now = then;
-        } else if at_rest.is_none() && is_missing(&held) {
-            at_rest = Some(settled(repo_root, repo_id).await?);
-            now = address().await?;
-        } else {
-            return held.map_err(|error| unusable(&directory, &error));
+            continue;
+        }
+        match held {
+            Ok(held) => {
+                if let Some(held) = if_it_is_at(&directory, held).await? {
+                    return Ok(held);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && at_rest.is_none() => {
+                at_rest = Some(settled(repo_root, repo_id).await?);
+            }
+            Err(error) => return Err(unusable(&directory, &error)),
         }
     }
     Err(is_moving())
@@ -137,52 +165,8 @@ pub async fn hold_directory_of(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use sea_orm::{ActiveModelTrait as _, Set};
-
-    async fn call(db: &DatabaseConnection, repo: &repository::Model, name: &str) {
-        let mut renamed: repository::ActiveModel = repo.clone().into();
-        renamed.name = Set(name.to_string());
-        renamed.update(db).await.unwrap();
-    }
-
-    struct Repos {
-        db: DatabaseConnection,
-        root: tempfile::TempDir,
-        rows: Vec<repository::Model>,
-    }
-
-    impl Repos {
-        /// `app` and `other`, each with its name in its directory.
-        async fn new() -> Self {
-            let db = crate::test_support::migrated_memory_database().await;
-            let user =
-                rg_db::ops::user_ops::create_user(&db, "alice", "alice@example.com", "x", "");
-            let user = user.await.unwrap();
-            let root = tempfile::tempdir().unwrap();
-            let now = chrono::Utc::now();
-            let mut rows = Vec::new();
-            for name in ["app", "other"] {
-                let directory = root.path().join(format!("alice/{name}.git"));
-                std::fs::create_dir_all(&directory).unwrap();
-                std::fs::write(directory.join("whose"), name).unwrap();
-                let repo = repository::ActiveModel {
-                    owner_id: Set(user.id),
-                    name: Set(name.to_string()),
-                    is_private: Set(true),
-                    default_branch: Set("main".to_string()),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                    ..Default::default()
-                };
-                rows.push(rg_db::ops::repo_ops::create(&db, repo).await.unwrap());
-            }
-            Self { db, root, rows }
-        }
-
-        fn at(&self, name: &str) -> std::path::PathBuf {
-            self.root.path().join(format!("alice/{name}.git"))
-        }
-    }
+    use crate::test_support::TwoRepositories;
+    use sea_orm::TransactionTrait as _;
 
     fn whose(held: &HeldDirectory) -> io::Result<String> {
         std::fs::read_to_string(held.path().join("whose"))
@@ -190,16 +174,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_that_has_passed_to_another_repository_leads_nowhere() {
-        let repos = Repos::new().await;
+        let repos = TwoRepositories::new().await;
         let at = |name: &str| repos.at(name);
         let (db, root) = (&repos.db, repos.root.path());
-        let (app, other) = (&repos.rows[0], &repos.rows[1]);
+        let (app, other) = (&repos.app, &repos.other);
         let before = hold_directory(db, root, &at("app"), app).await.unwrap();
 
-        std::fs::rename(at("app"), at("gone")).unwrap();
-        call(db, app, "gone").await;
-        std::fs::rename(at("other"), at("app")).unwrap();
-        call(db, other, "app").await;
+        repos.swap().await;
 
         assert_eq!(whose(&before).unwrap(), "app");
         let refused = hold_directory(db, root, &at("app"), app).await.unwrap_err();
@@ -220,8 +201,8 @@ mod tests {
     /// The directory is at its new address, and the row still says the old one.
     #[tokio::test]
     async fn a_rename_under_way_is_waited_for() {
-        let repos = Repos::new().await;
-        let (db, root, app) = (&repos.db, repos.root.path(), &repos.rows[0]);
+        let repos = TwoRepositories::new().await;
+        let (db, root, app) = (&repos.db, repos.root.path(), &repos.app);
         let old = repos.at("app");
         let subject = Subject::Repository(app.id);
 
@@ -232,14 +213,14 @@ mod tests {
             hold_directory_of(db, root, app.id),
             wait_until_it_is_there(root, &old, app.id),
         );
-        for refused in [known.map(drop), by_id.map(drop), there] {
+        for refused in [known.map(drop), by_id.map(drop), there.map(drop)] {
             let refused = refused.unwrap_err();
             assert!(refused.is::<crate::error::TryAgain>(), "{refused:#}");
         }
 
         let ends = async {
             tokio::time::sleep(PATIENCE / 4).await;
-            call(db, app, "gone").await;
+            repos.call(app, "gone").await;
             drop(rename);
         };
         let (known, by_id, there, ()) = tokio::join!(
@@ -251,8 +232,46 @@ mod tests {
         let known = known.unwrap_err();
         assert!(known.is::<crate::error::NotFound>(), "{known:#}");
         assert_eq!(whose(&by_id.unwrap()).unwrap(), "app");
-        there.unwrap();
+        assert!(!there.unwrap());
         // Nobody who has read is in the way of the next one.
         operation_lock::take(root, subject).await.unwrap();
+    }
+    /// The directory is opened while the name is another repository's, which has given
+    /// it back by the time the row is read.
+    #[tokio::test]
+    async fn a_name_that_went_and_came_back_is_looked_at_again() {
+        let repos = TwoRepositories::new().await;
+        let at = |name: &str| repos.at(name);
+        // Whoever asks for the row waits for the only connection.
+        let ahead = repos.db.begin().await.unwrap();
+        std::fs::rename(at("app"), at("gone")).unwrap();
+        std::fs::rename(at("other"), at("app")).unwrap();
+        let (db, root, app) = (
+            repos.db.clone(),
+            repos.root.path().to_path_buf(),
+            repos.app.clone(),
+        );
+        let directory = at("app");
+        let held = tokio::spawn(async move { hold_directory(&db, &root, &directory, &app).await });
+
+        let name = std::fs::canonicalize(at("app")).unwrap();
+        let is_open = || {
+            let open = std::fs::read_dir("/proc/self/fd").unwrap();
+            open.flatten()
+                .any(|it| std::fs::read_link(it.path()).is_ok_and(|it| it == name))
+        };
+        for _ in 0..1000 {
+            if is_open() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(is_open(), "nobody opens the directory");
+        std::fs::rename(at("app"), at("other")).unwrap();
+        std::fs::rename(at("gone"), at("app")).unwrap();
+        ahead.rollback().await.unwrap();
+
+        let held = held.await.unwrap().unwrap();
+        assert_eq!(whose(&held).unwrap(), "app");
     }
 }

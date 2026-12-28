@@ -67,6 +67,114 @@ pub(crate) async fn migrated_memory_database() -> sea_orm::DatabaseConnection {
     db
 }
 
+/// The repositories `app` and `other` of `alice`, each with a directory that says whose
+/// it is, in a database with one connection.
+#[cfg(target_os = "linux")]
+pub(crate) struct TwoRepositories {
+    pub(crate) db: sea_orm::DatabaseConnection,
+    pub(crate) root: tempfile::TempDir,
+    pub(crate) app: rg_db::entities::repository::Model,
+    pub(crate) other: rg_db::entities::repository::Model,
+}
+
+#[cfg(target_os = "linux")]
+impl TwoRepositories {
+    pub(crate) async fn new() -> Self {
+        use sea_orm::Set;
+
+        let db = migrated_memory_database().await;
+        let user = rg_db::ops::user_ops::create_user(&db, "alice", "alice@example.com", "x", "");
+        let user = user.await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let mut rows = Vec::new();
+        for name in ["app", "other"] {
+            let directory = root.path().join(format!("alice/{name}.git"));
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("whose"), name).unwrap();
+            let repo = rg_db::entities::repository::ActiveModel {
+                owner_id: Set(user.id),
+                name: Set(name.to_string()),
+                is_private: Set(true),
+                default_branch: Set("main".to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+            rows.push(rg_db::ops::repo_ops::create(&db, repo).await.unwrap());
+        }
+        let (other, app) = (rows.pop().unwrap(), rows.pop().unwrap());
+        Self {
+            db,
+            root,
+            app,
+            other,
+        }
+    }
+
+    pub(crate) fn at(&self, name: &str) -> std::path::PathBuf {
+        self.root.path().join(format!("alice/{name}.git"))
+    }
+
+    pub(crate) async fn call(&self, repo: &rg_db::entities::repository::Model, name: &str) {
+        use sea_orm::ActiveModelTrait as _;
+
+        let mut renamed: rg_db::entities::repository::ActiveModel = repo.clone().into();
+        renamed.name = sea_orm::Set(name.to_string());
+        renamed.update(&self.db).await.unwrap();
+    }
+
+    /// `app` is called `gone`, and `other` has its name.
+    pub(crate) async fn swap(&self) {
+        std::fs::rename(self.at("app"), self.at("gone")).unwrap();
+        self.call(&self.app, "gone").await;
+        std::fs::rename(self.at("other"), self.at("app")).unwrap();
+        self.call(&self.other, "app").await;
+    }
+}
+
+/// The `HEAD` of a repository, which whoever opens it has to wait for.
+#[cfg(target_os = "linux")]
+pub(crate) struct AwaitedHead(Vec<u8>);
+
+#[cfg(target_os = "linux")]
+impl AwaitedHead {
+    pub(crate) fn of(bare: &std::path::Path) -> Self {
+        let head = std::fs::read(bare.join("HEAD")).unwrap();
+        std::fs::remove_file(bare.join("HEAD")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(bare.join("HEAD"))
+            .status();
+        assert!(made.expect("run mkfifo").success());
+        Self(head)
+    }
+
+    /// Wait until somebody has opened it at `bare`.
+    pub(crate) async fn opened(&self, bare: &std::path::Path) -> tokio::net::unix::pipe::Sender {
+        for _ in 0..1000 {
+            let pipe = tokio::net::unix::pipe::OpenOptions::new().open_sender(bare.join("HEAD"));
+            if let Ok(pipe) = pipe {
+                return pipe;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("nobody opens {}", bare.display());
+    }
+
+    /// Give it to the one who waits, and to whoever comes later. It is at `bare` now.
+    pub(crate) async fn give(
+        self,
+        mut pipe: tokio::net::unix::pipe::Sender,
+        bare: &std::path::Path,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+
+        std::fs::write(bare.join("head"), &self.0).unwrap();
+        std::fs::rename(bare.join("head"), bare.join("HEAD")).unwrap();
+        pipe.write_all(&self.0).await.unwrap();
+    }
+}
+
 /// Put a migrated SQLite database at `path`, where there is nothing yet.
 ///
 /// The migrations run once per process and the file they leave is copied from

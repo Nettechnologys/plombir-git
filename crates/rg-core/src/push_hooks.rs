@@ -4733,6 +4733,43 @@ mod tests {
         assert_eq!(started, [("refs/heads/feature", "pending")]);
     }
 
+    /// The search index gets the files of the repository that was pushed to, also when its
+    /// name leads elsewhere by the time they are read.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn what_was_pushed_is_indexed_when_the_repository_is_renamed_meanwhile() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let (work, bare) = (lag.worktree.path(), &lag.target.path);
+        git(&["checkout", "-q", "--orphan", "main"], Some(work));
+        let push = |file: &str| {
+            std::fs::write(work.join(file), format!("fn {file}() {{}}\n")).unwrap();
+            git(&["add", file], Some(work));
+            lag.push(file);
+            git(&["push", "-q", bare.to_str().unwrap(), "main"], Some(work));
+        };
+        push("first");
+        let indexer = crate::search::code_indexer::CodeIndexer::new(lag.db.clone());
+        let id = lag.target.repo_id;
+        assert_eq!(indexer.index_repository(id, bare, "main").await.unwrap(), 1);
+        push("second");
+
+        let server = lag.server();
+        let update = RefUpdate {
+            refname: "refs/heads/main".to_string(),
+            ..branch_move(&lag.recorded, &lag.tip)
+        };
+        let head = crate::test_support::AwaitedHead::of(bare);
+        refresh_code_index_for_push(&lag.params(&server), &lag.target, &update);
+        let pipe = head.opened(bare).await;
+        lag.is_renamed().await;
+        head.give(pipe, &bare.with_file_name("moved.git")).await;
+        server.delivery_tracker.close();
+        server.delivery_tracker.wait().await;
+
+        let indexed = indexer.indexed_file_count(id).await.unwrap();
+        assert_eq!(indexed, 2, "the index is that of the first push");
+    }
+
     /// Writes the pipeline down, has the repository renamed, and cannot start it.
     struct RenamedOnceRecorded<'a>(&'a Lag);
 

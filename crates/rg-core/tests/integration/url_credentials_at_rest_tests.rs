@@ -351,8 +351,9 @@ async fn an_import_source_url_is_stored_without_its_token() {
         user_id,
         "git".to_string(),
         format!("https://importer:{TOKEN}@source.invalid/o/repo.git"),
-        "alice".to_string(),
-        "imported".to_string(),
+        rg_core::import::service::ImportTarget::named(&db, "alice", "imported")
+            .await
+            .unwrap(),
         None,
         Default::default(),
         true,

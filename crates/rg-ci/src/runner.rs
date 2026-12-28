@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use sea_orm::DatabaseConnection;
 
 use rg_core::ci::workspaces;
+use rg_core::platform::held_directory::HeldDirectory;
 use rg_db::ops::{
     pipeline_concurrency_ops,
     pipeline_ops::{self, HandBack},
@@ -392,6 +393,9 @@ pub struct PipelineRunner {
     /// (card_a3fbb5635ad1).
     storage_root: std::path::PathBuf,
     repo_path: std::path::PathBuf,
+    /// What `repo_path` leads to while it is held open. Whatever may go on after this
+    /// runner is dropped takes a part of it along.
+    directory: Option<std::sync::Arc<HeldDirectory>>,
     pipeline_id: i64,
     repo_id: i64,
     /// Signs `CI_JOB_TOKEN`. Not the key the repository's CI secrets are
@@ -495,6 +499,7 @@ impl PipelineRunner {
             runner_id: uuid::Uuid::new_v4(),
             storage_root: storage_root.to_path_buf(),
             repo_path: repo_path.to_path_buf(),
+            directory: None,
             pipeline_id,
             repo_id: 0,
             jwt_secret: None,
@@ -546,6 +551,7 @@ impl PipelineRunner {
             runner_id: uuid::Uuid::new_v4(),
             storage_root: storage_root.to_path_buf(),
             repo_path: repo_path.to_path_buf(),
+            directory: None,
             pipeline_id,
             repo_id: 0,
             jwt_secret: None,
@@ -596,6 +602,13 @@ impl PipelineRunner {
     /// refused without its model key or a token.
     pub fn set_agents_enabled(&mut self, enabled: bool) {
         self.agents_enabled = enabled;
+    }
+
+    /// Work from the git directory that is open here, also when the repository is
+    /// renamed before the pipeline ends.
+    pub(crate) fn set_directory(&mut self, directory: std::sync::Arc<HeldDirectory>) {
+        self.repo_path = directory.path().to_path_buf();
+        self.directory = Some(directory);
     }
 
     /// Set the repository ID (for CI_JOB_TOKEN generation).
@@ -1155,6 +1168,7 @@ impl PipelineRunner {
             earlier,
             self.job_timeout_secs,
         );
+        runner.directory.clone_from(&self.directory);
         runner.repo_id = self.repo_id;
         runner.docker_program.clone_from(&self.docker_program);
         rg_process::work_lock::WorkLock::new(lock.file(), lock)
@@ -3271,10 +3285,11 @@ impl PipelineRunner {
         let pipeline = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
             .await?
             .context("pipeline not found while preparing workspace")?;
-        let repo_path = self.repo_path.clone();
+        let (repo_path, directory) = (self.repo_path.clone(), self.directory.clone());
         let workspace = self.workspace_path();
         let limits = self.storage_limits;
         run_blocking(move || -> Result<()> {
+            let _directory = directory;
             rg_process::job_directory::remove(&workspace).with_context(|| {
                 format!(
                     "failed to remove stale CI workspace `{}`",
@@ -3327,9 +3342,13 @@ impl PipelineRunner {
     }
 
     async fn cleanup_workspace(&self) -> Result<()> {
-        let repo_path = self.repo_path.clone();
+        let (repo_path, directory) = (self.repo_path.clone(), self.directory.clone());
         let workspace = self.workspace_path();
-        run_blocking(move || workspaces::remove(&repo_path, &workspace)).await?
+        run_blocking(move || {
+            let _directory = directory;
+            workspaces::remove(&repo_path, &workspace)
+        })
+        .await?
     }
 
     /// Where this repository's cache archives live.

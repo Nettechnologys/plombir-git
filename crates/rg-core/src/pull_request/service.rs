@@ -126,7 +126,7 @@ pub async fn create_pr(
     // A missing branch is a caller error, but an unreadable repository or ref store
     // is ours: `try_get_branch_sha` preserves that distinction instead of turning both
     // into a nullable `head_sha` on a newly-created PR.
-    let fork_path = if let Some(head_repo_id) = head_repo_id {
+    let fork = if let Some(head_repo_id) = head_repo_id {
         // For fork PRs, resolve from the fork repo's git data
         let head_repo = repo_entity::Entity::find_by_id(head_repo_id)
             .one(db)
@@ -141,22 +141,27 @@ pub async fn create_pr(
             ));
         }
         let head_namespace = repository_namespace(db, &head_repo).await?;
-        Some(repo_root.join(format!("{head_namespace}/{}.git", head_repo.name)))
+        let fork_path = repo_root.join(format!("{head_namespace}/{}.git", head_repo.name));
+        Some((head_repo, fork_path))
     } else {
         None
     };
-    let head_path = fork_path.clone().unwrap_or_else(|| target_path.clone());
+    let head_path = match &fork {
+        Some((_, fork_path)) => fork_path.clone(),
+        None => target_path.clone(),
+    };
     let branch_for_read = head_branch.clone();
     let base_for_read = base_branch.clone();
     let base_path = target_path.clone();
-    let (head_sha, base_sha) =
-        crate::blocking::run_blocking_git("read pull request branches", move || {
-            Ok((
-                crate::repo::service::try_get_branch_sha(&head_path, &branch_for_read)?,
-                crate::repo::service::try_get_branch_sha(&base_path, &base_for_read)?,
-            ))
-        })
-        .await?;
+    let read = crate::blocking::run_blocking_git("read pull request branches", move || {
+        Ok((
+            crate::repo::service::try_get_branch_sha(&head_path, &branch_for_read)?,
+            crate::repo::service::try_get_branch_sha(&base_path, &base_for_read)?,
+        ))
+    })
+    .await;
+    super::fork_source::still_in_place(db, fork.as_ref().map(|(fork, _)| fork)).await?;
+    let (head_sha, base_sha) = read?;
     let head_sha = head_sha.ok_or_else(|| {
         crate::error::invalid_request(format!("head branch '{head_branch}' not found"))
     })?;
@@ -173,10 +178,17 @@ pub async fn create_pr(
     // takes the head away. A fork may have moved since it was read; what was
     // brought over is the head.
     let held = crate::repo::objects::while_kept(repo_root, repo_id, async {
-        match &fork_path {
-            Some(fork_path) => {
-                super::held_commits::bring_from_fork(&target_path, fork_path, &head_branch, None)
-                    .await
+        match &fork {
+            Some((fork, fork_path)) => {
+                super::held_commits::bring_from_fork(
+                    db,
+                    &target_path,
+                    fork,
+                    fork_path,
+                    &head_branch,
+                    None,
+                )
+                .await
             }
             None => super::held_commits::PendingCommit::local(&target_path, head_sha).await,
         }

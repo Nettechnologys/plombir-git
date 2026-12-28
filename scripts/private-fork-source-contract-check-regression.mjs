@@ -15,6 +15,8 @@ const mutations = [
   [service, 'if frozen', 'if false'],
   [service, 'fork_source::still_in_place(db, fork.as_deref())', 'unchecked(db, fork.as_deref())'],
   [service, 'fork_source::still_in_place(db, fork).await?', 'unchecked(db, fork).await?'],
+  [service, 'fork_source::still_in_place(db, fork.as_ref()', 'unchecked(db, fork.as_ref()'],
+  [held, 'fork_source::still_in_place(&db, Some(&fork))', 'unchecked(&db, Some(&fork))'],
   [queue, 'fork_source::resolve(', 'fork_source::unchecked('],
   [policy, 'can_write_repo(', 'can_read_repo('],
   [policy, 'is_usable()', 'is_active'],

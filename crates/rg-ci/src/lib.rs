@@ -980,8 +980,13 @@ async fn instance_action_repository(
     if repository.deleted_at.is_some() {
         return Ok(None);
     }
+    let named = repo_root.join(format!("{namespace}/{}.git", repository.name));
+    let held = rg_core::repo::reading::hold_directory(db, repo_root, &named, &repository).await?;
     Ok(Some(actions::InstanceRepository {
-        path: repo_root.join(format!("{namespace}/{}.git", repository.name)),
+        directory: actions::ActionDirectory {
+            named,
+            held: Some(std::sync::Arc::new(held)),
+        },
         is_private: repository.is_private,
         id: repository.id,
     }))
@@ -3862,6 +3867,31 @@ enum RunnerWork {
     TakeBack,
 }
 
+/// How often a runner that starts asks for a repository that is being renamed. Each time
+/// waits a little by itself.
+const LOOKS_FOR_A_REPOSITORY: usize = 30;
+
+/// The git directory of `repo_id` for as long as its pipeline runs. The path the pipeline
+/// was triggered with can lead to another repository by now, or nowhere.
+async fn directory_to_run_from(
+    db: &sea_orm::DatabaseConnection,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+) -> Result<rg_core::platform::held_directory::HeldDirectory> {
+    let mut looks = 1;
+    loop {
+        let held = rg_core::repo::reading::hold_directory_of(db, repo_root, repo_id).await;
+        match held {
+            Err(error)
+                if error.is::<rg_core::error::TryAgain>() && looks < LOOKS_FOR_A_REPOSITORY =>
+            {
+                looks += 1;
+            }
+            answer => return answer,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_internal_runner(
     work: RunnerWork,
@@ -3904,7 +3934,21 @@ fn spawn_internal_runner(
     rg_core::task_tracker::ci_tracker().spawn(rg_core::ci::embedded_runners::holding(
         lease,
         async move {
-            let runner = build_internal_runner(
+            let directory =
+                match directory_to_run_from(&db_clone, &repo_root_owned, repo_id).await {
+                    Ok(directory) => Some(std::sync::Arc::new(directory)),
+                    Err(error) => {
+                        // The job says what is wrong with the path it gets.
+                        tracing::warn!(
+                            pipeline_id,
+                            repo_id,
+                            error = %format!("{error:#}"),
+                            "the repository of a pipeline was not found by its id"
+                        );
+                        None
+                    }
+                };
+            let mut runner = build_internal_runner(
                 db_clone,
                 &repo_root_owned,
                 &repo_path_owned,
@@ -3917,6 +3961,9 @@ fn spawn_internal_runner(
                 oidc_token_url,
                 &engine,
             );
+            if let Some(directory) = directory {
+                runner.set_directory(directory);
+            }
             let ended = match work {
                 RunnerWork::Everything => runner.run().await,
                 RunnerWork::TakeBack => runner.take_back().await,
@@ -8706,6 +8753,84 @@ mod matrix_tests {
             );
             assert_eq!(pipeline_status(&db, pipeline_id).await, gate);
         }
+    }
+
+    /// The repository of a pipeline is renamed before its runner starts, and once more
+    /// while a job runs. The job has the commit to work on, and afterwards nothing of its
+    /// workspace is left in the repository.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_embedded_runner_works_from_a_repository_that_is_renamed() {
+        use sea_orm::ActiveModelTrait as _;
+
+        let config = b"stages: [build]\ncompile:\n  stage: build\n  script:\n    - test -f .plombir-git-ci.yml\n    - touch ../started\n    - while [ ! -e ../go-on ]; do sleep 0.1; done\n";
+        let (temp, sha, db, user, repo) = concurrency_fixture(config, "renamed-runner.db").await;
+        let trigger = concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push");
+        let pipeline_id = trigger_pipeline(trigger, &CiNotifications::default()).await;
+        let pipeline_id = pipeline_id.expect("the pipeline is recorded");
+
+        let storage = tempfile::tempdir().unwrap();
+        let namespace = storage.path().join(&user.username);
+        std::fs::create_dir_all(&namespace).unwrap();
+        let at = |name: &str| namespace.join(format!("{name}.git"));
+        let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let (from, to) = (temp.path().to_string_lossy(), at("second"));
+        let cloned = gateway.run(
+            &["clone", "-q", "--bare", &from, &to.to_string_lossy()],
+            None,
+        );
+        assert!(cloned.unwrap().success());
+        let call = |name: &'static str| {
+            let mut renamed: rg_db::entities::repository::ActiveModel = repo.clone().into();
+            renamed.name = Set(name.into());
+            renamed.update(&db)
+        };
+        call("second").await.unwrap();
+
+        spawn_internal_runner(
+            RunnerWork::Everything,
+            &db,
+            storage.path(),
+            &at(&repo.name),
+            repo.id,
+            pipeline_id,
+            false,
+            true,
+            None,
+            None,
+            None,
+            &CiEngine::new(),
+        );
+        let workspaces = rg_core::ci::workspaces::of_repository(storage.path(), repo.id);
+        for _ in 0..600 {
+            let status = pipeline_status(&db, pipeline_id).await;
+            if workspaces.join("started").exists() || !["pending", "running"].contains(&&*status) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            workspaces.join("started").exists(),
+            "the job did not run: {:?}",
+            rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id).await
+        );
+        std::fs::rename(at("second"), at("third")).unwrap();
+        call("third").await.unwrap();
+        std::fs::write(workspaces.join("go-on"), "").unwrap();
+
+        for _ in 0..600 {
+            if !rg_core::ci::embedded_runners::has_embedded_runner(pipeline_id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(pipeline_status(&db, pipeline_id).await, "success");
+        let left = std::fs::read_dir(at("third").join("worktrees"));
+        assert_eq!(
+            left.map_or(0, |left| left.count()),
+            0,
+            "a workspace is registered"
+        );
     }
 
     /// W14I-R1: v0.4.6 parked the pipeline at the gate before its first stage had
@@ -24739,6 +24864,26 @@ mod composite_action_tests {
         .await
         .unwrap();
         assert_eq!(total, 0, "a refused action published a pipeline");
+    }
+
+    /// The action is read from the repository that was found, also when that is renamed
+    /// before its files are.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_action_is_read_from_the_repository_that_was_found() {
+        let fixture = fixture(CALLER).await;
+        let root = fixture.temp.path();
+        let found = instance_action_repository(&fixture.db, root, "tools", "greet").await;
+        let found = found.unwrap().expect("the action is there");
+        let of = |bare: &std::path::Path| git(&["rev-parse", "v1^{tree}"], bare);
+        let tree = of(&root.join("tools/greet.git"));
+
+        std::fs::rename(root.join("tools/greet.git"), root.join("tools/gone.git")).unwrap();
+        bare_with(
+            &root.join("tools/greet.git"),
+            &[("action.yml", "another's")],
+        );
+        assert_eq!(of(found.directory.path()), tree);
     }
 
     /// An action the instance does not hold comes from the upstream when the

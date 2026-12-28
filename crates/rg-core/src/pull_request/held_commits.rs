@@ -52,6 +52,7 @@ use rg_db::entities::repository::Model as Repository;
 use rg_db::ops::pull_request_ops::{self, CommitRole, NamedCommit};
 use rg_git::kept_refs;
 use sea_orm::DatabaseConnection;
+use tokio::runtime::Handle;
 
 use crate::blocking::change_repository;
 use crate::repo::objects;
@@ -329,14 +330,17 @@ impl ImportedCommits {
     }
 }
 
-/// Bring `branch` of the fork at `fork_path` into the repository and hold `sha`
-/// of it, or whatever the branch points at.
+/// Bring `branch` of `fork`, which is at `fork_path`, into the repository and hold
+/// `sha` of it, or whatever the branch points at. Nothing is held of a directory that
+/// was another repository's by the time it was read.
 ///
 /// Whether the pull request may read the fork is the caller's to have asked
 /// ([`super::fork_source`]). `private-fork-source-contract-check` names the
 /// callers and checks that they did.
 pub(super) async fn bring_from_fork(
+    db: &DatabaseConnection,
     repo_path: &Path,
+    fork: &Repository,
     fork_path: &Path,
     branch: &str,
     sha: Option<&str>,
@@ -347,14 +351,18 @@ pub(super) async fn bring_from_fork(
         format!("refs/heads/{branch}"),
         sha.map(str::to_string),
     );
+    let (db, fork, runtime) = (db.clone(), fork.clone(), Handle::current());
     change_repository("fetching a fork's head", move || {
         let scratch = ScratchRef::new(&into);
         let git = rg_git::cli_gateway::global_gateway()
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
-        run_fork_fetch(git, &from, &fetch_ref, scratch.name(), &into)
+        let fetched = run_fork_fetch(git, &from, &fetch_ref, scratch.name(), &into)
             .and_then(|output| output.ensure_success())
-            .context("failed to fetch pull request head branch")?;
+            .context("failed to fetch pull request head branch");
+        // Asked on this thread, which the scratch ref does not leave.
+        runtime.block_on(super::fork_source::still_in_place(&db, Some(&fork)))?;
+        fetched?;
         let tip = resolve_ref_sha(&into, scratch.name())?;
         PendingCommit::local_blocking(into, sha.unwrap_or(tip))
     })
@@ -494,8 +502,15 @@ pub(crate) async fn follow_with(
                     return Ok(());
                 }
                 let fork_path = path_of(db, repo_root, &fork).await?;
-                let pending =
-                    bring_from_fork(&base_path, &fork_path, &pr.head_branch, Some(sha)).await?;
+                let pending = bring_from_fork(
+                    db,
+                    &base_path,
+                    &fork,
+                    &fork_path,
+                    &pr.head_branch,
+                    Some(sha),
+                )
+                .await?;
                 let replaced = replace_head(&base_path, pr.id, pr.head_sha.as_deref(), sha).await;
                 pending.discard().await;
                 replaced
@@ -807,11 +822,19 @@ async fn pushed_since(
 ///
 /// After the row, never before it: a merge that wins the race against the
 /// deletion needs them. Refs left here by a failure hold commits nobody is
-/// shown.
-pub(crate) async fn forget(repo_path: &Path, pr_id: i64) {
+/// shown. `repo_id` is looked up again: it may have been renamed since the pull
+/// request was found.
+pub(crate) async fn forget(db: &DatabaseConnection, repo_root: &Path, repo_id: i64, pr_id: i64) {
     let released = async {
-        let refs = kept_refs::under(repo_path, &refs_of(pr_id)).await?;
-        release(repo_path, refs.into_iter().map(|(name, _)| name).collect()).await
+        let held = crate::repo::reading::hold_directory_of(db, repo_root, repo_id).await?;
+        // The thread has the directory: it stays open until the refs are gone, whoever
+        // waits for that.
+        change_repository("letting go of the commits of a pull request", move || {
+            let refs = kept_refs::under_blocking(held.path(), &refs_of(pr_id))?;
+            let names: Vec<_> = refs.into_iter().map(|(name, _)| name).collect();
+            kept_refs::release_blocking(held.path(), &names)
+        })
+        .await
     }
     .await;
     if let Err(error) = released {
@@ -1209,6 +1232,70 @@ mod tests {
     fn is_held(bare: &Path, commit: &str) -> bool {
         let contains = format!("--contains={commit}");
         !git(bare, &["for-each-ref", &contains, &refs_of(PR)]).is_empty()
+    }
+
+    /// A fork loses its name to another repository before it is read. What was read then
+    /// is not the fork's, and no ref of the pull request's repository gets it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_head_is_not_brought_from_whoever_has_the_name_of_the_fork() {
+        use crate::test_support::{AwaitedHead, TwoRepositories};
+
+        let repos = TwoRepositories::new().await;
+        for name in ["app", "other"] {
+            let bare = repos.at(name);
+            git(
+                repos.root.path(),
+                &["init", "--bare", "-q", bare.to_str().unwrap()],
+            );
+            let sha = commit(&bare, None, name);
+            git(&bare, &["update-ref", "refs/heads/feature", &sha]);
+        }
+        let base = bare_repository(repos.root.path());
+        let head = AwaitedHead::of(&base);
+        let bringing = {
+            let (db, base) = (repos.db.clone(), base.clone());
+            let (fork, fork_path) = (repos.app.clone(), repos.at("app"));
+            tokio::spawn(async move {
+                let brought = bring_from_fork(&db, &base, &fork, &fork_path, "feature", None);
+                brought.await.map(drop)
+            })
+        };
+        let pipe = head.opened(&base).await;
+        repos.swap().await;
+        head.give(pipe, &base).await;
+
+        let refused = bringing.await.unwrap().unwrap_err();
+        assert!(refused.is::<crate::error::TryAgain>(), "{refused:#}");
+        assert_eq!(git(&base, &["for-each-ref"]), "");
+    }
+
+    /// The refs of a pull request are those of the repository it was in, whatever has
+    /// the name of that by now.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pull_request_is_forgotten_where_its_repository_is() {
+        let repos = crate::test_support::TwoRepositories::new().await;
+        let mut heads = Vec::new();
+        for name in ["app", "other"] {
+            let bare = repos.at(name);
+            git(
+                repos.root.path(),
+                &["init", "--bare", "-q", bare.to_str().unwrap()],
+            );
+            let head = commit(&bare, None, name);
+            replace_head_blocking(&bare, PR, None, &head).unwrap();
+            heads.push(head);
+        }
+        repos.swap().await;
+
+        forget(&repos.db, repos.root.path(), repos.app.id, PR).await;
+
+        assert_eq!(held_head_blocking(&repos.at("gone"), PR).unwrap(), None);
+        assert!(
+            is_held(&repos.at("app"), &heads[1]),
+            "another's was let go of"
+        );
     }
 
     /// Two pushes follow each other, and what the first one owes is late: it has

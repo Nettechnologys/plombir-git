@@ -70,6 +70,10 @@ export function checkPrivateForkSources(production) {
     requireBefore(`${SERVICE}:${name}`, 'fork_source::still_in_place(', '= read?');
     requireBefore(`${SERVICE}:${name}`, '= read?', '.insert(key');
   }
+  requireBefore(`${SERVICE}:create_pr`, 'try_get_branch_sha(', 'fork_source::still_in_place(');
+  requireBefore(`${SERVICE}:create_pr`, 'fork_source::still_in_place(', '= read?');
+  requireBefore(`${HELD}:bring_from_fork`, 'run_fork_fetch(', 'fork_source::still_in_place(');
+  requireBefore(`${HELD}:bring_from_fork`, 'fork_source::still_in_place(', 'PendingCommit::local_blocking(');
   requireBefore(`${SOURCE}:still_in_place`, 'is_where_it_was(');
   requireBefore(`${SERVICE}:merge_under_lock`, 'fork_source::is_live(', 'ops::claim_merge(');
   requireBefore(`${SERVICE}:merge_claimed_pr`, 'fork_source::resolve(', 'require_pull_request_branch(');

@@ -426,10 +426,92 @@ pub(crate) struct StoredLfsObjects {
     pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) db: rg_db::DatabaseConnection,
     pub(crate) storage: std::sync::Arc<dyn rg_core::blob_storage::BlobStorage>,
-    pub(crate) legacy_root: std::path::PathBuf,
+    pub(crate) repo_root: std::path::PathBuf,
     pub(crate) repo_id: i64,
-    pub(crate) owner: String,
-    pub(crate) name: String,
+    /// `<owner>/<name>` as it was asked for, for the log.
+    pub(crate) asked_for: String,
+}
+
+impl StoredLfsObjects {
+    /// Open what the store holds of `oid`; `None` when it holds nothing.
+    ///
+    /// It is stored under the name of the repository, which may get another one while
+    /// its archive is written. So the name is looked up for every object. A rename moves
+    /// the git directory, then the objects, and says so in the row last: an object is
+    /// missing if the directory was where the row still says afterwards.
+    fn open(&self, oid: &str) -> anyhow::Result<Option<Box<dyn Read + Send>>> {
+        use rg_core::repo::reading;
+
+        let address = || {
+            self.runtime
+                .block_on(rg_core::repo::service::current_address(
+                    &self.db,
+                    self.repo_id,
+                ))
+        };
+        let mut now = address()?;
+        for _ in 0..reading::LOOKS {
+            let Some((owner, name)) = &now else {
+                anyhow::bail!("the repository was deleted while its archive was written");
+            };
+            let opened = self.open_under(owner, name, oid);
+            if matches!(opened, Ok(Some(_))) {
+                return opened;
+            }
+            let directory = self.repo_root.join(owner).join(format!("{name}.git"));
+            let was_there = self.runtime.block_on(reading::wait_until_it_is_there(
+                &self.repo_root,
+                &directory,
+                self.repo_id,
+            ))?;
+            let then = address()?;
+            if was_there && then == now {
+                return opened;
+            }
+            now = then;
+        }
+        Err(reading::is_moving())
+    }
+
+    fn open_under(
+        &self,
+        owner: &str,
+        name: &str,
+        oid: &str,
+    ) -> anyhow::Result<Option<Box<dyn Read + Send>>> {
+        use rg_core::lfs::service::LfsObjectSource;
+
+        let legacy_root = rg_core::lfs::service::lfs_root(&self.repo_root, owner, name);
+        let source = self
+            .runtime
+            .block_on(rg_core::lfs::service::read_object_source(
+                self.storage.as_ref(),
+                &legacy_root,
+                owner,
+                name,
+                oid,
+            ));
+        let source = match source {
+            Ok(source) => source,
+            // The row says uploaded and the store says gone: the same answer a
+            // download of the file would get, so the archive keeps the pointer
+            // and names it rather than failing as a whole.
+            Err(error) if proves_absent(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let (stored, compressed): (Box<dyn Read + Send>, bool) = match source {
+            LfsObjectSource::Local { path, compressed } => {
+                (Box::new(std::fs::File::open(&path)?), compressed)
+            }
+            LfsObjectSource::Bytes { data, compressed } => {
+                (Box::new(io::Cursor::new(data)), compressed)
+            }
+        };
+        Ok(Some(match compressed {
+            true => Box::new(zstd::stream::Decoder::new(stored)?),
+            false => stored,
+        }))
+    }
 }
 
 impl LfsObjects for StoredLfsObjects {
@@ -447,40 +529,11 @@ impl LfsObjects for StoredLfsObjects {
         };
         let size = u64::try_from(row.size)
             .map_err(|_| io::Error::other(format!("LFS object {} has a negative size", row.oid)))?;
-        let source = self
-            .runtime
-            .block_on(rg_core::lfs::service::read_object_source(
-                self.storage.as_ref(),
-                &self.legacy_root,
-                &self.owner,
-                &self.name,
-                &pointer.oid,
-            ));
-        let source = match source {
-            Ok(source) => source,
-            // The row says uploaded and the store says gone: the same answer a
-            // download of the file would get, so the archive keeps the pointer
-            // and names it rather than failing as a whole.
-            Err(error) if proves_absent(&error) => return Ok(LfsContent::Missing),
-            Err(error) => return Err(io::Error::other(format!("{error:#}"))),
-        };
-        let reader: Box<dyn Read + Send> = match source {
-            rg_core::lfs::service::LfsObjectSource::Local { path, compressed } => {
-                let file = std::fs::File::open(&path)?;
-                if compressed {
-                    Box::new(zstd::stream::Decoder::new(file)?)
-                } else {
-                    Box::new(file)
-                }
-            }
-            rg_core::lfs::service::LfsObjectSource::Bytes { data, compressed } => {
-                let data = io::Cursor::new(data);
-                if compressed {
-                    Box::new(zstd::stream::Decoder::new(data)?)
-                } else {
-                    Box::new(data)
-                }
-            }
+        let opened = self
+            .open(&pointer.oid)
+            .map_err(|error| io::Error::other(format!("{error:#}")))?;
+        let Some(reader) = opened else {
+            return Ok(LfsContent::Missing);
         };
         Ok(LfsContent::Object { size, reader })
     }
@@ -522,7 +575,7 @@ pub(crate) fn rewrite_git_tar(
         inner: git_tar,
     });
     tokio::task::spawn_blocking(move || {
-        let repository = format!("{}/{}", objects.owner, objects.name);
+        let repository = objects.asked_for.clone();
         rewrite_into(outlet, input, format, &mut objects, &scratch, &repository);
     });
     stream

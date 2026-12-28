@@ -1539,15 +1539,16 @@ pub async fn run_import(
 
     // A receipt that cannot be built costs the receipt, not an import that
     // has already written everything it could.
-    match crate::import::receipt::build(
-        db,
-        repo_root,
-        &task.platform,
-        (&task.target_owner, &task.target_name),
-        &stats,
-    )
-    .await
-    {
+    let receipt = async {
+        // The import has the repository to itself no more: it may have another name.
+        let repo_id = stats
+            .inventory
+            .repo_id
+            .context("nothing was imported into")?;
+        let held = crate::repo::reading::hold_directory_of(db, repo_root, repo_id).await?;
+        crate::import::receipt::build(db, held.path(), &task.platform, &stats).await
+    };
+    match receipt.await {
         Ok(receipt) => stats.receipt = Some(receipt),
         Err(error) => tracing::warn!(
             task_id = task.id,
@@ -7097,6 +7098,32 @@ fn mask_source_credentials(message: &str, auth_token: Option<&str>) -> String {
     }
 }
 
+/// Where an import goes: a name, and the repository that has it.
+///
+/// Found together with the right of the importer, and by nobody after that: the name
+/// may be another repository's a moment later.
+#[derive(Debug, Clone)]
+pub struct ImportTarget {
+    pub owner: String,
+    pub name: String,
+    /// `None` when the import has to create it.
+    pub repository: Option<rg_db::entities::repository::Model>,
+}
+
+impl ImportTarget {
+    /// The target that `owner/name` is now.
+    pub async fn named(db: &DatabaseConnection, owner: &str, name: &str) -> Result<Self> {
+        let repository = crate::repo::service::find_repo_by_owner_name(db, owner, name)
+            .await
+            .context("failed to look up the import target repository")?;
+        Ok(Self {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            repository,
+        })
+    }
+}
+
 /// Create a new import task and start the background import process.
 ///
 /// `auth_token` is handed to the spawned worker and to nothing else: it is not
@@ -7109,8 +7136,7 @@ pub async fn start_import(
     importer: impl Into<Importer>,
     platform: String,
     source_url: String,
-    target_owner: String,
-    target_name: String,
+    target: ImportTarget,
     auth_token: Option<String>,
     new_target_visibility: NewTargetVisibility,
     import_repo: bool,
@@ -7131,9 +7157,10 @@ pub async fn start_import(
     // request has been answered `201` and the only place the refusal appears is
     // a failed task nobody is watching — and a name ending in `.git` is exactly
     // what a mirror URL suggests (card_a9a991c507e4).
-    crate::validate_repo_name(&target_name).map_err(|error| {
+    crate::validate_repo_name(&target.name).map_err(|error| {
         crate::error::invalid_request(format!(
-            "invalid target repository name: {target_name} ({error})"
+            "invalid target repository name: {} ({error})",
+            target.name
         ))
     })?;
 
@@ -7174,20 +7201,25 @@ pub async fn start_import(
     // disappears mid-flight stops the pass instead of being re-created under
     // the name the deletion just freed (card_a3ce6a2363a7).
     //
-    // A lookup failure fails the request: an import that starts unanchored is
-    // one this gate cannot see.
-    let existing_target =
-        crate::repo::service::find_repo_by_owner_name(db, &target_owner, &target_name)
-            .await
-            .context("failed to look up the import target repository")?;
+    // The worker has the repository to itself before it writes, and looks at its
+    // address again then ([`take_turn`]). Here it is asked so that whoever wants the
+    // import hears of it at once.
+    if let Some(repository) = &target.repository {
+        if !rg_db::ops::repo_ops::is_where_it_was(db, repository).await? {
+            return Err(crate::error::try_again(
+                "the target repository was renamed, transferred or deleted meanwhile, and \
+                 nothing was imported; try again",
+            ));
+        }
+    }
 
     let model = import_task::ActiveModel {
         user_id: Set(importer.account_id()),
-        repo_id: Set(existing_target.map(|repo| repo.id)),
+        repo_id: Set(target.repository.map(|repository| repository.id)),
         platform: Set(platform),
         source_url: Set(source_url),
-        target_owner: Set(target_owner),
-        target_name: Set(target_name),
+        target_owner: Set(target.owner),
+        target_name: Set(target.name),
         status: Set("pending".to_string()),
         progress: Set(0),
         stage: Set(None),
@@ -8714,9 +8746,10 @@ mod tests {
             ..Default::default()
         };
         let root = tempfile::tempdir().unwrap();
-        let receipt = crate::import::receipt::build(&db, root.path(), "github", ("o", "r"), &stats)
-            .await
-            .unwrap();
+        let receipt =
+            crate::import::receipt::build(&db, &root.path().join("o/r.git"), "github", &stats)
+                .await
+                .unwrap();
         let row = |kind: &str| {
             receipt
                 .objects
@@ -8795,7 +8828,7 @@ mod tests {
                 repo_cloned: true,
                 ..ImportStats::default()
             };
-            crate::import::receipt::build(&db, root.path(), "gitlab", ("o", "r"), &stats)
+            crate::import::receipt::build(&db, &root.path().join("o/r.git"), "gitlab", &stats)
                 .await
                 .unwrap()
         }
@@ -9125,9 +9158,10 @@ mod tests {
         count_gitlab_mr_threads(&mut stats.inventory, &discussions);
         stats.inventory.repo_id = Some(1);
         let root = tempfile::tempdir().unwrap();
-        let receipt = crate::import::receipt::build(&db, root.path(), "gitlab", ("o", "r"), &stats)
-            .await
-            .unwrap();
+        let receipt =
+            crate::import::receipt::build(&db, &root.path().join("o/r.git"), "gitlab", &stats)
+                .await
+                .unwrap();
         let row = |kind: &str| {
             receipt
                 .objects
@@ -9315,9 +9349,10 @@ mod tests {
         stats.inventory.repo_id = Some(1);
         stats.inventory.reviews = Some(approvals.len());
         let root = tempfile::tempdir().unwrap();
-        let receipt = crate::import::receipt::build(&db, root.path(), "gitlab", ("o", "r"), &stats)
-            .await
-            .unwrap();
+        let receipt =
+            crate::import::receipt::build(&db, &root.path().join("o/r.git"), "gitlab", &stats)
+                .await
+                .unwrap();
         let row = receipt
             .objects
             .iter()
@@ -9834,9 +9869,10 @@ mod tests {
 
         assert_eq!(shortened(&stats), [long.as_str(), long.as_str()]);
         let root = tempfile::tempdir().unwrap();
-        let receipt = crate::import::receipt::build(&db, root.path(), "github", ("o", "r"), &stats)
-            .await
-            .unwrap();
+        let receipt =
+            crate::import::receipt::build(&db, &root.path().join("o/r.git"), "github", &stats)
+                .await
+                .unwrap();
         for row in &receipt.objects[..2] {
             assert_eq!((row.imported, row.not_imported), (2, 2), "{row:?}");
         }
@@ -10819,8 +10855,9 @@ mod import_target_lifecycle_tests {
             1,
             "git".to_string(),
             "https://source.invalid/upstream.git".to_string(),
-            "importer".to_string(),
-            "imported".to_string(),
+            ImportTarget::named(&db, "importer", "imported")
+                .await
+                .unwrap(),
             None,
             Default::default(),
             false,
@@ -10850,8 +10887,9 @@ mod import_target_lifecycle_tests {
             1,
             "git".to_string(),
             "https://source.invalid/upstream.git".to_string(),
-            "importer".to_string(),
-            "brand-new".to_string(),
+            ImportTarget::named(&db, "importer", "brand-new")
+                .await
+                .unwrap(),
             None,
             Default::default(),
             false,
@@ -10875,6 +10913,53 @@ mod import_target_lifecycle_tests {
         );
     }
 
+    /// The repository that was found and asked for has given its name to another one
+    /// since: nothing is started, neither for the one nor for the other.
+    #[tokio::test]
+    async fn start_import_is_for_the_repository_that_was_found() {
+        use rg_db::entities::repository;
+        use sea_orm::ActiveModelTrait as _;
+
+        let db = lifecycle_db().await;
+        let repo_root = tempfile::tempdir().unwrap();
+        let target = ImportTarget::named(&db, "importer", "imported");
+        let target = target.await.unwrap();
+        let found = target.repository.clone().expect("it is there");
+        let mut renamed: repository::ActiveModel = found.clone().into();
+        renamed.name = Set("gone".to_string());
+        renamed.update(&db).await.unwrap();
+        let mut taken: repository::ActiveModel = found.into();
+        taken.id = sea_orm::NotSet;
+        rg_db::ops::repo_ops::create(&db, taken).await.unwrap();
+
+        let refused = start_import(
+            &db,
+            &Default::default(),
+            1,
+            "git".to_string(),
+            "https://source.invalid/upstream.git".to_string(),
+            target,
+            None,
+            Default::default(),
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &Default::default(),
+            &Default::default(),
+            repo_root.path(),
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.is::<crate::error::TryAgain>(), "{refused:#}");
+        let tasks = import_task_ops::find_by_user(&db, 1, 100).await.unwrap();
+        assert!(tasks.is_empty(), "an import was started");
+    }
+
     /// card_2d0bf653507d: the import history renders `source_url` as the link
     /// to the source, so a scheme the worker would refuse later must not get a
     /// row in the first place — whoever called `start_import`.
@@ -10895,8 +10980,9 @@ mod import_target_lifecycle_tests {
                 1,
                 "git".to_string(),
                 source_url.to_string(),
-                "importer".to_string(),
-                "imported".to_string(),
+                ImportTarget::named(&db, "importer", "imported")
+                    .await
+                    .unwrap(),
                 None,
                 Default::default(),
                 true,

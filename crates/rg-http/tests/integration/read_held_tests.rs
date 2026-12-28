@@ -87,6 +87,11 @@ impl Server {
     /// The answer to `request`, whose repository loses its name as soon as somebody has
     /// opened it to answer: that one waits for its HEAD.
     async fn answered_while_swapped(&self, request: RequestBuilder) -> (u16, Vec<u8>) {
+        self.answered(request, true).await
+    }
+
+    /// The same with the directories alone, unless the rows know of it.
+    async fn answered(&self, request: RequestBuilder, rows_know: bool) -> (u16, Vec<u8>) {
         let head = std::fs::read(self.at("app").join("HEAD")).unwrap();
         std::fs::remove_file(self.at("app").join("HEAD")).unwrap();
         let made = std::process::Command::new("mkfifo")
@@ -96,7 +101,12 @@ impl Server {
         let asked = tokio::spawn(request.send());
         let mut pipe = opened(&self.at("app").join("HEAD")).await;
 
-        self.swap().await;
+        if rows_know {
+            self.swap().await;
+        } else {
+            std::fs::rename(self.at("app"), self.at("gone")).unwrap();
+            std::fs::rename(self.at("other"), self.at("app")).unwrap();
+        }
         // Whoever opens it next need not wait.
         std::fs::write(self.at("gone").join("head"), &head).unwrap();
         std::fs::rename(self.at("gone").join("head"), self.at("gone").join("HEAD")).unwrap();
@@ -105,7 +115,12 @@ impl Server {
         let answer = asked.await.unwrap().unwrap();
         let status = answer.status().as_u16();
         let said = answer.bytes().await.unwrap().to_vec();
-        self.swap_back().await;
+        if rows_know {
+            self.swap_back().await;
+        } else {
+            std::fs::rename(self.at("app"), self.at("other")).unwrap();
+            std::fs::rename(self.at("gone"), self.at("app")).unwrap();
+        }
         (status, said)
     }
 
@@ -223,6 +238,61 @@ async fn a_read_waits_for_a_rename_under_way() {
         let answer = asked.await.unwrap().unwrap();
         assert_eq!(answer.status(), 404, "{}", answer.url());
     }
+}
+
+/// A file that is too large to hold is read by a git of its own, once it is known which
+/// one it is. Both read the same repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_file_is_of_the_repository_it_was_found_in() {
+    let server = Server::new().await;
+    let work = server.work.path().join("app");
+    let large: Vec<u8> = (0..6_u32 << 20).map(|i| (i % 251) as u8).collect();
+    std::fs::write(work.join("large"), &large).unwrap();
+    git(&["add", "."], &work);
+    git(&["commit", "-q", "-m", "large"], &work);
+    git(&["push", "-q", "origin", "HEAD"], &work);
+
+    let request = reqwest::Client::new()
+        .get(format!("{}/api/v1/repos/alice/app/raw/large", server.base))
+        .bearer_auth(&server.session);
+    let (status, said) = server.answered(request, false).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&said));
+    assert!(said == large, "{} bytes of {}", said.len(), large.len());
+}
+
+/// What a runner is sent is the commit of its job, whatever has the name of the
+/// repository by the time it is packed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_gets_its_workspace_from_the_repository_of_its_pipeline() {
+    use rg_db::ops::{pipeline_ops, runner_ops};
+
+    let server = Server::new().await;
+    let db = &server.db;
+    let runner = runner_ops::register_runner(db, None, server.ours, "one", "[]", None, None, None);
+    let (runner, token) = runner.await.unwrap();
+    let tip = server.tip("app");
+    let pipeline =
+        pipeline_ops::create_pipeline(db, server.ours, &tip, "refs/heads/main", "manual", None);
+    let pipeline = pipeline.await.unwrap();
+    let stage = pipeline_ops::create_stage(db, pipeline.id, "test", 0);
+    let stage = stage.await.unwrap();
+    let job = pipeline_ops::create_job(
+        db, stage.id, "test", "true", None, None, None, None, None, None, false, None, None, None,
+    );
+    let job = job.await.unwrap();
+    assert!(pipeline_ops::assign_job(db, job.id, runner.id)
+        .await
+        .unwrap());
+
+    let request = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/runners/{}/jobs/{}/workspace",
+            server.base, runner.id, job.id
+        ))
+        .bearer_auth(token);
+    let (status, said) = server.answered_while_swapped(request).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&said));
+    assert!(has(&said, OURS) && !has(&said, THEIRS));
 }
 
 /// What is left to read of an archive is read from where its beginning was.

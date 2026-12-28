@@ -554,8 +554,15 @@ succeeds when it is sent again.
 
 A clone, a fetch, an archive and the download of a large file can take hours, and do not
 keep a repository from being renamed. One that has begun goes on from the repository it
-began with, on a server that runs on Linux. One whose repository loses its name while it
-is let in is answered as at an address without a repository.
+began with, on a server that runs on Linux; the LFS files an archive carries are looked
+up where the repository is by then. One whose repository loses its name while it is let
+in is answered as at an address without a repository.
+
+The runner in the server works from the repository its pipeline was started for, also
+when that is renamed before the pipeline ends. An import that is started for a repository
+which gives up its name at that moment answers `503` and starts nothing. A pull request
+from a fork that is renamed while its commits are fetched is refused the same way, and
+nothing of what was fetched is kept.
 
 ## Tech stack
 
