@@ -131,6 +131,7 @@ const EXTRACTORS: &[(&str, Option<&str>)] = &[
     ("RepoAdmin", Some("")),
     ("NamespaceWrite", Some("")),
     ("NamespaceCreate", Some("")),
+    ("NamespaceAsked", Some("")),
     ("AnchoredRead", Some("")),
     ("AnchoredWrite", Some("")),
     // They read the request, not the caller.

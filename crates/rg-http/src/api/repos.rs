@@ -21,8 +21,8 @@ use serde::Deserialize;
 use utoipa::ToSchema;
 
 use crate::api::repo_access::{
-    NamespaceCreate, RepoAdmin, RepoAuthRead, RepoOwner, RepoRead, RepoWrite, TargetOwner,
-    TargetOwnerOrSelf,
+    NamespaceAsked, NamespaceCreate, RepoAdmin, RepoAuthRead, RepoOwner, RepoRead, RepoWrite,
+    TargetOwner, TargetOwnerOrSelf,
 };
 use crate::error::AppError;
 use crate::pagination::{PaginatedResponse, PaginationParams};
@@ -1030,6 +1030,48 @@ impl TargetOwner for TransferRequest {
     }
 }
 
+/// What goes on working in the repository for those who lose their access to it when it
+/// goes to another namespace: keys, webhooks and mirrors they set up, and bots of theirs.
+/// GET /api/v1/repos/:owner/:name/transfer/left-access
+#[utoipa::path(
+    get,
+    path = "/repos/{owner}/{name}/transfer/left-access",
+    tag = "Repositories",
+    params(
+        ("owner" = String, Path, description = "owner"),
+        ("name" = String, Path, description = "name"),
+        ("new_owner" = String, Query, description = "The namespace the repository would go to"),
+    ),
+    responses(
+        (status = 200, description = "`left`: what goes on working, each with the `left_by` who \
+          set it up; the transfer takes it along with `revoke_left_access`. `unattributed`: what \
+          is there without anybody's name on it, which it does not", body = serde_json::Value),
+        (status = 400, description = "No new owner named", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "Not the owner of the repository, or no right to add one to that namespace", body = serde_json::Value),
+        (status = 404, description = "Repository not found", body = serde_json::Value),
+    ),
+)]
+pub async fn transfer_leftovers(
+    State(state): State<AppState>,
+    Path((owner, _)): Path<(String, String)>,
+    RepoOwner { repo, .. }: RepoOwner,
+    NamespaceAsked {
+        actor_id, org_id, ..
+    }: NamespaceAsked<TransferRequest>,
+) -> impl IntoResponse {
+    // A personal namespace somebody may add to is their own.
+    let moved = rg_db::entities::repository::Model {
+        owner_id: actor_id,
+        org_id,
+        ..repo.clone()
+    };
+    match rg_core::left_access::by_transfer(&state.db, &owner, &repo, &moved).await {
+        Ok(found) => Json(found).into_response(),
+        Err(error) => AppError::from(error).into_response(),
+    }
+}
+
 /// POST /api/v1/repos/:owner/:name/transfer
 #[utoipa::path(
     post,
@@ -1038,10 +1080,17 @@ impl TargetOwner for TransferRequest {
     params(
         ("owner" = String, Path, description = "owner"),
         ("name" = String, Path, description = "name"),
+        ("revoke_left_access" = Option<bool>, Query, description = "Also take away what goes on \
+          working for those who lose their access with the transfer (see …/transfer/left-access). \
+          Default: false"),
     ),
     request_body = TransferRequest,
     responses(
-        (status = 201, description = "Created", body = serde_json::Value),
+        (status = 200, description = "The repository at its new address; with `revoke_left_access`, \
+          `revoked` lists what was taken away", body = serde_json::Value),
+        (status = 202, description = "The same change, and an agent run that rested on what was \
+          taken away is still going: `agent_runs_stopping` is true, and the run ends within a \
+          minute", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden (source not owned, or destination namespace is someone else's)", body = serde_json::Value),
@@ -1059,6 +1108,7 @@ pub async fn transfer_repo_handler(
     // enforcement lives three calls down.
     RepoOwner { repo, .. }: RepoOwner,
     super::auth::SudoUser(_): super::auth::SudoUser,
+    Query(query): Query<super::collaborators::RemovalQuery>,
     // `NamespaceCreate` gates the *destination*, which is the half nobody was
     // asking about: `new_owner` arrives in the payload, so no path extractor
     // reaches it, and a transfer into a stranger's account went through with a
@@ -1099,25 +1149,38 @@ pub async fn transfer_repo_handler(
     let operation = state.clone();
     let transferred = state
         .tracked_ref_operation(async move {
-            let done = rg_core::repo::service::transfer_repo(
-                &operation.db,
-                user_id,
-                &owner,
-                &name,
-                &body.new_owner,
-                &operation.repo_root,
+            let (db, repo_root) = (&operation.db, &operation.repo_root);
+            let (blobs, images) = (
                 operation.blob_storage.as_ref(),
                 operation.oci_storage.as_ref(),
-                &audit,
-            )
-            .await;
+            );
+            let to = &body.new_owner;
+            let done = if query.revoke_left_access {
+                rg_core::repo::service::transfer_repo_with_left_access(
+                    db, user_id, &owner, &name, to, repo_root, blobs, images, &audit,
+                )
+                .await
+                .map(|(repo, revoked)| (repo, Some(revoked)))
+            } else {
+                rg_core::repo::service::transfer_repo(
+                    db, user_id, &owner, &name, to, repo_root, blobs, images, &audit,
+                )
+                .await
+                .map(|repo| (repo, None))
+            };
             operation.notification_hub.access_changed();
-            done
+            let (repo, revoked) = done?;
+            let bots = rg_core::left_access::who_lost_access([], revoked.as_deref());
+            let runs = rg_core::left_access::end_runs(&operation.db_pools(), &bots, user_id).await;
+            Ok::<_, anyhow::Error>((repo, revoked, runs))
         })
         .await;
 
     match transferred {
-        Ok(repo) => (StatusCode::OK, Json(serde_json::json!(repo))).into_response(),
+        Ok((repo, revoked, runs)) => super::agent_runs::withdrawn_answer(
+            runs,
+            super::collaborators::with_revoked(serde_json::json!(repo), revoked),
+        ),
         // Unknown repository → 404, non-owner → 403, unknown destination owner or
         // a name already taken there → 400. The directory rename that moves the
         // repository on disk is ours and no longer masquerades as a bad request.

@@ -1600,6 +1600,20 @@ impl MovedKeyPrefix<'_> {
     }
 }
 
+/// What a transfer changes beside the rows that name the new place, in its transaction
+/// and only if that is committed.
+pub trait WithTransfer: Sync {
+    /// `moved` is the repository's row as the transfer has written it. The answer is the
+    /// line of the audit log about the whole of it.
+    fn write<'a>(
+        &'a self,
+        transaction: &'a DatabaseTransaction,
+        moved: &'a Repo,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<super::audit_log_ops::AuditEntry>> + Send + 'a>,
+    >;
+}
+
 /// Move a repository row and the namespace-bearing metadata of its registries
 /// in one database transaction.
 ///
@@ -1611,7 +1625,8 @@ impl MovedKeyPrefix<'_> {
 /// safely return every storage namespace to its source.
 ///
 /// `settings` are changed with it: what a request asks for together happens
-/// together. They also say who asks.
+/// together. They also say who asks. So is what `also` writes, whose line of the audit
+/// log takes the place of `audit`.
 ///
 /// Both lifecycle ends are locked in the same transaction as the ownership
 /// update. That makes transfer and retirement linearisable: whichever lifecycle
@@ -1642,6 +1657,7 @@ pub async fn transfer_owner(
     oci_keys: MovedKeyPrefix<'_>,
     settings: &SettingsUpdate,
     audit: Option<&super::audit_log_ops::AuditEntry>,
+    also: Option<&dyn WithTransfer>,
 ) -> Result<TransferOwnerOutcome> {
     let transaction = db.begin().await.context("db: begin repository transfer")?;
 
@@ -1818,7 +1834,11 @@ pub async fn transfer_owner(
         )
         .await?;
     }
-    super::audit_log_ops::insert_with(&transaction, audit).await?;
+    let of_both = match also {
+        Some(also) => Some(also.write(&transaction, &moved).await?),
+        None => None,
+    };
+    super::audit_log_ops::insert_with(&transaction, of_both.as_ref().or(audit)).await?;
     transaction
         .commit()
         .await

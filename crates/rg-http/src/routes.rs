@@ -2875,6 +2875,11 @@ pub(crate) fn build_all_routes(
             "/repos/{owner}/{name}/transfer",
             api::repos::transfer_repo_handler,
         )
+        .get(
+            RepoOwner,
+            "/repos/{owner}/{name}/transfer/left-access",
+            api::repos::transfer_leftovers,
+        )
         // ── Package registry ───────────────────────────────────────────────
         // Protocol-specific routes first (before the generic catch-all).
         .get(

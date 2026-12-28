@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use rg_db::ops::left_access_ops::{self, Configured};
 use rg_db::ops::org_ops::{self, Assumed, ChangeOrgMemberRoleOutcome, RemoveOrgMemberOutcome};
+use rg_db::ops::repo_redirect_ops::Namespace;
 use rg_db::ops::{
     administration_ops, deploy_key_ops, mirror_ops, push_mirror_ops, repo_collaborator_ops,
     webhook_ops,
@@ -54,13 +55,6 @@ impl Place<'_> {
         match self {
             Self::Repository { repo, .. } => left_access_ops::Place::Repository(repo.id),
             Self::Organization { id, .. } => left_access_ops::Place::Organization(*id),
-        }
-    }
-
-    fn namespace(&self) -> &str {
-        match self {
-            Self::Repository { namespace, .. } => namespace,
-            Self::Organization { name, .. } => name,
         }
     }
 }
@@ -248,6 +242,66 @@ fn rank(access: &str) -> u8 {
     }
 }
 
+/// How what is found in a [`Place`] is named.
+struct Naming<'a> {
+    namespace: &'a str,
+    repositories: HashMap<i64, String>,
+}
+
+impl<'a> Naming<'a> {
+    async fn of<C: ConnectionTrait>(db: &C, place: Place<'a>) -> Result<Self> {
+        let namespace = match place {
+            Place::Repository { namespace, .. } => namespace,
+            Place::Organization { name, .. } => name,
+        };
+        Ok(Self {
+            namespace,
+            repositories: left_access_ops::repository_names(db, place.rows()).await?,
+        })
+    }
+
+    fn item(&self, kind: Kind, id: i64, repo_id: Option<i64>, name: String, access: &str) -> Left {
+        Left {
+            kind,
+            id,
+            repository: repo_id.map(|repo_id| {
+                let name = self.repositories.get(&repo_id).map(String::as_str);
+                format!("{}/{}", self.namespace, name.unwrap_or_default())
+            }),
+            name,
+            access: access.to_string(),
+            revocable: true,
+            left_by: None,
+            repo_id,
+        }
+    }
+
+    fn configured(&self, rows: Configured) -> Vec<Left> {
+        let mut items = Vec::new();
+        for key in rows.deploy_keys {
+            let access = if key.read_only { "read" } else { "write" };
+            let repo_id = Some(key.repo_id);
+            items.push(self.item(Kind::DeployKey, key.id, repo_id, key.title, access));
+        }
+        for hook in rows.webhooks {
+            let repo_id = (hook.scope_kind == "repo").then_some(hook.repo_id);
+            let name = origin_of(&hook.url);
+            items.push(self.item(Kind::Webhook, hook.id, repo_id, name, "read"));
+        }
+        for mirror in rows.push_mirrors {
+            let repo_id = Some(mirror.repo_id);
+            let name = origin_of(&mirror.url);
+            items.push(self.item(Kind::PushMirror, mirror.id, repo_id, name, "read"));
+        }
+        for mirror in rows.pull_mirrors {
+            let repo_id = Some(mirror.repo_id);
+            let name = origin_of(&mirror.url);
+            items.push(self.item(Kind::PullMirror, mirror.id, repo_id, name, "write"));
+        }
+        items
+    }
+}
+
 /// What `user_id` leaves in `place` with `change`, and nothing if it takes
 /// nothing from them.
 ///
@@ -262,59 +316,9 @@ pub async fn find<C: ConnectionTrait>(
     let Some(held) = held_after(db, place, user_id, change).await? else {
         return Ok(LeftAccess::default());
     };
-    let names = left_access_ops::repository_names(db, place.rows()).await?;
-    let item = |kind, id, repo_id: Option<i64>, name: String, access: &str| Left {
-        kind,
-        id,
-        repository: repo_id.map(|repo_id| {
-            let name = names.get(&repo_id).map(String::as_str).unwrap_or_default();
-            format!("{}/{name}", place.namespace())
-        }),
-        name,
-        access: access.to_string(),
-        revocable: true,
-        left_by: None,
-        repo_id,
-    };
-    let configured = |rows: Configured| {
-        let mut items = Vec::new();
-        for key in rows.deploy_keys {
-            let access = if key.read_only { "read" } else { "write" };
-            items.push(item(
-                Kind::DeployKey,
-                key.id,
-                Some(key.repo_id),
-                key.title,
-                access,
-            ));
-        }
-        for hook in rows.webhooks {
-            let repo_id = (hook.scope_kind == "repo").then_some(hook.repo_id);
-            let name = origin_of(&hook.url);
-            items.push(item(Kind::Webhook, hook.id, repo_id, name, "read"));
-        }
-        for mirror in rows.push_mirrors {
-            let name = origin_of(&mirror.url);
-            items.push(item(
-                Kind::PushMirror,
-                mirror.id,
-                Some(mirror.repo_id),
-                name,
-                "read",
-            ));
-        }
-        for mirror in rows.pull_mirrors {
-            let name = origin_of(&mirror.url);
-            items.push(item(
-                Kind::PullMirror,
-                mirror.id,
-                Some(mirror.repo_id),
-                name,
-                "write",
-            ));
-        }
-        items
-    };
+    let naming = Naming::of(db, place).await?;
+    let item = |kind, id, repo_id, name, access: &str| naming.item(kind, id, repo_id, name, access);
+    let configured = |rows| naming.configured(rows);
 
     let mut left =
         configured(left_access_ops::configured_by(db, place.rows(), Some(user_id)).await?);
@@ -718,6 +722,121 @@ pub async fn delete_team(
     .await?;
     crate::repo::service::invalidate_perm_cache_all(db);
     Ok(revoked)
+}
+
+/// What goes on working in `repo` for those who have less access to it once it is
+/// where the row `moved` says, each item with the name of whose it is.
+///
+/// Rights through an organization or its teams, and an account's own over what is in
+/// its namespace, end with the move. Grants on the repository itself move along: a
+/// person's own keeps what it covers, and a bot's is listed if its owner has lost
+/// theirs. What somebody had left there before is not listed again.
+pub async fn by_transfer<C: ConnectionTrait>(
+    db: &C,
+    namespace: &str,
+    repo: &rg_db::entities::repository::Model,
+    moved: &rg_db::entities::repository::Model,
+) -> Result<LeftAccess> {
+    if Namespace::of(repo.owner_id, repo.org_id) == Namespace::of(moved.owner_id, moved.org_id) {
+        return Ok(LeftAccess::default());
+    }
+    let place = Place::Repository { namespace, repo };
+    let naming = Naming::of(db, place).await?;
+    let nobodys = left_access_ops::configured_by(db, place.rows(), None).await?;
+    let mut all = LeftAccess {
+        left: Vec::new(),
+        unattributed: naming.configured(nobodys),
+    };
+    let authors = left_access_ops::authors(db, repo.id).await?;
+    let accounts: Vec<i64> = authors
+        .iter()
+        .flat_map(|(person, bots)| std::iter::once(person).chain(bots))
+        .copied()
+        .collect();
+    let names = left_access_ops::usernames(db, &accounts).await?;
+    for (person, bots) in authors {
+        // Somebody whose own right goes on may keep what their bot set up.
+        let (mut loses, held) = held_across(db, repo, moved, person).await?;
+        for bot in bots {
+            loses |= held_across(db, repo, moved, bot).await?.0;
+        }
+        if !loses {
+            continue;
+        }
+        let rows = left_access_ops::configured_by(db, place.rows(), Some(person)).await?;
+        let mut items = naming.configured(rows);
+        for grant in left_access_ops::bot_grants(db, place.rows(), person).await? {
+            let (bot, repo_id) = (grant.user_id, Some(grant.repo_id));
+            let name = names
+                .get(&bot)
+                .cloned()
+                .unwrap_or_else(|| format!("#{bot}"));
+            items.push(naming.item(Kind::Bot, bot, repo_id, name, &grant.permission));
+        }
+        items.retain(|item| rank(&item.access) > held);
+        for item in &mut items {
+            item.left_by = names.get(&person).cloned();
+        }
+        all.left.append(&mut items);
+    }
+    Ok(all)
+}
+
+/// Whether `user_id` has less access to `repo` once it is `moved`, and the [`rank`] of
+/// what they have then.
+async fn held_across<C: ConnectionTrait>(
+    db: &C,
+    repo: &rg_db::entities::repository::Model,
+    moved: &rg_db::entities::repository::Model,
+    user_id: i64,
+) -> Result<(bool, u8)> {
+    let level = |level: Option<&str>| level.map(rank).unwrap_or_default();
+    let place = left_access_ops::Place::Repository(repo.id);
+    let grants = left_access_ops::own_grants(db, place, user_id).await?;
+    let granted = grants.iter().map(|grant| rank(&grant.permission)).max();
+    let granted = granted.unwrap_or_default();
+    let before = granted.max(level(held_without_a_grant(db, repo, user_id).await?));
+    let after = granted.max(level(held_without_a_grant(db, moved, user_id).await?));
+    Ok((after < before, after))
+}
+
+/// Takes what [`by_transfer`] finds in the transaction of the transfer.
+pub(crate) struct TakenByTransfer<'a> {
+    /// Where the repository goes.
+    pub namespace: &'a str,
+    /// Its row as it was.
+    pub repo: &'a rg_db::entities::repository::Model,
+    pub audit: &'a crate::audit::AuditEvent,
+    pub taken: &'a std::sync::Mutex<Vec<Left>>,
+}
+
+impl rg_db::ops::repo_ops::WithTransfer for TakenByTransfer<'_> {
+    fn write<'a>(
+        &'a self,
+        transaction: &'a DatabaseTransaction,
+        moved: &'a rg_db::entities::repository::Model,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<rg_db::ops::audit_log_ops::AuditEntry>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let place = Place::Repository {
+                namespace: self.namespace,
+                repo: self.repo,
+            };
+            let found = by_transfer(transaction, self.namespace, self.repo, moved).await?;
+            let revoked = revoke(transaction, place, found.left).await?;
+            let line = self
+                .audit
+                .with_details([("revoked", serde_json::json!(revoked))])
+                .entry();
+            *self.taken.lock().unwrap_or_else(|held| held.into_inner()) = revoked;
+            Ok(line)
+        })
+    }
 }
 
 /// `people` and the bots that `revoked` names: whoever a change took access away

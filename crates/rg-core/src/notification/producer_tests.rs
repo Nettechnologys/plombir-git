@@ -1245,6 +1245,7 @@ async fn transfer_notices_keep_the_new_private_namespace_out_of_former_principal
         },
         &Default::default(),
         None,
+        None,
     )
     .await
     .unwrap();

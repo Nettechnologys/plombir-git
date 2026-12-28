@@ -162,6 +162,7 @@ const NON_REPO: &[(&str, &[&str])] = &[
             "RepoAdmin",
             "RepoOwner",
             "NamespaceCreate",
+            "NamespaceAsked",
             "NamespaceWrite",
         ],
     ),
