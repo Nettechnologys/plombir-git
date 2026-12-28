@@ -234,8 +234,42 @@ jobs:
       # them, and until this step nothing ran them anywhere
       # (card_7404df85da21).
       - name: Install twine, the one client the runner image lacks
-        run: pipx install twine
+        run: |
+          for pause in 15 30 60 120; do
+            pipx install twine && exit 0
+            sleep "${pause}"
+          done
+          pipx install twine
+      # Maven has its plugins from Maven Central, which answers a runner that asks
+      # too often with 429. So they are fetched once and kept: which ones, the
+      # version of Maven decides. Of the other clients only `cargo` asks a public
+      # registry for anything, and it tries again by itself.
+      - name: Find the version of Maven
+        id: maven
+        run: |
+          version="$(mvn -B --version | sed -nE '1s/^Apache Maven ([^ ]+).*/\1/p')"
+          test -n "${version}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      - name: Restore the Maven plugins
+        id: maven-plugins
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/maven-plugins
+          key: maven-plugins-${{ runner.os }}-${{ steps.maven.outputs.version }}-${{ hashFiles('scripts/fetch-maven-plugins.sh') }}
+      - name: Fetch the Maven plugins
+        if: steps.maven-plugins.outputs.cache-hit != 'true'
+        run: scripts/fetch-maven-plugins.sh "${RUNNER_TEMP}/maven-plugins"
+      # Right away, and not at the end of the job: a test that fails later does not
+      # send the next run to Maven Central again.
+      - name: Keep the Maven plugins
+        if: steps.maven-plugins.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/maven-plugins
+          key: ${{ steps.maven-plugins.outputs.cache-primary-key }}
       - name: Run stock Docker, Cargo, Git LFS and package client tests
+        env:
+          PLOMBIR_GIT_TEST_MAVEN_PLUGINS: ${{ runner.temp }}/maven-plugins
         run: >-
           cargo nextest run -p rg-http --test integration --run-ignored only
           -E 'test(/^oci_live_client_tests::/) | test(/^lfs_locks_stock_client_tests::/)

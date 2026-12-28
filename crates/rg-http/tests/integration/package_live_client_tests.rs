@@ -57,19 +57,30 @@ fn maven_project(artifact: &str, version: &str, registry: &str, dependency: &str
     )
 }
 
+/// A local repository with the plugins of Maven, which
+/// `scripts/fetch-maven-plugins.sh` fills. Without one Maven fetches them from
+/// Maven Central; with one it is not asked for anything.
+const MAVEN_PLUGINS: &str = "PLOMBIR_GIT_TEST_MAVEN_PLUGINS";
+
 // Multi-threaded because `Command::output()` blocks while the test server runs
 // as another Tokio task in this process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "drives the stock mvn client and needs Maven Central; run with --ignored"]
+#[ignore = "drives the stock mvn client and needs Maven Central or PLOMBIR_GIT_TEST_MAVEN_PLUGINS; run with --ignored"]
 async fn mvn_deploys_a_release_and_a_snapshot_and_resolves_both() {
     let (registry, token) = registry("mvnliveowner", "maven").await;
     let sandbox = tempfile::tempdir().unwrap();
     let settings = sandbox.path().join("settings.xml");
+    let plugins = std::env::var(MAVEN_PLUGINS).ok();
+    // Nothing listens there, so a plugin that is missing fails at once.
+    let central = plugins.as_ref().map_or("", |_| {
+        "<mirrors><mirror><id>central</id><mirrorOf>central</mirrorOf>\
+         <url>http://127.0.0.1:9/</url></mirror></mirrors>"
+    });
     write(
         &settings,
         &format!(
             "<settings><servers><server><id>plombir</id><username>mvnliveowner</username>\
-             <password>{token}</password></server></servers></settings>"
+             <password>{token}</password></server></servers>{central}</settings>"
         ),
     );
     let mvn = |directory: &Path, repository: &str, goals: &[&str]| {
@@ -82,6 +93,13 @@ async fn mvn_deploys_a_release_and_a_snapshot_and_resolves_both() {
                     "-Dmaven.repo.local={}",
                     sandbox.path().join(repository).display()
                 ))
+                // Read after the one above, and never written to: what this
+                // test publishes is in neither until a registry gives it.
+                .args(
+                    plugins
+                        .iter()
+                        .map(|plugins| format!("-Dmaven.repo.local.tail={plugins}")),
+                )
                 .args(goals),
         )
     };
@@ -123,6 +141,8 @@ async fn mvn_deploys_a_release_and_a_snapshot_and_resolves_both() {
         );
         let said = mvn(&consumer, "consumer", &["compile"]);
         assert!(!said.contains("Checksum validation failed"), "{said}");
+        let library = format!("Downloaded from plombir: {registry}/com/example/live/live-lib/");
+        assert!(said.contains(&library), "{said}");
     }
 }
 
