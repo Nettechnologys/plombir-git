@@ -720,10 +720,12 @@ mod tests {
         let app = Router::new()
             .route(
                 "/read",
-                axum::routing::post(|body: Result<Bytes, _>| async move {
-                    let _: Result<Bytes, axum::extract::rejection::BytesRejection> = body;
-                    "it did not arrive"
-                }),
+                axum::routing::post(
+                    |body: Result<Bytes, axum::extract::rejection::BytesRejection>| async move {
+                        drop(body);
+                        "it did not arrive"
+                    },
+                ),
             )
             .route(
                 "/upgrade",
