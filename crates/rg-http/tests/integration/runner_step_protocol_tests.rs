@@ -3476,14 +3476,23 @@ async fn run_within(
         None
     };
 
+    // The pipeline of a push is started after its answer, so it may be newer than the
+    // one that was asked for next.
+    let event = match started {
+        Started::Push => "push",
+        Started::Dispatch(_) => "workflow_dispatch",
+        Started::PullRequest => "pull_request",
+    };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
     let (pipeline, jobs) = loop {
         let (pipelines, _) =
-            rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo_id, 0, 1)
+            rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo_id, 0, 10)
                 .await
                 .unwrap();
-        let mut state = "no pipeline".to_owned();
-        if let Some(pipeline) = pipelines.into_iter().next() {
+        let mut state = format!("no pipeline of `{event}`");
+        let of_the_event =
+            |pipeline: &rg_db::entities::pipeline::Model| pipeline.trigger_type == event;
+        if let Some(pipeline) = pipelines.into_iter().find(of_the_event) {
             let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline.id)
                 .await
                 .unwrap();
