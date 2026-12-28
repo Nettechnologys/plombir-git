@@ -376,6 +376,7 @@ mod request_cancellation_tests;
 mod request_log_tests;
 
 mod interrupted_operation_tests;
+mod pr_event_writer_guard;
 
 mod repository_name_key_tests;
 

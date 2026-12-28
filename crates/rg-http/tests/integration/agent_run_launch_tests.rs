@@ -2623,7 +2623,9 @@ async fn a_round_takes_the_repository_before_what_its_run_names() {
         .await;
 
     assert_eq!(f.runs_by_id().await.len(), 2, "the mention started a round");
-    assert_eq!(taken_for_the_run(&f).await, ["repository", "run"]);
+    let taken = taken_for_the_run(&f).await;
+    // The comment has its transaction, which begins with the repository as well.
+    assert_eq!(taken, ["repository", "repository", "run"]);
 }
 
 // ── What a run reads of other people's text (card_dcf93bf54722) ────────────

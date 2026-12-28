@@ -7,6 +7,7 @@ use sea_orm::*;
 use crate::entities::pull_request::{self, ActiveModel, Entity as PrEntity, Model as PullRequest};
 use crate::entities::{issue, repository};
 use crate::exact;
+use crate::namespace_locks::RepositoryTransaction;
 
 /// Find a PR by database ID.
 pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<PullRequest>> {
@@ -914,51 +915,48 @@ async fn disarm_auto_merge_attempt(
     by: Option<i64>,
     reason: &str,
 ) -> Result<bool> {
-    let transaction = db
-        .begin()
-        .await
-        .context("db: begin failed auto-merge cleanup")?;
-    let changed = PrEntity::update_many()
-        .col_expr(pull_request::Column::AutoMergeEnabled, Expr::value(false))
-        .col_expr(
-            pull_request::Column::AutoMergeStrategy,
-            Expr::value(Option::<String>::None),
-        )
-        .col_expr(
-            pull_request::Column::AutoMergeEnabledById,
-            Expr::value(Option::<i64>::None),
-        )
-        .col_expr(
-            pull_request::Column::AutoMergeEnabledAt,
-            Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
-        )
-        .col_expr(
-            pull_request::Column::UpdatedAt,
-            Expr::value(chrono::Utc::now()),
-        )
-        .filter(auto_merge_attempt(attempt))
-        .exec(&transaction)
-        .await
-        .context("db: clear failed auto-merge attempt")?
-        .rows_affected
-        > 0;
-    if changed {
-        super::pr_event_ops::record(
-            &transaction,
-            attempt.repo_id,
-            attempt.id,
-            by,
-            "auto_merge_disabled",
-            None,
-            serde_json::json!({"reason": reason}),
-        )
-        .await?;
-    }
-    transaction
-        .commit()
-        .await
-        .context("db: commit failed auto-merge cleanup")?;
-    Ok(changed)
+    let named = by.as_slice();
+    crate::contention::retry_transaction("call off an auto-merge", || async move {
+        let transaction = RepositoryTransaction::begin(db, attempt.repo_id, named).await?;
+        let changed = PrEntity::update_many()
+            .col_expr(pull_request::Column::AutoMergeEnabled, Expr::value(false))
+            .col_expr(
+                pull_request::Column::AutoMergeStrategy,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(
+                pull_request::Column::AutoMergeEnabledById,
+                Expr::value(Option::<i64>::None),
+            )
+            .col_expr(
+                pull_request::Column::AutoMergeEnabledAt,
+                Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+            )
+            .col_expr(
+                pull_request::Column::UpdatedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(auto_merge_attempt(attempt))
+            .exec(&*transaction)
+            .await
+            .context("db: clear failed auto-merge attempt")?
+            .rows_affected
+            > 0;
+        if changed {
+            super::pr_event_ops::record_in(
+                &transaction,
+                attempt.id,
+                by,
+                "auto_merge_disabled",
+                None,
+                serde_json::json!({"reason": reason}),
+            )
+            .await?;
+        }
+        transaction.commit("failed auto-merge cleanup").await?;
+        Ok(changed)
+    })
+    .await
 }
 
 fn auto_merge_attempt(attempt: &PullRequest) -> Condition {
