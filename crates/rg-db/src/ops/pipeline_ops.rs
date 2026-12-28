@@ -3816,7 +3816,7 @@ async fn settle_runner_work(
 /// makes it.
 pub async fn assign_job(db: &DatabaseConnection, job_id: i64, runner_id: i64) -> Result<bool> {
     crate::ops::runner_ops::mark_polling_runner_online(db, runner_id).await?;
-    let Some(job) = get_job(db, job_id).await? else {
+    let Some(job) = get_job_without_log(db, job_id).await? else {
         return Ok(false);
     };
     assign_job_with_snapshot(db, &job, runner_id, None).await
