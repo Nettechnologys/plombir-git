@@ -63,7 +63,15 @@ fn words(of: &str) -> Option<Vec<&'static str>> {
 /// The entity a variable `of` is a row of at `at`, if the function says so: with its type,
 /// or by naming the rows of no other entity.
 fn declared<'a>(code: &'a str, at: usize, of: &str) -> Option<&'a str> {
-    let function = code[..at].rfind("fn ").unwrap_or(0);
+    // Not one that is written inside of it, before `at`.
+    let function = code[..at]
+        .rmatch_indices("fn ")
+        .map(|(function, _)| function)
+        .find(|function| {
+            let body = code[*function..at].find('{');
+            body.is_none_or(|body| inside(code, function + body).end >= at)
+        })
+        .unwrap_or(0);
     let mut named: Vec<&str> = ["::ActiveModel", "::Model"]
         .iter()
         .flat_map(|rows| code[function..at].match_indices(rows))
@@ -227,16 +235,17 @@ fn compared(source: &str) -> Vec<(usize, String, Vec<String>)> {
             let value = next + 2;
             let value = value + (source[value..].len() - source[value..].trim_start().len());
             if source[value..].starts_with('"') {
-                let ends = source[value + 1..].find('"').unwrap();
-                add(at, of, literals(source, value..value + ends + 2));
+                if let Some(ends) = source[value + 1..].find('"') {
+                    add(at, of, literals(source, value..value + ends + 2));
+                }
             }
         } else if code[next..].starts_with("= Set(") {
             let open = next + "= Set".len();
             add(at, of, literals(source, inside(&code, open)));
         } else if before.ends_with("==") || before.ends_with("!=") {
             let value = source[..before.len() - 2].trim_end();
-            if let Some(word) = value.strip_suffix('"') {
-                let word = &word[word.rfind('"').unwrap() + 1..];
+            let word = value.strip_suffix('"');
+            if let Some((_, word)) = word.and_then(|word| word.rsplit_once('"')) {
                 add(at, of, vec![word.to_string()]);
             }
         } else if let Some(list) = before.strip_suffix(".contains(") {
@@ -356,6 +365,7 @@ fn a_word_of_another_table_is_seen_in_each_form() {
         r#"let row: &entities::pipeline_job::Model = it; if row.status == "cancelled" {}"#,
         r#"let job: &pipeline_job_step::Model = it; if job.status == "canceled" {}"#,
         r#"let rows: Vec<delivery::ActiveModel> = it; for mut row in rows { row.status = Set("canceled".into()); }"#,
+        r#"let row: &pipeline_job::Model = it; fn inner() {} if row.status == "succeeded" {}"#,
         // Whose it is has to be known for these two words.
         r#"if row.status == "canceled" {}"#,
     ] {

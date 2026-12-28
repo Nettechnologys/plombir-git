@@ -21,6 +21,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use rg_db::entities::repository;
 use sea_orm::DatabaseConnection;
+use tokio::sync::Semaphore;
 
 use crate::operation_lock::{self, OperationLock, Subject};
 use crate::platform::held_directory::HeldDirectory;
@@ -28,6 +29,13 @@ use crate::platform::held_directory::HeldDirectory;
 /// How long somebody who reads waits for a rename under way. It also moves files, which
 /// can take any time.
 const PATIENCE: Duration = Duration::from_secs(2);
+
+/// How many requests wait for a rename at once, of any repository. Whoever may read a
+/// public one is let in without a name, and each request that waits keeps its connection.
+/// One more is asked to come again at once.
+const REQUESTS_THAT_WAIT: usize = 64;
+
+static PLACES_TO_WAIT: Semaphore = Semaphore::const_new(REQUESTS_THAT_WAIT);
 
 /// How often a repository is looked for that has another name each time, or a directory
 /// opened that is another one by the time the row was read.
@@ -82,6 +90,16 @@ async fn settled(repo_root: &Path, repo_id: i64) -> Result<OperationLock> {
     })
 }
 
+/// [`settled`], for a request: it takes one of `places` while it waits.
+async fn settled_for_request(
+    places: &Semaphore,
+    repo_root: &Path,
+    repo_id: i64,
+) -> Result<OperationLock> {
+    let _place = places.try_acquire().map_err(|_| is_moving())?;
+    settled(repo_root, repo_id).await
+}
+
 /// Wait until `directory` is there, or repository `repo_id` has come to rest without it.
 /// For whoever opens it by its name afterwards. Whether it was there at once.
 pub async fn wait_until_it_is_there(
@@ -89,9 +107,10 @@ pub async fn wait_until_it_is_there(
     directory: &Path,
     repo_id: i64,
 ) -> Result<bool> {
-    let was_there = !is_missing(&try_open(directory).await);
+    let there = tokio::fs::metadata(directory).await;
+    let was_there = !matches!(there, Err(error) if error.kind() == io::ErrorKind::NotFound);
     if !was_there {
-        settled(repo_root, repo_id).await?;
+        settled_for_request(&PLACES_TO_WAIT, repo_root, repo_id).await?;
     }
     Ok(was_there)
 }
@@ -118,7 +137,8 @@ pub async fn hold_directory(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound && at_rest.is_none() => {
-                at_rest = Some(settled(repo_root, found.id).await?);
+                let settled = settled_for_request(&PLACES_TO_WAIT, repo_root, found.id);
+                at_rest = Some(settled.await?);
             }
             Err(error) => return Err(unusable(directory, &error)),
         }
@@ -236,6 +256,7 @@ mod tests {
         // Nobody who has read is in the way of the next one.
         operation_lock::take(root, subject).await.unwrap();
     }
+
     /// The directory is opened while the name is another repository's, which has given
     /// it back by the time the row is read.
     #[tokio::test]
@@ -273,5 +294,27 @@ mod tests {
 
         let held = held.await.unwrap().unwrap();
         assert_eq!(whose(&held).unwrap(), "app");
+    }
+
+    /// One that finds no place to wait is answered at once, and has not kept one.
+    #[tokio::test]
+    async fn only_so_many_requests_wait_for_a_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let subject = Subject::Repository(7);
+        let rename = operation_lock::take(root.path(), subject).await.unwrap();
+        let places = Semaphore::new(1);
+        let ask = || settled_for_request(&places, root.path(), 7);
+        let waiting = ask();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        let begun = std::time::Instant::now();
+        let refused = ask().await.map(drop).unwrap_err();
+        assert!(refused.is::<crate::error::TryAgain>(), "{refused:#}");
+        assert!(begun.elapsed() < PATIENCE, "it waited");
+
+        drop(rename);
+        waiting.await.unwrap();
+        ask().await.unwrap();
     }
 }
