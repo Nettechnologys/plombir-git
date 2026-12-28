@@ -8996,7 +8996,15 @@ esac
             .unwrap();
         assert_eq!(completed.status, "success", "{:?}", completed.log);
         let log = completed.log.unwrap_or_default();
-        assert!(log.contains("secret=***"));
+        let at_the_ends = || {
+            let begin: String = log.chars().take(400).collect();
+            let end: String = log
+                .chars()
+                .skip(log.chars().count().saturating_sub(1200))
+                .collect();
+            format!("{} bytes: {begin:?} … {end:?}", log.len())
+        };
+        assert!(log.contains("secret=***"), "{}", at_the_ends());
         // Nor a part of it where the middle of the log was left out.
         assert!(log.contains(" omitted here"));
         assert!(!log.contains("super") && !log.contains("value"));
