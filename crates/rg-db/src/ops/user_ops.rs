@@ -180,7 +180,7 @@ async fn lock_administrators_and_touch(
             .await?;
     let mut administrators: Vec<i64> = locked
         .into_values()
-        .filter(|account| is_open_administrator(account))
+        .filter(is_open_administrator)
         .map(|account| account.id)
         .collect();
     administrators.sort_unstable();
