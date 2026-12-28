@@ -34,6 +34,11 @@ impl RunningServer {
         server
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
     /// Stop it the way a supervisor does.
     pub(crate) fn stop(mut self) {
         let pid = libc::pid_t::try_from(self.0.id()).expect("a process id");

@@ -334,7 +334,10 @@ On Linux with glibc, the server limits malloc to two arenas before starting
 worker threads. To override this for a measured high-concurrency deployment,
 set `MALLOC_ARENA_MAX` in the **server process** environment. For Docker, pass
 it through the service's `environment:` block; placing it only in the Compose
-`.env` file does not pass it into the container.
+`.env` file does not pass it into the container. The server
+gives memory it is done with back to the system when it has little to do and
+there is much of it, as a rule within half a minute; there is nothing to
+set.
 
 ### Password checks under load
 
