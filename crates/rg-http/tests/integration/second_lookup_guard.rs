@@ -28,6 +28,7 @@ const LOOKUPS: &[&str] = &[
     "find_repo_and_namespace_for_registry",
     "find_personal_by_owner_and_name",
     "find_in_namespace_by_name_key",
+    "find_in_namespace_in_any_case",
 ];
 
 const SCANNED: &[&str] = &[
