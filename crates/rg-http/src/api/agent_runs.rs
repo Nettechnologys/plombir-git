@@ -7,6 +7,8 @@
 //! - `POST …/agent-runs/{id}/cancel` — cancel a run. The same transition the
 //!   CI cancel of the run's pipeline takes ([`cancel_response`]), so every
 //!   door refuses the same people.
+//! - `POST …/issues/{number}/agent-question` — a run asks on its issue
+//!   (`rg_core::agent::question`); nobody but a run is let in.
 //! - `GET /users/bots/{bot}/agent-runs` — the bot's owner's page of its runs,
 //!   in every repository.
 //!
@@ -19,7 +21,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::auth::AuthUser;
@@ -57,6 +59,17 @@ pub(crate) fn withdrawn_answer(
     }
 }
 
+/// The question a run ended with.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AgentRunQuestion {
+    /// The comment on the run's issue that asks it; `null` once that is deleted.
+    pub comment_id: Option<i64>,
+    /// The page of that comment, on a server that knows its external URL.
+    pub url: Option<String>,
+    /// Whether a comment on the issue that mentions the bot would start its next run.
+    pub waiting: bool,
+}
+
 /// One agent run, as an issue page or the bot's owner reads it.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AgentRunResponse {
@@ -65,12 +78,14 @@ pub struct AgentRunResponse {
     pub bot: Option<String>,
     /// `owner/name` of the run's repository.
     pub repository: Option<String>,
-    /// `queued`, `running`, `succeeded`, `failed`, `timed_out` or
-    /// `cancelled`.
+    /// `queued`, `running`, `succeeded`, `asked`, `failed`, `timed_out` or
+    /// `cancelled`. A run that `asked` has ended with a `question`; the answer starts
+    /// another run.
     pub status: String,
     /// Whether the run is still under way.
     pub active: bool,
-    /// 1 for the run of an issue, then one more per review iteration.
+    /// 1 for the run of an issue, then one more per review iteration, and one more for
+    /// each run an answer started.
     pub iteration: i64,
     /// The issue the run works on, if it still exists.
     pub issue_number: Option<i64>,
@@ -79,6 +94,8 @@ pub struct AgentRunResponse {
     /// The pipeline of the run's latest attempt, whose page streams its log.
     pub pipeline_id: Option<i64>,
     pub failure_reason: Option<String>,
+    /// What the run asked, if that is how it ended.
+    pub question: Option<AgentRunQuestion>,
     /// Who asked for the run.
     pub triggered_by: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -148,6 +165,23 @@ async fn describe(
             }
             _ => false,
         };
+        let question = rg_core::agent::question::asked_by(db, &run)
+            .await
+            .map_err(AppError::from)?
+            .map(|asked| {
+                let page = repositories
+                    .get(&run.repository_id)
+                    .and_then(|full_name| full_name.split_once('/'))
+                    .zip(issue_number.zip(asked.comment_id));
+                AgentRunQuestion {
+                    comment_id: asked.comment_id,
+                    url: page.and_then(|((owner, name), (issue, comment))| {
+                        crate::html_url::Links::new(state, owner, name)
+                            .issue_comment(issue, comment)
+                    }),
+                    waiting: asked.is_waiting,
+                }
+            });
         let duration_secs = (run.finished_at.unwrap_or(now) - run.created_at)
             .num_seconds()
             .max(0);
@@ -162,6 +196,7 @@ async fn describe(
             pull_request_number,
             pipeline_id,
             failure_reason: run.failure_reason,
+            question,
             triggered_by: accounts.get(&run.triggered_by).cloned(),
             created_at: run.created_at,
             finished_at: run.finished_at,
@@ -219,6 +254,55 @@ pub async fn list_issue_agent_runs(
     {
         Ok(runs) => (StatusCode::OK, Json(runs)).into_response(),
         Err(error) => error.into_response(),
+    }
+}
+
+/// What an agent run asks.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AskQuestionRequest {
+    /// The question, in Markdown: at most 8192 characters.
+    #[serde(default)]
+    pub body: String,
+}
+
+/// POST /api/v1/repos/{owner}/{name}/issues/{number}/agent-question
+///
+/// Kept, not posted: the question appears on the issue once the run has ended.
+#[utoipa::path(
+    post,
+    path = "/repos/{owner}/{name}/issues/{number}/agent-question",
+    tag = "Issues",
+    params(
+        ("owner" = String, Path, description = "owner"),
+        ("name" = String, Path, description = "name"),
+        ("number" = i64, Path, description = "The number of the run's issue"),
+    ),
+    request_body(content = AskQuestionRequest),
+    responses(
+        (status = 202, description = "Kept, in place of an earlier one; posted once the run ends", body = serde_json::Value),
+        (status = 400, description = "The question is empty or too long", body = serde_json::Value),
+        (status = 403, description = "Not the issue of this run", body = serde_json::Value),
+        (status = 404, description = "No such issue, or no agent run makes this request", body = serde_json::Value),
+        (status = 409, description = "The run has ended, or has opened a pull request", body = serde_json::Value),
+    ),
+)]
+pub async fn ask_question(
+    State(state): State<AppState>,
+    Path((_owner, _name, number)): Path<(String, String, i64)>,
+    RepoAuthRead { repo, .. }: RepoAuthRead,
+    Json(request): Json<AskQuestionRequest>,
+) -> Response {
+    match rg_core::agent::question::ask(&state.db_pools(), repo.id, number, &request.body).await {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "status": "kept",
+                "message": "Your question is posted on the issue once this run has ended. End it \
+                            now, without opening a pull request.",
+            })),
+        )
+            .into_response(),
+        Err(error) => AppError::from(error).into_response(),
     }
 }
 

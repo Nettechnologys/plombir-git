@@ -28,6 +28,18 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Issue
         .context("db: find issue by id")
 }
 
+/// Hold issue `id` until the end of the transaction `tx`, and read it as it is then.
+///
+/// After the repository ([`super::administration_ops::lock_repository`]), and before
+/// the runs of agents on the issue. On SQLite the first of these has the writer's slot.
+pub async fn lock_issue(tx: &DatabaseTransaction, id: i64) -> Result<Option<Issue>> {
+    IssueEntity::find_by_id(id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .context("db: lock an issue")
+}
+
 /// Open or close an issue, and say whether it was not in that state yet. One that
 /// was keeps the time it was closed at and what closed it. One that is opened is
 /// closed by no merge that has begun ([`super::pull_request_ops::keep_issue_open`]),

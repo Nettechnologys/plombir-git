@@ -299,6 +299,7 @@ pub(crate) fn stamp_security(
         crate::api::agent_profiles::delete_agent_profile,
         crate::api::agent_runs::list_issue_agent_runs,
         crate::api::agent_runs::cancel_agent_run,
+        crate::api::agent_runs::ask_question,
         crate::api::agent_runs::list_bot_agent_runs,
         crate::api::agent_runs::cancel_bot_agent_run,
         // MCP over HTTP
@@ -755,6 +756,8 @@ pub(crate) fn stamp_security(
             crate::api::agent_profiles::AgentProfileRequest,
             crate::api::agent_profiles::AgentProfileResponse,
             crate::api::agent_runs::AgentRunResponse,
+            crate::api::agent_runs::AgentRunQuestion,
+            crate::api::agent_runs::AskQuestionRequest,
             crate::api::bots::CreateBotRequest,
             crate::api::bots::CreateBotTokenRequest,
             crate::api::bots::BotTokenResponse,

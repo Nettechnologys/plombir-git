@@ -60,7 +60,8 @@ pub struct AgentProfileRequest {
     /// Runs the bot may start in a day: 1 to 500, default 20.
     #[serde(default)]
     pub max_runs_per_day: Option<i64>,
-    /// Review iterations on one pull request: 1 to 50, default 5.
+    /// Review iterations on one pull request, and as many runs that answers to the bot's
+    /// questions start on one issue, counted apart: 1 to 50, default 5.
     #[serde(default)]
     pub max_iterations: Option<i64>,
     /// Hosts the bot's runs may reach on top of the instance's network

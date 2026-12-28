@@ -1678,6 +1678,11 @@ pub(crate) fn build_all_routes(
         )
         .post(
             RepoAuthRead,
+            "/repos/{owner}/{name}/issues/{number}/agent-question",
+            api::agent_runs::ask_question,
+        )
+        .post(
+            RepoAuthRead,
             "/repos/{owner}/{name}/issues/{number}/comments",
             api::issues::add_comment,
         )

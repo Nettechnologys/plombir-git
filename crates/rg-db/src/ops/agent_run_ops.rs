@@ -105,7 +105,8 @@ pub async fn write_ref_prefixes(
     Ok(prefixes.into_iter().flatten().collect())
 }
 
-/// Record that run `run_id` opened pull request `pr_id`.
+/// Record that run `run_id` opened pull request `pr_id`. What it was about to ask it
+/// does not ask any more, whatever becomes of the pull request.
 ///
 /// Conditional on the run having opened none yet, so two pull requests racing
 /// out of one run cannot both claim it; `false` means another one already did.
@@ -114,17 +115,28 @@ pub async fn record_opened_pull_request(
     run_id: i64,
     pr_id: i64,
 ) -> Result<bool> {
-    let updated = RunEntity::update_many()
-        .col_expr(
-            agent_run::Column::ResultPullRequestId,
-            sea_query::Expr::value(pr_id),
-        )
-        .filter(agent_run::Column::Id.eq(run_id))
-        .filter(agent_run::Column::ResultPullRequestId.is_null())
-        .exec(db)
-        .await
-        .context("db: record the pull request an agent run opened")?;
-    Ok(updated.rows_affected == 1)
+    crate::contention::retry_transaction("record what an agent run opened", || async move {
+        let txn = db
+            .begin()
+            .await
+            .context("db: begin recording what an agent run opened")?;
+        let updated = RunEntity::update_many()
+            .col_expr(
+                agent_run::Column::ResultPullRequestId,
+                sea_query::Expr::value(pr_id),
+            )
+            .filter(agent_run::Column::Id.eq(run_id))
+            .filter(agent_run::Column::ResultPullRequestId.is_null())
+            .exec(&txn)
+            .await
+            .context("db: record the pull request an agent run opened")?;
+        super::agent_run_question_ops::forget_unasked(&txn, run_id).await?;
+        txn.commit()
+            .await
+            .context("db: commit what an agent run opened")?;
+        Ok(updated.rows_affected == 1)
+    })
+    .await
 }
 
 /// Take one run of `bot_id`'s daily allowance for `day` (`YYYY-MM-DD`, UTC),

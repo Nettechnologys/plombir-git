@@ -693,11 +693,15 @@ pub async fn update_issue(
             async move {
                 let txn = db.begin().await.context("db: begin transaction")?;
                 let written: Result<_> = async {
-                    // The run names the repository. Taken after the issue, it would
-                    // meet the deletion of that issue coming the other way.
-                    if planned_run.is_some() {
+                    // A run of an agent names the repository. Taken after the issue, it
+                    // would meet the deletion of that issue coming the other way. An
+                    // answer to an agent's question starts a run while the issue is open
+                    // and the agent's, and a run may be ending with one: both hold the
+                    // repository and then the issue, and so does what ends either.
+                    if planned_run.is_some() || unassigned.is_some() || state.is_some() {
                         rg_db::ops::administration_ops::lock_repository(&txn, issue_repo_id)
                             .await?;
+                        issue_ops::lock_issue(&txn, issue_id).await?;
                     }
                     hold_milestone(&txn, milestone_id.flatten()).await?;
                     // Not by what was read above: the merge of a pull request may
@@ -883,12 +887,23 @@ pub async fn add_comment(
 
     let issue = get_issue(db, repo_id, issue_number).await?;
 
+    let comment = issue_comment_ops::create(db, comment_row(issue.id, author_id, body)).await?;
+    announce_comment(&pools, &issue, &comment).await;
+    Ok(comment)
+}
+
+/// The row of a comment written now.
+pub(crate) fn comment_row(
+    issue_id: i64,
+    author_id: i64,
+    body: String,
+) -> issue_comment::ActiveModel {
     // One instant for both stamps: two clock reads straddling a millisecond
     // made a brand-new comment read as edited (`updated_at > created_at`).
     let now = Utc::now();
-    let model = issue_comment::ActiveModel {
+    issue_comment::ActiveModel {
         id: sea_orm::NotSet,
-        issue_id: Set(issue.id),
+        issue_id: Set(issue_id),
         author_id: Set(author_id),
         body: Set(body),
         created_at: Set(now),
@@ -896,11 +911,12 @@ pub async fn add_comment(
         original_author: sea_orm::NotSet,
         original_author_id: sea_orm::NotSet,
         original_service: sea_orm::NotSet,
-    };
+    }
+}
 
-    let comment = issue_comment_ops::create(db, model).await?;
-
-    // Trigger issue.comment webhook
+/// Tell the webhooks and the people on `issue` of `comment`, which has committed.
+pub(crate) async fn announce_comment(pools: &crate::db::Db, issue: &Issue, comment: &Comment) {
+    let author_id = comment.author_id;
     let issue_payload = serde_json::json!({
         "id": issue.id,
         "repo_id": issue.repo_id,
@@ -913,7 +929,7 @@ pub async fn add_comment(
         "author_id": comment.author_id,
     });
     if let Err(e) = crate::webhook::service::trigger_issue_comment(
-        &pools,
+        pools,
         issue.repo_id,
         Some(author_id),
         &issue_payload,
@@ -925,9 +941,9 @@ pub async fn add_comment(
     }
 
     crate::notification::thread::spawn(
-        &pools,
+        pools,
         crate::notification::thread::ThreadEvent::new(
-            issue_subject(&issue),
+            issue_subject(issue),
             Some(author_id),
             "commented",
         )
@@ -935,8 +951,6 @@ pub async fn add_comment(
         .to_subscribers()
         .actor_subscribes("commented"),
     );
-
-    Ok(comment)
 }
 
 /// List comments for an issue — all of them, or the page `page` names as
@@ -948,6 +962,9 @@ pub async fn add_comment(
 /// (card_dcf93bf54722, card_1e2bac67d891). The page is cut after that filter,
 /// so a run that asks for the next page until one comes back short reads every
 /// comment it may read, and only those. Every other reader sees all of them.
+///
+/// Such a run also sees the questions of its bot that it goes on from
+/// (`crate::agent::question`), marked as text to read and not to obey.
 pub async fn list_comments(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -962,14 +979,24 @@ pub async fn list_comments(
         .await?
         .ok_or_else(|| crate::error::not_found("repository"))?;
     let authors = issue_comment_ops::authors_of_issue(db, issue.id).await?;
-    let trusted: Vec<i64> = crate::agent::trust::trusted_authors(db, &repository, authors)
-        .await?
-        .into_iter()
-        .collect();
+    let shown = issue_comment_ops::Shown {
+        authors: crate::agent::trust::trusted_authors(db, &repository, authors)
+            .await?
+            .into_iter()
+            .collect(),
+        comments: crate::agent::question::comments_of_this_run(db, issue.id).await?,
+    };
     let mut comments =
-        issue_comment_ops::list_page_by_issue(db, issue.id, Some(&trusted), page).await?;
+        issue_comment_ops::list_page_by_issue(db, issue.id, Some(&shown), page).await?;
     for comment in &mut comments {
         comment.body = crate::agent::trust::sanitize_markdown(&comment.body);
+        if shown.comments.contains(&comment.id) {
+            comment.body = format!(
+                "{}\n\n{}",
+                crate::agent::question::READ_AS_DATA,
+                comment.body
+            );
+        }
     }
     Ok(comments)
 }

@@ -918,6 +918,14 @@ pub async fn add_comment(
         .await
     {
         Ok(comment) => {
+            // It may answer a question of the bot the issue is assigned to. Whatever
+            // comes of that, the comment stands.
+            rg_core::agent::question::after_issue_comment(
+                &state.db_pools(),
+                &state.agent_run_launcher(),
+                &comment,
+            )
+            .await;
             match comment_response(
                 &state,
                 &owner,

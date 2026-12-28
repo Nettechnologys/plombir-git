@@ -90,7 +90,7 @@ pub async fn after_review_mention(
 /// Whether `text` mentions the account `username` — by the same reading of
 /// `@names` the notifications use, so code and e-mail addresses mention
 /// nobody.
-fn mentions(username: &str, text: &str) -> bool {
+pub(super) fn mentions(username: &str, text: &str) -> bool {
     crate::notification::thread::mentioned_usernames(text)
         .iter()
         .any(|name| name.eq_ignore_ascii_case(username))
@@ -108,7 +108,7 @@ fn iterable(bot: &user::Model, pr: &pull_request::Model) -> bool {
 
 /// The refusals a mention by somebody who may not start a run gets: written
 /// down, never said.
-fn said_out_loud(refusal: &Refusal) -> bool {
+pub(super) fn said_out_loud(refusal: &Refusal) -> bool {
     !matches!(refusal.reason, "not_a_person" | "assigner_cannot_write")
 }
 
