@@ -283,7 +283,8 @@ fn calls_a_gate(
 /// A gate asked there is asked before the body is read, and the handler does not
 /// run without its answer. Only a parameter that *is* the extractor counts:
 /// `Option<LockWriter>` and `Result<LockWriter, _>` let the handler run after a
-/// refusal, and a path names some other module's type.
+/// refusal, and a path names some other module's type. Nor does one that is taken from
+/// the whole request, body included, for it may read that first.
 fn extractors_asked(text: &str, name: &str, gates: &[&str]) -> Vec<(String, bool)> {
     let params = signature_params(text, name).unwrap_or_default();
     let taken: Vec<&str> = params
@@ -294,6 +295,10 @@ fn extractors_asked(text: &str, name: &str, gates: &[&str]) -> Vec<(String, bool
     extractor_impls(text)
         .into_iter()
         .filter(|(extractor, _)| taken.contains(&extractor.as_str()))
+        .filter(|(_, block)| {
+            let header = block.split('{').next().unwrap_or_default();
+            header.contains("FromRequestParts<")
+        })
         .map(|(extractor, body)| {
             let asks = gates.iter().any(|gate| calls(&body, gate));
             (extractor, asks)
@@ -332,6 +337,15 @@ impl FromRequestParts<AppState> for Writer {
 impl FromRequestParts<AppState> for Anybody {
     async fn from_request_parts() { /* check_write_for() */ }
 }
+impl FromRequest<AppState> for Late {
+    async fn from_request() {
+        read();
+        repo_access::check_write_for();
+    }
+}
+pub async fn late(caller: Late) {
+    act()
+}
 pub async fn gated(Writer { repo }: Writer, Json(body): Json<Body>) {
     act(repo)
 }
@@ -367,6 +381,7 @@ pub async fn asks() {
         "borrowed",
         "open",
         "open_and_asks",
+        "late",
         "not_declared",
     ] {
         assert!(!gated(name), "`{name}` passes for a gated handler");
