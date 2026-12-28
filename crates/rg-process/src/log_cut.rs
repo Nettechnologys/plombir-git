@@ -195,7 +195,7 @@ pub struct Uncut {
 
 struct Values {
     list: Vec<String>,
-    /// Made when the log is cut, or before.
+    /// Made once the log is to be cut: most logs never are.
     fours: OnceLock<Fours>,
 }
 
@@ -245,32 +245,50 @@ impl Uncut {
 
     /// Of a job all of whose secrets are known.
     pub fn of_secrets(secrets: &[String]) -> Self {
-        let values = Arc::new(Values {
-            list: secrets
-                .iter()
-                .filter(|value| value.len() >= MIN_FRAGMENT_BYTES)
-                .cloned()
-                .collect(),
-            fours: OnceLock::new(),
-        });
-        let bytes: usize = values.list.iter().map(String::len).sum();
-        if bytes > AT_ONCE_BYTES {
-            // Long before the log is long enough to be cut. If not, the cut waits.
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let values = values.clone();
-                runtime.spawn_blocking(move || {
-                    values.fours();
-                });
-            }
-        }
         Self {
-            values: Some(values),
+            values: Some(Arc::new(Values {
+                list: secrets
+                    .iter()
+                    .filter(|value| value.len() >= MIN_FRAGMENT_BYTES)
+                    .cloned()
+                    .collect(),
+                fours: OnceLock::new(),
+            })),
             asked: None,
         }
     }
 
+    /// A cut is certain now, and comes when the process has ended. The table for
+    /// many values is begun meanwhile; a cut that comes before it is done waits.
+    pub(crate) fn prepare(&self) {
+        let Some(values) = &self.values else { return };
+        if values.fours.get().is_some()
+            || values.list.iter().map(String::len).sum::<usize>() <= AT_ONCE_BYTES
+        {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let values = values.clone();
+            runtime.spawn_blocking(move || {
+                values.fours();
+            });
+        }
+    }
+
+    /// Whether the table of the job's own values has been made.
+    #[cfg(test)]
+    pub(crate) fn has_table(&self) -> bool {
+        self.values
+            .as_ref()
+            .is_some_and(|values| values.fours.get().is_some())
+    }
+
     /// Nor through `value`, which is masked however short it is.
     pub(crate) fn also(&mut self, value: &str) {
+        // Every place is taken already, or a cut goes beside a single byte.
+        if self.values.is_none() || value.len() < 2 {
+            return;
+        }
         let asked = self
             .asked
             .get_or_insert_with(|| Arc::new(Fours::for_values_of(ASKED_BYTES)));
@@ -506,6 +524,17 @@ mod tests {
             assert!(uncut.end_of_head(text) + 8 > text.len(), "{word:?}");
             assert!(uncut.start_of_tail(text) < 8, "{word:?}");
         }
+    }
+
+    /// A value that decides nothing takes no table: one of a single byte, or any
+    /// where no place is free.
+    #[test]
+    fn what_moves_no_cut_takes_no_table() {
+        assert!(asked(&["a", ""]).asked.is_none());
+        assert!(asked(&["a", "ab"]).asked.is_some());
+        let mut unknown = Uncut::of_unknown();
+        unknown.also("a value of some length");
+        assert!(unknown.asked.is_none());
     }
 
     /// Where there is no place to cut, that side is not shown at all.

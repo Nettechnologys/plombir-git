@@ -67,7 +67,11 @@ impl Printed {
             Stream::Stdout => (&mut parts.stdout, of_stdout),
             Stream::Stderr => (&mut parts.stderr, of_stderr),
         };
+        let whole = !kept.truncated();
         kept.push(bytes);
+        if whole && kept.truncated() {
+            parts.masks.prepare_a_cut();
+        }
         // The script of a job without steps gives no orders.
         if parts.step.is_some() {
             orders.push(bytes, &mut parts.masks);
@@ -199,5 +203,43 @@ impl Parts {
             return log;
         }
         mask_log(self.masks.mask().as_ref(), &log)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// card_a911d0721408: with many values the table that says where a log may be
+    /// cut takes megabytes, and most logs are never cut.
+    #[test]
+    fn the_table_for_a_cut_is_made_once_there_is_one() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        // What was given to the only thread for such work before this is done.
+        let work_is_done = || runtime.block_on(async { tokio::task::spawn_blocking(|| ()).await });
+        let _inside = runtime.enter();
+        let secret = "a long secret ".repeat(2000);
+        let uncut = Uncut::of_secrets(std::slice::from_ref(&secret));
+        let printed = Printed::default();
+        printed.job_begins(uncut.clone());
+
+        printed.process_begins(100);
+        printed.push(Stream::Stdout, &[b'.'; 100]);
+        let (stdout, stderr, of_the_job) = printed.process_ended();
+        assert_eq!(crate::log_of(&stdout, &stderr, &of_the_job).len(), 100);
+        cap_log("short".to_owned(), 100, &of_the_job);
+        work_is_done().unwrap();
+        assert!(!uncut.has_table(), "nothing was cut");
+
+        printed.process_begins(100);
+        printed.push(Stream::Stderr, secret.as_bytes());
+        work_is_done().unwrap();
+        assert!(uncut.has_table(), "the cut would wait for it");
+        let shown = printed.of_the_process();
+        assert!(shown.contains("bytes of stderr omitted here"), "{shown}");
+        assert!(!shown.contains("secret"), "{shown}");
     }
 }
