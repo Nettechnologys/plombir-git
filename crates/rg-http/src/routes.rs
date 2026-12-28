@@ -82,13 +82,20 @@ const LFS_PROTOCOL: Access = Foreign(Handler {
     ],
     note: "Git LFS batch protocol: per-operation gate, own envelope",
 });
-/// The LFS File Locking API gates in its handlers because the protocol
-/// spells its own refusals and the gate differs per operation: listing reads,
-/// locking, verifying and unlocking write, and a forced unlock administers.
-const LFS_LOCKS: Access = Foreign(Handler {
+/// The LFS File Locking API gates in its own module because the protocol
+/// spells its own refusals. Anybody who may read the repository may list its
+/// locks.
+const LFS_LOCKS_READ: Access = Foreign(Handler {
     module: "api/lfs_locks.rs",
-    gates: &["check_read_for", "check_write_for", "check_admin_for"],
-    note: "Git LFS locking protocol: per-operation gate, own envelope",
+    gates: &["check_read_for"],
+    note: "Git LFS locking protocol: read gate, own envelope",
+});
+/// Locking, verifying and unlocking write. That a forced unlock also asks for
+/// an administrator is no gate of the route: it is asked of that request alone.
+const LFS_LOCKS_WRITE: Access = Foreign(Handler {
+    module: "api/lfs_locks.rs",
+    gates: &["check_write_for"],
+    note: "Git LFS locking protocol: write gate, own envelope",
 });
 const RUNNER_TOKEN: Access = Foreign(Middleware {
     layer: RUNNER_AUTH_LAYER,
@@ -1129,6 +1136,9 @@ fn rubygems_protocol_routes(table: RouteTable) -> RouteTable {
         )
 }
 
+/// The most a sign-in, a registration or a proof of who somebody is may have.
+const CREDENTIALS_MAX_BYTES: usize = 64 * 1024;
+
 /// Build every route the server serves, and the access level of each.
 ///
 /// `auth_rate_limiter` is layered only onto the unauthenticated credential
@@ -1150,15 +1160,21 @@ pub(crate) fn build_all_routes(
     // same client-IP resolution as the global limiter. `layer()` returns the
     // same `MethodRouter<AppState>` type in both arms, so the attach-or-not
     // choice stays type-consistent.
-    let auth_rl = Wrap::plain(|mr: MethodRouter<AppState>| -> MethodRouter<AppState> {
-        match auth_rate_limiter {
-            Some(limiter) => mr.layer(axum::middleware::from_fn_with_state(
-                limiter.clone(),
-                rate_limit::rate_limit_middleware,
-            )),
-            None => mr,
-        }
-    });
+    //
+    // Whoever has no account yet or proves who they are sends these, so nothing is
+    // known about them when the body is read: it is a small form, and no more.
+    let auth_rl = Wrap::body_limit_behind(
+        CREDENTIALS_MAX_BYTES,
+        |mr: MethodRouter<AppState>| -> MethodRouter<AppState> {
+            match auth_rate_limiter {
+                Some(limiter) => mr.layer(axum::middleware::from_fn_with_state(
+                    limiter.clone(),
+                    rate_limit::rate_limit_middleware,
+                )),
+                None => mr,
+            }
+        },
+    );
     // Anonymous global search: the same per-client shape on a budget of its
     // own, spent only by requests that carry no session or token. `None` in
     // the test router for the same reason as `auth_rl`.
@@ -1207,6 +1223,7 @@ pub(crate) fn build_all_routes(
     // body-carrying method of a resource takes one; a limit on its `GET`
     // sibling never applied to anything.
     let limit_101mb = Wrap::body_limit(101 * 1024 * 1024);
+    let lfs_message = Wrap::body_limit(api::lfs::LFS_MESSAGE_MAX_BYTES);
     let lfs_upload_limit = Wrap::body_limit(rg_core::lfs::service::LFS_OBJECT_MAX_BYTES);
     let release_asset_limit = Wrap::body_limit(api::releases::RELEASE_ASSET_UPLOAD_MAX_BYTES);
     let avatar_limit = Wrap::body_limit(api::account::AVATAR_UPLOAD_MAX_BYTES);
@@ -1970,10 +1987,11 @@ pub(crate) fn build_all_routes(
             api::wiki::get_revision,
         )
         // ── Git LFS ────────────────────────────────────────────────────────
-        .post(
+        .post_with(
             LFS_PROTOCOL,
             "/repos/{owner}/{name}/lfs/objects/batch",
             api::lfs::batch,
+            &lfs_message,
         )
         .get(
             LFS_PROTOCOL,
@@ -1986,25 +2004,28 @@ pub(crate) fn build_all_routes(
             api::lfs::upload_object,
             &lfs_upload_limit,
         )
-        .post(
-            LFS_LOCKS,
+        .post_with(
+            LFS_LOCKS_WRITE,
             "/repos/{owner}/{name}/lfs/locks",
             api::lfs_locks::create_lock,
+            &lfs_message,
         )
         .get(
-            LFS_LOCKS,
+            LFS_LOCKS_READ,
             "/repos/{owner}/{name}/lfs/locks",
             api::lfs_locks::list_locks,
         )
-        .post(
-            LFS_LOCKS,
+        .post_with(
+            LFS_LOCKS_WRITE,
             "/repos/{owner}/{name}/lfs/locks/verify",
             api::lfs_locks::verify_locks,
+            &lfs_message,
         )
-        .post(
-            LFS_LOCKS,
+        .post_with(
+            LFS_LOCKS_WRITE,
             "/repos/{owner}/{name}/lfs/locks/{id}/unlock",
             api::lfs_locks::unlock,
+            &lfs_message,
         )
         .get(
             RepoAdmin,

@@ -11,6 +11,9 @@
   const repo = $derived(page.params.repo!);
   let artifactDays = $state(30);
   let cacheDays = $state(7);
+  // Empty: the setting of the server holds.
+  let logDays = $state<number | null>(null);
+  let defaultLogDays = $state<number | null>(null);
   let loading = $state(true);
   // The numbers above are placeholders until the policy is here: a form over
   // them would save the placeholders.
@@ -27,6 +30,8 @@
     routeGeneration += 1;
     artifactDays = 30;
     cacheDays = 7;
+    logDays = null;
+    defaultLogDays = null;
     loading = true;
     loaded = false;
     busy = false;
@@ -42,6 +47,8 @@
   function fillPolicy(policy: CiRetentionPolicy) {
     artifactDays = policy.artifact_retention_days;
     cacheDays = policy.cache_retention_days;
+    logDays = policy.log_retention_days ?? null;
+    defaultLogDays = policy.default_log_retention_days ?? null;
   }
 
   async function load(expectedOwner: string, expectedRepo: string, expectedRoute: number) {
@@ -81,6 +88,7 @@
     const policy = {
       artifact_retention_days: artifactDays,
       cache_retention_days: cacheDays,
+      log_retention_days: logDays ?? null,
     };
     try {
       busy = true;
@@ -115,6 +123,7 @@
         message = t('settings.retention.cleaned', {
           artifacts: result.artifacts_deleted,
           caches: result.caches_deleted,
+          logs: result.logs_deleted,
         }) + (result.failures ? ` ${t('settings.retention.cleanup_failures', { count: result.failures })}` : '');
         error = '';
       }
@@ -141,6 +150,11 @@
       <input id="artifact-days" type="number" min="1" max="3650" bind:value={artifactDays} disabled={busy} required />
       <label for="cache-days">{t('settings.retention.cache_days')}</label>
       <input id="cache-days" type="number" min="1" max="3650" bind:value={cacheDays} disabled={busy} required />
+      <label for="log-days">{t('settings.retention.log_days')}</label>
+      <input id="log-days" type="number" min="1" max="3650" bind:value={logDays} disabled={busy} aria-describedby="log-days-hint" />
+      <small id="log-days-hint">{defaultLogDays === null
+        ? t('settings.retention.log_days_kept')
+        : t('settings.retention.log_days_default', { days: defaultLogDays })}</small>
       <div class="actions">
         <button class="btn btn-primary" disabled={busy} aria-busy={busy}>{t('settings.retention.save')}</button>
         <button type="button" class="btn" onclick={cleanup} disabled={busy} aria-busy={busy}>{t('settings.retention.cleanup')}</button>
@@ -148,4 +162,4 @@
     </form>
   {/if}
 </div>
-<style>.settings-page{max-width:760px}header{margin-bottom:24px}header p{color:var(--text-secondary)}form{display:grid;gap:10px;max-width:520px}input{padding:8px 10px}.actions{display:flex;gap:8px;margin-top:8px}.message{padding:12px;margin-bottom:16px;border:1px solid var(--border);border-radius:var(--radius)}</style>
+<style>.settings-page{max-width:760px}header{margin-bottom:24px}header p{color:var(--text-secondary)}form{display:grid;gap:10px;max-width:520px}input{padding:8px 10px}small{color:var(--text-secondary)}.actions{display:flex;gap:8px;margin-top:8px}.message{padding:12px;margin-bottom:16px;border:1px solid var(--border);border-radius:var(--radius)}</style>

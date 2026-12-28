@@ -258,6 +258,17 @@ A request that met other changes to the same data for too long answers `503` wit
 the code `TRY_AGAIN` and `Retry-After`. Nothing of it was stored, and the same
 request may be sent again.
 
+A file saved through `POST /repos/{owner}/{name}/contents/{path}` is in memory until
+it is committed, so the server takes 128 MiB of such requests at a time, 32 MiB of
+them from one account. One over that answers `503` with the code `SERVER_BUSY` and
+`Retry-After`, and nothing of it was stored. Requests of up to 64 KiB are not
+counted. One that does not arrive within a minute, and a second more for each
+128 KiB of it, is refused with `408`. Manifests pushed to the container registry and
+messages to `/mcp` share these limits.
+
+What runners report of their jobs has 32 MiB of its own. A report waits up to 30
+seconds for room before it is answered `503`, and the runner sends it again.
+
 A personal or bot token with an `expires_at` in the past, and a webhook with no
 events, are refused with `400`: neither would ever have worked.
 
@@ -341,7 +352,8 @@ It is who acted, not who the issue, the draft or the repository belongs to:
   is opened again and its branch has moved, it is whoever opened it;
 - for a merge made by auto-merge or the merge queue, whoever turned auto-merge on or
   put the pull request in the queue, in `pull_request.merged`, in the `push` of the
-  base branch and in the `ci.status` of what that push starts alike;
+  base branch, in the `ci.status` of what that push starts and in the `issue.closed`
+  of [every issue the merge closes](features.md#issues-a-merge-closes) alike;
 - for `release.created`, whoever published the release;
 - for `ci.status`, whoever's the push, the merge or the pull request was that the
   pipeline ran for, or who started or retried it by hand. This is not always the
@@ -566,8 +578,12 @@ list is for whoever may make the transfer; the webhooks of the organization stay
 The right to change a setting of a repository, a deploy key, a webhook or a mirror of it
 included, to rename, transfer or delete it, to add, change or remove a collaborator, a
 member or a team member, to create or delete a team, and to change or delete an
-organization is asked for once more in the transaction that writes it. A request that was on its way when
-the right was taken away answers `403`; one that was written first is in the list.
+organization is asked for once more in the transaction that writes it. So is the right to
+bring a repository into an organization, by creating, forking, transferring or importing
+one, to give one a name that still leads to another, and to delete an issue or a pull
+request. A request that was on its way when the right was taken away answers `403`; one
+that was written first is in the list. An import that is refused then ends as failed, and
+leaves no repository behind.
 
 Two things that have begun are not cut short. A `git` transfer or a download that was
 let in goes on to its end, and the next request is refused. A pass of a mirror that is

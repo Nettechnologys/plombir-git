@@ -23,7 +23,7 @@
 | Reachable from the browser | 339 (69%) |
 | Layout modules | 3 |
 | Pages | 76 |
-| Interactive controls | 1166 |
+| Interactive controls | 1167 |
 | Controls calling an API | 399 |
 | Controls from shared components | 491 |
 | Browser sweep: scenarios / inventory entries / routes | 55 / 207 / 197 |
@@ -58,7 +58,7 @@
 | Page | controls | call an API | from components |
 |---|---:|---:|---:|
 | `/[owner]/[repo]/pulls/[number]` | 81 | 44 | 29 |
-| `/[owner]/[repo]/issues/[number]` | 45 | 21 | 24 |
+| `/[owner]/[repo]/issues/[number]` | 46 | 21 | 24 |
 | `/[owner]/[repo]/boards` | 43 | 15 | 15 |
 | `/[owner]/[repo]` | 34 | 5 | 17 |
 | `/orgs/[name]` | 34 | 12 | 5 |
@@ -354,55 +354,55 @@ succeed and which must be denied.
 | i18n:common.retry | :622 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
 | i18n:common.retry | :622 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
 | i18n:common.retry | :622 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
-| i18n:common.loading | :676 | `PATCH /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoWrite` | rust+web |
-| i18n:common.loading | :676 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
-| i18n:common.loading | :676 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web |
-| i18n:common.loading | :676 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web |
-| i18n:common.loading | :676 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
-| i18n:common.loading | :676 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
-| i18n:common.loading | :676 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
-| i18n:common.loading | :676 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
-| i18n:agent_runs.cancelling | :721 | `POST /api/v1/repos/{owner}/{name}/agent-runs/{id}/cancel` | `RepoAuthRead` | rust+web+browser |
-| i18n:agent_runs.cancelling | :721 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
-| i18n:agent_runs.cancelling | :721 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web |
-| i18n:agent_runs.cancelling | :721 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web |
-| i18n:agent_runs.cancelling | :721 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
-| i18n:agent_runs.cancelling | :721 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
-| i18n:agent_runs.cancelling | :721 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
-| i18n:agent_runs.cancelling | :721 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
-| i18n:common.saving | :771 | `PATCH /api/v1/repos/{owner}/{name}/issues/comments/{comment_id}` | `RepoAdmin` | web+browser |
-| i18n:common.saving | :771 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web |
-| i18n:common.saving | :771 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web |
-| i18n:common.saving | :771 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
-| i18n:common.saving | :771 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
-| i18n:common.saving | :771 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
-| i18n:common.saving | :771 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
-| i18n:common.saving | :771 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
-| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :789 | `POST /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoAuthRead` | rust+web+browser |
-| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :789 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web+browser |
-| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :789 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web+browser |
-| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :789 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web+browser |
-| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :789 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
-| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :789 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web+browser |
-| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :789 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
-| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :789 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web+browser |
-| i18n:issues.close_issue | :794 | `PATCH /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoWrite` | rust+web+browser |
-| i18n:issues.close_issue | :794 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web |
-| i18n:issues.close_issue | :794 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web |
-| i18n:issues.close_issue | :794 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
-| i18n:issues.close_issue | :794 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
-| i18n:issues.close_issue | :794 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
-| i18n:issues.close_issue | :794 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
-| i18n:issues.close_issue | :794 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
-| i18n:common.deleting | :825 | `DELETE /api/v1/repos/{owner}/{name}/issues/comments/{comment_id}` | `RepoAdmin` | rust+web+browser |
-| i18n:common.deleting | :825 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web |
-| i18n:common.deleting | :825 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web |
-| i18n:common.deleting | :825 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
-| i18n:common.deleting | :825 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
-| i18n:common.deleting | :825 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
-| i18n:common.deleting | :825 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
-| i18n:common.deleting | :825 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
-| i18n:common.deleting | :841 | `DELETE /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoAdmin` | web+browser |
+| i18n:common.loading | :681 | `PATCH /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoWrite` | rust+web |
+| i18n:common.loading | :681 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
+| i18n:common.loading | :681 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web |
+| i18n:common.loading | :681 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web |
+| i18n:common.loading | :681 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
+| i18n:common.loading | :681 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
+| i18n:common.loading | :681 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
+| i18n:common.loading | :681 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
+| i18n:agent_runs.cancelling | :726 | `POST /api/v1/repos/{owner}/{name}/agent-runs/{id}/cancel` | `RepoAuthRead` | rust+web+browser |
+| i18n:agent_runs.cancelling | :726 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
+| i18n:agent_runs.cancelling | :726 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web |
+| i18n:agent_runs.cancelling | :726 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web |
+| i18n:agent_runs.cancelling | :726 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
+| i18n:agent_runs.cancelling | :726 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
+| i18n:agent_runs.cancelling | :726 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
+| i18n:agent_runs.cancelling | :726 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
+| i18n:common.saving | :776 | `PATCH /api/v1/repos/{owner}/{name}/issues/comments/{comment_id}` | `RepoAdmin` | web+browser |
+| i18n:common.saving | :776 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web |
+| i18n:common.saving | :776 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web |
+| i18n:common.saving | :776 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
+| i18n:common.saving | :776 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
+| i18n:common.saving | :776 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
+| i18n:common.saving | :776 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
+| i18n:common.saving | :776 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
+| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :794 | `POST /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoAuthRead` | rust+web+browser |
+| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :794 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web+browser |
+| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :794 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web+browser |
+| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :794 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web+browser |
+| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :794 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
+| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :794 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web+browser |
+| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :794 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
+| setIssueState(issue?.state === 'open' ? 'closed' : 'open')}  | :794 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web+browser |
+| i18n:issues.close_issue | :799 | `PATCH /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoWrite` | rust+web+browser |
+| i18n:issues.close_issue | :799 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web |
+| i18n:issues.close_issue | :799 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web |
+| i18n:issues.close_issue | :799 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
+| i18n:issues.close_issue | :799 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
+| i18n:issues.close_issue | :799 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
+| i18n:issues.close_issue | :799 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
+| i18n:issues.close_issue | :799 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
+| i18n:common.deleting | :830 | `DELETE /api/v1/repos/{owner}/{name}/issues/comments/{comment_id}` | `RepoAdmin` | rust+web+browser |
+| i18n:common.deleting | :830 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/comments` | `RepoRead` | rust+web |
+| i18n:common.deleting | :830 | `GET /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoRead` | rust+web |
+| i18n:common.deleting | :830 | `GET /api/v1/repos/{owner}/{name}/milestones` | `RepoRead` | rust+web |
+| i18n:common.deleting | :830 | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
+| i18n:common.deleting | :830 | `GET /api/v1/repos/{owner}/{name}/collaborators` | `RepoWrite` | rust+web |
+| i18n:common.deleting | :830 | `GET /api/v1/repos/{owner}/{name}/labels` | `RepoRead` | rust+web |
+| i18n:common.deleting | :830 | `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` | `RepoRead` | rust+web |
+| i18n:common.deleting | :846 | `DELETE /api/v1/repos/{owner}/{name}/issues/{number}` | `RepoAdmin` | web+browser |
 | toggleStar | `RepoHeader` | `PUT /api/v1/repos/{owner}/{name}/star` | `RepoAuthRead` | rust+web+smoke |
 | toggleStar | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/starred` | `RepoAuthRead` | rust+web |
 | 👁 | `RepoHeader` | `DELETE /api/v1/repos/{owner}/{name}/watch` | `RepoAuthRead` | rust+web |
@@ -552,25 +552,25 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| updateTriggerRef(event.currentTarget.value)} onchange= } pla | :893 | `POST /api/v1/repos/{owner}/{name}/pipelines` | `RepoWrite` | rust+web+browser |
-| updateTriggerRef(event.currentTarget.value)} onchange= } pla | :893 | `GET /api/v1/repos/{owner}/{name}/pipelines` | `RepoRead` | rust+web+browser |
-| updateTriggerRef(event.currentTarget.value)} onchange= } pla | :893 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}` | `RepoRead` | rust+web+browser |
-| updateTriggerRef(event.currentTarget.value)} onchange= } pla | :893 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/artifacts` | `RepoRead` | rust+web+browser |
-| i18n:pipeline.retry | :1023 | `POST /api/v1/repos/{owner}/{name}/pipelines/{id}/retry` | `RepoWrite` | rust+web |
-| i18n:pipeline.retry | :1023 | `GET /api/v1/repos/{owner}/{name}/pipelines` | `RepoRead` | rust+web |
-| i18n:pipeline.retry | :1023 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}` | `RepoRead` | rust+web |
-| i18n:pipeline.retry | :1023 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/artifacts` | `RepoRead` | rust+web |
-| i18n:pipeline.cancel | :1026 | `POST /api/v1/repos/{owner}/{name}/pipelines/{id}/cancel` | `RepoWrite` | rust+web |
-| i18n:pipeline.play_manual | :1091 | `POST /api/v1/repos/{owner}/{name}/pipelines/{id}/jobs/{job_id}/play` | `RepoWrite` | rust+web |
-| i18n:pipeline.play_manual | :1091 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}` | `RepoRead` | rust+web |
-| i18n:pipeline.play_manual | :1091 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/artifacts` | `RepoRead` | rust+web |
-| i18n:pipeline.approve_environment | :1094 | `POST /api/v1/repos/{owner}/{name}/pipelines/{pipeline_id}/jobs/{job_id}/approve` | `RepoAuthRead` | rust+web |
-| i18n:pipeline.approve_environment | :1094 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}` | `RepoRead` | rust+web |
-| i18n:pipeline.approve_environment | :1094 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/artifacts` | `RepoRead` | rust+web |
-| i18n:pipeline.artifact_downloading | :1133 | `GET /api/v1/artifacts/{id}/download` | `RepoRead` | rust+web |
-| i18n:pipeline.artifact_deleting | :1139 | `DELETE /api/v1/artifacts/{id}` | `RepoWrite` | rust+web |
-| i18n:pipeline.log.all_steps | :1187 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/jobs/{job_id}/steps/{number}/log` | `RepoRead` | rust+web |
-| . | :1195 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/jobs/{job_id}/steps/{number}/log` | `RepoRead` | rust+web |
+| updateTriggerRef(event.currentTarget.value)} onchange= } pla | :899 | `POST /api/v1/repos/{owner}/{name}/pipelines` | `RepoWrite` | rust+web+browser |
+| updateTriggerRef(event.currentTarget.value)} onchange= } pla | :899 | `GET /api/v1/repos/{owner}/{name}/pipelines` | `RepoRead` | rust+web+browser |
+| updateTriggerRef(event.currentTarget.value)} onchange= } pla | :899 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}` | `RepoRead` | rust+web+browser |
+| updateTriggerRef(event.currentTarget.value)} onchange= } pla | :899 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/artifacts` | `RepoRead` | rust+web+browser |
+| i18n:pipeline.retry | :1029 | `POST /api/v1/repos/{owner}/{name}/pipelines/{id}/retry` | `RepoWrite` | rust+web |
+| i18n:pipeline.retry | :1029 | `GET /api/v1/repos/{owner}/{name}/pipelines` | `RepoRead` | rust+web |
+| i18n:pipeline.retry | :1029 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}` | `RepoRead` | rust+web |
+| i18n:pipeline.retry | :1029 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/artifacts` | `RepoRead` | rust+web |
+| i18n:pipeline.cancel | :1032 | `POST /api/v1/repos/{owner}/{name}/pipelines/{id}/cancel` | `RepoWrite` | rust+web |
+| i18n:pipeline.play_manual | :1097 | `POST /api/v1/repos/{owner}/{name}/pipelines/{id}/jobs/{job_id}/play` | `RepoWrite` | rust+web |
+| i18n:pipeline.play_manual | :1097 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}` | `RepoRead` | rust+web |
+| i18n:pipeline.play_manual | :1097 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/artifacts` | `RepoRead` | rust+web |
+| i18n:pipeline.approve_environment | :1100 | `POST /api/v1/repos/{owner}/{name}/pipelines/{pipeline_id}/jobs/{job_id}/approve` | `RepoAuthRead` | rust+web |
+| i18n:pipeline.approve_environment | :1100 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}` | `RepoRead` | rust+web |
+| i18n:pipeline.approve_environment | :1100 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/artifacts` | `RepoRead` | rust+web |
+| i18n:pipeline.artifact_downloading | :1141 | `GET /api/v1/artifacts/{id}/download` | `RepoRead` | rust+web |
+| i18n:pipeline.artifact_deleting | :1147 | `DELETE /api/v1/artifacts/{id}` | `RepoWrite` | rust+web |
+| i18n:pipeline.log.all_steps | :1195 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/jobs/{job_id}/steps/{number}/log` | `RepoRead` | rust+web |
+| . | :1203 | `GET /api/v1/repos/{owner}/{name}/pipelines/{id}/jobs/{job_id}/steps/{number}/log` | `RepoRead` | rust+web |
 | toggleStar | `RepoHeader` | `PUT /api/v1/repos/{owner}/{name}/star` | `RepoAuthRead` | rust+web+smoke |
 | toggleStar | `RepoHeader` | `GET /api/v1/repos/{owner}/{name}/starred` | `RepoAuthRead` | rust+web |
 | 👁 | `RepoHeader` | `DELETE /api/v1/repos/{owner}/{name}/watch` | `RepoAuthRead` | rust+web |
@@ -1068,9 +1068,9 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:common.retry | :137 | `GET /api/v1/repos/{owner}/{name}/actions/retention` | `RepoAdmin` | rust+web+browser |
-| i18n:settings.retention.artifact_days | :139 | `PUT /api/v1/repos/{owner}/{name}/actions/retention` | `RepoAdmin` | web+browser |
-| i18n:settings.retention.cleanup | :146 | `DELETE /api/v1/repos/{owner}/{name}/actions/retention/expired` | `RepoAdmin` | rust+browser |
+| i18n:common.retry | :146 | `GET /api/v1/repos/{owner}/{name}/actions/retention` | `RepoAdmin` | rust+web+browser |
+| )} | :148 | `PUT /api/v1/repos/{owner}/{name}/actions/retention` | `RepoAdmin` | web+browser |
+| i18n:settings.retention.cleanup | :160 | `DELETE /api/v1/repos/{owner}/{name}/actions/retention/expired` | `RepoAdmin` | rust+web+browser |
 
 ### `/[owner]/[repo]/settings/tags`
 

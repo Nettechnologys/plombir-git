@@ -328,10 +328,10 @@ pub(crate) async fn cancel_fail_fast_siblings(
         "Canceled: `{}` failed, and the matrix job's strategy.fail-fast is on.\n",
         failed.name
     );
-    let to_stop: Vec<i64> = siblings
+    let to_stop: Vec<(i64, Option<i64>)> = siblings
         .iter()
-        .filter(|job| pipeline_concurrency_ops::is_at_work(&job.status, job.runner_id))
-        .map(|job| job.id)
+        .filter(|job| pipeline_concurrency_ops::is_at_work(&job.status))
+        .map(|job| (job.id, job.runner_id))
         .collect();
     if !to_stop.is_empty() {
         let stage = pipeline_ops::get_stage_by_id(db, failed.stage_id).await?;

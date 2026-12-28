@@ -32,6 +32,7 @@ mod common;
 
 mod credential_table_tests;
 mod import_metric_funnel_tests;
+mod issue_closed_metric_tests;
 mod method_label_tests;
 mod repo_deletion_metric_tests;
 

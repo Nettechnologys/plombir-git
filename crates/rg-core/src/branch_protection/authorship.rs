@@ -727,6 +727,7 @@ mod tests {
             original_author: None,
             original_author_id: None,
             original_service: None,
+            closing_issues: None,
             reviewer_id: None,
             head_branch: "work".to_string(),
             base_branch: "develop".to_string(),

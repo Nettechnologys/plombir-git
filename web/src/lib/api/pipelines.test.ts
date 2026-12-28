@@ -261,4 +261,27 @@ describe('a pipeline waiting for its concurrency group', () => {
 		expect(await open(7)).toContain('#7');
 		expect(await open(null)).toBeNull();
 	});
+
+	// card_5938062699b0: a job may have a group of its own.
+	it('names on a job the pipeline that job waits for', async () => {
+		const pipeline = listedPipeline(8, { status: 'running' });
+		const job = (id: number, status: string, waits_for: number | null) => ({
+			id, stage_id: 1, name: `job-${id}`, status, waits_for, exit_code: null, gate: null, steps: [],
+		});
+		const jobs = [job(1, 'pending', 7), job(2, 'pending', null), job(3, 'canceled', 7)];
+		routePipelines.list.mockResolvedValue({ data: [pipeline], pagination: { total_pages: 1 } });
+		routePipelines.get.mockResolvedValue({
+			pipeline,
+			stages: [{ stage: { id: 1, name: 'stage-0', status: 'running' }, jobs }],
+		});
+		rendered = await renderComponent(PipelinesPage);
+		await click(element(rendered.container, '.pipeline-item'));
+		await vi.waitFor(() =>
+			expect(rendered?.container.querySelectorAll('.job-card')).toHaveLength(3),
+		);
+		const lines = [...rendered.container.querySelectorAll('.job-card')].map(
+			(card) => card.querySelector('.job-waits')?.textContent ?? null,
+		);
+		expect(lines).toEqual([expect.stringContaining('#7'), null, null]);
+	});
 });

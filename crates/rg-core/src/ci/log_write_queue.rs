@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 /// Maximum buffered log writes before the channel exerts back-pressure.
 const CHANNEL_CAPACITY: usize = 4096;
 /// Maximum aggregate bytes held by requests waiting in the queue.
-const PENDING_BYTE_CAPACITY: usize = 32 * 1024 * 1024;
+pub const PENDING_BYTE_CAPACITY: usize = 32 * 1024 * 1024;
 
 /// A request to write (append) log text for a given job.
 struct LogWriteRequest {

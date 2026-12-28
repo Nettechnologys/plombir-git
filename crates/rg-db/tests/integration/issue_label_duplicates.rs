@@ -99,6 +99,7 @@ async fn setup(name: &str) -> (DatabaseConnection, TempDb, i64, Vec<i64>) {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closed_by_pull_id: sea_orm::NotSet,
         },
         &db,
     )

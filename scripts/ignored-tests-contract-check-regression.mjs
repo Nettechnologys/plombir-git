@@ -69,7 +69,7 @@ runFixture(
   'the clean tree accounts for every ignored test',
   null,
   0,
-  'ignored tests: 159 #[ignore] test(s) — 147 run by regression.yml, 12 not run by CI with a reason',
+  'ignored tests: 166 #[ignore] test(s) — 154 run by regression.yml, 12 not run by CI with a reason',
 );
 
 // card_0c68a0dc41e8 acceptance: the stock-client step is the only thing that
@@ -96,6 +96,44 @@ runFixture(
   ),
   1,
   'step `Prove PostgreSQL code index refresh boundary` asks for ignored tests and selects none of them',
+);
+
+// A command may ask for several names. The others keep it from being empty.
+runFixture(
+  'one filter of several that names a renamed module selects nothing',
+  ({ workflow }) => replaceRequired(workflow, 'passkey_counter_compare_and_swap::', 'passkey_counter_renamed::'),
+  1,
+  'step `Prove single-use credentials hold on PostgreSQL` asks for `passkey_counter_renamed::` among others',
+);
+
+runFixture(
+  'one term of a nextest filter set that names a renamed test selects nothing',
+  ({ workflow }) => replaceRequired(
+    workflow,
+    "'test(=import_gitea_live_tests::a_gitea_repository_imports_with_its_history)'",
+    "'test(=import_gitea_live_tests::a_gitea_repository_imports_with_its_history) | test(=renamed)'",
+  ),
+  1,
+  'asks for `test(=renamed)` among others',
+);
+
+// The server-database jobs build their tests once, for the packages every step
+// names. A step that names others is as green and builds most of them again.
+runFixture(
+  'a step that names other packages than its job has built',
+  ({ workflow }) => {
+    const source = readFileSync(workflow, 'utf8');
+    const built = 'cargo test --no-run -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli';
+    const step = 'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli';
+    const at = source.indexOf(step, source.indexOf(built));
+    if (at < 0) throw new Error('fixture anchor disappeared: a step after the build');
+    writeFileSync(
+      workflow,
+      source.slice(0, at) + step.replace(' -p rg-cli', '') + source.slice(at + step.length),
+    );
+  },
+  1,
+  'name the same ones, or most of them are built a second time',
 );
 
 // The same hazard without --ignored: the server-database jobs prove backend
@@ -161,7 +199,7 @@ runFixture(
     'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib -- --ignored --nocapture --exact migrations::m20261007_000003_issue_comments_reference_their_issue::tests::the_reference_installs_over_orphans_on_a_server_database',
   ),
   0,
-  'ignored tests: 159 #[ignore] test(s) — 147 run by regression.yml',
+  'ignored tests: 166 #[ignore] test(s) — 154 run by regression.yml',
 );
 
 runFixture(

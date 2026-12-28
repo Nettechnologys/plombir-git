@@ -28,13 +28,14 @@ use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use tower::ServiceExt;
 
 use super::auth::AuthUser;
+use super::body_room;
 use crate::agent_scope::{McpToolCall, TokenGrant};
 use crate::AppState;
 use rg_mcp::protocol::{make_error, JsonRpcRequest};
@@ -181,6 +182,8 @@ fn json_rpc(status: StatusCode, body: serde_json::Value) -> Response {
         (status = 400, description = "Not a single JSON-RPC message", body = serde_json::Value),
         (status = 401, description = "No bearer credential", body = serde_json::Value),
         (status = 403, description = "The token does not admit the requested tool", body = serde_json::Value),
+        (status = 408, description = "The message took too long to arrive", body = serde_json::Value),
+        (status = 503, description = "`SERVER_BUSY`: too many large messages at once, from this account or from all; `Retry-After` says when to come again", body = serde_json::Value),
     ),
 )]
 pub async fn mcp_endpoint(
@@ -189,7 +192,7 @@ pub async fn mcp_endpoint(
     grant: Option<Extension<TokenGrant>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
     let grant = grant.map(|Extension(grant)| grant);
     // An agent presents a bearer credential. A browser session cookie is not
@@ -202,6 +205,11 @@ pub async fn mcp_endpoint(
         .into_response();
     };
 
+    let read = body_room::read_as::<Bytes>(request, Some(user_id), MCP_REQUEST_MAX_BYTES).await;
+    let (body, _room) = match read {
+        Ok(read) => read,
+        Err(not_read) => return not_read.answer("large messages"),
+    };
     let request: JsonRpcRequest = match serde_json::from_slice::<serde_json::Value>(&body) {
         Ok(serde_json::Value::Array(_)) => {
             return json_rpc(

@@ -1,6 +1,7 @@
 //! Database operations for issues.
 
 use anyhow::{Context, Result};
+use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
 use crate::entities::issue::{self, Entity as IssueEntity, Model as Issue};
@@ -25,6 +26,45 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Issue
         .one(db)
         .await
         .context("db: find issue by id")
+}
+
+/// Open or close an issue, and say whether it was not in that state yet. One that
+/// was keeps the time it was closed at and what closed it. One that is opened is
+/// closed by no merge that has begun ([`super::pull_request_ops::keep_issue_open`]),
+/// so whoever opens issues calls this in a transaction.
+pub async fn set_state(db: &impl ConnectionTrait, id: i64, state: &str) -> Result<bool> {
+    let now = chrono::Utc::now();
+    let closed_at = (state == "closed").then_some(now);
+    let result = IssueEntity::update_many()
+        .col_expr(issue::Column::State, Expr::value(state))
+        .col_expr(issue::Column::ClosedAt, Expr::value(closed_at))
+        .col_expr(
+            issue::Column::ClosedByPullId,
+            Expr::value(Option::<i64>::None),
+        )
+        .col_expr(issue::Column::UpdatedAt, Expr::value(now))
+        .filter(issue::Column::Id.eq(id))
+        .filter(issue::Column::State.ne(state))
+        .exec(db)
+        .await
+        .context("db: set the state of an issue")?;
+    if result.rows_affected == 0 {
+        return Ok(false);
+    }
+    if state == "open" {
+        let opened: Option<(i64, i64)> = IssueEntity::find_by_id(id)
+            .select_only()
+            .column(issue::Column::RepoId)
+            .column(issue::Column::Number)
+            .into_tuple()
+            .one(db)
+            .await
+            .context("db: read an issue that was opened")?;
+        if let Some((repo_id, number)) = opened {
+            super::pull_request_ops::keep_issue_open(db, repo_id, number).await?;
+        }
+    }
+    Ok(true)
 }
 
 /// Find issues by IDs (batch query using IN clause).
@@ -134,25 +174,37 @@ where
     Ok(max.map_or(0, |m| m.number).max(retired) + 1)
 }
 
-/// Delete an issue; its comments, labels and the rest of what hangs off it go
-/// with it by foreign key. Returns the keys of the files its attachments leave in
-/// the blob storage, or `None` when the issue was already gone.
+/// Delete an issue and retire its number, which is never handed out again; its
+/// comments, labels and the rest of what hangs off it go with it by foreign key.
+/// Returns the keys of the files its attachments leave in the blob storage, or `None`
+/// when the issue was already gone. `by` is who asks, an administrator of its
+/// repository `repo_id`, see [`super::administration_ops::begin_in_repository`].
 pub async fn delete_with_attachments(
     db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
     id: i64,
 ) -> Result<Option<Vec<String>>> {
     use crate::entities::issue_comment;
 
     crate::contention::retry_transaction("delete issue", || async move {
-        let txn = db.begin().await.context("db: begin issue delete")?;
-        let issue = IssueEntity::find_by_id(id)
+        let txn = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
+        let Some(issue) = IssueEntity::find_by_id(id)
+            .filter(issue::Column::RepoId.eq(repo_id))
             .lock_exclusive()
             .one(&txn)
             .await
-            .context("db: lock issue")?;
-        if issue.is_none() {
+            .context("db: lock issue")?
+        else {
             return Ok(None);
-        }
+        };
+        crate::ops::repo_number_floor_ops::retire(
+            &txn,
+            repo_id,
+            crate::ops::repo_number_floor_ops::NumberSpace::Issue,
+            issue.number,
+        )
+        .await?;
         // Held, so that nobody attaches anything to them any more.
         issue_comment::Entity::find()
             .select_only()
@@ -230,6 +282,7 @@ mod tests {
             original_author: sea_orm::NotSet,
             original_author_id: sea_orm::NotSet,
             original_service: sea_orm::NotSet,
+            closed_by_pull_id: sea_orm::NotSet,
         };
         model.insert(db).await.expect("create test issue")
     }

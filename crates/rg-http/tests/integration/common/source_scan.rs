@@ -682,6 +682,80 @@ pub(crate) async fn second() {
     assert_eq!(functions[1].body, SAMPLE[second_at..]);
 }
 
+/// The extractors `text` implements: the name of each type, and the block that
+/// takes it from a request.
+///
+/// The header is read up to its brace, because `rustfmt` breaks a long one.
+#[allow(dead_code)]
+pub fn extractor_impls(text: &str) -> Vec<(String, String)> {
+    let code = production_rust_code_only(text);
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while let Some(start) = next_impl(&code, at) {
+        // An empty block closes on its own line, so the next one is a bound too.
+        let close = code[start..].find("\n}").map(|close| start + close + 2);
+        let end = [close, next_impl(&code, start + 1)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(code.len());
+        // The line break in front of an `impl` is part of what it is found by.
+        at = end - 1;
+        let header = code[start..end].split('{').next().unwrap_or_default();
+        let header = header.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Some((of, target)) = header.split_once(" for ") else {
+            continue;
+        };
+        if of.contains("FromRequestParts<") || of.contains("FromRequest<") {
+            let target = target.split(['<', ' ']).next().unwrap_or(target);
+            let name = target.rsplit("::").next().unwrap_or(target);
+            out.push((name.to_string(), text[start..end].to_string()));
+        }
+    }
+    out
+}
+
+/// Where the next `impl` at column 0 begins, `at` or later.
+fn next_impl(code: &str, at: usize) -> Option<usize> {
+    if at == 0 && code.starts_with("impl") {
+        return Some(0);
+    }
+    code[at..].find("\nimpl").map(|found| at + found + 1)
+}
+
+#[test]
+fn extractors_are_read_with_the_block_that_takes_them() {
+    const SAMPLE: &str = r####"
+impl Caller {
+    fn check_write_for(&self) {}
+}
+impl Marker for Writer {}
+impl FromRequestParts<AppState> for Writer {
+    async fn from_request_parts() { check_write_for(); let _ = "}"; }
+}
+impl<S: Scope> axum::extract::FromRequest<AppState>
+    for crate::Body<S>
+where
+    S: Send,
+{
+    async fn from_request() { read(); }
+}
+// impl FromRequestParts<AppState> for Commented {}
+#[cfg(test)]
+mod tests {
+}
+#[cfg(test)]
+impl FromRequestParts<AppState> for Fixture {
+}
+"####;
+    let found = extractor_impls(SAMPLE);
+    let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["Writer", "Body"]);
+    assert!(calls(&found[0].1, "check_write_for"));
+    assert!(!calls(&found[1].1, "check_write_for"));
+    assert!(calls(&found[1].1, "read"));
+}
+
 /// The subset of [`functions`] the router could be handed.
 #[allow(dead_code)]
 pub fn handlers(text: &str) -> Vec<Function> {

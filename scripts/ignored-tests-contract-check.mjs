@@ -383,15 +383,15 @@ function topLevelUnion(expr) {
 }
 
 function nextestFilterSet(expr, where) {
-  const matchers = topLevelUnion(expr).map(nextestTerm);
-  if (matchers.some((matcher) => matcher === null)) {
+  const terms = topLevelUnion(expr).map((term) => ({ written: term.trim(), matches: nextestTerm(term) }));
+  if (terms.some(({ matches }) => matches === null)) {
     problems.push(
       `${where}: filter set ${JSON.stringify(expr)} uses more than \`test(…)\` terms joined by \`|\`; `
         + 'teach this check to read it rather than guessing what it runs.',
     );
     return null;
   }
-  return (name) => matchers.some((matcher) => matcher(name));
+  return terms;
 }
 
 // What one cargo invocation selects among ignored tests, or null when it runs
@@ -404,8 +404,6 @@ function readInvocation(words, where) {
   if (sub !== 'test' && !nextest) return null;
 
   const args = words.slice(start + (nextest ? 3 : 2));
-  // Builds the tests and runs none.
-  if (args.includes('--no-run')) return null;
   const dash = args.indexOf('--');
   const cargoArgs = dash < 0 ? args : args.slice(0, dash);
   const harnessArgs = dash < 0 ? [] : args.slice(dash + 1);
@@ -465,16 +463,27 @@ function readInvocation(words, where) {
     problems.push(`${where}: \`--run-ignored ${runIgnored}\` is not a value this check knows.`);
     return null;
   }
+  // Builds the tests and runs none.
+  if (args.includes('--no-run')) return { where, packages, builds: true };
   if (!workspace && packages.length === 0) {
     problems.push(`${where}: runs tests without \`-p\` or \`--workspace\`; name the package.`);
     return null;
   }
 
+  const matches = (filter) => (name) => (exact ? name === filter : name.includes(filter));
+  // Each name the command asks for, as it is written and as it matches.
+  const names = [
+    ...filters.map((filter) => ({ written: filter, matches: matches(filter) })),
+    ...(filterSet ?? []),
+  ];
   return {
     where,
     runs,
+    packages,
+    names,
     narrowed: filters.length > 0 || skips.length > 0 || filterSet !== null,
-    selects(test) {
+    // With `only`, as if the command asked for that name alone.
+    selects(test, only = null) {
       if (runs === 'ignored' && !test.ignored) return false;
       if (runs === 'normal' && test.ignored) return false;
       if (packages.length && !packages.includes(test.pkg)) return false;
@@ -487,11 +496,10 @@ function readInvocation(words, where) {
         if (!targetSelected) return false;
       }
       const name = test.path;
-      const matches = (filter) => (exact ? name === filter : name.includes(filter));
-      if (filters.length && !filters.some(matches)) return false;
-      if (skips.some((skip) => (exact ? name === skip : name.includes(skip)))) return false;
-      if (filterSet && !filterSet(name)) return false;
-      return true;
+      if (skips.some((skip) => matches(skip)(name))) return false;
+      if (only) return only.matches(name);
+      if (filters.length && !filters.some((filter) => matches(filter)(name))) return false;
+      return !filterSet || filterSet.some((term) => term.matches(name));
     },
   };
 }
@@ -508,6 +516,7 @@ if (!parsed.ok || !parsed.jobs) {
 }
 
 const invocations = [];
+const builds = [];
 for (const [job, definition] of Object.entries(parsed.jobs)) {
   if (definition?.if === false || String(definition?.if ?? '').trim() === 'false') continue;
   for (const [index, step] of (definition?.steps ?? []).entries()) {
@@ -516,8 +525,24 @@ for (const [job, definition] of Object.entries(parsed.jobs)) {
     const where = `regression.yml job \`${job}\`, step \`${step.name ?? `#${index + 1}`}\``;
     for (const words of shellCommands(step.run)) {
       const invocation = readInvocation(words, where);
-      if (invocation) invocations.push(invocation);
+      if (!invocation) continue;
+      invocation.job = job;
+      (invocation.builds ? builds : invocations).push(invocation);
     }
+  }
+}
+
+// A job that builds its tests once does so for the features its packages ask for
+// together. A command that names other packages builds most of them again, and
+// nothing but the time says so.
+const packagesOf = (invocation) => [...new Set(invocation.packages)].sort().join(' ');
+for (const build of builds) {
+  for (const invocation of invocations.filter(({ job }) => job === build.job)) {
+    if (packagesOf(invocation) === packagesOf(build)) continue;
+    problems.push(
+      `${invocation.where} names the packages \`${packagesOf(invocation)}\`, and ${build.where} built the tests of `
+        + `\`${packagesOf(build)}\` — name the same ones, or most of them are built a second time.`,
+    );
   }
 }
 
@@ -566,6 +591,13 @@ for (const invocation of invocations) {
   if (!tests.some((test) => invocation.selects(test))) {
     const asked = invocation.runs === 'ignored' ? 'ignored tests' : 'tests by name';
     problems.push(`${invocation.where} asks for ${asked} and selects none of them.`);
+    continue;
+  }
+  // One name of several that selects nothing hides behind the others.
+  if (invocation.names.length < 2) continue;
+  for (const name of invocation.names) {
+    if (tests.some((test) => invocation.selects(test, name))) continue;
+    problems.push(`${invocation.where} asks for \`${name.written}\` among others, and no test it runs has that name.`);
   }
 }
 

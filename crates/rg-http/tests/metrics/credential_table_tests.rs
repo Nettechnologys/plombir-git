@@ -24,7 +24,7 @@ use rg_http::route_table::{Access, RouteFact};
 use sha2::{Digest as _, Sha256};
 
 use crate::common::source_scan::{
-    anchored_aliases, crate_relative, handler_type_name, handlers, param_type,
+    anchored_aliases, crate_relative, extractor_impls, handler_type_name, handlers, param_type,
     production_rust_code_only, relative, rust_files, signature_params, src_root, workspace_crates,
 };
 use crate::common::{
@@ -138,6 +138,10 @@ const EXTRACTORS: &[(&str, Option<&str>)] = &[
     ("InQuery", None),
     ("PullHead", None),
     ("Asked", None),
+    // They ask who is calling on a transport of their own, and the door of such
+    // a route is told by the note of its gate: see [`FOREIGN_DOORS`].
+    ("BatchRepository", None),
+    ("LockWriter", None),
 ];
 
 /// Doors of their own among the routes that declare an ordinary access level:
@@ -254,26 +258,8 @@ fn unknown_extractors() -> Vec<String> {
     rust_files(&src_root(), &mut files);
     let mut implemented = BTreeSet::new();
     for file in &files {
-        let code = production_rust_code_only(&std::fs::read_to_string(file).expect("read source"));
-        // `rustfmt` breaks a long header, so it is read up to its brace.
-        for header in code.split("\nimpl").skip(1) {
-            let header = header.split('{').next().unwrap_or_default();
-            let header = header.split_whitespace().collect::<Vec<_>>().join(" ");
-            let header = header.split(" where ").next().unwrap_or_default();
-            let Some((of, target)) = header.split_once(" for ") else {
-                continue;
-            };
-            if of.contains("FromRequestParts<") || of.contains("FromRequest<") {
-                let name: String = target
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(target)
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric())
-                    .collect();
-                implemented.insert(name);
-            }
-        }
+        let text = std::fs::read_to_string(file).expect("read source");
+        implemented.extend(extractor_impls(&text).into_iter().map(|(name, _)| name));
     }
     let named: BTreeSet<String> = EXTRACTORS.iter().map(|(n, _)| (*n).to_string()).collect();
     implemented
@@ -976,6 +962,10 @@ impl Fixture {
                 "operation": "download", "transfers": ["basic"],
                 "objects": [{"oid": "0".repeat(64), "size": 1}],
             }),
+            "/api/v1/repos/{owner}/{name}/lfs/locks" if row.method == "POST" => {
+                serde_json::json!({"path": format!("art/{nth}.psd")})
+            }
+            "/api/v1/repos/{owner}/{name}/lfs/locks/verify" => serde_json::json!({}),
             _ => return None,
         })
     }

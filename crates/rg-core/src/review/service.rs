@@ -4,15 +4,17 @@ use crate::db::DbPools;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait,
+    ActiveModelTrait, DatabaseConnection, EntityTrait, PaginatorTrait, Set, TransactionTrait,
 };
 use std::collections::{BTreeMap, HashSet};
 
 use crate::pull_request::held_commits::{self, HeldCommit};
 use rg_db::entities::pr_review::{self, Model as PrReview};
+use rg_db::entities::pr_reviewer_request;
 use rg_db::entities::pull_request;
 use rg_db::entities::review_comment::{self, Model as ReviewComment};
-use rg_db::ops::{pr_review_ops, pull_request_ops, review_comment_ops};
+use rg_db::namespace_locks::RepositoryTransaction;
+use rg_db::ops::{pr_review_ops, pr_reviewer_request_ops, pull_request_ops, review_comment_ops};
 
 /// The largest file that [`apply_suggestions`] holds in memory to splice a
 /// suggested range into.
@@ -47,10 +49,27 @@ pub enum ReviewAction {
     Dismiss,
 }
 
-async fn create_review_with_event<C: ConnectionTrait>(
-    db: &C,
+/// A transaction that writes about `pr` and names the accounts `named`. It waits for a
+/// deletion of `pr` that is under way, and finds it gone then.
+async fn begin_about(
+    db: &DatabaseConnection,
     pr: &pull_request::Model,
-    repo_id: i64,
+    named: &[i64],
+) -> Result<RepositoryTransaction> {
+    let transaction = RepositoryTransaction::begin(db, pr.repo_id, named).await?;
+    let there = pull_request::Entity::find_by_id(pr.id)
+        .count(&*transaction)
+        .await
+        .context("db: look whether a pull request is still there")?;
+    if there == 0 {
+        return Err(crate::error::not_found("pull request"));
+    }
+    Ok(transaction)
+}
+
+async fn create_review_with_event(
+    transaction: &RepositoryTransaction,
+    pr: &pull_request::Model,
     reviewer_id: i64,
     action: ReviewAction,
     body: Option<String>,
@@ -59,7 +78,7 @@ async fn create_review_with_event<C: ConnectionTrait>(
     let model = pr_review::ActiveModel {
         id: sea_orm::NotSet,
         pr_id: Set(pr.id),
-        repo_id: Set(repo_id),
+        repo_id: Set(pr.repo_id),
         reviewer_id: Set(reviewer_id),
         action: Set(action.as_str().to_string()),
         body: Set(body),
@@ -75,10 +94,9 @@ async fn create_review_with_event<C: ConnectionTrait>(
         original_service: sea_orm::NotSet,
     };
 
-    let review = pr_review_ops::create(db, model).await?;
-    rg_db::ops::pr_event_ops::record(
-        db,
-        repo_id,
+    let review = pr_review_ops::create(&**transaction, model).await?;
+    rg_db::ops::pr_event_ops::record_in(
+        transaction,
         pr.id,
         Some(reviewer_id),
         &format!("review_{}", review.action),
@@ -172,21 +190,21 @@ pub async fn submit_review(
         ReviewAction::RequestChanges => "requested changes",
         ReviewAction::Comment | ReviewAction::Dismiss => "reviewed",
     };
-    let transaction = db.begin().await.context("db: begin review submission")?;
-    let review = create_review_with_event(
-        &transaction,
-        &pr,
-        repo_id,
-        reviewer_id,
-        action.clone(),
-        body,
-        commit_id,
-    )
+    let review = rg_db::contention::retry_transaction("submit a review", || async {
+        let transaction = begin_about(db, &pr, &[reviewer_id]).await?;
+        let review = create_review_with_event(
+            &transaction,
+            &pr,
+            reviewer_id,
+            action.clone(),
+            body.clone(),
+            commit_id.clone(),
+        )
+        .await?;
+        transaction.commit("review submission").await?;
+        Ok(review)
+    })
     .await?;
-    transaction
-        .commit()
-        .await
-        .context("db: commit review submission")?;
 
     let mut event = crate::notification::thread::ThreadEvent::new(
         crate::pull_request::service::pr_subject(&pr),
@@ -317,6 +335,74 @@ pub async fn get_review(db: &DatabaseConnection, review_id: i64) -> Result<PrRev
         .ok_or_else(|| crate::error::not_found("review"))
 }
 
+/// Ask `reviewer` for a review of `pr` on behalf of `actor_id`, and say so in its
+/// timeline. An error may be the unique violation of a request there is already.
+pub async fn request_review(
+    db: &DatabaseConnection,
+    pr: &pull_request::Model,
+    reviewer: &rg_db::entities::user::Model,
+    actor_id: i64,
+) -> Result<pr_reviewer_request::Model> {
+    let named = [actor_id, reviewer.id];
+    rg_db::contention::retry_transaction("request a review", || async {
+        let transaction = begin_about(db, pr, &named).await?;
+        let request = pr_reviewer_request::ActiveModel {
+            id: sea_orm::NotSet,
+            pr_id: Set(pr.id),
+            reviewer_id: Set(reviewer.id),
+            requested_by_id: Set(actor_id),
+            created_at: Set(Utc::now()),
+        };
+        let request = pr_reviewer_request_ops::create(&*transaction, request).await?;
+        rg_db::ops::pr_event_ops::record_in(
+            &transaction,
+            pr.id,
+            Some(actor_id),
+            "reviewer_requested",
+            None,
+            serde_json::json!({
+                "request_id": request.id,
+                "reviewer_id": reviewer.id,
+                "reviewer": reviewer.username,
+            }),
+        )
+        .await?;
+        transaction.commit("review request").await?;
+        Ok(request)
+    })
+    .await
+}
+
+/// Take back what [`request_review`] asked `reviewer` for. `false` if nobody did.
+pub async fn withdraw_review_request(
+    db: &DatabaseConnection,
+    pr: &pull_request::Model,
+    reviewer: &rg_db::entities::user::Model,
+    actor_id: i64,
+) -> Result<bool> {
+    rg_db::contention::retry_transaction("withdraw a review request", || async {
+        let transaction = begin_about(db, pr, &[actor_id]).await?;
+        if pr_reviewer_request_ops::delete(&*transaction, pr.id, reviewer.id).await? == 0 {
+            return Ok(false);
+        }
+        rg_db::ops::pr_event_ops::record_in(
+            &transaction,
+            pr.id,
+            Some(actor_id),
+            "reviewer_removed",
+            None,
+            serde_json::json!({
+                "reviewer_id": reviewer.id,
+                "reviewer": reviewer.username,
+            }),
+        )
+        .await?;
+        transaction.commit("withdrawn review request").await?;
+        Ok(true)
+    })
+    .await
+}
+
 /// Withdraw a review.
 ///
 /// The dismissal is stamped on the review being dismissed, not written as a
@@ -338,29 +424,32 @@ pub async fn dismiss_review(
     message: String,
 ) -> Result<PrReview> {
     let dismissed_at = Utc::now();
-    let txn = db.begin().await.context("db: begin review dismissal")?;
-    let Some(review) =
-        pr_review_ops::mark_dismissed(&txn, review_id, dismissor_id, dismissed_at).await?
-    else {
-        return Err(crate::error::not_found("review"));
-    };
-    rg_db::ops::pr_event_ops::record(
-        &txn,
-        review.repo_id,
-        review.pr_id,
-        Some(dismissor_id),
-        "review_dismiss",
-        Some(message),
-        serde_json::json!({
-            "review_id": review.id,
-            "commit_id": review.commit_id,
-            "dismissed_action": review.action,
-            "reviewer_id": review.reviewer_id,
-        }),
-    )
-    .await?;
-    txn.commit().await.context("db: commit review dismissal")?;
-    Ok(review)
+    let repo_id = get_review(db, review_id).await?.repo_id;
+    rg_db::contention::retry_transaction("dismiss a review", || async {
+        let transaction = RepositoryTransaction::begin(db, repo_id, &[dismissor_id]).await?;
+        let dismissed =
+            pr_review_ops::mark_dismissed(&*transaction, review_id, dismissor_id, dismissed_at);
+        let Some(review) = dismissed.await? else {
+            return Err(crate::error::not_found("review"));
+        };
+        rg_db::ops::pr_event_ops::record_in(
+            &transaction,
+            review.pr_id,
+            Some(dismissor_id),
+            "review_dismiss",
+            Some(message.clone()),
+            serde_json::json!({
+                "review_id": review.id,
+                "commit_id": review.commit_id,
+                "dismissed_action": review.action,
+                "reviewer_id": review.reviewer_id,
+            }),
+        )
+        .await?;
+        transaction.commit("review dismissal").await?;
+        Ok(review)
+    })
+    .await
 }
 
 // ── Inline Review Comments ────────────────────────────────────────────
@@ -485,85 +574,82 @@ pub async fn create_review_comment(
         )?;
     }
 
-    let transaction = db
-        .begin()
-        .await
-        .context("db: begin review comment creation")?;
-    let review = match review {
-        Some(review) => review,
-        None => {
-            create_review_with_event(
-                &transaction,
-                &pr,
-                repo_id,
-                author_id,
-                ReviewAction::Comment,
-                None,
-                commit_id.clone(),
-            )
-            .await?
-        }
-    };
-    // One instant for both stamps: two clock reads straddling a millisecond
-    // made a brand-new comment read as edited (`updated_at > created_at`).
-    let now = Utc::now();
-    let commit_named = commit_id.is_some();
-    let model = review_comment::ActiveModel {
-        id: sea_orm::NotSet,
-        review_id: Set(review.id),
-        pr_id: Set(pr.id),
-        author_id: Set(author_id),
-        path: Set(path),
-        position: Set(None), // Deprecated, use line instead
-        line: Set(line),
-        start_line: Set(start_line),
-        side: Set(side),
-        start_side: Set(start_side),
-        body: Set(body),
-        suggestion: Set(suggestion),
-        suggestion_applied_at: Set(None),
-        suggestion_applied_by_id: Set(None),
-        suggestion_commit_sha: Set(None),
-        commit_id: Set(commit_id
-            .map(HeldCommit::into_sha)
-            .or_else(|| review.commit_id.clone())),
-        commit_named: Set(commit_named),
-        reply_to_id: Set(reply_to_id),
-        resolved_at: Set(None),
-        resolved_by_id: Set(None),
-        created_at: Set(now),
-        updated_at: Set(now),
-    };
+    let comment = rg_db::contention::retry_transaction("comment on the changes", || async {
+        let transaction = begin_about(db, &pr, &[author_id]).await?;
+        let review = match review.clone() {
+            Some(review) => review,
+            None => {
+                create_review_with_event(
+                    &transaction,
+                    &pr,
+                    author_id,
+                    ReviewAction::Comment,
+                    None,
+                    commit_id.clone(),
+                )
+                .await?
+            }
+        };
+        // One instant for both stamps: two clock reads straddling a millisecond
+        // made a brand-new comment read as edited (`updated_at > created_at`).
+        let now = Utc::now();
+        let commit_named = commit_id.is_some();
+        let model = review_comment::ActiveModel {
+            id: sea_orm::NotSet,
+            review_id: Set(review.id),
+            pr_id: Set(pr.id),
+            author_id: Set(author_id),
+            path: Set(path.clone()),
+            position: Set(None), // Deprecated, use line instead
+            line: Set(line),
+            start_line: Set(start_line),
+            side: Set(side.clone()),
+            start_side: Set(start_side.clone()),
+            body: Set(body.clone()),
+            suggestion: Set(suggestion.clone()),
+            suggestion_applied_at: Set(None),
+            suggestion_applied_by_id: Set(None),
+            suggestion_commit_sha: Set(None),
+            commit_id: Set(commit_id
+                .clone()
+                .map(HeldCommit::into_sha)
+                .or_else(|| review.commit_id.clone())),
+            commit_named: Set(commit_named),
+            reply_to_id: Set(reply_to_id),
+            resolved_at: Set(None),
+            resolved_by_id: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+        };
 
-    let comment = review_comment_ops::create(&transaction, model).await?;
-    let event_type = if comment.reply_to_id.is_some() {
-        "review_reply"
-    } else if comment.suggestion.is_some() {
-        "code_suggestion"
-    } else {
-        "review_comment"
-    };
-    rg_db::ops::pr_event_ops::record(
-        &transaction,
-        repo_id,
-        pr.id,
-        Some(author_id),
-        event_type,
-        Some(comment.body.clone()),
-        serde_json::json!({
-            "comment_id": comment.id,
-            "path": comment.path,
-            "start_line": comment.start_line,
-            "line": comment.line,
-            "side": comment.side,
-            "reply_to_id": comment.reply_to_id
-        }),
-    )
+        let comment = review_comment_ops::create(&*transaction, model).await?;
+        let event_type = if comment.reply_to_id.is_some() {
+            "review_reply"
+        } else if comment.suggestion.is_some() {
+            "code_suggestion"
+        } else {
+            "review_comment"
+        };
+        rg_db::ops::pr_event_ops::record_in(
+            &transaction,
+            pr.id,
+            Some(author_id),
+            event_type,
+            Some(comment.body.clone()),
+            serde_json::json!({
+                "comment_id": comment.id,
+                "path": comment.path,
+                "start_line": comment.start_line,
+                "line": comment.line,
+                "side": comment.side,
+                "reply_to_id": comment.reply_to_id
+            }),
+        )
+        .await?;
+        transaction.commit("review comment creation").await?;
+        Ok(comment)
+    })
     .await?;
-    transaction
-        .commit()
-        .await
-        .context("db: commit review comment creation")?;
     crate::notification::thread::spawn(
         &pools,
         crate::notification::thread::ThreadEvent::new(
@@ -1125,41 +1211,35 @@ pub async fn set_thread_resolved(
     resolved: bool,
 ) -> Result<ReviewComment> {
     let comment = get_thread_root(db, pr_id, comment_id).await?;
+    let pr = pull_request_ops::find_by_id(db, pr_id)
+        .await?
+        .ok_or_else(|| crate::error::not_found("pull request"))?;
 
     let mut active: review_comment::ActiveModel = comment.into();
     active.resolved_at = Set(resolved.then(Utc::now));
     active.resolved_by_id = Set(resolved.then_some(actor_id));
     // Not `updated_at`: resolving a thread does not edit its first comment
     // (card_f58b8b128e57). `resolved_at` is the record of this change.
-    let transaction = db
-        .begin()
-        .await
-        .context("db: begin review thread resolution")?;
-    let updated = review_comment_ops::update(&transaction, active).await?;
-    rg_db::ops::pr_event_ops::record(
-        &transaction,
-        // The repository is recovered from the PR to keep the event scoped.
-        pull_request::Entity::find_by_id(pr_id)
-            .one(&transaction)
-            .await?
-            .ok_or_else(|| crate::error::not_found("pull request"))?
-            .repo_id,
-        pr_id,
-        Some(actor_id),
-        if resolved {
-            "thread_resolved"
-        } else {
-            "thread_reopened"
-        },
-        None,
-        serde_json::json!({"comment_id": updated.id}),
-    )
-    .await?;
-    transaction
-        .commit()
-        .await
-        .context("db: commit review thread resolution")?;
-    Ok(updated)
+    rg_db::contention::retry_transaction("resolve a review thread", || async {
+        let transaction = begin_about(db, &pr, &[actor_id]).await?;
+        let updated = review_comment_ops::update(&*transaction, active.clone()).await?;
+        rg_db::ops::pr_event_ops::record_in(
+            &transaction,
+            pr_id,
+            Some(actor_id),
+            if resolved {
+                "thread_resolved"
+            } else {
+                "thread_reopened"
+            },
+            None,
+            serde_json::json!({"comment_id": updated.id}),
+        )
+        .await?;
+        transaction.commit("review thread resolution").await?;
+        Ok(updated)
+    })
+    .await
 }
 
 /// Find and validate the top-level comment for a review thread.

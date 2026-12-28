@@ -92,7 +92,9 @@ Nothing enforces an offline upgrade on PostgreSQL and MySQL, and it is still
 required: stop every server of the previous version that uses the database, then
 run `migrate` or start the new version. An old server does not know the new
 schema. What it writes while a migration moves data can fail or be missing
-afterwards, and once the migration is done its queries fail.
+afterwards. Once the migration is done some of its queries fail. Others succeed and
+leave what is new as it was: an old server that opens an issue again, for example,
+does not take it off the merges that are going to close it.
 
 Migrators, on the other hand, are safe beside each other. Each takes a lock
 inside the database itself (`pg_advisory_lock` / `GET_LOCK`) first, so two new

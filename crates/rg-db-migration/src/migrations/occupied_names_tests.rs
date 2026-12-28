@@ -263,6 +263,30 @@ const FOREIGN: &[Occupied] = &[
         by: &["ALTER TABLE push_mirrors ADD COLUMN timed_out_passes VARCHAR(20) NULL"],
         named: "timed_out_passes",
     },
+    Occupied {
+        migration: "m20261228_000040_merges_close_issues",
+        by: &["ALTER TABLE issues ADD COLUMN closed_by_pull_id VARCHAR(20) NULL"],
+        named: "closed_by_pull_id",
+    },
+    Occupied {
+        migration: "m20261228_000050_ci_log_retention",
+        by: &["ALTER TABLE pipeline_jobs ADD COLUMN log_removed_at BIGINT NULL"],
+        named: "log_removed_at",
+    },
+    Occupied {
+        migration: "m20261228_000050_ci_log_retention",
+        by: &["CREATE INDEX idx_pipeline_jobs_repo_log_end ON pipeline_jobs (id)"],
+        named: "idx_pipeline_jobs_repo_log_end",
+    },
+    Occupied {
+        migration: "m20261228_000060_pipeline_job_turns",
+        by: &[
+            "CREATE TABLE pipeline_job_turns (job_id BIGINT NOT NULL PRIMARY KEY, \
+               repo_id BIGINT NOT NULL, concurrency_key VARCHAR(64) NOT NULL, \
+               place BIGINT NOT NULL)",
+        ],
+        named: "pipeline_job_turns",
+    },
 ];
 
 /// What only MySQL has, or only there gets in the way of a migration.

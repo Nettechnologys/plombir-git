@@ -26,6 +26,7 @@ use rg_core::package_registry::oci::{
     StoredManifest, TagListResponse, API_VERSION,
 };
 
+use crate::api::body_room;
 use crate::api::repo_access;
 use crate::error::AppError;
 use crate::failure_words::{failure_in_words, refusal_in_words};
@@ -1617,20 +1618,27 @@ pub async fn put_manifest(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((owner, repo, reference)): Path<(String, String, String)>,
-    body: Result<String, StringRejection>,
+    request: axum::extract::Request,
 ) -> Response {
     let user_id = match require_access(&state, &headers, &owner, &repo, "push").await {
         Ok(user_id) => user_id,
         Err(resp) => return resp,
     };
 
-    // The body is taken as a `Result` so a refusal leaves the registry's own
-    // envelope on the wire. Axum answers its own rejection with plain text,
-    // and a `docker push` prints that as an unknown error.
-    let body = match body {
-        Ok(body) => body,
-        Err(rejection) => return manifest_body_rejection(&rejection),
-    };
+    // Read only now that the caller may push, and within what such bodies may take
+    // together. A refusal leaves the registry's own envelope on the wire: Axum
+    // answers its own rejection with plain text, and a `docker push` prints that as
+    // an unknown error.
+    let (body, _room) =
+        match body_room::read_as::<String>(request, user_id, MANIFEST_MAX_BYTES).await {
+            Ok(read) => read,
+            Err(not_read) => {
+                return match not_read.told("large manifests") {
+                    Ok(error) => oci_refused(&error),
+                    Err(rejection) => manifest_body_rejection(&rejection),
+                }
+            }
+        };
 
     let (oci_repo, storage_namespace) = match find_oci_repo(&state.db, &owner, &repo).await {
         Ok(Some(found)) => found,

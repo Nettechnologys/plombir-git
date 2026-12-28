@@ -228,12 +228,12 @@ pub fn checks_the_commit(trigger_type: &str) -> bool {
 /// come to its status.
 ///
 /// A success may be the one a merge waited for. The merge queue also goes on
-/// after a group that has failed, and one that has failed may say so only by
-/// waiting for a person: the queue is what finds that out.
+/// after a group that has failed or was canceled, and one that has failed may say
+/// so only by waiting for a person: the queue is what finds that out.
 pub fn moves_waiting_merges(pipeline: &rg_db::entities::pipeline::Model) -> bool {
     match pipeline.status.as_str() {
         "success" => checks_the_commit(&pipeline.trigger_type),
-        "failed" | "manual" | "waiting_approval" => {
+        "failed" | "canceled" | "manual" | "waiting_approval" => {
             pipeline.trigger_type == rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER
         }
         _ => false,
@@ -1279,8 +1279,10 @@ pub trait CiTrigger: Send + Sync {
     /// it is in may run: release it to run, or skip it because its `if:` is
     /// false or a job it needs was skipped.
     ///
-    /// `Some(pipeline)` when that verdict finished the pipeline: the caller
-    /// owes it the completion hooks a finished job would have fired.
+    /// Answers the pipelines that ended by it: the job's own when that verdict
+    /// finished it, and those of the others in the concurrency group the job
+    /// joined. The caller owes each what follows its end. `repo_path` is the
+    /// repository on disk.
     ///
     /// Fails loudly by default, for the reason
     /// [`Self::expand_deferred_matrix`] does: a silent no-op would leave the
@@ -1289,9 +1291,15 @@ pub trait CiTrigger: Send + Sync {
     fn decide_deferred_condition<'a>(
         &'a self,
         _db: &'a DatabaseConnection,
+        _repo_path: &'a Path,
         _job: &'a rg_db::entities::pipeline_job::Model,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<rg_db::entities::pipeline::Model>>> + Send + 'a>>
-    {
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<rg_db::ops::pipeline_concurrency_ops::EndedPipeline>>>
+                + Send
+                + 'a,
+        >,
+    > {
         Box::pin(async {
             anyhow::bail!("this CI engine cannot decide a job that waits for the jobs it needs")
         })

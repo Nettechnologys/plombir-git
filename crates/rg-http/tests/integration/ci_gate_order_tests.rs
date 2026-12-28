@@ -427,16 +427,16 @@ async fn one_of_several_plays_at_once_goes_through() {
     assert_eq!(waiting, JOBS - 1, "{statuses:?}");
 }
 
-/// Two approvals of one stage are not in each other's way: the pipeline waits
-/// at that stage until the last of its jobs is approved.
+/// Two approvals of one stage are not in each other's way, and nor are the jobs: the
+/// first one approved is for a runner at once, and the pipeline goes on with it.
 #[tokio::test]
 async fn approvals_of_one_stage_do_not_wait_for_each_other() {
     let gated = gated("gate-order-both", Gate::Approval, &[2]).await;
-    for (job_id, pipeline) in gated.jobs[0].iter().zip(["waiting_approval", "pending"]) {
+    for job_id in &gated.jobs[0] {
         let (status, body) = gated.ask(Gate::Approval, *job_id).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(gated.job(*job_id).await.status, "pending");
-        assert_eq!(gated.statuses().await[0], pipeline);
+        assert_eq!(gated.statuses().await[0], "pending");
     }
 }
 

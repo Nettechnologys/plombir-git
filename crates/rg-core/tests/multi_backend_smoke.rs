@@ -10,6 +10,10 @@ use sea_orm::{
 
 #[path = "integration/common/commit_in_flight.rs"]
 mod commit_in_flight;
+#[path = "integration/common/merge_closes_issues.rs"]
+mod merge_closes_issues;
+#[path = "integration/common/old_job_logs.rs"]
+mod old_job_logs;
 
 /// Assert a spawned probe is still parked behind the boundary under test — and
 /// say what it actually did when it is not.
@@ -1461,6 +1465,17 @@ async fn exercise_embedded_ci_graph_transitions(
     )
     .await
     .expect("create embedded deploy job");
+    rg_db::ops::pipeline_ops::update_job_result(
+        db,
+        deploy_job.id,
+        "manual",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("leave the embedded deploy job to a person");
     rg_db::ops::pipeline_ops::update_pipeline_status(db, pipeline.id, "running", None, None)
         .await
         .expect("start embedded pipeline");
@@ -1529,6 +1544,7 @@ async fn exercise_embedded_ci_graph_transitions(
         rg_db::ops::pipeline_ops::skip_embedded_stage(db, pipeline.id, second_stage.id)
             .await
             .expect("skip the embedded deploy stage")
+            .stage_settled
     );
     assert_eq!(
         rg_db::ops::pipeline_ops::get_job(db, deploy_job.id)
@@ -1558,7 +1574,8 @@ async fn exercise_embedded_ci_graph_transitions(
             Some(chrono::Utc::now().naive_utc()),
         )
         .await
-        .expect("a refused stage verdict is an answer, not an error"),
+        .expect("a refused stage verdict is an answer, not an error")
+        .stage_settled,
         "a settled stage must not be rewritten by a late runner verdict"
     );
 }
@@ -1745,11 +1762,13 @@ async fn exercise_retention_watch_parent_delete_contract(
     surviving_repo_id: i64,
     watcher_id: i64,
 ) {
-    let policy = rg_db::ops::ci_retention_ops::upsert_policy(db, None, deleted_repo_id, 30, 7)
-        .await
-        .expect("create the portable retention policy")
-        .expect("the portable policy repository exists");
-    let policy = rg_db::ops::ci_retention_ops::apply_policy(db, policy, 30, 7)
+    let policy =
+        rg_db::ops::ci_retention_ops::upsert_policy(db, None, deleted_repo_id, 30, 7, None)
+            .await
+            .expect("create the portable retention policy")
+            .expect("the portable policy repository exists")
+            .is;
+    let policy = rg_db::ops::ci_retention_ops::apply_policy(db, policy, 30, 7, None)
         .await
         .expect("repeat an unchanged portable policy update")
         .expect("a MySQL zero-change policy result is not a missing row");
@@ -1792,7 +1811,7 @@ async fn exercise_retention_watch_parent_delete_contract(
         .await
         .expect("delete the portable policy/watch repository");
     assert!(
-        rg_db::ops::ci_retention_ops::apply_policy(db, policy, 90, 14)
+        rg_db::ops::ci_retention_ops::apply_policy(db, policy, 90, 14, None)
             .await
             .expect("repository deletion is a policy outcome, not a database error")
             .is_none(),
@@ -2143,7 +2162,7 @@ async fn exercise_auto_merge_attempt_contract(
     };
     assert!(stands().await);
     let claim = || async {
-        pull_request_ops::claim_merge(db, pr.id, "merge", Some(&enabled))
+        pull_request_ops::claim_merge(db, pr.id, "merge", Some(&enabled), |_| Vec::new())
             .await
             .expect("claim the merge of an auto-merge")
     };
@@ -4622,7 +4641,8 @@ async fn push_mirror_state_transitions_are_portable() {
         marked.next_sync_at.is_some(),
         "CASE did not make a sync-on-commit mirror due"
     );
-    let due = push_mirror_ops::list_due(&db, 10).await.unwrap();
+    // The earliest come first, and other tests leave some in this database.
+    let due = push_mirror_ops::list_due(&db, 100_000).await.unwrap();
     assert!(
         due.iter().any(|row| row.id == mirror.id),
         "the due listing missed it"
@@ -7128,10 +7148,18 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         .await
         .expect("lock the queue");
     assert!(
-        rg_db::ops::pipeline_concurrency_ops::take_place_in_queue(&tx, other_repo.id, "queue")
-            .await
-            .expect("take a place")
-            .is_empty(),
+        rg_db::ops::pipeline_concurrency_ops::make_room_for_a_pipeline(
+            &tx,
+            other_repo.id,
+            rg_db::ops::pipeline_concurrency_ops::Joining {
+                group: "queue",
+                cancel_in_progress: false,
+                roll_up: true,
+            },
+        )
+        .await
+        .expect("take a place")
+        .is_empty(),
         "the one that holds the group was cancelled"
     );
     // While the place is taken the holder cannot finish, so nobody that waits
@@ -7527,6 +7555,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await
@@ -9718,12 +9747,16 @@ async fn held_jobs_are_portable() {
     let to_release = ready.iter().find(|job| job.id == released).unwrap();
     for expected in [true, false] {
         let taken =
-            pipeline_condition_ops::release_deferred_job(&db, to_release, |tx| async move {
+            pipeline_condition_ops::release_deferred_job(&db, to_release, None, |tx| async move {
                 (tx, Ok(()))
             })
             .await
             .unwrap();
-        assert_eq!(taken, expected, "one caller releases the job");
+        assert_eq!(
+            matches!(taken, pipeline_condition_ops::Release::Released(_)),
+            expected,
+            "one caller releases the job"
+        );
     }
     let to_skip = ready.iter().find(|job| job.id == skipped).unwrap();
     assert!(
@@ -9969,7 +10002,7 @@ async fn local_numbers_are_unique_under_concurrency_and_never_reused_after_delet
 
     let storage = rg_core::blob_storage::LocalBlobStorage::new(repo_root.path());
     let newest = FILINGS as i64;
-    rg_core::issue::moderation::delete_issue(&db, &storage, repository.id, newest)
+    rg_core::issue::moderation::delete_issue(&db, &storage, repository.id, newest, owner.id)
         .await
         .expect("delete the newest issue");
     rg_core::issue::moderation::delete_pull_request(
@@ -10887,6 +10920,390 @@ async fn recovery_waits_for_a_commit_under_way() {
     commit_in_flight::a_publication_is_not_taken_back(&db).await;
 }
 
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn a_merge_closes_its_issues() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+        .await
+        .unwrap();
+    rg_db::run_migrations(&db).await.unwrap();
+    merge_closes_issues::a_merge_closes_its_issues(&db).await;
+}
+
+/// The repository, then the issue, then the pull request. Whoever deletes one of the
+/// two has the repository by the time it comes for it, so whoever writes something that
+/// names them must not hold one while it waits for the repository.
+///
+/// The repository is held here, and each writer in turn waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn the_repository_is_taken_before_its_issues_and_pull_requests() {
+    use rg_core::review::service::{self as review, ReviewAction};
+    use rg_db::entities::{attachment, issue, pull_request, repository};
+    use rg_db::ops::{attachment_ops, issue_ops, pull_request_ops};
+    use sea_orm::QuerySelect as _;
+    use std::time::Duration;
+
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    assert!(
+        !url.starts_with("sqlite"),
+        "SQLite has one writer and no order to keep"
+    );
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+        .await
+        .unwrap();
+    rg_db::run_migrations(&db).await.unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..10].to_string();
+    let username = format!("orderowner{suffix}");
+    let email = format!("{username}@example.invalid");
+    let writer = rg_db::ops::user_ops::create_user(&db, &username, &email, "unused", "Order")
+        .await
+        .unwrap();
+    let owner = writer.id;
+    let repo = namespace_repo(owner, None, &format!("orderrepo{suffix}"));
+    let repo = rg_db::ops::repo_ops::create(&db, repo).await.unwrap();
+
+    let writers = [
+        "queue a pull request",
+        "ask for a review",
+        "take back a request for a review",
+        "review",
+        "comment on the changes",
+        "dismiss a review",
+        "resolve a thread",
+        "call off an auto-merge",
+        "attach a file",
+        "delete a pull request",
+        "delete an issue",
+    ];
+    let mut out_of_order = Vec::new();
+    for (number, what) in (1..).zip(writers) {
+        let mut pull = portable_merge_queue_pr(&db, repo.id, owner, number).await;
+        let now = chrono::Utc::now();
+        let issue = issue::ActiveModel {
+            repo_id: Set(repo.id),
+            number: Set(number),
+            title: Set("ordered".to_string()),
+            state: Set("open".to_string()),
+            author_id: Set(owner),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        let issue = issue.insert(&db).await.unwrap().id;
+
+        // What some of them need to be there.
+        let comment = || {
+            review::create_review_comment(
+                &db,
+                repo.id,
+                number,
+                None,
+                owner,
+                "README.md".to_string(),
+                Some(1),
+                None,
+                None,
+                None,
+                "a remark".to_string(),
+                None,
+                None,
+                None,
+            )
+        };
+        let mut about = 0;
+        match what {
+            "take back a request for a review" => {
+                let asked = review::request_review(&db, &pull, &writer, owner);
+                asked.await.unwrap();
+            }
+            "dismiss a review" => {
+                let (action, body) = (ReviewAction::RequestChanges, Some("no".to_string()));
+                let given =
+                    review::submit_review(&db, repo.id, number, owner, action, body, None).await;
+                about = given.unwrap().id;
+            }
+            "resolve a thread" => about = comment().await.unwrap().id,
+            "call off an auto-merge" => {
+                let armed = pull_request::ActiveModel {
+                    id: Set(pull.id),
+                    auto_merge_enabled: Set(true),
+                    auto_merge_strategy: Set(Some("merge".to_string())),
+                    auto_merge_enabled_by_id: Set(Some(owner)),
+                    auto_merge_enabled_at: Set(Some(now)),
+                    ..Default::default()
+                };
+                armed.update(&db).await.unwrap();
+                let stored = pull_request_ops::find_by_id(&db, pull.id).await;
+                pull = stored.unwrap().expect("the pull request");
+            }
+            _ => {}
+        }
+
+        let holder = db.begin().await.unwrap();
+        repository::Entity::find_by_id(repo.id)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap();
+        let mut writing = tokio::spawn({
+            let (db, repo, pull) = (db.clone(), repo.clone(), pull.clone());
+            let (writer, suffix) = (writer.clone(), suffix.clone());
+            async move {
+                match what {
+                    "queue a pull request" => {
+                        let strategy = rg_core::pull_request::service::MergeStrategy::Merge;
+                        rg_core::pull_request::merge_queue::enqueue(
+                            &db, &repo, &pull, owner, strategy, None,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "ask for a review" => {
+                        let asked = review::request_review(&db, &pull, &writer, owner);
+                        asked.await.unwrap();
+                    }
+                    "take back a request for a review" => {
+                        let asked = review::withdraw_review_request(&db, &pull, &writer, owner);
+                        assert!(asked.await.unwrap());
+                    }
+                    "review" => {
+                        let (action, body) = (ReviewAction::RequestChanges, Some("no".to_string()));
+                        review::submit_review(&db, repo.id, number, owner, action, body, None)
+                            .await
+                            .unwrap();
+                    }
+                    "comment on the changes" => {
+                        review::create_review_comment(
+                            &db,
+                            repo.id,
+                            number,
+                            None,
+                            owner,
+                            "README.md".to_string(),
+                            Some(1),
+                            None,
+                            None,
+                            None,
+                            "a remark".to_string(),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "dismiss a review" => {
+                        let why = "it was fixed".to_string();
+                        review::dismiss_review(&db, about, owner, why)
+                            .await
+                            .unwrap();
+                    }
+                    "resolve a thread" => {
+                        review::set_thread_resolved(&db, pull.id, about, owner, true)
+                            .await
+                            .unwrap();
+                    }
+                    "call off an auto-merge" => {
+                        let changed = pull_request_ops::clear_auto_merge_attempt(&db, &pull);
+                        assert!(changed.await.unwrap(), "it was armed");
+                    }
+                    "attach a file" => {
+                        let file = attachment::ActiveModel {
+                            uuid: Set(uuid::Uuid::new_v4().to_string()),
+                            repo_id: Set(repo.id),
+                            uploader_id: Set(Some(owner)),
+                            issue_id: Set(Some(issue)),
+                            filename: Set("notes.txt".to_string()),
+                            blob_key: Set(format!("order/{suffix}")),
+                            content_type: Set("text/plain".to_string()),
+                            size: Set(5),
+                            download_count: Set(0),
+                            created_at: Set(now),
+                            ..Default::default()
+                        };
+                        attachment_ops::create(&db, file).await.unwrap();
+                    }
+                    "delete a pull request" => {
+                        let by = Some(owner);
+                        pull_request_ops::delete_with_dependents(&db, by, repo.id, pull.id)
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        issue_ops::delete_with_attachments(&db, Some(owner), repo.id, issue)
+                            .await
+                            .unwrap()
+                            .expect("the issue was there");
+                    }
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_probe_stays_blocked(&mut writing, &format!("to {what}")).await;
+
+        let looking = db.begin().await.unwrap();
+        let free = tokio::time::timeout(Duration::from_secs(5), async {
+            issue::Entity::find_by_id(issue)
+                .lock_exclusive()
+                .one(&looking)
+                .await
+                .unwrap()
+                .expect("the issue");
+            pull_request::Entity::find_by_id(pull.id)
+                .lock_exclusive()
+                .one(&looking)
+                .await
+                .unwrap()
+                .expect("the pull request");
+        })
+        .await;
+        // The look may still be waiting for the writer, and the writer waits for this.
+        holder.rollback().await.unwrap();
+        looking.rollback().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), writing)
+            .await
+            .expect("it ends")
+            .unwrap();
+        if free.is_err() {
+            out_of_order.push(what);
+        }
+    }
+    assert!(
+        out_of_order.is_empty(),
+        "these hold an issue or a pull request while they wait for the repository: \
+         {out_of_order:?}"
+    );
+}
+
+/// The same for real, where the order shows: MySQL locks what a new row names. A review
+/// is under way when its pull request is deleted, and the two do not end up waiting for
+/// each other, which the database would end with error 1213.
+///
+/// A trigger holds the review up before its entry in the timeline, so that the deletion
+/// has begun by then.
+///
+/// Another test can make the database end one of the two as well, and one that reviews
+/// something itself writes the same words into the log. That happens now and then, while
+/// two that lock in different orders meet every time: one round without it is enough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn a_review_and_the_deletion_of_its_pull_request_do_not_deadlock() {
+    use rg_core::review::service::{submit_review, ReviewAction};
+    use rg_db::ops::pull_request_ops::{delete_with_dependents, PrDeletion};
+    use std::time::Duration;
+
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+        .await
+        .unwrap();
+    if db.get_database_backend() != sea_orm::DatabaseBackend::MySql {
+        return; // Nobody else locks the repository for a row that names it like that.
+    }
+    rg_db::run_migrations(&db).await.unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..10].to_string();
+    // Two people, or the one would wait for the other's account and never get that far.
+    let mut people = Vec::new();
+    for name in ["deadowner", "deadreader"] {
+        let username = format!("{name}{suffix}");
+        let email = format!("{username}@example.invalid");
+        let made = rg_db::ops::user_ops::create_user(&db, &username, &email, "unused", name);
+        people.push(made.await.unwrap().id);
+    }
+    let (owner, reviewer) = (people[0], people[1]);
+    let repo = namespace_repo(owner, None, &format!("deadrepo{suffix}"));
+    let repo = rg_db::ops::repo_ops::create(&db, repo).await.unwrap().id;
+    db.execute_unprepared(&format!(
+        "CREATE TRIGGER slow_{suffix} BEFORE INSERT ON pr_events FOR EACH ROW \
+         BEGIN DECLARE waited INT; \
+         IF NEW.repo_id = {repo} THEN SET waited = SLEEP(3); END IF; END"
+    ))
+    .await
+    .unwrap();
+
+    // A transaction that the database ended is run again and leaves nothing but this.
+    let retried = Retried::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("rg_db::contention=debug")
+        .with_writer(retried.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("nobody else listens");
+
+    let mut run_again = Vec::new();
+    for round in 1..=3 {
+        let pull = portable_merge_queue_pr(&db, repo, owner, round).await.id;
+        retried.0.lock().unwrap().clear();
+        let reviewing = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let (action, body) = (ReviewAction::RequestChanges, Some("no".to_string()));
+                submit_review(&db, repo, round, reviewer, action, body, None).await
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!reviewing.is_finished(), "the review was not held up");
+        let deleted = delete_with_dependents(&db, Some(owner), repo, pull).await;
+        let reviewed = reviewing.await.unwrap();
+        reviewed.unwrap_or_else(|error| panic!("the review: {error:#}"));
+        let deleted = deleted.unwrap_or_else(|error| panic!("the deletion: {error:#}"));
+        assert!(matches!(deleted, PrDeletion::Deleted { .. }), "{deleted:?}");
+        let log = String::from_utf8(retried.0.lock().unwrap().clone()).unwrap();
+        let again = log.lines().find(|line| {
+            line.contains("went through once the contending writer had committed")
+                && ["submit a review", "delete pull request"]
+                    .iter()
+                    .any(|what| line.contains(what))
+        });
+        match again {
+            Some(line) => run_again.push(line.to_string()),
+            None => break,
+        }
+    }
+    db.execute_unprepared(&format!("DROP TRIGGER slow_{suffix}"))
+        .await
+        .unwrap();
+
+    assert!(
+        run_again.len() < 3,
+        "one of the two had to be run again each time: {run_again:?}"
+    );
+}
+
+/// The log of a process.
+#[derive(Clone, Default)]
+struct Retried(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Retried {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for Retried {
+    type Writer = Self;
+
+    fn make_writer(&self) -> Self {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn old_job_logs_are_deleted() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+        .await
+        .unwrap();
+    rg_db::run_migrations(&db).await.unwrap();
+    old_job_logs::old_job_logs_are_deleted(&db).await;
+}
+
 /// card_8bd15249545e: one query, one answer, whichever database is underneath.
 ///
 /// Words are joined by AND in any order, quotes ask for a phrase, and the case
@@ -11287,8 +11704,8 @@ async fn a_gate_opens_only_where_the_pipeline_stands() {
     assert!(release("manual", pipeline_id, second.0, second.1[0]).await);
 
     // At once, over connections of their own. A play leaves the stage to the
-    // runner, so one goes through; an approval leaves the pipeline where it is
-    // until the last one, so all do.
+    // runner, so one goes through; an approval waits for no other job of its stage,
+    // so all do.
     for (gate, through) in [("manual", 1), ("waiting_approval", AT_ONCE)] {
         for _ in 0..5 {
             let (pipeline_id, stages) = gated(gate, AT_ONCE).await;

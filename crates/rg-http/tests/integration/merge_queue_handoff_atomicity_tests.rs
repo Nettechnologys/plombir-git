@@ -82,6 +82,7 @@ async fn fixture(owner: &'static str, repo_name: &'static str) -> Fixture {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await

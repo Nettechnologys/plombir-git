@@ -77,6 +77,11 @@ struct JobSummaryResponse {
     status: String,
     exit_code: Option<i32>,
     has_log: bool,
+    /// When the log of the job and those of its steps were deleted, because the
+    /// repository keeps logs no longer than that. Absent for a job that has its log
+    /// and for one that never had any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_removed_at: Option<String>,
     started_at: Option<String>,
     finished_at: Option<String>,
     /// The job's steps, in order, for a job that runs as steps; empty for a
@@ -86,6 +91,10 @@ struct JobSummaryResponse {
     /// The person the job waits for, and whether the caller is one. Absent for
     /// a job that waits for nobody.
     gate: Option<JobGateResponse>,
+    /// The pipeline whose turn it is in the `concurrency` group of this job, which
+    /// runs one at a time. Absent when the job waits for none; what its whole
+    /// pipeline waits for is said there.
+    waits_for: Option<i64>,
 }
 
 /// One step of a job, as the job page lists it.
@@ -213,10 +222,12 @@ impl From<rg_db::ops::pipeline_ops::PipelineJobSummary> for JobSummaryResponse {
             status: job.status,
             exit_code: job.exit_code,
             has_log: job.has_log,
+            log_removed_at: job.log_removed_at.map(|t| t.to_string()),
             started_at: job.started_at.map(|t| t.to_string()),
             finished_at: job.finished_at.map(|t| t.to_string()),
             steps: Vec::new(),
             gate: None,
+            waits_for: None,
         }
     }
 }
@@ -311,6 +322,9 @@ struct JobLogResponse {
     offset: u64,
     next_offset: u64,
     total_length: u64,
+    /// When the log was deleted for its age; `content` is empty then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_removed_at: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -623,6 +637,9 @@ pub async fn get_pipeline(
     if let Err(error) = attach_steps(&state.db, &mut jobs).await {
         return error.into_response();
     }
+    if let Err(error) = attach_what_they_wait_for(&state.db, &mut jobs).await {
+        return error.into_response();
+    }
     let grant = grant.as_ref().map(|Extension(grant)| grant);
     if let Err(error) = attach_gates(&state, &repo, &pipeline, &headers, grant, &mut jobs).await {
         return error.into_response();
@@ -708,6 +725,23 @@ pub async fn get_pipeline(
     Json(resp).into_response()
 }
 
+/// Say of each job that waits for a concurrency group of its own whom it waits for.
+async fn attach_what_they_wait_for(
+    db: &rg_db::DatabaseConnection,
+    jobs: &mut [JobSummaryResponse],
+) -> Result<(), AppError> {
+    let pending = jobs.iter().filter(|job| job.status == "pending");
+    let pending: Vec<i64> = pending.map(|job| job.id).collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let waits_for = rg_db::ops::pipeline_concurrency_ops::jobs_wait_for(db, pending).await?;
+    for job in jobs {
+        job.waits_for = waits_for.get(&job.id).copied();
+    }
+    Ok(())
+}
+
 /// GET /api/v1/repos/:owner/:name/pipelines/:id/jobs/:job_id
 /// Get job metadata. Read the log through the bounded `/log` endpoint.
 #[utoipa::path(
@@ -748,6 +782,9 @@ pub async fn get_job(
             }
             let mut job = [JobSummaryResponse::from(j)];
             if let Err(error) = attach_steps(&state.db, &mut job).await {
+                return error.into_response();
+            }
+            if let Err(error) = attach_what_they_wait_for(&state.db, &mut job).await {
                 return error.into_response();
             }
             let grant = grant.as_ref().map(|Extension(grant)| grant);
@@ -825,6 +862,7 @@ pub async fn get_job_log(
         next_offset: offset + content.chars().count() as u64,
         offset,
         total_length: slice.total_length.unwrap_or(0) as u64,
+        log_removed_at: slice.log_removed_at.map(|t| t.to_string()),
         content,
     })
     .into_response()
@@ -836,6 +874,9 @@ struct JobStepLogResponse {
     status: String,
     /// The step's own log, masked like the job's; empty until the step ends.
     content: String,
+    /// When the logs of the job and its steps were deleted for their age.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_removed_at: Option<String>,
 }
 
 /// The log of one step of a job that runs as steps.
@@ -880,6 +921,7 @@ pub async fn get_job_step_log(
             number: step.number,
             status: step.status,
             content: step.log.unwrap_or_default(),
+            log_removed_at: job.log_removed_at.map(|t| t.to_string()),
         })
         .into_response(),
         Ok(None) => AppError::not_found("step not found").into_response(),
@@ -1856,10 +1898,12 @@ mod tests {
             status: text(),
             exit_code: Some(1),
             has_log: true,
+            log_removed_at: None,
             started_at: Some(text()),
             finished_at: Some(text()),
             steps: vec![step],
             gate: None,
+            waits_for: Some(2),
         };
         let mut stage = StageResponse {
             id: 2,

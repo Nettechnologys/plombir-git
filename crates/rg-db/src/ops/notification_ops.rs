@@ -412,19 +412,39 @@ pub async fn clear_email_pending(
     Ok(cleared)
 }
 
+/// Rows one statement of [`delete_for_subject`] deletes.
+const SUBJECT_BATCH: usize = 500;
+
 /// Remove every notification about a subject — the issue is gone.
+///
+/// The ids first, then a delete by key. No index begins with the subject, and a
+/// delete that has to look at every row locks every row on MySQL: nobody would
+/// be notified of anything, or could mark anything read, until it is through.
 pub async fn delete_for_subject(
     db: &DatabaseConnection,
     subject_type: &str,
     subject_id: i64,
 ) -> Result<u64> {
-    let result = notification::Entity::delete_many()
+    let about: Vec<i64> = notification::Entity::find()
+        .select_only()
+        .column(notification::Column::Id)
         .filter(notification::Column::SubjectType.eq(subject_type))
         .filter(notification::Column::SubjectId.eq(subject_id))
-        .exec(db)
+        .order_by_asc(notification::Column::Id)
+        .into_tuple()
+        .all(db)
         .await
-        .context("db: delete notifications for subject")?;
-    Ok(result.rows_affected)
+        .context("db: find notifications for subject")?;
+    let mut deleted = 0;
+    for ids in about.chunks(SUBJECT_BATCH) {
+        deleted += notification::Entity::delete_many()
+            .filter(notification::Column::Id.is_in(ids.iter().copied()))
+            .exec(db)
+            .await
+            .context("db: delete notifications for subject")?
+            .rows_affected;
+    }
+    Ok(deleted)
 }
 
 /// Delete up to `limit` notifications nobody needs any more, oldest first, and

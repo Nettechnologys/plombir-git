@@ -16,7 +16,8 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 
-use crate::entities::{pipeline, pipeline_job};
+use crate::entities::{pipeline, pipeline_job, pipeline_stage};
+use crate::ops::pipeline_concurrency_ops::{self, EndedPipeline, JobJoining, Joined};
 use crate::ops::pipeline_ops;
 
 /// Hold a job until its stage is reached: `decision` is what decides then
@@ -89,22 +90,44 @@ pub async fn deferred_conditions_in_stage(
         .context("db: find the stage's held jobs")
 }
 
+/// What came of [`release_deferred_job`].
+#[derive(Debug)]
+pub enum Release {
+    /// The job is released, and these pipelines ended because it joined its
+    /// concurrency group.
+    Released(Vec<EndedPipeline>),
+    /// Another caller had decided the job.
+    Gone,
+    /// This pipeline is in the job's concurrency group for a newer commit. The job is
+    /// held still, and nothing is written.
+    Late(i64),
+    /// Somebody is in the group whom [`JobJoining::seen`] does not know. The job is
+    /// held still, and nothing is written.
+    Unseen,
+    /// The job would wait for its concurrency group for ever, for this reason. It
+    /// is held still, and nothing is written.
+    Never(String),
+}
+
 /// Let a held job run: clear its hold, and in the same graph transaction let
 /// `on_release` write what only a job that runs gets — its environment, which
-/// may put it behind an approval.
+/// may put it behind an approval. With `joining` it takes its place in the queue
+/// of that concurrency group by the same transaction, and runs once its turn
+/// there has come.
 ///
 /// The hold is taken first — cleared only while the job is still a `pending`
 /// held job — so of two pollers that reach it together exactly one releases
-/// it; `Ok(false)` tells the other. A job that waits for an approval and is the
-/// last its stage waits for parks the stage and the pipeline at that gate: no
+/// it; [`Release::Gone`] tells the other. A job that waits for an approval and is
+/// the last its stage waits for parks the stage and the pipeline at that gate: no
 /// other job is left whose end would, and only a parked pipeline is approved.
 /// `on_release` takes the transaction by value and hands it back with its
 /// verdict; an `Err` from it keeps the hold.
 pub async fn release_deferred_job<F, Fut>(
     db: &DatabaseConnection,
     job: &pipeline_job::Model,
+    joining: Option<JobJoining<'_>>,
     on_release: F,
-) -> Result<bool>
+) -> Result<Release>
 where
     F: Fn(DatabaseTransaction) -> Fut,
     Fut: std::future::Future<Output = (DatabaseTransaction, Result<()>)>,
@@ -113,68 +136,98 @@ where
         .await?
         .with_context(|| format!("stage {} of a held job is gone", job.stage_id))?;
     crate::contention::retry_transaction("release a held job", || async {
-        let tx = db.begin().await.context("db: begin held job release")?;
-        let taken = async {
-            pipeline_ops::lock_graph_for_stage_transition(
-                &tx,
-                stage.id,
-                stage.pipeline_id,
-                "held job release",
-            )
-            .await?;
-            Ok::<_, anyhow::Error>(
-                pipeline_job::Entity::update_many()
-                    .filter(pipeline_job::Column::Id.eq(job.id))
-                    .filter(pipeline_job::Column::Status.eq("pending"))
-                    .filter(pipeline_job::Column::DeferredCondition.is_not_null())
-                    .col_expr(
-                        pipeline_job::Column::DeferredCondition,
-                        Expr::value(Option::<String>::None),
-                    )
-                    .exec(&tx)
-                    .await
-                    .context("db: release the held job")?
-                    .rows_affected
-                    == 1,
-            )
-        }
-        .await;
-        let (tx, outcome) = match taken {
-            Ok(true) => {
+        let tx = pipeline_concurrency_ops::begin_joining(db)
+            .await
+            .context("db: begin held job release")?;
+        let (tx, outcome) = match take_hold(&tx, job, &stage, joining).await {
+            Ok(Release::Released(ended)) => {
                 let (tx, written) = on_release(tx).await;
                 let parked = match written {
                     Ok(()) => pipeline_ops::try_pause_stage_at_manual(&tx, stage.id).await,
                     Err(error) => Err(error),
                 };
-                (tx, parked.map(|_| true))
+                (tx, parked.map(|_| Release::Released(ended)))
             }
             other => (tx, other),
         };
-        match outcome {
-            Ok(released) => {
-                tx.commit().await.context("db: commit held job release")?;
-                Ok(released)
-            }
-            Err(error) => {
-                if let Err(rollback) = tx.rollback().await {
-                    tracing::error!(
-                        job_id = job.id,
-                        error = %format!("{rollback:#}"),
-                        "held job release failed and could not be rolled back"
-                    );
-                }
-                Err(error)
-            }
+        if matches!(outcome, Ok(Release::Released(_))) {
+            tx.commit().await.context("db: commit held job release")?;
+        } else if let Err(rollback) = tx.rollback().await {
+            tracing::error!(
+                job_id = job.id,
+                error = %format!("{rollback:#}"),
+                "held job release could not be rolled back"
+            );
         }
+        outcome
     })
     .await
+}
+
+/// Clear the hold of `job`, and put the job into the queue of its concurrency
+/// group. Only [`Release::Released`] is to be committed.
+async fn take_hold(
+    tx: &DatabaseTransaction,
+    job: &pipeline_job::Model,
+    stage: &pipeline_stage::Model,
+    joining: Option<JobJoining<'_>>,
+) -> Result<Release> {
+    let queue = match joining {
+        Some(joining) => {
+            let repo_id = job
+                .repo_id
+                .with_context(|| format!("held job {} is of no repository", job.id))?;
+            let queue = pipeline_concurrency_ops::lock_to_join(
+                tx,
+                repo_id,
+                stage.pipeline_id,
+                joining.joining.group,
+            );
+            Some((queue.await?, joining))
+        }
+        None => None,
+    };
+    pipeline_ops::lock_graph_for_stage_transition(
+        tx,
+        stage.id,
+        stage.pipeline_id,
+        "held job release",
+    )
+    .await?;
+    let taken = pipeline_job::Entity::update_many()
+        .filter(pipeline_job::Column::Id.eq(job.id))
+        .filter(pipeline_job::Column::Status.eq("pending"))
+        .filter(pipeline_job::Column::DeferredCondition.is_not_null())
+        .col_expr(
+            pipeline_job::Column::DeferredCondition,
+            Expr::value(Option::<String>::None),
+        )
+        .exec(tx)
+        .await
+        .context("db: release the held job")?
+        .rows_affected
+        == 1;
+    if !taken {
+        return Ok(Release::Gone);
+    }
+    let Some((queue, joining)) = queue else {
+        return Ok(Release::Released(Vec::new()));
+    };
+    Ok(
+        match pipeline_concurrency_ops::join(tx, queue, job, joining).await? {
+            Joined::In(ended) => Release::Released(ended),
+            Joined::Late(newer) => Release::Late(newer),
+            Joined::Unseen => Release::Unseen,
+            Joined::Never(reason) => Release::Never(reason),
+        },
+    )
 }
 
 /// Finish a held job that is not to run, as `outcome`, with `log` saying why,
 /// and roll its stage and pipeline up: `skipped` for a held job whose `if:` is
 /// false or one of whose needed jobs was skipped, or a matrix placeholder whose
-/// needed job was; `failed` for a condition that has no answer. Both holds are
-/// cleared: a finished row is never expanded or decided again. A failed one is
+/// needed job was; `failed` for a condition that has no answer; `canceled` for one
+/// that came late to its concurrency group. Both holds are cleared: a finished row is never expanded or decided again. A failed one is
 /// no longer allowed to fail: `continue-on-error` is about what a job runs, and
 /// this one never ran. It cancels the other variants of its matrix like one that
 /// ran and failed.
@@ -187,8 +240,8 @@ pub async fn settle_held_job(
     log: &str,
 ) -> Result<Option<pipeline::Model>> {
     anyhow::ensure!(
-        matches!(outcome, "skipped" | "failed"),
-        "a held job finishes skipped or failed, not {outcome}"
+        matches!(outcome, "skipped" | "failed" | "canceled"),
+        "a held job finishes skipped, failed or canceled, not {outcome}"
     );
     let stage = pipeline_ops::get_stage_by_id(db, job.stage_id)
         .await?

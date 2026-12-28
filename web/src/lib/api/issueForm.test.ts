@@ -83,6 +83,22 @@ describe('buildIssueLinksPayload', () => {
 	});
 });
 
+describe('an issue that a merge closed', () => {
+	it('links to the pull request, and one closed by hand to none', async () => {
+		const closed = { ...issue, state: 'closed', closed_at: '2026-08-16T12:00:00Z' };
+		issues.get.mockResolvedValue({ ...closed, closed_by_pull_number: 45 });
+		rendered = await renderComponent(IssuePage);
+		const link = element<HTMLAnchorElement>(rendered.container, '.closed-in a');
+		expect(link.textContent).toBe('#45');
+		expect(link.getAttribute('href')).toBe('/alice/demo/pulls/45');
+		await rendered.destroy();
+
+		issues.get.mockResolvedValue(closed);
+		rendered = await renderComponent(IssuePage);
+		expect(rendered.container.querySelector('.closed-in')).toBeNull();
+	});
+});
+
 describe('a reader who cannot write', () => {
 	it('is not refused the page over the list of collaborators', async () => {
 		repos.get.mockResolvedValue({ owner_id: 1, default_branch: 'main', viewer_permission: 'read' });

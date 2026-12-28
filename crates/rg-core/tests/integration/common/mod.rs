@@ -5,6 +5,8 @@ use std::path::Path;
 use std::pin::Pin;
 
 pub mod commit_in_flight;
+pub mod merge_closes_issues;
+pub mod old_job_logs;
 
 /// A migrated SQLite database at `db_path`, without running the migration chain
 /// for it.
