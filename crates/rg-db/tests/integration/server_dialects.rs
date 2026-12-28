@@ -3422,7 +3422,7 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
         repo_id: Set(repo_id),
         url: Set("https://upstream.example.invalid/a.git".to_owned()),
         sync_interval_seconds: Set(3600),
-        next_sync_at: Set(Some(far(2039).into())),
+        next_sync_at: Set(Some(far(2139).into())),
         status: Set(mirror::STATUS_ACTIVE.to_owned()),
         created_at: Set(now),
         updated_at: Set(now),
@@ -3438,7 +3438,7 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
         sync_interval_seconds: Set(3600),
         force: Set(false),
         enabled: Set(true),
-        next_sync_at: Set(Some(far(2039).into())),
+        next_sync_at: Set(Some(far(2139).into())),
         pending_revision: Set(0),
         created_at: Set(now),
         updated_at: Set(now),
@@ -3457,7 +3457,7 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
     };
     assert_eq!(
         (pull().await, push().await),
-        (Some(far(2039).into()), Some(far(2039).into()))
+        (Some(far(2139).into()), Some(far(2139).into()))
     );
 
     // How a pass ended is written by statements of its own.
@@ -3500,8 +3500,8 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
         user_id: Set(user_id),
         witness_hash: Set(rg_db::token_digest("a browser of 2039")),
         created_at: Set(now),
-        expires_at: Set(far(2039).into()),
+        expires_at: Set(far(2139).into()),
     };
     let browser = browser.insert(&db).await.expect("remember a browser");
-    assert_eq!(browser.expires_at, far(2039));
+    assert_eq!(browser.expires_at, far(2139));
 }
