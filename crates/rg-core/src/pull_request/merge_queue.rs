@@ -6220,8 +6220,7 @@ mod fork_merge_group_approval_tests {
                 &lock,
             )
             .await
-            .err()
-            .expect("it is not there to be merged");
+            .expect_err("it is not there to be merged");
             assert!(operation_lock::is_busy(&error), "{error:#}");
             assert!(crate::error::client_facing_message(&error).is_some());
             let step = after_busy_merge(&error);
