@@ -214,7 +214,13 @@ that in `[ci]` of the server's configuration:
 As on GitHub, and on the server's own runner and an external one alike, an
 artifact past the limit fails the job, and a cache past it is only not saved and
 is a line in the log. The writing stops at the limit. An archive also has to fit
-the repository's quota, if there is one.
+the repository's quota, if there is one, and what a proxy in front of the server
+lets through. An artifact that is answered with `413` for either fails the job too,
+and the log has the answer.
+
+Artifacts are packed after the last step, so a step of the same job with
+`if: failure()` does not run then; a job that `needs` this one and has
+`if: failure()` does.
 
 An external runner of an older release does not know the limit: it sends up to
 1024 MiB, and when the server refuses the archive, its job stays successful and

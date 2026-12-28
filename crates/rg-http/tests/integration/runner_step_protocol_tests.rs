@@ -3792,6 +3792,54 @@ async fn an_artifact_past_the_limit_fails_the_job_and_a_cache_does_not_on_both_r
     }
 }
 
+/// An artifact that does not fit the quota of the repository fails its job as well.
+/// The artifact comes after the steps: none of the job sees that failure, and a job
+/// that needs it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_artifact_past_the_quota_fails_the_job_on_both_runners() {
+    let workflow = r#"on: push
+jobs:
+  artifact:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with: { key: "deps", path: small }
+      - run: |
+          mkdir -p small large && echo built > small/file
+          head -c 1000000 /dev/zero > large/file
+      - uses: actions/upload-artifact@v4
+        with: { name: "large", path: large }
+      - if: failure()
+        run: echo "same-$((1 + 1))"
+  after:
+    runs-on: ubuntu-latest
+    needs: [artifact]
+    if: failure()
+    steps:
+      - run: echo "next-$((1 + 1))"
+"#;
+    let limits = rg_core::storage_quota::StorageLimits {
+        repo_quota_bytes: Some(512 * 1024),
+        ..Default::default()
+    };
+    for runner in RUNNERS {
+        let ran = run_within(limits, runner, &[], workflow, Started::Push).await;
+        let ended = ["artifact", "after"].map(|job| &*ran.jobs[job].status);
+        let [log, after] = ["artifact", "after"].map(|job| ran.log(job));
+        assert_eq!(ended, ["failed", "success"], "{runner}: {log}\n{after}");
+        assert_eq!(ran.jobs["artifact"].exit_code, Some(1), "{runner}");
+        let said = "The job failed: its artifact 'large' was not published: ";
+        assert!(
+            log.contains(said) && log.contains("quota"),
+            "{runner}: {log}"
+        );
+        assert!(!log.contains("same-2"), "{runner}: {log}");
+        assert!(after.contains("next-2"), "{runner}: {after}");
+        assert!(ran.artifacts().await.is_empty(), "{runner}");
+        assert!(!ran.cached("deps").await, "{runner}");
+    }
+}
+
 /// An older runner is not told the limit and sends what it made. The server takes
 /// no more than its limit, and the job ends as that runner says it did.
 #[tokio::test]
@@ -3836,6 +3884,8 @@ async fn the_server_takes_no_archive_past_its_limit() {
             (limit, false, taken),
             (limit + 1, false, StatusCode::PAYLOAD_TOO_LARGE),
             (limit + 1, true, StatusCode::PAYLOAD_TOO_LARGE),
+            // Far more than a connection holds: the answer comes during the sending.
+            (32 * 1024 * 1024, false, StatusCode::PAYLOAD_TOO_LARGE),
         ] {
             let bytes = vec![7_u8; size];
             let body = if streamed {

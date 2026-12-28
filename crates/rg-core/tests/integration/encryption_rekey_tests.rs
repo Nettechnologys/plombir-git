@@ -95,6 +95,7 @@ async fn live_instance(db: &DatabaseConnection, secret: &str) -> i64 {
     // the secret is sealed exactly the way a running server seals it.
     rg_core::webhook::service::create_webhook(
         db,
+        None,
         repo.id,
         &rg_core::webhook::service::CreateWebhookRequest {
             url: "https://hooks.example.invalid/plombir-git".to_string(),

@@ -164,6 +164,7 @@ async fn a_merged_pull_request_runs_the_post_push_hooks() {
     // still recorded as a delivery row carrying the payload we care about.
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo_id,
         &rg_core::webhook::service::CreateWebhookRequest {
             url: "https://hooks.example.invalid/plombir-git".to_string(),
@@ -289,6 +290,7 @@ async fn a_pipeline_going_green_runs_the_hooks_for_the_merge_it_triggers() {
 
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo_id,
         &rg_core::webhook::service::CreateWebhookRequest {
             url: "https://hooks.example.invalid/plombir-git".to_string(),
@@ -648,6 +650,7 @@ async fn a_queue_pass_that_fails_later_still_runs_the_hooks_for_what_it_merged()
 
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo_id,
         &rg_core::webhook::service::CreateWebhookRequest {
             url: "https://hooks.example.invalid/plombir-git".to_string(),

@@ -2256,8 +2256,9 @@ impl PipelineRunner {
             }
             (true, None) => artifact_spec(artifacts).transpose(),
         };
-        // The artifact goes first: one past the operator's limit fails the job,
-        // as `actions/upload-artifact` does, and a failed job saves no cache.
+        // The artifact goes first: one past the operator's limit or the
+        // repository's quota fails the job, as `actions/upload-artifact` does,
+        // and a failed job saves no cache.
         // A publish failure of any other kind does not fail it — the script
         // already ran and its exit code is the answer — but unlike the cache, an
         // artifact nobody can find is the *point* of the job, so the notice has
@@ -2270,15 +2271,24 @@ impl PipelineRunner {
                     Err(error) => Err(error),
                 };
                 if let Err(error) = published {
-                    if let Some(refusal) = archive_limit::refusal(&error) {
+                    let too_large = match archive_limit::refusal(&error) {
+                        Some(refusal) => {
+                            Some(format!("the archive of its artifact '{name}' {refusal}"))
+                        }
+                        // What a route would answer an external runner with 413.
+                        None if error.is::<rg_core::error::PayloadTooLarge>() => Some(format!(
+                            "its artifact '{name}' was not published: {error:#}"
+                        )),
+                        None => None,
+                    };
+                    if let Some(why) = too_large {
                         tracing::info!(
                             job_id,
                             artifact = %name,
-                            "the CI artifact is larger than the server allows; the job failed"
+                            error = %format!("{error:#}"),
+                            "the CI artifact is too large; the job failed"
                         );
-                        cache_notices.push(format!(
-                            "The job failed: the archive of its artifact '{name}' {refusal}"
-                        ));
+                        cache_notices.push(format!("The job failed: {why}"));
                         refused = true;
                     } else {
                         tracing::warn!(

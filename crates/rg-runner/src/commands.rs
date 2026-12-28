@@ -12,8 +12,8 @@ use rg_process::client_policy::{
 use crate::api::{
     append_log_before_exit, confirm_start, deregister_runner, download_workspace, finish_job,
     job_liveness, poll_job, publish_artifact, register_runner, report_end, report_end_before_exit,
-    report_step, restore_cache, save_cache, send_heartbeat, stage_artifact, upload_log, ClaimedJob,
-    JobEnd, JobLiveness,
+    report_step, restore_cache, save_cache, send_heartbeat, stage_artifact, upload_log,
+    AnsweredTooLarge, ClaimedJob, JobEnd, JobLiveness,
 };
 use crate::config::{
     config_not_persisted_warning, identity_of_start, load_config, resolve_auth_token,
@@ -464,14 +464,22 @@ async fn publish_job_artifact(
     match outcome {
         Ok(()) => None,
         Err(error) => {
-            if let Some(refusal) = rg_process::archive_limit::refusal(&error) {
+            let too_large = match rg_process::archive_limit::refusal(&error) {
+                Some(refusal) => Some(format!("the archive of its artifact '{name}' {refusal}")),
+                None if error.is::<AnsweredTooLarge>() => Some(format!(
+                    "its artifact '{name}' was not published: {error:#}"
+                )),
+                None => None,
+            };
+            if let Some(why) = too_large {
                 tracing::info!(
                     job_id = job.job_id,
                     artifact = %name,
-                    "the artifact is larger than the server allows; the job failed"
+                    error = %format!("{error:#}"),
+                    "the artifact is too large; the job failed"
                 );
                 return Some(Unpublished {
-                    said: format!("The job failed: the archive of its artifact '{name}' {refusal}"),
+                    said: format!("The job failed: {why}"),
                     fails_the_job: true,
                 });
             }
@@ -495,8 +503,9 @@ async fn publish_job_artifact(
 struct Unpublished {
     /// The line for the log of the job.
     said: String,
-    /// One past the server's limit fails its job, as `actions/upload-artifact`
-    /// does. Any other failure leaves the exit code of the script the answer.
+    /// One that is too large, for the server's limit or for whoever answered `413`,
+    /// fails its job, as `actions/upload-artifact` does. Any other failure leaves
+    /// the exit code of the script the answer.
     fails_the_job: bool,
 }
 

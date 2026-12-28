@@ -424,18 +424,32 @@ fn reject_url_credentials(url: &str) -> Result<()> {
 /// Register a webhook under the instance's explicit transport policy.
 pub async fn create_webhook(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     req: &CreateWebhookRequest,
     encryption_key: &str,
     transport_policy: crate::webhook::transport::WebhookTransportPolicy,
 ) -> Result<webhook::Model> {
-    create_scoped_webhook(db, "repo", repo_id, req, encryption_key, transport_policy).await
+    create_scoped_webhook(
+        db,
+        by,
+        "repo",
+        repo_id,
+        req,
+        encryption_key,
+        transport_policy,
+    )
+    .await
 }
 
 /// Register an organization or instance hook. The HTTP layer must have
 /// authorized the corresponding scope before passing its identifier here.
+///
+/// `by` is whoever sets the hook up. It is kept as theirs, and their right to the
+/// scope is asked for once more by the write; `None` is the server's own word.
 pub async fn create_scoped_webhook(
     db: &DatabaseConnection,
+    by: Option<i64>,
     scope_kind: &str,
     scope_id: i64,
     req: &CreateWebhookRequest,
@@ -465,7 +479,7 @@ pub async fn create_scoped_webhook(
         secret_encrypted: sea_orm::Set(seal_secret(req.secret.as_deref(), encryption_key)?),
         active: sea_orm::Set(req.active.unwrap_or(true)),
         events: sea_orm::Set(events_str),
-        created_by_id: sea_orm::Set(rg_db::notification::current_actor_id()),
+        created_by_id: sea_orm::Set(by),
         created_at: sea_orm::Set(now),
         updated_at: sea_orm::Set(now),
     };
@@ -1509,6 +1523,51 @@ mod tests {
             .downcast_ref::<crate::error::NotFound>()
             .expect("the lost race must stay classifiable as HTTP 404");
         assert_eq!(typed.resource, "webhook");
+    }
+
+    /// The right to a hook of the instance is that of whoever the caller names,
+    /// not of whoever the task happens to run for.
+    #[tokio::test]
+    async fn a_hook_of_the_instance_is_set_up_for_the_administrator_that_is_named() {
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1);
+        let db = Database::connect(options).await.expect("connect test db");
+        rg_db::run_migrations(&db).await.expect("migrate test db");
+        let account = |name: &'static str| {
+            let db = &db;
+            async move {
+                let email = format!("{name}@example.invalid");
+                let user = rg_db::ops::user_ops::create_user(db, name, &email, "", name);
+                user.await.expect("create an account").id
+            }
+        };
+        let administrator = account("runs-it").await;
+        let somebody = account("does-not").await;
+        let up =
+            rg_db::ops::user_ops::update_by_id(&db, administrator, None, None, Some(true), None);
+        up.await.expect("make an administrator");
+        let set_up = |by: i64| {
+            let request = CreateWebhookRequest {
+                url: "https://example.com/hook".to_string(),
+                content_type: None,
+                secret: None,
+                events: vec!["push".to_string()],
+                active: None,
+            };
+            let db = &db;
+            async move {
+                let policy = crate::webhook::transport::WebhookTransportPolicy::default();
+                create_scoped_webhook(db, Some(by), "system", 0, &request, KEY, policy).await
+            }
+        };
+
+        let refused = set_up(somebody).await.expect_err("no administrator");
+        assert_eq!(
+            refused.downcast_ref::<rg_db::ops::administration_ops::NotAdministrator>(),
+            Some(&rg_db::ops::administration_ops::NotAdministrator::Instance)
+        );
+        let hook = set_up(administrator).await.expect("an administrator");
+        assert_eq!(hook.created_by_id, Some(administrator));
     }
 
     /// The defect itself: what goes into the column must not be what the

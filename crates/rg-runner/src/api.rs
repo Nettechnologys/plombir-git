@@ -1419,6 +1419,32 @@ async fn upload_cache_archive(
     Ok(())
 }
 
+/// An artifact was answered with `413`: the words of whoever answered. That may be
+/// the server, for one of its limits, or a proxy before it, for its own.
+#[derive(Debug)]
+pub(crate) struct AnsweredTooLarge(String);
+
+impl std::fmt::Display for AnsweredTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AnsweredTooLarge {}
+
+/// Why `step` of publishing an artifact was not done; [`AnsweredTooLarge`] for a
+/// `413`.
+async fn artifact_refusal(step: &str, response: reqwest::Response) -> anyhow::Error {
+    let status = response.status();
+    let answer = response.text().await.unwrap_or_default();
+    let said = format!("{step} failed ({status}): {answer}");
+    if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+        anyhow::Error::new(AnsweredTooLarge(said))
+    } else {
+        anyhow::Error::msg(said)
+    }
+}
+
 /// Stream a packed artifact archive into the job's server-side storage and
 /// answer with the path it landed on.
 ///
@@ -1460,11 +1486,7 @@ pub async fn stage_artifact(
         .send()
         .await?;
     if !response.status().is_success() {
-        let status = response.status();
-        anyhow::bail!(
-            "artifact staging failed ({status}): {}",
-            response.text().await.unwrap_or_default()
-        );
+        return Err(artifact_refusal("artifact staging", response).await);
     }
     #[derive(serde::Deserialize)]
     struct Staged {
@@ -1499,11 +1521,7 @@ pub async fn publish_artifact(
         .send()
         .await?;
     if !response.status().is_success() {
-        let status = response.status();
-        anyhow::bail!(
-            "artifact publication failed ({status}): {}",
-            response.text().await.unwrap_or_default()
-        );
+        return Err(artifact_refusal("artifact publication", response).await);
     }
     Ok(())
 }
@@ -1673,9 +1691,10 @@ mod tests {
 
     use super::{
         body_excerpt, error_chain, finish_job, finish_request, job_liveness, pack_cache_archive,
-        report_end_within, send_heartbeat, start_job, trim_log_for_upload,
-        unpack_archive_from_file, upload_log, upload_log_within, ClaimedJob, JobEnd, JobLiveness,
-        JobStart, FINISH_JOB_TIMEOUT, LOG_UPLOAD_MAX_BYTES, MAX_LOGGED_BODY,
+        publish_artifact, report_end_within, send_heartbeat, stage_artifact, start_job,
+        trim_log_for_upload, unpack_archive_from_file, upload_log, upload_log_within,
+        AnsweredTooLarge, ClaimedJob, JobEnd, JobLiveness, JobStart, FINISH_JOB_TIMEOUT,
+        LOG_UPLOAD_MAX_BYTES, MAX_LOGGED_BODY,
     };
 
     /// The cache half of `executor`'s
@@ -1848,6 +1867,32 @@ mod tests {
             }
         });
         FakeServer { url, requests }
+    }
+
+    /// Whoever answers an artifact with `413`, and at which step, the job fails for
+    /// it and its log has the answer. Another answer is not one about the size.
+    #[tokio::test]
+    async fn an_artifact_answered_with_413_is_told_from_another_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("artifact.tar");
+        tokio::fs::write(&archive, b"packed").await.unwrap();
+        let client = reqwest::Client::new();
+        let job = ClaimedJob::from(7);
+        let of_a_proxy = "<html>413 Request Entity Too Large</html>";
+        for (status, too_large) in [
+            ("413 Payload Too Large", true),
+            ("502 Bad Gateway", false),
+            ("403 Forbidden", false),
+        ] {
+            let server = spawn_fake_server(status, of_a_proxy).await;
+            let staged = stage_artifact(&client, &server.url, 1, job, "t", &archive).await;
+            let published = publish_artifact(&client, &server.url, 1, job, "t", "a", "p").await;
+            for refused in [staged.unwrap_err(), published.unwrap_err()] {
+                assert_eq!(refused.is::<AnsweredTooLarge>(), too_large, "{refused:#}");
+                let said = refused.to_string();
+                assert!(said.contains(status) && said.contains(of_a_proxy), "{said}");
+            }
+        }
     }
 
     /// A listener that owns its port and severs every accepted connection.

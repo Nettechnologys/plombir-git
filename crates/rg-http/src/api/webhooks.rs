@@ -180,6 +180,7 @@ pub async fn create_webhook(
     };
     match rg_core::webhook::service::create_webhook(
         &state.db,
+        Some(actor_id),
         repo.id,
         &body,
         &state.encryption_key,
@@ -541,6 +542,7 @@ async fn create_scope(
     };
     match rg_core::webhook::service::create_scoped_webhook(
         &state.db,
+        Some(actor_id),
         kind,
         id,
         body,

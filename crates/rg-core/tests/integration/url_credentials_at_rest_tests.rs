@@ -449,6 +449,7 @@ async fn a_webhook_url_may_not_carry_a_credential() {
 
     let error = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo_id,
         &request(&format!(
             "https://receiver:{TOKEN}@hooks.example.invalid/fk"
@@ -466,6 +467,7 @@ async fn a_webhook_url_may_not_carry_a_credential() {
     // not about webhooks in general.
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo_id,
         &request("https://hooks.example.invalid/fk"),
         ENCRYPTION_KEY,
