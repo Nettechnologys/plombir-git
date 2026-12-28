@@ -810,7 +810,11 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
             let kind = context.get(&matrix_type_entry(&key["matrix.".len()..]));
             Some(matrix_value(value, kind.map(String::as_str)))
         }
-        (Some((_, value)), None) => Some(Value::String(value.clone())),
+        (Some((name, value)), None) => Some(match name.as_str() {
+            "strategy.fail-fast" => matrix_value(value, Some("boolean")),
+            name if name.starts_with("strategy.") => matrix_value(value, Some("number")),
+            _ => Value::String(value.clone()),
+        }),
         // An output nobody wrote, or the result of a step that never ran, is
         // the empty string on GitHub too.
         (None, _) => (name.starts_with("env.") || of_a_matrix.is_some() || of_a_run)

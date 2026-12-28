@@ -348,6 +348,71 @@ jobs:
     }
 }
 
+/// W24JG-N1: `strategy.fail-fast` is a boolean and the others of `strategy` are
+/// numbers, as on GitHub: `false` and `0` are not true.
+#[tokio::test]
+async fn the_strategy_a_group_reads_has_its_types() {
+    let workflow = r#"
+on: push
+jobs:
+  approved:
+    concurrency: test-all
+    environment: production
+    steps: [{ run: 'true' }]
+  many:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        os: [linux, bsd]
+    concurrency:
+      group: ${{ strategy.fail-fast && 'fast' || 'all' }}-${{ !strategy.job-index && 'first' || strategy.job-index }}-${{ strategy.job-total == 2 }}-${{ strategy.max-parallel }}
+      cancel-in-progress: ${{ !strategy.fail-fast }}
+    steps: [{ run: 'true' }]
+"#;
+    let cancels = r#"
+on: workflow_dispatch
+jobs:
+  cancels:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [linux]
+    concurrency:
+      group: test-all
+      cancel-in-progress: ${{ strategy.fail-fast == false }}
+    steps: [{ run: 'true' }]
+"#;
+    let stand = Stand::guarded(
+        &[("build.yml", workflow), ("cancels.yml", cancels)],
+        TestEvent::on("push", None),
+    )
+    .await;
+    stand.poll().await;
+    let jobs = stand.jobs(stand.first).await;
+    for (name, group) in [
+        ("many [os=linux]", "all-first-true-2"),
+        ("many [os=bsd]", "all-1-true-2"),
+    ] {
+        let turn = pipeline_concurrency_ops::turn_of_job(&stand.db, jobs[name].id)
+            .await
+            .unwrap();
+        assert_eq!(
+            turn.map(|turn| turn.concurrency_key),
+            Some(concurrency_key(group)),
+            "{name}: {:?}",
+            jobs[name].log
+        );
+    }
+    assert_eq!(jobs["approved"].status, "waiting_approval");
+
+    let next = stand.another("workflow_dispatch").await;
+    stand.poll().await;
+    let approved = &stand.jobs(stand.first).await["approved"];
+    assert_eq!(approved.status, "canceled", "{:?}", approved.log);
+    assert_eq!(stand.statuses(next).await[""], "success");
+}
+
 /// What no run can give a value is refused with the file, by the job and the key.
 #[tokio::test]
 async fn the_group_of_a_job_is_refused_by_its_key() {
