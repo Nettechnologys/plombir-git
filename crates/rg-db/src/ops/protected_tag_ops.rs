@@ -69,7 +69,7 @@ async fn create_with_push_grants_once(
     model: ActiveModel,
     allowed_user_ids: Option<Vec<i64>>,
 ) -> Result<Model> {
-    let transaction = super::administration_ops::begin_naming(
+    let (transaction, held) = super::administration_ops::begin_naming(
         db,
         *model.repo_id.as_ref(),
         by,
@@ -83,6 +83,7 @@ async fn create_with_push_grants_once(
             .context("db: create protected tag")?;
         user_grants::replace(
             &transaction,
+            &held,
             Target::ProtectedTag(created.id),
             allowed_user_ids.as_deref(),
         )
@@ -140,7 +141,7 @@ async fn update_with_push_grants_once(
 ) -> Result<Option<Model>> {
     let id = model.id;
     let repo_id = model.repo_id;
-    let transaction =
+    let (transaction, held) =
         super::administration_ops::begin_naming(db, repo_id, by, &allowed_user_ids).await?;
     Entity::update_many()
         .col_expr(
@@ -185,6 +186,7 @@ async fn update_with_push_grants_once(
 
         user_grants::replace(
             &transaction,
+            &held,
             Target::ProtectedTag(id),
             Some(&allowed_user_ids),
         )

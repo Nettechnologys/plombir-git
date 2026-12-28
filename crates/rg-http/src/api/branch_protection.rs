@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::access_audit::{grant_actor, named_grant_list, record_grant};
 use crate::api::repo_access::{may_write, RepoAdmin, RepoRead};
-use crate::api::user_ref::{name_allow_list, resolve_allow_list, shown_to, AllowedUser};
+use crate::api::user_ref::{
+    name_allow_list, resolve_allow_list, shown_to, AllowedUser, StoredRule,
+};
 use crate::error::AppError;
 use crate::AppState;
 
@@ -215,6 +217,7 @@ pub async fn create_protection(
     };
     let allowed_push_user_ids = match resolve_allow_list(
         &state.db,
+        None,
         req.allowed_push_users.as_deref(),
         req.allowed_push_user_ids,
     )
@@ -342,6 +345,11 @@ pub async fn update_protection(
     };
     let allowed_push_user_ids = match resolve_allow_list(
         &state.db,
+        Some(StoredRule {
+            repo_id: repository.id,
+            kind: rg_db::user_grants::Target::ProtectedBranch,
+            id,
+        }),
         req.allowed_push_users.as_deref(),
         req.allowed_push_user_ids,
     )

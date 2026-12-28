@@ -7456,9 +7456,13 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     ] {
         for target in grant_targets {
             let transaction = db.begin().await.expect("begin invalid grant write");
-            let error = rg_db::user_grants::replace(&transaction, target, Some(&[invalid_id]))
+            let held = rg_db::user_grants::lock_principals(&transaction, &[invalid_id])
                 .await
-                .expect_err("cross-backend invalid principal must be rejected");
+                .expect("lock the invalid principal");
+            let error =
+                rg_db::user_grants::replace(&transaction, &held, target, Some(&[invalid_id]))
+                    .await
+                    .expect_err("cross-backend invalid principal must be rejected");
             assert_eq!(
                 rg_db::user_grants::invalid_principal_message(&error).as_deref(),
                 Some(expected.as_str()),
@@ -11245,7 +11249,6 @@ async fn a_review_and_the_deletion_of_its_pull_request_do_not_deadlock() {
         assert!(!reviewing.is_finished(), "the review was not held up");
         let deleted = delete_with_dependents(&db, Some(owner), repo, pull).await;
         let reviewed = reviewing.await.unwrap();
-        reviewed.unwrap_or_else(|error| panic!("the review: {error:#}"));
         let deleted = deleted.unwrap_or_else(|error| panic!("the deletion: {error:#}"));
         assert!(matches!(deleted, PrDeletion::Deleted { .. }), "{deleted:?}");
         let log = String::from_utf8(retried.0.lock().unwrap().clone()).unwrap();
@@ -11255,9 +11258,11 @@ async fn a_review_and_the_deletion_of_its_pull_request_do_not_deadlock() {
                     .iter()
                     .any(|what| line.contains(what))
         });
-        match again {
-            Some(line) => run_again.push(line.to_string()),
-            None => break,
+        match (reviewed, again) {
+            // Ended by the database, and then there was no pull request any more.
+            (Err(error), _) => run_again.push(format!("{error:#}")),
+            (Ok(_), Some(line)) => run_again.push(line.to_string()),
+            (Ok(_), None) => break,
         }
     }
     db.execute_unprepared(&format!("DROP TRIGGER slow_{suffix}"))

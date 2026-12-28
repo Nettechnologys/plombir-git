@@ -15,7 +15,8 @@ use sea_orm::*;
 use super::repo_redirect_ops::{self, Namespace};
 use super::{org_ops, user_ops};
 use crate::entities::{organization, repo_collaborator, repository, user};
-use crate::user_grants;
+use crate::namespace_locks;
+use crate::user_grants::{self, Principals};
 
 /// Whoever asked for the write may not, or not any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -172,26 +173,27 @@ pub async fn begin_in_repository(
     repo_id: i64,
     by: Option<i64>,
 ) -> Result<DatabaseTransaction> {
-    begin_naming(db, repo_id, by, &[]).await
+    let (transaction, _) = begin_naming(db, repo_id, by, &[]).await?;
+    Ok(transaction)
 }
 
 /// [`begin_in_repository`] for a write that names the accounts `named`, which it holds
 /// from here on as well: accounts come before the repository
 /// ([`crate::namespace_locks`]), and a row that names one locks it. The author of a key
-/// or a webhook is named in it, so `by` is among them.
+/// or a webhook is named in it, so `by` is among them. The accounts come back with it.
 pub(super) async fn begin_naming(
     db: &DatabaseConnection,
     repo_id: i64,
     by: Option<i64>,
     named: &[i64],
-) -> Result<DatabaseTransaction> {
+) -> Result<(DatabaseTransaction, Principals)> {
     let Some(by) = by else {
         let transaction = db
             .begin()
             .await
             .context("db: begin a write to a repository")?;
-        user_grants::lock_principals(&transaction, named).await?;
-        return Ok(transaction);
+        let held = user_grants::lock_principals(&transaction, named).await?;
+        return Ok((transaction, held));
     };
     let org_id = organization_of(db, repo_id).await?;
     let transaction = db
@@ -201,11 +203,11 @@ pub(super) async fn begin_naming(
     if let Some(org_id) = org_id {
         org_ops::lock_org(&transaction, org_id).await?;
     }
-    user_grants::lock_principals(&transaction, &[named, &[by]].concat()).await?;
+    let held = user_grants::lock_principals(&transaction, &[named, &[by]].concat()).await?;
     if let Err(refusal) = ask_again(&transaction, repo_id, org_id, Asker::Administrator(by)).await {
         return refused(transaction, refusal).await;
     }
-    Ok(transaction)
+    Ok((transaction, held))
 }
 
 /// [`begin_in_repository`] for what belongs to the organization itself, which
@@ -257,6 +259,44 @@ pub async fn begin_on_instance(
         return refused(transaction, refusal).await;
     }
     Ok(transaction)
+}
+
+/// [`begin_on_instance`] for a write about the account `target`, which it holds as
+/// well when somebody asks: both at once and by id, as whoever takes a right from
+/// one of the two does.
+pub(super) async fn begin_about_account(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    target: i64,
+) -> Result<DatabaseTransaction> {
+    let transaction = db
+        .begin()
+        .await
+        .context("db: begin an administrator's write")?;
+    if let Err(refusal) = hold_account_and_administrator(&transaction, by, target).await {
+        return refused(transaction, refusal).await;
+    }
+    Ok(transaction)
+}
+
+/// The question of [`begin_about_account`], in a transaction there is.
+pub(super) async fn hold_account_and_administrator(
+    transaction: &DatabaseTransaction,
+    by: Option<i64>,
+    target: i64,
+) -> Result<()> {
+    if let (Some(by), true) = (
+        by,
+        transaction.get_database_backend() != DatabaseBackend::Sqlite,
+    ) {
+        let held = namespace_locks::lock_accounts(transaction, [by, target]).await?;
+        return match held.get(&by) {
+            Some(account) if user_ops::is_open_administrator(account) => Ok(()),
+            _ => Err(NotAdministrator::Instance.into()),
+        };
+    }
+    // One writer at a time on SQLite, and this is its first write.
+    require_instance_administrator(transaction, by).await
 }
 
 /// The question of [`begin_on_instance`], in a transaction there is.

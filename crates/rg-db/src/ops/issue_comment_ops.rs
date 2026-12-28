@@ -117,7 +117,7 @@ pub async fn delete_with_attachments(
         }
         let blob_keys = crate::ops::attachment_ops::delete_all(
             &txn,
-            crate::ops::attachment_ops::in_issue_comment(id),
+            &[(crate::entities::attachment::Column::IssueCommentId, &[id])],
         )
         .await?;
         CommentEntity::delete_by_id(id)

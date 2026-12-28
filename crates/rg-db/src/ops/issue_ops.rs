@@ -185,7 +185,7 @@ pub async fn delete_with_attachments(
     repo_id: i64,
     id: i64,
 ) -> Result<Option<Vec<String>>> {
-    use crate::entities::issue_comment;
+    use crate::entities::{attachment, issue_comment};
 
     crate::contention::retry_transaction("delete issue", || async move {
         let txn = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
@@ -206,18 +206,23 @@ pub async fn delete_with_attachments(
         )
         .await?;
         // Held, so that nobody attaches anything to them any more.
-        issue_comment::Entity::find()
+        let comments: Vec<i64> = issue_comment::Entity::find()
             .select_only()
             .column(issue_comment::Column::Id)
             .filter(issue_comment::Column::IssueId.eq(id))
             .lock_exclusive()
-            .into_tuple::<i64>()
+            .into_tuple()
             .all(&txn)
             .await
             .context("db: lock issue comments")?;
-        let blob_keys =
-            crate::ops::attachment_ops::delete_all(&txn, crate::ops::attachment_ops::in_issue(id))
-                .await?;
+        let blob_keys = crate::ops::attachment_ops::delete_all(
+            &txn,
+            &[
+                (attachment::Column::IssueId, &[id]),
+                (attachment::Column::IssueCommentId, &comments),
+            ],
+        )
+        .await?;
         IssueEntity::delete_by_id(id)
             .exec(&txn)
             .await

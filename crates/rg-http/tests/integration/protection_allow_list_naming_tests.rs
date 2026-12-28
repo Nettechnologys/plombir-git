@@ -506,3 +506,113 @@ async fn the_listing_marks_a_rule_that_a_direct_push_goes_around() {
         );
     }
 }
+
+/// Every account on a list is looked up and held until the list is written, so a
+/// list has 200 entries at most. One that is longer from before there was a limit is
+/// still shown, and gets shorter one person at a time.
+#[tokio::test]
+async fn an_allow_list_ends_at_200_entries_and_a_longer_one_can_only_shrink() {
+    use rg_db::user_grants::{lock_principals, replace, Target};
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let client = reqwest::Client::new();
+    let (token, _) = register_full(&base, "longlist-owner", "longlist-owner@example.com").await;
+    create_repo(&base, &token, "longlist-repo").await;
+    let mut people = Vec::new();
+    for index in 0..204 {
+        let name = format!("longlist-{index}");
+        let email = format!("{name}@example.com");
+        let account = rg_db::ops::user_ops::create_user(&db, &name, &email, "", &name).await;
+        people.push(account.expect("create an account").id);
+    }
+    let repository = format!("{base}/api/v1/repos/longlist-owner/longlist-repo");
+    for (path, method, names, ids) in [
+        (
+            "branches/protection",
+            reqwest::Method::PATCH,
+            "allowed_push_users",
+            "allowed_push_user_ids",
+        ),
+        (
+            "tags/protection",
+            reqwest::Method::PATCH,
+            "allowed_users",
+            "allowed_user_ids",
+        ),
+        (
+            "actions/environments",
+            reqwest::Method::PUT,
+            "allowed_approvers",
+            "allowed_approver_ids",
+        ),
+    ] {
+        let endpoint = format!("{repository}/{path}");
+        let body = |field: &str, count: usize| {
+            let mut body = serde_json::json!({
+                "branch_name": "main", "require_pr": true, "pattern": "v*",
+                "name": "production", "protected": true, "required_approvals": 1,
+            });
+            body[field] = if field == ids {
+                serde_json::json!(people[..count])
+            } else {
+                people[..count].iter().map(|id| format!("#{id}")).collect()
+            };
+            body
+        };
+        let send = |method: reqwest::Method, url: String, body: serde_json::Value| {
+            let request = client.request(method, url).bearer_auth(&token).json(&body);
+            async move { request.send().await.expect("write the list") }
+        };
+        for field in [names, ids] {
+            let refused = send(reqwest::Method::POST, endpoint.clone(), body(field, 201)).await;
+            let message = bad_request_message(refused).await;
+            assert!(message.contains("200"), "{path} {field}: {message}");
+        }
+        let created = send(reqwest::Method::POST, endpoint.clone(), body(names, 200)).await;
+        assert_eq!(created.status(), 201, "{path}");
+        let created: serde_json::Value = created.json().await.expect("a JSON rule");
+        assert_eq!(named(&created, names).len(), 200, "{path}");
+        let id = created["id"].as_i64().expect("the rule carries an id");
+
+        // As an earlier version may have left it.
+        let target = match names {
+            "allowed_push_users" => Target::ProtectedBranch(id),
+            "allowed_users" => Target::ProtectedTag(id),
+            _ => Target::CiEnvironment(id),
+        };
+        let transaction = rg_db::sea_orm::TransactionTrait::begin(&db).await.unwrap();
+        let held = lock_principals(&transaction, &people[..203]).await.unwrap();
+        replace(&transaction, &held, target, Some(&people[..203]))
+            .await
+            .expect("store a long list");
+        transaction.commit().await.unwrap();
+
+        let rule = format!("{endpoint}/{id}");
+        for (count, status) in [(204, 400), (203, 200), (202, 200), (203, 400)] {
+            let answer = send(method.clone(), rule.clone(), body(names, count)).await;
+            assert_eq!(answer.status(), status, "{path}: {count} entries");
+        }
+        let listed: serde_json::Value = client
+            .get(&endpoint)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("list the rules")
+            .json()
+            .await
+            .expect("a JSON listing");
+        assert_eq!(named(&listed[0], names).len(), 202, "{path}");
+
+        // The length of a list is not to be had through another repository.
+        let other = format!("longlist-{}", names.replace('_', "-"));
+        create_repo(&base, &token, &other).await;
+        let foreign = format!("{base}/api/v1/repos/longlist-owner/{other}/{path}/{id}");
+        let mut answers = Vec::new();
+        for count in [202, 203] {
+            let answer = send(method.clone(), foreign.clone(), body(names, count)).await;
+            answers.push(answer.status().as_u16());
+        }
+        assert_eq!(answers[0], answers[1], "{path}: another repository");
+        assert!(answers[0] >= 400, "{path}: another repository: {answers:?}");
+    }
+}
