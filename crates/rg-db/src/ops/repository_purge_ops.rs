@@ -5,6 +5,10 @@
 //! one ([`EVERYTHING`]). The transaction that deletes the account names the
 //! repositories in `repository_purges`; then [`delete_portion`] is called until
 //! nothing is left, and [`finish`] takes the name off.
+//!
+//! All of it goes by the number of the repository. Until its name is off, no new
+//! repository gets that number ([`is_named`]): a database that has lost its count,
+//! as one put together from copies of its tables may have, would give it out again.
 
 use anyhow::{Context, Result};
 use sea_orm::sea_query::{SelectStatement, SimpleExpr};
@@ -64,6 +68,26 @@ pub async fn pending(db: &DatabaseConnection) -> Result<Vec<i64>> {
         .all(db)
         .await
         .context("db: list the repositories to purge")
+}
+
+/// Whether `repo_id` is still to be purged, as the transaction that has just given
+/// this number to a new repository sees it.
+pub(crate) async fn is_named(transaction: &DatabaseTransaction, repo_id: i64) -> Result<bool> {
+    let name = repository_purge::Entity::find_by_id(repo_id)
+        .one(transaction)
+        .await
+        .context("db: look for a repository to purge")?;
+    Ok(name.is_some())
+}
+
+/// Whether there is a repository `repo_id`, a deleted one of an account that stays
+/// included. Nothing of it is to be purged then.
+pub async fn is_there(db: &DatabaseConnection, repo_id: i64) -> Result<bool> {
+    let found = repository::Entity::find_by_id(repo_id)
+        .one(db)
+        .await
+        .context("db: look for a repository that should be gone")?;
+    Ok(found.is_some())
 }
 
 /// A kind of row that nothing takes along with the repository it belongs to.
@@ -301,7 +325,7 @@ async fn delete_these<E: EntityTrait>(
     .await
 }
 
-/// Nothing is left of `repo_id`.
+/// Nothing is left to do for `repo_id`.
 pub async fn finish(db: &DatabaseConnection, repo_id: i64) -> Result<()> {
     repository_purge::Entity::delete_by_id(repo_id)
         .exec(db)

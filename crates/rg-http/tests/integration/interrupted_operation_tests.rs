@@ -1418,7 +1418,7 @@ impl Fixture {
                 rg_core::user::service::delete_user(
                     &state.db,
                     &state.repo_root,
-                    state.blob_storage.as_ref(),
+                    &state.blob_storage,
                     state.oci_storage.as_ref(),
                     id,
                     &audit,

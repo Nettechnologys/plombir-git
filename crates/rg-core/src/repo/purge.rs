@@ -12,8 +12,13 @@
 //!
 //! It comes after the account and not before: a deletion that fails opens the
 //! account again, with every repository as it was.
+//!
+//! A repository that is there is never purged, whatever the list says. And while a
+//! number is on the list, no new repository gets it: what is found under it is of
+//! the deleted one from the first portion to the last.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use rg_db::ops::repository_purge_ops;
@@ -25,18 +30,35 @@ use crate::operation_lock::{self, Subject};
 /// Rows deleted by one statement.
 const PORTION: u64 = 500;
 
-/// Delete everything `repo_id` left. `false` when somebody else is at it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purged {
+    Done,
+    /// Somebody else is at it.
+    Busy,
+    /// There is a repository with this number. It is left alone, and off the list.
+    NotGone,
+}
+
+/// Delete everything `repo_id` left.
 pub(crate) async fn purge(
     db: &DatabaseConnection,
     repo_root: &Path,
     storage: &dyn BlobStorage,
     repo_id: i64,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Purged> {
     let Some(lock) = operation_lock::take_if_free(repo_root, Subject::Repository(repo_id)).await?
     else {
-        return Ok(false);
+        return Ok(Purged::Busy);
     };
     lock.scope(async {
+        if repository_purge_ops::is_there(db, repo_id).await? {
+            tracing::error!(
+                repo_id,
+                "a repository that is there was named as one to purge; nothing of it is deleted"
+            );
+            repository_purge_ops::finish(db, repo_id).await?;
+            return Ok(Purged::NotGone);
+        }
         // Before the rows of the jobs, through which they are found.
         delete_artifacts(db, storage, repo_id).await?;
         for left in repository_purge_ops::EVERYTHING {
@@ -50,9 +72,17 @@ pub(crate) async fn purge(
             .await
             .with_context(|| format!("failed to delete the attachments at {files}"))?;
         repository_purge_ops::finish(db, repo_id).await?;
-        Ok(true)
+        Ok(Purged::Done)
     })
     .await
+}
+
+/// Where in the storage the file of an artifact is, if `file` says that. A version
+/// of old wrote down the whole path, which can lead out of the storage; the one it
+/// wrote on Windows does not begin with a slash.
+fn key_of(file: &str) -> Option<BlobKey> {
+    let on_a_drive = matches!(file.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+    BlobKey::new(file).ok().filter(|_| !on_a_drive)
 }
 
 /// Delete the artifacts of the CI jobs, each with its file.
@@ -73,15 +103,14 @@ async fn delete_artifacts(
         after = *last;
         let mut gone = Vec::new();
         for (id, file) in artifacts {
-            match BlobKey::new(file.as_str()) {
-                Ok(key) => {
+            match key_of(&file) {
+                Some(key) => {
                     storage
                         .delete(&key)
                         .await
                         .with_context(|| format!("failed to delete the artifact at {key}"))?;
                 }
-                // A path of an old version, which can lead out of the storage.
-                Err(_) if tokio::fs::try_exists(&file).await.unwrap_or(true) => {
+                None if tokio::fs::try_exists(&file).await.unwrap_or(true) => {
                     tracing::warn!(
                         repo_id,
                         artifact_id = id,
@@ -90,7 +119,7 @@ async fn delete_artifacts(
                     );
                     continue;
                 }
-                Err(_) => {}
+                None => {}
             }
             gone.push(id);
         }
@@ -104,10 +133,13 @@ async fn delete_artifacts(
 ///
 /// It belongs to no tracker that a stop of the server waits for. It can take
 /// minutes, and may be dropped anywhere: recovery goes on with it.
-pub(crate) fn purge_in_background(db: &DatabaseConnection, repo_root: &Path) {
-    let (db, repo_root) = (db.clone(), repo_root.to_path_buf());
+pub(crate) fn purge_in_background(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    storage: &Arc<dyn BlobStorage>,
+) {
+    let (db, repo_root, storage) = (db.clone(), repo_root.to_path_buf(), storage.clone());
     tokio::spawn(async move {
-        let storage = crate::blob_storage::instance_blob_storage(&repo_root);
         let repositories = match repository_purge_ops::pending(&db).await {
             Ok(repositories) => repositories,
             Err(error) => {
@@ -120,7 +152,7 @@ pub(crate) fn purge_in_background(db: &DatabaseConnection, repo_root: &Path) {
             }
         };
         for repo_id in repositories {
-            if let Err(error) = purge(&db, &repo_root, &storage, repo_id).await {
+            if let Err(error) = purge(&db, &repo_root, storage.as_ref(), repo_id).await {
                 tracing::warn!(
                     repo_id,
                     error = %format!("{error:#}"),
@@ -138,6 +170,88 @@ mod tests {
     use crate::blob_storage::LocalBlobStorage;
     use rg_db::entities::{artifact, pipeline, pipeline_job, pipeline_stage};
     use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+
+    /// W23S-N3: a path is not a key because it has no slash in front.
+    #[test]
+    fn a_path_on_a_drive_is_no_key() {
+        for path in [
+            "C:/data/artifacts/7/site",
+            "d:/site",
+            "C:site",
+            "/data/7",
+            "C:\\data",
+        ] {
+            assert!(key_of(path).is_none(), "{path}");
+        }
+        for key in ["artifacts/jobs/7/site", "artifacts/jobs/7/a:b"] {
+            assert_eq!(key_of(key).map(|key| key.to_string()).as_deref(), Some(key));
+        }
+    }
+
+    /// W23S-N2: a number on the list that a repository has is a mistake of the list.
+    #[tokio::test]
+    async fn a_repository_that_is_there_is_not_purged() {
+        let db = crate::test_support::migrated_memory_database().await;
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalBlobStorage::new(root.path());
+        let now = chrono::Utc::now();
+        let owner = rg_db::ops::user_ops::create_user(&db, "alice", "a@example.com", "", "Alice")
+            .await
+            .unwrap();
+        for (name, deleted_at) in [("live", None), ("deleted", Some(now))] {
+            let repo = rg_db::entities::repository::ActiveModel {
+                owner_id: Set(owner.id),
+                name: Set(name.to_string()),
+                is_private: Set(false),
+                default_branch: Set("main".to_string()),
+                stars_count: Set(0),
+                forks_count: Set(0),
+                created_at: Set(now),
+                updated_at: Set(now),
+                deleted_at: Set(deleted_at),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            rg_db::entities::milestone::ActiveModel {
+                repo_id: Set(repo.id),
+                title: Set("1.0".to_string()),
+                state: Set("open".to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            let file = root.path().join(format!("attachments/{}/a/notes", repo.id));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"words").unwrap();
+            rg_db::entities::repository_purge::ActiveModel {
+                repo_id: Set(repo.id),
+                created_at: Set(now),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+
+            let purged = purge(&db, root.path(), &storage, repo.id).await.unwrap();
+
+            assert_eq!(purged, Purged::NotGone, "{name}");
+            assert!(file.exists(), "{name}: its file is deleted");
+            let milestones = rg_db::entities::milestone::Entity::find().all(&db).await;
+            assert!(
+                milestones.unwrap().iter().any(|row| row.repo_id == repo.id),
+                "{name}: its rows are deleted"
+            );
+            assert_eq!(
+                repository_purge_ops::pending(&db).await.unwrap(),
+                Vec::<i64>::new(),
+                "{name}: it is tried again and again"
+            );
+        }
+    }
 
     /// card_91da6ffb60ad: only its row says where the file of an artifact is. The row
     /// goes with the file, and stays with one that is not to be deleted here.
@@ -212,7 +326,8 @@ mod tests {
             .unwrap();
         }
 
-        assert!(purge(&db, root.path(), &storage, 7).await.unwrap());
+        let purged = purge(&db, root.path(), &storage, 7).await.unwrap();
+        assert_eq!(purged, Purged::Done);
 
         assert!(!blob_file.exists(), "nothing names this file any more");
         assert!(Path::new(&of_old).exists());

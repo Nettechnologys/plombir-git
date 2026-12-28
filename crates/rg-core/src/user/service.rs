@@ -1228,7 +1228,7 @@ fn last_administrator_is_a_conflict(error: anyhow::Error) -> anyhow::Error {
 pub async fn delete_user(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
-    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    blob_storage: &std::sync::Arc<dyn crate::blob_storage::BlobStorage>,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     user_id: i64,
     audit: &AuditEvent,
@@ -1250,12 +1250,13 @@ pub async fn delete_user(
             return Err(crate::error::not_found("user"));
         }
         deletion_request::keep(repo_root, subject, audit).await?;
-        claim_and_delete_user(db, repo_root, blob_storage, oci_storage, user_id, audit).await
+        let storage = blob_storage.as_ref();
+        claim_and_delete_user(db, repo_root, storage, oci_storage, user_id, audit).await
     })
     .await?;
     // Here and not where the row goes: a recovery pass that finishes a deletion
     // purges what it left itself.
-    crate::repo::purge::purge_in_background(db, repo_root);
+    crate::repo::purge::purge_in_background(db, repo_root, blob_storage);
     Ok(())
 }
 
@@ -3015,11 +3016,10 @@ mod account_retirement_race_tests {
             .await
             .unwrap());
 
-        let blob_storage = LocalBlobStorage::new(&repo_root);
         let refused = delete_user(
             &db,
             &repo_root,
-            &blob_storage,
+            &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage_for(&repo_root),
             owner_id,
             &crate::audit::AuditEvent::of_a_test(),
@@ -3056,11 +3056,10 @@ mod account_retirement_race_tests {
         let broken_root = repo_root.join("_oci_uploads");
         std::fs::create_dir_all(&repo_root).unwrap();
         std::fs::write(&broken_root, b"not a directory").unwrap();
-        let blob_storage = LocalBlobStorage::new(&repo_root);
         let failed = delete_user(
             &db,
             &repo_root,
-            &blob_storage,
+            &crate::blob_storage::shared_for_a_test(&repo_root),
             &OciStorage::from_backend(
                 Arc::new(LocalBlobStorage::new(&repo_root)),
                 broken_root.join("nested"),
@@ -3133,11 +3132,10 @@ mod account_retirement_race_tests {
         .await
         .expect("plant the handover");
 
-        let blob_storage = LocalBlobStorage::new(&repo_root);
         let refused = delete_user(
             &db,
             &repo_root,
-            &blob_storage,
+            &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage_for(&repo_root),
             leaving_id,
             &crate::audit::AuditEvent::of_a_test(),
@@ -3188,11 +3186,10 @@ mod account_retirement_race_tests {
             let delete_db = db.clone();
             let delete_root = repo_root.clone();
             let delete = async move {
-                let blob_storage = LocalBlobStorage::new(&delete_root);
                 delete_user(
                     &delete_db,
                     &delete_root,
-                    &blob_storage,
+                    &crate::blob_storage::shared_for_a_test(&delete_root),
                     &oci_storage_for(&delete_root),
                     owner_id,
                     &crate::audit::AuditEvent::of_a_test(),
@@ -3318,6 +3315,55 @@ mod account_retirement_race_tests {
         (issues, pulls)
     }
 
+    /// W23S-N2: what is left is deleted in the storage the server was given, wherever
+    /// that is, and not in one below its repositories.
+    #[tokio::test]
+    async fn a_deleted_account_is_purged_in_the_storage_of_the_server() {
+        let db = setup_db().await;
+        let (owner_id, _sandbox, repo_root) = seed_account(&db, "leaving").await;
+        let repo =
+            crate::repo::service::create_repo(&db, owner_id, "site", None, false, &repo_root, None)
+                .await
+                .expect("create a repository");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let blobs = crate::blob_storage::shared_for_a_test(elsewhere.path());
+        crate::repo::service::delete_repo(
+            &db,
+            &repo_root,
+            blobs.as_ref(),
+            &oci_storage_for(&repo_root),
+            &repo,
+        )
+        .await
+        .expect("delete the repository");
+        let late = elsewhere
+            .path()
+            .join(format!("attachments/{}/late/notes.txt", repo.id));
+        std::fs::create_dir_all(late.parent().unwrap()).unwrap();
+        std::fs::write(&late, b"words").unwrap();
+
+        delete_user(
+            &db,
+            &repo_root,
+            &blobs,
+            &oci_storage_for(&repo_root),
+            owner_id,
+            &crate::audit::AuditEvent::of_a_test(),
+        )
+        .await
+        .expect("delete the account");
+
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let pending = rg_db::ops::repository_purge_ops::pending;
+            while !pending(&db).await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("it is purged in the background");
+        assert!(!late.exists(), "the late upload is still there");
+    }
+
     /// card_ff84ff3e3a40: the issues and pull requests of an account's repositories go
     /// after it, also of one deleted long before. What stops in between is gone on with
     /// by recovery, and the repository somebody else deleted keeps what is in it.
@@ -3365,7 +3411,7 @@ mod account_retirement_race_tests {
             delete_user(
                 &db,
                 &repo_root,
-                &storage,
+                &crate::blob_storage::shared_for_a_test(&repo_root),
                 &oci_storage_for(&repo_root),
                 owner_id,
                 &crate::audit::AuditEvent::of_a_test(),

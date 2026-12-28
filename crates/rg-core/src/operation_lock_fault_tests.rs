@@ -119,7 +119,7 @@ impl Instance {
         crate::user::service::delete_user(
             &self.db,
             &self.root,
-            &self.storage,
+            &crate::blob_storage::shared_for_a_test(&self.root),
             &self.oci,
             self.owner_id,
             &crate::audit::AuditEvent::of_a_test(),
