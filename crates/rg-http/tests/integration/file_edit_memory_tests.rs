@@ -176,18 +176,16 @@ async fn a_manifest_is_not_waited_for_when_nobody_may_push_it() {
     // registry when there is none.
     let bearer = || format!("Authorization: Bearer {token}\r\n");
     let mut open = Vec::new();
-    for _ in 0..16 {
-        open.push(put(bearer(), 4 * MIB).await);
-    }
-    let give_up = Instant::now() + Duration::from_secs(10);
     let busy = loop {
-        assert!(Instant::now() < give_up, "there is room for one more");
-        let mut more = put(bearer(), 4 * MIB).await;
-        let soon = Duration::from_millis(300);
-        if let Ok(busy) = tokio::time::timeout(soon, answer(&mut more)).await {
-            break busy;
+        assert!(open.len() <= 16, "there is room for more");
+        let mut one = put(bearer(), 4 * MIB).await;
+        let soon = Duration::from_millis(500);
+        match tokio::time::timeout(soon, answer(&mut one)).await {
+            Ok(busy) => break busy,
+            Err(_) => open.push(one),
         }
     };
+    assert_eq!(open.len(), 16, "{busy}");
     assert!(busy.starts_with("HTTP/1.1 503 "), "{busy}");
     assert!(
         busy.to_lowercase().contains("\r\nretry-after: 5\r\n"),
