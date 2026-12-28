@@ -152,6 +152,11 @@ This project records user-facing changes here. The format follows
   attachments of others, nor holds them up.
 - A runner is told of every job it was given, also of one claimed at the very end of its
   poll. A job claimed for a runner that has left goes back to the queue at once.
+- The image registry, package downloads, Git over HTTP and SSH, and LFS downloads stay
+  with the repository a request was let in to when that repository is renamed meanwhile.
+- A layer is mounted from another repository only if that repository has it on record;
+  otherwise the client is asked to upload it. An LFS object is sent only by a repository
+  that has it on record, as the batch API answers already.
 - A cache that names both a directory and a path through a symlink in it is restored
   again.
 - What a killed `git repack` left in a repository is removed after a day, where git does
