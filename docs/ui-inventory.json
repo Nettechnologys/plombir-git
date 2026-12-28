@@ -3105,6 +3105,7 @@
       "handler": "api::ci_retention::cleanup",
       "testedIn": [
         "rust",
+        "web",
         "browser"
       ],
       "reachedFromUi": true,
@@ -14709,7 +14710,7 @@
         {
           "tag": "form",
           "label": "updateTriggerRef(event.currentTarget.value)} onchange= } pla",
-          "line": 893,
+          "line": 899,
           "via": null,
           "href": null,
           "handler": "handleTrigger",
@@ -14792,7 +14793,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 922,
+          "line": 928,
           "via": null,
           "href": null,
           "handler": "(event) => setTriggerInput(input.name, event.currentTarget.checked ? 'true' : 'f",
@@ -14802,7 +14803,7 @@
         {
           "tag": "select",
           "label": "",
-          "line": 931,
+          "line": 937,
           "via": null,
           "href": null,
           "handler": "(event) => setTriggerInput(input.name, event.currentTarget.value)",
@@ -14812,7 +14813,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.starting",
-          "line": 959,
+          "line": 965,
           "via": null,
           "href": null,
           "handler": null,
@@ -14822,7 +14823,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.retry",
-          "line": 1023,
+          "line": 1029,
           "via": null,
           "href": null,
           "handler": "() => handleRetry(selectedPipeline.id)",
@@ -14889,7 +14890,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.cancel",
-          "line": 1026,
+          "line": 1032,
           "via": null,
           "href": null,
           "handler": "() => handleCancel(selectedPipeline.id)",
@@ -14914,7 +14915,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.play_manual",
-          "line": 1091,
+          "line": 1097,
           "via": null,
           "href": null,
           "handler": "(event) => { event.stopPropagation(); handlePlay(job.id); }",
@@ -14967,7 +14968,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.approve_environment",
-          "line": 1094,
+          "line": 1100,
           "via": null,
           "href": null,
           "handler": "(event) => { event.stopPropagation(); handleApprove(job.id); }",
@@ -15020,7 +15021,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.artifact_downloading",
-          "line": 1135,
+          "line": 1141,
           "via": null,
           "href": null,
           "handler": "() => downloadArtifact(artifact)",
@@ -15045,7 +15046,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.artifact_deleting",
-          "line": 1141,
+          "line": 1147,
           "via": null,
           "href": null,
           "handler": "() => deleteArtifact(artifact)",
@@ -15070,7 +15071,7 @@
         {
           "tag": "button",
           "label": "✕",
-          "line": 1179,
+          "line": 1185,
           "via": null,
           "href": null,
           "handler": "closeLog",
@@ -15080,7 +15081,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.log.all_steps",
-          "line": 1189,
+          "line": 1195,
           "via": null,
           "href": null,
           "handler": "() => showStep(null)",
@@ -15105,7 +15106,7 @@
         {
           "tag": "button",
           "label": ".",
-          "line": 1197,
+          "line": 1203,
           "via": null,
           "href": null,
           "handler": "() => showStep(step.number)",
@@ -24534,7 +24535,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 137,
+          "line": 146,
           "via": null,
           "href": null,
           "handler": "retry",
@@ -24562,8 +24563,8 @@
         },
         {
           "tag": "form",
-          "label": "i18n:settings.retention.artifact_days",
-          "line": 139,
+          "label": ")}",
+          "line": 148,
           "via": null,
           "href": null,
           "handler": "save",
@@ -24591,7 +24592,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.retention.save",
-          "line": 145,
+          "line": 159,
           "via": null,
           "href": null,
           "handler": null,
@@ -24601,7 +24602,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.retention.cleanup",
-          "line": 146,
+          "line": 160,
           "via": null,
           "href": null,
           "handler": "cleanup",
@@ -24617,6 +24618,7 @@
               "matched": true,
               "testedIn": [
                 "rust",
+                "web",
                 "browser"
               ],
               "browserScenarios": [
