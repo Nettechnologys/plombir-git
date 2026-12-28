@@ -6135,7 +6135,9 @@ fn try_read_gitea_workflows(
                 ))
             })?;
 
-        let mut wf_config = workflow.to_ci_config(&ctx);
+        let mut wf_config = workflow.ci_config(&ctx).map_err(|reason| {
+            rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
+        })?;
 
         let run_name = workflow.render_run_name(&ctx).map_err(|reason| {
             rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
@@ -16515,6 +16517,10 @@ jobs:
             vars: &[("CANCEL", "true")],
             ..push
         };
+        let shouted = TestEvent {
+            vars: &[("CANCEL", " TRUE ")],
+            ..push
+        };
         let release = TestEvent {
             ref_name: "refs/heads/release/1",
             ..push
@@ -16522,6 +16528,10 @@ jobs:
         for (written, event, cancels) in [
             ("true", push, true),
             ("false", push, false),
+            // Text of the same spellings is read alike in the file and from a variable.
+            ("' TRUE '", push, true),
+            ("'False'", push, false),
+            ("${{ vars.CANCEL }}", shouted, true),
             (NOT_A_RELEASE, push, true),
             (NOT_A_RELEASE, release, false),
             ("${{ github.event_name == 'pull_request' }}", push, false),
@@ -16611,6 +16621,18 @@ jobs:
         for (written, event, named) in [
             ("sometimes", push, "got `sometimes`"),
             ("1", push, "got `1`"),
+            ("'tRUE'", push, "got `tRUE`"),
+            ("${{ 'tRUE' }}", push, "gives `tRUE`"),
+            (
+                "${{ success() }}",
+                push,
+                "success() has a meaning only in an `if:`",
+            ),
+            (
+                "${{ always() }}",
+                push,
+                "always() has a meaning only in an `if:`",
+            ),
             ("inputs.cancel", push, "got `inputs.cancel`"),
             ("tr${{ 'ue' }}", push, "got `tr${{ 'ue' }}`"),
             ("${{ github.ref_name }}", push, "gives `main`"),
@@ -16731,6 +16753,12 @@ jobs:
                 "deploy-${{ inputs.fallback }}",
                 &[("fallback", "${{ github.sha }}")][..],
                 "workflow_dispatch input 'fallback' holds `${{`",
+            ),
+            // Nobody's end is asked about here, so it has no answer.
+            (
+                "deploy-${{ success() && 'green' }}",
+                &[][..],
+                "still contains an expression",
             ),
         ] {
             let error =
