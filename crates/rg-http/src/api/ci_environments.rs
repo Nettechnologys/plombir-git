@@ -2,7 +2,9 @@ use crate::agent_scope::TokenGrant;
 use crate::api::access_audit::{grant_actor, named_grant_list, record_grant};
 use crate::api::ci_gates::{Asker, GateJob, Gates, NEEDS_PERSON};
 use crate::api::repo_access::{self, RepoAdmin, RepoAuthRead, RepoRead};
-use crate::api::user_ref::{name_allow_list, resolve_allow_list, shown_to, AllowedUser};
+use crate::api::user_ref::{
+    name_allow_list, resolve_allow_list, shown_to, AllowedUser, StoredRule,
+};
 use crate::{error::AppError, AppState};
 use axum::{
     extract::{Path, State},
@@ -120,10 +122,12 @@ fn validate_request(body: &EnvironmentRequest) -> Result<(), AppError> {
 /// answers for a body carrying neither field becomes an empty list here.
 async fn requested_approvers(
     db: &rg_db::DatabaseConnection,
+    rule: Option<StoredRule>,
     body: &EnvironmentRequest,
 ) -> Result<Vec<i64>, AppError> {
     Ok(resolve_allow_list(
         db,
+        rule,
         body.allowed_approvers.as_deref(),
         body.allowed_approver_ids.clone(),
     )
@@ -222,7 +226,7 @@ pub async fn create(
     if let Err(error) = validate_request(&body) {
         return error.into_response();
     }
-    let approvers = match requested_approvers(&state.db, &body).await {
+    let approvers = match requested_approvers(&state.db, None, &body).await {
         Ok(approvers) => approvers,
         Err(error) => return error.into_response(),
     };
@@ -290,7 +294,17 @@ pub async fn update(
     if let Err(error) = validate_request(&body) {
         return error.into_response();
     }
-    let approvers = match requested_approvers(&state.db, &body).await {
+    let approvers = match requested_approvers(
+        &state.db,
+        Some(StoredRule {
+            repo_id: repo.id,
+            kind: rg_db::user_grants::Target::CiEnvironment,
+            id,
+        }),
+        &body,
+    )
+    .await
+    {
         Ok(approvers) => approvers,
         Err(error) => return error.into_response(),
     };

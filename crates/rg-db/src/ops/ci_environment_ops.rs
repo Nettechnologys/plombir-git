@@ -77,7 +77,7 @@ async fn create_with_approvers_once(
     model: ci_environment::ActiveModel,
     allowed_approver_ids: Vec<i64>,
 ) -> Result<ci_environment::Model> {
-    let transaction = super::administration_ops::begin_naming(
+    let (transaction, held) = super::administration_ops::begin_naming(
         db,
         *model.repo_id.as_ref(),
         by,
@@ -91,6 +91,7 @@ async fn create_with_approvers_once(
             .context("db: create CI environment")?;
         user_grants::replace(
             &transaction,
+            &held,
             Target::CiEnvironment(created.id),
             Some(&allowed_approver_ids),
         )
@@ -181,7 +182,7 @@ async fn update_with_approvers_once(
     updated_at: chrono::DateTime<chrono::Utc>,
     allowed_approver_ids: Vec<i64>,
 ) -> Result<Option<ci_environment::Model>> {
-    let transaction =
+    let (transaction, held) =
         super::administration_ops::begin_naming(db, repo_id, by, &allowed_approver_ids).await?;
     ci_environment::Entity::update_many()
         .col_expr(
@@ -232,6 +233,7 @@ async fn update_with_approvers_once(
 
         user_grants::replace(
             &transaction,
+            &held,
             Target::CiEnvironment(id),
             Some(&allowed_approver_ids),
         )

@@ -128,7 +128,7 @@ async fn create_with_push_grants_once(
     model: ActiveModel,
     allowed_push_user_ids: Option<Vec<i64>>,
 ) -> Result<ProtectedBranch> {
-    let transaction = super::administration_ops::begin_naming(
+    let (transaction, held) = super::administration_ops::begin_naming(
         db,
         *model.repo_id.as_ref(),
         by,
@@ -142,6 +142,7 @@ async fn create_with_push_grants_once(
             .context("db: create protected branch")?;
         user_grants::replace(
             &transaction,
+            &held,
             Target::ProtectedBranch(created.id),
             allowed_push_user_ids.as_deref(),
         )
@@ -208,7 +209,7 @@ async fn update_with_push_grants_once(
 ) -> Result<Option<ProtectedBranch>> {
     let id = model.id;
     let repo_id = model.repo_id;
-    let transaction = super::administration_ops::begin_naming(
+    let (transaction, held) = super::administration_ops::begin_naming(
         db,
         repo_id,
         by,
@@ -289,7 +290,8 @@ async fn update_with_push_grants_once(
         }
 
         if let Some(ids) = allowed_push_user_ids.as_deref() {
-            user_grants::replace(&transaction, Target::ProtectedBranch(id), Some(ids)).await?;
+            user_grants::replace(&transaction, &held, Target::ProtectedBranch(id), Some(ids))
+                .await?;
         }
         let updated = PbEntity::find()
             .filter(protected_branch::Column::Id.eq(id))

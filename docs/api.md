@@ -522,6 +522,10 @@ consists of digits: `"12345"` is the account called 12345. An id is written
 `"#12345"`, or sent in the field made for it (`allowed_push_user_ids`,
 `allowed_user_ids`, `allowed_approver_ids`, `assignee_id`, `user_id`).
 
+The three lists have at most 200 entries each; a longer one is refused with
+`400`. A longer list saved by an earlier version stays in force and is still
+shown, and can be replaced by one that is no longer than itself.
+
 Team membership creation now rejects a user who is not a current organization
 member with `400`; removal from the organization deletes its team grants atomically.
 Adding a user who is already a member of the organization or of the team, and

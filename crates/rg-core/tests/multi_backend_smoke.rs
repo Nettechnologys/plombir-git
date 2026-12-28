@@ -7431,9 +7431,13 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     ] {
         for target in grant_targets {
             let transaction = db.begin().await.expect("begin invalid grant write");
-            let error = rg_db::user_grants::replace(&transaction, target, Some(&[invalid_id]))
+            let held = rg_db::user_grants::lock_principals(&transaction, &[invalid_id])
                 .await
-                .expect_err("cross-backend invalid principal must be rejected");
+                .expect("lock the invalid principal");
+            let error =
+                rg_db::user_grants::replace(&transaction, &held, target, Some(&[invalid_id]))
+                    .await
+                    .expect_err("cross-backend invalid principal must be rejected");
             assert_eq!(
                 rg_db::user_grants::invalid_principal_message(&error).as_deref(),
                 Some(expected.as_str()),
