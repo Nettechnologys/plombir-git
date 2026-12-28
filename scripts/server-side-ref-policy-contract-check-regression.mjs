@@ -21,6 +21,7 @@ const fixture = scratchDir(path.join(tmpdir(), 'plombir-git-ref-policy-'));
 const sources = [
   'crates/rg-git/src/protocol/receive_pack.rs',
   'crates/rg-git/src/kept_refs.rs',
+  'crates/rg-git/src/ref_deletion.rs',
   'crates/rg-core/src/repo/service.rs',
   'crates/rg-core/src/pull_request/service.rs',
   'crates/rg-core/src/pull_request/merge_queue.rs',
@@ -108,6 +109,7 @@ try {
   for (const [what, call] of [
     ['transfer', 'invocation.transfer(git, &args, Some(path), None)'],
     ['run', 'git.run(&args, Some(path))'],
+    ['run in an environment', 'git.run_with_env(&args, Some(path), &[("GIT_REF_PARANOIA", "0")])'],
     ['run without a repository', 'git.run_or_bail(args.as_slice(), None)'],
   ]) {
     writeFileSync(repoService, cleanRepoService);
@@ -120,6 +122,18 @@ try {
         '}\n',
     );
     expectRed(`${what} with a variable mutation`, 'repo/service.rs:arguments_in_a_variable');
+  }
+  // card_a91643041f41: a deletion through gix, alone or among updates.
+  for (const deletion of [
+    'let _ = Change::Delete { expected, log };',
+    'use gix::refs::transaction::Change::{Delete, Update};',
+    'use gix::refs::transaction::Change::*;',
+    'let _ = gix::refs::transaction::RefEdit::delete(name);',
+    'let _ = repo.find_reference(name)?.delete();',
+    'let _ = PackedRefs::DeletionsAndNonSymbolicUpdates(objects);',
+  ]) {
+    writeFileSync(repoService, `${cleanRepoService}\nfn deletes_a_ref() {\n    ${deletion}\n}\n`);
+    expectRed(`"${deletion}" mutation`, 'lets gix write packed-refs');
   }
   const pushMirror = path.join(fixture, 'crates/rg-core/src/mirror/push.rs');
   const cleanPushMirror = readFileSync(pushMirror, 'utf8');

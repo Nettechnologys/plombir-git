@@ -100,6 +100,20 @@ pub struct LocalGitInvocation<'a> {
     args: Vec<String>,
 }
 
+/// The option of a `git push` into a repository of this server that says how the side
+/// receiving it runs. A `-c` or a setting of the push itself does not reach that side.
+///
+/// It waits for the lock of a ref as long as the server does everywhere
+/// ([`crate::kept_refs::REF_LOCK_WAIT`]), and does not start a `gc` behind the push:
+/// that one would delete unreachable objects, which nothing here may, and hold the
+/// locks of the refs against whoever comes next.
+pub fn receive_pack_option() -> String {
+    format!(
+        "--receive-pack=git -c core.filesRefLockTimeout={} -c receive.autoGC=false receive-pack",
+        crate::kept_refs::REF_LOCK_WAIT.as_millis()
+    )
+}
+
 /// The policy above, bound to `git`.
 pub fn local(git: &GitCommandGateway) -> LocalGitInvocation<'_> {
     let mut args = Vec::with_capacity(OWNED_SETTINGS.len() * 2);

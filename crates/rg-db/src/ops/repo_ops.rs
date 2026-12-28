@@ -607,33 +607,40 @@ pub async fn create_with_lfs_objects(
     model: RepoActiveModel,
     objects: Vec<(String, i64)>,
 ) -> Result<Repo> {
-    let mut refused = 0;
+    let mut refused = None;
     loop {
         let created = crate::contention::retry_transaction("create a repository", || {
             create_once(db, model.clone(), objects.clone())
         })
         .await?;
-        if let Some(repo) = created {
-            return Ok(repo);
-        }
-        // Rolled back, but the database goes on counting from there.
-        refused += 1;
-        let named = super::repository_purge_ops::pending(db).await?.len();
+        let number = match created {
+            Created::Row(repo) => return Ok(*repo),
+            Created::Refused(number) => number,
+        };
+        // Most databases go on counting from a row that was rolled back, and come to
+        // a number that is free. SQLite does not, and gives the same one for as long
+        // as it takes to purge it.
         anyhow::ensure!(
-            refused <= named,
+            refused != Some(number),
             "the database gives a new repository the number of a deleted one that is still \
              being purged"
         );
+        refused = Some(number);
     }
 }
 
-/// `None`, and nothing written, if the number of the new row is one of a repository
-/// that is still to be purged: what is in this one would be deleted with it.
+enum Created {
+    Row(Box<Repo>),
+    /// Nothing is written. The new row was given this number of a repository that is
+    /// still to be purged: what is in the new one would be deleted with it.
+    Refused(i64),
+}
+
 async fn create_once(
     db: &DatabaseConnection,
     mut model: RepoActiveModel,
     objects: Vec<(String, i64)>,
-) -> Result<Option<Repo>> {
+) -> Result<Created> {
     let address = match (&model.owner_id, &model.org_id, &model.name) {
         (ActiveValue::Set(owner_id), org_id, ActiveValue::Set(name)) => {
             let org_id = match org_id {
@@ -673,7 +680,7 @@ async fn create_once(
             .rollback()
             .await
             .context("db: roll back a repository with a number that is taken")?;
-        return Ok(None);
+        return Ok(Created::Refused(repo.id));
     }
     if let Some((namespace, name)) = address {
         crate::ops::repo_redirect_ops::release(&transaction, namespace, &name).await?;
@@ -711,7 +718,7 @@ async fn create_once(
         .collect();
     super::lfs_object_ops::insert_many(&transaction, objects).await?;
     crate::commit_transaction(transaction, "db: commit create repo").await?;
-    Ok(Some(repo))
+    Ok(Created::Row(Box::new(repo)))
 }
 
 /// Point `default_branch` at the branch the repository's Git `HEAD` names.
