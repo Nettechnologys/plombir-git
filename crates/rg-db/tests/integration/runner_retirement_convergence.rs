@@ -175,7 +175,9 @@ async fn retire(db: &DatabaseConnection, runner_id: i64) -> anyhow::Result<Optio
     let runner = rg_db::ops::runner_ops::find_by_id(db, runner_id)
         .await?
         .expect("the runner is there");
-    rg_db::ops::runner_ops::retire_unreachable_runner(db, runner_id, runner.last_seen_at).await
+    rg_db::ops::runner_ops::retire_unreachable_runner(db, runner_id, runner.last_seen_at)
+        .await
+        .map(|settled| settled.map(|settled| settled.handed_back))
 }
 
 /// The healthy path, so the convergence test below cannot pass by the
@@ -348,7 +350,8 @@ async fn who_was_heard_of_since_the_watchdog_looked_stays_at_work() {
     assert_eq!(
         runner_ops::retire_unreachable_runner(&db, runner_id, as_read.last_seen_at)
             .await
-            .expect("the runner is left alone"),
+            .expect("the runner is left alone")
+            .map(|settled| settled.handed_back),
         None
     );
     assert_eq!(runner_status(&db, runner_id).await, "online");
@@ -364,13 +367,15 @@ async fn who_was_heard_of_since_the_watchdog_looked_stays_at_work() {
         .expect("something is heard of the job");
     assert!(!pipeline_ops::reset_stuck_job(&db, &as_read)
         .await
-        .expect("the job is left alone"));
+        .expect("the job is left alone")
+        .is_queued());
     assert_eq!(job_status(&db, job_id).await, "running");
 
     let unchanged = read_job(&db, job_id).await;
     assert!(pipeline_ops::reset_stuck_job(&db, &unchanged)
         .await
-        .expect("nothing was heard of the job since"));
+        .expect("nothing was heard of the job since")
+        .is_queued());
     assert_eq!(job_status(&db, job_id).await, "pending");
 }
 
@@ -389,7 +394,8 @@ async fn a_stop_hands_back_only_what_the_runner_names() {
 
     assert!(runner_ops::stop_runner_holding(&db, runner_id, &[])
         .await
-        .expect("stop without a job"));
+        .expect("stop without a job")
+        .is_some());
     assert_eq!(
         job_status(&db, job_id).await,
         "running",
@@ -399,6 +405,7 @@ async fn a_stop_hands_back_only_what_the_runner_names() {
         runner_ops::stop_runner_holding(&db, runner_id, &[(job_id, Some(first.attempt))])
             .await
             .expect("stop with the job")
+            .is_some()
     );
     assert_eq!(job_status(&db, job_id).await, "pending");
 
@@ -464,6 +471,7 @@ async fn a_job_started_since_it_was_read_is_not_handed_back() {
 
     assert!(!pipeline_ops::hand_back_unstarted_job(&db, &as_read)
         .await
-        .expect("the job is left alone"));
+        .expect("the job is left alone")
+        .is_queued());
     assert_eq!(job_status(&db, job_id).await, "running");
 }

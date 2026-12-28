@@ -3829,6 +3829,7 @@ async fn an_ended_attempt_is_handed_to_no_runner() {
     let mut finished: rg_db::entities::agent_run_attempt::ActiveModel = attempt.clone().into();
     finished.finished_at = Set(Some(chrono::Utc::now()));
     finished.update(&f.db).await.unwrap();
+    let webhook = f.ci_webhook().await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &f.db,
         None,
@@ -3853,6 +3854,7 @@ async fn an_ended_attempt_is_handed_to_no_runner() {
         .unwrap();
     assert_eq!(response.status(), 409);
     assert!(response.text().await.unwrap().contains("has ended"));
+    assert_eq!(f.announced(webhook).await, 1, "the poll ended the pipeline");
     let pipeline = rg_db::entities::pipeline::Entity::find_by_id(pipeline_id)
         .one(&f.db)
         .await
@@ -5156,11 +5158,13 @@ async fn a_lost_runner_fails_the_agent_run_instead_of_restarting_it() {
     )
     .await
     .unwrap();
+    let released = released.expect("nothing was heard of the runner");
     assert_eq!(
-        released,
-        Some(1),
+        released.handed_back, 1,
         "only the ordinary job goes back to the queue"
     );
+    let ended: Vec<i64> = released.ended.iter().map(|ended| ended.job.id).collect();
+    assert_eq!(ended, [agent_job.id]);
     let agent_job = rg_db::ops::pipeline_ops::get_job(&f.db, agent_job.id)
         .await
         .unwrap()
@@ -5193,6 +5197,172 @@ async fn a_lost_runner_fails_the_agent_run_instead_of_restarting_it() {
     assert!(comments[0].contains("runner"), "{}", comments[0]);
     // No second attempt: nothing new queued, nothing to open a second PR.
     assert_eq!(f.attempts(run.id).await.len(), 1);
+}
+
+impl Fixture {
+    /// A webhook that is told how pipelines end.
+    async fn ci_webhook(&self) -> i64 {
+        rg_core::webhook::service::create_webhook(
+            &self.db,
+            None,
+            self.repo_id,
+            &rg_core::webhook::service::CreateWebhookRequest {
+                url: "https://hooks.example.invalid/ci".to_string(),
+                content_type: None,
+                secret: None,
+                active: Some(true),
+                events: vec!["ci.status".to_string()],
+            },
+            crate::common::TEST_ENCRYPTION_KEY,
+            rg_core::webhook::transport::WebhookTransportPolicy::default(),
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    /// How often `webhook` was told, once everything under way is done.
+    async fn announced(&self, webhook: i64) -> usize {
+        self.pushes_are_followed_up().await;
+        let process = rg_core::task_tracker::delivery_tracker();
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while !process.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the webhooks were sent");
+        rg_core::webhook::service::list_deliveries(&self.db, webhook)
+            .await
+            .unwrap()
+            .len()
+    }
+}
+
+/// card_86454d687dcf: whichever way a runner is gone, the agent run it had ends at
+/// once, and its pipeline is announced like any other that has failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_run_that_ends_with_its_runner_is_announced_once() {
+    use rg_db::ops::{pipeline_ops, runner_ops};
+
+    for (way, started) in [
+        ("left during the claim", false),
+        ("stopped", true),
+        ("stopped with it", true),
+        ("does not have it", true),
+        ("never heard of it", false),
+        ("silent at work", true),
+        ("silent before it", false),
+        ("stuck", false),
+    ] {
+        let f = fixture().await;
+        f.assign_in_core(f.alice_id).await;
+        let run = f.runs().await.remove(0);
+        let attempt = f.attempts(run.id).await.remove(0);
+        let pipeline_id = attempt.pipeline_id.unwrap();
+        let job = f.agent_job(pipeline_id).await;
+        rg_db::entities::pipeline_job::Entity::update_many()
+            .col_expr(
+                rg_db::entities::pipeline_job::Column::Image,
+                sea_orm::sea_query::Expr::value(IMAGE),
+            )
+            .filter(rg_db::entities::pipeline_job::Column::Id.eq(job.id))
+            .exec(&f.db)
+            .await
+            .unwrap();
+        let webhook = f.ci_webhook().await;
+        let (runner, runner_token) =
+            runner_ops::register_runner(&f.db, None, f.repo_id, "gone", "[]", None, None, None)
+                .await
+                .unwrap();
+        let ask = |method: reqwest::Method, path: &str| {
+            f.http
+                .request(
+                    method,
+                    format!("{}/api/v1/runners/{}/{path}", f.base, runner.id),
+                )
+                .bearer_auth(&runner_token)
+                .header(
+                    rg_core::ci::RUNNER_PROTOCOL_HEADER,
+                    rg_core::ci::EGRESS_PROTOCOL.to_string(),
+                )
+        };
+        if way == "left during the claim" {
+            let slow = crate::runner_claim_answer_tests::SlowClaim::of(&f.db, job.id).await;
+            tokio::select! {
+                answer = ask(reqwest::Method::GET, "jobs/poll?timeout=30").send() => {
+                    panic!("answered before it left: {answer:?}")
+                }
+                () = slow.begins() => {}
+            }
+        } else {
+            assert!(pipeline_ops::assign_job(&f.db, job.id, runner.id)
+                .await
+                .unwrap());
+            let assigned = pipeline_ops::get_job(&f.db, job.id).await.unwrap().unwrap();
+            let now = chrono::Utc::now().naive_utc();
+            if started {
+                assert!(pipeline_ops::start_runner_job(&f.db, &assigned, now)
+                    .await
+                    .unwrap());
+            }
+            let mut hearing = rg_http::hearing::Hearing::default();
+            let listen = async |hearing: &mut rg_http::hearing::Hearing| {
+                let first = std::time::Instant::now();
+                for tick in 0..70 {
+                    let at = first + std::time::Duration::from_secs(10 * tick);
+                    hearing.listen(at, &f.db, &f.db).await;
+                }
+            };
+            match way {
+                "stopped" | "stopped with it" => {
+                    let mut stop = ask(reqwest::Method::POST, "deregister");
+                    if way == "stopped with it" {
+                        let held = format!("{}/{}", job.id, assigned.attempt);
+                        stop = stop.header(rg_core::ci::HELD_JOBS_HEADER, held);
+                    }
+                    assert_eq!(stop.send().await.unwrap().status(), 200, "{way}");
+                }
+                "does not have it" | "never heard of it" => {
+                    rg_db::entities::pipeline_job::Entity::update_many()
+                        .col_expr(
+                            rg_db::entities::pipeline_job::Column::UpdatedAt,
+                            sea_orm::sea_query::Expr::value(now - chrono::Duration::minutes(5)),
+                        )
+                        .filter(rg_db::entities::pipeline_job::Column::Id.eq(job.id))
+                        .exec(&f.db)
+                        .await
+                        .unwrap();
+                    let alive = ask(reqwest::Method::POST, "heartbeat")
+                        .header(rg_core::ci::HELD_JOBS_HEADER, "none");
+                    assert!(alive.send().await.unwrap().status().is_success(), "{way}");
+                }
+                "stuck" => {
+                    listen(&mut hearing).await;
+                    rg_http::sweep_stuck_jobs(&f.state, &hearing).await;
+                }
+                _ => {
+                    listen(&mut hearing).await;
+                    rg_http::retire_silent_runners(&f.state, &hearing).await;
+                }
+            }
+        }
+
+        assert_eq!(f.announced(webhook).await, 1, "{way}");
+        assert_eq!(f.pipeline(pipeline_id).await.status, "failed", "{way}");
+        let run = f.runs().await.remove(0);
+        assert_eq!((run.status.as_str(), run.active), ("failed", None), "{way}");
+        assert!(
+            rg_db::entities::access_token::Entity::find()
+                .filter(rg_db::entities::access_token::Column::AgentRunAttemptId.eq(attempt.id))
+                .one(&f.db)
+                .await
+                .unwrap()
+                .is_none(),
+            "{way}: the token outlived the run"
+        );
+        assert_eq!(f.bot_comments().await.len(), 1, "{way}");
+    }
 }
 
 /// A run nobody takes within the wait limit ends `failed`, naming the

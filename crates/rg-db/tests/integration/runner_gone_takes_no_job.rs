@@ -231,9 +231,10 @@ async fn a_claim_is_of_the_attempt_the_job_was_read_at() {
     assert!(asking.claim(job_id).await);
     let handed_out = asking.read(job_id).await;
     assert_eq!(handed_out.attempt, read_before.attempt + 1);
-    pipeline_ops::hand_back_unstarted_job(&db, &handed_out)
+    assert!(pipeline_ops::hand_back_unstarted_job(&db, &handed_out)
         .await
-        .expect("give the job back");
+        .expect("give the job back")
+        .is_queued());
     asking.assert_waiting(job_id, "given back").await;
 
     assert!(

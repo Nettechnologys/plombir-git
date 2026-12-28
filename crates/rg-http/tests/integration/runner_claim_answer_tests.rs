@@ -23,13 +23,13 @@ const HELD_UP: Duration = Duration::from_secs(4);
 /// On SQLite and PostgreSQL it is the commit that takes it, which goes on when
 /// nobody waits for it any more. MySQL runs nothing of ours in a commit: there
 /// the claim waits for the row of the job.
-struct SlowClaim {
+pub(crate) struct SlowClaim {
     begun: Arc<AtomicBool>,
     db: rg_db::DatabaseConnection,
 }
 
 impl SlowClaim {
-    async fn of(db: &rg_db::DatabaseConnection, job_id: i64) -> Self {
+    pub(crate) async fn of(db: &rg_db::DatabaseConnection, job_id: i64) -> Self {
         let begun = Arc::new(AtomicBool::new(false));
         match db.get_database_backend() {
             DbBackend::Sqlite => {
@@ -99,7 +99,7 @@ impl SlowClaim {
     }
 
     /// Wait until the claim stands where it is held up.
-    async fn begins(&self) {
+    pub(crate) async fn begins(&self) {
         if self.db.get_database_backend() != DbBackend::Sqlite {
             return claim_begins(&self.db).await;
         }
@@ -166,9 +166,13 @@ impl GivenAndBack {
         let deadline = Instant::now() + Duration::from_secs(30);
         let backend = self.db.get_database_backend();
         let mut waits = 0;
-        // SQLite does not say who waits. The claim keeps its connection all the
-        // while, which a query does not.
-        let long_enough = if backend == DbBackend::Sqlite { 50 } else { 1 };
+        // SQLite and MySQL do not say who waits. The claim keeps its connection or
+        // its statement all the while, which a query of the poll does not.
+        let long_enough = if backend == DbBackend::Postgres {
+            1
+        } else {
+            50
+        };
         while waits < long_enough {
             assert!(Instant::now() < deadline, "no claim waits for the job");
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -177,7 +181,7 @@ impl GivenAndBack {
                 DbBackend::Postgres => {
                     self.is_there(
                         "SELECT 1 AS held FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-                         AND datname = current_database() AND query LIKE 'UPDATE%pipeline_jobs%'",
+                         AND datname = current_database() AND query LIKE '%pipeline_jobs%'",
                     )
                     .await
                 }
@@ -185,7 +189,7 @@ impl GivenAndBack {
                     self.is_there(
                         "SELECT 1 AS held FROM information_schema.processlist WHERE \
                          db = DATABASE() AND command = 'Execute' AND \
-                         info LIKE 'UPDATE%pipeline_jobs%'",
+                         id <> CONNECTION_ID() AND info LIKE '%pipeline_jobs%'",
                     )
                     .await
                 }
@@ -199,9 +203,11 @@ impl GivenAndBack {
         self.holder.commit().await.unwrap();
     }
 
+    /// Not asked by the holder: PostgreSQL shows a transaction the same activity
+    /// again and again.
     async fn is_there(&self, query: &str) -> bool {
         let row = Statement::from_string(self.db.get_database_backend(), query);
-        self.holder.query_one(row).await.unwrap().is_some()
+        self.db.query_one(row).await.unwrap().is_some()
     }
 }
 
@@ -347,10 +353,15 @@ pub(crate) async fn the_job_came_back_and_the_runner_left(
     // The server is to know that the connection is gone.
     tokio::time::sleep(Duration::from_secs(1)).await;
     given_and_back.seen().await;
+    // Another poll might come before the claim that waits here.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        state_of(db, &seeded).await,
+        ("pending".into(), None, 1),
+        "the job is kept for a runner that left"
+    );
     assert_eq!(
         handed_out(seeded.poll(base, "none").await),
-        Some(seeded.job_id),
-        "nobody is given the job: {:?}",
-        state_of(db, &seeded).await
+        Some(seeded.job_id)
     );
 }
