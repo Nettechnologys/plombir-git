@@ -1960,7 +1960,9 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
+                // The two are kept to different digits of a second.
                 let waits = *row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
+                let waits = waits + chrono::Duration::seconds(1);
                 (row.timed_out_passes, waits.num_minutes())
             }
         };
