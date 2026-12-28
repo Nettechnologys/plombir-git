@@ -338,9 +338,12 @@ async fn ssh_push_runs_the_post_push_hooks() {
 }
 
 /// A branch of a repository on the server whose update cannot finish: the lock
-/// file git itself would leave there is held, and the server is configured to
-/// wait for it. A push is then stuck in the publication of its refs, past the
-/// point of no return.
+/// file git itself would leave there is held. A push is then stuck in the
+/// publication of its refs, past the point of no return.
+///
+/// The server waits five seconds for the lock. A push of this branch and another
+/// waits twice: for both of them, and then for this one alone. So there are ten
+/// seconds to release it in, which is more than the budget of the push.
 struct HeldBranch {
     lock: std::path::PathBuf,
     packs: std::path::PathBuf,
@@ -348,10 +351,6 @@ struct HeldBranch {
 
 impl HeldBranch {
     fn hold(repo: &Path, branch: &str) -> Self {
-        git(
-            &["config", "core.filesRefLockTimeout", "120000"],
-            Some(repo),
-        );
         let lock = repo.join(format!("refs/heads/{branch}.lock"));
         std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
         std::fs::write(&lock, "").unwrap();
@@ -463,7 +462,7 @@ async fn an_ssh_push_that_times_out_while_its_refs_are_written_still_runs_the_ho
             .as_ref()
             .unwrap()
             .run_with_env(
-                &["push", &remote, "main"],
+                &["push", &remote, "main", "main:other"],
                 Some(&worktree),
                 &[("GIT_SSH_COMMAND", ssh_command.as_str())],
             )
@@ -481,14 +480,16 @@ async fn an_ssh_push_that_times_out_while_its_refs_are_written_still_runs_the_ho
     tokio::time::timeout(Duration::from_secs(120), tracker.wait())
         .await
         .expect("delivery tracker drained within timeout");
+    let mut triggered = triggered.lock().unwrap().clone();
+    triggered.sort_by(|one, other| one.ref_name.cmp(&other.ref_name));
+    let expected = ["main", "other"].map(|branch| TriggeredPipeline {
+        commit_sha: pushed_sha.clone(),
+        ref_name: format!("refs/heads/{branch}"),
+        trigger_type: "push".to_string(),
+    });
     assert_eq!(
-        *triggered.lock().unwrap(),
-        vec![TriggeredPipeline {
-            commit_sha: pushed_sha,
-            ref_name: "refs/heads/main".to_string(),
-            trigger_type: "push".to_string(),
-        }],
-        "the branch moved after the timeout and its hooks never ran"
+        triggered, expected,
+        "the branches moved after the timeout and their hooks never ran"
     );
     fixture.server.abort();
 }
