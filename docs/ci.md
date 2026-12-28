@@ -216,10 +216,13 @@ runnable at all, and both refuse loudly rather than falling back:
   `ci.external_runners`, see [`tags`](#tags)), or have the operator enable host
   execution on a trusted instance.
 
-**An external runner has no such setting.** It runs a job without an `image` as a
-shell on its own host, as the user the runner runs as, so whoever may push a
-workflow may run code there. Give a runner its own user and a machine, or a
-virtual machine, that holds nothing the authors of its jobs may not read.
+**An external runner runs such a job unless it is told not to:** as a shell on its
+own host, as the user the runner runs as, so whoever may push a workflow may run
+code there. Turn `containers_only` on in its `runner.toml`
+([Jobs only in containers](runner.md#jobs-only-in-containers)) if it has Docker:
+then the job waits for a runner that takes it, and its log says why. Otherwise give
+the runner its own user and a machine, or a virtual machine, that holds nothing
+the authors of its jobs may not read.
 
 So a default instance — Docker execution off, host execution off, no external
 runners — runs no job at all. The operator turns one of the three on first; with
@@ -451,6 +454,11 @@ cut goes through the value of none, except the built-in ones and one longer than
 64 KiB. Where there is no such place, or a job on an external runner has more than
 2 MiB of variables, nothing is shown on that side.
 
+An external runner sends at most 8 MiB of log, which only a job with several
+services can reach. Of a longer one the end is kept, cut in the same way. What
+`docker pull` prints about an image is not cut at all: past 1 MiB of one output
+stream, only a line that says so is shown for it.
+
 An external runner knows only the values it was given as variables. A secret that a
 job reads elsewhere, from a file, a cache, an artifact or the output of another job,
 may be cut in two there, and what is left of it is not masked. Ask for it to be
@@ -489,7 +497,8 @@ text of the interrupted attempt where it was, followed by the logs of those step
 the text does not show whole, and a line that says the attempt was interrupted, and the next attempt writes
 after that. All interrupted attempts of one job keep at most 8 MiB together,
 headings included. A log that reaches the limit ends with a line that says so,
-and nothing of a later interrupted attempt is added to it.
+and nothing of a later interrupted attempt is added to it. An attempt that a server
+of v0.4.6 or older put back in the queue before the upgrade is kept in the same way.
 
 The embedded runner never runs a job beside itself. It works on a pipeline
 under a file lock, `<repository root>/.locks/pipeline-<id>.lock`, and whatever
@@ -530,13 +539,13 @@ known until the next reboot. One without an ID and an address is never taken for
 the same. If the containers are gone for good, delete the `.containers` file and
 the pipeline goes on. The containers of a pipeline that was canceled in the
 meantime are removed as well, at the start of the server or within a minute or
-so.
+so, also with `external_runners = true`.
 
 The workspace of a pipeline that has finished, `_ci_workspaces/<repository
 id>/<pipeline id>`, goes at the next start of the server if the one before was
-killed. It stays while the lock is held, while a process works in it, and while
+killed, and a running server tries again every six hours. It stays while the lock is held, while a process works in it, and while
 its `.containers` file is there. What cannot be deleted, such as files a
-container wrote as root, is one line in the server's log.
+container wrote as root, is said once in the server's log.
 
 On a file system without file locks only one server may run, and a pipeline
 interrupted there is not continued: cancel it and start it again.
@@ -785,7 +794,8 @@ deploy:
   fifteen seconds and reports when the job has stopped; a job in Docker has when
   its container is gone. If no report comes, the group is free five minutes after
   the cancellation: the runner was killed, is older than this check, or cannot
-  remove the container, and the job may still be at work then.
+  remove the container, and the job may still be at work then. Time in which the
+  server was stopped or could not reach its database does not count.
 - The embedded runner also waits until what a canceled pipeline of the group
   started has stopped: a job that is canceled while it runs is stopped within
   half a minute, and one whose server was killed may have left a container or a
@@ -808,7 +818,8 @@ The push itself is accepted whole. Who got no pipeline can be seen:
 - An open pull request gets a failed pipeline, `Too many pipelines in one push`, for
   each one it goes without: its own when a workflow is for `pull_request`, and that of
   its branch when one is for `push`. So it does not pass on the pipeline of another ref
-  at its commit. Retry the failed pipeline to run the checks.
+  at its commit. Retry the failed pipeline to run the checks. One that is opened later
+  gets that of its branch when it is opened.
 - One failed entry of the same name on the pipelines page says how many branches, tags
   and pull requests were to start a pipeline and did not, and names the first 20. It
   belongs to no commit (`commit_sha` is all zeros), is no status check of any, and

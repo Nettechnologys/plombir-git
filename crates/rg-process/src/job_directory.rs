@@ -153,6 +153,23 @@ pub(crate) mod unix {
     /// How deep a tree may be: a directory is held open for each level.
     pub(crate) const MOST_LEVELS: usize = 256;
 
+    /// How deep any number of trees may be walked at a time.
+    const FEW_LEVELS: usize = 32;
+
+    /// Held by the one that walks deeper than [`FEW_LEVELS`].
+    static DEEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// To be held by a walk while it is on `level` or below, when that is where the
+    /// deep part of a tree begins. A process may have a thousand files open, and a
+    /// few trees of [`MOST_LEVELS`], which any job may leave, would take them all.
+    /// So the deep part is one tree's at a time, and a usual one waits for none.
+    pub(crate) fn wait_to_go_deep(level: usize) -> Option<std::sync::MutexGuard<'static, ()>> {
+        (level == FEW_LEVELS).then(|| {
+            DEEP.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
+    }
+
     /// A directory that is open. What it is called may change; it stays the
     /// same directory.
     pub(crate) struct Directory(File);
@@ -442,6 +459,7 @@ pub(crate) mod unix {
         if level == MOST_LEVELS {
             return Err(too_deep());
         }
+        let _deep = wait_to_go_deep(level);
         from.open_up()?;
         for name in from.names()? {
             path.push(&name);
@@ -846,6 +864,7 @@ pub(crate) mod unix {
     }
 
     fn is_level_used(directory: &Directory, since: i64, level: usize) -> io::Result<bool> {
+        let _deep = wait_to_go_deep(level);
         for name in directory.names()? {
             let stat = directory.stat(&name)?;
             let is_directory = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;

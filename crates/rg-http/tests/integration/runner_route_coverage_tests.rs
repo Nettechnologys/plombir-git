@@ -449,7 +449,7 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
     record_probe(
         "poll_job",
         probe(&recorder, "poll_job", async {
-            rg_runner::api::poll_job(&client, &base, runner_id, token).await
+            rg_runner::api::poll_job(&client, &base, runner_id, token, false).await
         })
         .await,
     );
@@ -477,7 +477,8 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
     record_probe(
         "upload_log",
         probe(&recorder, "upload_log", async {
-            rg_runner::api::upload_log(&client, &base, runner_id, job_id, token, "probe").await
+            rg_runner::api::upload_log(&client, &base, runner_id, job_id, token, "probe", None)
+                .await
         })
         .await,
     );

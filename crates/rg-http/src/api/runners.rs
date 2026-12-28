@@ -141,6 +141,15 @@ pub struct PollJobResponse {
     /// one job of that ref to the next; `null` for a job that gets an empty one
     /// of its own. A runner that does not read this keeps one for all its jobs.
     tool_cache_ref: Option<String>,
+    /// Whose job this is: a runner that shares its machine keeps the tool caches
+    /// of repositories apart by it. Unlike the name, a new repository never has
+    /// the one of another. A runner that does not read this goes by the name.
+    repository_id: i64,
+    /// The ref of the default branch, for a job with a `tool_cache_ref`: what that
+    /// one begins with is a copy of the tools kept for this one. A runner that does
+    /// not read this begins with nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_cache_default_ref: Option<String>,
     /// The caches and the artifact whose `if:` the runner answers between the
     /// steps — `{after, uses, condition, env, matrix, does}`. A runner below
     /// [`rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL`] does not read it, and runs
@@ -904,6 +913,7 @@ async fn after_job_settled(
         ("id" = i64, Path, description = "Runner ID"),
         ("timeout" = Option<u64>, Query, description = "Poll timeout in seconds (default: 30, max: 300)"),
         ("x-plombir-git-runner-jobs" = Option<String>, Header, description = "The jobs the runner holds, `<id>/<attempt>` separated by commas, or `none` (runner protocol 9). A job it does not name ends as lost after 90 seconds without a word about it"),
+        ("x-plombir-git-runner-containers-only" = Option<String>, Header, description = "`true` from a runner that runs jobs only in containers. It is not handed a job without an `image:`; the job waits, and its log says why"),
     ),
     responses(
         (status = 200, description = "Job assigned", body = PollJobResponse),
@@ -921,14 +931,25 @@ pub async fn poll_job(
 ) -> impl IntoResponse {
     let timeout_secs = query.timeout.unwrap_or(30).min(300);
     let protocol = runner_protocol(&headers);
-    let runs_steps = protocol >= rg_core::ci::STEPS_PROTOCOL;
     let confines_egress = confines_egress(protocol);
+    let containers_only = headers
+        .get(rg_core::ci::CONTAINERS_ONLY_HEADER)
+        .is_some_and(|value| value.as_bytes().trim_ascii() == b"true");
 
     // Use tokio::time::timeout to wrap a polling loop
     let poll_future = async {
         let names_its_jobs = headers.contains_key(rg_core::ci::HELD_JOBS_HEADER);
         let (runner_repo_id, runner_labels, runner_name) =
             poll_scope(&state, runner_id, names_its_jobs).await?;
+        let runner = PollingRunner {
+            id: runner_id,
+            name: &runner_name,
+            repo_id: runner_repo_id,
+            labels: &runner_labels,
+            protocol,
+            containers_only,
+        };
+        let mut told = std::collections::HashSet::new();
 
         loop {
             still_asks(&state, runner_id).await?;
@@ -936,14 +957,12 @@ pub async fn poll_job(
             // once its stage may run, and a job that needs others is decided
             // then; only after that is there something to hand out.
             settle_reached_jobs(&state, runner_repo_id).await;
+            if containers_only {
+                say_which_jobs_need_a_host(&state, &runner, &mut told).await;
+            }
             match crate::metrics::time_db(
                 "pipeline.find_pending_job",
-                rg_db::ops::pipeline_ops::find_pending_job_for_runner(
-                    &state.db,
-                    runner_repo_id,
-                    &runner_labels,
-                    runs_steps,
-                ),
+                find_pending_job(&state, &runner),
             )
             .await
             {
@@ -951,18 +970,7 @@ pub async fn poll_job(
                     return Err(steps_protocol_refusal(runner_id, &job));
                 }
                 Ok(rg_db::ops::pipeline_ops::PendingPick::Job(job)) => {
-                    let job = runnable_from(
-                        &state,
-                        job,
-                        &PollingRunner {
-                            id: runner_id,
-                            name: &runner_name,
-                            repo_id: runner_repo_id,
-                            labels: &runner_labels,
-                            protocol,
-                        },
-                    )
-                    .await?;
+                    let job = runnable_from(&state, job, &runner).await?;
                     if fail_what_reads_too_much(&state, &job, protocol).await? {
                         continue;
                     }
@@ -1387,6 +1395,36 @@ struct PollingRunner<'a> {
     repo_id: i64,
     labels: &'a [String],
     protocol: u32,
+    /// It runs no job on its own machine ([`rg_core::ci::CONTAINERS_ONLY_HEADER`]).
+    containers_only: bool,
+}
+
+/// The oldest job `runner` could be handed, before anything but its image and its
+/// steps is looked at.
+async fn find_pending_job(
+    state: &AppState,
+    runner: &PollingRunner<'_>,
+) -> anyhow::Result<rg_db::ops::pipeline_ops::PendingPick> {
+    use rg_db::ops::pipeline_ops::{self, PendingPick};
+
+    if !runner.containers_only {
+        return pipeline_ops::find_pending_job_for_runner(
+            &state.db,
+            runner.repo_id,
+            runner.labels,
+            runner.protocol >= rg_core::ci::STEPS_PROTOCOL,
+        )
+        .await;
+    }
+    let job = pipeline_ops::next_pending_container_job(
+        &state.db,
+        runner.repo_id,
+        runner.labels,
+        0,
+        |_| true,
+    )
+    .await?;
+    Ok(job.map_or(PendingPick::Nothing, PendingPick::Job))
 }
 
 /// What a job needs that the polling runner is too old for.
@@ -1495,6 +1533,11 @@ fn stored<T: serde::de::DeserializeOwned + Default>(column: Option<&str>) -> T {
         .unwrap_or_default()
 }
 
+/// How many waiting jobs one poll tells why they wait. Each line is a write, and
+/// a poll comes every three seconds: past the first jobs of a long queue the
+/// others are explained once their turn is near.
+const EXPLAINED_AT_ONCE: usize = 100;
+
 /// `first`, the oldest job `runner` could be handed, or the next one behind it
 /// that the runner is new enough for. With none in reach, `426` naming `first`
 /// (card_201c1acaec2e), or `first` itself when it is an agent run's. A job passed
@@ -1522,29 +1565,26 @@ async fn runnable_from(
     let Some(lack) = lacking(&first, runner.protocol, &agent_jobs) else {
         return Ok(first);
     };
-    // Each line is a write, and a poll comes every three seconds: past the first
-    // jobs of a long queue the others are explained once their turn is near.
-    const EXPLAINED_AT_ONCE: usize = 100;
     let mut to_explain = Vec::new();
     if let Some(why) = lack.said_in_the_log() {
         to_explain.push((first.id, why));
     }
-    let next = rg_db::ops::pipeline_ops::next_pending_job(
-        &state.db,
-        runner.repo_id,
-        runner.labels,
-        first.id,
-        |job| {
-            let lack = lacking(job, runner.protocol, &agent_jobs);
-            if let Some(why) = lack.and_then(Lacking::said_in_the_log) {
-                if to_explain.len() < EXPLAINED_AT_ONCE {
-                    to_explain.push((job.id, why));
-                }
+    let accept = |job: &rg_db::entities::pipeline_job::Model| {
+        let lack = lacking(job, runner.protocol, &agent_jobs);
+        if let Some(why) = lack.and_then(Lacking::said_in_the_log) {
+            if to_explain.len() < EXPLAINED_AT_ONCE {
+                to_explain.push((job.id, why));
             }
-            lack.is_none()
-        },
-    )
-    .await;
+        }
+        lack.is_none()
+    };
+    let (db, repo_id, labels) = (&state.db, runner.repo_id, runner.labels);
+    let next = if runner.containers_only {
+        rg_db::ops::pipeline_ops::next_pending_container_job(db, repo_id, labels, first.id, accept)
+            .await
+    } else {
+        rg_db::ops::pipeline_ops::next_pending_job(db, repo_id, labels, first.id, accept).await
+    };
     for (job_id, why) in to_explain {
         say_why_the_job_waits(state, job_id, why, runner).await;
     }
@@ -1795,17 +1835,13 @@ fn expressions_protocol_refusal(
 }
 
 /// Tell whoever opens a waiting job which runner was refused it and what to do
-/// about it: the refusal itself is read only on the runner's machine. Written
-/// into the job's log, which the run replaces, once per runner and protocol
-/// however often it polls. Never the poll's failure.
+/// about it: the refusal itself is read only on the runner's machine.
 async fn say_why_the_job_waits(
     state: &AppState,
     job_id: i64,
     (why, takes): (&str, u32),
     runner: &PollingRunner<'_>,
 ) {
-    /// More than every runner of a repository has to say here.
-    const READ: i64 = 64 * 1024;
     let PollingRunner {
         id: runner_id,
         name: runner_name,
@@ -1817,16 +1853,73 @@ async fn say_why_the_job_waits(
          it. The job {why}, which takes runner protocol {takes}; this runner speaks {protocol}. \
          Upgrade plombir-git-runner on that machine, or let a newer runner take the job."
     );
-    let said = rg_db::ops::pipeline_ops::get_job_log_slice(&state.db, job_id, 0, READ)
-        .await
-        .map(|slice| {
-            slice
-                .and_then(|slice| slice.content)
-                .is_some_and(|log| log.contains(&notice))
-        });
+    say_in_a_waiting_log(state, job_id, runner_id, &notice).await;
+}
+
+/// Tell whoever opens a job without an image that `runner`, whose labels it asks
+/// for, runs jobs only in containers: with no other runner there the job would
+/// wait without a word. `told` are the jobs this poll has told already.
+async fn say_which_jobs_need_a_host(
+    state: &AppState,
+    runner: &PollingRunner<'_>,
+    told: &mut std::collections::HashSet<i64>,
+) {
+    let jobs = match rg_db::ops::pipeline_ops::pending_jobs_without_an_image(
+        &state.db,
+        runner.repo_id,
+        runner.labels,
+        EXPLAINED_AT_ONCE as u64,
+    )
+    .await
+    {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            tracing::warn!(
+                runner_id = runner.id,
+                error = %format!("{error:#}"),
+                "poll_job: the waiting jobs without an image could not be read"
+            );
+            return;
+        }
+    };
+    let notice = format!(
+        "[plombir-git] This job is waiting: runner `{}` (#{}) does not take it. The job names no \
+         container image, and that runner runs jobs only in containers (containers_only). Give \
+         the job an `image:` (`container:` in an Actions workflow), or let a runner that runs \
+         jobs on its own machine take it.",
+        runner.name, runner.id
+    );
+    for job_id in jobs {
+        if told.insert(job_id) {
+            say_in_a_waiting_log(state, job_id, runner.id, &notice).await;
+        }
+    }
+}
+
+/// Write `notice` into the log of a waiting job, which the run replaces, unless it
+/// is there: a runner has one thing to say however often it polls. It is at the
+/// end, after what an interrupted attempt has left. Never the poll's failure.
+async fn say_in_a_waiting_log(state: &AppState, job_id: i64, runner_id: i64, notice: &str) {
+    /// More than every runner of a repository has to say here.
+    const READ: i64 = 64 * 1024;
+    let said = async {
+        let slice = |from, limit| {
+            rg_db::ops::pipeline_ops::get_job_log_slice(&state.db, job_id, from, limit)
+        };
+        let end = slice(0, 0).await?.and_then(|log| log.total_length);
+        let log = slice((end.unwrap_or(0) - READ).max(0), READ).await?;
+        anyhow::Ok(
+            log.and_then(|log| log.content)
+                .is_some_and(|log| log.contains(notice)),
+        )
+    }
+    .await;
     let written = match said {
         Ok(true) => return,
-        Ok(false) => rg_db::ops::pipeline_ops::append_job_log(&state.db, job_id, &notice).await,
+        Ok(false) => {
+            rg_db::ops::pipeline_ops::append_job_log(&state.db, job_id, &format!("{notice}\n"))
+                .await
+        }
         Err(error) => Err(error),
     };
     if let Err(error) = written {
@@ -2537,17 +2630,20 @@ async fn prepare_dispatch(
     }
     let (cache_key, cache_paths) = cache;
     let (artifact_name, artifact_paths) = artifact;
-    let tool_cache_ref = match rg_core::ci::tool_caches::ref_of_pipeline(&state.db, &pipeline).await
-    {
-        Ok(reference) => reference,
+    let tool_cache = match rg_core::ci::tool_caches::refs_of_pipeline(&state.db, &pipeline).await {
+        Ok(refs) => refs,
         Err(error) => {
             tracing::error!(job_id = job.id, runner_id, error = %format!("{error:#}"), "poll_job: tool cache lookup failed");
             return Err(AppError::from(error).into_response());
         }
     };
+    let (tool_cache_ref, tool_cache_default_ref) =
+        tool_cache.map(|refs| (refs.own, refs.default)).unzip();
     let resp = PollJobResponse {
         needs,
         tool_cache_ref,
+        repository_id: pipeline.repo_id,
+        tool_cache_default_ref,
         outputs,
         services: context.services,
         secrets: context.secrets,

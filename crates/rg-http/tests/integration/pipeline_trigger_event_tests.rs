@@ -919,6 +919,76 @@ async fn the_record_of_refs_without_a_pipeline_is_not_retried() {
     assert!(h.engine.triggered.lock().unwrap().is_empty());
 }
 
+/// card_4011711ebdfd: a pull request is opened from a branch that got no pipeline
+/// because its push was to start too many. The branch has a failed one, and to retry
+/// that is to run what the push was to run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_from_a_branch_left_out_of_its_push_can_have_it_run() {
+    let h = harness("left-out").await;
+    let client = reqwest::Client::new();
+    let repo = format!("{}/api/v1/repos/{}/trg-repo", h.base, h.owner);
+    let send = |path: &str, body: serde_json::Value| {
+        let request = client.post(format!("{repo}{path}"));
+        request.bearer_auth(&h.token).json(&body).send()
+    };
+    write_default_branch(&h, "README.md").await;
+    let branch = serde_json::json!({"name": "feature", "from": "main"});
+    assert_eq!(send("/branches", branch).await.unwrap().status(), 201);
+    let written = send(
+        "/contents/feature.md",
+        serde_json::json!({"branch": "feature", "content": "x", "message": "x"}),
+    );
+    assert_eq!(written.await.unwrap().status(), 200);
+    h.settle().await;
+    let commit_sha = ref_sha(&h.repo_path, "refs/heads/feature");
+    let of_the_branch = || async {
+        let listed =
+            rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&h.db, h.repo_id, 0, 50);
+        let (mut listed, _) = listed.await.expect("list the pipelines");
+        listed.retain(|run| run.commit_sha == commit_sha && run.ref_name == "refs/heads/feature");
+        listed
+    };
+
+    // As if many more branches had come with this one.
+    let started = of_the_branch().await.pop().expect("its pipeline");
+    let mut left_out = rg_core::ci::PushPipelines::default();
+    left_out.leave_out("refs/heads/another");
+    rg_core::ci::publish_left_out(
+        &h.db,
+        None,
+        None,
+        h.repo_id,
+        started.triggered_by,
+        &left_out,
+    )
+    .await
+    .expect("record what was left out");
+    sea_orm::ConnectionTrait::execute_unprepared(
+        &h.db,
+        &format!("DELETE FROM pipelines WHERE id = {}", started.id),
+    )
+    .await
+    .expect("take its pipeline away");
+
+    let opened = serde_json::json!({"title": "One", "head": "feature", "base": "main"});
+    assert_eq!(send("/pulls", opened).await.unwrap().status(), 201);
+    h.settle().await;
+    let own = of_the_branch().await;
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!(
+        (own[0].status.as_str(), own[0].trigger_type.as_str()),
+        ("failed", "push")
+    );
+
+    let retry = send(
+        &format!("/pipelines/{}/retry", own[0].id),
+        serde_json::json!({}),
+    );
+    assert_eq!(retry.await.unwrap().status(), 201);
+    assert_eq!(*h.engine.triggered.lock().unwrap(), ["push"]);
+    assert_eq!(*h.engine.refs.lock().unwrap(), ["refs/heads/feature"]);
+}
+
 /// card_6860d4a03e16: automatic producers silently omit a valid native config
 /// that selects no work, but an operator explicitly pressing Run or Retry must
 /// get a precise refusal. Both handlers have to preserve the typed engine

@@ -7,6 +7,7 @@
 //! one: it is told why, and the job waits for a runner that can run it.
 
 use axum::http::StatusCode;
+use sea_orm::ConnectionTrait as _;
 
 use crate::common::{
     register_full, spawn_test_app_with_db, spawn_test_app_with_overrides, StateOverrides,
@@ -183,6 +184,31 @@ async fn an_old_runner_still_takes_the_native_jobs() {
     let body = response.json::<serde_json::Value>().await.unwrap();
     assert_eq!(body["job_id"].as_i64(), Some(native));
     assert!(body["steps"].is_null(), "{body}");
+}
+
+/// card_19199d89beca: a runner is told whose tool cache a job uses and whose tools
+/// a new one begins with, and neither for a job that keeps none.
+#[tokio::test]
+async fn a_job_names_the_default_branch_beside_its_own_tool_cache() {
+    use sea_orm::ConnectionTrait;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "tools").await;
+    for (ref_name, told) in [
+        ("refs/heads/feature", Some("refs/heads/feature")),
+        ("refs/tags/v1", None),
+    ] {
+        db.execute_unprepared(&format!("UPDATE pipelines SET ref_name = '{ref_name}'"))
+            .await
+            .unwrap();
+        job(&db, seeded.stage_id, ref_name, &[]).await;
+        let response = poll(&base, &seeded, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.json::<serde_json::Value>().await.unwrap();
+        assert_eq!(body["tool_cache_ref"].as_str(), told, "{body}");
+        let default = body["tool_cache_default_ref"].as_str();
+        assert_eq!(default, told.map(|_| "refs/heads/main"), "{body}");
+    }
 }
 
 #[tokio::test]
@@ -1797,6 +1823,126 @@ async fn a_job_with_services_goes_only_to_a_runner_that_starts_them() {
     let body = response.json::<serde_json::Value>().await.unwrap();
     assert_eq!(body["job_id"].as_i64(), Some(job_id));
     assert_eq!(body["services"], context["services"], "{body}");
+}
+
+/// card_ab2bedfb9fe3: a runner that runs jobs only in containers says so with its
+/// poll, and is not handed a job without an image, whatever that is made of. The
+/// job waits, and its log says why and what to do, once. A job behind it that
+/// names an image is not held up, and a runner without the setting takes the rest.
+#[tokio::test]
+async fn a_containers_only_runner_is_handed_only_jobs_with_an_image() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "contained").await;
+    let ask = |protocol: &'static str| {
+        let (base, seeded) = (&base, &seeded);
+        async move {
+            reqwest::Client::new()
+                .get(format!(
+                    "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+                    seeded.runner_id
+                ))
+                .bearer_auth(&seeded.runner_token)
+                .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, protocol)
+                .header("x-plombir-git-runner-containers-only", "true")
+                .send()
+                .await
+                .expect("poll")
+        }
+    };
+    let script = job(&db, seeded.stage_id, "script", &[]).await;
+    let steps = job(&db, seeded.stage_id, "steps", &["One"]).await;
+    rg_db::ops::pipeline_step_ops::set_job_context(
+        &db,
+        steps,
+        r#"{"services":[{"key":"db","image":"postgres:16"}]}"#,
+    )
+    .await
+    .unwrap();
+    let elsewhere = job(&db, seeded.stage_id, "elsewhere", &[]).await;
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET tags = '[\"windows\"]' WHERE id = {elsewhere}"
+    ))
+    .await
+    .unwrap();
+
+    // What an interrupted attempt has left stands before the notice.
+    rg_db::ops::pipeline_ops::append_job_log(&db, steps, &"attempt 1\n".repeat(10_000))
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(ask("10").await.status(), StatusCode::NO_CONTENT);
+    }
+    let log = |id: i64| {
+        let db = &db;
+        async move {
+            rg_db::ops::pipeline_ops::get_job_log_slice(db, id, 0, 200_000)
+                .await
+                .unwrap()
+                .unwrap()
+                .content
+                .unwrap_or_default()
+        }
+    };
+    for id in [script, steps] {
+        let stored = rg_db::ops::pipeline_ops::get_job(&db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (stored.status.as_str(), stored.runner_id),
+            ("pending", None)
+        );
+        let log = log(id).await;
+        assert_eq!(log.matches("`runner-contained`").count(), 1, "{log}");
+        assert!(
+            log.contains("`image:`") && log.contains("containers_only"),
+            "{log}"
+        );
+    }
+    assert_eq!(
+        log(elsewhere).await,
+        "",
+        "a job for the labels of another runner is none of its business"
+    );
+
+    let in_a_container = async |name: &str, services: bool| {
+        let id = job(&db, seeded.stage_id, name, &["One"]).await;
+        db.execute_unprepared(&format!(
+            "UPDATE pipeline_jobs SET image = 'alpine:3.20' WHERE id = {id}"
+        ))
+        .await
+        .unwrap();
+        if services {
+            let context = r#"{"services":[{"key":"db","image":"postgres:16"}]}"#;
+            rg_db::ops::pipeline_step_ops::set_job_context(&db, id, context)
+                .await
+                .unwrap();
+        }
+        id
+    };
+    // Behind a job in a container that this runner is too old for there is one
+    // without an image again.
+    let newer = in_a_container("newer", true).await;
+    let behind = job(&db, seeded.stage_id, "behind", &[]).await;
+    let response = ask("1").await;
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'canceled' WHERE id IN ({newer}, {behind})"
+    ))
+    .await
+    .unwrap();
+
+    let contained = in_a_container("contained", false).await;
+    let response = ask("10").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"].as_i64(), Some(contained), "{body}");
+
+    let response = poll(&base, &seeded, Some("10")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"].as_i64(), Some(script), "{body}");
 }
 
 /// card_e42a6d0af271: an Actions job is given only the secrets it names, the
@@ -5845,5 +5991,71 @@ jobs:
             assert!(log.contains(expected), "{runner}: {expected} in {log}");
         }
         assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+    }
+}
+
+/// card_3f27f72f562b: a JavaScript action has its inputs and its state under the
+/// names GitHub gives them, and a variable no program can be started with is named
+/// in the log of the step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_javascript_action_reads_any_name_and_a_long_variable_is_named_on_both_runners() {
+    const ACTION: &str = r#"name: names
+inputs:
+  foo.bar: { default: one }
+  2nd try: { default: again }
+runs:
+  using: node20
+  main: main.js
+  post: post.js
+"#;
+    // In the place of Node: says what it was started with, and saves a state. A
+    // shell keeps what it cannot name out of what it starts itself.
+    const WORKFLOW: &str = r#"
+on: push
+jobs:
+  names:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/node" <<'END'
+          #!/bin/sh
+          tr '\0' '\n' < "/proc/$$/environ" | grep -E '^(INPUT|STATE)_' | sed "s/^/${1##*/}: /"
+          echo 'cache.hit=yes' >> "$GITHUB_STATE"
+          END
+          chmod +x "$RUNNER_TEMP/bin/node"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: ./names
+        with: { Foo.Bar: two }
+  long:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "NOTES=$(head -c 200000 /dev/zero | tr '\0' x)" >> "$GITHUB_ENV"
+      - run: echo never
+"#;
+    let files = [
+        ("/ran/ci/contents/names/action.yml", ACTION),
+        ("/ran/ci/contents/names/main.js", "// main"),
+        ("/ran/ci/contents/names/post.js", "// post"),
+    ];
+    for runner in RUNNERS {
+        let ran = run_beside_files(runner, &files, WORKFLOW, Started::Push).await;
+        let log = ran.log("names");
+        for expected in [
+            "main.js: INPUT_FOO.BAR=two",
+            "main.js: INPUT_2ND_TRY=again",
+            "post.js: INPUT_FOO.BAR=two",
+            "post.js: STATE_cache.hit=yes",
+        ] {
+            assert!(log.contains(expected), "{runner}: {expected} in {log}");
+        }
+        assert_eq!(ran.jobs["names"].status, "success", "{runner}: {log}");
+        let log = ran.log("long");
+        assert!(
+            log.contains("the variable `NOTES` is 200000 bytes long"),
+            "{runner}: {log}"
+        );
+        assert_eq!(ran.jobs["long"].status, "failed", "{runner}: {log}");
     }
 }

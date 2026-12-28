@@ -23,7 +23,7 @@ mod executor;
 mod job_mark;
 mod workspace;
 
-pub use commands::{cmd_register, cmd_run, RegisterCommand, RunCommand};
+pub use commands::{cmd_register, cmd_run, JobRules, RegisterCommand, RunCommand};
 
 /// The poll-and-execute loop with its stop signal as an argument.
 ///
@@ -43,6 +43,7 @@ pub use commands::{run_jobs_until_shutdown, run_jobs_until_shutdown_checking_eve
 /// live Docker daemon with a proxy image built from this crate's binary.
 pub use executor::run_job_docker;
 
-/// The job container ceiling [`run_jobs_until_shutdown`] takes, re-exported so
-/// a caller of the loop does not need `rg-process` for its one argument.
+/// The job container ceiling of [`JobRules`], which [`run_jobs_until_shutdown`]
+/// takes too, re-exported so a caller of the loop does not need `rg-process` for
+/// its one argument.
 pub use rg_process::docker_job::JobLimits;

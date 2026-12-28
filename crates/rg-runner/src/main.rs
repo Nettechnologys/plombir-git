@@ -79,6 +79,7 @@ async fn main() -> Result<()> {
             job_memory,
             job_cpus,
             job_pids,
+            containers_only,
             config,
         } => {
             rg_runner::cmd_run(rg_runner::RunCommand {
@@ -94,6 +95,7 @@ async fn main() -> Result<()> {
                 job_memory,
                 job_cpus,
                 job_pids,
+                containers_only,
                 config,
             })
             .await?;

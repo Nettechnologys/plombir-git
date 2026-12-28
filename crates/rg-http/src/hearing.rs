@@ -10,13 +10,17 @@
 //!
 //! The count goes by a clock nobody sets. The times in the database only tell one
 //! word from the next, also one that another server wrote down.
+//!
+//! What a job that was stopped holds up is for the database to say, so that is
+//! where the time it could be heard is counted
+//! ([`pipeline_concurrency_ops::keep_holds`]).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use chrono::{DateTime, NaiveDateTime, Utc};
-use rg_db::ops::{pipeline_ops, runner_ops};
+use rg_db::ops::{pipeline_concurrency_ops, pipeline_ops, runner_ops};
 use rg_db::DatabaseConnection;
 
 /// How often the watchdog listens.
@@ -68,6 +72,7 @@ impl Hearing {
     ) {
         let words = async {
             runner_ops::take_a_write(write).await?;
+            pipeline_concurrency_ops::keep_holds(write).await?;
             let runners = runner_ops::last_words(db).await?;
             anyhow::Ok((runners, pipeline_ops::last_words_of_jobs(db).await?))
         };

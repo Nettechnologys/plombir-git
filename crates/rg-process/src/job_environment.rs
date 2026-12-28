@@ -181,19 +181,21 @@ pub fn reaches_container(name: &str) -> bool {
     valid_environment_name(name) && !is_host_sensitive_variable(name)
 }
 
+/// Can a variable of a process be called this, or by a name that ends with it?
+/// Shells write fewer names; GitHub gives a JavaScript action its inputs and its
+/// state under all of these.
+pub fn names_a_variable(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0', '\n', '\r'])
+}
+
 /// Can a step's process in a container get a variable of this name? One a job
 /// variable may have, or one the runner makes of an action's own names, which may
-/// hold a `-`: `INPUT_NODE-VERSION`, `STATE_cache-hit`.
+/// be any: `INPUT_NODE-VERSION`, `STATE_cache.hit`.
 pub fn reaches_step(name: &str) -> bool {
     let of_an_action = ["INPUT_", "STATE_"]
         .iter()
         .filter_map(|prefix| name.strip_prefix(prefix))
-        .any(|rest| {
-            !rest.is_empty()
-                && rest
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
-        });
+        .any(names_a_variable);
     reaches_container(name) || of_an_action
 }
 
@@ -358,13 +360,23 @@ mod tests {
 
     #[test]
     fn a_step_gets_the_names_of_an_action_too() {
-        for name in ["CI", "INPUT_NODE-VERSION", "STATE_cache-hit", "INPUT_2ND"] {
+        for name in [
+            "CI",
+            "INPUT_NODE-VERSION",
+            "STATE_cache-hit",
+            "INPUT_2ND",
+            "INPUT_FOO.BAR",
+            "INPUT_ДАТА",
+            "STATE_made by",
+        ] {
             assert!(reaches_step(name), "{name}");
         }
         for name in [
             "node-version",
             "INPUT_A=B",
-            "INPUT_A B",
+            "INPUT_A\nB",
+            "INPUT_A\0B",
+            "foo.bar",
             "DOCKER_HOST",
             "LD_PRELOAD",
             "PATH",

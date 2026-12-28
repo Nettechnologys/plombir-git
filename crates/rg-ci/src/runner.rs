@@ -1656,6 +1656,10 @@ impl PipelineRunner {
         &self,
         job: &rg_db::entities::pipeline_job::Model,
     ) -> Result<Option<bool>> {
+        // Whatever the job ends with replaces what is not closed by then.
+        pipeline_ops::keep_log_of_a_lost_attempt(&self.db_write, job.id)
+            .await
+            .with_context(|| format!("failed to keep the earlier log of CI job {}", job.id))?;
         let execution_started = std::time::Instant::now();
         let job_result = self
             .run_job(
@@ -2514,7 +2518,10 @@ impl PipelineRunner {
             rg_process::output_ci_job_in_process_tree_live(&mut cmd, live, uncut),
         )
         .await
-        .context("failed to spawn job process")?;
+        .map_err(|error| {
+            let why = rg_process::spawn_error::describe(&error, cmd.as_std());
+            anyhow::Error::new(error).context(format!("failed to spawn job process: {why}"))
+        })?;
 
         Ok((output.status.code().unwrap_or(-1), output.log()))
     }
@@ -5081,6 +5088,47 @@ mod tests {
         }
     }
 
+    /// card_19199d89beca: the first job of a branch finds the tools the default
+    /// branch has, and what it does to them stays with the branch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_branch_begins_with_the_tools_of_the_default_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let runner = cache_runner(temp.path()).await;
+        let install = |version: &str| {
+            format!(
+                "cd \"$RUNNER_TOOL_CACHE\"; mkdir -p node/{version}/x64; \
+                 echo \"$PWD/node/{version}\" > node/{version}/x64/home; \
+                 touch node/{version}/x64.complete"
+            )
+        };
+        let look = "cd \"$RUNNER_TOOL_CACHE\"; echo \"found=[$(ls node | xargs)]\"; \
+                    [ \"$(cat node/20/x64/home)\" = \"$PWD/node/20\" ] && echo at-home";
+        for (ref_name, script, found) in [
+            ("refs/heads/main", install("20"), ""),
+            (
+                "refs/heads/feature",
+                look.to_string(),
+                "found=[20]\nat-home",
+            ),
+            (
+                "refs/heads/feature",
+                format!("{}; echo spoilt > node/20/x64/home", install("22")),
+                "",
+            ),
+            ("refs/heads/main", look.to_string(), "found=[20]\nat-home"),
+            (
+                "refs/tags/v1",
+                "ls \"$RUNNER_TOOL_CACHE\" | wc -l".into(),
+                "0",
+            ),
+        ] {
+            let (code, log) = run_scripts(&runner, ref_name, &[script]).await;
+            assert_eq!(code, 0, "{ref_name}: {log}");
+            assert!(log.contains(found), "{ref_name}, {found}: {log}");
+        }
+    }
+
     /// The jobs of an earlier version wrote to all of `_ci_tool_cache/<id>`. What
     /// they left there is nothing the runner goes by.
     #[cfg(unix)]
@@ -5664,6 +5712,45 @@ esac
             .unwrap_or_default()
     }
 
+    /// card_82a14157d5d7: a server of v0.4.6 put an interrupted job back in the
+    /// queue and left its log as it was, and the end of the next attempt took the
+    /// place of it. So did a refusal to run the job at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_log_of_an_attempt_an_older_server_lost_stays() {
+        use rg_db::sea_orm::ConnectionTrait as _;
+
+        for refused in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let script = "echo second attempt";
+            let (mut runner, db, job) =
+                runner_with_one_job(temp.path(), "lost-attempt", script, None, 60).await;
+            runner.set_allow_host_runner(!refused);
+            let now = chrono::Utc::now().naive_utc();
+            assert!(pipeline_ops::start_job_if_active(&db, job.id, Some(now))
+                .await
+                .unwrap());
+            pipeline_ops::append_job_log(&db, job.id, "first attempt\n")
+                .await
+                .unwrap();
+            db.execute_unprepared(&format!(
+                "UPDATE pipeline_jobs SET status = 'pending' WHERE id = {}",
+                job.id
+            ))
+            .await
+            .unwrap();
+
+            runner.run().await.unwrap();
+
+            let log = whole_log(&db, job.id).await;
+            let end = log
+                .strip_prefix("first attempt\n\n[plombir-git] Attempt 1 was interrupted")
+                .unwrap_or_else(|| panic!("refused {refused}: {log:?}"));
+            assert_eq!(end.contains("second attempt"), !refused, "{log:?}");
+            assert_eq!(log.matches("was interrupted").count(), 1, "{log:?}");
+        }
+    }
+
     /// card_c81ec7f0461d: a job was put back in the queue before its containers
     /// were known to be gone, and a registered runner could take it beside them.
     /// It stays where it is, below what it had printed its log says once what it
@@ -5858,6 +5945,19 @@ esac
         .expect("the runner did not end");
         let left = read().await;
         assert_eq!((left.status.as_str(), left.log), ("pending", None));
+
+        // card_3f98140a84c1: a container is no job, and a runner has to stop it
+        // though the pipeline has ended and nothing of it runs.
+        pipeline_ops::cancel_pipeline_chain(&db, runner.pipeline_id)
+            .await
+            .unwrap();
+        resume().await;
+        assert!(!at_work(), "nothing was left of an embedded runner");
+        let record = runner.containers_record_path();
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "{}").unwrap();
+        resume().await;
+        assert!(at_work(), "nobody stops the containers it left");
     }
 
     /// The container may run under a daemon this server does not talk to — the
@@ -8896,7 +8996,15 @@ esac
             .unwrap();
         assert_eq!(completed.status, "success", "{:?}", completed.log);
         let log = completed.log.unwrap_or_default();
-        assert!(log.contains("secret=***"));
+        let at_the_ends = || {
+            let begin: String = log.chars().take(400).collect();
+            let end: String = log
+                .chars()
+                .skip(log.chars().count().saturating_sub(1200))
+                .collect();
+            format!("{} bytes: {begin:?} … {end:?}", log.len())
+        };
+        assert!(log.contains("secret=***"), "{}", at_the_ends());
         // Nor a part of it where the middle of the log was left out.
         assert!(log.contains(" omitted here"));
         assert!(!log.contains("super") && !log.contains("value"));
