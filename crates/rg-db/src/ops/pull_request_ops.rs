@@ -1650,7 +1650,7 @@ pub async fn delete_with_dependents(
     pr_id: i64,
 ) -> Result<PrDeletion> {
     use crate::entities::{
-        merge_queue_entry, pr_event, pr_review, pr_reviewer_request, review_comment,
+        attachment, merge_queue_entry, pr_event, pr_review, pr_reviewer_request, review_comment,
     };
 
     crate::contention::retry_transaction("delete pull request", || async move {
@@ -1684,18 +1684,21 @@ pub async fn delete_with_dependents(
         )
         .await?;
         // Held, so that nobody attaches anything to them any more.
-        review_comment::Entity::find()
+        let comments: Vec<i64> = review_comment::Entity::find()
             .select_only()
             .column(review_comment::Column::Id)
             .filter(review_comment::Column::PrId.eq(pr_id))
             .lock_exclusive()
-            .into_tuple::<i64>()
+            .into_tuple()
             .all(&txn)
             .await
             .context("db: lock PR review comments")?;
         let blob_keys = crate::ops::attachment_ops::delete_all(
             &txn,
-            crate::ops::attachment_ops::in_pull_request(pr_id),
+            &[
+                (attachment::Column::PullRequestId, &[pr_id]),
+                (attachment::Column::ReviewCommentId, &comments),
+            ],
         )
         .await?;
         review_comment::Entity::delete_many()

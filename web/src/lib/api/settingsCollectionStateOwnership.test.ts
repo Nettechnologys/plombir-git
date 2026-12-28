@@ -91,6 +91,20 @@ describe('repository settings collection state ownership', () => {
 		expect(ciSecrets.put).toHaveBeenCalledWith('alice', 'demo', 'DEPLOY_KEY', key, null);
 	});
 
+	it('links to where an environment was last deployed to', async () => {
+		ciEnvironments.list.mockResolvedValue([
+			{ ...environment(1, 'site'), url: 'https://example.org/' },
+			{ ...environment(2, 'odd'), url: 'javascript:alert(1)' },
+			{ ...environment(3, 'new'), url: null },
+		]);
+		rendered = await renderComponent(EnvironmentsPage);
+		await vi.waitFor(() => expect(rendered?.container.querySelectorAll('article')).toHaveLength(3));
+		const links = [...rendered.container.querySelectorAll('article')].map((item) => item.querySelector('a'));
+		expect(links.map((link) => link?.outerHTML.includes('javascript') ?? null)).toEqual([false, null, null]);
+		expect(links[0]?.href).toBe('https://example.org/');
+		expect(links[0]?.rel).toBe('noopener noreferrer');
+	});
+
 	it('keeps a refreshed CI-secret list and rejects a duplicate mutation when the initial list is late', async () => {
 		const initial = deferred<ReturnType<typeof secret>[]>();
 		const mutation = deferred<ReturnType<typeof secret>>();

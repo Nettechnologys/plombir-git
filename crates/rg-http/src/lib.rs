@@ -1833,8 +1833,13 @@ pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
         } else {
             rg_db::ops::pipeline_ops::reset_stuck_job(&state.db, job).await
         };
-        if let Err(e) = reset {
-            tracing::error!(job_id, error = %format!("{e:#}"), "Failed to reset stuck job");
+        match reset {
+            Ok(handed_back) => {
+                crate::api::runners::after_hand_back(state, handed_back).await;
+            }
+            Err(e) => {
+                tracing::error!(job_id, error = %format!("{e:#}"), "Failed to reset stuck job");
+            }
         }
     }
     if !stuck.is_empty() {
@@ -1921,7 +1926,10 @@ pub async fn retire_silent_runners(state: &AppState, heard: &hearing::Hearing) {
         )
         .await
         {
-            Ok(Some(_)) => retired += 1,
+            Ok(Some(settled)) => {
+                retired += 1;
+                crate::api::runners::settle_ended_jobs(state, settled.ended).await;
+            }
             Ok(None) => tracing::info!(
                 runner_id = runner.id,
                 "Runner watchdog: the runner was heard of again and stays"
@@ -2678,7 +2686,8 @@ mod ci_jobs_running_gauge_tests {
             .expect("the fixture job is there");
         assert!(rg_db::ops::pipeline_ops::reset_stuck_job(&db, &stuck)
             .await
-            .expect("reset the fixture job the way the watchdog does"));
+            .expect("reset the fixture job the way the watchdog does")
+            .is_queued());
         super::refresh_entity_gauges(&db).await;
         assert_eq!(
             gauge(),

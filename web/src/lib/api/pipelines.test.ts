@@ -284,4 +284,45 @@ describe('a pipeline waiting for its concurrency group', () => {
 		);
 		expect(lines).toEqual([expect.stringContaining('#7'), null, null]);
 	});
+
+	// card_1896cfed00da: the author of a workflow writes `environment.url`.
+	it('links to where a job deployed to, and to nothing but the web', async () => {
+		const pipeline = listedPipeline(8, { status: 'success' });
+		const job = (id: number, environment_url: string | null) => ({
+			id, stage_id: 1, name: `job-${id}`, status: 'success', environment_name: 'site', environment_url,
+			waits_for: null, exit_code: null, gate: null, steps: [],
+		});
+		const jobs = [job(1, 'https://example.org/a?b=c'), job(2, 'javascript:alert(1)'), job(3, null)];
+		routePipelines.list.mockResolvedValue({ data: [pipeline], pagination: { total_pages: 1 } });
+		routePipelines.get.mockResolvedValue({
+			pipeline,
+			stages: [{ stage: { id: 1, name: 'stage-0', status: 'success' }, jobs }],
+		});
+		rendered = await renderComponent(PipelinesPage);
+		await click(element(rendered.container, '.pipeline-item'));
+		await vi.waitFor(() =>
+			expect(rendered?.container.querySelectorAll('.job-card')).toHaveLength(3),
+		);
+		const links = [...rendered.container.querySelectorAll('.job-card')].map((card) =>
+			card.querySelector('a'),
+		);
+		expect(links.map((link) => link?.getAttribute('href') ?? null)).toEqual([
+			'https://example.org/a?b=c',
+			null,
+			null,
+		]);
+		const link = links[0]!;
+		expect(link.textContent).toBe('example.org');
+		expect(link.target).toBe('_blank');
+		expect(link.rel).toBe('noopener noreferrer');
+
+		// Enter on the link follows it; on the card it opens the log of the job.
+		const pressed = () => new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+		const onLink = pressed();
+		link.dispatchEvent(onLink);
+		expect(onLink.defaultPrevented).toBe(false);
+		const onCard = pressed();
+		element(rendered.container, '.job-card').dispatchEvent(onCard);
+		expect(onCard.defaultPrevented).toBe(true);
+	});
 });

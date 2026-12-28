@@ -1337,6 +1337,221 @@ async fn a_mount_that_waited_for_its_repository_is_made() {
     assert_eq!(fixture.mount_while(async {}).await, 201);
 }
 
+impl Fixture {
+    /// What the registry has for the repository `repo_id`: its tags with what they
+    /// point to, its layers, and how many uploads are open.
+    async fn registry_of(&self, repo_id: i64) -> (Vec<(String, String)>, Vec<String>, usize) {
+        use rg_db::entities::{oci_blob, oci_manifest, oci_tag, oci_upload};
+
+        let db = &self.app.db;
+        let Some(registry) = rg_db::ops::oci_ops::find_repo_by_id(db, repo_id)
+            .await
+            .unwrap()
+        else {
+            return Default::default();
+        };
+        let tags = oci_tag::Entity::find()
+            .filter(oci_tag::Column::OciRepositoryId.eq(registry.id))
+            .find_also_related(oci_manifest::Entity)
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(tag, manifest)| (tag.tag, manifest.expect("what the tag points to").digest))
+            .collect();
+        let layers = oci_blob::Entity::find()
+            .filter(oci_blob::Column::OciRepositoryId.eq(registry.id))
+            .all(db)
+            .await
+            .unwrap();
+        let uploads = oci_upload::Entity::find()
+            .filter(oci_upload::Column::OciRepositoryId.eq(registry.id))
+            .all(db)
+            .await
+            .unwrap();
+        let layers = layers.into_iter().map(|layer| layer.digest).collect();
+        (tags, layers, uploads.len())
+    }
+}
+
+/// card_2ecf3c150b69: an image is pushed to the repository the request was let in
+/// to. Its manifest arrives after that, and until it has, the name can go to
+/// another one.
+#[tokio::test]
+async fn a_manifest_goes_to_the_repository_the_request_was_let_in_to() {
+    let fixture = Fixture::new().await;
+    let mut ids = Vec::new();
+    for repo in ["app", "other"] {
+        ids.push(create_repo(&fixture.app.base, &fixture.token, repo).await);
+        fixture.push_blob(repo, PAYLOAD).await;
+    }
+    let theirs = fixture.push_blob("other", b"another layer").await;
+    assert_eq!(fixture.push_image("other", &theirs, 13).await, 201);
+    let untouched = fixture.registry_of(ids[1]).await;
+
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": MANIFEST,
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "size": PAYLOAD.len(),
+            "digest": layer_digest(),
+        },
+        "layers": [],
+    })
+    .to_string();
+    let (sender, body) = SlowBody::new();
+    let push = fixture
+        .image("app", &layer_digest(), PAYLOAD.len())
+        .body(body);
+    let push = tokio::spawn(async move { push.send().await.unwrap() });
+    let (first, rest) = manifest.as_bytes().split_at(manifest.len() / 2);
+    sender.send(first);
+    // Past the question who may, and waiting for the rest.
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    assert!(fixture.moves_away_for_another().await);
+    sender.send(rest);
+    drop(sender);
+    let answer = push.await.unwrap();
+    let status = answer.status();
+    let said = answer.text().await.unwrap();
+
+    // The one that has the name `app` now was not asked about.
+    assert_eq!(
+        fixture.registry_of(ids[1]).await,
+        untouched,
+        "another repository's image was changed: {status} {said}"
+    );
+    assert_eq!(status, 201, "{said}");
+    let (tags, _, _) = fixture.registry_of(ids[0]).await;
+    let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&manifest)));
+    assert_eq!(tags, [("latest".to_string(), digest)]);
+    let journal = rg_db::entities::audit_log::Entity::find()
+        .filter(rg_db::entities::audit_log::Column::Action.eq("oci.manifest.push"))
+        .all(&fixture.app.db)
+        .await
+        .unwrap();
+    let named: Vec<_> = journal
+        .iter()
+        .filter_map(|row| row.resource_name.as_deref())
+        .collect();
+    assert_eq!(named, ["mover/other:latest", "mover/moved:latest"]);
+}
+
+/// The same for the mount of a layer of a third repository, which is looked for
+/// there first. Without it the client is given an upload to send the layer in.
+#[tokio::test]
+async fn a_mount_goes_to_the_repository_the_request_was_let_in_to() {
+    for in_source in [true, false] {
+        let fixture = Fixture::new().await;
+        let mut ids = Vec::new();
+        for repo in ["app", "other", "source"] {
+            ids.push(create_repo(&fixture.app.base, &fixture.token, repo).await);
+        }
+        let layer = match in_source {
+            true => fixture.push_blob("source", PAYLOAD).await,
+            false => layer_digest(),
+        };
+        let pause = fixture
+            .app
+            .blob_faults
+            .pause(StoreStep::Exists, &format!("oci/{OWNER}/source/"));
+        let mount = fixture
+            .client
+            .post(format!(
+                "{}/v2/{OWNER}/app/blobs/uploads/?mount={layer}&from={OWNER}/source",
+                fixture.app.base
+            ))
+            .bearer_auth(&fixture.token);
+        let mount = tokio::spawn(async move { mount.send().await.unwrap() });
+        pause.reached().await;
+        assert!(fixture.moves_away_for_another().await);
+        pause.go_on();
+        let answer = mount.await.unwrap();
+        let status = answer.status();
+        let said = answer.text().await.unwrap();
+
+        assert_eq!(
+            fixture.registry_of(ids[1]).await,
+            Default::default(),
+            "another repository was given the layer or the upload: {status} {said}"
+        );
+        let (_, layers, uploads) = fixture.registry_of(ids[0]).await;
+        if in_source {
+            assert_eq!(status, 201, "{said}");
+            assert_eq!((layers, uploads), (vec![layer], 0));
+        } else {
+            assert_eq!(status, 202, "{said}");
+            assert_eq!((layers, uploads), (Vec::new(), 1));
+        }
+    }
+}
+
+/// And for its source: a layer is mounted from the repository the request may
+/// read, and not from the one that has its name since.
+#[tokio::test]
+async fn a_mount_comes_from_the_repository_the_request_may_read() {
+    let fixture = Fixture::new().await;
+    for repo in ["app", "other", "target"] {
+        create_repo(&fixture.app.base, &fixture.token, repo).await;
+    }
+    let layer = fixture.push_blob("other", PAYLOAD).await;
+    let target = fixture.repo_id("target").await;
+    let pause = fixture
+        .app
+        .blob_faults
+        .pause(StoreStep::Exists, &format!("oci/{OWNER}/app/"));
+    let mount = fixture
+        .client
+        .post(format!(
+            "{}/v2/{OWNER}/target/blobs/uploads/?mount={layer}&from={OWNER}/app",
+            fixture.app.base
+        ))
+        .bearer_auth(&fixture.token);
+    let mount = tokio::spawn(async move { mount.send().await.unwrap() });
+    pause.reached().await;
+    assert!(fixture.moves_away_for_another().await);
+    pause.go_on();
+    let answer = mount.await.unwrap();
+    let status = answer.status();
+    let said = answer.text().await.unwrap();
+    // `app` has the layer now, and had none when it was asked about.
+    let (_, layers, uploads) = fixture.registry_of(target).await;
+    assert_eq!((layers, uploads), (Vec::new(), 1), "{status} {said}");
+    assert_eq!(status, 202, "{said}");
+}
+
+/// An LFS object is downloaded from the repository the request was let in to: the
+/// one that has its name when the store is asked is not a substitute.
+#[tokio::test]
+async fn an_lfs_object_comes_from_the_repository_the_request_was_let_in_to() {
+    let fixture = Fixture::new().await;
+    for repo in ["app", "other"] {
+        create_repo(&fixture.app.base, &fixture.token, repo).await;
+    }
+    let address = fixture.lfs_address("other", "upload", PAYLOAD).await;
+    let stored = fixture.client.put(address).body(PAYLOAD.to_vec()).send();
+    assert_eq!(stored.await.unwrap().status(), 200);
+    let object = format!(
+        "app/lfs/objects/{}",
+        hex::encode(sha2::Sha256::digest(PAYLOAD))
+    );
+
+    let pause = fixture
+        .app
+        .blob_faults
+        .pause(StoreStep::Exists, &format!("lfs/{OWNER}/app/"));
+    let download = fixture.api(reqwest::Method::GET, &object);
+    let download = tokio::spawn(async move { download.send().await.unwrap() });
+    pause.reached().await;
+    assert!(fixture.moves_away_for_another().await);
+    pause.go_on();
+    assert_eq!(download.await.unwrap().status(), 404);
+    // Asked again, the name means the other one, which has it.
+    let again = fixture.api(reqwest::Method::GET, &object).send().await;
+    assert_eq!(again.unwrap().status(), 200);
+}
+
 /// Which change of a published package a client asks for in a body.
 #[derive(Clone, Copy, Debug)]
 enum Change {
@@ -1445,7 +1660,8 @@ async fn package_state(fixture: &Fixture, repo: &str, registry: &str) -> Vec<Str
     use rg_core::package_registry::service;
 
     let db = &fixture.app.db;
-    let package = service::get_package(db, OWNER, repo, registry, "sample")
+    let repo_id = fixture.repo_id(repo).await;
+    let package = service::get_package(db, repo_id, registry, "sample")
         .await
         .unwrap();
     let mut state: Vec<String> = package
@@ -1459,7 +1675,7 @@ async fn package_state(fixture: &Fixture, repo: &str, registry: &str) -> Vec<Str
         })
         .collect();
     if registry == "npm" {
-        let tags = service::list_npm_dist_tags(db, OWNER, repo, "sample")
+        let tags = service::list_npm_dist_tags(db, repo_id, "sample")
             .await
             .unwrap();
         state.push(format!("{tags:?}"));

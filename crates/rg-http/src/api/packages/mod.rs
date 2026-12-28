@@ -1436,12 +1436,10 @@ pub async fn list_registries(
 )]
 pub async fn list_packages(
     State(state): State<AppState>,
-    Path((owner, name, pkg_type)): Path<(String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    Path((_, _, pkg_type)): Path<(String, String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    match rg_core::package_registry::service::list_packages(&state.db, &owner, &name, &pkg_type)
-        .await
-    {
+    match rg_core::package_registry::service::list_packages(&state.db, repo.id, &pkg_type).await {
         Ok(packages) => Json(PackageListResponse { packages }).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
@@ -1541,13 +1539,11 @@ pub async fn list_oci_images(
 )]
 pub async fn get_package(
     State(state): State<AppState>,
-    Path((owner, name, pkg_type, pkg_name)): Path<(String, String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    Path((_, _, pkg_type, pkg_name)): Path<(String, String, String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    match rg_core::package_registry::service::get_package(
-        &state.db, &owner, &name, &pkg_type, &pkg_name,
-    )
-    .await
+    match rg_core::package_registry::service::get_package(&state.db, repo.id, &pkg_type, &pkg_name)
+        .await
     {
         Ok(detail) => Json(detail).into_response(),
         Err(e) => package_error_response(e),
@@ -1573,13 +1569,11 @@ pub async fn get_package(
 )]
 pub async fn list_versions(
     State(state): State<AppState>,
-    Path((owner, name, pkg_type, pkg_name)): Path<(String, String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    Path((_, _, pkg_type, pkg_name)): Path<(String, String, String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    match rg_core::package_registry::service::get_package(
-        &state.db, &owner, &name, &pkg_type, &pkg_name,
-    )
-    .await
+    match rg_core::package_registry::service::get_package(&state.db, repo.id, &pkg_type, &pkg_name)
+        .await
     {
         Ok(package) => Json(VersionListResponse {
             versions: package.versions,
@@ -1614,20 +1608,13 @@ pub async fn list_versions(
 )]
 pub async fn get_version(
     State(state): State<AppState>,
-    Path((owner, name, pkg_type, pkg_name, version)): Path<(
-        String,
-        String,
-        String,
-        String,
-        String,
-    )>,
+    Path((_, _, pkg_type, pkg_name, version)): Path<(String, String, String, String, String)>,
     Query(query): Query<VersionQuery>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     match rg_core::package_registry::service::get_version(
         &state.db,
-        &owner,
-        &name,
+        repo.id,
         &pkg_type,
         &pkg_name,
         query.address(&version),
@@ -1942,7 +1929,7 @@ async fn record_withdrawal(
 )]
 pub async fn download_file(
     State(state): State<AppState>,
-    Path((owner, name, pkg_type, pkg_name, version, filename)): Path<(
+    Path((_, _, pkg_type, pkg_name, version, filename)): Path<(
         String,
         String,
         String,
@@ -1951,14 +1938,13 @@ pub async fn download_file(
         String,
     )>,
     Query(query): Query<VersionQuery>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
     asked: Asked,
 ) -> axum::response::Response {
     serve_package_file(
         &state,
         &asked,
-        &owner,
-        &name,
+        repo.id,
         &pkg_type,
         &pkg_name,
         query.address(&version),
@@ -1976,8 +1962,7 @@ pub async fn download_file(
 async fn serve_package_file(
     state: &AppState,
     asked: &Asked,
-    owner: &str,
-    name: &str,
+    repo_id: i64,
     pkg_type: &str,
     pkg_name: &str,
     version: rg_core::package_registry::VersionAddress<'_>,
@@ -1987,7 +1972,7 @@ async fn serve_package_file(
         rg_core::package_registry::PackageStorage::from_backend(state.blob_storage.clone());
 
     match rg_core::package_registry::service::find_file(
-        &state.db, &storage, owner, name, pkg_type, pkg_name, version, filename,
+        &state.db, &storage, repo_id, pkg_type, pkg_name, version, filename,
     )
     .await
     {
@@ -1999,7 +1984,8 @@ async fn serve_package_file(
                 ..
             } = file;
             let idle_secs = state.http_idle_timeout_secs;
-            let what = format!("package file {owner}/{name} {pkg_name} {version} {filename}");
+            let what =
+                format!("package file {pkg_name} {version} {filename} of repository {repo_id}");
             let sent = match source {
                 rg_core::package_registry::storage::PackageFileSource::LocalFile {
                     path, ..
@@ -2104,8 +2090,8 @@ fn matches_index_prefix(prefix: &[String], name: &str) -> bool {
 )]
 pub async fn npm_attestations(
     State(state): State<AppState>,
-    Path((owner, repo, package_spec)): Path<(String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    Path((_, _, package_spec)): Path<(String, String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let Some((package_name, version)) = package_spec.rsplit_once('@') else {
         return err(
@@ -2126,8 +2112,7 @@ pub async fn npm_attestations(
     let downloaded = match rg_core::package_registry::service::download_file(
         &state.db,
         &storage,
-        &owner,
-        &repo,
+        repo.id,
         "npm",
         package_name,
         version.into(),
@@ -2218,13 +2203,11 @@ pub async fn npm_attestations(
 )]
 pub async fn npm_dist_tags(
     State(state): State<AppState>,
-    Path((owner, repo, pkg_name)): Path<(String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    Path((_, _, pkg_name)): Path<(String, String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    match rg_core::package_registry::service::list_npm_dist_tags(
-        &state.db, &owner, &repo, &pkg_name,
-    )
-    .await
+    match rg_core::package_registry::service::list_npm_dist_tags(&state.db, repo.id, &pkg_name)
+        .await
     {
         Ok(tags) => (StatusCode::OK, Json(tags)).into_response(),
         Err(error) => package_error_response(error),
@@ -2398,8 +2381,7 @@ async fn record_npm_dist_tag_event(
 /// A Maven digest of one stored file, without collecting a local artifact.
 async fn hash_package_file(
     state: &AppState,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     pkg_name: &str,
     version: &str,
     filename: &str,
@@ -2410,8 +2392,7 @@ async fn hash_package_file(
     match rg_core::package_registry::service::download_file(
         &state.db,
         &storage,
-        owner,
-        repo,
+        repo_id,
         "maven",
         pkg_name,
         version.into(),

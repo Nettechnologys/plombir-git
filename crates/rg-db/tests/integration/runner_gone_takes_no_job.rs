@@ -171,8 +171,19 @@ impl Asking {
         .id
     }
 
+    async fn read(&self, job_id: i64) -> pipeline_job::Model {
+        pipeline_ops::get_job(&self.db, job_id)
+            .await
+            .expect("read the job")
+            .expect("the job is there")
+    }
+
     async fn claim(&self, job_id: i64) -> bool {
-        pipeline_ops::assign_job_with_mask_snapshot(&self.db, job_id, self.runner_id, "mask", None)
+        self.claim_as_read(&self.read(job_id).await).await
+    }
+
+    async fn claim_as_read(&self, job: &pipeline_job::Model) -> bool {
+        pipeline_ops::assign_job_with_mask_snapshot(&self.db, job, self.runner_id, "mask", None)
             .await
             .expect("claim the job")
     }
@@ -207,6 +218,38 @@ impl Asking {
             "{what}"
         );
     }
+}
+
+/// card_c4641a4caf48: the runner is told the attempt after the one its job was read
+/// at. Another runner may have had the job since and given it back.
+#[tokio::test]
+async fn a_claim_is_of_the_attempt_the_job_was_read_at() {
+    let (db, _temp) = setup().await;
+    let asking = Asking::new(&db).await;
+    let job_id = asking.pending_job().await;
+    let read_before = asking.read(job_id).await;
+    assert!(asking.claim(job_id).await);
+    let handed_out = asking.read(job_id).await;
+    assert_eq!(handed_out.attempt, read_before.attempt + 1);
+    assert!(pipeline_ops::hand_back_unstarted_job(&db, &handed_out)
+        .await
+        .expect("give the job back")
+        .is_queued());
+    asking.assert_waiting(job_id, "given back").await;
+
+    assert!(
+        !asking.claim_as_read(&read_before).await,
+        "the runner would be told of attempt 1, and is given the second"
+    );
+    let waiting = asking.read(job_id).await;
+    assert_eq!(
+        (waiting.status.as_str(), waiting.runner_id, waiting.attempt),
+        ("pending", None, handed_out.attempt)
+    );
+    assert!(waiting.mask_secrets_encrypted.is_none());
+
+    assert!(asking.claim_as_read(&waiting).await);
+    assert_eq!(asking.read(job_id).await.attempt, waiting.attempt + 1);
 }
 
 #[tokio::test]
@@ -247,11 +290,11 @@ async fn a_job_taken_just_before_the_runner_goes_is_given_back() {
             })
         };
         let claiming = {
-            let db = db.clone();
+            let (db, job) = (db.clone(), asking.read(job_id).await);
             tokio::spawn(async move {
                 pipeline_ops::assign_job_with_mask_snapshot(
                     &db,
-                    job_id,
+                    &job,
                     runner_id,
                     "mask",
                     Some(&*paused),

@@ -13,8 +13,6 @@ use super::*;
 /// `crate::routes`) and the split back into coordinates happens here, from the
 /// end, where the shape is fixed.
 pub(crate) struct MavenRequest {
-    pub(crate) owner: String,
-    pub(crate) repo: String,
     /// Everything below `.../packages/maven/`, in order.
     pub(crate) segments: Vec<String>,
 }
@@ -23,13 +21,9 @@ impl MavenRequest {
     /// Read the captures by name — see [`layout_segments`], which Cargo's index
     /// routes share.
     pub(crate) fn from_params(params: &axum::extract::RawPathParams) -> Self {
-        let (owner, repo, segments) = layout_segments(params);
+        let (_, _, segments) = layout_segments(params);
 
-        Self {
-            owner,
-            repo,
-            segments,
-        }
+        Self { segments }
     }
 
     /// `<group…>/<artifact>` → the `groupId:artifactId` the registry stores.
@@ -53,10 +47,10 @@ impl MavenRequest {
 pub async fn maven_metadata(
     State(state): State<AppState>,
     params: axum::extract::RawPathParams,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let request = MavenRequest::from_params(&params);
-    match metadata_document(&state, &request.owner, &request.repo, &request.segments).await {
+    match metadata_document(&state, repo.id, &request.segments).await {
         Ok(xml) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
@@ -75,31 +69,23 @@ pub async fn maven_metadata_checksum(
     State(state): State<AppState>,
     params: axum::extract::RawPathParams,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let request = MavenRequest::from_params(&params);
     let Some((_, algorithm)) = rg_core::package_registry::MavenChecksum::split_sidecar(uri.path())
     else {
         return err(StatusCode::NOT_FOUND, "Maven path names no checksum");
     };
-    metadata_checksum(
-        &state,
-        &request.owner,
-        &request.repo,
-        &request.segments,
-        algorithm,
-    )
-    .await
+    metadata_checksum(&state, repo.id, &request.segments, algorithm).await
 }
 
 async fn metadata_checksum(
     state: &AppState,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     directory: &[String],
     algorithm: rg_core::package_registry::MavenChecksum,
 ) -> axum::response::Response {
-    match metadata_document(state, owner, repo, directory).await {
+    match metadata_document(state, repo_id, directory).await {
         Ok(xml) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -116,15 +102,13 @@ async fn metadata_checksum(
 /// tells them apart: a snapshot is the only version a client asks it for.
 async fn metadata_document(
     state: &AppState,
-    owner: &str,
-    name: &str,
+    repo_id: i64,
     directory: &[String],
 ) -> Result<String, axum::response::Response> {
     if let Some((version, head)) = directory.split_last() {
         if version.ends_with("-SNAPSHOT") {
             if let Some((group_id, artifact_id)) = MavenRequest::coordinates(head) {
-                return snapshot_document(state, owner, name, &group_id, &artifact_id, version)
-                    .await;
+                return snapshot_document(state, repo_id, &group_id, &artifact_id, version).await;
             }
         }
     }
@@ -139,7 +123,7 @@ async fn metadata_document(
     let pkg_name = format!("{}:{}", group_id, artifact_id);
 
     let versions = match rg_core::package_registry::service::list_versions(
-        &state.db, owner, name, "maven", &pkg_name,
+        &state.db, repo_id, "maven", &pkg_name,
     )
     .await
     {
@@ -193,16 +177,14 @@ async fn metadata_document(
 
 async fn snapshot_document(
     state: &AppState,
-    owner: &str,
-    name: &str,
+    repo_id: i64,
     group_id: &str,
     artifact_id: &str,
     version: &str,
 ) -> Result<String, axum::response::Response> {
     let snapshot = rg_core::package_registry::service::get_version(
         &state.db,
-        owner,
-        name,
+        repo_id,
         "maven",
         &format!("{group_id}:{artifact_id}"),
         version.into(),
@@ -231,7 +213,7 @@ async fn snapshot_document(
 pub async fn maven_download(
     State(state): State<AppState>,
     params: axum::extract::RawPathParams,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
     asked: Asked,
 ) -> axum::response::Response {
     let request = MavenRequest::from_params(&params);
@@ -243,7 +225,7 @@ pub async fn maven_download(
     };
     let sidecar = rg_core::package_registry::MavenChecksum::split_sidecar(filename);
     if let Some(("maven-metadata.xml", algorithm)) = sidecar {
-        return metadata_checksum(&state, &request.owner, &request.repo, head, algorithm).await;
+        return metadata_checksum(&state, repo.id, head, algorithm).await;
     }
     let Some((version, head)) = head.split_last() else {
         return err(StatusCode::NOT_FOUND, "Maven path carries no version");
@@ -264,16 +246,7 @@ pub async fn maven_download(
     // registry that 404s them makes every `mvn` build print a checksum warning
     // for artifacts that are in fact intact.
     if let Some((target, algorithm)) = sidecar {
-        return match hash_package_file(
-            &state,
-            &request.owner,
-            &request.repo,
-            &pkg_name,
-            version,
-            target,
-            algorithm,
-        )
-        .await
+        return match hash_package_file(&state, repo.id, &pkg_name, version, target, algorithm).await
         {
             Ok(digest) => (
                 StatusCode::OK,
@@ -288,8 +261,7 @@ pub async fn maven_download(
     serve_package_file(
         &state,
         &asked,
-        &request.owner,
-        &request.repo,
+        repo.id,
         "maven",
         &pkg_name,
         version.as_str().into(),
@@ -407,20 +379,13 @@ pub async fn maven_upload(
             Ok(place) => place,
             Err(error) => return AppError::from(error).into_response(),
         };
-        let expected = match hash_package_file(
-            &state,
-            &place.owner,
-            &place.name,
-            &pkg_name,
-            version,
-            target,
-            algorithm,
-        )
-        .await
-        {
-            Ok(digest) => digest,
-            Err(response) => return response,
-        };
+        let expected =
+            match hash_package_file(&state, repository.id, &pkg_name, version, target, algorithm)
+                .await
+            {
+                Ok(digest) => digest,
+                Err(response) => return response,
+            };
         drop(place);
         // A checksum sidecar is one hex digest and at most a filename after it.
         // Bounded rather than collected: the route's ceiling is the artifact

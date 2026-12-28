@@ -1242,7 +1242,9 @@ async fn what_a_killed_git_left_goes_after_a_day() {
         age(&objects.join(directory).join("pack"));
         age(&objects.join(directory));
     }
-    for name in ["pack/keep-me.pack", "info/tmp_not_gits"] {
+    // Of a repack that may be the one that writes the fresh pack.
+    let of_a_repack = format!("pack/.tmp-7-pack-{}.pack", "a".repeat(40));
+    for name in ["pack/keep-me.pack", "info/tmp_not_gits", &of_a_repack] {
         kept.push(written(objects.join(name)));
         age(kept.last().unwrap());
     }
@@ -1288,6 +1290,9 @@ async fn what_a_killed_git_left_goes_after_a_day() {
     for path in &kept {
         assert!(path.exists(), "{path:?} is gone");
     }
+    std::fs::remove_file(&kept[0]).unwrap();
+    discard_unfinished_objects(&f.db, &f.root).await;
+    assert!(!objects.join(&of_a_repack).exists());
     f.git(&["cat-file", "-e", &unreachable]);
     assert!(is_free(&f.root, f.objects()).await);
 }

@@ -686,3 +686,34 @@ async fn artifacts_of_one_name_do_not_replace_each_other() {
         assert_eq!(download.bytes().await.unwrap().as_ref(), bytes);
     }
 }
+
+/// A log may be megabytes, and a pipeline has many. One that cannot be read as text
+/// shows whether it was read.
+#[tokio::test]
+async fn the_artifacts_of_a_pipeline_are_listed_without_reading_its_logs() {
+    use sea_orm::ConnectionTrait as _;
+
+    let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let client = reqwest::Client::new();
+    let (token, _) = register_full(&base, "lister", "lister@example.com").await;
+    let repo = create_private_repo(&base, &token, "logs").await;
+    let artifact =
+        crate::common::seed_artifact(&base, &client, &db, &repo_root, repo, "lister-runner").await;
+    let spoiled = db
+        .execute_unprepared("UPDATE pipeline_jobs SET log = X'FF'")
+        .await
+        .unwrap();
+    assert_eq!(spoiled.rows_affected(), 1);
+
+    let (pipelines, _) =
+        rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo, 0, 1)
+            .await
+            .unwrap();
+    let url = format!(
+        "{base}/api/v1/repos/lister/logs/pipelines/{}/artifacts",
+        pipelines[0].id
+    );
+    let (status, body) = get_answer(&client, &url, Some(&token)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&format!("\"id\":{artifact}")), "{body}");
+}

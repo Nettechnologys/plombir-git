@@ -599,7 +599,7 @@ impl<'a> Removal<'a> {
     pub(crate) async fn declare(
         db: &DatabaseConnection,
         storage: &'a dyn BlobStorage,
-        these: sea_orm::Condition,
+        these: Vec<sea_orm::sea_query::SimpleExpr>,
     ) -> Result<Self> {
         let mut removal = Self {
             storage,

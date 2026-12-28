@@ -118,7 +118,7 @@ async fn a_runner_publishes_the_artifact_its_job_declared() {
     // half, that the runner reads exactly these two names.
     let polled = client
         .get(format!(
-            "{base}/api/v1/runners/{}/jobs/poll?timeout=5",
+            "{base}/api/v1/runners/{}/jobs/poll?timeout=30",
             runner.id
         ))
         .bearer_auth(&runner_token)

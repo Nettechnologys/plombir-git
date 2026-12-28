@@ -429,19 +429,17 @@ impl Fixture {
 
     /// Why `onlooker` was told of something, of every notification that says so.
     async fn reasons_the_watcher_was_told(&self) -> Vec<String> {
-        rg_db::ops::notification_ops::list_notifications_paginated(
-            &self.db,
-            self.watcher_id,
-            false,
-            0,
-            100,
-        )
-        .await
-        .expect("list the watcher's notifications")
-        .0
-        .into_iter()
-        .filter_map(|notification| notification.reason)
-        .collect()
+        self.reasons_told(self.watcher_id).await
+    }
+
+    async fn reasons_told(&self, user_id: i64) -> Vec<String> {
+        rg_db::ops::notification_ops::list_notifications_paginated(&self.db, user_id, false, 0, 100)
+            .await
+            .expect("list the watcher's notifications")
+            .0
+            .into_iter()
+            .filter_map(|notification| notification.reason)
+            .collect()
     }
 
     /// How many rows of the audit log say `action`.
@@ -1161,6 +1159,175 @@ async fn a_finished_pipeline_is_announced_after_its_runner_has_left() {
     fixture.drain().await;
 
     assert_eq!(fixture.deliveries(webhook).await, 1);
+}
+
+/// What the poll of a runner ends by itself.
+#[derive(Clone, Copy, Debug)]
+enum EndedByAPoll {
+    /// A job that would put more of another one's outputs into a step than a runner
+    /// of this protocol can say no to.
+    ReadsTooMuch,
+    /// A job the runner began and does not have any more.
+    Lost,
+}
+
+impl EndedByAPoll {
+    const ALL: [Self; 2] = [Self::ReadsTooMuch, Self::Lost];
+
+    /// A pipeline of the open pull request that the next poll will end, and that poll.
+    async fn waits_in(self, fixture: &Fixture) -> (i64, impl Fn() -> Request<Body>) {
+        use rg_db::entities::pipeline_job;
+        use rg_db::ops::pipeline_ops;
+        use sea_orm::sea_query::Expr;
+
+        let db = &fixture.db;
+        let repo_id = fixture.repo_id().await;
+        let (runner, token) = rg_db::ops::runner_ops::register_runner(
+            db, None, repo_id, "leaving", "[]", None, None, None,
+        )
+        .await
+        .expect("register a runner");
+        let pipeline = pipeline_ops::create_pipeline(
+            db,
+            repo_id,
+            &fixture.tip("feature"),
+            "refs/heads/feature",
+            "push",
+            None,
+        )
+        .await
+        .expect("create a pipeline");
+        let stage = pipeline_ops::create_stage(db, pipeline.id, "test", 0)
+            .await
+            .expect("create a stage");
+        let job = async |name: &str| {
+            pipeline_ops::create_job(
+                db, stage.id, name, "true", None, None, None, None, None, None, false, None, None,
+                None,
+            )
+            .await
+            .expect("create a job")
+            .id
+        };
+        let change = async |id: i64, columns: &[(pipeline_job::Column, sea_orm::Value)]| {
+            let mut update = pipeline_job::Entity::update_many();
+            for (column, value) in columns {
+                update = update.col_expr(*column, Expr::value(value.clone()));
+            }
+            update
+                .filter(pipeline_job::Column::Id.eq(id))
+                .exec(db)
+                .await
+                .expect("change a job");
+        };
+        let protocol = match self {
+            Self::ReadsTooMuch => {
+                let outputs = serde_json::json!({ "big": "x".repeat(1_000_000) });
+                change(
+                    job("first").await,
+                    &[
+                        (pipeline_job::Column::Status, "success".into()),
+                        (pipeline_job::Column::Outputs, outputs.to_string().into()),
+                    ],
+                )
+                .await;
+                let script = format!(": {}", "${{ needs.first.outputs.big }}".repeat(20));
+                let steps = serde_json::json!([{ "name": "Use", "run": script }]);
+                let context = serde_json::json!({ "secrets": [], "needs": { "first": "first" } });
+                change(
+                    job("second").await,
+                    &[
+                        (pipeline_job::Column::Steps, steps.to_string().into()),
+                        (pipeline_job::Column::JobContext, context.to_string().into()),
+                    ],
+                )
+                .await;
+                "9"
+            }
+            Self::Lost => {
+                let id = job("deploy").await;
+                assert!(pipeline_ops::assign_job(db, id, runner.id).await.unwrap());
+                let assigned = pipeline_ops::get_job(db, id).await.unwrap().unwrap();
+                let now = chrono::Utc::now().naive_utc();
+                assert!(pipeline_ops::start_runner_job(db, &assigned, now)
+                    .await
+                    .unwrap());
+                let then = now - chrono::Duration::minutes(5);
+                change(id, &[(pipeline_job::Column::UpdatedAt, then.into())]).await;
+                "10"
+            }
+        };
+        let poll = move || {
+            Request::builder()
+                .uri(format!("/api/v1/runners/{}/jobs/poll?timeout=5", runner.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-plombir-git-runner-protocol", protocol)
+                .header("x-plombir-git-runner-jobs", "none")
+                .body(Body::empty())
+                .unwrap()
+        };
+        (pipeline.id, poll)
+    }
+
+    /// The webhook once, and the author of the pull request.
+    async fn assert_announced(self, fixture: &Fixture, pipeline_id: i64, webhook: i64) {
+        fixture.drain().await;
+        let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&fixture.db, pipeline_id)
+            .await
+            .expect("read the pipeline")
+            .expect("the pipeline is there");
+        assert_eq!(pipeline.status, "failed", "{self:?}");
+        assert_eq!(fixture.deliveries(webhook).await, 1, "{self:?}");
+        let author = rg_db::entities::user::Entity::find()
+            .filter(rg_db::entities::user::Column::Username.eq("cutter"))
+            .one(&fixture.db)
+            .await
+            .expect("read the author")
+            .expect("the author is there");
+        assert_eq!(
+            fixture.reasons_told(author.id).await,
+            ["ci_failed"],
+            "{self:?}"
+        );
+    }
+}
+
+/// card_86454d687dcf: a poll is a read, and no other request of the runner tells
+/// anybody of a job that a poll has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pipeline_ended_by_a_poll_is_announced_after_its_runner_has_left() {
+    for case in EndedByAPoll::ALL {
+        let fixture = Fixture::new().await;
+        fixture.open_pull_request().await;
+        let webhook = fixture.webhook_on("ci.status").await;
+        let (pipeline_id, poll) = case.waits_in(&fixture).await;
+        fixture
+            .cut_once_written(poll(), async || {
+                rg_db::ops::pipeline_ops::get_pipeline(&fixture.db, pipeline_id)
+                    .await
+                    .expect("read the pipeline")
+                    .is_some_and(|pipeline| pipeline.status == "failed")
+            })
+            .await;
+        case.assert_announced(&fixture, pipeline_id, webhook).await;
+    }
+}
+
+/// Both polls find the job, and one of them ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pipeline_two_polls_would_end_is_announced_once() {
+    for case in EndedByAPoll::ALL {
+        let fixture = Fixture::new().await;
+        fixture.open_pull_request().await;
+        let webhook = fixture.webhook_on("ci.status").await;
+        let (pipeline_id, poll) = case.waits_in(&fixture).await;
+        let ask = || rg_http::create_router_for_test(fixture.state.clone()).oneshot(poll());
+        let (one, other) = tokio::join!(ask(), ask());
+        for answer in [one.unwrap(), other.unwrap()] {
+            assert_eq!(answer.status(), 204, "{case:?}");
+        }
+        case.assert_announced(&fixture, pipeline_id, webhook).await;
+    }
 }
 
 /// Whoever hangs up in time must not change who may do what, or delete what

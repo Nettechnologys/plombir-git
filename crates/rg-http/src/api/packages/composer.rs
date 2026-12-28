@@ -12,23 +12,22 @@ pub async fn composer_packages_json(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((owner, name)): Path<(String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let base_url = match package_base_url(&state, &headers) {
         Ok(url) => url,
         Err(e) => return e.into_response(),
     };
 
-    let packages = match rg_core::package_registry::service::list_packages(
-        &state.db, &owner, &name, "composer",
-    )
-    .await
-    {
-        Ok(p) => p,
-        // Nothing published yet: an empty repository, not a missing one.
-        Err(error) if package_is_absent(&error) => Vec::new(),
-        Err(error) => return package_error_response(error),
-    };
+    let packages =
+        match rg_core::package_registry::service::list_packages(&state.db, repo.id, "composer")
+            .await
+        {
+            Ok(p) => p,
+            // Nothing published yet: an empty repository, not a missing one.
+            Err(error) if package_is_absent(&error) => Vec::new(),
+            Err(error) => return package_error_response(error),
+        };
 
     let mut json_output = String::new();
     let mut first = true;
@@ -38,7 +37,7 @@ pub async fn composer_packages_json(
 
     for pkg in &packages {
         let versions = match rg_core::package_registry::service::list_versions(
-            &state.db, &owner, &name, "composer", &pkg.name,
+            &state.db, repo.id, "composer", &pkg.name,
         )
         .await
         {

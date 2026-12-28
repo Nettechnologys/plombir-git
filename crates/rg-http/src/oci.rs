@@ -335,10 +335,10 @@ fn blob_path_error(what: &str, path: &std::path::Path, error: &std::io::Error) -
 /// down or contended classifies on `/v2/...` exactly as it does on the rest of
 /// the API. `docker push` retries a 503 and gives up on a 500.
 ///
-/// Implemented for both error shapes the DB sites surface: `find_oci_repo` /
-/// `check_access` / `find_or_create_oci_repo` return `anyhow::Result` (a
-/// `DbErr` wrapped through `.context()`), while the `rg_db::ops::oci_ops::*`
-/// helpers return `Result<_, sea_orm::DbErr>` directly.
+/// Implemented for both error shapes the DB sites surface: `check_access` /
+/// `find_or_create_oci_repo` return `anyhow::Result` (a `DbErr` wrapped through
+/// `.context()`), while `find_oci_repo` and the `rg_db::ops::oci_ops::*` helpers
+/// return `Result<_, sea_orm::DbErr>` directly.
 trait OciDbStatus {
     fn oci_status(&self) -> StatusCode;
 }
@@ -549,7 +549,55 @@ async fn token_subject(
     }
 }
 
-/// Check if the request has access to perform an OCI repo action.
+/// A repository a request was let in to.
+///
+/// Whatever the request does next goes by this and not by the name it came with:
+/// that can be another repository's by then.
+struct Admitted {
+    repository: rg_db::entities::repository::Model,
+    /// The owner's name as its row spells it.
+    owner: String,
+    /// The account it was let in as, if it named one.
+    user_id: Option<i64>,
+}
+
+impl Admitted {
+    /// Where the repository stored things when the request was let in.
+    fn storage(&self) -> StorageNamespace {
+        StorageNamespace {
+            repo_id: self.repository.id,
+            owner: self.owner.clone(),
+            repo: self.repository.name.clone(),
+        }
+    }
+}
+
+/// The repository at `owner/repo`, if the request may do `required_action` there.
+async fn check_access(
+    state: &AppState,
+    headers: &HeaderMap,
+    owner: &str,
+    repo: &str,
+    required_action: &str,
+) -> Result<Option<Admitted>, AppError> {
+    let found =
+        rg_core::repo::service::find_repo_and_namespace_for_registry(&state.db, owner, repo)
+            .await
+            .map_err(AppError::from)?;
+    let Some((repository, canonical_owner)) = found else {
+        return Ok(None);
+    };
+    let (allowed, user_id) =
+        check_access_to(state, headers, &repository, owner, repo, required_action).await?;
+    Ok(allowed.then_some(Admitted {
+        repository,
+        owner: canonical_owner,
+        user_id,
+    }))
+}
+
+/// Whether the request may do `required_action` in `repo_model`, and as whom.
+/// `owner` and `repo` are the name it asked by: a scoped token is for a name.
 ///
 /// The registry decides *who* is calling — a Plombir Git user JWT, an OCI scoped
 /// bearer token, or nobody — and the shared repository gate in
@@ -558,28 +606,20 @@ async fn token_subject(
 /// ([`token_subject`]), and the permission decision is still the gate's and is
 /// still taken now rather than read off a capability minted up to five minutes
 /// ago.
-async fn check_access(
+async fn check_access_to(
     state: &AppState,
     headers: &HeaderMap,
+    repo_model: &rg_db::entities::repository::Model,
     owner: &str,
     repo: &str,
     required_action: &str,
 ) -> Result<(bool, Option<i64>), AppError> {
-    let repo_model =
-        match rg_core::repo::service::find_repo_and_namespace_for_registry(&state.db, owner, repo)
-            .await
-            .map_err(AppError::from)?
-        {
-            Some((repo, _)) => repo,
-            None => return Ok((false, None)),
-        };
-
     // A normal Plombir Git JWT is a user, so the answer is the same one the REST
     // API would give that user for this repository.
     if let Some(uid) = bearer_user_id(headers, &state.jwt_secret) {
         let allowed = match required_action {
-            "pull" => granted(repo_access::check_read_for(state, &repo_model, Some(uid)).await)?,
-            "push" => granted(repo_access::check_write_for(state, &repo_model, Some(uid)).await)?,
+            "pull" => granted(repo_access::check_read_for(state, repo_model, Some(uid)).await)?,
+            "push" => granted(repo_access::check_write_for(state, repo_model, Some(uid)).await)?,
             _ => false,
         };
         return Ok((allowed, allowed.then_some(uid)));
@@ -617,8 +657,8 @@ async fn check_access(
 
         if scoped_for_this {
             let allowed = match required_action {
-                "pull" => granted(repo_access::check_read_for(state, &repo_model, actor).await)?,
-                "push" => granted(repo_access::check_write_for(state, &repo_model, actor).await)?,
+                "pull" => granted(repo_access::check_read_for(state, repo_model, actor).await)?,
+                "push" => granted(repo_access::check_write_for(state, repo_model, actor).await)?,
                 _ => false,
             };
             if allowed {
@@ -629,7 +669,7 @@ async fn check_access(
         }
     }
 
-    anonymous_pull(state, &repo_model, required_action).await
+    anonymous_pull(state, repo_model, required_action).await
 }
 
 /// What this repository owes a caller with no credentials: a public repository
@@ -653,10 +693,10 @@ async fn require_access(
     owner: &str,
     repo: &str,
     required_action: &str,
-) -> Result<Option<i64>, Response> {
+) -> Result<Admitted, Response> {
     match check_access(state, headers, owner, repo, required_action).await {
-        Ok((true, user_id)) => Ok(user_id),
-        Ok((false, _)) => {
+        Ok(Some(admitted)) => Ok(admitted),
+        Ok(None) => {
             let caller = registry_caller(state, headers, owner, repo).await;
             if let Some(moved_to) = renamed_for_reader(state, owner, repo, caller).await {
                 return Err(oci_not_found(
@@ -1285,11 +1325,12 @@ pub async fn list_tags(
     Path((owner, repo)): Path<(String, String)>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(resp) = require_access(&state, &headers, &owner, &repo, "pull").await {
-        return resp;
-    }
+    let admitted = match require_access(&state, &headers, &owner, &repo, "pull").await {
+        Ok(admitted) => admitted,
+        Err(resp) => return resp,
+    };
 
-    let (oci_repo, _) = match find_oci_repo(&state.db, &owner, &repo).await {
+    let oci_repo = match find_oci_repo(&state.db, &admitted).await {
         Ok(Some(found)) => found,
         Ok(None) => return oci_not_found(error_codes::NAME_UNKNOWN, "repository not found"),
         Err(e) => return oci_failure(e),
@@ -1391,12 +1432,12 @@ pub async fn delete_manifest(
     headers: HeaderMap,
     Path((owner, repo, reference)): Path<(String, String, String)>,
 ) -> Response {
-    let user_id = match require_access(&state, &headers, &owner, &repo, "push").await {
-        Ok(user_id) => user_id,
+    let admitted = match require_access(&state, &headers, &owner, &repo, "push").await {
+        Ok(admitted) => admitted,
         Err(response) => return response,
     };
-    let oci_repo = match find_oci_repo(&state.db, &owner, &repo).await {
-        Ok(Some((repo, _))) => repo,
+    let oci_repo = match find_oci_repo(&state.db, &admitted).await {
+        Ok(Some(found)) => found,
         Ok(None) => return oci_not_found(error_codes::NAME_UNKNOWN, "repository not found"),
         Err(error) => return oci_failure(error),
     };
@@ -1407,10 +1448,10 @@ pub async fn delete_manifest(
     match retire_manifest(
         &state,
         oci_repo.id,
-        &owner,
-        &repo,
+        &admitted.owner,
+        &admitted.repository.name,
         &reference,
-        user_id,
+        admitted.user_id,
         &headers,
     )
     .await
@@ -1523,11 +1564,12 @@ async fn get_manifest_impl(
     Path((owner, repo, reference)): Path<(String, String, String)>,
     head_only: bool,
 ) -> Response {
-    if let Err(resp) = require_access(&state, &headers, &owner, &repo, "pull").await {
-        return resp;
-    }
+    let admitted = match require_access(&state, &headers, &owner, &repo, "pull").await {
+        Ok(admitted) => admitted,
+        Err(resp) => return resp,
+    };
 
-    let (oci_repo, _) = match find_oci_repo(&state.db, &owner, &repo).await {
+    let oci_repo = match find_oci_repo(&state.db, &admitted).await {
         Ok(Some(found)) => found,
         Ok(None) => return oci_not_found(error_codes::NAME_UNKNOWN, "repository not found"),
         Err(e) => return oci_failure(e),
@@ -1620,10 +1662,11 @@ pub async fn put_manifest(
     Path((owner, repo, reference)): Path<(String, String, String)>,
     request: axum::extract::Request,
 ) -> Response {
-    let user_id = match require_access(&state, &headers, &owner, &repo, "push").await {
-        Ok(user_id) => user_id,
+    let admitted = match require_access(&state, &headers, &owner, &repo, "push").await {
+        Ok(admitted) => admitted,
         Err(resp) => return resp,
     };
+    let user_id = admitted.user_id;
 
     // Read only now that the caller may push, and within what such bodies may take
     // together. A refusal leaves the registry's own envelope on the wire: Axum
@@ -1640,7 +1683,9 @@ pub async fn put_manifest(
             }
         };
 
-    let (oci_repo, storage_namespace) = match find_oci_repo(&state.db, &owner, &repo).await {
+    // Of the repository the request was let in to: while the body was arriving the
+    // name can have gone to another one.
+    let oci_repo = match find_oci_repo(&state.db, &admitted).await {
         Ok(Some(found)) => found,
         Ok(None) => return oci_not_found(error_codes::NAME_UNKNOWN, "repository not found"),
         Err(e) => return oci_failure(e),
@@ -1724,7 +1769,7 @@ pub async fn put_manifest(
 
     // Everything below goes by the name the repository has, which stays its name
     // until the manifest and its row are written.
-    let (lock, storage_namespace) = match keep_for_upload(&state, storage_namespace.repo_id).await {
+    let (lock, storage_namespace) = match keep_for_upload(&state, admitted.repository.id).await {
         Ok(kept) => kept,
         Err(error) => return oci_not_kept(error),
     };
@@ -2081,8 +2126,8 @@ async fn put_manifest_under_lease(
     record_manifest_push(
         state,
         headers,
-        owner,
-        repo,
+        &storage_namespace.owner,
+        &storage_namespace.repo,
         reference,
         parsed,
         content_type,
@@ -2127,7 +2172,7 @@ async fn put_manifest_under_lease(
 /// at all.
 ///
 /// `audit_log` is where the rest of Plombir Git records mutations, it holds the
-/// address the push was made to, and every publication gets its own row —
+/// address of the repository that has the image, and every publication gets its own row —
 /// including the ones the column could not represent. Fire-and-forget, like
 /// every other audit write: the image is already stored and the client is owed
 /// its `201`.
@@ -2181,8 +2226,8 @@ async fn record_manifest_push(
         Some("oci_manifest"),
         manifest_id,
         Some(&match reference {
-            // The address the push was made to, spelled the way a client would
-            // put it back: `owner/repo:tag` or `owner/repo@sha256:…`.
+            // The address of the image, spelled the way a client would put it
+            // back: `owner/repo:tag` or `owner/repo@sha256:…`.
             Reference::Tag(tag) => format!("{owner}/{repo}:{tag}"),
             Reference::Digest(digest) => format!("{owner}/{repo}@{digest}"),
         }),
@@ -2277,9 +2322,10 @@ pub async fn head_blob(
     headers: HeaderMap,
     Path((owner, repo, digest)): Path<(String, String, String)>,
 ) -> Response {
-    if let Err(resp) = require_access(&state, &headers, &owner, &repo, "pull").await {
-        return resp;
-    }
+    let admitted = match require_access(&state, &headers, &owner, &repo, "pull").await {
+        Ok(admitted) => admitted,
+        Err(resp) => return resp,
+    };
     if let Some(resp) = blob_digest_refusal(&digest) {
         return resp;
     }
@@ -2288,12 +2334,10 @@ pub async fn head_blob(
     // the key the bytes were written under — which, for a blob pushed under
     // another spelling of this namespace, is not the one the row's spelling
     // builds (card_7e82c1b1f642).
-    let (storage_namespace, row) = match blob_lookup(&state.db, &owner, &repo, &digest).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found"),
-        Err(error) => {
-            return oci_failure(error);
-        }
+    let storage_namespace = admitted.storage();
+    let blob = match recorded_blob(&state, &admitted, &digest).await {
+        Ok(blob) => blob,
+        Err(resp) => return resp,
     };
     let exists = match state
         .oci_storage
@@ -2301,7 +2345,7 @@ pub async fn head_blob(
             &storage_namespace.owner,
             &storage_namespace.repo,
             &digest,
-            row.as_ref().map(|blob| blob.storage_path.as_str()),
+            Some(blob.storage_path.as_str()),
         )
         .await
     {
@@ -2311,17 +2355,7 @@ pub async fn head_blob(
     if !exists {
         return oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found");
     }
-    // Bytes without that row are an inconsistent object, not a zero-byte blob.
-    let Some(blob) = row else {
-        return oci_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "UNKNOWN",
-            &format!(
-                "OCI blob metadata is missing for {owner}/{repo}@{digest}, but the blob exists in storage"
-            ),
-        );
-    };
-    match keep_for_a_push(&state, &headers, &owner, &repo, &blob).await {
+    match keep_for_a_push(&state, &headers, &admitted, &owner, &repo, &blob).await {
         Ok(true) => {}
         Ok(false) => return oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found"),
         Err(error) => return oci_failure(error),
@@ -2355,6 +2389,7 @@ const LAYER_IS_FRESH_FOR: chrono::Duration = chrono::Duration::hours(12);
 async fn keep_for_a_push(
     state: &AppState,
     headers: &HeaderMap,
+    admitted: &Admitted,
     owner: &str,
     repo: &str,
     blob: &rg_db::entities::oci_blob::Model,
@@ -2362,7 +2397,7 @@ async fn keep_for_a_push(
     if blob.created_at > chrono::Utc::now() - LAYER_IS_FRESH_FOR {
         return Ok(true);
     }
-    match check_access(state, headers, owner, repo, "push").await {
+    match check_access_to(state, headers, &admitted.repository, owner, repo, "push").await {
         Ok((true, _)) => Ok(rg_db::ops::oci_ops::renew_blob(&state.db, blob.id).await?),
         Ok((false, _)) => Ok(true),
         Err(error) => {
@@ -2386,28 +2421,27 @@ pub async fn get_blob(
     asked: Asked,
     Path((owner, repo, digest)): Path<(String, String, String)>,
 ) -> Response {
-    if let Err(resp) = require_access(&state, &headers, &owner, &repo, "pull").await {
-        return resp;
-    }
+    let admitted = match require_access(&state, &headers, &owner, &repo, "pull").await {
+        Ok(admitted) => admitted,
+        Err(resp) => return resp,
+    };
     if let Some(resp) = blob_digest_refusal(&digest) {
         return resp;
     }
 
     // Same resolution as `head_blob`: the row's spelling, then the key the
     // blob's row recorded.
-    let (storage_namespace, recorded) = match blob_lookup(&state.db, &owner, &repo, &digest).await {
-        Ok(Some((namespace, row))) => (namespace, row.map(|blob| blob.storage_path)),
-        Ok(None) => return oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found"),
-        Err(error) => {
-            return oci_failure(error);
-        }
+    let storage_namespace = admitted.storage();
+    let recorded = match recorded_blob(&state, &admitted, &digest).await {
+        Ok(blob) => blob.storage_path,
+        Err(resp) => return resp,
     };
     let (storage_owner, storage_repo) = (&storage_namespace.owner, &storage_namespace.repo);
     match state.oci_storage.blob_local_path_or_recorded(
         storage_owner,
         storage_repo,
         &digest,
-        recorded.as_deref(),
+        Some(recorded.as_str()),
     ) {
         Ok(Some(path)) => {
             let file = StoredFile {
@@ -2430,7 +2464,12 @@ pub async fn get_blob(
         }
         Ok(None) => match state
             .oci_storage
-            .read_blob_or_recorded(storage_owner, storage_repo, &digest, recorded.as_deref())
+            .read_blob_or_recorded(
+                storage_owner,
+                storage_repo,
+                &digest,
+                Some(recorded.as_str()),
+            )
             .await
         {
             Ok(data) => {
@@ -2494,33 +2533,39 @@ pub async fn start_upload(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let mount = params.get("mount").zip(params.get("from"));
-    if let Err(refusal) = require_access(&state, &headers, &owner, &repo, "push").await {
-        // The source has no challenge of its own, so a client without a token
-        // hears of both here. A name goes into the header only as one.
-        let source = mount.map(|(_, from)| from).filter(|from| {
-            from.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
-        });
-        return match source {
-            Some(from) if refusal.status() == StatusCode::UNAUTHORIZED => oci_unauthorized(
-                &state,
-                &headers,
-                &format!("repository:{owner}/{repo}:push repository:{from}:pull"),
-                "authentication required",
-            ),
-            _ => refusal,
-        };
-    }
+    let admitted = require_access(&state, &headers, &owner, &repo, "push").await;
+    let admitted = match admitted {
+        Ok(admitted) => admitted,
+        Err(refusal) => {
+            // The source has no challenge of its own, so a client without a token
+            // hears of both here. A name goes into the header only as one.
+            let source = mount.map(|(_, from)| from).filter(|from| {
+                from.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+            });
+            return match source {
+                Some(from) if refusal.status() == StatusCode::UNAUTHORIZED => oci_unauthorized(
+                    &state,
+                    &headers,
+                    &format!("repository:{owner}/{repo}:push repository:{from}:pull"),
+                    "authentication required",
+                ),
+                _ => refusal,
+            };
+        }
+    };
 
     if let Some((digest, from)) = mount {
-        if let Some(answer) = handle_mount(&state, &headers, &owner, &repo, digest, from).await {
+        if let Some(answer) =
+            handle_mount(&state, &headers, &admitted, &owner, &repo, digest, from).await
+        {
             return answer;
         }
     }
 
     let started = async {
-        let (oci_repo, namespace) = find_or_create_oci_repo(&state.db, &owner, &repo).await?;
-        let (lock, namespace) = keep_for_upload(&state, namespace.repo_id).await?;
+        let oci_repo = find_or_create_oci_repo(&state.db, &admitted).await?;
+        let (lock, namespace) = keep_for_upload(&state, admitted.repository.id).await?;
         let started = async {
             let (uuid, upload_path) = state
                 .oci_storage
@@ -2550,13 +2595,15 @@ pub async fn start_upload(
     }
 }
 
-/// Mount a blob of another repository. `None` when there is none to mount for
+/// Mount a blob of another repository in `destination`, which the request calls
+/// `owner/repo`. `None` when there is none to mount for
 /// this caller: the source does not have it, is not there, or is closed to
 /// them, and which of these it is stays unsaid. A request that makes no sense
 /// and a failure to find out are answered here.
 async fn handle_mount(
     state: &AppState,
     headers: &HeaderMap,
+    destination: &Admitted,
     owner: &str,
     repo: &str,
     mount_digest: &str,
@@ -2576,11 +2623,11 @@ async fn handle_mount(
         return Some(resp);
     }
 
-    match check_access(state, headers, from_owner, from_repo, "pull").await {
-        Ok((true, _)) => {}
-        Ok((false, _)) => return None,
+    let source = match check_access(state, headers, from_owner, from_repo, "pull").await {
+        Ok(Some(source)) => source,
+        Ok(None) => return None,
         Err(e) => return Some(oci_refused(&e)),
-    }
+    };
 
     // Check source blob exists. A backend that cannot answer is not the same as
     // an answer of "no": `unwrap_or(false)` turned an unreachable blob store
@@ -2588,11 +2635,7 @@ async fn handle_mount(
     // store. `head_blob` and `put_manifest` already keep the two apart.
     // The source's own spelling; a source repository without an OCI row is
     // still probed, so an unreachable store is not mistaken for a missing blob.
-    let source_namespace = match resolve_storage_namespace(&state.db, from_owner, from_repo).await {
-        Ok(Some((namespace, _))) => namespace,
-        Ok(None) => return None,
-        Err(error) => return Some(oci_failure(error)),
-    };
+    let source_namespace = source.storage();
     match state
         .oci_storage
         .blob_exists(
@@ -2606,22 +2649,26 @@ async fn handle_mount(
         Ok(false) => return None,
         Err(error) => return Some(oci_blob_storage_error(error)),
     }
+    // Its own row says that the blob is the source's. Bytes without one are served
+    // to nobody, and those under the source's name can be of who has it now.
+    let source_blob = match find_blob_of(&state.db, &source, mount_digest).await {
+        Ok(Some(blob)) => blob,
+        Ok(None) => return None,
+        Err(error) => return Some(oci_failure(error)),
+    };
 
     // The row that owns the mounted blob must exist before bytes are copied.
     // Otherwise a repository-row failure leaves an object behind that no OCI
     // read or reclamation path can discover.
-    let (oci_repo, storage_namespace) = match find_or_create_oci_repo(&state.db, owner, repo).await
-    {
+    let oci_repo = match find_or_create_oci_repo(&state.db, destination).await {
         Ok(found) => found,
-        Err(error) => return Some(oci_failure(error)),
+        Err(error) => return Some(oci_not_kept(error)),
     };
 
     // A mount is a write to the destination like an upload is: the blob gets
     // a row of its own there, and on a backend without links its own bytes.
-    match mount_budget(state, &oci_repo, from_owner, from_repo, mount_digest).await {
-        MountBudget::Fits => {}
-        MountBudget::Refused(refusal) => return Some(refusal),
-        MountBudget::NoSource => return None,
+    if let Some(refusal) = mount_budget_refusal(state, &oci_repo, &source_blob).await {
+        return Some(refusal);
     }
 
     // Copy blob file via hardlink (or fallback to streaming copy) — avoids
@@ -2629,9 +2676,9 @@ async fn handle_mount(
     // publishes into the destination repository's content-addressed key, so a
     // concurrent push of that digest is racing for the same bytes.
     let mounted = async {
-        let (lock, destination) = keep_for_publication(state, storage_namespace.repo_id).await?;
+        let (lock, destination) = keep_for_publication(state, destination.repository.id).await?;
         let mounted = async {
-            let (lock, source) = match keep_for_upload(state, source_namespace.repo_id).await {
+            let (lock, source) = match keep_for_upload(state, source.repository.id).await {
                 Ok(kept) => kept,
                 Err(error) if is_gone(&error) => return Ok(None),
                 Err(error) => return Err(error),
@@ -2677,53 +2724,20 @@ async fn handle_mount(
     })
 }
 
-/// What [`mount_budget`] found.
-enum MountBudget {
-    Fits,
-    Refused(Response),
-    /// The source has no blob of that digest it would serve.
-    NoSource,
-}
-
-/// Whether `oci_repo`'s repository has room for the blob a mount would give it.
-///
-/// A digest the destination already stores adds nothing. Otherwise the blob's
-/// size is the source row's, read before anything is copied; a source with
-/// bytes but no row is a blob no read path serves either, and counts as
-/// no source rather than one mounted at a size nobody recorded.
-async fn mount_budget(
+/// Why `oci_repo`'s repository has no room for `source`, the blob a mount would
+/// give it. A digest it stores already adds nothing.
+async fn mount_budget_refusal(
     state: &AppState,
     oci_repo: &rg_db::entities::oci_repository::Model,
-    from_owner: &str,
-    from_repo: &str,
-    digest: &str,
-) -> MountBudget {
-    if state.storage_limits.repo_quota_bytes.is_none() {
-        return MountBudget::Fits;
-    }
-    match rg_db::ops::oci_ops::find_blob(&state.db, oci_repo.id, digest).await {
-        Ok(Some(_)) => return MountBudget::Fits,
-        Ok(None) => {}
-        Err(error) => {
-            return MountBudget::Refused(oci_failure(
-                anyhow::Error::new(error)
-                    .context("failed to look the mounted blob up in its destination"),
-            ))
-        }
-    }
-    let source = match find_oci_repo(&state.db, from_owner, from_repo).await {
-        Ok(Some((source, _))) => source,
-        Ok(None) => return MountBudget::NoSource,
-        Err(error) => return MountBudget::Refused(oci_failure(error)),
-    };
-    match rg_db::ops::oci_ops::find_blob(&state.db, source.id, digest).await {
-        Ok(Some(blob)) => match budget_refusal(state, oci_repo.repo_id, blob.size).await {
-            Some(refusal) => MountBudget::Refused(refusal),
-            None => MountBudget::Fits,
-        },
-        Ok(None) => MountBudget::NoSource,
-        Err(error) => MountBudget::Refused(oci_failure(
-            anyhow::Error::new(error).context("failed to look the mount source blob up"),
+    source: &rg_db::entities::oci_blob::Model,
+) -> Option<Response> {
+    state.storage_limits.repo_quota_bytes?;
+    match rg_db::ops::oci_ops::find_blob(&state.db, oci_repo.id, &source.digest).await {
+        Ok(Some(_)) => None,
+        Ok(None) => budget_refusal(state, oci_repo.repo_id, source.size).await,
+        Err(error) => Some(oci_failure(
+            anyhow::Error::new(error)
+                .context("failed to look the mounted blob up in its destination"),
         )),
     }
 }
@@ -2732,8 +2746,8 @@ async fn mount_budget(
 /// authorized for.
 ///
 /// `{uuid}` is an instance-wide key: `oci_upload` rows are found by it alone,
-/// while `require_access` only ever proves something about the `{owner}/{repo}`
-/// in the path. Resolving the session without tying the two together let a
+/// while `require_access` only ever proves something about the repository that
+/// `{owner}/{repo}` in the path led to. Resolving the session without tying the two together let a
 /// caller with `push` on *any* repository name somebody else's active session
 /// and drive the writes that follow — the progress row and, on finalize, the
 /// row's deletion. The bytes never crossed over (the staging path is built from
@@ -2748,15 +2762,14 @@ async fn mount_budget(
 /// `global_id_anchor_guard` can read a call and cannot read an `if`.
 async fn upload_in_repo(
     state: &AppState,
-    owner: &str,
-    repo: &str,
+    admitted: &Admitted,
     uuid: &str,
 ) -> Result<(rg_db::entities::oci_upload::Model, StorageNamespace), Response> {
     let unknown = || oci_not_found(error_codes::BLOB_UPLOAD_UNKNOWN, "upload session not found");
 
     // No `oci_repository` row means no session can belong here — including the
     // case where the repository itself is gone. `find_oci_repo` never creates.
-    let (oci_repo, storage_namespace) = match find_oci_repo(&state.db, owner, repo).await {
+    let oci_repo = match find_oci_repo(&state.db, admitted).await {
         Ok(Some(found)) => found,
         Ok(None) => return Err(unknown()),
         Err(e) => return Err(oci_failure(e)),
@@ -2767,7 +2780,7 @@ async fn upload_in_repo(
             if upload.oci_repository_id == oci_repo.id
                 && upload.expires_at > chrono::Utc::now() =>
         {
-            Ok((upload, storage_namespace))
+            Ok((upload, admitted.storage()))
         }
         Ok(_) => Err(unknown()),
         Err(e) => Err(oci_failure(e)),
@@ -2809,13 +2822,14 @@ pub async fn get_upload_status(
     headers: HeaderMap,
     Path((owner, repo, uuid)): Path<(String, String, String)>,
 ) -> Response {
-    if let Err(resp) = require_access(&state, &headers, &owner, &repo, "push").await {
-        return resp;
-    }
+    let admitted = match require_access(&state, &headers, &owner, &repo, "push").await {
+        Ok(admitted) => admitted,
+        Err(resp) => return resp,
+    };
 
     // Refuse an unknown, expired or differently-anchored session before
     // deriving and opening a path from the caller-supplied uuid.
-    let (upload, storage_namespace) = match upload_in_repo(&state, &owner, &repo, &uuid).await {
+    let (upload, storage_namespace) = match upload_in_repo(&state, &admitted, &uuid).await {
         Ok(found) => found,
         Err(resp) => return resp,
     };
@@ -2856,12 +2870,13 @@ pub async fn chunk_upload(
     Path((owner, repo, uuid)): Path<(String, String, String)>,
     body: Body,
 ) -> Response {
-    if let Err(resp) = require_access(&state, &headers, &owner, &repo, "push").await {
-        return resp;
-    }
+    let admitted = match require_access(&state, &headers, &owner, &repo, "push").await {
+        Ok(admitted) => admitted,
+        Err(resp) => return resp,
+    };
 
     // Verify the upload session exists *in the gated repository*.
-    let (upload, storage_namespace) = match upload_in_repo(&state, &owner, &repo, &uuid).await {
+    let (upload, storage_namespace) = match upload_in_repo(&state, &admitted, &uuid).await {
         Ok(found) => found,
         Err(resp) => return resp,
     };
@@ -3325,9 +3340,10 @@ pub async fn complete_upload(
     Query(params): Query<std::collections::HashMap<String, String>>,
     body: Body,
 ) -> Response {
-    if let Err(resp) = require_access(&state, &headers, &owner, &repo, "push").await {
-        return resp;
-    }
+    let admitted = match require_access(&state, &headers, &owner, &repo, "push").await {
+        Ok(admitted) => admitted,
+        Err(resp) => return resp,
+    };
     let expected_digest = match params.get("digest") {
         Some(d) => d.clone(),
         None => {
@@ -3344,7 +3360,7 @@ pub async fn complete_upload(
     // else's, but the row is not: finalizing ends by deleting the session, and
     // keyed on the uuid alone that delete landed on whichever repository held
     // it — a stranger's `docker push` cancelled from outside.
-    let (upload, storage_namespace) = match upload_in_repo(&state, &owner, &repo, &uuid).await {
+    let (upload, storage_namespace) = match upload_in_repo(&state, &admitted, &uuid).await {
         Ok(found) => found,
         Err(resp) => return resp,
     };
@@ -3993,107 +4009,91 @@ fn oci_refused(error: &AppError) -> Response {
     }
 }
 
-/// The [`StorageNamespace`] of `owner/repo` when a repository answers there,
-/// with its OCI repository row if it has one yet. Never creates.
-async fn resolve_storage_namespace(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
-) -> anyhow::Result<
-    Option<(
-        StorageNamespace,
-        Option<rg_db::entities::oci_repository::Model>,
-    )>,
-> {
-    let Some((repository, canonical_owner)) =
-        rg_core::repo::service::find_repo_and_namespace_for_registry(db, owner, repo).await?
-    else {
-        return Ok(None);
-    };
-    let oci_repo = rg_db::ops::oci_ops::find_repo_by_id(db, repository.id).await?;
-    Ok(Some((
-        StorageNamespace {
-            repo_id: repository.id,
-            owner: canonical_owner,
-            repo: repository.name,
-        },
-        oci_repo,
-    )))
-}
-
-/// The OCI repository row of `owner/repo`, if it has one, and its
-/// [`StorageNamespace`]. Never creates.
+/// The OCI repository row of the repository the request was let in to, if it has
+/// one. Never creates.
 async fn find_oci_repo(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
-) -> anyhow::Result<Option<(rg_db::entities::oci_repository::Model, StorageNamespace)>> {
-    Ok(resolve_storage_namespace(db, owner, repo)
-        .await?
-        .and_then(|(namespace, oci_repo)| oci_repo.map(|oci_repo| (oci_repo, namespace))))
+    admitted: &Admitted,
+) -> Result<Option<rg_db::entities::oci_repository::Model>, sea_orm::DbErr> {
+    rg_db::ops::oci_ops::find_repo_by_id(db, admitted.repository.id).await
 }
 
-/// Where a blob of `digest` in `owner/repo` is looked for: the row's spelling,
-/// and the key the blob's row recorded if there is one. `None` when no
-/// repository answers at `owner/repo` at all.
-///
-/// A repository without an OCI row is still probed — under its own spelling,
-/// with no recorded key — so a blob store that cannot answer is reported as
-/// such rather than as a missing layer.
-async fn blob_lookup(
+/// The row of the blob `digest` in the repository the request was let in to.
+async fn find_blob_of(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    admitted: &Admitted,
     digest: &str,
-) -> anyhow::Result<Option<(StorageNamespace, Option<rg_db::entities::oci_blob::Model>)>> {
-    let Some((namespace, oci_repo)) = resolve_storage_namespace(db, owner, repo).await? else {
-        return Ok(None);
-    };
-    let row = match oci_repo {
-        Some(oci_repo) => rg_db::ops::oci_ops::find_blob(db, oci_repo.id, digest).await?,
-        None => None,
-    };
-    Ok(Some((namespace, row)))
+) -> Result<Option<rg_db::entities::oci_blob::Model>, sea_orm::DbErr> {
+    match find_oci_repo(db, admitted).await? {
+        Some(oci_repo) => rg_db::ops::oci_ops::find_blob(db, oci_repo.id, digest).await,
+        None => Ok(None),
+    }
 }
 
-/// The `oci_repository` row for `owner/repo`, created on the first push.
+/// [`find_blob_of`] for a request that wants the blob, or what to tell it.
 ///
-/// The namespace is `owner/repo` — the path the client asked for — and it is
-/// resolved as such. It used to be resolved against *the caller* instead
-/// whenever one was known (`find_by_owner_and_name(actor_id, repo)`), which is
-/// only the same query when the caller happens to be the owner. A collaborator
-/// pushing the first image of a repository they do not own looked up
-/// `their-id/repo`, found nothing, and got `500 repository not found` for a
-/// push the gate had just allowed. Nobody noticed because the actor reaching
-/// here was almost always `None`: docker authenticates with a scoped token, and
-/// that branch of `check_access` returned no actor at all.
+/// Without a row the storage is asked still, under the repository's own spelling:
+/// one that cannot answer is reported as such rather than as a missing layer, and
+/// bytes that nothing records are a fault of ours, not a blob of no size.
+async fn recorded_blob(
+    state: &AppState,
+    admitted: &Admitted,
+    digest: &str,
+) -> Result<rg_db::entities::oci_blob::Model, Response> {
+    let unknown = || oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found");
+    if let Some(blob) = find_blob_of(&state.db, admitted, digest)
+        .await
+        .map_err(oci_failure)?
+    {
+        return Ok(blob);
+    }
+    let place = admitted.storage();
+    let stored = state
+        .oci_storage
+        .blob_exists(&place.owner, &place.repo, digest)
+        .await
+        .map_err(oci_blob_storage_error)?;
+    if !stored {
+        return Err(unknown());
+    }
+    // Of this repository, that is, and not of one that has its name since.
+    let now = rg_core::repo::service::current_address(&state.db, place.repo_id)
+        .await
+        .map_err(oci_failure)?;
+    if now != Some((place.owner.clone(), place.repo.clone())) {
+        return Err(unknown());
+    }
+    Err(oci_err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "UNKNOWN",
+        &format!(
+            "OCI blob metadata is missing for {}/{}@{digest}, but the blob exists in storage",
+            place.owner, place.repo
+        ),
+    ))
+}
+
+/// The `oci_repository` row of the repository the request was let in to, created
+/// on the first push, under the address the repository has then.
 ///
 /// `owner_id` on the row means the namespace's owner, so it comes off the
 /// repository, not off whoever happens to be pushing.
 async fn find_or_create_oci_repo(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
-) -> anyhow::Result<(rg_db::entities::oci_repository::Model, StorageNamespace)> {
-    let (plombir_git_repo, canonical_owner) =
-        rg_core::repo::service::find_repo_and_namespace_for_registry(db, owner, repo)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("repository {}/{} not found", owner, repo))?;
-
-    let storage = StorageNamespace {
-        repo_id: plombir_git_repo.id,
-        owner: canonical_owner,
-        repo: plombir_git_repo.name.clone(),
-    };
-    let namespace = format!("{}/{}", storage.owner, storage.repo);
-    let oci_repo = rg_db::ops::oci_ops::find_or_create_repo(
-        db,
-        plombir_git_repo.id,
-        &namespace,
-        plombir_git_repo.owner_id,
-    )
-    .await?;
-    Ok((oci_repo, storage))
+    admitted: &Admitted,
+) -> anyhow::Result<rg_db::entities::oci_repository::Model> {
+    if let Some(found) = find_oci_repo(db, admitted).await? {
+        return Ok(found);
+    }
+    let repository = &admitted.repository;
+    let (owner, name) = rg_core::repo::service::current_address(db, repository.id)
+        .await?
+        .ok_or_else(|| rg_core::error::not_found("repository"))?;
+    let address = format!("{owner}/{name}");
+    let created =
+        rg_db::ops::oci_ops::find_or_create_repo(db, repository.id, &address, repository.owner_id)
+            .await?;
+    Ok(created)
 }
 
 /// The token endpoint a challenge sends the client to, on this instance's

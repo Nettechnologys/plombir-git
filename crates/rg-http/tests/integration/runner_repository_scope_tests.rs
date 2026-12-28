@@ -382,7 +382,7 @@ async fn runner_can_only_receive_jobs_and_secrets_from_its_repository() {
     let job_a = pending_job(&db, repo_a, "a").await;
     assert!(job_b < job_a, "foreign job must be considered first");
 
-    let response_a = poll(&base, runner_a, &token_a, 1).await;
+    let response_a = poll(&base, runner_a, &token_a, 30).await;
     let status_a = response_a.status();
     let body_a = response_a
         .json::<serde_json::Value>()
@@ -409,7 +409,7 @@ async fn runner_can_only_receive_jobs_and_secrets_from_its_repository() {
     assert_eq!(persisted_b.status, "pending");
     assert_eq!(persisted_b.runner_id, None);
 
-    let response_b = poll(&base, runner_b, &token_b, 1).await;
+    let response_b = poll(&base, runner_b, &token_b, 30).await;
     let status_b = response_b.status();
     let body_b = response_b
         .json::<serde_json::Value>()
@@ -443,7 +443,7 @@ async fn rotated_secret_is_masked_from_stored_and_streamed_runner_logs() {
     .await;
     let job_id = pending_job(&db, repo_id, "rotation").await;
 
-    let response = poll(&base, runner_id, &runner_token, 1).await;
+    let response = poll(&base, runner_id, &runner_token, 30).await;
     assert_eq!(response.status(), StatusCode::OK);
     let issued = response.json::<serde_json::Value>().await.unwrap();
     assert_eq!(issued["variables"]["ROTATING"], old);
@@ -564,7 +564,7 @@ async fn maintenance_mode_hands_no_job_to_a_runner() {
         set_maintenance(&base, &owner_token, true).await.status(),
         StatusCode::OK
     );
-    let refused = poll(&base, runner_id, &token, 1).await;
+    let refused = poll(&base, runner_id, &token, 30).await;
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(status_of_job().await, "pending", "the poll claimed the job");
 
@@ -572,7 +572,7 @@ async fn maintenance_mode_hands_no_job_to_a_runner() {
         set_maintenance(&base, &owner_token, false).await.status(),
         StatusCode::OK
     );
-    let served = poll(&base, runner_id, &token, 1).await;
+    let served = poll(&base, runner_id, &token, 30).await;
     assert_eq!(served.status(), StatusCode::OK);
     let served: serde_json::Value = served.json().await.expect("the job is JSON");
     assert_eq!(served["job_id"], job_id);
@@ -598,7 +598,7 @@ async fn maintenance_mode_takes_the_reports_of_a_job_already_handed_out() {
     let (runner_id, token) = register_runner(&base, &owner_token, repository, "holder").await;
     let (other_id, other_token) = register_runner(&base, &owner_token, repository, "other").await;
     let job_id = pending_job(&db, repo_id, "a").await;
-    let taken = poll(&base, runner_id, &token, 1).await;
+    let taken = poll(&base, runner_id, &token, 30).await;
     assert_eq!(taken.status(), StatusCode::OK);
     let waiting_id = pending_job(&db, repo_id, "b").await;
     assert_eq!(

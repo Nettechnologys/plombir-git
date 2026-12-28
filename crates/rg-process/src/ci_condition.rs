@@ -120,22 +120,74 @@ impl Value {
             _ => Vec::new(),
         }
     }
-    fn from_json(value: serde_json::Value) -> Self {
-        match value {
-            serde_json::Value::Null => Self::Null,
-            serde_json::Value::Bool(value) => Self::Bool(value),
-            serde_json::Value::Number(value) => Self::Number(value.as_f64().unwrap_or(f64::NAN)),
-            serde_json::Value::String(value) => Self::String(value),
-            serde_json::Value::Array(items) => {
-                Self::List(items.into_iter().map(Self::from_json).collect())
+}
+
+/// What `fromJSON` reads. An object keeps the order it is written in, which that of
+/// a [`serde_json::Value`] does not; of a key that is there twice the last one
+/// counts.
+impl<'de> serde::Deserialize<'de> for Value {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Read;
+
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON")
             }
-            serde_json::Value::Object(entries) => Self::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key, Self::from_json(value)))
-                    .collect(),
-            ),
+
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+                Ok(Value::Bool(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+                Ok(Value::Number(value as f64))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+                Ok(Value::Number(value as f64))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+                Ok(Value::Number(value))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+                Ok(Value::String(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Value, E> {
+                Ok(Value::String(value))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut items: A,
+            ) -> Result<Value, A::Error> {
+                let mut list = Vec::new();
+                while let Some(item) = items.next_element()? {
+                    list.push(item);
+                }
+                Ok(Value::List(list))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> Result<Value, A::Error> {
+                let mut object = indexmap::IndexMap::<String, Value>::new();
+                while let Some((key, value)) = entries.next_entry()? {
+                    object.insert(key, value);
+                }
+                Ok(Value::Object(object.into_iter().collect()))
+            }
         }
+
+        deserializer.deserialize_any(Read)
     }
 }
 
@@ -860,11 +912,19 @@ pub fn evaluate_job_text(input: &str, context: &HashMap<String, String>) -> Resu
 }
 
 /// The value an expression evaluates to, with its type: what `fromJSON()` gives
-/// is a list or a mapping. Only the names `context` holds may be read.
-pub fn evaluate_value(input: &str, context: &HashMap<String, String>) -> Result<serde_json::Value> {
+/// is a list or a mapping, and the keys of a mapping in the order they are written
+/// in. Only the names `context` holds may be read.
+pub fn evaluate_value(
+    input: &str,
+    context: &HashMap<String, String>,
+) -> Result<(serde_json::Value, Vec<String>)> {
     let resolver = |name: &str| context.get(name).cloned().map(Value::String);
     let (value, _) = evaluate(input, &resolver, None, false)?;
-    Ok(value.into())
+    let order = match &value {
+        Value::Object(entries) => entries.iter().map(|(key, _)| key.clone()).collect(),
+        _ => Vec::new(),
+    };
+    Ok((value.into(), order))
 }
 
 /// Accept an expression [`evaluate_value`] can be asked for once the names
@@ -1616,8 +1676,8 @@ impl<'a, F: Fn(&str) -> Option<Value>> Parser<'a, F> {
                 }
                 let limit = "read at most 4 MiB of JSON with fromJSON()";
                 spend(&mut self.may_parse, json.len(), limit)?;
-                let read = serde_json::from_str(&json);
-                Value::from_json(read.context("fromJSON() was given a text that is not JSON")?)
+                serde_json::from_str::<Value>(&json)
+                    .context("fromJSON() was given a text that is not JSON")?
             }
             _ => bail!("unsupported condition function '{name}'"),
         })

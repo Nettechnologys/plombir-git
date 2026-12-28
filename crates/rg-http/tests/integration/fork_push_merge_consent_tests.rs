@@ -724,10 +724,10 @@ async fn a_called_workflow_of_a_fork_waits_for_approval() {
     )
     .await
     .unwrap();
-    let poll = async || {
+    let poll = async |seconds: u8| {
         f.http
             .get(format!(
-                "{}/api/v1/runners/{}/jobs/poll?timeout=1",
+                "{}/api/v1/runners/{}/jobs/poll?timeout={seconds}",
                 f.base, runner.id
             ))
             .bearer_auth(&runner_token)
@@ -764,13 +764,13 @@ async fn a_called_workflow_of_a_fork_waits_for_approval() {
             .unwrap()
     };
     assert_eq!(jobs().await, Vec::<i64>::new());
-    let nothing = poll().await;
+    let nothing = poll(1).await;
     assert!(!nothing.contains("building"), "{nothing}");
 
     f.approve_ci().await;
     f.settle().await;
     assert_eq!(jobs().await.len(), 1);
-    let job = poll().await;
+    let job = poll(30).await;
     assert!(job.contains("building"), "{job}");
     assert!(job.contains("kept-by-alice"), "{job}");
 }

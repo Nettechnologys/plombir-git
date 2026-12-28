@@ -69,7 +69,7 @@ async fn seed(base: &str, db: &DatabaseConnection, who: &str) -> (String, i64, i
     rg_db::ops::runner_ops::mark_polling_runner_online(db, runner.id)
         .await
         .unwrap();
-    rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(db, job.id, runner.id, &mask, None)
+    rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(db, &job, runner.id, &mask, None)
         .await
         .unwrap();
     (owner_token, runner.id, job.id, runner_token)

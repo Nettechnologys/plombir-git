@@ -74,6 +74,9 @@ struct JobSummaryResponse {
     timeout_seconds: Option<i64>,
     environment_id: Option<i64>,
     environment_name: Option<String>,
+    /// Where the job says it deployed to: the `environment.url` of an Actions job,
+    /// an http(s) address its workflow chose. Absent until its last step has ended.
+    environment_url: Option<String>,
     status: String,
     exit_code: Option<i32>,
     has_log: bool,
@@ -219,6 +222,7 @@ impl From<rg_db::ops::pipeline_ops::PipelineJobSummary> for JobSummaryResponse {
             timeout_seconds: job.timeout_seconds,
             environment_id: job.environment_id,
             environment_name: job.environment_name,
+            environment_url: job.environment_url,
             status: job.status,
             exit_code: job.exit_code,
             has_log: job.has_log,
@@ -272,6 +276,7 @@ impl JobSummaryResponse {
         self.when_condition = hidden_from_run();
         hide(&mut self.if_condition);
         hide(&mut self.environment_name);
+        self.environment_url = None;
         for step in &mut self.steps {
             step.name = hidden_from_run();
         }
@@ -1895,6 +1900,7 @@ mod tests {
             timeout_seconds: None,
             environment_id: Some(4),
             environment_name: Some(text()),
+            environment_url: Some(text()),
             status: text(),
             exit_code: Some(1),
             has_log: true,

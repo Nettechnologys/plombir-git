@@ -340,14 +340,9 @@ async fn an_npm_dist_tag_move_survives_a_writer_committing_mid_transaction() {
 
     moved.unwrap_or_else(|error| panic!("an unrelated commit broke the dist-tag move: {error:#}"));
     assert!(started.elapsed() >= HOLD, "nothing contended");
-    let tags = rg_core::package_registry::service::list_npm_dist_tags(
-        &db,
-        "disttagholder",
-        "packages",
-        "left-pad",
-    )
-    .await
-    .expect("read the tags back");
+    let tags = rg_core::package_registry::service::list_npm_dist_tags(&db, repo.id, "left-pad")
+        .await
+        .expect("read the tags back");
     assert_eq!(
         tags.get("stable").map(String::as_str),
         Some("1.0.0"),

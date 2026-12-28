@@ -1912,11 +1912,10 @@ fn no_runner_reason(labels: &[String]) -> String {
     }
 }
 
-/// End every active run whose pipeline settled without telling it — a job
-/// failed because its runner was lost (`rg_db::ops::pipeline_ops::fail_agent_run_jobs`),
-/// a pipeline cancelled behind the run's back — so its token goes now rather
-/// than at the next [`recover`] tick. Returns how many it ended; one that could
-/// not be ended does not hold up the others.
+/// End every active run whose pipeline settled without telling it — the server
+/// went down in between, or the pipeline was cancelled behind the run's back — so
+/// its token goes now rather than at the next [`recover`] tick. Returns how many it
+/// ended; one that could not be ended does not hold up the others.
 pub async fn settle_runs_of_settled_pipelines(
     db: &impl crate::db::DbPools,
     repo_root: &Path,
