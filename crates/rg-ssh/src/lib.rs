@@ -1443,7 +1443,9 @@ async fn receive_push(
         let place = room.try_acquire(session.source);
         place.map_err(|saturated| saturated.client_message().to_string())
     };
-    let mut arrived = ArrivedPush::receive(opened, stream, &staging, &policy, find_room).await?;
+    let idle_secs = push.shared.git_idle_timeout_secs;
+    let mut arrived =
+        ArrivedPush::receive(opened, stream, &staging, &policy, idle_secs, find_room).await?;
     if arrived.is_pending() {
         if let Err(saturated) = session.take() {
             arrived.refuse(saturated.client_message().to_string());
