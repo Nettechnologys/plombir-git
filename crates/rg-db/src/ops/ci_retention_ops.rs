@@ -212,10 +212,7 @@ pub async fn replace_cache_entry(
                         Ok(true)
                     }
                     Err(error) if crate::is_unique_violation(&error) => {
-                        transaction
-                            .rollback()
-                            .await
-                            .context("db: roll back a CI cache entry that is there already")?;
+                        crate::roll_back_failed(transaction, "a CI cache entry").await;
                         Ok(false)
                     }
                     Err(error) => Err(error).context("db: add CI cache entry"),

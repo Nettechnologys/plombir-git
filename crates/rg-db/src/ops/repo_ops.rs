@@ -607,17 +607,33 @@ pub async fn create_with_lfs_objects(
     model: RepoActiveModel,
     objects: Vec<(String, i64)>,
 ) -> Result<Repo> {
-    crate::contention::retry_transaction("create a repository", || {
-        create_once(db, model.clone(), objects.clone())
-    })
-    .await
+    let mut refused = 0;
+    loop {
+        let created = crate::contention::retry_transaction("create a repository", || {
+            create_once(db, model.clone(), objects.clone())
+        })
+        .await?;
+        if let Some(repo) = created {
+            return Ok(repo);
+        }
+        // Rolled back, but the database goes on counting from there.
+        refused += 1;
+        let named = super::repository_purge_ops::pending(db).await?.len();
+        anyhow::ensure!(
+            refused <= named,
+            "the database gives a new repository the number of a deleted one that is still \
+             being purged"
+        );
+    }
 }
 
+/// `None`, and nothing written, if the number of the new row is one of a repository
+/// that is still to be purged: what is in this one would be deleted with it.
 async fn create_once(
     db: &DatabaseConnection,
     mut model: RepoActiveModel,
     objects: Vec<(String, i64)>,
-) -> Result<Repo> {
+) -> Result<Option<Repo>> {
     let address = match (&model.owner_id, &model.org_id, &model.name) {
         (ActiveValue::Set(owner_id), org_id, ActiveValue::Set(name)) => {
             let org_id = match org_id {
@@ -647,6 +663,18 @@ async fn create_once(
         .insert(&transaction)
         .await
         .context("db: create repo")?;
+    if super::repository_purge_ops::is_named(&transaction, repo.id).await? {
+        tracing::warn!(
+            repo_id = repo.id,
+            "a new repository was given the number of a deleted one that is still being purged; \
+             taking the next"
+        );
+        transaction
+            .rollback()
+            .await
+            .context("db: roll back a repository with a number that is taken")?;
+        return Ok(None);
+    }
     if let Some((namespace, name)) = address {
         crate::ops::repo_redirect_ops::release(&transaction, namespace, &name).await?;
     }
@@ -683,7 +711,7 @@ async fn create_once(
         .collect();
     super::lfs_object_ops::insert_many(&transaction, objects).await?;
     crate::commit_transaction(transaction, "db: commit create repo").await?;
-    Ok(repo)
+    Ok(Some(repo))
 }
 
 /// Point `default_branch` at the branch the repository's Git `HEAD` names.

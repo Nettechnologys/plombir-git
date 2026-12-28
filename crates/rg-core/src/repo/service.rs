@@ -9951,7 +9951,7 @@ mod repository_deletion_tests {
         let refused = crate::user::service::delete_user(
             &db,
             &repo_root,
-            &blob_storage,
+            &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage,
             source.id,
             &crate::audit::AuditEvent::of_a_test(),
@@ -10385,7 +10385,6 @@ mod repository_deletion_tests {
         .expect("create source owner");
         let sandbox = tempfile::tempdir().expect("create repository root");
         let repo_root = sandbox.path().join("repos");
-        let blob_storage = LocalBlobStorage::new(&repo_root);
         let oci_storage = oci_storage_for(&repo_root);
 
         let repo = create_repo(&db, source.id, "abandoned", None, false, &repo_root, None)
@@ -10413,7 +10412,7 @@ mod repository_deletion_tests {
         crate::user::service::delete_user(
             &db,
             &repo_root,
-            &blob_storage,
+            &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage,
             source.id,
             &crate::audit::AuditEvent::of_a_test(),

@@ -763,7 +763,7 @@ pub async fn delete_account(
             let deleted = rg_core::user::service::delete_user(
                 &operation.db,
                 &operation.repo_root,
-                operation.blob_storage.as_ref(),
+                &operation.blob_storage,
                 operation.oci_storage.as_ref(),
                 user_id,
                 &audit,

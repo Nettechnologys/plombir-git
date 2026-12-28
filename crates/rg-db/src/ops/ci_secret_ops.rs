@@ -184,7 +184,7 @@ async fn upsert_once(
             Ok(Some(created))
         }
         Err(error) if crate::is_unique_violation(&error) => {
-            transaction.rollback().await?;
+            crate::roll_back_failed(transaction, "a CI secret").await;
             match find_by_repo_and_name(db, repo_id, environment_id, name).await? {
                 Some(model) => {
                     update_existing(db, model.id, model.repo_id, encrypted_value, now).await

@@ -1385,6 +1385,8 @@ async fn purge_deleted_repositories(
     pass: &mut RecoveryPass<'_>,
     report: &mut RecoveryReport,
 ) {
+    use crate::repo::purge::Purged;
+
     let repositories = match rg_db::ops::repository_purge_ops::pending(db).await {
         Ok(repositories) => repositories,
         Err(error) => {
@@ -1403,8 +1405,9 @@ async fn purge_deleted_repositories(
             continue;
         }
         match crate::repo::purge::purge(db, pass.repo_root, storage, repo_id).await {
-            Ok(true) => report.purged_repositories += 1,
-            Ok(false) => report.retained += 1,
+            Ok(Purged::Done) => report.purged_repositories += 1,
+            Ok(Purged::Busy) => report.retained += 1,
+            Ok(Purged::NotGone) => {}
             Err(error) => {
                 tracing::warn!(
                     repo_id,

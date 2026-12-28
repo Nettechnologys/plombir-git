@@ -3360,6 +3360,64 @@ async fn nothing_in_the_repositories_of_a_deleted_account_stays_on_every_backend
     assert_eq!(left(1).await, rows[1]);
 }
 
+/// W23S-N2: everything under a number on the list is deleted, so no new repository gets
+/// one, whatever the count of the database says.
+#[tokio::test]
+async fn a_new_repository_does_not_get_a_number_that_is_being_purged_on_every_backend() {
+    use rg_db::entities::repository_purge;
+    use rg_db::ops::repository_purge_ops;
+
+    let ours = fixture().await;
+    let db = &ours.db;
+    let (_, last) = fixture_beside(&ours).await;
+    // More of them than the tests beside this one can take before it does.
+    let named: Vec<i64> = (last + 1..=last + 30).collect();
+    repository_purge::Entity::insert_many(named.iter().map(|repo_id| {
+        repository_purge::ActiveModel {
+            repo_id: Set(*repo_id),
+            created_at: Set(chrono::Utc::now()),
+        }
+    }))
+    .exec_without_returning(db)
+    .await
+    .expect("name the numbers");
+
+    let another = || repository::ActiveModel {
+        owner_id: Set(ours.user_id),
+        name: Set(format!("next-{}", uuid::Uuid::new_v4().simple())),
+        is_private: Set(false),
+        default_branch: Set("main".to_string()),
+        stars_count: Set(0),
+        forks_count: Set(0),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    };
+    let created = rg_db::ops::repo_ops::create(db, another()).await;
+    for repo_id in &named {
+        repository_purge_ops::finish(db, *repo_id)
+            .await
+            .expect("let a number go");
+    }
+    if db.get_database_backend() == DatabaseBackend::Sqlite {
+        // The count goes back with the transaction: it is refused until the purge ends.
+        let error = created.expect_err("a number that is being purged was given out");
+        assert!(
+            format!("{error:#}").contains("still being purged"),
+            "{error:#}"
+        );
+        assert!(!repository_purge_ops::is_there(db, last + 1)
+            .await
+            .expect("look for the row"));
+    } else {
+        let given = created.expect("the next number that is free").id;
+        assert!(!named.contains(&given), "{given} of {named:?}");
+    }
+    rg_db::ops::repo_ops::create(db, another())
+        .await
+        .expect("a number is free again");
+}
+
 /// The database knows of every table whose rows say which repository they are of. One
 /// without a foreign key has to be in the purge, or its rows stay for good.
 #[tokio::test]
