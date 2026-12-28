@@ -56,6 +56,17 @@ struct Cache {
 /// or nested them deeper than any tool does, goes in any case: there is no telling
 /// how much it takes. How many went. This blocks.
 pub fn keep_within(roots: &[PathBuf], most: u64) -> io::Result<usize> {
+    let mut removed = 0;
+    for root in make_room(roots, most) {
+        removed += delete_set_aside(&root)?;
+    }
+    Ok(removed)
+}
+
+/// Take away from the jobs what [`keep_within`] deletes, and leave the deleting,
+/// which takes long, to [`crate::tool_cache::delete_in_background`]: in which of
+/// `roots` there is something to delete. This blocks.
+pub fn make_room(roots: &[PathBuf], most: u64) -> Vec<PathBuf> {
     let mut caches = Vec::new();
     for root in roots {
         if let Err(error) = look_into(root, &mut caches) {
@@ -68,7 +79,8 @@ pub fn keep_within(roots: &[PathBuf], most: u64) -> io::Result<usize> {
         .fold(0, u64::saturating_add);
     caches.retain(|cache| !cache.is_at_work);
     caches.sort_by_key(|cache| (cache.bytes.is_some(), cache.is_of_default, cache.used));
-    let mut touched: Vec<&Path> = Vec::new();
+    let mut touched: Vec<PathBuf> = Vec::new();
+    let mut taken = 0;
     for cache in &caches {
         if cache.bytes.is_some() && held <= most {
             break;
@@ -77,8 +89,9 @@ pub fn keep_within(roots: &[PathBuf], most: u64) -> io::Result<usize> {
             Ok(false) => {}
             Ok(true) => {
                 held = held.saturating_sub(cache.bytes.unwrap_or(0));
-                if !touched.contains(&cache.root.as_path()) {
-                    touched.push(&cache.root);
+                taken += 1;
+                if !touched.contains(&cache.root) {
+                    touched.push(cache.root.clone());
                 }
             }
             Err(error) => tracing::warn!(
@@ -88,14 +101,18 @@ pub fn keep_within(roots: &[PathBuf], most: u64) -> io::Result<usize> {
             ),
         }
     }
-    let mut removed = 0;
-    for root in touched {
-        removed += delete_set_aside(root)?;
+    if taken > 0 {
+        tracing::info!(
+            taken,
+            held,
+            most,
+            "took tool caches away: together they took more than allowed"
+        );
     }
     if held > most {
         tracing::debug!(held, most, "the tool caches in use take more than all may");
     }
-    Ok(removed)
+    touched
 }
 
 /// Add the caches in `root`.
@@ -322,6 +339,32 @@ mod tests {
         assert_eq!(there(&all), [true, false, false, false]);
         assert_eq!(keep_within(&roots, 0).unwrap(), 1);
         assert_eq!(there(&all), [false; 4]);
+    }
+
+    /// Deleting takes as long as it takes, and no job is to wait for it. Whoever was
+    /// to do it may be stopped before the end; the next does it.
+    #[test]
+    fn what_goes_is_out_of_the_way_before_it_is_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let feature = left(root.path(), "1", "refs/heads/feature", 100);
+        let roots = [root.path().to_path_buf()];
+        let waiting = || {
+            let names = names(root.path()).unwrap();
+            let set_aside =
+                |name: &&std::ffi::OsString| name.to_string_lossy().ends_with(".removed");
+            names.iter().filter(set_aside).count()
+        };
+        assert_eq!(make_room(&roots, 0), roots);
+        assert_eq!((there(&[&feature]), waiting()), (vec![false], 1));
+
+        // Nothing is over the limit any more, and it still goes.
+        assert_eq!(make_room(&roots, TWO), Vec::<PathBuf>::new());
+        crate::tool_cache::delete_in_background(roots.to_vec());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while waiting() > 0 {
+            assert!(std::time::Instant::now() < deadline, "it was not deleted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// The runner of a server has a root for each repository, and one limit.

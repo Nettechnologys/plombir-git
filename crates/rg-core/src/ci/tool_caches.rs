@@ -7,7 +7,7 @@
 //! it gets a copy of its own ([`rg_process::tool_cache`]).
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use rg_db::entities::pipeline;
@@ -74,7 +74,8 @@ async fn ref_of_pipeline(
 }
 
 /// The tool cache of the ref of `pipeline_id` in this server's own storage, for
-/// a job that is about to run. Others go when all take more than `most` bytes.
+/// a job that is about to run. Others go when all take more than `most` bytes, and
+/// the job does not wait until they are deleted.
 pub async fn of_pipeline(
     db: &DatabaseConnection,
     storage_root: &Path,
@@ -95,39 +96,32 @@ pub async fn of_pipeline(
     })
     .await?
     .context("make the tool cache of a ref")?;
-    if let Err(error) = keep_within(storage_root, most).await {
-        tracing::warn!(
-            error = %format!("{error:#}"),
-            "could not hold the tool caches to their limit; the next pass tries again"
-        );
+    if let Some(most) = most {
+        let made_room = async {
+            let roots = roots_in(storage_root).await?;
+            let make_room = move || rg_process::tool_cache_limit::make_room(&roots, most);
+            anyhow::Ok(tokio::task::spawn_blocking(make_room).await?)
+        };
+        match made_room.await {
+            Ok(roots) if roots.is_empty() => {}
+            Ok(roots) => tool_cache::delete_in_background(roots),
+            Err(error) => tracing::warn!(
+                error = %format!("{error:#}"),
+                "could not hold the tool caches to their limit; the next pass tries again"
+            ),
+        }
     }
     Ok(Some(cache))
 }
 
-/// Delete tool caches until those of all repositories take `most` bytes, as far as
-/// no job works with them. How many went.
-async fn keep_within(storage_root: &Path, most: Option<u64>) -> Result<usize> {
-    let Some(most) = most else {
-        return Ok(0);
-    };
+/// The directories of all repositories.
+async fn roots_in(storage_root: &Path) -> Result<Vec<PathBuf>> {
     let directory = storage_root.join(DIRECTORY);
-    let roots: Vec<_> = repositories_in(&directory)
-        .await?
+    let repositories = repositories_in(&directory).await?;
+    Ok(repositories
         .into_iter()
         .map(|repo_id| directory.join(repo_id.to_string()))
-        .collect();
-    let removed = tokio::task::spawn_blocking(move || {
-        rg_process::tool_cache_limit::keep_within(&roots, most)
-    })
-    .await?
-    .context("hold the tool caches to their limit")?;
-    if removed > 0 {
-        tracing::info!(
-            removed,
-            "deleted CI tool caches: together they took more than allowed"
-        );
-    }
-    Ok(removed)
+        .collect())
 }
 
 /// Delete the tool caches of deleted branches and repositories, and those no
@@ -151,7 +145,14 @@ pub async fn sweep(
             ),
         }
     }
-    Ok(removed + keep_within(storage_root, most).await?)
+    if let Some(most) = most {
+        let roots = roots_in(storage_root).await?;
+        let keep = move || rg_process::tool_cache_limit::keep_within(&roots, most);
+        removed += tokio::task::spawn_blocking(keep)
+            .await?
+            .context("hold the tool caches to their limit")?;
+    }
+    Ok(removed)
 }
 
 /// The repositories that have an entry in `directory`.

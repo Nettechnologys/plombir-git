@@ -273,8 +273,9 @@ What `RUNNER_TOOL_CACHE` keeps for each branch
 `plombir-git-runner/tool-caches` under `TMPDIR`, for all repositories and servers
 the runners there work for. One that no job used for 14 days is deleted. All of
 them together may take 20 GiB on the disk, or what `tool_cache_max_mb` says. When
-they take more, the runner deletes those no job used for longest, before the next
-job begins and every six hours. The one of a default branch goes only when no
+they take more, the runner deletes those no job used for longest, when the next
+job begins and every six hours. The job does not wait for that, and what a stopped
+runner did not get to is deleted when the next job begins. The one of a default branch goes only when no
 other is left, because new branches begin with a copy of it. One that a job works
 with is never deleted, so for as long as jobs run it may be more.
 

@@ -121,15 +121,17 @@ pub(crate) async fn tool_cache_of(
     let repository = format!("{server}\0{repository}");
     let root = cleanup_root().join(RUNNER_DIRECTORY);
     let opened = tokio::task::spawn_blocking(move || {
-        sweep_tool_caches(&root);
+        let caches = root.join(TOOL_CACHES_DIRECTORY);
+        set_aside_unused_tool_caches(&root);
         let cache = rg_process::tool_cache::ToolCache::of(
-            &root.join(TOOL_CACHES_DIRECTORY),
+            &caches,
             &repository,
             &reference,
             default.as_deref(),
         );
-        // This one is in use by now, so it is not among those that go.
-        keep_tool_caches_within(&root, most);
+        // This one is in use by now, so it is not among those that go. The job does
+        // not wait until they are gone.
+        keep_tool_caches_within(caches, most);
         cache
     })
     .await
@@ -146,16 +148,16 @@ pub(crate) async fn tool_cache_of(
     }
 }
 
-fn sweep_tool_caches(root: &Path) {
-    match rg_process::tool_cache::sweep(&root.join(TOOL_CACHES_DIRECTORY), |_| false) {
-        Ok(0) => {}
-        Ok(removed) => tracing::info!(removed, "deleted unused tool caches"),
-        Err(error) => tracing::warn!(%error, "failed to delete unused tool caches"),
+/// Take away from the jobs the tool caches that are not used any more.
+fn set_aside_unused_tool_caches(root: &Path) {
+    let caches = root.join(TOOL_CACHES_DIRECTORY);
+    if let Err(error) = rg_process::tool_cache::set_aside_unused(&caches, |_| false) {
+        tracing::warn!(%error, "failed to take unused tool caches away");
     }
     let shared = root.join(SHARED_TOOL_CACHE_DIRECTORY);
-    match rg_process::tool_cache::sweep_shared(&shared, &root.join(TOOL_CACHES_DIRECTORY)) {
+    match rg_process::tool_cache::set_aside_shared(&shared, &caches) {
         Ok(false) => {}
-        Ok(true) => tracing::info!("deleted the tool cache of an earlier version"),
+        Ok(true) => tracing::info!("the tool cache of an earlier version is deleted"),
         Err(error) => tracing::warn!(
             path = %shared.display(),
             %error,
@@ -164,19 +166,13 @@ fn sweep_tool_caches(root: &Path) {
     }
 }
 
-fn keep_tool_caches_within(root: &Path, most: Option<u64>) {
-    let Some(most) = most else {
-        return;
-    };
-    let roots = [root.join(TOOL_CACHES_DIRECTORY)];
-    match rg_process::tool_cache_limit::keep_within(&roots, most) {
-        Ok(0) => {}
-        Ok(removed) => tracing::info!(
-            removed,
-            "deleted tool caches: together they took more than allowed"
-        ),
-        Err(error) => tracing::warn!(%error, "failed to hold the tool caches to their limit"),
+/// Take tool caches away until those that are left take `most` bytes, and begin to
+/// delete all that were taken away.
+fn keep_tool_caches_within(caches: PathBuf, most: Option<u64>) {
+    if let Some(most) = most {
+        rg_process::tool_cache_limit::make_room(std::slice::from_ref(&caches), most);
     }
+    rg_process::tool_cache::delete_in_background(vec![caches]);
 }
 
 pub(crate) fn job_workspace_path(job_id: i64) -> PathBuf {
@@ -340,8 +336,9 @@ pub(crate) async fn keep_sweeping(mut unremoved: Unremoved, most: Option<u64>) {
         sweep_stale_job_entries(STALE_JOB_ENTRY_AGE, &mut unremoved).await;
         let root = cleanup_root().join(RUNNER_DIRECTORY);
         let swept = tokio::task::spawn_blocking(move || {
-            sweep_tool_caches(&root);
-            keep_tool_caches_within(&root, most);
+            set_aside_unused_tool_caches(&root);
+            let caches = root.join(TOOL_CACHES_DIRECTORY);
+            keep_tool_caches_within(caches, most);
         });
         if let Err(error) = swept.await {
             tracing::warn!(%error, "the sweep of the tool caches ended early");
@@ -446,9 +443,9 @@ async fn sweep_stale_job_entries_in(
 mod tests {
     use super::{
         cache_archive_path, cache_download_spool_path, job_artifact_path, job_mark_path,
-        job_processes_path, job_workspace_path_in, sweep_stale_job_entries_in, sweep_tool_caches,
-        workspace_download_spool_path, SweepReport, Unremoved, SHARED_TOOL_CACHE_DIRECTORY,
-        STALE_JOB_ENTRY_AGE, TOOL_CACHES_DIRECTORY,
+        job_processes_path, job_workspace_path_in, set_aside_unused_tool_caches,
+        sweep_stale_job_entries_in, workspace_download_spool_path, SweepReport, Unremoved,
+        SHARED_TOOL_CACHE_DIRECTORY, STALE_JOB_ENTRY_AGE, TOOL_CACHES_DIRECTORY,
     };
     use std::path::Path;
     use std::time::{Duration, SystemTime};
@@ -524,25 +521,25 @@ mod tests {
         // Installed lately, though the directory itself is as old as it gets.
         unused();
         date(&version, long_ago, SystemTime::now());
-        sweep_tool_caches(temp.path());
+        set_aside_unused_tool_caches(temp.path());
         assert!(node.is_file(), "a runner installed a tool lately");
 
         // Nothing lately, but nobody has watched it for long.
         unused();
-        sweep_tool_caches(temp.path());
+        set_aside_unused_tool_caches(temp.path());
         assert!(node.is_file(), "it was only just seen");
 
         date(&seen, long_ago, long_ago);
         date(&node, SystemTime::now(), long_ago);
-        sweep_tool_caches(temp.path());
+        set_aside_unused_tool_caches(temp.path());
         assert!(node.is_file(), "a job ran a tool lately");
 
         unused();
-        sweep_tool_caches(temp.path());
+        set_aside_unused_tool_caches(temp.path());
         assert!(node.is_file(), "a job ran a tool since it was seen");
 
         date(&seen, long_ago, long_ago);
-        sweep_tool_caches(temp.path());
+        set_aside_unused_tool_caches(temp.path());
         assert!(!shared.exists(), "nobody uses it");
         assert!(!seen.exists());
     }
