@@ -5730,10 +5730,6 @@ async fn attempt_auto_merge_of(
 pub struct MergedRef {
     /// The repository whose base branch moved (the PR's *base* repository).
     pub repo_id: i64,
-    /// Namespace of that repository — the user or organization name, i.e. the
-    /// `<owner>` of `<owner>/<repo>.git` under the repo root.
-    pub owner: String,
-    pub repo_name: String,
     pub update: RefUpdate,
     /// Whose merge it is, as in the `pull_request.merged` webhook: who asked for
     /// it, not who pushed the commit it was waiting for.
@@ -6053,7 +6049,6 @@ async fn merge_under_lock(
                 );
                 update_pr_merged(
                     pools,
-                    owner,
                     repo_name,
                     pr,
                     merger,
@@ -6150,7 +6145,6 @@ async fn settle_interrupted_merge(
     };
     let mut merged = announce_merged(
         pools,
-        owner,
         repo_name,
         completed,
         // Nothing written down says whose merge it was.
@@ -6596,7 +6590,6 @@ async fn merge_claimed_pr(
 
         return update_pr_merged(
             &pools,
-            owner,
             repo_name,
             pr,
             merger,
@@ -6631,7 +6624,6 @@ async fn merge_claimed_pr(
 
     update_pr_merged(
         &pools,
-        owner,
         repo_name,
         pr,
         merger,
@@ -7050,7 +7042,6 @@ async fn save_merged_row(db: &DatabaseConnection, merged: &PullRequest) -> Resul
 #[allow(clippy::too_many_arguments)]
 async fn update_pr_merged(
     db: &impl crate::db::DbPools,
-    owner: &str,
     repo_name: &str,
     pr: PullRequest,
     merged_by: Actor,
@@ -7087,7 +7078,6 @@ async fn update_pr_merged(
     };
     Ok(announce_merged(
         &pools,
-        owner,
         repo_name,
         completed,
         Some(merged_by),
@@ -7108,7 +7098,6 @@ async fn update_pr_merged(
 #[allow(clippy::too_many_arguments)]
 async fn announce_merged(
     pools: &crate::db::Db,
-    owner: &str,
     repo_name: &str,
     completed: Completed,
     merged_by: Option<Actor>,
@@ -7207,8 +7196,6 @@ async fn announce_merged(
             .and_then(|before| base_ref_update(&merged_pr.base_branch, before, &merge_commit_sha))
             .map(|update| MergedRef {
                 repo_id: merged_pr.repo_id,
-                owner: owner.to_string(),
-                repo_name: repo_name.to_string(),
                 update,
                 merged_by: merged_by.map(Actor::id),
             }),

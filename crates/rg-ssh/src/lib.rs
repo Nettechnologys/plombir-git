@@ -1388,8 +1388,8 @@ impl AdmitPush for PlaceForPush {
 }
 
 /// Per-push state the `git-receive-pack` branch needs beyond the byte stream:
-/// the policy enforced before the refs move, and the `owner`/`repo` the
-/// post-push hooks are keyed on.
+/// the policy enforced before the refs move, and the repository the post-push
+/// hooks are for.
 struct ReceivePackContext {
     /// Loaded by the same function the HTTP transport calls — mirror, branch
     /// and tag protection, other people's LFS locks.
@@ -1400,8 +1400,7 @@ struct ReceivePackContext {
     /// The LFS uploads into the repository: the push's own `pre-push` hook
     /// makes them, and the push is waited for as long as they go on.
     uploads: Arc<UploadActivity>,
-    owner: String,
-    repo_name: String,
+    repo_id: i64,
 }
 
 /// What spoke for an account on this connection — and therefore what can take
@@ -2051,10 +2050,7 @@ impl Handler for SshHandler {
         // into the streaming future below.
         let post_push = self.shared.post_push.clone();
         let hook_db = self.shared.db.clone();
-        let hook_repo_path = repo_full_path.clone();
-        let hook_target = receive_pack_context
-            .as_ref()
-            .map(|context| (context.owner.clone(), context.repo_name.clone()));
+        let hook_repo_id = receive_pack_context.as_ref().map(|context| context.repo_id);
         // The pushing account, for the watch fan-out inside the hooks. `None`
         // for a deploy key, which speaks for a repository rather than a person.
         let hook_pusher_id = receive_pack_context
@@ -2210,17 +2206,15 @@ impl Handler for SshHandler {
             // Outside the `result` branch by design — see `split_git_session`:
             // a push that landed owes these hooks even when the client is about
             // to get exit 1 for a report-status that never reached it.
-            if let (Some(ref_updates), Some(hooks), Some((owner, repo_name))) =
-                (applied_ref_updates, post_push, hook_target)
+            if let (Some(ref_updates), Some(hooks), Some(repo_id)) =
+                (applied_ref_updates, post_push, hook_repo_id)
             {
                 let delivery_tracker = hooks.delivery_tracker.clone();
                 delivery_tracker.spawn(async move {
                     hooks
                         .run(
                             &hook_db,
-                            &hook_repo_path,
-                            &owner,
-                            &repo_name,
+                            repo_id,
                             hook_pusher_id,
                             &ref_updates,
                         )
@@ -3063,8 +3057,6 @@ async fn load_receive_pack_context(
 ) -> std::result::Result<ReceivePackContext, GitServiceError> {
     let identity = identity.ok_or(GitServiceError::AuthenticationRequired)?;
     let actor_id = identity.user_id();
-    let (owner, repo_name) =
-        parse_repo_owner_name(repo_path).map_err(|_| GitServiceError::RepositoryNotFound)?;
     let mut policy = load_push_policy(shared, repo_id, actor_id).await?;
     policy.reload = Some(Arc::new(OpenPush {
         shared: shared.clone(),
@@ -3077,8 +3069,7 @@ async fn load_receive_pack_context(
         policy,
         actor_id,
         uploads: UploadActivity::of(repo_id),
-        owner,
-        repo_name,
+        repo_id,
     })
 }
 

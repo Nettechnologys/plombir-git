@@ -994,18 +994,15 @@ async fn delete_head_branch_of_merged(
     let owned_state = state.clone();
     let deleted = state
         .tracked_ref_operation(async move {
-            let (head_owner, head_repo, head_path, update) =
-                rg_core::repo::refs::delete_merged_head_branch(
-                    &owned_state.db,
-                    &owned_state.repo_root,
-                    &pr,
-                    actor_id,
-                )
-                .await?;
+            let (head_repo_id, update) = rg_core::repo::refs::delete_merged_head_branch(
+                &owned_state.db,
+                &owned_state.repo_root,
+                &pr,
+                actor_id,
+            )
+            .await?;
             owned_state.spawn_post_push_hooks(
-                head_path,
-                head_owner,
-                head_repo,
+                head_repo_id,
                 Some(actor_id),
                 rg_core::push_hooks::PushOrigin::of_current_credential(),
                 vec![update],

@@ -536,6 +536,9 @@ the repository's. From when they are all there until the branches are written, a
 rename, transfer or deletion answers `409`. A push that meets one of these, or an
 import into the repository, waits up to ten seconds and is then refused with `503`.
 
+What a push starts afterwards, such as pipelines, webhooks and the update of open pull
+requests, goes to the repository it was made to, under the name that one has by then.
+
 ## Tech stack
 
 | Layer | Choice | Version |

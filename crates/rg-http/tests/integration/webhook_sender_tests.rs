@@ -501,8 +501,6 @@ async fn a_pipeline_names_whose_change_it_ran_for() {
         by_owner,
         vec![rg_core::pull_request::MergedRef {
             repo_id,
-            owner: "owner".to_string(),
-            repo_name: "app".to_string(),
             update: rg_git::protocol::receive_pack::RefUpdate {
                 old_sha: "0".repeat(40),
                 new_sha: main,

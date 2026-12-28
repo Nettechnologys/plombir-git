@@ -1897,9 +1897,7 @@ pub(crate) async fn handle_git_receive_pack(
                     // report-status died on the wire still moved the branch, and a
                     // retry would only be told `Everything up-to-date`.
                     state.spawn_post_push_hooks(
-                        repo_path.clone(),
-                        owner.clone(),
-                        repo.clone(),
+                        repo_model.id,
                         actor_id,
                         push_origin,
                         ref_updates,
@@ -1952,9 +1950,7 @@ pub(crate) async fn handle_git_receive_pack(
                         )
                         .await;
                         state.spawn_post_push_hooks(
-                            repo_path.clone(),
-                            owner.clone(),
-                            repo.clone(),
+                            repo_model.id,
                             actor_id,
                             push_origin,
                             ref_updates,

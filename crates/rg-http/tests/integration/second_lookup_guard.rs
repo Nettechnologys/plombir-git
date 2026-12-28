@@ -31,6 +31,7 @@ const LOOKUPS: &[&str] = &[
     "find_in_namespace_in_any_case",
 ];
 
+/// Directories, and files of their own.
 const SCANNED: &[&str] = &[
     "rg-http/src",
     "rg-ssh/src",
@@ -40,6 +41,7 @@ const SCANNED: &[&str] = &[
     "rg-core/src/label",
     "rg-core/src/lfs",
     "rg-core/src/package_registry",
+    "rg-core/src/push_hooks.rs",
     "rg-core/src/review",
 ];
 
@@ -158,10 +160,15 @@ fn lookups(text: &str) -> BTreeMap<String, usize> {
 fn a_repository_is_looked_up_by_name_only_where_access_is_decided() {
     let crates = workspace_crates();
     let mut found = BTreeMap::new();
-    for dir in SCANNED {
+    for scanned in SCANNED {
+        let path = crates.join(scanned);
         let mut files = Vec::new();
-        rust_files(&crates.join(dir), &mut files);
-        assert!(!files.is_empty(), "nothing to read under {dir}");
+        if path.is_file() {
+            files.push(path);
+        } else {
+            rust_files(&path, &mut files);
+        }
+        assert!(!files.is_empty(), "nothing to read under {scanned}");
         for file in files {
             let text = std::fs::read_to_string(&file).expect("read source file");
             for (function, times) in lookups(&text) {

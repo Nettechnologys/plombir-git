@@ -100,8 +100,7 @@ async fn a_push_notifies_subscribed_watchers_but_not_the_pusher() {
     run_post_push_hooks(
         &db,
         &repo_root,
-        "pushowner",
-        "pushrepo",
+        repo.id,
         Some(pusher.id),
         &[accepted_push("refs/heads/main", &"a".repeat(40))],
     )
@@ -153,15 +152,7 @@ async fn a_rejected_ref_update_notifies_nobody() {
     rejected.status = "ng".to_string();
     rejected.message = "protected branch".to_string();
 
-    run_post_push_hooks(
-        &db,
-        &repo_root,
-        "rejectowner",
-        "rejectrepo",
-        Some(owner.id),
-        &[rejected],
-    )
-    .await;
+    run_post_push_hooks(&db, &repo_root, repo.id, Some(owner.id), &[rejected]).await;
 
     assert!(
         notified_events(&db, watcher.id).await.is_empty(),
@@ -213,8 +204,7 @@ async fn a_watcher_without_read_access_is_not_notified_about_a_push() {
     run_post_push_hooks(
         &db,
         &repo_root,
-        "privateowner",
-        "privaterepo",
+        repo.id,
         Some(owner.id),
         &[accepted_push("refs/heads/secret-branch", &"c".repeat(40))],
     )
@@ -409,8 +399,7 @@ async fn every_subscriber_is_notified_past_the_old_page_limit() {
     run_post_push_hooks(
         &db,
         &repo_root,
-        "capowner",
-        "caprepo",
+        repo.id,
         Some(owner.id),
         &[accepted_push("refs/heads/main", &"d".repeat(40))],
     )

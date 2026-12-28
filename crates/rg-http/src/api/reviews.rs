@@ -425,7 +425,6 @@ fn after_suggestions_applied(
     actor_id: i64,
     pr: &rg_db::entities::pull_request::Model,
     source_repo: &rg_db::entities::repository::Model,
-    source_namespace: &str,
     commit_sha: &str,
 ) {
     // `apply_suggestions` refuses a PR without a head SHA and always writes a
@@ -449,11 +448,7 @@ fn after_suggestions_applied(
     };
 
     state.spawn_post_push_hooks(
-        state
-            .repo_root
-            .join(format!("{source_namespace}/{}.git", source_repo.name)),
-        source_namespace.to_string(),
-        source_repo.name.clone(),
+        source_repo.id,
         Some(actor_id),
         // Inside the request that applied the suggestion: an agent run's
         // suggestion commit starts no pipeline by itself (ADR-0001 D4).
@@ -1437,14 +1432,7 @@ pub async fn apply_review_suggestion(
                 &actor,
             )
             .await?;
-            after_suggestions_applied(
-                &state,
-                actor_id,
-                &pr,
-                &source_repo,
-                &source_namespace,
-                &applied.commit_sha,
-            );
+            after_suggestions_applied(&state, actor_id, &pr, &source_repo, &applied.commit_sha);
             Ok(applied)
         })
         .await;
@@ -1537,14 +1525,7 @@ pub async fn apply_review_suggestions(
                 &actor,
             )
             .await?;
-            after_suggestions_applied(
-                &state,
-                actor_id,
-                &pr,
-                &source_repo,
-                &source_namespace,
-                &applied.commit_sha,
-            );
+            after_suggestions_applied(&state, actor_id, &pr, &source_repo, &applied.commit_sha);
             Ok(applied)
         })
         .await;
