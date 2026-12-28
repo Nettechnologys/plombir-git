@@ -63,9 +63,9 @@ const GIX_REF_METHODS = new Map([
 
 const CLASSIFIED_MOVERS = new Map(
   [
-    ['crates/rg-git/src/protocol/receive_pack.rs', 'update_ref', 'gix:reference', 'canonical_receive_pack'],
-    // For a push that takes a branch or a tag away, and for the server's own refs.
-    ['crates/rg-git/src/ref_deletion.rs', 'delete_refs', 'git:update-ref', 'ref_deletion'],
+    // What every change through it goes to; who calls it is a mover of its own.
+    ['crates/rg-git/src/ref_transaction.rs', 'change_refs', 'git:update-ref', 'ref_transaction'],
+    ['crates/rg-git/src/protocol/receive_pack.rs', 'change_refs_of', 'server:change_refs', 'canonical_receive_pack'],
     ['crates/rg-core/src/repo/service.rs', 'auto_init_repo', 'git:push', 'repository_initialization'],
     ['crates/rg-core/src/repo/service.rs', 'push_branch_with_lease', 'git:push', 'leased_server_side_publish'],
     ['crates/rg-core/src/repo/service.rs', 'set_bare_repo_head_to_branch', 'gix:edit_reference', 'head_metadata'],
@@ -76,11 +76,11 @@ const CLASSIFIED_MOVERS = new Map(
     ['crates/rg-core/src/repo/service.rs', 'prepare_edit_worktree', 'git:clone', 'scratch_clone'],
     ['crates/rg-core/src/repo/service.rs', 'prepare_edit_worktree', 'git:reset', 'scratch_clone'],
     ['crates/rg-core/src/pull_request/service.rs', 'git_rebase_merge', 'git:push', 'pull_request_merge_policy'],
-    ['crates/rg-core/src/pull_request/service.rs', 'advance_base_branch', 'gix:edit_references_as', 'pull_request_merge_policy'],
+    ['crates/rg-core/src/pull_request/service.rs', 'advance_base_branch', 'server:change_refs', 'pull_request_merge_policy'],
     ['crates/rg-core/src/pull_request/service.rs', 'run_fork_fetch', 'git:fetch', 'server_scratch_ref'],
     // The commits a pull request needs, under the server-private
     // `refs/plombir/`; `write_refs` refuses any other name (card_67ac65da9504).
-    ['crates/rg-git/src/kept_refs.rs', 'write_refs', 'gix:edit_references', 'kept_pull_request_commits'],
+    ['crates/rg-git/src/kept_refs.rs', 'write_refs', 'server:change_refs', 'kept_pull_request_commits'],
     ['crates/rg-core/src/pull_request/service.rs', 'bring_replay_home', 'git:fetch', 'object_transfer_only'],
     ['crates/rg-core/src/pull_request/service.rs', 'replay_rebase', 'git:clone', 'scratch_clone'],
     // The clone's own HEAD, at the commit the replay ended on.
@@ -123,6 +123,7 @@ const CLASSIFIED_MOVERS = new Map(
 const NOTHING_TO_KEEP = [
   'creation', // Of a repository that has no row yet, so nobody deletes from it.
   'deletion', // Takes a ref away.
+  'by_the_caller', // Every caller is a mover itself.
   'names_a_branch', // HEAD names a branch, not an object.
   'other_repository', // Not one that is served.
   'import', // Has the repository to itself (Subject::Repository).
@@ -139,14 +140,14 @@ const EDITORS = [
 ];
 
 const OBJECTS_KEPT_BY = new Map([
-  ['receive_pack.rs:update_ref', [
+  ['receive_pack.rs:change_refs_of', [
     [RECEIVE_PACK, 'process_push_with_rejections', 'keep_objects(repo_path, &commands.updates, policy)', 'under(kept, receive)'],
     [RECEIVE_PACK, 'receive_and_publish', 'index_pack_via_git(', 'check_and_write_refs(repo_path, updates, policy, incoming, Some(applied))'],
     [RECEIVE_PACK, 'apply_server_ref_updates', 'keep_objects(repo_path, &updates, policy)', 'under(kept, publish)'],
     [RECEIVE_PACK, 'check_and_write_refs', 'run_blocking(', 'enforce_connectivity('],
     [`${CORE}/branch_protection/push_rules.rs`, 'load_receive_pack_policy', 'keep_objects: Some(', 'objects::ObjectsOf(repo_id)'],
   ]],
-  ['ref_deletion.rs:delete_refs', 'deletion'],
+  ['ref_transaction.rs:change_refs', 'by_the_caller'],
   ['service.rs:auto_init_repo', 'creation'],
   ['service.rs:push_branch_with_lease', EDITORS],
   ['service.rs:set_bare_repo_head_to_branch', 'names_a_branch'],
@@ -296,13 +297,23 @@ function callArguments(source, code, open) {
 
 const variableCalls = [];
 
-// gix reads `packed-refs` before it locks it, also in 0.70.0, and writes back what it
-// read without the ref that goes. What `git gc` packed in between is lost, branches of
-// others among it (card_a91643041f41). An update does not write that file, but a fetch
-// told to write packed refs does.
-const WRITES_PACKED_REFS =
-  /\bChange\s*::\s*(?:Delete\b|\*|\{[^}]*\bDelete\b)|\bRefEdit\s*::\s*delete\w*|\.\s*delete\s*\(\s*\)|\bPackedRefs\s*::\s*DeletionsAnd\w+/g;
-const gixDeletions = [];
+// gix reads `packed-refs` before it locks it, also in 0.70.0. To delete a ref it writes
+// back what it read, without what `git gc` packed in between: branches of others are
+// lost (card_a91643041f41). To compare a ref with what it should be at it finds what
+// was there before, and overwrites the push that came in between.
+const BY_GIT_ONLY = new RegExp(
+  [
+    '\\bChange\\s*::\\s*(?:Delete\\b|\\*|\\{[^}]*\\bDelete\\b)',
+    '\\b(?:RefEdit|Reference)\\s*::\\s*delete\\w*',
+    '\\.\\s*delete\\s*\\(\\s*\\)',
+    '\\bPackedRefs\\s*::\\s*(?:DeletionsAnd\\w+|\\*|\\{)',
+    '\\.\\s*packed_refs\\s*\\(',
+    '\\brefs\\s*\\.\\s*transaction\\s*\\(',
+    '\\bPreviousValue\\s*::\\s*(?:Must\\w+|Existing\\w+|\\*|\\{)',
+  ].join('|'),
+  'g',
+);
+const byGix = [];
 
 function discoverMovers(file) {
   const bytes = readFileSync(file, 'utf8');
@@ -312,10 +323,10 @@ function discoverMovers(file) {
   const movers = [];
 
   if (!file.endsWith('_tests.rs')) {
-    for (const { index, 0: written } of code.matchAll(WRITES_PACKED_REFS)) {
+    for (const { index, 0: written } of code.matchAll(BY_GIT_ONLY)) {
       const line = code.slice(0, index).split('\n').length;
       const symbol = ownerAt(ranges, index)?.symbol ?? '<outside-function>';
-      gixDeletions.push(`${relative(file)}:${line} (${symbol}, ${written.replace(/\s+/g, ' ')})`);
+      byGix.push(`${relative(file)}:${line} (${symbol}, ${written.replace(/\s+/g, ' ')})`);
     }
   }
 
@@ -331,13 +342,19 @@ function discoverMovers(file) {
     });
   };
 
-  // The arguments of git stand before the repository it runs in.
-  const recordVariable = (index, args) => {
-    const at = args.findIndex(
-      (arg, position) =>
-        /^&?\s*[a-z_]\w*(?:\.as_slice\(\))?$/.test(arg) && /^(?:None$|Some\s*\()/.test(args[position + 1] ?? ''),
-    );
-    if (at < 0 || GIT_PLUMBING.includes(relative(file)) || file.endsWith('_tests.rs')) return;
+  // The arguments of git come first, behind the gateway for an `Invocation`, and the
+  // repository it runs in after them: as an option, or as a path. The hooks of a push
+  // are run on a database and a path, and are no git.
+  const argumentsAt = (args) => (/^&?\s*(?:self\s*\.\s*)?(?:git|gateway)$/.test(args[0]) ? 1 : 0);
+  const inAVariable = (args) => {
+    const [list = '', repository = ''] = args.slice(argumentsAt(args));
+    if (!/^&?\s*[a-z_]\w*(?:\.as_slice\(\))?$/.test(list)) return false;
+    if (/^(?:None$|Some\s*\()/.test(repository)) return true;
+    const path = /^&?\s*(?:self\s*\.\s*)?\w*(?:repo|path|dir|bare|tree)\w*(?:\.as_path\(\))?$/;
+    return path.test(repository) && !/^&?\s*(?:\w+_)?db$/.test(list);
+  };
+  const recordVariable = (index) => {
+    if (GIT_PLUMBING.includes(relative(file)) || file.endsWith('_tests.rs')) return;
     const owner = ownerAt(ranges, index);
     variableCalls.push({
       key: `${relative(file)}:${owner?.symbol ?? '<outside-function>'}`,
@@ -346,23 +363,24 @@ function discoverMovers(file) {
     });
   };
 
-  // The argument list is the first `&[...]` / `&vec![...]` argument: a plain
-  // gateway call takes it first, an `Invocation` takes the gateway first. A list
-  // behind the repository is the environment, and says nothing of the command.
   const runCall = /\.(?:run\w*|transfer|spawn_async)\s*\(/g;
   for (const match of code.matchAll(runCall)) {
     const open = code.indexOf('(', match.index);
     const args = callArguments(source, code, open);
-    const repository = args?.findIndex((arg) => /^(?:None$|Some\s*\()/.test(arg)) ?? -1;
-    const list = args?.find(
-      (arg, position) =>
-        (repository < 0 || position < repository) && /^&\s*(?:vec!\s*)?\[/s.test(arg),
-    );
-    if (!list && args) recordVariable(match.index, args);
+    if (args && inAVariable(args)) {
+      recordVariable(match.index);
+      continue;
+    }
+    const list = args?.[argumentsAt(args)];
     const command = list?.match(/^&\s*(?:vec!\s*)?\[\s*"([a-z-]+)"/s)?.[1];
     if (command && GIT_REF_COMMANDS.includes(command)) {
       record(match.index, `git:${command}`, list);
     }
+  }
+
+  for (const match of code.matchAll(/(?<!\bfn\s+)\bchange_refs\s*\(/g)) {
+    const args = callArguments(source, code, code.indexOf('(', match.index));
+    record(match.index, 'server:change_refs', args?.join(', ') ?? '');
   }
 
   const gixCall = /\.([a-z_]+)\s*\(/g;
@@ -391,9 +409,9 @@ const movers = files.flatMap(discoverMovers);
 const failures = [];
 const seen = new Set();
 
-for (const deletion of gixDeletions) {
+for (const change of byGix) {
   failures.push(
-    `${deletion} lets gix write packed-refs, which loses the refs that git packs at that moment: delete with rg_git::ref_deletion::delete_refs.`,
+    `${change} lets gix delete or compare a ref, which loses what git packs at that moment: use rg_git::ref_transaction::change_refs.`,
   );
 }
 

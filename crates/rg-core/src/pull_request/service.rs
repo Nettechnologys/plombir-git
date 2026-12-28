@@ -7911,8 +7911,7 @@ fn advance_base_branch(
     committer: gix::actor::SignatureRef<'_>,
     marks: &MergeMarks,
 ) -> Result<()> {
-    use gix::refs::transaction::{PreviousValue, RefEdit};
-    use gix::refs::{FullName, Target};
+    use rg_git::ref_transaction::{change_refs, RefChange, Was};
 
     // The edit of what a symbolic name stands for would be put behind the others,
     // and `landed` has to be the last.
@@ -7923,43 +7922,38 @@ fn advance_base_branch(
     while let Some(next) = branch.follow() {
         branch = next.map_err(|e| anyhow::anyhow!("failed to follow {base_ref}: {e}"))?;
     }
-    let mark = |name: &str| -> Result<RefEdit> {
-        let name: FullName = name
-            .try_into()
-            .map_err(|e| anyhow::anyhow!("invalid ref '{name}': {e}"))?;
-        Ok(RefEdit::update(
-            name,
-            to,
-            PreviousValue::Any,
-            "merge pull request",
-        ))
+    let (branch, old, new) = (
+        branch.name().as_bstr().to_string(),
+        from.to_string(),
+        to.to_string(),
+    );
+    let change = |name, was| RefChange {
+        name,
+        to: Some(&new),
+        was,
     };
-    let edits = [
-        mark(&marks.publishing)?,
-        RefEdit::update(
-            branch.name().to_owned(),
-            to,
-            PreviousValue::MustExistAndMatch(Target::Object(from)),
-            "merge pull request",
-        ),
-        mark(&marks.landed)?,
+    let changes = [
+        change(&marks.publishing, Was::Anything),
+        change(&branch, Was::At(&old)),
+        change(&marks.landed, Was::Anything),
     ];
     marks.moves_the_branch();
-    let give_up = std::time::Instant::now() + rg_git::kept_refs::REF_LOCK_WAIT;
-    while let Err(error) = repo.edit_references_as(edits.clone(), Some(committer)) {
+    let moved = change_refs(
+        repo.git_dir(),
+        &changes,
+        "merge pull request",
+        Some(committer),
+    );
+    if let Err(error) = moved {
         // Asked of the repository, not of the error: whoever held the lock may
         // have been the one to move the branch.
         let tip = branch_commit(repo, base_ref)?;
         if tip != Some(from) && tip != Some(to) {
-            tracing::warn!(base_ref, %error, "the base branch moved under a merge");
+            tracing::warn!(base_ref, error = %format!("{error:#}"),
+                "the base branch moved under a merge");
             return Err(base_moved(BASE_MOVED));
         }
-        if tip == Some(to) || !error.is_retryable() || std::time::Instant::now() >= give_up {
-            return Err(anyhow::anyhow!(
-                "failed to move {base_ref} to the merge: {error}"
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        return Err(error.context(format!("failed to move {base_ref} to the merge")));
     }
     marks.clear();
     Ok(())
