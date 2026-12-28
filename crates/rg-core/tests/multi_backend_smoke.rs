@@ -8928,8 +8928,7 @@ async fn neighbouring_issue_relabels_all_land() {
     for label in ["red", "green", "blue"] {
         rg_core::label::service::create_label(
             &db,
-            &username,
-            &repo_name,
+            repo.id,
             label.to_string(),
             "#000000".to_string(),
             None,

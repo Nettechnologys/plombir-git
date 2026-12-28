@@ -150,3 +150,48 @@ async fn an_issue_is_one_of_the_repository_the_request_was_let_in_to() {
         .unwrap();
     assert_eq!(comments.len(), 1, "a comment went to the other");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_label_is_one_of_the_repository_the_request_was_let_in_to() {
+    let f = Fixture::new().await;
+    let mut labels = Vec::new();
+    for (repo, mark) in Fixture::marked() {
+        let label = f
+            .make(
+                &format!("repos/alice/{repo}/labels"),
+                serde_json::json!({ "name": mark, "color": "#ff0000" }),
+            )
+            .await;
+        labels.push(label["id"].as_i64().unwrap());
+    }
+
+    // The second time its name is taken, and the refusal says which.
+    let another = serde_json::json!({ "name": format!("{OURS}-too"), "color": "#00ff00" });
+    let own = vec![
+        ("the labels", f.get("labels")),
+        ("a label", f.get(&format!("labels/{}", labels[0]))),
+        (
+            "a new label",
+            f.ask(reqwest::Method::POST, "labels").json(&another),
+        ),
+    ];
+    let theirs = format!("labels/{}", labels[1]);
+    let foreign = vec![
+        ("their label", f.get(&theirs)),
+        (
+            "an edit of their label",
+            f.ask(reqwest::Method::PATCH, &theirs)
+                .json(&serde_json::json!({ "color": "#0000ff" })),
+        ),
+    ];
+    assert_never_theirs(&f.db, f.ids, own, foreign).await;
+
+    let theirs = rg_db::ops::label_ops::list_by_repo(&f.db, f.ids[1])
+        .await
+        .unwrap();
+    let theirs: Vec<_> = theirs
+        .iter()
+        .map(|label| (label.name.as_str(), label.color.as_str()))
+        .collect();
+    assert_eq!(theirs, [(THEIRS, "#ff0000")], "the labels of the other");
+}

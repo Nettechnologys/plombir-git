@@ -35,6 +35,7 @@ const SCANNED: &[&str] = &[
     "rg-http/src",
     "rg-ssh/src",
     "rg-core/src/issue",
+    "rg-core/src/label",
     "rg-core/src/lfs",
     "rg-core/src/package_registry",
 ];

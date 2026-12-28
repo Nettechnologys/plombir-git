@@ -543,7 +543,6 @@ fn rg_core_resolve_repo_helpers_delegate_to_the_namespace_canon() {
         [
             "branch_protection/service.rs",
             "collaborator/service.rs",
-            "label/service.rs",
             "pull_request/service.rs",
             "review/service.rs",
         ],

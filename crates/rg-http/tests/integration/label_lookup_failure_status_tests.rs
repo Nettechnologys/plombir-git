@@ -7,8 +7,8 @@
 //! a broken `labels` query became "there is no such label" for the client *and*
 //! nothing at all for the operator — no 5xx, no log line, no alert.
 //!
-//! The fix types the two genuine "no such row" outcomes of
-//! `rg_core::label::service::{get_label, resolve_repo}` with
+//! The fix types the genuine "no such row" outcome of
+//! `rg_core::label::service::get_label` with
 //! `rg_core::error::NotFound` and lets `AppError::from` classify the rest. That
 //! also promotes the sibling `list_labels`, which used to answer `500` for a
 //! repository that simply does not exist.
@@ -59,9 +59,8 @@ async fn broken_label_lookup_is_not_reported_as_a_missing_label() {
         "the 404 body must be the fixed message, got: {body}"
     );
 
-    // ... and so is a repository that does not exist — the typed `resolve_repo`
-    // reports that as `NotFound`, where the untyped error used to reach
-    // `AppError::from` as a plain `anyhow` and become a 500 on `list_labels`.
+    // ... and so is a repository that does not exist, which used to be a 500 on
+    // `list_labels`.
     let resp = client
         .get(format!(
             "{base}/api/v1/repos/labelfail-owner/no-such-repo/labels"
