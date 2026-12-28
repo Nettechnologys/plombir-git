@@ -888,6 +888,27 @@ pub async fn end_runs(db: &impl crate::db::DbPools, people: &[i64], by: i64) -> 
     ended
 }
 
+/// [`end_runs`] for a transfer of `repo_id`: of everybody whose access was that of the
+/// namespace it has left.
+pub async fn end_runs_left_behind(
+    db: &impl crate::db::DbPools,
+    repo_id: i64,
+    by: i64,
+) -> RunsEnded {
+    match crate::agent::run::end_runs_left_behind(db, repo_id, Some(by)).await {
+        Ok(()) => RunsEnded::Now,
+        Err(error) => {
+            tracing::error!(
+                repo_id,
+                error = %format!("{error:#}"),
+                "the agent runs a transfer took the access of could not be stopped; recovery \
+                 will retry"
+            );
+            RunsEnded::WithinAMinute
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1088,8 +1088,8 @@ pub async fn transfer_leftovers(
     responses(
         (status = 200, description = "The repository at its new address; with `revoke_left_access`, \
           `revoked` lists what was taken away", body = serde_json::Value),
-        (status = 202, description = "The same change, and an agent run that rested on what was \
-          taken away is still going: `agent_runs_stopping` is true, and the run ends within a \
+        (status = 202, description = "The same change, and an agent run of somebody who has no \
+          access any more is still going: `agent_runs_stopping` is true, and the run ends within a \
           minute", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
@@ -1170,8 +1170,8 @@ pub async fn transfer_repo_handler(
             };
             operation.notification_hub.access_changed();
             let (repo, revoked) = done?;
-            let bots = rg_core::left_access::who_lost_access([], revoked.as_deref());
-            let runs = rg_core::left_access::end_runs(&operation.db_pools(), &bots, user_id).await;
+            let pools = operation.db_pools();
+            let runs = rg_core::left_access::end_runs_left_behind(&pools, repo.id, user_id).await;
             Ok::<_, anyhow::Error>((repo, revoked, runs))
         })
         .await;

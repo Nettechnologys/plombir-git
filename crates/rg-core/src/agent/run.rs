@@ -1364,13 +1364,35 @@ pub async fn end_runs_without_access(
         .into_iter()
         .map(|bot| bot.id)
         .collect();
+    let mut runs = rg_db::ops::agent_run_ops::active_runs(pools.read()).await?;
+    runs.retain(|run| {
+        run.triggered_by == user_id || run.bot_id == user_id || their_bots.contains(&run.bot_id)
+    });
+    end_those_without_access(&pools, runs, by).await
+}
+
+/// [`end_runs_without_access`] for everybody who worked in `repository_id`, once it has
+/// gone to another namespace. Its former members have no access there, and nobody lists
+/// them.
+pub async fn end_runs_left_behind(
+    db: &impl crate::db::DbPools,
+    repository_id: i64,
+    by: Option<i64>,
+) -> Result<()> {
+    let pools = db.owned();
+    let mut runs = rg_db::ops::agent_run_ops::active_runs(pools.read()).await?;
+    runs.retain(|run| run.repository_id == repository_id);
+    end_those_without_access(&pools, runs, by).await
+}
+
+async fn end_those_without_access(
+    pools: &crate::db::Db,
+    runs: Vec<agent_run::Model>,
+    by: Option<i64>,
+) -> Result<()> {
     let mut failed = None;
-    for run in rg_db::ops::agent_run_ops::active_runs(pools.read()).await? {
-        if run.triggered_by != user_id && run.bot_id != user_id && !their_bots.contains(&run.bot_id)
-        {
-            continue;
-        }
-        if let Err(error) = end_without_access(&pools, &run, by).await {
+    for run in runs {
+        if let Err(error) = end_without_access(pools, &run, by).await {
             failed = Some(error.context(format!("agent run {} goes on", run.id)));
         }
     }
