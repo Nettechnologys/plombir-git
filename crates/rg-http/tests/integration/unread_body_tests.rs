@@ -176,7 +176,7 @@ pub(crate) async fn a_job_and_another_runner(
     runner_ops::mark_polling_runner_online(db, holder.id)
         .await
         .unwrap();
-    pipeline_ops::assign_job_with_mask_snapshot(db, job.id, holder.id, &mask, None)
+    pipeline_ops::assign_job_with_mask_snapshot(db, &job, holder.id, &mask, None)
         .await
         .unwrap();
     (job.id, [(holder.id, holder_token), (other.id, other_token)])
