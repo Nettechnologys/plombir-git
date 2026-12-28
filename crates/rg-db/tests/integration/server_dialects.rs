@@ -2755,7 +2755,7 @@ async fn reactions_are_given_once_and_summed_up_on_every_backend() {
         _dir,
     } = fixture().await;
     let [_, comment, _, remark] = two_comments(&db, repo_id, user_id, 1).await;
-    let [_, silent, _, _] = two_comments(&db, repo_id, user_id, 2).await;
+    let [_, silent_comment, _, silent_remark] = two_comments(&db, repo_id, user_id, 2).await;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let mut people = Vec::new();
     for n in 0..12 {
@@ -2767,7 +2767,12 @@ async fn reactions_are_given_once_and_summed_up_on_every_backend() {
         people.push((person.id, name));
     }
 
-    for (kind, id) in [(CommentKind::Issue, comment), (CommentKind::Review, remark)] {
+    // The one without reactions is of the same kind. The number of another kind is
+    // that of a comment some other test may have written, and reacted to.
+    for (kind, id, silent) in [
+        (CommentKind::Issue, comment, silent_comment),
+        (CommentKind::Review, remark, silent_remark),
+    ] {
         let person = people[0].0;
         let at_once: Vec<_> = (0..8)
             .map(|_| {

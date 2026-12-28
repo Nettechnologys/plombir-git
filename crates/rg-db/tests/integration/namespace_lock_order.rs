@@ -9,17 +9,18 @@
 use std::time::Duration;
 
 use rg_db::entities::{
-    ci_environment, deploy_key, notification_delivery, organization, protected_branch,
-    protected_tag, repo_collaborator, repository, user,
+    ci_environment, deploy_key, notification, notification_delivery, organization,
+    protected_branch, protected_tag, repo_collaborator, repository, user,
 };
 use rg_db::ops::administration_ops::Asker;
+use rg_db::ops::notification_ops;
 use rg_db::ops::org_ops::{self, RemoveOrgMemberOutcome};
 use rg_db::ops::repo_ops::{self, MovedKeyPrefix, TransferLeaseBid, TransferOwnerOutcome};
 use rg_db::ops::user_ops;
 use rg_db::sea_orm::sea_query::Expr;
 use rg_db::sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, NotSet, PaginatorTrait, QueryFilter, QuerySelect,
-    Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, NotSet, PaginatorTrait,
+    QueryFilter, QuerySelect, Set, TransactionTrait,
 };
 
 /// Long enough for a statement that is not waiting to have finished.
@@ -223,6 +224,15 @@ impl Transfer {
             None,
         )
         .await
+    }
+
+    /// [`Self::commit`] as the server calls it: begun again when the database ends
+    /// it in favour of another transaction, of whichever test that may be.
+    async fn commit_as_served(
+        &self,
+        db: &DatabaseConnection,
+    ) -> anyhow::Result<TransferOwnerOutcome> {
+        rg_db::contention::retry_transaction("transfer a repository", || self.commit(db)).await
     }
 
     /// Whether `step` was admitted.
@@ -717,7 +727,7 @@ async fn a_transfer_into_an_organization_names_its_current_owner() {
         RemoveOrgMemberOutcome::Removed
     );
 
-    let outcome = transfer.commit(&db).await.unwrap();
+    let outcome = transfer.commit_as_served(&db).await.unwrap();
     let TransferOwnerOutcome::Transferred(moved) = outcome else {
         panic!("a transfer into an open organization was refused: {outcome:?}");
     };
@@ -771,7 +781,7 @@ async fn a_transfer_into_an_organization_outlives_its_former_owner() {
     assert!(user_ops::delete_by_id(&db, fixture.recorded).await.unwrap());
 
     let outcome = transfer
-        .commit(&db)
+        .commit_as_served(&db)
         .await
         .expect("the organization is open, whoever used to own it");
     assert!(
@@ -861,5 +871,147 @@ async fn an_organizations_repository_moves_though_its_former_owner_is_being_dele
         matches!(&outcome, TransferOwnerOutcome::Transferred(moved)
             if (moved.owner_id, moved.org_id) == (fixture.outsider, None)),
         "{outcome:?}"
+    );
+}
+
+/// card_cb5385aa9c29. Who may stop being an administrator holds the
+/// administrators, and nobody else: a change of one account does not keep
+/// everybody from signing in while it waits.
+///
+/// MySQL locks what it reads, not what it returns, and to find the
+/// administrators by what they are it reads every account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn a_change_of_one_account_leaves_the_others_alone_on_a_server() {
+    let (db, _temp, suffix) = setup().await;
+    let bystander = account(&db, &format!("nlq{suffix}")).await;
+    for (prefix, retires) in [("nlr", false), ("nls", true)] {
+        let leaving = account(&db, &format!("{prefix}{suffix}")).await;
+        let holder = db.begin().await.unwrap();
+        user::Entity::find_by_id(leaving)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap();
+        let changing_db = db.clone();
+        let changing = tokio::spawn(async move {
+            if retires {
+                user_ops::begin_user_retirement(&changing_db, leaving).await
+            } else {
+                user_ops::update_by_id(&changing_db, leaving, None, None, None, Some(false))
+                    .await
+                    .map(|changed| changed.is_some())
+            }
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(!changing.is_finished(), "baseline: the change is held");
+        let free = account_is_free(&db, bystander).await;
+        holder.rollback().await.unwrap();
+        assert!(
+            changing.await.unwrap().expect("change the account"),
+            "retires: {retires}: the account was there to change"
+        );
+        assert!(free, "retires: {retires}: a stranger's account was held");
+    }
+}
+
+/// Who makes an account an administrator tells the others, and a notice locks the
+/// account it goes to. Whoever gives the right waits for them without the account
+/// it is about: a demotion that has them may be on its way to it, and the database
+/// ended one of the two again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn a_promotion_takes_the_administrators_before_the_account_on_a_server() {
+    let (db, _temp, suffix) = setup().await;
+    let administrator = account(&db, &format!("nlu{suffix}")).await;
+    let set_right = |id: i64, is_admin: bool| {
+        user::Entity::update_many()
+            .col_expr(user::Column::IsAdmin, Expr::value(is_admin))
+            .filter(user::Column::Id.eq(id))
+            .exec(&db)
+    };
+    set_right(administrator, true).await.unwrap();
+    let promoted = account(&db, &format!("nlv{suffix}")).await;
+    let holder = db.begin().await.unwrap();
+    user::Entity::find_by_id(administrator)
+        .lock_exclusive()
+        .one(&holder)
+        .await
+        .unwrap();
+    let promoting_db = db.clone();
+    let promoting = tokio::spawn(async move {
+        user_ops::update_by_id(&promoting_db, promoted, None, None, Some(true), None).await
+    });
+    tokio::time::sleep(SETTLED).await;
+    assert!(
+        !promoting.is_finished(),
+        "baseline: the promotion waits for the administrator"
+    );
+    let free = account_is_free(&db, promoted).await;
+    holder.rollback().await.unwrap();
+    let account = promoting.await.unwrap().expect("promote the account");
+    assert!(account.is_some_and(|account| account.is_admin));
+    for id in [administrator, promoted] {
+        set_right(id, false).await.unwrap();
+    }
+    assert!(free, "the promotion holds the account while it waits");
+}
+
+/// Whoever deletes an issue removes the notifications about it, and holds no
+/// others while it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn forgetting_one_subject_leaves_other_notifications_alone_on_a_server() {
+    let (db, _temp, suffix) = setup().await;
+    let reader = account(&db, &format!("nlt{suffix}")).await;
+    let mut notes = Vec::new();
+    // Subjects of no issue there is, so that no other test asks for them.
+    for subject in [-reader, -reader - 1_000_000_000] {
+        let note = notification::ActiveModel {
+            user_id: Set(reader),
+            event_type: Set("issue".to_string()),
+            title: Set("Something happened".to_string()),
+            is_read: Set(false),
+            email_pending: Set(false),
+            subject_type: Set(Some("issue".to_string())),
+            subject_id: Set(Some(subject)),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("notify");
+        notes.push((note.id, subject));
+    }
+    let [(other, _), (note, subject)] = notes[..] else {
+        unreachable!("two were written");
+    };
+    let holder = db.begin().await.unwrap();
+    notification::Entity::find_by_id(note)
+        .lock_exclusive()
+        .one(&holder)
+        .await
+        .unwrap();
+    let forgetting_db = db.clone();
+    let forgetting = tokio::spawn(async move {
+        notification_ops::delete_for_subject(&forgetting_db, "issue", subject).await
+    });
+    tokio::time::sleep(SETTLED).await;
+    assert!(!forgetting.is_finished(), "baseline: the deletion is held");
+    let read = tokio::time::timeout(
+        PROMPT,
+        notification::Entity::update_many()
+            .col_expr(notification::Column::IsRead, Expr::value(true))
+            .filter(notification::Column::Id.eq(other))
+            .exec(&db),
+    )
+    .await;
+    holder.rollback().await.unwrap();
+    assert_eq!(forgetting.await.unwrap().expect("forget the subject"), 1);
+    assert_eq!(
+        read.expect("a notification about something else was held")
+            .expect("mark it read")
+            .rows_affected,
+        1
     );
 }
