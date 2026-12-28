@@ -12,9 +12,10 @@
 use rg_db::entities::user;
 use rg_db::ops::administration_ops::{self, NotAdministrator};
 use rg_db::ops::user_ops::{self, LastAdministrator};
+use rg_db::sea_orm::sea_query::Expr;
 use rg_db::sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    Set,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    PaginatorTrait, QueryFilter, Set, TransactionTrait,
 };
 
 struct TempDb {
@@ -235,7 +236,61 @@ async fn racing_removals_never_leave_a_server_instance_without_an_administrator(
         "the SQLite case runs by default"
     );
     racing_removals_leave_one_administrator(&url).await;
+    a_demotion_that_waited_decides_on_who_is_an_administrator_now(&url).await;
     administrators_who_demote_each_other(&url).await;
+}
+
+async fn set_right(on: &DatabaseTransaction, id: i64, is_admin: bool) {
+    user::Entity::update_many()
+        .col_expr(user::Column::IsAdmin, Expr::value(is_admin))
+        .filter(user::Column::Id.eq(id))
+        .exec(on)
+        .await
+        .expect("give or take the right");
+}
+
+/// While a demotion waits for the only administrator, the account it is about is
+/// made one and the other stops being one. It is the last by the time the
+/// demotion gets its turn, although the instance had another when it began.
+async fn a_demotion_that_waited_decides_on_who_is_an_administrator_now(url: &str) {
+    let db = open_database(url).await;
+    user::Entity::update_many()
+        .col_expr(user::Column::IsAdmin, Expr::value(false))
+        .exec(&db)
+        .await
+        .expect("begin without administrators");
+    let before = administrator(&db, "before").await;
+    let after = administrator(&db, "after").await;
+    let promoting = db.begin().await.unwrap();
+    set_right(&promoting, after, false).await;
+    promoting.commit().await.unwrap();
+
+    let promoting = db.begin().await.unwrap();
+    set_right(&promoting, before, true).await;
+    let demoting = {
+        let db = db.clone();
+        tokio::spawn(async move {
+            user_ops::update_by_id(&db, after, None, None, Some(false), None).await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!demoting.is_finished(), "baseline: the demotion waits");
+    set_right(&promoting, after, true).await;
+    set_right(&promoting, before, false).await;
+    promoting.commit().await.unwrap();
+
+    let demoted = demoting.await.unwrap();
+    assert!(
+        demoted.as_ref().is_err_and(is_last_administrator),
+        "the last administrator was demoted: {demoted:?}"
+    );
+    assert_eq!(open_administrators(&db).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_demotion_that_waited_does_not_take_the_right_from_the_last_administrator() {
+    let temp = TempDb::new();
+    a_demotion_that_waited_decides_on_who_is_an_administrator_now(&temp.url()).await;
 }
 
 /// Two of three administrators take the right from each other at once. One of them

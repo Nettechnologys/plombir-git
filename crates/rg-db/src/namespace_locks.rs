@@ -36,8 +36,9 @@
 //! Who follows this: every change of an organization's membership and the end
 //! of an account deletion ([`crate::ops::org_ops`], [`crate::ops::user_ops`]),
 //! both transactions of a repository transfer and the creation of a repository
-//! ([`crate::ops::repo_ops`]), and whoever writes a list of accounts into a
-//! rule or an environment ([`crate::user_grants`]). Whoever writes about a pull
+//! ([`crate::ops::repo_ops`]), whoever writes a list of accounts into a rule or
+//! an environment ([`crate::user_grants`]), and whoever gives an account the
+//! right of an administrator or takes it, who holds all of those. Whoever writes about a pull
 //! request into its timeline does it in a [`RepositoryTransaction`], and the
 //! timeline takes no other ([`crate::ops::pr_event_ops::record_in`]).
 

@@ -863,3 +863,86 @@ async fn an_organizations_repository_moves_though_its_former_owner_is_being_dele
         "{outcome:?}"
     );
 }
+
+/// card_cb5385aa9c29. Who may stop being an administrator holds the
+/// administrators, and nobody else: a change of one account does not keep
+/// everybody from signing in while it waits.
+///
+/// MySQL locks what it reads, not what it returns, and to find the
+/// administrators by what they are it reads every account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn a_change_of_one_account_leaves_the_others_alone_on_a_server() {
+    let (db, _temp, suffix) = setup().await;
+    let bystander = account(&db, &format!("nlq{suffix}")).await;
+    for (prefix, retires) in [("nlr", false), ("nls", true)] {
+        let leaving = account(&db, &format!("{prefix}{suffix}")).await;
+        let holder = db.begin().await.unwrap();
+        user::Entity::find_by_id(leaving)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap();
+        let changing_db = db.clone();
+        let changing = tokio::spawn(async move {
+            if retires {
+                user_ops::begin_user_retirement(&changing_db, leaving).await
+            } else {
+                user_ops::update_by_id(&changing_db, leaving, None, None, None, Some(false))
+                    .await
+                    .map(|changed| changed.is_some())
+            }
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(!changing.is_finished(), "baseline: the change is held");
+        let free = account_is_free(&db, bystander).await;
+        holder.rollback().await.unwrap();
+        assert!(
+            changing.await.unwrap().expect("change the account"),
+            "retires: {retires}: the account was there to change"
+        );
+        assert!(free, "retires: {retires}: a stranger's account was held");
+    }
+}
+
+/// Who makes an account an administrator tells the others, and a notice locks the
+/// account it goes to. Whoever gives the right waits for them without the account
+/// it is about: a demotion that has them may be on its way to it, and the database
+/// ended one of the two again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn a_promotion_takes_the_administrators_before_the_account_on_a_server() {
+    let (db, _temp, suffix) = setup().await;
+    let administrator = account(&db, &format!("nlu{suffix}")).await;
+    let set_right = |id: i64, is_admin: bool| {
+        user::Entity::update_many()
+            .col_expr(user::Column::IsAdmin, Expr::value(is_admin))
+            .filter(user::Column::Id.eq(id))
+            .exec(&db)
+    };
+    set_right(administrator, true).await.unwrap();
+    let promoted = account(&db, &format!("nlv{suffix}")).await;
+    let holder = db.begin().await.unwrap();
+    user::Entity::find_by_id(administrator)
+        .lock_exclusive()
+        .one(&holder)
+        .await
+        .unwrap();
+    let promoting_db = db.clone();
+    let promoting = tokio::spawn(async move {
+        user_ops::update_by_id(&promoting_db, promoted, None, None, Some(true), None).await
+    });
+    tokio::time::sleep(SETTLED).await;
+    assert!(
+        !promoting.is_finished(),
+        "baseline: the promotion waits for the administrator"
+    );
+    let free = account_is_free(&db, promoted).await;
+    holder.rollback().await.unwrap();
+    let account = promoting.await.unwrap().expect("promote the account");
+    assert!(account.is_some_and(|account| account.is_admin));
+    for id in [administrator, promoted] {
+        set_right(id, false).await.unwrap();
+    }
+    assert!(free, "the promotion holds the account while it waits");
+}
