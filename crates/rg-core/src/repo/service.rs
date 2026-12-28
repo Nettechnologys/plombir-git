@@ -111,6 +111,9 @@ impl Drop for StagedWorktree {
 /// Options for repository creation (aligned with Gitea's CreateRepoOption).
 #[derive(Debug, Clone)]
 pub struct CreateRepoOptions {
+    /// Who asks, to be asked for their right in the organization once more by the
+    /// transaction that writes the row. `None` is the server's own word.
+    pub by: Option<i64>,
     pub owner_id: i64,
     pub name: String,
     pub description: Option<String>,
@@ -1057,6 +1060,7 @@ pub async fn create_repo(
     create_repo_with_opts(
         db,
         CreateRepoOptions {
+            by: None,
             owner_id,
             name: name.to_string(),
             description: description.map(str::to_string),
@@ -1471,7 +1475,8 @@ where
     //
     // Except for a COMMIT nobody confirmed: the row may be there and name it
     // (card_8e7d85f9d48c).
-    let repo = match repo_ops::create(db, model).await {
+    let created = repo_ops::create_with_lfs_objects(db, opts.by, model, Vec::new()).await;
+    let repo = match created {
         Ok(repo) => repo,
         Err(error) if deletion_recovery::left_for_recovery(&error, "repository", &creation_id) => {
             return Err(error);
@@ -3554,7 +3559,8 @@ pub struct ForkedRepo {
     pub owner_name: String,
 }
 
-/// Fork `source_repo` into a namespace the caller has already authorized.
+/// Fork `source_repo` into a namespace the caller has already authorized. An
+/// organization is asked about once more by the transaction that writes the row.
 ///
 /// **The read gate on the source is the caller's**, which is why the source
 /// arrives as an already-resolved model rather than as a name to look up: the
@@ -3813,7 +3819,9 @@ pub async fn fork_repo(
         // this. The journal entry is still open, and the recovery pass that reads it
         // looks for the row. A request cancelled during the COMMIT ends the same
         // way, since nothing here is undone by being dropped.
-        let forked = match repo_ops::create_with_lfs_objects(db, model, copied.rows()).await {
+        let created =
+            repo_ops::create_with_lfs_objects(db, Some(user_id), model, copied.rows()).await;
+        let forked = match created {
             Ok(forked) => forked,
             Err(error)
                 if deletion_recovery::left_for_recovery(
@@ -7851,6 +7859,7 @@ mod repository_fts_tests {
 
     fn create_options(owner_id: i64, name: &str, description: &str) -> CreateRepoOptions {
         CreateRepoOptions {
+            by: None,
             owner_id,
             name: name.to_string(),
             description: Some(description.to_string()),
@@ -10633,6 +10642,9 @@ mod repository_deletion_tests {
         )
         .await
         .expect("create destination organization");
+        rg_db::ops::org_ops::add_org_member(&db, destination.id, source.id, "admin")
+            .await
+            .expect("let the source owner bring a repository in");
         let sandbox = tempfile::tempdir().expect("create repository root");
         let repo_root = sandbox.path().join("repos");
         let repo = create_repo(&db, source.id, "committed", None, false, &repo_root, None)

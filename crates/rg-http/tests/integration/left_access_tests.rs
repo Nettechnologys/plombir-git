@@ -814,11 +814,12 @@ struct OrgForge {
     owner: String,
     org: &'static str,
     db: sea_orm::DatabaseConnection,
+    repo_root: std::path::PathBuf,
 }
 
 impl OrgForge {
     async fn create(org: &'static str) -> Self {
-        let (base, db) = spawn_test_app_with_db().await;
+        let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
         let forge = Forge { base };
         let name = format!("{org}-owner");
         let (owner, _) = register_full(&forge.base, &name, &format!("{name}@example.com")).await;
@@ -827,6 +828,7 @@ impl OrgForge {
             owner,
             org,
             db,
+            repo_root,
         };
         this.post("/orgs", json!({ "name": org, "visibility": "private" }))
             .await;
@@ -1585,6 +1587,100 @@ async fn a_repository_is_not_moved_on_a_right_that_is_gone() {
     forge.expect(404, Method::GET, &branches, owner, None).await;
 }
 
+/// Nothing comes into an organization on it, and what was put on the disk for it is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_repository_enters_an_organization_on_a_right_that_is_gone() {
+    use sea_orm::ConnectionTrait;
+
+    let late = Late::create("into").await;
+    let (forge, db) = (&late.org.forge, &late.org.db);
+    for name in ["forked", "moved"] {
+        create_initialised_repo(&forge.base, &late.ann, name).await;
+    }
+    let create = |name: &str| {
+        let body = json!({ "name": name, "org": "into" });
+        (Method::POST, "/repos".to_string(), Some(body))
+    };
+    let from_ann = |name: &str, how: &str, body: Value| {
+        let path = format!("/repos/into-ann/{name}/{how}");
+        (Method::POST, path, Some(body))
+    };
+    let ways = [
+        ("made", create("made")),
+        (
+            "forked",
+            from_ann("forked", "fork", json!({ "org": "into" })),
+        ),
+        (
+            "moved",
+            from_ann("moved", "transfer", json!({ "new_owner": "into" })),
+        ),
+    ];
+    for (name, (method, path, body)) in ways {
+        let request = (method.clone(), path.clone(), body.clone());
+        late.refused_once(&late.ann, request, &late.role("member"))
+            .await;
+        let bare = late.org.repo_root.join(format!("into/{name}.git"));
+        assert!(!bare.exists(), "{name} was left on the disk");
+        let there = format!("/repos/into/{name}/branches");
+        assert_eq!(forge.status(&there, &late.org.owner).await, 404, "{name}");
+        if name != "made" {
+            let source = format!("/repos/into-ann/{name}/branches");
+            assert_eq!(forge.status(&source, &late.ann).await, 200, "{name}");
+        }
+        db.execute_unprepared(&late.role("admin"))
+            .await
+            .expect("raise");
+        let url = format!("{}/api/v1{path}", forge.base);
+        let (status, answer) = call(method, url, &late.ann, body).await;
+        assert!((200..300).contains(&status), "{name}: {status} {answer}");
+        assert!(bare.exists(), "{name}");
+    }
+
+    // An owner takes back what the members were allowed.
+    let members = |may: &str| format!("UPDATE organizations SET members_can_create_repos = {may}");
+    let (mia, _) = late.org.member("mia", "member").await;
+    db.execute_unprepared(&members("TRUE"))
+        .await
+        .expect("allow");
+    late.refused_once(&mia, create("theirs"), &members("FALSE"))
+        .await;
+    db.execute_unprepared(&members("TRUE"))
+        .await
+        .expect("allow");
+
+    // A member may create, but not where links still lead to another repository.
+    let renamed = Some(json!({ "name": "renamed" }));
+    let made = "/repos/into/made";
+    forge
+        .expect(200, Method::PATCH, made, &late.org.owner, renamed)
+        .await;
+    let vault = late.org.vault();
+    forge
+        .collaborator(&vault, &late.org.owner, "into-ann", "admin")
+        .await;
+    let rename = (
+        Method::PATCH,
+        format!("/repos/{vault}"),
+        Some(json!({ "name": "made" })),
+    );
+    for request in [create("made"), rename] {
+        let answer = late
+            .refused_once(&late.ann, request, &late.role("member"))
+            .await;
+        assert!(answer.to_string().contains("still leads"), "{answer}");
+        db.execute_unprepared(&late.role("admin"))
+            .await
+            .expect("raise");
+    }
+    assert_eq!(
+        forge
+            .status("/repos/into/vault/branches", &late.org.owner)
+            .await,
+        200
+    );
+}
+
 /// A repository that goes to another namespace says what goes on working for those whose
 /// access was the old one's, and takes it along when asked to. A grant on the repository
 /// itself goes with it, and so does what it covers.
@@ -1831,7 +1927,7 @@ impl Late {
         token: &str,
         (method, path, body): (Method, String, Option<Value>),
         lower: &str,
-    ) {
+    ) -> Value {
         use sea_orm::{ConnectionTrait, TransactionTrait};
 
         let withdrawal = self.org.db.begin().await.expect("a transaction");
@@ -1852,6 +1948,7 @@ impl Late {
             status, 403,
             "{method} {path} on a right that is gone: {answer}"
         );
+        answer
     }
 
     /// Every one of `requests` is refused when the right goes, and goes through with the

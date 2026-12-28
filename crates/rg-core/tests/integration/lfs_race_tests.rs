@@ -848,6 +848,7 @@ async fn a_fork_whose_commit_was_not_confirmed_keeps_what_it_may_need() {
     let now = chrono::Utc::now();
     let forked = rg_db::ops::repo_ops::create_with_lfs_objects(
         &fixture.db,
+        None,
         repository::ActiveModel {
             owner_id: Set(forker.id),
             name: Set(REPO.to_string()),

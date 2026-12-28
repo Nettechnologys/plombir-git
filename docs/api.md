@@ -567,8 +567,11 @@ list is for whoever may make the transfer; the webhooks of the organization stay
 The right to change a setting of a repository, a deploy key, a webhook or a mirror of it
 included, to rename, transfer or delete it, to add, change or remove a collaborator, a
 member or a team member, to create or delete a team, and to change or delete an
-organization is asked for once more in the transaction that writes it. A request that was on its way when
-the right was taken away answers `403`; one that was written first is in the list.
+organization is asked for once more in the transaction that writes it. So is the right to
+bring a repository into an organization, by creating, forking, transferring or importing
+one, and to give one a name that still leads to another. A request that was on its way when the right was taken away answers `403`; one
+that was written first is in the list. An import that is refused then ends as failed, and
+leaves no repository behind.
 
 Two things that have begun are not cut short. A `git` transfer or a download that was
 let in goes on to its end, and the next request is refused. A pass of a mirror that is

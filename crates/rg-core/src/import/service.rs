@@ -3256,8 +3256,11 @@ async fn run_gitlab_import(
 /// deletion retired — under the canonical `<owner>/<name>` the next repository
 /// of that name will claim (card_a3ce6a2363a7). An import that was accepted
 /// for a *new* name still creates it; only an anchored one refuses.
+///
+/// `by` is who asks for a new one, see [`crate::repo::service::CreateRepoOptions::by`].
 async fn resolve_or_create_target_repo(
     db: &DatabaseConnection,
+    by: Option<i64>,
     anchored_repo_id: Option<i64>,
     target_owner: &str,
     target_name: &str,
@@ -3300,14 +3303,26 @@ async fn resolve_or_create_target_repo(
         };
 
     // Create the repo via the repo service
-    let repo = crate::repo::service::create_repo(
+    let repo = crate::repo::service::create_repo_with_opts(
         db,
-        owner_id,
-        target_name,
-        None, // no description — imported repo
-        new_target_visibility == NewTargetVisibility::Private,
+        crate::repo::service::CreateRepoOptions {
+            by,
+            owner_id,
+            name: target_name.to_string(),
+            description: None,
+            is_private: new_target_visibility == NewTargetVisibility::Private,
+            org_id,
+            default_branch: Some("main".to_string()),
+            auto_init: false,
+            gitignores: None,
+            license: None,
+            readme: None,
+            issue_labels: None,
+            owner_display_name: String::new(),
+            git_author_name: None,
+            git_author_email: None,
+        },
         repo_root,
-        org_id,
     )
     .await?;
 
@@ -3327,6 +3342,7 @@ async fn target_of_import(
 ) -> Result<(i64, Importer)> {
     let (repo_id, created) = resolve_or_create_target_repo(
         db,
+        importer.asks_as(),
         task.repo_id,
         &task.target_owner,
         &task.target_name,
@@ -10446,6 +10462,7 @@ mod target_repo_resolution_tests {
         let error = resolve_or_create_target_repo(
             &closed_db,
             None,
+            None,
             "alice",
             "widgets",
             repo_root.path(),
@@ -10627,6 +10644,7 @@ mod import_target_lifecycle_tests {
 
         let error = resolve_or_create_target_repo(
             &db,
+            None,
             Some(1),
             "importer",
             "imported",
@@ -10833,6 +10851,7 @@ mod import_target_lifecycle_tests {
         let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
+            None,
             "importer",
             "fresh",
             repo_root.path(),
@@ -10849,6 +10868,56 @@ mod import_target_lifecycle_tests {
             repo_root.path().join("importer/fresh.git/HEAD").exists(),
             "the create branch no longer initialises the target repository"
         );
+    }
+
+    /// The import begins some time after it was asked for, and the right to create a
+    /// repository in the organization may be gone by then.
+    #[tokio::test]
+    async fn an_import_creates_nothing_in_an_organization_on_a_right_that_is_gone() {
+        let db = lifecycle_db().await;
+        db.execute_unprepared(
+            "INSERT INTO users(id, username, email, password_hash, is_admin, is_active, \
+             created_at, updated_at) VALUES(2, 'boss', 'boss@example.com', 'x', 0, 1, \
+             '2024-01-01 00:00:00', '2024-01-01 00:00:00')",
+        )
+        .await
+        .expect("seed the owner");
+        let org = org_ops::create_org(&db, "team", None, None, 2, "public")
+            .await
+            .expect("an organization");
+        org_ops::add_org_member(&db, org.id, 1, "member")
+            .await
+            .expect("a member");
+        let repo_root = tempfile::tempdir().expect("temporary repository root");
+        let resolve = async |by: Option<i64>, name: &str| {
+            resolve_or_create_target_repo(
+                &db,
+                by,
+                None,
+                "team",
+                name,
+                repo_root.path(),
+                Default::default(),
+            )
+            .await
+        };
+
+        let refusal = resolve(Some(1), "fresh").await.expect_err("a member");
+        assert!(
+            refusal.is::<rg_db::ops::administration_ops::NotAdministrator>(),
+            "{refusal:#}"
+        );
+        assert!(!repo_root.path().join("team/fresh.git").exists());
+        let row = crate::repo::service::find_repo_by_owner_name(&db, "team", "fresh").await;
+        assert!(row.expect("look for the row").is_none());
+
+        resolve(None, "by-the-operator")
+            .await
+            .expect("nobody asks here");
+        db.execute_unprepared("UPDATE organizations SET members_can_create_repos = 1")
+            .await
+            .expect("let the members create");
+        resolve(Some(1), "fresh").await.expect("with the right");
     }
 }
 
@@ -11405,6 +11474,7 @@ mod clone_effect_tests {
         let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
+            None,
             "importer",
             "fresh",
             &repo_root,
@@ -11473,6 +11543,7 @@ mod clone_effect_tests {
 
         let (repo_id, _) = resolve_or_create_target_repo(
             &db,
+            None,
             None,
             "importer",
             "occupied",
@@ -11666,6 +11737,7 @@ mod clone_effect_tests {
         let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
+            None,
             "importer",
             "legacy",
             &repo_root,
@@ -11722,6 +11794,7 @@ mod clone_effect_tests {
         let repo_root = directory.path().join("repo_root");
         let (repo_id, _) = resolve_or_create_target_repo(
             &db,
+            None,
             None,
             &owner,
             "settings-race",
@@ -11823,6 +11896,7 @@ mod clone_effect_tests {
         let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
+            None,
             "importer",
             "detached",
             &directory.path().join("repo_root"),
@@ -11859,6 +11933,7 @@ mod clone_effect_tests {
         let db = importing_user().await;
         let (repo_id, _) = resolve_or_create_target_repo(
             &db,
+            None,
             None,
             "importer",
             "unreadable",
@@ -11911,6 +11986,7 @@ mod clone_effect_tests {
 
         let (repo_id, _) = resolve_or_create_target_repo(
             &db,
+            None,
             None,
             "importer",
             "desynced",
@@ -11984,6 +12060,7 @@ mod clone_effect_tests {
         let (repo_id, _) = resolve_or_create_target_repo(
             &db,
             None,
+            None,
             "importer",
             "pristine",
             &repo_root,
@@ -12039,6 +12116,7 @@ mod clone_effect_tests {
 
         let (repo_id, _) = resolve_or_create_target_repo(
             &db,
+            None,
             None,
             "importer",
             "occupied",
@@ -12591,6 +12669,7 @@ mod failure_reason_tests {
         let task = super::clone_effect_tests::task_for(&db, &source_url, "target").await;
         let (repo_id, _) = resolve_or_create_target_repo(
             &db,
+            None,
             None,
             "importer",
             "target",
