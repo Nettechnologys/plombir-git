@@ -12016,6 +12016,7 @@ mod matrix_tests {
             "{ group: large }",
             "{ group: large, labels: linux }",
             "{ labels: [] }",
+            "{ labels: [linux, 42] }",
             "{ labels: { labels: linux } }",
         ] {
             let workflow = format!(
@@ -12044,6 +12045,11 @@ mod matrix_tests {
                     && message.contains("deploy")
                     && message.contains("runs-on"),
                 "the refusal must name the workflow, job, and runs-on: {message}"
+            );
+            assert_eq!(
+                message.contains("runs-on.labels"),
+                runs_on.starts_with("{ labels") || runs_on == "{}",
+                "{runs_on} is refused under the name it has in the file: {message}"
             );
         }
 

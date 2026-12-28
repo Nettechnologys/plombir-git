@@ -70,7 +70,9 @@ async fn mvn_deploys_a_release_and_a_snapshot_and_resolves_both() {
     let (registry, token) = registry("mvnliveowner", "maven").await;
     let sandbox = tempfile::tempdir().unwrap();
     let settings = sandbox.path().join("settings.xml");
-    let plugins = std::env::var(MAVEN_PLUGINS).ok();
+    let plugins = std::env::var(MAVEN_PLUGINS)
+        .ok()
+        .filter(|directory| !directory.is_empty());
     // Nothing listens there, so a plugin that is missing fails at once.
     let central = plugins.as_ref().map_or("", |_| {
         "<mirrors><mirror><id>central</id><mirrorOf>central</mirrorOf>\
