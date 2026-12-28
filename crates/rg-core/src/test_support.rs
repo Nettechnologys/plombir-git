@@ -534,6 +534,16 @@ pub(crate) fn hurry_git() {
     .expect("git gateway");
 }
 
+/// What git is given in the tests of LFS servers that say nothing: a transfer that
+/// moves is over in good time, and the objects get four seconds.
+pub(crate) fn hurry_transfers() {
+    rg_git::cli_gateway::init_global_gateway(rg_git::cli_gateway::GitTimeouts {
+        transfer_total: Duration::from_secs(4),
+        ..Default::default()
+    })
+    .expect("git gateway");
+}
+
 /// Files that do not compress, enough for [`spawn_unhurried_git_remote`] to be
 /// some seconds about them.
 pub(crate) fn write_a_lot(directory: &std::path::Path) {

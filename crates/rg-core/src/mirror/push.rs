@@ -72,6 +72,7 @@ use sea_orm::DatabaseConnection;
 use std::future::Future;
 use std::path::Path;
 
+use super::pause::{OutOfTime, Shortfall};
 use super::transport::MirrorTransportPolicy;
 use super::MAX_SYNC_INTERVAL_SECONDS;
 
@@ -724,27 +725,19 @@ async fn send_to_remote(
     };
 
     let uploaded = if pointers.is_empty() {
-        Ok(crate::lfs::upload::LfsUploadOutcome::default())
+        Ok(None)
     } else {
         upload_objects(&lfs, &remote, credentials.as_ref(), &pointers).await
     };
-    let lfs_shortfall = match uploaded {
-        Ok(outcome) if outcome.failed.is_empty() => {
-            if outcome.uploaded > 0 {
-                tracing::info!(
-                    repo_id = lfs.repository.id,
-                    uploaded = outcome.uploaded,
-                    "sent the LFS objects a push mirror pass brought pointers for"
-                );
-            }
-            None
-        }
-        Ok(outcome) => Some(super::lfs::describe_upload_shortfall(&outcome.failed)),
-        Err(error) => Some(format!(
-            "the LFS objects the pushed history points at could not be sent to the push \
-             mirror: {error:#}"
-        )),
-    };
+    let lfs_shortfall = uploaded.unwrap_or_else(|error| {
+        Some(Shortfall {
+            text: format!(
+                "the LFS objects the pushed history points at could not be sent to the push \
+                 mirror: {error:#}"
+            ),
+            out_of_time: None,
+        })
+    });
     // The next pass takes the refs the remote has for the objects behind them.
     if crate::blocking::is_stopping() {
         return (credentials, Err(crate::blocking::stopping()));
@@ -772,7 +765,11 @@ async fn send_to_remote(
     };
     let result = match (pushed, lfs_shortfall) {
         (Ok(()), None) => Ok(()),
-        (Ok(()), Some(shortfall)) => Err(anyhow::anyhow!("the refs were pushed, but {shortfall}")),
+        (Ok(()), Some(shortfall)) => Err(Shortfall {
+            text: format!("the refs were pushed, but {shortfall}"),
+            ..shortfall
+        }
+        .into()),
         (Err(error), None) => Err(error),
         (Err(error), Some(shortfall)) => Err(error.context(shortfall)),
     };
@@ -828,12 +825,14 @@ fn remote_tips(
         .collect())
 }
 
+/// Send the objects of `pointers`, and answer what did not go through.
 async fn upload_objects(
     lfs: &LfsSide<'_>,
     remote: &crate::net::GuardedGitRemote,
     credentials: Option<&GitCredentials>,
     pointers: &[crate::lfs::pointer::PointerInHistory],
-) -> Result<crate::lfs::upload::LfsUploadOutcome> {
+) -> Result<Option<Shortfall>> {
+    let limits = super::lfs::transfer_limits()?;
     let mut uploader = crate::lfs::upload::LfsUploader::new(
         lfs.storage,
         lfs.repo_root,
@@ -846,8 +845,36 @@ async fn upload_objects(
             )
         }),
         lfs.guard,
-    )?;
-    crate::blocking::unless_stopping(uploader.upload(pointers)).await
+    )?
+    .wait_at_most(limits.transfer_idle);
+    let began = std::time::Instant::now();
+    let limit = limits.transfer_total;
+    let outcome = super::lfs::within(limit, uploader.upload(pointers)).await?;
+    let sent = uploader.sent();
+    if sent > 0 {
+        tracing::info!(
+            repo_id = lfs.repository.id,
+            uploaded = sent,
+            "sent the LFS objects a push mirror pass brought pointers for"
+        );
+    }
+    let text = match &outcome {
+        None => format!(
+            "{} (`timeouts.remote_transfer_secs`): {sent} reached the push mirror, and the next \
+             pass sends the rest",
+            super::lfs::too_long(limit)
+        ),
+        Some(outcome) if outcome.failed.is_empty() => return Ok(None),
+        Some(outcome) => super::lfs::describe_upload_shortfall(&outcome.failed),
+    };
+    let ran_out = outcome.is_none() || uploader.ran_out_of_time();
+    Ok(Some(Shortfall {
+        text,
+        out_of_time: ran_out.then(|| OutOfTime {
+            lasted: began.elapsed(),
+            moved: sent > 0,
+        }),
+    }))
 }
 
 /// The refspecs a pass pushes: branches and tags only, never the server's own
@@ -1893,6 +1920,44 @@ mod tests {
         .await
         .unwrap();
         (db, repo_root, target, mirror)
+    }
+
+    /// card_b9a2561073e5: an LFS server that says nothing takes a place of the
+    /// scheduler too. The refs go out all the same.
+    #[tokio::test]
+    async fn a_push_mirror_whose_lfs_server_is_silent_waits_longer_every_time() {
+        use rg_db::ops::push_mirror_ops;
+
+        crate::test_support::hurry_transfers();
+        let directory = tempfile::tempdir().unwrap();
+        let (db, repo_root, target, mirror) =
+            a_mirror_with_an_object_to_send(directory.path()).await;
+        for (timed_out, minutes) in [(1, 10), (2, 20)] {
+            request_push_mirror_sync(&db, mirror.repo_id, mirror.id)
+                .await
+                .unwrap();
+            let policy = MirrorTransportPolicy::new(true);
+            let ran = push_due_mirrors(&db, &repo_root, 10, policy, KEY)
+                .await
+                .unwrap();
+            assert_eq!(ran, 1);
+            let row = push_mirror_ops::find_for_repo(&db, mirror.repo_id, mirror.id)
+                .await
+                .unwrap()
+                .unwrap();
+            let error = row.last_sync_error.as_deref().unwrap_or_default();
+            assert!(
+                error.contains(
+                    "the refs were pushed, but the LFS objects took longer than the 4 seconds"
+                ),
+                "{error}"
+            );
+            // The two are written a moment apart.
+            let waits = *row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
+            let waits = (waits + chrono::Duration::seconds(30)).num_minutes();
+            assert_eq!((row.timed_out_passes, waits), (timed_out, minutes));
+        }
+        assert!(rev(&target, "refs/heads/main").is_some());
     }
 
     /// W14N-N7: the refs a remote has stand for the objects behind them, and the

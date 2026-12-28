@@ -508,6 +508,8 @@ batch_size = 10
 # How long one clone, fetch or push between this server and a remote may take: an
 # import, a pass of a pull or push mirror. Has to be below 21600 (6 hours), or the
 # server does not start: after that another pass may take over the mirror.
+# The LFS objects of a mirror pass get as long again; what is not through by then
+# is left to the next pass.
 # remote_transfer_secs = 18000
 # How long such a transfer may go without moving anything. A mirror that runs into
 # either limit is left alone before it is tried again: for as long as the limit

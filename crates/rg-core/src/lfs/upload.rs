@@ -29,8 +29,10 @@
 //! read.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
+use futures::StreamExt as _;
 use rg_git::credentials::GitCredentials;
 
 use crate::blob_storage::BlobStorage;
@@ -40,6 +42,11 @@ use crate::lfs::fetch::{
 };
 use crate::lfs::pointer::PointerInHistory;
 use crate::lfs::service::{LfsObjectSource, LfsRepository};
+use tokio::sync::watch;
+use tokio_util::io::ReaderStream;
+
+/// How much of an object goes out at a time.
+const CHUNK_BYTES: usize = 64 * 1024;
 
 /// What one [`LfsUploader::upload`] did.
 #[derive(Debug, Default)]
@@ -57,6 +64,8 @@ pub struct LfsUploader<'a> {
     repo_root: &'a Path,
     source: LfsRepository<'a>,
     batch: LfsBatchClient<'a>,
+    /// How many objects it has sent.
+    sent: usize,
 }
 
 /// How one object ended up on the remote.
@@ -81,7 +90,25 @@ impl<'a> LfsUploader<'a> {
             repo_root,
             source,
             batch: LfsBatchClient::new("the push mirror", remote_url, credentials, guard)?,
+            sent: 0,
         })
+    }
+
+    /// Wait no longer than `idle` for a remote that has stopped taking an object,
+    /// if that is less than usual.
+    pub(crate) fn wait_at_most(mut self, idle: Duration) -> Self {
+        self.batch.wait_at_most(idle);
+        self
+    }
+
+    /// Whether the remote ran into a time limit with anything asked of it.
+    pub(crate) fn ran_out_of_time(&self) -> bool {
+        self.batch.ran_out_of_time()
+    }
+
+    /// How many objects it has sent, also in an [`Self::upload`] that was dropped.
+    pub(crate) fn sent(&self) -> usize {
+        self.sent
     }
 
     /// Give the remote every object of `pointers` it does not have yet.
@@ -103,7 +130,10 @@ impl<'a> LfsUploader<'a> {
                     .upload_one(entry, answer.get(&entry.pointer.oid))
                     .await?
                 {
-                    Ok(Sent::Uploaded) => outcome.uploaded += 1,
+                    Ok(Sent::Uploaded) => {
+                        outcome.uploaded += 1;
+                        self.sent += 1;
+                    }
                     Ok(Sent::AlreadyThere) => outcome.already_present += 1,
                     Err(reason) => {
                         tracing::warn!(
@@ -155,25 +185,26 @@ impl<'a> LfsUploader<'a> {
         let response = loop {
             // Built again for every try: a body is a stream, and a stream that
             // went out once is spent.
-            let body = match self.object_body(entry).await? {
+            let (moved, moves) = watch::channel(());
+            let body = match self.object_body(entry, moved).await? {
                 Ok(body) => body,
                 Err(reason) => return Ok(Err(reason)),
             };
-            let result = request
+            let request = request
                 .build(reqwest::Method::PUT, self.batch.credentials())
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                 // A length rather than a chunked body: object stores behind a
                 // signed `href` refuse an upload that does not announce one.
                 .header(reqwest::header::CONTENT_LENGTH, entry.pointer.size)
-                .body(body)
-                .send()
-                .await;
+                .body(body);
+            let result = send_while_it_moves(request, moves, self.batch.idle()).await;
             let transient = match &result {
                 Ok(response) => {
                     let status = response.status();
                     status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
                 }
-                Err(error) => error.is_connect() || error.is_timeout(),
+                Err(NotSent::Quiet(_)) => true,
+                Err(NotSent::Http(error)) => error.is_connect() || error.is_timeout(),
             };
             if !transient || attempt >= ATTEMPTS {
                 break result;
@@ -185,6 +216,11 @@ impl<'a> LfsUploader<'a> {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
+                match &error {
+                    NotSent::Quiet(_) => self.batch.note_out_of_time(),
+                    NotSent::Http(error) => self.batch.note(error),
+                }
+                let error = anyhow::Error::from(error);
                 tracing::warn!(
                     oid = %entry.pointer.oid,
                     error = %format!("{error:#}"),
@@ -229,6 +265,7 @@ impl<'a> LfsUploader<'a> {
                 response.status()
             ))),
             Err(error) => {
+                self.batch.note(&error);
                 tracing::warn!(
                     oid = %entry.pointer.oid,
                     error = %format!("{error:#}"),
@@ -241,12 +278,13 @@ impl<'a> LfsUploader<'a> {
         }
     }
 
-    /// This server's copy of `entry`, as a request body that streams it. The
-    /// outer `Err` is the blob store's; the inner one says this server has no
-    /// usable copy.
+    /// This server's copy of `entry`, as a request body that streams it and tells
+    /// `moved` of every piece that is taken. The outer `Err` is the blob store's;
+    /// the inner one says this server has no usable copy.
     async fn object_body(
         &self,
         entry: &PointerInHistory,
+        moved: watch::Sender<()>,
     ) -> Result<std::result::Result<reqwest::Body, String>> {
         let oid = &entry.pointer.oid;
         let expected = entry.pointer.size;
@@ -298,9 +336,7 @@ impl<'a> LfsUploader<'a> {
                 if length != expected {
                     return Ok(Err(mismatch(length)));
                 }
-                Ok(Ok(reqwest::Body::wrap_stream(
-                    tokio_util::io::ReaderStream::new(file),
-                )))
+                Ok(Ok(streamed(file, moved)))
             }
             LfsObjectSource::Local {
                 path,
@@ -320,7 +356,7 @@ impl<'a> LfsUploader<'a> {
                     })?
                     .into_std()
                     .await;
-                Ok(Ok(decompressing_body(file, path)))
+                Ok(Ok(decompressing_body(file, path, moved)))
             }
             LfsObjectSource::Bytes { data, compressed } => {
                 let data = if compressed {
@@ -336,10 +372,52 @@ impl<'a> LfsUploader<'a> {
                 if data.len() as u64 != expected {
                     return Ok(Err(mismatch(data.len() as u64)));
                 }
-                Ok(Ok(reqwest::Body::from(data)))
+                Ok(Ok(streamed(std::io::Cursor::new(data), moved)))
             }
         }
     }
+}
+
+/// Why there is no answer to an upload.
+#[derive(Debug, thiserror::Error)]
+enum NotSent {
+    /// Without its address: that of an object store is signed.
+    #[error(transparent)]
+    Http(reqwest::Error),
+    #[error("the remote took nothing of it, and gave no answer, for {0:?}")]
+    Quiet(Duration),
+}
+
+/// Send `request` for as long as something of its body `moves`, or it is answered,
+/// within `idle` each time.
+async fn send_while_it_moves(
+    request: reqwest::RequestBuilder,
+    mut moves: watch::Receiver<()>,
+    idle: Duration,
+) -> std::result::Result<reqwest::Response, NotSent> {
+    let answer = request.send();
+    tokio::pin!(answer);
+    let mut all_taken = false;
+    loop {
+        tokio::select! {
+            answer = &mut answer => {
+                return answer.map_err(|error| NotSent::Http(error.without_url()));
+            }
+            // The other end goes with the body.
+            moved = moves.changed(), if !all_taken => all_taken = moved.is_err(),
+            () = tokio::time::sleep(idle) => return Err(NotSent::Quiet(idle)),
+        }
+    }
+}
+
+/// A body of what `source` holds, telling `moved` of every piece that is taken.
+fn streamed(
+    source: impl tokio::io::AsyncRead + Send + 'static,
+    moved: watch::Sender<()>,
+) -> reqwest::Body {
+    reqwest::Body::wrap_stream(
+        ReaderStream::with_capacity(source, CHUNK_BYTES).inspect(move |_| moved.send_replace(())),
+    )
 }
 
 /// Whether `error` says the object is not in the store — as opposed to a
@@ -354,7 +432,11 @@ fn is_absent(error: &anyhow::Error) -> bool {
 
 /// A body that decompresses a zstd object on a blocking thread as the request
 /// reads it, a chunk at a time: an object may be gigabytes.
-fn decompressing_body(file: std::fs::File, path: std::path::PathBuf) -> reqwest::Body {
+fn decompressing_body(
+    file: std::fs::File,
+    path: std::path::PathBuf,
+    moved: watch::Sender<()>,
+) -> reqwest::Body {
     let (sender, receiver) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(8);
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
@@ -378,7 +460,7 @@ fn decompressing_body(file: std::fs::File, path: std::path::PathBuf) -> reqwest:
                 return;
             }
         };
-        let mut buffer = vec![0_u8; 64 * 1024];
+        let mut buffer = vec![0_u8; CHUNK_BYTES];
         loop {
             match decoder.read(&mut buffer) {
                 Ok(0) => break,
@@ -394,8 +476,138 @@ fn decompressing_body(file: std::fs::File, path: std::path::PathBuf) -> reqwest:
             }
         }
     });
-    reqwest::Body::wrap_stream(futures::stream::unfold(
-        receiver,
-        |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) },
-    ))
+    let pieces = futures::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    });
+    reqwest::Body::wrap_stream(pieces.inspect(move |_| moved.send_replace(())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    struct Loopback;
+
+    impl LfsSourceGuard for Loopback {
+        fn client_for(&self, _url: &str) -> Result<reqwest::ClientBuilder> {
+            Ok(crate::net::outbound_client_builder())
+        }
+    }
+
+    const PIECE: usize = 1024 * 1024;
+    const SIZE: usize = 32 * PIECE;
+
+    /// An LFS server that takes an object in pieces, with a pause of `pause` before
+    /// each; without one it takes nothing at all.
+    async fn serve(oid: String, pause: Option<Duration>) -> std::net::SocketAddr {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        // What waits in here is out of sight of whoever sends.
+        socket.set_recv_buffer_size(64 * 1024).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(16).unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let oid = oid.clone();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let (mut head, mut length) = (String::new(), 0);
+                    while stream.read_line(&mut head).await.unwrap() > 2 {
+                        let line = head.lines().last().unwrap().to_ascii_lowercase();
+                        if let Some(value) = line.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut answer = String::new();
+                    if head.starts_with("POST ") {
+                        let mut body = vec![0; length];
+                        stream.read_exact(&mut body).await.unwrap();
+                        let href = format!("http://{address}/object");
+                        answer = serde_json::json!({"objects": [{
+                            "oid": oid,
+                            "actions": {"upload": {"href": href}},
+                        }]})
+                        .to_string();
+                    } else {
+                        let Some(pause) = pause else {
+                            return std::future::pending().await;
+                        };
+                        assert_eq!(length, SIZE);
+                        let mut piece = vec![0; PIECE];
+                        for _ in 0..SIZE / PIECE {
+                            tokio::time::sleep(pause).await;
+                            stream.read_exact(&mut piece).await.unwrap();
+                        }
+                    }
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        address
+    }
+
+    /// What came of sending an object of [`SIZE`] to a server like [`serve`].
+    async fn upload(
+        compressed: bool,
+        pause: Option<Duration>,
+        idle: Duration,
+    ) -> (LfsUploadOutcome, bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = crate::blob_storage::instance_blob_storage(directory.path());
+        let oid = "ab".repeat(32);
+        let mut data = vec![7; SIZE];
+        if compressed {
+            data = zstd::encode_all(data.as_slice(), 1).unwrap();
+        }
+        let key = crate::lfs::service::lfs_object_key("owner", "name", &oid, compressed).unwrap();
+        storage.put(&key, &data).await.unwrap();
+        let address = serve(oid.clone(), pause).await;
+        let source = LfsRepository {
+            id: 1,
+            owner: "owner",
+            name: "name",
+        };
+        let remote = format!("http://{address}/a.git");
+        let mut uploader =
+            LfsUploader::new(&storage, directory.path(), source, &remote, None, &Loopback)
+                .unwrap()
+                .wait_at_most(idle);
+        let object = PointerInHistory {
+            pointer: crate::lfs::pointer::LfsPointer {
+                oid,
+                size: SIZE as u64,
+            },
+            path: "large.bin".to_string(),
+        };
+        let outcome = uploader.upload(&[object]).await.unwrap();
+        assert_eq!(uploader.sent(), outcome.uploaded);
+        (outcome, uploader.ran_out_of_time())
+    }
+
+    /// card_a0a359279084: an object may take longer than a remote may be silent, as long
+    /// as the remote goes on taking it.
+    #[tokio::test]
+    async fn an_object_may_take_as_long_as_it_moves() {
+        for compressed in [false, true] {
+            let began = std::time::Instant::now();
+            let idle = Duration::from_millis(1500);
+            let pause = Some(Duration::from_millis(100));
+            let (outcome, out_of_time) = upload(compressed, pause, idle).await;
+            assert_eq!(outcome.uploaded, 1, "{:?}", outcome.failed);
+            assert!(!out_of_time);
+            assert!(began.elapsed() > 2 * idle, "it was over too soon to tell");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_that_takes_nothing_has_run_out_of_time() {
+        let (outcome, out_of_time) = upload(false, None, Duration::from_millis(300)).await;
+        assert_eq!(outcome.failed.len(), 1);
+        assert!(out_of_time);
+    }
 }
