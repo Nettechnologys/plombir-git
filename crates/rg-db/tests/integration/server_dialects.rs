@@ -35,6 +35,7 @@ use rg_db::sea_orm::{
 
 mod job_turns;
 mod jobs_without_logs;
+mod skipped_pipelines;
 
 struct Fixture {
     db: DatabaseConnection,

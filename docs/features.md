@@ -161,6 +161,10 @@ not matter whether a person canceled it or a newer pipeline of the same
 `concurrency` group. A group name with `${{ github.ref }}` in it is each merge
 group's own.
 
+So does a pipeline [every job of which was skipped](ci.md#when-every-job-is-skipped):
+it has not checked the merge. Let a job run for the `merge_group` event, then
+enqueue the pull request again.
+
 If somebody else changes the base branch while the queue is merging, the entry
 goes back to its place and is built again on the new tip.
 

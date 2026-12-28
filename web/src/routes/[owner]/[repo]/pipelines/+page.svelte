@@ -1052,6 +1052,9 @@
             {#if selectedPipeline.waits_for && selectedPipeline.status !== 'canceled'}
               <div class="waits-for">{t('pipeline.waits_for', { id: String(selectedPipeline.waits_for) })}</div>
             {/if}
+            {#if selectedPipeline.status === 'skipped'}
+              <div class="all-skipped">{t('pipeline.all_skipped')}</div>
+            {/if}
           </div>
 
           <!-- Pipeline Flow Visualization -->

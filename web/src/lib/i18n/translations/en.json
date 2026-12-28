@@ -1230,6 +1230,7 @@
     "condition": "Condition",
     "condition_skipped": "Skipped by condition",
     "waits_for": "Waits for pipeline #{id}, which holds the same concurrency group",
+    "all_skipped": "Nothing was checked: every job of this pipeline was skipped. The condition of a job, or its log, says why. A branch rule that asks for a green pipeline and names no checks does not accept this one.",
     "no_pipelines": "No pipelines yet.",
     "hint": "Push a commit with {file} to trigger a pipeline.",
     "file": ".plombir-git-ci.yml",

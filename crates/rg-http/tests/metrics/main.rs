@@ -35,6 +35,7 @@ mod import_metric_funnel_tests;
 mod issue_closed_metric_tests;
 mod method_label_tests;
 mod repo_deletion_metric_tests;
+mod skipped_pipeline_metric_tests;
 
 /// Held for the length of any test that reads a process-global counter.
 ///

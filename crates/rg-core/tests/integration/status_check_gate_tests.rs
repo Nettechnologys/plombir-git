@@ -1114,3 +1114,98 @@ async fn a_report_from_outside_does_not_overrule_a_job() {
     let error = check().await.expect_err("the report on `build` is red");
     assert!(format!("{error}").contains("[\"build\"]"), "{error:#}");
 }
+
+/// card_76d60cbcebca: a pipeline every job of which was skipped has checked nothing, so
+/// a rule that asks for a green one and names no checks holds the merge, and says what
+/// to do. A pipeline an older server stored as a `success` is judged by its jobs.
+#[tokio::test]
+async fn a_pipeline_that_ran_nothing_does_not_open_a_rule_without_names() {
+    type Jobs = &'static [(&'static str, &'static str)];
+    let skipped: Jobs = &[("build", "skipped"), ("test", "skipped")];
+    let cases: &[(&str, Jobs, bool)] = &[
+        ("skipped", skipped, false),
+        ("success", skipped, false),
+        (
+            "success",
+            &[("build", "success"), ("test", "skipped")],
+            true,
+        ),
+        // It was allowed to fail, and it did run.
+        ("success", &[("build", "failed"), ("test", "skipped")], true),
+        ("success", GREEN, true),
+    ];
+    for (trigger, ref_name) in [("pull_request", PULL_REQUEST_REF), ("push", BRANCH_REF)] {
+        for (status, jobs, opens) in cases {
+            let what = format!("{trigger}, {status}, {jobs:?}");
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (db, repo_id, pr_id, _) = setup(directory.path()).await;
+            set_checks(&db, repo_id, "NULL").await;
+            let id = finished_pipeline(&db, repo_id, ref_name, trigger, status, jobs).await;
+
+            let judged = rg_core::branch_protection::service::check_merge_allowed(
+                &db,
+                directory.path(),
+                repo_id,
+                "main",
+                pr_id,
+            )
+            .await;
+            assert_eq!(judged.is_ok(), *opens, "{what}: {:?}", judged.err());
+            let Err(error) = judged else { continue };
+            assert!(
+                error.downcast_ref::<rg_core::error::Forbidden>().is_some(),
+                "{what}: {error:#}"
+            );
+            let error = error.to_string();
+            assert!(
+                error.contains(&format!("every job of pipeline #{id} was skipped"))
+                    && error.contains("let at least one job run"),
+                "{what}: {error}"
+            );
+        }
+    }
+}
+
+/// A rule that names its checks is answered by them: a skipped job has not passed, and
+/// a check that did, reported from outside, is not held back by a pipeline that had
+/// nothing to run.
+#[tokio::test]
+async fn named_checks_are_judged_beside_a_pipeline_that_ran_nothing() {
+    for status in ["skipped", "success"] {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (db, repo_id, pr_id, owner) = setup(directory.path()).await;
+        let check = || {
+            rg_core::branch_protection::service::check_merge_allowed(
+                &db,
+                directory.path(),
+                repo_id,
+                "main",
+                pr_id,
+            )
+        };
+        let jobs = [("build", "skipped"), ("lint", "skipped")];
+        finished_pipeline(
+            &db,
+            repo_id,
+            PULL_REQUEST_REF,
+            "pull_request",
+            status,
+            &jobs,
+        )
+        .await;
+        report(&db, repo_id, owner, "build", "success").await;
+        report(&db, repo_id, owner, "test", "success").await;
+        let error = check().await.expect_err("the job `build` was skipped");
+        assert!(
+            error
+                .to_string()
+                .contains("[\"build\"] are missing or failed"),
+            "{status}: {error:#}"
+        );
+
+        set_checks(&db, repo_id, "'[\"test\"]'").await;
+        check()
+            .await
+            .unwrap_or_else(|error| panic!("{status}: `test` has passed: {error:#}"));
+    }
+}
