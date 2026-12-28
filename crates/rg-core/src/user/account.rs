@@ -331,35 +331,43 @@ pub async fn promote_to_admin(
     // The promotion and the notice to the other administrators commit
     // together: a new administrator made from the host must not be silent
     // (L25), and a failed notice must not leave a silent administrator.
-    let txn = db.begin().await.context("begin the promotion")?;
-    let promoted = Entity::update_many()
-        .col_expr(Column::IsAdmin, sea_orm::sea_query::Expr::value(true))
-        .col_expr(
-            Column::UpdatedAt,
-            sea_orm::sea_query::Expr::value(Utc::now()),
+    //
+    // Begun again when the database ends it: telling the administrators locks
+    // their accounts after this one, and a demotion on a running server locks
+    // them before it.
+    let user = &user;
+    rg_db::contention::retry_transaction("promote an account", || async move {
+        let txn = db.begin().await.context("begin the promotion")?;
+        let promoted = Entity::update_many()
+            .col_expr(Column::IsAdmin, sea_orm::sea_query::Expr::value(true))
+            .col_expr(
+                Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now()),
+            )
+            .filter(Column::Id.eq(user.id))
+            .filter(Column::DeletedAt.is_null())
+            .filter(Column::IsActive.eq(true))
+            .filter(Column::BotOwnerId.is_null())
+            .exec(&txn)
+            .await
+            .context("promote the account to instance admin")?;
+        if promoted.rows_affected == 0 {
+            txn.rollback().await.ok();
+            return Err(crate::error::conflict(format!(
+                "the account '{}' changed while it was being promoted; look at it and run again",
+                user.username
+            )));
+        }
+        rg_db::ops::security_notification_ops::system_event(
+            &txn,
+            "account_authority_changed",
+            Some(user.id),
         )
-        .filter(Column::Id.eq(user.id))
-        .filter(Column::DeletedAt.is_null())
-        .filter(Column::IsActive.eq(true))
-        .filter(Column::BotOwnerId.is_null())
-        .exec(&txn)
-        .await
-        .context("promote the account to instance admin")?;
-    if promoted.rows_affected == 0 {
-        txn.rollback().await.ok();
-        return Err(crate::error::conflict(format!(
-            "the account '{}' changed while it was being promoted; look at it and run again",
-            user.username
-        )));
-    }
-    rg_db::ops::security_notification_ops::system_event(
-        &txn,
-        "account_authority_changed",
-        Some(user.id),
-    )
-    .await?;
-    txn.commit().await.context("commit the promotion")?;
-    Ok(AdminBootstrap::Promoted)
+        .await?;
+        txn.commit().await.context("commit the promotion")?;
+        Ok(AdminBootstrap::Promoted)
+    })
+    .await
 }
 
 /// Give `target_user_id` a new password chosen by an administrator, which its

@@ -38,6 +38,7 @@ use std::marker::PhantomData;
 use axum::extract::{FromRequest, FromRequestParts, Path, Request};
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
+use rg_db::ops::administration_ops::NotAdministrator;
 use rg_db::ops::repo_redirect_ops::{self, Namespace};
 
 use crate::error::AppError;
@@ -641,9 +642,7 @@ pub(crate) async fn require_namespace_create(
                 namespace_name: Some(user.username),
             })
         } else {
-            Err(AppError::forbidden(
-                "you may not create a repository under this owner",
-            ))
+            Err(AppError::forbidden(NotAdministrator::Newcomer.to_string()))
         };
     }
 
@@ -684,15 +683,11 @@ pub(crate) async fn require_namespace_create(
             // already `403` for all three, so a second wording bought the
             // caller a membership/existence split under a single code — an
             // oracle one level below where the route sweep looks.
-            None => Err(AppError::forbidden(
-                "you may not create a repository under this owner",
-            )),
+            None => Err(AppError::forbidden(NotAdministrator::Newcomer.to_string())),
         };
     }
 
-    Err(AppError::forbidden(
-        "you may not create a repository under this owner",
-    ))
+    Err(AppError::forbidden(NotAdministrator::Newcomer.to_string()))
 }
 
 /// Require the right to give `repo` the name `new_name`, on top of the
@@ -735,10 +730,7 @@ pub(crate) async fn require_rename_to(
 }
 
 fn address_still_followed() -> AppError {
-    AppError::forbidden(
-        "that name still leads to a repository that used to have it; only the account or the \
-         organization's owners and admins may reuse it",
-    )
+    AppError::forbidden(NotAdministrator::FollowedAddress.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -762,7 +754,10 @@ fn address_still_followed() -> AppError {
 /// Extracting `Path` here does not consume it: axum reads the captures out of
 /// the request extensions, so the handler can still take its own `Path<...>`
 /// for the segments it actually needs.
-async fn route_repo(parts: &mut Parts, state: &AppState) -> Result<(String, String), AppError> {
+pub(crate) async fn route_repo(
+    parts: &mut Parts,
+    state: &AppState,
+) -> Result<(String, String), AppError> {
     let Path(params) = Path::<HashMap<String, String>>::from_request_parts(parts, state)
         .await
         .map_err(|_| AppError::internal("route carries no path parameters to authorize against"))?;

@@ -91,40 +91,71 @@ impl StillOwns {
     }
 }
 
-/// Lock the open administrator accounts and touch `target`, and return the
-/// administrators as locked.
+/// Whether `account` is one of [`open_administrator`].
+fn is_open_administrator(account: &User) -> bool {
+    account.is_admin
+        && account.is_active
+        && account.deleted_at.is_none()
+        && account.bot_owner_id.is_none()
+}
+
+/// The accounts [`lock_administrators_and_touch`] is to lock, read before its
+/// transaction begins.
+///
+/// Before, because on MySQL the first plain read of a transaction fixes what all
+/// the later ones see. Nothing to read on SQLite, which locks no rows.
+async fn administrators_to_lock(db: &DatabaseConnection) -> Result<Vec<i64>> {
+    if db.get_database_backend() == DbBackend::Sqlite {
+        return Ok(Vec::new());
+    }
+    UserEntity::find()
+        .select_only()
+        .column(user::Column::Id)
+        .filter(open_administrator())
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: read administrators")
+}
+
+/// Hold the open administrators and `target` until `transaction` ends, and
+/// return the open administrators as they are now, by id.
 ///
 /// Every write that can take an administrator out of that set goes through
-/// here first, so two of them — two administrators demoting each other, one
-/// deleting the other — run one after the other and the second sees the first.
-/// The order differs by backend on purpose. PostgreSQL and MySQL lock the set
-/// first, ordered by id, so two such writes cannot deadlock on each other's
-/// target. SQLite has no row locks (SeaQuery omits `FOR UPDATE`) and serializes
-/// writers instead, but only from a transaction's first write. So there the
-/// touch comes first and the read happens under the write lock. With the read
-/// first, both would read "two administrators"; the loser would then be refused
-/// at its write with `SQLITE_BUSY_SNAPSHOT` and saved only by the callers'
-/// `retry_transaction` — the race test stays green that way too, so this order
-/// is what keeps the guarantee from resting on the retry.
+/// here first, and so does one that puts an account into it. So two of them — two
+/// administrators demoting each other, one deleting the other — run one after the
+/// other and the second sees the first.
+///
+/// A server locks the accounts one by one, by id (step 2 of
+/// [`crate::namespace_locks`]), and what they are is decided on the rows as
+/// locked. `known` only says which to lock ([`administrators_to_lock`]). It may
+/// be out of date: who has been demoted since does not count, and who has been
+/// promoted since is not counted, so that at worst a change is refused that the
+/// next request may make. `target` is always looked at: it may be the one that
+/// was promoted, and the last.
+///
+/// They are not locked by the condition itself. MySQL locks every row it reads
+/// on the way, and with no index to go by that is every account there is and the
+/// place where the next one is to be registered (card_cb5385aa9c29). PostgreSQL
+/// would not see a promotion committed while it waits for the first row.
+///
+/// SQLite has no row locks and serializes writers instead, but only from a
+/// transaction's first write. So there the account is touched first and the read
+/// happens under the write lock. With the read first, both would read "two
+/// administrators"; the loser would then be refused at its write with
+/// `SQLITE_BUSY_SNAPSHOT` and saved only by the callers' `retry_transaction` —
+/// the race test stays green that way too, so this order is what keeps the
+/// guarantee from resting on the retry.
 ///
 /// The set is "open" as everywhere else: administrator, active, not being
 /// retired, not a bot. A locked-out administrator still counts; the lock is
 /// temporary and an administrator can lift it.
 async fn lock_administrators_and_touch(
     transaction: &DatabaseTransaction,
+    known: &[i64],
     target: i64,
 ) -> Result<Vec<i64>> {
-    let lock = || {
-        UserEntity::find()
-            .select_only()
-            .column(user::Column::Id)
-            .filter(open_administrator())
-            .order_by_asc(user::Column::Id)
-            .lock_exclusive()
-            .into_tuple::<i64>()
-            .all(transaction)
-    };
-    let touch = || {
+    if transaction.get_database_backend() == DbBackend::Sqlite {
         UserEntity::update_many()
             .col_expr(
                 user::Column::SessionVersion,
@@ -132,15 +163,28 @@ async fn lock_administrators_and_touch(
             )
             .filter(user::Column::Id.eq(target))
             .exec(transaction)
-    };
-    if transaction.get_database_backend() == DbBackend::Sqlite {
-        touch().await.context("db: touch the account")?;
-        lock().await.context("db: read administrators")
-    } else {
-        let administrators = lock().await.context("db: lock administrators")?;
-        touch().await.context("db: touch the account")?;
-        Ok(administrators)
+            .await
+            .context("db: touch the account")?;
+        return UserEntity::find()
+            .select_only()
+            .column(user::Column::Id)
+            .filter(open_administrator())
+            .order_by_asc(user::Column::Id)
+            .into_tuple()
+            .all(transaction)
+            .await
+            .context("db: read administrators");
     }
+    let locked =
+        crate::namespace_locks::lock_accounts(transaction, known.iter().copied().chain([target]))
+            .await?;
+    let mut administrators: Vec<i64> = locked
+        .into_values()
+        .filter(is_open_administrator)
+        .map(|account| account.id)
+        .collect();
+    administrators.sort_unstable();
+    Ok(administrators)
 }
 
 /// Whether `target`, about to stop being an open administrator, is the last.
@@ -269,8 +313,9 @@ pub async fn begin_user_retirement_by_administrator(
 }
 
 async fn claim_user_retirement(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
+    let known = administrators_to_lock(db).await?;
     let txn = db.begin().await?;
-    let administrators = lock_administrators_and_touch(&txn, id).await?;
+    let administrators = lock_administrators_and_touch(&txn, &known, id).await?;
     if by.is_some_and(|by| !administrators.contains(&by)) {
         return refused(txn, NotAdministrator::Instance.into()).await;
     }
@@ -722,13 +767,20 @@ async fn update_for(
     let bio = &bio;
     let is_admin = &is_admin;
     let is_active = &is_active;
-    // Only a change that can take an administrator out of the open set waits
-    // for the others; a display-name edit does not serialize behind them.
-    let removes_authority = *is_admin == Some(false) || *is_active == Some(false);
+    // A display-name edit does not serialize behind the administrators. A change
+    // of a right does, also one that gives it: the administrators are told of it,
+    // and a notice locks the account it goes to. Taken after this one, that would
+    // meet a demotion that has them and waits for this one (card_cb5385aa9c29).
+    let changes_authority = is_admin.is_some() || is_active.is_some();
     crate::contention::retry_transaction("admin user update", || async move {
+        let known = if changes_authority {
+            administrators_to_lock(db).await?
+        } else {
+            Vec::new()
+        };
         let transaction = db.begin().await.context("db: begin admin user update")?;
-        let administrators = if removes_authority {
-            let administrators = lock_administrators_and_touch(&transaction, id).await?;
+        let administrators = if changes_authority {
+            let administrators = lock_administrators_and_touch(&transaction, &known, id).await?;
             if by.is_some_and(|by| !administrators.contains(&by)) {
                 return refused(transaction, NotAdministrator::Instance.into()).await;
             }

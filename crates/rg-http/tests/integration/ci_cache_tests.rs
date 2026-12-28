@@ -7,7 +7,7 @@ use sea_orm::{
 };
 use sha2::{Digest, Sha256};
 
-async fn create_private_repo(base: &str, token: &str, name: &str) -> i64 {
+pub async fn create_private_repo(base: &str, token: &str, name: &str) -> i64 {
     let client = reqwest::Client::new();
     let resp = client
         .post(format!("{}/api/v1/repos", base))

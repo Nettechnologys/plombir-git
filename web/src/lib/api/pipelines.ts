@@ -93,11 +93,11 @@ export const pipelines = {
   job: (owner: string, repo: string, pipelineId: number, jobId: number) =>
     request<any>(`${repoPath(owner, repo)}/pipelines/${pipelineId}/jobs/${jobId}`),
   jobLog: (owner: string, repo: string, pipelineId: number, jobId: number, offset = 0, limit = 262144) =>
-    request<{ content: string; offset: number; next_offset: number; total_length: number }>(
+    request<{ content: string; offset: number; next_offset: number; total_length: number; log_removed_at?: string }>(
       `${repoPath(owner, repo)}/pipelines/${pipelineId}/jobs/${jobId}/log${qs({ offset, limit })}`,
     ),
   jobStepLog: (owner: string, repo: string, pipelineId: number, jobId: number, number: number) =>
-    request<{ number: number; status: string; content: string }>(
+    request<{ number: number; status: string; content: string; log_removed_at?: string }>(
       `${repoPath(owner, repo)}/pipelines/${pipelineId}/jobs/${jobId}/steps/${number}/log`,
     ),
   play: (owner: string, repo: string, pipelineId: number, jobId: number) =>

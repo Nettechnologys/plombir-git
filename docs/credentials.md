@@ -66,6 +66,8 @@ whose holder has just proved who they are; one signed in longer ago is answered
 | CI runner | `POST /api/v1/runners/{id}/heartbeat` | Bearer | 401 | 401 | 401 | 401 | 403 | 401 | 403 | 403 | 401 | 200 | 401 | 401 | 401 | 401 |
 | Git LFS objects | `POST /api/v1/repos/{owner}/{name}/lfs/objects/batch` | Bearer | 401 | 200 | 200 | 200 | 403 | 200 | 403 | 200 | 401 | 404 | 404 | 200 | 404 | 404 |
 | Git LFS locks | `GET /api/v1/repos/{owner}/{name}/lfs/locks` | Bearer | 401 | 200 | 200 | 200 | 403 | 200 | 403 | 403 | 401 | 404 | 404 | 200 | 404 | 404 |
+| Git LFS locks | `POST /api/v1/repos/{owner}/{name}/lfs/locks` | Bearer | 401 | 201 | 201 | 201 | 403 | 201 | 403 | 403 | 401 | 404 | 404 | 403 | 404 | 404 |
+| Git LFS locks | `POST /api/v1/repos/{owner}/{name}/lfs/locks/verify` | Bearer | 401 | 200 | 200 | 200 | 403 | 200 | 403 | 200 | 401 | 404 | 404 | 403 | 404 | 404 |
 | Notification socket | `GET /api/v1/ws/notifications` | Bearer | 401 | 101 | 401 | 403 | 401 | 401 | 403 | 403 | 401 | 401 | 401 | 401 | 401 | 401 |
 | Notification socket | `GET /api/v1/ws/notifications` | Subprotocol | 401 | 101 | 101 | 401 | 401 | 401 | 401 | 401 | 401 | 401 | 401 | 401 | 401 | 401 |
 | Job log socket | `GET /api/v1/ws/job/{job_id}` | Bearer | 401 | 101 | 401 | 401 | 403 | 401 | 403 | 403 | 401 | 401 | 401 | 401 | 401 | 401 |

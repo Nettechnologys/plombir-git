@@ -341,7 +341,8 @@ function queryParamType(type) {
  *
  * These are transport inputs, not arbitrary values used by the handler:
  * `NamespaceCreate`/`NamespaceWrite` are the two local `FromRequest` body
- * extractors; the remaining names are axum's built-ins.
+ * extractors; the remaining names are axum's built-ins. A handler takes the
+ * whole `Request` to read its body after a look at who sent it.
  */
 function handlerInput(annotation) {
   if (annotation.signatureParams === null) return null;
@@ -363,6 +364,7 @@ function handlerInput(annotation) {
     'Multipart',
     'NamespaceCreate',
     'NamespaceWrite',
+    'Request',
     'String',
   ]);
   return {

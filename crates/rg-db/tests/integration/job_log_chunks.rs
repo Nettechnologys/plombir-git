@@ -419,3 +419,54 @@ async fn the_log_of_a_job_interrupted_over_and_over_stops_growing() {
         .unwrap();
     assert!(log_in_slices(&db, id, SLICE).await == format!("{kept}uploaded log 8"));
 }
+
+/// The server stops between two portions of a long log. What is left is a log that
+/// can be read, and the next pass deletes the rest.
+#[tokio::test]
+async fn a_deletion_cut_short_leaves_a_shorter_log_and_is_finished_later() {
+    use rg_db::entities::job_log_chunk;
+    use rg_db::ops::{ci_log_retention_ops as retention, pipeline_ops};
+    use rg_db::sea_orm::{ActiveValue::Set, ConnectionTrait};
+
+    let (db, _dir, id) = job().await;
+    let pieces: i64 = 450;
+    let rows = (0..pieces).map(|number| job_log_chunk::ActiveModel {
+        job_id: Set(id),
+        start_offset: Set(number),
+        end_offset: Set(number + 1),
+        content: Set("x".to_string()),
+    });
+    job_log_chunk::Entity::insert_many(rows)
+        .exec_without_returning(&db)
+        .await
+        .unwrap();
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET status = 'success', finished_at = '2020-01-01 00:00:00', \
+         log_length = {pieces} WHERE id = {id}; \
+         CREATE TRIGGER cut BEFORE UPDATE OF log_removed_at ON pipeline_jobs \
+         WHEN new.log_removed_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'cut'); END"
+    ))
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().naive_utc();
+    let repo = pipeline_ops::get_job(&db, id).await.unwrap().unwrap();
+    let repo = repo.repo_id.expect("a new job names its repository");
+
+    assert!(retention::remove_log(&db, id, now, || false).await.is_err());
+
+    let slice = pipeline_ops::get_job_log_slice(&db, id, 0, 1000)
+        .await
+        .unwrap()
+        .unwrap();
+    let content = slice.content.unwrap();
+    assert!((1..450).contains(&content.len()), "{}", content.len());
+    assert_eq!(slice.total_length, Some(content.len() as i64));
+    assert_eq!(slice.log_removed_at, None);
+    let due = retention::due_logs(&db, repo, now, None, 10).await.unwrap();
+    assert_eq!(due.len(), 1, "it is still to be deleted");
+
+    db.execute_unprepared("DROP TRIGGER cut").await.unwrap();
+    assert!(retention::remove_log(&db, id, now, || false).await.unwrap());
+    let left = job_log_chunk::Entity::find().count(&db).await.unwrap();
+    assert_eq!(left, 0);
+}

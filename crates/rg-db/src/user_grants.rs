@@ -5,7 +5,7 @@
 //! relations with foreign keys.  [`replace`] is the only production writer of
 //! both representations and updates them in one transaction.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::{bail, Context, Result};
 use sea_orm::sea_query::Expr;
@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::entities::{
     ci_environment, ci_environment_approver_grant, protected_branch, protected_branch_push_grant,
-    protected_tag, protected_tag_push_grant, user,
+    protected_tag, protected_tag_push_grant,
 };
 
 /// The relational allow-list being read or replaced.
@@ -130,13 +130,9 @@ async fn validate_and_lock_users(
     // inserted. SeaQuery deliberately omits the clause on SQLite; the mirror
     // UPDATE above has already made this transaction a writer there, which
     // serializes every competing retirement/delete write until commit.
-    let users = user::Entity::find()
-        .filter(user::Column::Id.is_in(ids.iter().copied()))
-        .lock_exclusive()
-        .all(transaction)
+    let by_id = crate::namespace_locks::lock_accounts(transaction, ids.iter().copied())
         .await
         .context("db: lock user grant principals")?;
-    let by_id: HashMap<_, _> = users.into_iter().map(|user| (user.id, user)).collect();
 
     for id in ids {
         let Some(principal) = by_id.get(id) else {

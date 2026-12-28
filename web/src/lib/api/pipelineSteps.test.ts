@@ -91,6 +91,49 @@ describe('pipeline job steps', () => {
 		await vi.waitFor(() => expect(element(dialog, '.log-content').textContent).toContain('the whole job'));
 	});
 
+	// card_d2d1294d9d26: no log, and a log that was there, are two things.
+	it('says that the log was deleted for its age, of the job and of a step', async () => {
+		const pipeline = {
+			id: 1, status: 'success', commit_sha: 'abcdef1', commit_message: 'Pipeline 1',
+			ref_name: 'main', started_at: timestamp, finished_at: timestamp,
+		};
+		const removed = '2026-12-01 00:00:00';
+		const job = {
+			id: 5, name: 'build', status: 'success', started_at: timestamp, finished_at: timestamp,
+			has_log: false, log_removed_at: removed,
+			steps: [{
+				number: 1, name: 'Compile', status: 'success', conclusion: 'success', exit_code: 0,
+				has_log: false, started_at: timestamp, finished_at: timestamp,
+			}],
+		};
+		const silent = { ...job, id: 6, name: 'silent', log_removed_at: undefined, steps: [] };
+		pipelines.list.mockResolvedValue({ data: [pipeline], pagination: { total_pages: 1 } });
+		pipelines.get.mockResolvedValue({
+			pipeline,
+			stages: [{ id: 2, name: 'build', status: 'success', started_at: timestamp, finished_at: timestamp, jobs: [job, silent] }],
+		});
+		pipelines.jobLog.mockImplementation(async (_owner: string, _repo: string, _pipeline: number, id: number) => ({
+			content: '', offset: 0, next_offset: 0, total_length: 0,
+			...(id === 5 ? { log_removed_at: removed } : {}),
+		}));
+		pipelines.jobStepLog.mockResolvedValue({ number: 1, status: 'success', content: '', log_removed_at: removed });
+		setTestPage('/alice/demo/pipelines', { owner: 'alice', repo: 'demo' });
+		rendered = await renderComponent(PipelinesPage);
+		await click(element(rendered.container, '.pipeline-item'));
+		const cards = [...rendered.container.querySelectorAll<HTMLElement>('.job-card')];
+
+		let dialog = await openModalFrom(rendered.container, cards[0]);
+		const shown = () => element(dialog, '.log-content').textContent;
+		await vi.waitFor(() => expect(shown()).toContain('The log was deleted on'));
+		await click([...dialog.querySelectorAll<HTMLButtonElement>('.log-step')][1]);
+		await vi.waitFor(() => expect(pipelines.jobStepLog).toHaveBeenCalled());
+		expect(shown()).toContain('The log was deleted on');
+		await click(element(dialog, '.btn-close'));
+
+		dialog = await openModalFrom(rendered.container, cards[1]);
+		expect(shown()).toBe('(no log output)');
+	});
+
 	// card_e925c7cedd46: a job's log arrives live, then the runner writes the
 	// whole log once more when the job ends. That one replaces the live text,
 	// so it is read from the start, not appended at the live text's offset.

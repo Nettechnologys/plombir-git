@@ -1443,6 +1443,7 @@ const repoRetention = privileged(
     await context.navigate(settingsPage(context, 'retention'));
     await context.fill('#artifact-days', '31');
     await context.fill('#cache-days', '8');
+    await context.fill('#log-days', '90');
     await context.clickByText('form button', 'Save policy');
     await context.clickByText('form button', 'Clean expired storage now');
   },
@@ -1450,7 +1451,7 @@ const repoRetention = privileged(
     [settingsApi(context, '/actions/retention')],
     [settingsApi(context, '/actions/retention'), {
       method: 'PUT',
-      json: { artifact_retention_days: 31, cache_retention_days: 8 },
+      json: { artifact_retention_days: 31, cache_retention_days: 8, log_retention_days: 90 },
     }],
     [settingsApi(context, '/actions/retention/expired'), { method: 'DELETE' }],
   ]),

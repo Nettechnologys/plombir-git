@@ -810,7 +810,11 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
             let kind = context.get(&matrix_type_entry(&key["matrix.".len()..]));
             Some(matrix_value(value, kind.map(String::as_str)))
         }
-        (Some((_, value)), None) => Some(Value::String(value.clone())),
+        (Some((name, value)), None) => Some(match name.as_str() {
+            "strategy.fail-fast" => matrix_value(value, Some("boolean")),
+            name if name.starts_with("strategy.") => matrix_value(value, Some("number")),
+            _ => Value::String(value.clone()),
+        }),
         // An output nobody wrote, or the result of a step that never ran, is
         // the empty string on GitHub too.
         (None, _) => (name.starts_with("env.") || of_a_matrix.is_some() || of_a_run)
@@ -844,6 +848,14 @@ fn filtered(context: &HashMap<String, String>, name: &str) -> Value {
 pub fn evaluate_text(input: &str, context: &HashMap<String, String>) -> Result<String> {
     let resolver = |name: &str| context.get(name).cloned().map(Value::String);
     let (value, _) = evaluate(input, &resolver, None, false)?;
+    Ok(value.text())
+}
+
+/// [`evaluate_text`] for a field read as its job is about to start, by the names
+/// of the job's `if:`: what a needed job left unsaid, or a matrix does not have, is
+/// the empty string.
+pub fn evaluate_job_text(input: &str, context: &HashMap<String, String>) -> Result<String> {
+    let (value, _) = evaluate(input, &|name: &str| lookup(context, name), None, false)?;
     Ok(value.text())
 }
 

@@ -1197,7 +1197,7 @@ async fn a_pull_request_is_not_deleted_while_it_is_being_merged() {
 /// that does not take the lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deletion_that_loses_to_a_merge_leaves_the_attachments() {
-    use sea_orm::ConnectionTrait;
+    use sea_orm::{ConnectionTrait, TransactionTrait};
 
     let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
     let owner = Person::register(&base, "held_owner").await;
@@ -1207,20 +1207,18 @@ async fn a_deletion_that_loses_to_a_merge_leaves_the_attachments() {
     push(&work, "feature", "feature.txt", &[]).await;
     let number = owner.open("feature").await;
     let attachments = owner.attach_to_pull_request(number, "feature.txt").await;
-    for statement in [
-        "INSERT INTO merge_queue_entries (repo_id, pr_id, enqueued_by_id, strategy, \
-         attempt_number, status, created_at, updated_at) \
-         SELECT repo_id, id, author_id, 'merge', 1, 'queued', created_at, created_at \
-         FROM pull_requests",
-        "CREATE TRIGGER merged_meanwhile AFTER UPDATE OF status ON merge_queue_entries \
-         WHEN NEW.status = 'canceled' BEGIN \
-         UPDATE pull_requests SET state = 'merged', merged_at = updated_at \
-         WHERE id = NEW.pr_id; END",
-    ] {
-        db.execute_unprepared(statement).await.unwrap();
-    }
 
-    let (status, body) = owner.delete(&format!("pulls/{number}")).await;
+    // Written, and committed only while the deletion waits for its turn to write.
+    let merge = db.begin().await.unwrap();
+    merge
+        .execute_unprepared("UPDATE pull_requests SET state = 'merged', merged_at = updated_at")
+        .await
+        .unwrap();
+    let path = format!("pulls/{number}");
+    let ((status, body), ()) = tokio::join!(owner.delete(&path), async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        merge.commit().await.unwrap();
+    });
 
     assert_eq!(status, 409, "{body}");
     assert_eq!(owner.pull_request(number).await["state"], "merged");

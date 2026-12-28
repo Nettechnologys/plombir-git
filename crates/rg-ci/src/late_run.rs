@@ -15,6 +15,11 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use rg_core::ci::TriggerPipelineParams;
+use rg_db::entities::pipeline;
+use rg_db::ops::pipeline_concurrency_ops::{
+    came_late, others_on_errand, Errand, Seen as GroupSeen, Standing,
+};
+use rg_db::ops::pull_request_ops;
 use sea_orm::ConnectionTrait;
 
 /// How often a run looks before it joins its group whatever comes in between.
@@ -24,9 +29,7 @@ pub(crate) const LOOKS: usize = 5;
 #[derive(Default)]
 pub(crate) struct Seen {
     /// The pipelines the run may be late for.
-    others: Vec<i64>,
-    /// Those of them that are for a newer commit.
-    newer: Vec<i64>,
+    group: GroupSeen,
     /// Whether the ref of the run is at its commit.
     is_current: bool,
 }
@@ -63,20 +66,16 @@ pub(crate) async fn look(
     if others.is_empty() && params.trigger_type != rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER {
         return Ok(Seen::default());
     }
-    let now_at = ids_at(params).await?;
-    let is_current = now_at.iter().any(|id| id == params.commit_sha);
-    let mut newer = Vec::new();
-    if !is_current {
-        for (id, commit_sha) in &others {
-            if now_at.contains(commit_sha) || comes_before(params, commit_sha).await {
-                newer.push(*id);
-            }
-        }
-    }
+    let ran_for = RanFor {
+        repo_id: params.repo_id,
+        repo_path: params.repo_path,
+        ref_name: params.ref_name,
+        commit_sha: params.commit_sha,
+    };
+    let now_at = ran_for.ids_now().await?;
     Ok(Seen {
-        others: others.into_iter().map(|(id, _)| id).collect(),
-        newer,
-        is_current,
+        is_current: now_at.iter().any(|id| id == params.commit_sha),
+        group: ran_for.see(others, &now_at).await,
     })
 }
 
@@ -113,16 +112,11 @@ pub(crate) async fn arrival(
     // That a branch or a tag has moved on does not make the run of a push late:
     // the push that moved it may have nothing to run, and this one is all there
     // is then. It is late if the pipeline of a newer commit is there already.
-    if let Some((id, _)) = others.iter().rev().find(|(id, _)| seen.newer.contains(id)) {
-        return Ok(Arrival::Late(format!(
-            "pipeline #{id} is for a newer commit of {}",
-            params.ref_name
-        )));
-    }
-    if others.iter().any(|(id, _)| !seen.others.contains(id)) {
-        return Ok(Arrival::Unseen);
-    }
-    Ok(Arrival::InTime)
+    Ok(match seen.group.compare(&others) {
+        Standing::InTime => Arrival::InTime,
+        Standing::Late(newer) => Arrival::Late(for_a_newer_commit(newer, params.ref_name)),
+        Standing::Unseen => Arrival::Unseen,
+    })
 }
 
 /// The run of a pull request is about its head, and about nothing once that has
@@ -145,39 +139,126 @@ async fn of_pull_request(
     })
 }
 
-/// The active pipelines of the group that do the same work as the run for
-/// another commit of its ref, with that commit.
-///
-/// Another event starts other workflows, and so does another entry of the
-/// schedule: such a pipeline does not make up for the run, however new it is.
+/// The pipelines in the group, themselves or with a job, that do the same work as the
+/// run for another commit of its ref, with that commit.
 async fn others_of_ref(
     db: &impl ConnectionTrait,
     params: &TriggerPipelineParams<'_>,
     group: &str,
 ) -> Result<Vec<(i64, String)>> {
-    let active =
-        rg_db::ops::pipeline_ops::find_active_pipelines_by_group(db, params.repo_id, group).await?;
-    Ok(active
-        .into_iter()
-        .filter(|other| {
-            other.ref_name == params.ref_name
-                && other.commit_sha != params.commit_sha
-                && other.trigger_type == params.trigger_type
-                && other.schedule_workflow.as_deref() == params.schedule.map(|run| run.workflow)
-                && other.schedule_cron.as_deref() == params.schedule.map(|run| run.cron)
-        })
-        .map(|other| (other.id, other.commit_sha))
-        .collect())
+    let errand = Errand {
+        commit_sha: params.commit_sha,
+        ref_name: params.ref_name,
+        trigger_type: params.trigger_type,
+        schedule_workflow: params.schedule.map(|run| run.workflow),
+        schedule_cron: params.schedule.map(|run| run.cron),
+    };
+    others_on_errand(db, params.repo_id, group, errand).await
 }
 
-/// What the ref of the run is at now: its own target, which for an annotated tag
-/// is the tag, and the commit. Empty when it is gone.
-async fn ids_at(params: &TriggerPipelineParams<'_>) -> Result<Vec<String>> {
-    let (repo_path, ref_name) = (params.repo_path.to_path_buf(), params.ref_name.to_string());
-    rg_core::blocking::run_blocking_git("read the ref a run is for", move || {
-        read_ids(&repo_path, &ref_name)
-    })
-    .await
+/// Read of git whom a job of `pipeline` that is about to join `group` comes late for.
+///
+/// A job comes to its group when its stage is reached, so that of an older commit may
+/// be last though its pipeline was first. The run of a pull request is no exception:
+/// its pipeline is there and goes on, and the head has a job to leave alone or not.
+pub(crate) async fn look_for_job(
+    db: &impl ConnectionTrait,
+    repo_path: &Path,
+    pipeline: &pipeline::Model,
+    group: &str,
+) -> Result<GroupSeen> {
+    let others = others_on_errand(db, pipeline.repo_id, group, Errand::from(pipeline)).await?;
+    if others.is_empty() {
+        return Ok(GroupSeen::default());
+    }
+    let ran_for = RanFor {
+        repo_id: pipeline.repo_id,
+        repo_path,
+        ref_name: &pipeline.ref_name,
+        commit_sha: &pipeline.commit_sha,
+    };
+    let number = if pipeline.trigger_type == rg_core::pull_request::PULL_REQUEST_EVENT {
+        rg_core::pull_request::pull_request_number_of_ref(&pipeline.ref_name)
+    } else {
+        None
+    };
+    let now_at = match number {
+        Some(number) => pull_request_ops::find_by_repo_and_number(db, pipeline.repo_id, number)
+            .await
+            .context("look for the head of the pull request a job is for")?
+            .and_then(|pr| pr.head_sha)
+            .into_iter()
+            .collect(),
+        None => ran_for.ids_now().await?,
+    };
+    Ok(ran_for.see(others, &now_at).await)
+}
+
+/// The log of a job that `newer` was in `group` before.
+pub(crate) fn job_came_late(group: &str, newer: i64, ref_name: &str) -> String {
+    format!(
+        "{}\n",
+        came_late(group, &for_a_newer_commit(newer, ref_name))
+    )
+}
+
+fn for_a_newer_commit(pipeline_id: i64, ref_name: &str) -> String {
+    format!("pipeline #{pipeline_id} is for a newer commit of {ref_name}")
+}
+
+/// The commit of a ref that something is run for.
+struct RanFor<'a> {
+    repo_id: i64,
+    repo_path: &'a Path,
+    ref_name: &'a str,
+    commit_sha: &'a str,
+}
+
+impl RanFor<'_> {
+    /// What the ref is at now: its own target, which for an annotated tag is the tag,
+    /// and the commit. Empty when it is gone.
+    async fn ids_now(&self) -> Result<Vec<String>> {
+        let (repo_path, ref_name) = (self.repo_path.to_path_buf(), self.ref_name.to_string());
+        rg_core::blocking::run_blocking_git("read the ref a run is for", move || {
+            read_ids(&repo_path, &ref_name)
+        })
+        .await
+    }
+
+    /// Which of `others` are for a newer commit, when the ref is at `now_at`.
+    async fn see(&self, others: Vec<(i64, String)>, now_at: &[String]) -> GroupSeen {
+        let mut newer = Vec::new();
+        if !now_at.iter().any(|id| id == self.commit_sha) {
+            for (id, commit_sha) in &others {
+                if now_at.contains(commit_sha) || self.comes_before(commit_sha).await {
+                    newer.push(*id);
+                }
+            }
+        }
+        GroupSeen {
+            others: others.into_iter().map(|(id, _)| id).collect(),
+            newer,
+        }
+    }
+
+    /// Whether the commit is part of the history of `other`. One that cannot be
+    /// compared was pushed over and cleaned up, and is not newer.
+    async fn comes_before(&self, other: &str) -> bool {
+        match rg_git::kept_refs::is_ancestor(self.repo_path, self.commit_sha, other).await {
+            Ok(is_before) => is_before,
+            Err(error) => {
+                tracing::warn!(
+                    repo_id = self.repo_id,
+                    ref_name = self.ref_name,
+                    commit_sha = self.commit_sha,
+                    other,
+                    error = %format!("{error:#}"),
+                    "two commits of one concurrency group could not be compared"
+                );
+                false
+            }
+        }
+    }
 }
 
 fn read_ids(repo_path: &Path, ref_name: &str) -> Result<Vec<String>> {
@@ -205,30 +286,11 @@ fn read_ids(repo_path: &Path, ref_name: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-/// Whether the commit of the run is part of the history of `other`. One that
-/// cannot be compared was pushed over and cleaned up, and is not newer.
-async fn comes_before(params: &TriggerPipelineParams<'_>, other: &str) -> bool {
-    match rg_git::kept_refs::is_ancestor(params.repo_path, params.commit_sha, other).await {
-        Ok(is_before) => is_before,
-        Err(error) => {
-            tracing::warn!(
-                repo_id = params.repo_id,
-                ref_name = params.ref_name,
-                commit_sha = params.commit_sha,
-                other,
-                error = %format!("{error:#}"),
-                "two commits of one concurrency group could not be compared"
-            );
-            false
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::matrix_tests::{concurrency_trigger, trigger_fixture};
-    use rg_db::entities::{pipeline, pull_request, repository, user};
+    use rg_db::entities::{pull_request, repository, user};
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
 
     const CANCELS: &[u8] =
@@ -384,6 +446,170 @@ mod tests {
                 assert_eq!(repo.statuses(&[newer]).await, ["canceled"], "{case}");
             }
         }
+    }
+
+    /// A workflow with the same group of its one job, or of the whole of it.
+    fn workflow(of_job: bool, cancels: bool) -> String {
+        let group = format!("{{ group: production, cancel-in-progress: {cancels} }}");
+        let (whole, job) = if of_job {
+            (String::new(), format!("    concurrency: {group}\n"))
+        } else {
+            (format!("concurrency: {group}\n"), String::new())
+        };
+        format!(
+            "on: [push, pull_request]\n{whole}jobs:\n  ship:\n{job}    steps:\n      - run: echo ship\n"
+        )
+    }
+
+    impl Repo {
+        /// Let the held jobs of a pipeline join their groups, as when their stage is
+        /// reached.
+        async fn join(&self, pipeline: i64) {
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&self.db, pipeline);
+            for job in jobs.await.unwrap() {
+                crate::decide_deferred_condition(&self.db, self.temp.path(), &job, true)
+                    .await
+                    .expect("decide a job");
+            }
+        }
+
+        /// The one job of each of `pipelines`.
+        async fn jobs(&self, pipelines: &[i64]) -> Vec<String> {
+            let mut statuses = Vec::new();
+            for id in pipelines {
+                let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&self.db, *id);
+                statuses.extend(jobs.await.unwrap().into_iter().map(|job| job.status));
+            }
+            statuses
+        }
+    }
+
+    /// card_5938062699b0: a job joins its group when its stage is reached, and that of the
+    /// older commit may be the last to get there, whichever pipeline was first. Whether the
+    /// group is of the job or of its whole workflow, before or after, the newer one keeps
+    /// its place. When a person asks for the older commit, its job takes it.
+    #[tokio::test]
+    async fn a_late_job_leaves_the_group_to_that_of_a_newer_commit() {
+        const FILE: &str = ".gitea/workflows/ci.yml";
+        for cancels in [true, false] {
+            for (event, ref_name, is_rewritten, old_of_job, new_of_job) in [
+                ("push", "refs/heads/work", false, true, true),
+                ("push", "refs/heads/work", true, true, true),
+                ("push", "refs/tags/v1", false, true, true),
+                ("pull_request", "refs/pull/7/head", false, true, true),
+                ("push", "refs/heads/work", false, true, false),
+                ("push", "refs/heads/work", false, false, true),
+            ] {
+                let case = format!(
+                    "{ref_name}, cancels: {cancels}, rewritten: {is_rewritten}, \
+                     of a job: {old_of_job}, {new_of_job}"
+                );
+                let old = workflow(old_of_job, cancels);
+                let mut repo = Repo::with(&[(FILE, old.as_bytes())]).await;
+                std::fs::write(
+                    repo.temp.path().join(FILE),
+                    workflow(new_of_job, cancels) + "# newer\n",
+                )
+                .unwrap();
+                repo.git(&["add", "."]);
+                repo.git(&["commit", "-q", "-m", "newest"]);
+                repo.new = repo.git(&["rev-parse", "HEAD"]);
+                if is_rewritten {
+                    let tree = repo.git(&["rev-parse", "HEAD^{tree}"]);
+                    repo.new = repo.git(&["commit-tree", &tree, "-m", "no parent"]);
+                }
+                if event == "push" {
+                    repo.git(&["update-ref", ref_name, &repo.new]);
+                } else {
+                    repo.pull_request_at(&repo.new).await;
+                }
+                let run = |ref_name, sha: String, by_hand| {
+                    let repo = &repo;
+                    async move { repo.run(event, ref_name, &sha, by_hand).await.unwrap() }
+                };
+                // Of another branch, so neither older nor newer.
+                let mut ahead = Vec::new();
+                if !cancels {
+                    let holder = repo.run("push", "refs/heads/other", &repo.old, false).await;
+                    ahead.push(holder.unwrap());
+                    repo.join(ahead[0]).await;
+                }
+
+                // A pipeline whose job joins by itself may be there first.
+                let mut late = None;
+                if old_of_job && event == "push" {
+                    late = Some(run(ref_name, repo.old.clone(), false).await);
+                }
+                ahead.push(run(ref_name, repo.new.clone(), false).await);
+                repo.join(*ahead.last().unwrap()).await;
+                let late = match late {
+                    Some(late) => late,
+                    None if event == "push" => run(ref_name, repo.old.clone(), false).await,
+                    None => {
+                        // Started while the older commit was the head.
+                        let pr = pull_request::Entity::find().one(&repo.db).await;
+                        let mut pr: pull_request::ActiveModel = pr.unwrap().unwrap().into();
+                        pr.head_sha = Set(Some(repo.old.clone()));
+                        let mut pr = pr.update(&repo.db).await.unwrap().into();
+                        let late = run(ref_name, repo.old.clone(), false).await;
+                        pull_request::ActiveModel::set(
+                            &mut pr,
+                            pull_request::Column::HeadSha,
+                            Some(repo.new.clone()).into(),
+                        );
+                        pr.update(&repo.db).await.unwrap();
+                        late
+                    }
+                };
+                repo.join(late).await;
+
+                let pending = vec!["pending"; ahead.len()];
+                assert_eq!(repo.jobs(&ahead).await, pending, "{case}");
+                assert_eq!(repo.statuses(&ahead).await, pending, "{case}");
+                assert_eq!(repo.jobs(&[late]).await, ["canceled"], "{case}");
+                assert_eq!(repo.statuses(&[late]).await, ["canceled"], "{case}");
+                let newer = *ahead.last().unwrap();
+                let log = repo.log(late).await;
+                assert!(
+                    log.contains("came late")
+                        && log.contains(&format!("pipeline #{newer} is for a newer commit")),
+                    "{case}: {log}"
+                );
+
+                let again = run(ref_name, repo.old.clone(), true).await;
+                repo.join(again).await;
+                assert_eq!(
+                    repo.jobs(&[again, newer]).await,
+                    ["pending", "canceled"],
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// Jobs that come in order take each other's place, and so does one whose newer
+    /// pipeline has not got to the group yet, or is of another event.
+    #[tokio::test]
+    async fn a_job_is_late_only_for_a_newer_one_in_its_group() {
+        let file = workflow(true, true);
+        let files: &[(&str, &[u8])] = &[(".gitea/workflows/ci.yml", file.as_bytes())];
+        let repo = Repo::with(files).await;
+        const REF: &str = "refs/heads/work";
+        repo.git(&["update-ref", REF, &repo.new]);
+        let older = repo.run("push", REF, &repo.old, false).await.unwrap();
+        let newer = repo.run("push", REF, &repo.new, false).await.unwrap();
+        repo.join(older).await;
+        assert_eq!(repo.jobs(&[older, newer]).await, ["pending", "pending"]);
+        repo.join(newer).await;
+        assert_eq!(repo.jobs(&[older, newer]).await, ["canceled", "pending"]);
+
+        let of_another = repo.run("pull_request", REF, &repo.old, false).await;
+        let of_another = of_another.unwrap();
+        repo.join(of_another).await;
+        assert_eq!(
+            repo.jobs(&[newer, of_another]).await,
+            ["canceled", "pending"]
+        );
     }
 
     /// The branch has moved on, but no pipeline of a newer commit is there: the push that

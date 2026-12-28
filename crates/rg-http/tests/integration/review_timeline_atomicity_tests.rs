@@ -83,6 +83,7 @@ async fn fixture(prefix: &str) -> Fixture {
             original_author: sea_orm::NotSet,
             original_author_id: sea_orm::NotSet,
             original_service: sea_orm::NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await

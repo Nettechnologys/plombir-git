@@ -56,8 +56,8 @@ use std::fs;
 use rg_http::route_table::{Access, ForeignGate, RouteFact};
 
 use crate::common::source_scan::{
-    calls, functions, production_rust_code_only, reachable_within_module, reaches_any, src_root,
-    Function,
+    calls, extractor_impls, functions, param_type, production_rust_code_only,
+    reachable_within_module, reaches_any, signature_params, src_root, Function,
 };
 use crate::common::spawn_test_app_with_routes;
 
@@ -277,8 +277,107 @@ fn calls_a_gate(
     }
 }
 
+/// The extractors of its own module that `name` cannot be called without, each
+/// with whether taking it calls one of `gates`.
+///
+/// A gate asked there is asked before the body is read, and the handler does not
+/// run without its answer. Only a parameter that *is* the extractor counts:
+/// `Option<LockWriter>` and `Result<LockWriter, _>` let the handler run after a
+/// refusal, and a path names some other module's type.
+fn extractors_asked(text: &str, name: &str, gates: &[&str]) -> Vec<(String, bool)> {
+    let params = signature_params(text, name).unwrap_or_default();
+    let taken: Vec<&str> = params
+        .iter()
+        .filter_map(|param| param_type(param))
+        .map(|ty| ty.split('<').next().unwrap_or(ty).trim())
+        .collect();
+    extractor_impls(text)
+        .into_iter()
+        .filter(|(extractor, _)| taken.contains(&extractor.as_str()))
+        .map(|(extractor, body)| {
+            let asks = gates.iter().any(|gate| calls(&body, gate));
+            (extractor, asks)
+        })
+        .collect()
+}
+
+/// What is wrong with the way `name` is gated, if anything: neither it nor an
+/// extractor it takes calls one of `gates`, or an extractor of this module lets
+/// everybody through.
+///
+/// The second is held apart from the first because a handler may ask again once
+/// it has read the request, as `lfs::batch` does for the operation in the body.
+/// Its extractor is there so that nobody else's body is read at all, and one
+/// that stopped asking would hide behind the handler's own call.
+fn ungated(text: &str, name: &str, gates: &[&str]) -> Option<String> {
+    let extractors = extractors_asked(text, name, gates);
+    if let Some((extractor, _)) = extractors.iter().find(|(_, asks)| !asks) {
+        return Some(format!(
+            "`{name}` takes `{extractor}`, which calls none of them"
+        ));
+    }
+    match calls_a_gate(&functions(text), name, gates, 1) {
+        Err(why) => Some(why),
+        Ok(false) if extractors.is_empty() => Some(format!("`{name}` calls none of them")),
+        Ok(_) => None,
+    }
+}
+
+#[test]
+fn a_gate_is_found_in_the_extractor_a_handler_cannot_run_without() {
+    const SAMPLE: &str = r####"
+impl FromRequestParts<AppState> for Writer {
+    async fn from_request_parts() { repo_access::check_write_for(); }
+}
+impl FromRequestParts<AppState> for Anybody {
+    async fn from_request_parts() { /* check_write_for() */ }
+}
+pub async fn gated(Writer { repo }: Writer, Json(body): Json<Body>) {
+    act(repo)
+}
+pub async fn bare(Json(body): Json<Body>) {
+    act()
+}
+pub async fn optional(writer: Option<Writer>) {
+    act()
+}
+pub async fn answered(writer: Result<Writer, Response>) {
+    act()
+}
+pub async fn borrowed(writer: elsewhere::Writer) {
+    act()
+}
+pub async fn open(caller: Anybody) {
+    act()
+}
+pub async fn open_and_asks(caller: Anybody) {
+    repo_access::check_write_for()
+}
+pub async fn asks() {
+    repo_access::check_write_for()
+}
+"####;
+    let gated = |name: &str| ungated(SAMPLE, name, &["check_write_for"]).is_none();
+    assert!(gated("gated"));
+    assert!(gated("asks"));
+    for name in [
+        "bare",
+        "optional",
+        "answered",
+        "borrowed",
+        "open",
+        "open_and_asks",
+        "not_declared",
+    ] {
+        assert!(!gated(name), "`{name}` passes for a gated handler");
+    }
+    // The gate somebody else asked for is not this route's.
+    assert!(ungated(SAMPLE, "gated", &["check_read_for"]).is_some());
+}
+
 /// And the half the module claim was never able to say: the handler has to
-/// **call the gate**, not merely live next to it.
+/// **call the gate**, not merely live next to it — itself, or in the extractor
+/// its signature takes ([`ungated`]).
 ///
 /// `a_handler_claim_names_the_module_the_handler_lives_in` above compares two
 /// strings — where the handler is, where the sign-off says it is. Nothing on
@@ -313,15 +412,12 @@ async fn a_handler_calls_the_gate_its_route_names() {
         checked += 1;
 
         let name = handler_fn(fact.handler);
-        let fns = functions(&module_source(module));
-        match calls_a_gate(&fns, name, gates, 1) {
-            Ok(true) => {}
-            Ok(false) => offenders.push(format!(
-                "  {} is gated by `{}` — `{name}` calls none of them",
+        if let Some(why) = ungated(&module_source(module), name, gates) {
+            offenders.push(format!(
+                "  {} is gated by `{}` in {module} — {why}",
                 fact.label(),
                 gates.join("` / `")
-            )),
-            Err(why) => offenders.push(format!("  {} — {module}: {why}", fact.label())),
+            ));
         }
     }
 
@@ -334,7 +430,8 @@ async fn a_handler_calls_the_gate_its_route_names() {
         "a Foreign route's handler does not call the gate its sign-off names.\n\
          `Foreign` is the one level the access sweep cannot drive, so the sign-off is all that \
          stands behind it: `ForeignGate::Handler {{ gates }}` is the promise that this handler \
-         asks somebody whether the caller may do this. Call the gate, or change the level — a \
+         asks somebody whether the caller may do this, in its own body or in an extractor of the \
+         same module that its signature takes. Call the gate, or change the level — a \
          route whose handler checks nothing is open, whatever the table says.\n{}",
         offenders.join("\n")
     );

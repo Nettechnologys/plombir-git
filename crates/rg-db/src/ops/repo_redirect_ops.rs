@@ -84,7 +84,7 @@ pub async fn record_move<C: ConnectionTrait>(
 /// The live repository `namespace/name` leads to, if a rename or a transfer
 /// left that address. A deleted repository leads nowhere.
 pub async fn target(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     namespace: Namespace,
     name: &str,
 ) -> Result<Option<Repo>> {

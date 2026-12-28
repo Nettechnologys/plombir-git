@@ -422,6 +422,7 @@ async fn an_author_without_write_access_may_attach_to_each_own_target() {
             original_author: sea_orm::NotSet,
             original_author_id: sea_orm::NotSet,
             original_service: sea_orm::NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await
@@ -603,6 +604,7 @@ async fn private_pr_and_review_comment_attachments_enforce_access_and_target_sco
             original_author: sea_orm::NotSet,
             original_author_id: sea_orm::NotSet,
             original_service: sea_orm::NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await

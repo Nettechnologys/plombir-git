@@ -281,6 +281,7 @@ pub async fn create_repo(
         .unwrap_or_else(|| username.clone());
 
     let opts = rg_core::repo::service::CreateRepoOptions {
+        by: Some(owner_id),
         owner_id,
         name: body.name.clone(),
         description: body.description.clone(),

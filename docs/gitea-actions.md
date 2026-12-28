@@ -166,7 +166,7 @@ jobs:
 | `run-name` | string | What a run is shown under in the pipeline list. See [Run name](#run-name). |
 | `on` | string, list or mapping | The events that trigger it. **Required.** |
 | `jobs` | mapping | The jobs, keyed by id. **Required.** |
-| `concurrency` | string or block | Pipeline-level serialization. See [Concurrency](#concurrency). |
+| `concurrency` | string or block | Pipelines of one group run one at a time. See [Concurrency](#concurrency). |
 | `env` | map string→string | Variables every job inherits. |
 | `defaults` | block | `run:` defaults every job inherits. See [Defaults](#defaults). |
 | `permissions` | `read-all`, `write-all` or map scope→level | What every job's `CI_JOB_TOKEN` may do. See [Permissions](#permissions). |
@@ -572,6 +572,7 @@ See [Values are text](#values-are-text).
 | `needs` | string or list of strings | Jobs that must finish first. |
 | `if` | string | Condition evaluated before the job is scheduled — for a job with `needs:`, once they have finished. See [`if:`](#if). |
 | `env` | map string→string | Variables for this job, overriding the workflow's. |
+| `concurrency` | string or block | Jobs of one group run one at a time. See [The group of a job](#the-group-of-a-job). |
 | `container` | string or block | See [Containers](#containers). |
 | `services` | map key→string or block | Containers the job's steps talk to, in Docker mode. See [Services](#services). |
 | `defaults` | block | `run:` defaults for this job. See [Defaults](#defaults). |
@@ -2088,8 +2089,7 @@ jobs:
 
 `group` and `cancel-in-progress` are the two keys. A text in place of the block is
 the group alone: `concurrency: deploy-${{ github.ref }}` is the block above without
-`cancel-in-progress`. A single job has no `concurrency:` of its own here; the key is
-refused there in either form.
+`cancel-in-progress`. A job may have a [group of its own](#the-group-of-a-job).
 
 `group` additionally
 understands `${{ github.workflow }}`, so the canonical GitHub group
@@ -2155,13 +2155,95 @@ nor cancel it.
 The name of a group is compared without regard to case. A run that stopped at an approval
 still holds its group. A run also waits until the jobs of a canceled one have
 really stopped, on a registered runner for five minutes at most
-([details](ci.md#concurrency)). GitHub's `queue:` is not supported and is refused by name,
-and `cancel-in-progress` is `true` or `false`, not an expression.
+([details](ci.md#concurrency)). GitHub's `queue:` is not supported and is refused by name.
+
+`cancel-in-progress` may be an expression over the names `group` reads, so a push to a
+release branch waits for the run before it and one to any other branch cancels it:
+
+```yaml
+on: push
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !contains(github.ref, 'release/') }}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make test
+```
+
+It is read when the run is triggered and says what the new run does to the one before.
+It has to give `true` or `false`, as a boolean or as the text `vars.NAME` and
+`github.event.inputs.NAME` are, in lower case, in capitals or as `True` and `False`;
+anything else refuses the workflow, naming the key. That includes nothing at all: a
+boolean input is `''` in a run that was not dispatched, and
+`${{ inputs.cancel || false }}` gives such a run a value. `success()` and the other
+functions that ask how jobs have ended belong to an `if:`, and are refused here and in
+`group`.
 
 A group that still contains an unresolved expression after substitution is
 refused: left alone it would be one literal group shared by every ref of the
 repository, which under `cancel-in-progress` is a standing order to cancel
 whatever else is running.
+
+### The group of a job
+
+`concurrency:` of a job makes only that job wait, and the rest of its pipeline runs:
+
+```yaml
+name: Site
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make test
+  deploy:
+    needs: test
+    strategy:
+      matrix:
+        region: [eu, us]
+    concurrency:
+      group: site-${{ matrix.region }}
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: ./deploy.sh ${{ matrix.region }}
+```
+
+- The names are those of the groups of pipelines: a job in the group `site` and a
+  pipeline in the group `site` wait for each other. A job comes to its group when it
+  could start, after the jobs it needs and its `if:`, and not when its pipeline is
+  created.
+- One job or pipeline of a group is at work and one waits at most. A newer one takes
+  the place of the one that waited. With `cancel-in-progress` it also cancels the one
+  at work: a job alone, or a pipeline whole.
+- A job of an older commit that comes to its group after one of a newer commit, or after
+  a pipeline of it, is `canceled` and leaves the newer one alone, however long its own
+  pipeline has been there. That is of the same branch, tag or pull request and the same
+  event; a run that a person starts or retries takes its place whatever its commit is.
+- A job canceled by its group is `canceled`, with the reason in its log, and for the
+  jobs that need it `needs.<job>.result` is `cancelled`: they are skipped unless their
+  `if:` says otherwise, as with `always()`. The other jobs of the pipeline go on. The
+  pipeline ends `canceled` if nothing in it failed: it opens no required status check,
+  and neither auto-merge nor the merge queue takes it for a success.
+- `group` and `cancel-in-progress` read `github.*`, `inputs.*`, `vars.*`, `needs.*`,
+  `matrix.*` and `strategy.*`, once, when the job comes to its group. `env.*` and
+  `secrets.*` are refused by name, as is a job that `needs:` does not list. If the
+  group then comes out empty or longer than 255 characters, or `cancel-in-progress`
+  gives neither `true` nor `false`, that job fails with the reason in its log.
+- Every variant of a matrix comes to its group by itself. Of four variants of one
+  group the first runs, then the last, and the two between them are canceled. A
+  `matrix.NAME` in the group lets them all run.
+- A job that waits for an approval holds its group from then on. It can be approved
+  while others of its pipeline run, or wait for that group.
+- A job whose group is the one its own pipeline holds could never start, and fails
+  with the reason. So does a job that would close a circle: its pipeline holds the
+  group `a` and it waits for `b`, whose holder waits for `a`.
+- A job that waits is `pending`, and its page names the pipeline it waits for. A
+  retry is a new pipeline, and its job goes to the end of the queue.
+- On a job that calls a [reusable workflow](#reusable-workflows) the key is refused.
+  The jobs of the called workflow may have groups of their own, with its `inputs.*`.
 
 ## Reusable workflows
 
@@ -2236,8 +2318,9 @@ The rules:
   caller does not declare is refused by name.
 - `secrets:` accepts only `inherit`. Repository secrets are already scoped to
   every job, so named remapping would be a promise with no mechanism behind it.
-- The called workflow may not declare `concurrency:` — declare it in the caller,
-  where the pipeline it would govern actually exists.
+- The called workflow may not declare `concurrency:` at its top — declare it in the
+  caller, where the pipeline it would govern actually exists. Its jobs may have
+  [groups of their own](#the-group-of-a-job).
 - Nesting is capped at four levels, and a cycle is refused by name.
 - Called jobs are flattened into the caller as `<caller job>/<called job>`, and a
   `needs:` on the calling job becomes a dependency of the called workflow's root

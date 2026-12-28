@@ -118,6 +118,7 @@ async fn setup_with_owner() -> (DatabaseConnection, Option<TempDb>, i64, i64, i6
         original_author: NotSet,
         original_author_id: NotSet,
         original_service: NotSet,
+        closed_by_pull_id: sea_orm::NotSet,
     }
     .insert(&db)
     .await

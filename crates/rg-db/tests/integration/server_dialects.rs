@@ -33,6 +33,8 @@ use rg_db::sea_orm::{
     EntityTrait, NotSet, QueryFilter, Set, Statement, TransactionTrait,
 };
 
+mod job_turns;
+
 struct Fixture {
     db: DatabaseConnection,
     user_id: i64,
@@ -835,19 +837,6 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
             .len();
         if found != expected {
             mixed.push(format!("{found} pipelines on {ref_name}, not {expected}"));
-        }
-    }
-    // Its concurrency group is the exception: as on GitHub, the case of that name
-    // does not count, on any of the databases (card_e7e839ab9027).
-    for (group, expected) in [("deploy", 1), ("Deploy", 1), ("deploys", 0)] {
-        let found = pipeline_ops::find_active_pipelines_by_group(db, repo_id, group)
-            .await
-            .expect("find the pipelines of a group")
-            .len();
-        if found != expected {
-            mixed.push(format!(
-                "{found} pipelines in group {group}, not {expected}"
-            ));
         }
     }
 
@@ -2766,7 +2755,7 @@ async fn reactions_are_given_once_and_summed_up_on_every_backend() {
         _dir,
     } = fixture().await;
     let [_, comment, _, remark] = two_comments(&db, repo_id, user_id, 1).await;
-    let [_, silent, _, _] = two_comments(&db, repo_id, user_id, 2).await;
+    let [_, silent_comment, _, silent_remark] = two_comments(&db, repo_id, user_id, 2).await;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let mut people = Vec::new();
     for n in 0..12 {
@@ -2778,7 +2767,12 @@ async fn reactions_are_given_once_and_summed_up_on_every_backend() {
         people.push((person.id, name));
     }
 
-    for (kind, id) in [(CommentKind::Issue, comment), (CommentKind::Review, remark)] {
+    // The one without reactions is of the same kind. The number of another kind is
+    // that of a comment some other test may have written, and reacted to.
+    for (kind, id, silent) in [
+        (CommentKind::Issue, comment, silent_comment),
+        (CommentKind::Review, remark, silent_remark),
+    ] {
         let person = people[0].0;
         let at_once: Vec<_> = (0..8)
             .map(|_| {
@@ -2920,11 +2914,11 @@ async fn reactions_go_with_what_they_hang_on_on_every_backend() {
     assert_eq!(left(user_id).await, 6);
 
     let [issue, _, pull, _] = threads[1];
-    issue_ops::delete_with_attachments(&db, issue)
+    issue_ops::delete_with_attachments(&db, None, repo_id, issue)
         .await
         .expect("delete the issue");
     assert_eq!(left(user_id).await, 5);
-    pull_request_ops::delete_with_dependents(&db, pull)
+    pull_request_ops::delete_with_dependents(&db, None, repo_id, pull)
         .await
         .expect("delete the pull request");
     assert_eq!((left(user_id).await, left(leaves).await), (4, 4));
@@ -3363,6 +3357,10 @@ async fn nothing_in_the_repositories_of_a_deleted_account_stays_on_every_backend
     assert_eq!(left(1).await, rows[1]);
 }
 
+/// Held by a test for as long as it has the next numbers named: two that name them at
+/// once in one database name the same.
+static NEXT_NUMBERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The numbers that the next repositories get, all of them to be purged. More than the
 /// tests beside this one can take before it does.
 async fn name_the_next_numbers(theirs: &Fixture) -> Vec<i64> {
@@ -3412,6 +3410,7 @@ async fn a_new_repository_does_not_get_a_number_that_is_being_purged_on_every_ba
 
     let ours = fixture().await;
     let db = &ours.db;
+    let _alone = NEXT_NUMBERS.lock().await;
     let named = name_the_next_numbers(&ours).await;
     let looked = std::sync::Arc::new(AtomicUsize::new(0));
     let count = looked.clone();
@@ -3452,6 +3451,7 @@ async fn a_purge_that_ends_meanwhile_does_not_refuse_a_new_repository_on_every_b
     if ours.db.get_database_backend() == DatabaseBackend::Sqlite {
         return; // Nothing is purged there while the creation has the only writer.
     }
+    let _alone = NEXT_NUMBERS.lock().await;
     let named = name_the_next_numbers(&ours).await;
     // Held up once it has read that its number is taken, until none is any more.
     let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel::<std::sync::mpsc::Sender<()>>();
@@ -3494,6 +3494,7 @@ async fn every_table_of_a_repository_has_a_foreign_key_or_is_purged() {
         ("notifications", "purged"),
         ("oci_repository", "purged"),
         ("package_registry", "purged"),
+        ("pipeline_job_turns", "goes with its job"),
         ("pipeline_jobs", "purged"),
         ("pipelines", "purged"),
         ("pr_reviews", "goes with its pull request"),

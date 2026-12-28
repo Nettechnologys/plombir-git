@@ -145,6 +145,7 @@ async fn ghost_review_stays_in_history_but_stops_authorizing_merge() {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await
@@ -1151,6 +1152,7 @@ async fn deleting_an_account_keeps_authored_history_readable_as_ghosts() {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closed_by_pull_id: sea_orm::NotSet,
         },
         &db,
     )
@@ -1209,6 +1211,7 @@ async fn deleting_an_account_keeps_authored_history_readable_as_ghosts() {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await

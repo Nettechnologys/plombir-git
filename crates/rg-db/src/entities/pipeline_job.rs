@@ -49,6 +49,9 @@ pub struct Model {
     pub log_kept: i64,
     /// The size of that part in bytes, which is what its limit is about.
     pub log_kept_bytes: i64,
+    /// When the log was deleted because it was older than the repository keeps
+    /// logs, those of the steps with it ([`crate::ops::ci_log_retention_ops`]).
+    pub log_removed_at: Option<DateTime>,
     /// How many times the job was handed out to be run, this time included.
     pub attempt: i64,
     /// The number of the piece this attempt's live log goes on with, from 0, or

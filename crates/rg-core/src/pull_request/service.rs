@@ -20,6 +20,7 @@ use rg_git::tree_walk::{changed_entries, for_each_changed_file, is_submodule_cha
 
 use rg_db::entities::pull_request::{self, Model as PullRequest};
 use rg_db::entities::repository as repo_entity;
+use rg_db::ops::merge_completion_ops::{self, Completed};
 use rg_db::ops::pull_request_ops;
 
 use super::diff_limits::{
@@ -221,6 +222,7 @@ pub async fn create_pr(
         original_author: sea_orm::NotSet,
         original_author_id: sea_orm::NotSet,
         original_service: sea_orm::NotSet,
+        closing_issues: sea_orm::NotSet,
     };
 
     // The base was read before the head was brought over, which takes a while.
@@ -510,7 +512,7 @@ async fn link_to_agent_run(
     };
     use rg_db::ops::pull_request_ops::PrDeletion;
 
-    let deleted = pull_request_ops::delete_with_dependents(db, pr.id).await;
+    let deleted = pull_request_ops::delete_with_dependents(db, None, pr.repo_id, pr.id).await;
     if let Err(error) = &deleted {
         tracing::error!(
             pr_id = pr.id,
@@ -896,6 +898,10 @@ pub async fn update_pr(
                 "invalid PR state: {other}"
             )));
         }
+    }
+    if state.is_some() {
+        // A merge that nobody can tell the end of closes nothing any more.
+        changes.closing_issues = Set(None);
     }
     // Closed, it kept nobody from deleting the branch it goes into.
     let base = if pr.state == "closed" && state.as_deref() == Some("open") {
@@ -3734,6 +3740,7 @@ mod diff_tests {
             original_author: None,
             original_author_id: None,
             original_service: None,
+            closing_issues: None,
         }
     }
 
@@ -5985,7 +5992,15 @@ async fn merge_under_lock(
     // A merge finds much of what it writes in the repository already, a tree
     // that nothing reached until now among it.
     let objects = crate::repo::objects::keep(repo_root, pr.repo_id).await?;
-    if !pull_request_ops::claim_merge(db, pr.id, strategy.as_str(), auto_merge).await? {
+    let claimed = pull_request_ops::claim_merge(
+        db,
+        pr.id,
+        strategy.as_str(),
+        auto_merge,
+        super::closing_issues::named,
+    )
+    .await?;
+    if !claimed {
         return Err(crate::error::conflict(
             "the pull request changed while its merge began; retry the merge",
         ));
@@ -6125,8 +6140,8 @@ async fn settle_interrupted_merge(
     // Unlike the merge itself, this is tried again and again, so it says nothing
     // to anybody before the row stands: each attempt would say it once more.
     let row = merged_row(pr.clone(), &landed, strategy);
-    let row = match save_merged_row(pools.read(), pr.clone(), &row).await {
-        Ok(row) => row,
+    let completed = match save_merged_row(pools.read(), &row).await {
+        Ok(completed) => completed,
         Err(error) => {
             return Ok(Interrupted::Unsaved(error.context(
                 "a merge reached the base branch, but its pull request cannot be marked merged",
@@ -6137,7 +6152,7 @@ async fn settle_interrupted_merge(
         pools,
         owner,
         repo_name,
-        row,
+        completed,
         // Nothing written down says whose merge it was.
         None,
         landed.merge,
@@ -6212,7 +6227,8 @@ pub async fn merge_is_undecided(
 
 /// Settle the merges on the instance that nobody is at work on any more, and
 /// return the base-branch moves whose hooks may never have run. Pull requests
-/// that were merged and say something else are put right too.
+/// that were merged and say something else are put right too, and the issues a merge
+/// could not close with it are closed.
 pub async fn settle_stale_merges(
     db: &impl crate::db::DbPools,
     repo_root: &std::path::Path,
@@ -6226,6 +6242,7 @@ pub async fn settle_stale_merges(
         .map(|pr| pr.id)
         .collect();
     unsettled.extend(pull_request_ops::list_merged_in_another_state(pools.read()).await?);
+    unsettled.extend(pull_request_ops::list_merged_with_issues_to_close(pools.read()).await?);
     for pr_id in unsettled {
         let settled: Result<Option<MergedRef>> = async {
             let Some(lock) = operation_lock::attempt(repo_root, Subject::Merge(pr_id)).await?
@@ -6280,6 +6297,25 @@ async fn restore_merged(db: &DatabaseConnection, pr: &PullRequest) -> Result<boo
     Ok(restored)
 }
 
+/// Close the issues that the merge of `pr` could not close with it. What fails is
+/// tried again by the next pass.
+async fn close_left_issues(pools: &crate::db::Db, pr: &PullRequest) {
+    match merge_completion_ops::close_left_issues(pools.read(), pr.id).await {
+        Ok(closed) => {
+            for issue in &closed {
+                // Nothing written down says whose merge it was.
+                crate::issue::service::announce_closed(pools, issue, None).await;
+            }
+        }
+        Err(error) => tracing::error!(
+            pr_id = pr.id,
+            repo_id = pr.repo_id,
+            error = %format!("{error:#}"),
+            "could not close the issues of a merged pull request; it is tried again"
+        ),
+    }
+}
+
 /// [`settle_interrupted_merge`] of a pull request read again in the scope of `lock`.
 /// Nothing if it is not `merging` any more. One that was merged before, whatever
 /// state it is in, is `merged` afterwards.
@@ -6296,6 +6332,9 @@ async fn settle_under_lock(
     };
     if pr.state != "merging" {
         restore_merged(db, &pr).await?;
+        if pr.state == "merged" && pr.closing_issues.is_some() {
+            close_left_issues(pools, &pr).await;
+        }
         return Ok(None);
     }
     let Some(repository) = rg_db::ops::repo_ops::find_by_id(db, pr.repo_id).await? else {
@@ -6989,23 +7028,22 @@ fn merged_row(mut pr: PullRequest, landed: &LandedMerge, strategy: MergeStrategy
     pr
 }
 
-/// Write [`merged_row`] over `pr`.
-async fn save_merged_row(
-    db: &DatabaseConnection,
-    pr: PullRequest,
-    merged: &PullRequest,
-) -> Result<PullRequest> {
-    let mut active: pull_request::ActiveModel = pr.into();
-    active.state = Set(merged.state.clone());
-    active.merge_strategy = Set(merged.merge_strategy.clone());
-    active.merge_commit_sha = Set(merged.merge_commit_sha.clone());
-    active.base_sha = Set(merged.base_sha.clone());
-    active.head_sha = Set(merged.head_sha.clone());
-    active.auto_merge_enabled = Set(false);
-    active.merged_at = Set(merged.merged_at);
-    active.closed_at = Set(merged.closed_at);
-    active.updated_at = Set(merged.updated_at);
-    pull_request_ops::update(db, active).await
+/// Write `merged`, the [`merged_row`] of a claimed pull request, and close the
+/// issues its merge closes.
+async fn save_merged_row(db: &DatabaseConnection, merged: &PullRequest) -> Result<Completed> {
+    let changes = pull_request::ActiveModel {
+        state: Set(merged.state.clone()),
+        merge_strategy: Set(merged.merge_strategy.clone()),
+        merge_commit_sha: Set(merged.merge_commit_sha.clone()),
+        base_sha: Set(merged.base_sha.clone()),
+        head_sha: Set(merged.head_sha.clone()),
+        auto_merge_enabled: Set(false),
+        merged_at: Set(merged.merged_at),
+        closed_at: Set(merged.closed_at),
+        updated_at: Set(merged.updated_at),
+        ..Default::default()
+    };
+    merge_completion_ops::complete(db, merged.id, changes).await
 }
 
 /// Update PR state after a merge this call has just made.
@@ -7021,7 +7059,7 @@ async fn update_pr_merged(
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<MergeResult> {
     let pools = db.owned();
-    let merged = merged_row(pr.clone(), &landed, strategy);
+    let merged = merged_row(pr, &landed, strategy);
     // Everything from here on is bookkeeping *about* a merge that has already
     // happened: `merge_claimed_pr` wrote the merge commit and moved
     // `refs/heads/<base>` before calling this function, and no `?` can take that
@@ -7031,8 +7069,8 @@ async fn update_pr_merged(
     // commit on the branch that no pipeline, webhook or watcher ever hears
     // about, while the caller is told the merge did not happen and, over REST,
     // answers 5xx for a branch that did move (card_1cf8a3004b6d).
-    let merged_pr = match save_merged_row(pools.read(), pr, &merged).await {
-        Ok(merged_pr) => merged_pr,
+    let completed = match save_merged_row(pools.read(), &merged).await {
+        Ok(completed) => completed,
         Err(error) => {
             tracing::error!(
                 pr_id = merged.id,
@@ -7041,14 +7079,17 @@ async fn update_pr_merged(
                 error = %format!("{error:#}"),
                 "the merge commit is already on the base branch, but the pull request row could not be marked merged — it stays 'merging' until the server looks for interrupted merges"
             );
-            merged
+            Completed {
+                pull_request: merged,
+                closed: Vec::new(),
+            }
         }
     };
     Ok(announce_merged(
         &pools,
         owner,
         repo_name,
-        merged_pr,
+        completed,
         Some(merged_by),
         landed.merge,
         strategy,
@@ -7058,8 +7099,8 @@ async fn update_pr_merged(
     .await)
 }
 
-/// Tell everybody who has to know that `merged_pr` was merged. None of it can
-/// fail the merge.
+/// Tell everybody who has to know that a pull request was merged, and that its
+/// merge closed issues. None of it can fail the merge.
 ///
 /// `merged_by` is whose merge everybody is told it was: who pressed the button,
 /// turned auto-merge on or put the pull request into the queue. It is `None` for
@@ -7069,7 +7110,7 @@ async fn announce_merged(
     pools: &crate::db::Db,
     owner: &str,
     repo_name: &str,
-    merged_pr: PullRequest,
+    completed: Completed,
     merged_by: Option<Actor>,
     merge_commit_sha: String,
     strategy: MergeStrategy,
@@ -7077,6 +7118,10 @@ async fn announce_merged(
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> MergeResult {
     let db = pools.read();
+    let Completed {
+        pull_request: merged_pr,
+        closed: closed_issues,
+    } = completed;
     if let Err(error) = rg_db::ops::pr_event_ops::record(
         db,
         merged_pr.repo_id,
@@ -7136,6 +7181,9 @@ async fn announce_merged(
     .await
     {
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger PR merged webhook");
+    }
+    for issue in &closed_issues {
+        crate::issue::service::announce_closed(pools, issue, merged_by.map(Actor::id)).await;
     }
 
     announce_pr_to_watchers(
@@ -8358,6 +8406,7 @@ mod number_allocation_tests {
             original_author: sea_orm::NotSet,
             original_author_id: sea_orm::NotSet,
             original_service: sea_orm::NotSet,
+            closing_issues: sea_orm::NotSet,
         }
     }
 
@@ -9541,6 +9590,7 @@ mod merge_conflict_gate_tests {
             original_author: None,
             original_author_id: None,
             original_service: None,
+            closing_issues: None,
         };
         let server = super::GitPerson::server();
         let identity = super::MergeIdentity {
@@ -10642,6 +10692,7 @@ mod merge_message_tests {
             original_author: None,
             original_author_id: None,
             original_service: None,
+            closing_issues: None,
         }
     }
 

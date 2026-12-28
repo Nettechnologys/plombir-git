@@ -197,6 +197,27 @@ pub struct JobConfig {
     /// `strategy.fail-fast` / `strategy.max-parallel` of an Actions matrix job.
     #[serde(skip)]
     pub(crate) matrix_strategy: Option<crate::matrix::MatrixStrategy>,
+
+    /// The `concurrency:` of an Actions job. A native job has none of its own.
+    #[serde(skip)]
+    pub(crate) concurrency: Option<JobGroup>,
+}
+
+/// `jobs.<id>.concurrency`, with its inputs and variables written in as literals:
+/// the rest is read once the job's turn comes to join the group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JobGroup {
+    /// A text with the expressions the name is made of.
+    pub(crate) group: String,
+    /// `true`, `false` or an expression that has to come out one of them.
+    pub(crate) cancel_in_progress: String,
+    /// `github.workflow`, for both.
+    pub(crate) workflow: String,
+    /// Whether a person asked for the run: its job takes its place in the group whatever
+    /// is there ([`rg_core::ci::TriggerPipelineParams::by_hand`]).
+    #[serde(default)]
+    pub(crate) by_hand: bool,
 }
 
 /// One call of a reusable workflow: what decides whether it is made. Read by

@@ -279,6 +279,14 @@ impl<'a> Wrap<'a> {
         Self::plain(move |mr| apply_body_limit(mr, body_limit))
     }
 
+    /// [`Self::body_limit`] behind another plain layer.
+    pub(crate) fn body_limit_behind(
+        body_limit: usize,
+        outer: impl Fn(MethodRouter<AppState>) -> MethodRouter<AppState> + 'a,
+    ) -> Self {
+        Self::plain(move |mr| outer(apply_body_limit(mr, body_limit)))
+    }
+
     /// A layer that *is* this route's credential check.
     ///
     /// `layer` is what [`ForeignGate::Middleware`] is held to. Private: the

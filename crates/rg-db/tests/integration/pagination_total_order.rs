@@ -206,6 +206,7 @@ async fn issue_pages_partition_a_batch_filed_in_one_instant() {
                 original_author: NotSet,
                 original_author_id: NotSet,
                 original_service: NotSet,
+                closed_by_pull_id: sea_orm::NotSet,
             },
             &db,
         )

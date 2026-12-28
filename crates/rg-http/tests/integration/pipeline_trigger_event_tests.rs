@@ -1441,6 +1441,7 @@ async fn a_pull_request_pipeline_retries_while_its_pull_request_is_open() {
             original_author: sea_orm::NotSet,
             original_author_id: sea_orm::NotSet,
             original_service: sea_orm::NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await
