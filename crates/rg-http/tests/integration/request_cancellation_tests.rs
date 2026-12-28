@@ -489,6 +489,83 @@ impl Fixture {
             .id
     }
 
+    async fn owner_id(&self) -> i64 {
+        rg_db::entities::user::Entity::find()
+            .filter(rg_db::entities::user::Column::Username.eq("cutter"))
+            .one(&self.db)
+            .await
+            .expect("read the owner")
+            .expect("the owner is there")
+            .id
+    }
+
+    /// A runner that is about to leave, and a pipeline of the pull request's branch
+    /// for it: its id, its token, the pipeline and the one stage of that.
+    async fn leaving_runner(&self) -> (i64, String, i64, i64) {
+        use rg_db::ops::pipeline_ops;
+
+        let repo_id = self.repo_id().await;
+        let (runner, token) = rg_db::ops::runner_ops::register_runner(
+            &self.db, None, repo_id, "leaving", "[]", None, None, None,
+        )
+        .await
+        .expect("register a runner");
+        let pipeline = pipeline_ops::create_pipeline(
+            &self.db,
+            repo_id,
+            &self.tip("feature"),
+            "refs/heads/feature",
+            "push",
+            None,
+        )
+        .await
+        .expect("create a pipeline");
+        let stage = pipeline_ops::create_stage(&self.db, pipeline.id, "test", 0)
+            .await
+            .expect("create a stage");
+        (runner.id, token, pipeline.id, stage.id)
+    }
+
+    async fn job(&self, stage_id: i64, name: &str) -> i64 {
+        rg_db::ops::pipeline_ops::create_job(
+            &self.db, stage_id, name, "true", None, None, None, None, None, None, false, None,
+            None, None,
+        )
+        .await
+        .expect("create a job")
+        .id
+    }
+
+    /// A job that `runner_id` was given and has begun.
+    async fn begun_job(&self, stage_id: i64, runner_id: i64) -> i64 {
+        use rg_db::ops::pipeline_ops;
+
+        let id = self.job(stage_id, "deploy").await;
+        assert!(pipeline_ops::assign_job(&self.db, id, runner_id)
+            .await
+            .unwrap());
+        let assigned = pipeline_ops::get_job(&self.db, id).await.unwrap().unwrap();
+        let now = chrono::Utc::now().naive_utc();
+        assert!(pipeline_ops::start_runner_job(&self.db, &assigned, now)
+            .await
+            .unwrap());
+        id
+    }
+
+    /// The pipeline has failed: the webhook was told once, and so was the author of
+    /// the pull request.
+    async fn assert_failure_announced(&self, what: &str, pipeline_id: i64, webhook: i64) {
+        self.drain().await;
+        let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&self.db, pipeline_id)
+            .await
+            .expect("read the pipeline")
+            .expect("the pipeline is there");
+        assert_eq!(pipeline.status, "failed", "{what}");
+        assert_eq!(self.deliveries(webhook).await, 1, "{what}");
+        let author = self.owner_id().await;
+        assert_eq!(self.reasons_told(author).await, ["ci_failed"], "{what}");
+    }
+
     /// The shutdown drain of `rg_http::run`: whatever is not on the tracker is
     /// what a stop would sever, so it is not waited for here either.
     async fn drain(&self) {
@@ -1177,38 +1254,10 @@ impl EndedByAPoll {
     /// A pipeline of the open pull request that the next poll will end, and that poll.
     async fn waits_in(self, fixture: &Fixture) -> (i64, impl Fn() -> Request<Body>) {
         use rg_db::entities::pipeline_job;
-        use rg_db::ops::pipeline_ops;
         use sea_orm::sea_query::Expr;
 
         let db = &fixture.db;
-        let repo_id = fixture.repo_id().await;
-        let (runner, token) = rg_db::ops::runner_ops::register_runner(
-            db, None, repo_id, "leaving", "[]", None, None, None,
-        )
-        .await
-        .expect("register a runner");
-        let pipeline = pipeline_ops::create_pipeline(
-            db,
-            repo_id,
-            &fixture.tip("feature"),
-            "refs/heads/feature",
-            "push",
-            None,
-        )
-        .await
-        .expect("create a pipeline");
-        let stage = pipeline_ops::create_stage(db, pipeline.id, "test", 0)
-            .await
-            .expect("create a stage");
-        let job = async |name: &str| {
-            pipeline_ops::create_job(
-                db, stage.id, name, "true", None, None, None, None, None, None, false, None, None,
-                None,
-            )
-            .await
-            .expect("create a job")
-            .id
-        };
+        let (runner_id, token, pipeline_id, stage_id) = fixture.leaving_runner().await;
         let change = async |id: i64, columns: &[(pipeline_job::Column, sea_orm::Value)]| {
             let mut update = pipeline_job::Entity::update_many();
             for (column, value) in columns {
@@ -1224,7 +1273,7 @@ impl EndedByAPoll {
             Self::ReadsTooMuch => {
                 let outputs = serde_json::json!({ "big": "x".repeat(1_000_000) });
                 change(
-                    job("first").await,
+                    fixture.job(stage_id, "first").await,
                     &[
                         (pipeline_job::Column::Status, "success".into()),
                         (pipeline_job::Column::Outputs, outputs.to_string().into()),
@@ -1235,7 +1284,7 @@ impl EndedByAPoll {
                 let steps = serde_json::json!([{ "name": "Use", "run": script }]);
                 let context = serde_json::json!({ "secrets": [], "needs": { "first": "first" } });
                 change(
-                    job("second").await,
+                    fixture.job(stage_id, "second").await,
                     &[
                         (pipeline_job::Column::Steps, steps.to_string().into()),
                         (pipeline_job::Column::JobContext, context.to_string().into()),
@@ -1245,50 +1294,22 @@ impl EndedByAPoll {
                 "9"
             }
             Self::Lost => {
-                let id = job("deploy").await;
-                assert!(pipeline_ops::assign_job(db, id, runner.id).await.unwrap());
-                let assigned = pipeline_ops::get_job(db, id).await.unwrap().unwrap();
-                let now = chrono::Utc::now().naive_utc();
-                assert!(pipeline_ops::start_runner_job(db, &assigned, now)
-                    .await
-                    .unwrap());
-                let then = now - chrono::Duration::minutes(5);
+                let id = fixture.begun_job(stage_id, runner_id).await;
+                let then = chrono::Utc::now().naive_utc() - chrono::Duration::minutes(5);
                 change(id, &[(pipeline_job::Column::UpdatedAt, then.into())]).await;
                 "10"
             }
         };
         let poll = move || {
             Request::builder()
-                .uri(format!("/api/v1/runners/{}/jobs/poll?timeout=5", runner.id))
+                .uri(format!("/api/v1/runners/{runner_id}/jobs/poll?timeout=5"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .header("x-plombir-git-runner-protocol", protocol)
                 .header("x-plombir-git-runner-jobs", "none")
                 .body(Body::empty())
                 .unwrap()
         };
-        (pipeline.id, poll)
-    }
-
-    /// The webhook once, and the author of the pull request.
-    async fn assert_announced(self, fixture: &Fixture, pipeline_id: i64, webhook: i64) {
-        fixture.drain().await;
-        let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&fixture.db, pipeline_id)
-            .await
-            .expect("read the pipeline")
-            .expect("the pipeline is there");
-        assert_eq!(pipeline.status, "failed", "{self:?}");
-        assert_eq!(fixture.deliveries(webhook).await, 1, "{self:?}");
-        let author = rg_db::entities::user::Entity::find()
-            .filter(rg_db::entities::user::Column::Username.eq("cutter"))
-            .one(&fixture.db)
-            .await
-            .expect("read the author")
-            .expect("the author is there");
-        assert_eq!(
-            fixture.reasons_told(author.id).await,
-            ["ci_failed"],
-            "{self:?}"
-        );
+        (pipeline_id, poll)
     }
 }
 
@@ -1309,7 +1330,55 @@ async fn a_pipeline_ended_by_a_poll_is_announced_after_its_runner_has_left() {
                     .is_some_and(|pipeline| pipeline.status == "failed")
             })
             .await;
-        case.assert_announced(&fixture, pipeline_id, webhook).await;
+        fixture
+            .assert_failure_announced(&format!("{case:?}"), pipeline_id, webhook)
+            .await;
+    }
+}
+
+/// A runner that stops, or is removed, takes its running job with it, and the
+/// request that says so is the only one that will be made about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pipeline_that_ended_with_its_runner_is_announced_after_the_client_has_left() {
+    for (method, path) in [
+        ("POST", "/api/v1/runners/{id}/deregister"),
+        ("DELETE", "/api/v1/admin/runners/{id}"),
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.open_pull_request().await;
+        let webhook = fixture.webhook_on("ci.status").await;
+        let (runner_id, runner_token, pipeline_id, stage_id) = fixture.leaving_runner().await;
+        fixture.begun_job(stage_id, runner_id).await;
+        let token = if method == "DELETE" {
+            let owner = fixture.owner_id().await;
+            rg_db::ops::user_ops::update_by_id(&fixture.db, owner, None, None, Some(true), None)
+                .await
+                .unwrap()
+                .unwrap();
+            &fixture.owner_token
+        } else {
+            &runner_token
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(path.replace("{id}", &runner_id.to_string()))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        fixture
+            .cut_once_written(request, async || {
+                rg_db::ops::pipeline_ops::get_pipeline(&fixture.db, pipeline_id)
+                    .await
+                    .expect("read the pipeline")
+                    .is_some_and(|pipeline| pipeline.status == "failed")
+            })
+            .await;
+        fixture
+            .assert_failure_announced(path, pipeline_id, webhook)
+            .await;
+        if method == "DELETE" {
+            assert_eq!(fixture.audited("admin.delete_runner").await, 1);
+        }
     }
 }
 
@@ -1326,7 +1395,9 @@ async fn a_pipeline_two_polls_would_end_is_announced_once() {
         for answer in [one.unwrap(), other.unwrap()] {
             assert_eq!(answer.status(), 204, "{case:?}");
         }
-        case.assert_announced(&fixture, pipeline_id, webhook).await;
+        fixture
+            .assert_failure_announced(&format!("{case:?}"), pipeline_id, webhook)
+            .await;
     }
 }
 
