@@ -1119,15 +1119,13 @@ async fn finish_pass(
     // Detached through the tracker, like a push's hooks, so the lease is not
     // held across them.
     if let (Some(hooks), Some(moved)) = (hooks, published) {
-        hooks.spawn_for_mirror_pass(db, moved.owner, moved.name, moved.updates);
+        hooks.spawn_for_mirror_pass(db, mirror.repo_id, moved.updates);
     }
     Ok(SyncOutcome::Ran)
 }
 
 /// What one publication changed in the served repository.
 struct PublishedRefs {
-    owner: String,
-    name: String,
     /// Every branch and tag whose value differs from before the fetch — one
     /// entry per ref, the old or new side all zeros for a ref created or
     /// pruned, `status = "ok"` because each of them did happen.
@@ -1193,11 +1191,7 @@ async fn publish_mirrored_refs(
     {
         tracing::info!(repo_id, branch = %branch, "a mirror pass adopted the upstream default branch");
     }
-    Ok(PublishedRefs {
-        owner,
-        name,
-        updates,
-    })
+    Ok(PublishedRefs { updates })
 }
 
 /// The branches and tags of `repository`, by name.

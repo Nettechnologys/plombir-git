@@ -54,7 +54,7 @@ impl RepoAnchor for Artifact {
             .await
             .map_err(AppError::from)?
             .ok_or_else(Self::masked)?;
-        let job = rg_db::ops::pipeline_ops::get_job(&state.db, artifact.job_id)
+        let job = rg_db::ops::pipeline_ops::get_job_without_log(&state.db, artifact.job_id)
             .await
             .map_err(AppError::from)?
             .ok_or_else(|| broken_chain(artifact_id, "job", artifact.job_id))?;
@@ -467,9 +467,16 @@ pub async fn upload_artifact(
     };
     // Reading a gigabyte for its digest takes its time, as receiving it did.
     if let Err(error) = still_its_job().await {
-        discard_staged_file(&upload.file_path).await;
+        // Whether it still is may be what could not be read. The bytes are here
+        // then, and the runner may publish them once more.
+        if matches!(error.status(), StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
+            upload.discard().await;
+        }
         return error.into_response();
     }
+    // Closed before it is published: an open one keeps its space on the disk after
+    // it is deleted, and on Windows its name as well.
+    drop(upload.file);
 
     let published = rg_core::artifact::publish_from_file(
         &state.db,
@@ -741,8 +748,47 @@ pub struct UploadArtifactRequest {
 struct ParsedArtifactUpload {
     name: String,
     file_path: PathBuf,
+    /// What `file_path` led to when its digest was taken. It is open, so no other
+    /// file is given its number meanwhile.
+    file: tokio::fs::File,
     size: i64,
     sha256: Option<String>,
+}
+
+impl ParsedArtifactUpload {
+    /// Remove the archive nobody is going to publish. The name may be that of
+    /// another one by now, of the attempt that has the job: that one stays.
+    async fn discard(&self) {
+        match is_still_at(&self.file, &self.file_path).await {
+            Ok(true) => discard_staged_file(&self.file_path).await,
+            Ok(false) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                path = %self.file_path.display(),
+                error = %error,
+                "could not look at a staged CI artifact archive; it stays until its job is over"
+            ),
+        }
+    }
+}
+
+/// Whether `path` still leads to `file`.
+#[cfg(unix)]
+async fn is_still_at(file: &tokio::fs::File, path: &FsPath) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (read, there) = (file.metadata().await?, tokio::fs::metadata(path).await?);
+    Ok((read.dev(), read.ino()) == (there.dev(), there.ino()))
+}
+
+#[cfg(not(unix))]
+async fn is_still_at(file: &tokio::fs::File, path: &FsPath) -> std::io::Result<bool> {
+    let read = file.try_clone().await?.into_std().await;
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        Ok(same_file::Handle::from_file(read)? == same_file::Handle::from_path(path)?)
+    })
+    .await?
 }
 
 async fn persist_artifact_upload(
@@ -759,31 +805,26 @@ async fn persist_artifact_upload(
     }
     // Reporting every errno as "does not exist" sends the runner after the
     // wrong problem when the file is there but unreadable.
-    let size = tokio::fs::metadata(&file_path)
+    let unreadable = |error| artifact_metadata_file_error(&file_path, &error);
+    let mut file = tokio::fs::File::open(&file_path)
         .await
-        .map_err(|error| artifact_metadata_file_error(&file_path, &error))?
-        .len() as i64;
+        .map_err(unreadable)?;
+    let size = file.metadata().await.map_err(unreadable)?.len() as i64;
     let name = sanitize_artifact_name(&request.name);
     // Stream the digest over the referenced file instead of buffering it in
     // memory — the metadata path exists precisely to avoid loading the whole
-    // artifact into the request body.
-    let sha256 = hash_file(&file_path)
+    // artifact into the request body. It is what `download_artifact` checks the
+    // file against.
+    let sha256 = crate::http_stream::hash_local_file(&mut file)
         .await
-        .map_err(|error| artifact_metadata_file_error(&file_path, &error))?;
+        .map_err(unreadable)?;
     Ok(ParsedArtifactUpload {
         name,
         file_path,
+        file,
         size,
         sha256: Some(sha256),
     })
-}
-
-/// Compute the hex-encoded SHA-256 of a file by streaming it in bounded chunks,
-/// so a large artifact is never held in application memory just to be hashed.
-///
-/// What this finds is what `download_artifact` checks the file against.
-async fn hash_file(path: &FsPath) -> std::io::Result<String> {
-    crate::http_stream::hash_local_file(path).await
 }
 
 fn artifact_metadata_file_error(path: &FsPath, error: &std::io::Error) -> AppError {

@@ -133,6 +133,7 @@ async fn run(name: &str, script: &str, policy: &EgressPolicy) -> (i32, String) {
         &rg_runner::JobLimits::default(),
         rg_process::live_log::LiveOutput::channel().0,
         Some(policy),
+        Default::default(),
     )
     .await;
     // Shown with `--no-capture`: what each probe in the job answered.

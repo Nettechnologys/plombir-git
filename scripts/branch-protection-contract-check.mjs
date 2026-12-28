@@ -86,15 +86,24 @@ for (const [handler, scopingCall] of [
     continue;
   }
 
-  const [, owner, repo, id] = tuple;
+  // The repository is the row its gate decided about, not the name in the path:
+  // by the time a name is looked up again it can be another repository's.
+  const gate = /\bRepo(?:Read|Write|Admin)\s*\{\s*repo\b(?:\s*:\s*(\w+))?/.exec(fn.params);
+  if (gate === null) {
+    failures.push(`Branch protection handler ${handler} must take its repository from the gate (RepoRead / RepoAdmin)`);
+    continue;
+  }
+
+  const id = tuple[3];
+  const repo = gate[1] ?? 'repo';
   const scoped = new RegExp(
     // `[,)]` closes the argument on either shape: `…, id)` and the rustfmt-wrapped `…, id,`.
-    `\\b${scopingCall}\\(\\s*&state\\.db\\s*,\\s*&${owner}\\s*,\\s*&${repo}\\s*,\\s*${id}\\s*[,)]`,
+    `\\b${scopingCall}\\(\\s*&state\\.db\\s*,\\s*${repo}\\.id\\s*,\\s*${id}\\s*[,)]`,
   );
   if (!scoped.test(fn.body)) {
     failures.push(
-      `Branch protection handler ${handler} must resolve rule \`${id}\` inside \`${owner}/${repo}\` via ` +
-        `${scopingCall}(&state.db, &${owner}, &${repo}, ${id}, …). \`{id}\` is a global ` +
+      `Branch protection handler ${handler} must resolve rule \`${id}\` inside the repository of its gate via ` +
+        `${scopingCall}(&state.db, ${repo}.id, ${id}, …). \`{id}\` is a global ` +
         'protected_branches primary key, so admin of one repository must not reach another one\'s rules.',
     );
   }

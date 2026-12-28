@@ -238,8 +238,7 @@ pub fn accepted_push(refname: &str, new_sha: &str) -> rg_git::protocol::receive_
 pub async fn run_post_push_hooks(
     db: &sea_orm::DatabaseConnection,
     repo_root: &Path,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     pusher_id: Option<i64>,
     ref_updates: &[rg_git::protocol::receive_pack::RefUpdate],
 ) {
@@ -248,10 +247,8 @@ pub async fn run_post_push_hooks(
     rg_core::push_hooks::post_push_hooks(
         &rg_core::push_hooks::PostPushParams {
             db,
-            repo_path: &repo_root.join(format!("{owner}/{repo_name}.git")),
             repo_root,
-            owner,
-            repo_name,
+            repo_id,
             pusher_id,
             origin: rg_core::push_hooks::PushOrigin::default(),
             docker_enabled: false,

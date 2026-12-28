@@ -988,9 +988,8 @@ pub async fn fork_repo_handler(
 )]
 pub async fn list_forks_handler(
     State(state): State<AppState>,
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo, .. }: RepoRead,
     headers: HeaderMap,
-    Path((owner, name)): Path<(String, String)>,
     Query(params): Query<PaginationParams>,
 ) -> impl IntoResponse {
     let pagination = params.clamp();
@@ -1000,9 +999,7 @@ pub async fn list_forks_handler(
     // see a private fork of it (card_bb2ef2307588).
     let viewer_id = extract_user_id(&headers, &state.jwt_secret);
 
-    match rg_core::repo::service::list_forks(&state.db, &owner, &name, viewer_id, offset, limit)
-        .await
-    {
+    match rg_core::repo::service::list_forks(&state.db, repo.id, viewer_id, offset, limit).await {
         Ok((forks, total)) => {
             let forks = forks.into_iter().map(ForkResponse::from).collect();
             (
@@ -1158,18 +1155,20 @@ pub async fn transfer_repo_handler(
             let to = &body.new_owner;
             let done = if query.revoke_left_access {
                 rg_core::repo::service::transfer_repo_with_left_access(
-                    db, user_id, &owner, &name, to, repo_root, blobs, images, &audit,
+                    db, repo.id, user_id, &owner, &name, to, repo_root, blobs, images, &audit,
                 )
                 .await
                 .map(|(repo, revoked)| (repo, Some(revoked)))
             } else {
                 rg_core::repo::service::transfer_repo(
-                    db, user_id, &owner, &name, to, repo_root, blobs, images, &audit,
+                    db, repo.id, user_id, &owner, &name, to, repo_root, blobs, images, &audit,
                 )
                 .await
                 .map(|repo| (repo, None))
             };
             operation.notification_hub.access_changed();
+            // Also if it stays where it was: a queue may have met it on the way.
+            operation.wake_merge_queues_waiting_for(repo.id).await;
             let (repo, revoked) = done?;
             let pools = operation.db_pools();
             let runs = rg_core::left_access::end_runs_left_behind(&pools, repo.id, user_id).await;
@@ -1325,8 +1324,9 @@ pub async fn update_repo_handler(
     let operation = state.clone();
     let renamed = state
         .tracked_ref_operation(async move {
-            rg_core::repo::service::rename_repo(
+            let renamed = rg_core::repo::service::rename_repo(
                 &operation.db,
+                repo.id,
                 &owner,
                 &name,
                 &new_name,
@@ -1336,7 +1336,10 @@ pub async fn update_repo_handler(
                 operation.oci_storage.as_ref(),
                 &audit,
             )
-            .await
+            .await;
+            // Also if it stays where it was: a queue may have met it on the way.
+            operation.wake_merge_queues_waiting_for(repo.id).await;
+            renamed
         })
         .await;
     answer(renamed)
@@ -1422,10 +1425,10 @@ pub async fn create_commit_status(
 )]
 pub async fn list_commit_statuses(
     State(state): State<AppState>,
-    Path((owner, name, sha)): Path<(String, String, String)>,
-    RepoRead { .. }: RepoRead,
+    Path((_, _, sha)): Path<(String, String, String)>,
+    RepoRead { repo, .. }: RepoRead,
 ) -> impl IntoResponse {
-    match rg_core::repo::service::list_commit_statuses(&state.db, &owner, &name, &sha).await {
+    match rg_core::repo::service::list_commit_statuses(&state.db, repo.id, &sha).await {
         Ok(statuses) => (StatusCode::OK, Json(serde_json::json!(statuses))).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
@@ -1448,10 +1451,10 @@ pub async fn list_commit_statuses(
 )]
 pub async fn get_combined_status(
     State(state): State<AppState>,
-    Path((owner, name, sha)): Path<(String, String, String)>,
-    RepoRead { .. }: RepoRead,
+    Path((_, _, sha)): Path<(String, String, String)>,
+    RepoRead { repo, .. }: RepoRead,
 ) -> impl IntoResponse {
-    match rg_core::repo::service::get_combined_status(&state.db, &owner, &name, &sha).await {
+    match rg_core::repo::service::get_combined_status(&state.db, repo.id, &sha).await {
         Ok(combined) => (StatusCode::OK, Json(combined)).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }

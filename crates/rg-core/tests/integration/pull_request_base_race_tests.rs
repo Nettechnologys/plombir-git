@@ -201,8 +201,7 @@ async fn a_pull_request_sees_the_deletion_that_is_under_way() {
         rg_core::pull_request::update_pr(
             &db,
             &root,
-            "baseowner",
-            "race",
+            repo,
             number,
             None,
             None,

@@ -630,7 +630,10 @@ async fn a_runner_that_names_no_jobs_and_asks_for_work_has_let_go_of_its_job() {
     watchdog.listens_for(&db, 11).await;
     assert_eq!(beat().await.unwrap().status(), StatusCode::OK);
 
+    // The watchdog has no use for what the jobs logged.
+    crate::common::make_job_logs_unreadable(&db).await;
     rg_http::sweep_stuck_jobs(&state, &watchdog.hearing).await;
+    crate::common::empty_job_logs(&db).await;
     assert_eq!(lost.job(&db).await.status, "failed");
     assert_eq!(lost.pipeline_status(&db).await, "failed");
     let log = job_log(&db, lost.job_id).await;
@@ -1526,57 +1529,119 @@ async fn a_cache_that_arrives_after_its_job_was_canceled_is_not_stored() {
     assert!(cached.is_empty(), "{cached:?}");
 }
 
-/// The bytes of an artifact are here already, and the job is canceled while the server
-/// reads them for their digest. A pipe in place of the file is read for as long as
-/// the test wants.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_artifact_whose_job_is_canceled_while_it_is_read_is_not_published() {
-    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
-    let extras = Extras {
-        artifact: true,
-        ..Extras::default()
-    };
-    let seeded = seed_with(&base, &db, "slow-digest", "echo deploy", extras).await;
-    let attempt = seeded.begin(&base).await;
-    let staging = rg_core::artifact::staging_directory(&repo_root, seeded.job_id);
-    std::fs::create_dir_all(&staging).unwrap();
-    let archive = staging.join("bundle.tar");
+/// Ask to publish the archive `job` has staged under a fixed name, and do `meanwhile`
+/// while the server reads it for its digest. A pipe in place of the file is read for
+/// as long as that takes.
+async fn publish_while(
+    base: &str,
+    job: &Seeded,
+    attempt: i64,
+    archive: &std::path::Path,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> StatusCode {
+    std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
     let made = std::process::Command::new("mkfifo")
-        .arg(&archive)
+        .arg(archive)
         .status()
         .expect("run mkfifo");
     assert!(made.success(), "mkfifo {}", archive.display());
-
-    let canceled_meanwhile = async {
-        let pipe = archive.clone();
+    let read = async {
+        let pipe = archive.to_path_buf();
         // Opened once the server has begun to read.
         let mut writer = tokio::task::spawn_blocking(move || {
             std::fs::OpenOptions::new().write(true).open(pipe).unwrap()
         })
         .await
         .unwrap();
-        assert!(
-            rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, seeded.pipeline_id)
-                .await
-                .unwrap()
-        );
-        // Whoever opens it from here on finds a file, and does not wait.
-        let file = staging.join("bytes");
-        std::fs::write(&file, "of a canceled run").unwrap();
-        std::fs::rename(&file, &archive).unwrap();
-        std::io::Write::write_all(&mut writer, b"of a canceled run").unwrap();
+        meanwhile.await;
+        std::io::Write::write_all(&mut writer, b"what the job left").unwrap();
     };
     let publish = serde_json::json!({ "name": "bundle", "file_path": archive });
-    let (answer, ()) = tokio::join!(
-        seeded.report(&base, "artifacts", attempt, publish),
-        canceled_meanwhile
-    );
-    assert_eq!(answer, StatusCode::CONFLICT);
-    assert!(!archive.exists(), "the archive nobody publishes was left");
-    let published = rg_db::ops::artifact_ops::list_by_pipeline(&db, seeded.pipeline_id)
+    let (answer, ()) = tokio::time::timeout(SETTLE, async {
+        tokio::join!(job.report(base, "artifacts", attempt, publish), read)
+    })
+    .await
+    .expect("the archive was not published from the pipe");
+    answer
+}
+
+/// The bytes of an artifact are here already, and the job is canceled while the server
+/// reads them for their digest. They go, but not a file that has taken their name
+/// since: that one is of whoever has the job now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_artifact_whose_job_is_canceled_while_it_is_read_is_not_published() {
+    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    for (name, replaced) in [("slow-digest", false), ("slow-digest-again", true)] {
+        let extras = Extras {
+            artifact: true,
+            ..Extras::default()
+        };
+        let seeded = seed_with(&base, &db, name, "echo deploy", extras).await;
+        let attempt = seeded.begin(&base).await;
+        let staging = rg_core::artifact::staging_directory(&repo_root, seeded.job_id);
+        let archive = staging.join("bundle.tar");
+        let answer = publish_while(&base, &seeded, attempt, &archive, async {
+            assert!(
+                rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, seeded.pipeline_id)
+                    .await
+                    .unwrap()
+            );
+            if replaced {
+                let another = staging.join("another");
+                std::fs::write(&another, "of another attempt").unwrap();
+                std::fs::rename(&another, &archive).unwrap();
+            }
+        })
+        .await;
+        assert_eq!(answer, StatusCode::CONFLICT, "{name}");
+        if replaced {
+            assert_eq!(
+                std::fs::read_to_string(&archive).unwrap(),
+                "of another attempt"
+            );
+        } else {
+            assert!(!archive.exists(), "the archive nobody publishes was left");
+        }
+        let published = rg_db::ops::artifact_ops::list_by_pipeline(&db, seeded.pipeline_id)
+            .await
+            .unwrap();
+        assert!(published.is_empty(), "{published:?}");
+    }
+}
+
+/// The database does not answer when the server asks whether the job is still the
+/// runner's. That says nothing of the job, so what it has sent stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_artifact_stays_when_its_job_could_not_be_looked_up() {
+    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    let extras = Extras {
+        artifact: true,
+        ..Extras::default()
+    };
+    let seeded = seed_with(&base, &db, "digest-outage", "echo deploy", extras).await;
+    let attempt = seeded.begin(&base).await;
+    let archive =
+        rg_core::artifact::staging_directory(&repo_root, seeded.job_id).join("bundle.tar");
+    let answer = publish_while(&base, &seeded, attempt, &archive, async {
+        db.execute_unprepared("ALTER TABLE pipeline_jobs RENAME TO away")
+            .await
+            .unwrap();
+    })
+    .await;
+    db.execute_unprepared("ALTER TABLE away RENAME TO pipeline_jobs")
         .await
         .unwrap();
-    assert!(published.is_empty(), "{published:?}");
+    assert!(answer.is_server_error(), "{answer}");
+    assert!(
+        archive.exists(),
+        "the archive of a job that goes on is gone"
+    );
+
+    std::fs::remove_file(&archive).unwrap();
+    std::fs::write(&archive, "what the job left").unwrap();
+    let publish = serde_json::json!({ "name": "bundle", "file_path": archive });
+    let answer = seeded.report(&base, "artifacts", attempt, publish).await;
+    assert_eq!(answer, StatusCode::CREATED);
 }
 
 /// W5B-L3: the server ended the job as lost, and the same runner is at the next
@@ -1798,4 +1863,29 @@ async fn a_live_log_nobody_answers_does_not_fail_a_job_that_has_ended() {
     let log = job_log(&db, seeded.job_id).await;
     assert!(log.contains("began") && log.contains("ended"), "{log}");
     agent.stopped().await;
+}
+
+/// Every request of a runner asks for its job, and a job that runs again has the log of
+/// its earlier attempt.
+#[tokio::test]
+async fn a_runner_is_answered_without_the_log_of_its_job_being_read() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let job = seed(&base, &db, "unread", "echo deploy").await;
+    crate::common::make_job_logs_unreadable(&db).await;
+
+    let attempt = job.begin(&base).await;
+    let held = format!("{}/{attempt}", job.job_id);
+    job.heartbeat(&base, &held).await;
+    // One that counts no attempts names the job in the address alone.
+    let told = job
+        .call(
+            reqwest::Method::GET,
+            &base,
+            &format!("jobs/{}/status", job.job_id),
+            &held,
+        )
+        .await;
+    assert_eq!(told.status(), StatusCode::OK);
+    crate::common::empty_job_logs(&db).await;
+    assert_eq!(job.job(&db).await.status, "running");
 }

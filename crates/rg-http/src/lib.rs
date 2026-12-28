@@ -140,6 +140,8 @@ pub struct AppState {
     /// Production passes [`rg_core::git_sessions::global`], which the SSH
     /// transport shares; a test can give its server a pool of its own.
     pub git_sessions: &'static rg_core::git_sessions::GitSessionLimiter,
+    /// The room for git requests that are still arriving, likewise.
+    pub git_bodies: &'static rg_core::git_sessions::GitBodyRoom,
     /// Optional shared secret for verifying HMAC-SHA256 signatures on *inbound*
     /// external webhooks (defense-in-depth on `/webhooks/external/*`). `None`
     /// (the default) disables signature checking; the endpoints then rely on
@@ -478,15 +480,9 @@ impl AppState {
     /// credential that made it, or [`rg_core::push_hooks::PushOrigin::of_current_credential`]
     /// inside the request — and an agent's write never becomes a person's on
     /// the way here.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the push itself, who made it and on whose behalf"
-    )]
     pub fn spawn_post_push_hooks(
         &self,
-        repo_path: PathBuf,
-        owner: String,
-        repo_name: String,
+        repo_id: i64,
         pusher_id: Option<i64>,
         origin: rg_core::push_hooks::PushOrigin,
         ref_updates: Vec<rg_git::protocol::receive_pack::RefUpdate>,
@@ -500,15 +496,7 @@ impl AppState {
 
         self.delivery_tracker.spawn(async move {
             context
-                .run_with_origin(
-                    &db,
-                    &repo_path,
-                    &owner,
-                    &repo_name,
-                    pusher_id,
-                    origin,
-                    &ref_updates,
-                )
+                .run_with_origin(&db, repo_id, pusher_id, origin, &ref_updates)
                 .await;
         });
     }
@@ -569,9 +557,7 @@ impl AppState {
 
     pub(crate) async fn run_ref_change<F>(
         &self,
-        repo_path: PathBuf,
-        owner: String,
-        repo_name: String,
+        repo_id: i64,
         pusher_id: i64,
         operation: F,
     ) -> Result<rg_git::protocol::receive_pack::RefUpdate>
@@ -585,14 +571,7 @@ impl AppState {
         let origin = rg_core::push_hooks::PushOrigin::of_current_credential();
         self.tracked_ref_operation(async move {
             let update = operation.await?;
-            state.spawn_post_push_hooks(
-                repo_path,
-                owner,
-                repo_name,
-                Some(pusher_id),
-                origin,
-                vec![update.clone()],
-            );
+            state.spawn_post_push_hooks(repo_id, Some(pusher_id), origin, vec![update.clone()]);
             Ok(update)
         })
         .await
@@ -651,9 +630,39 @@ impl AppState {
                 return;
             }
         }
+        self.spawn_merge_queue_pass(repository);
+    }
+
+    fn spawn_merge_queue_pass(&self, repository: rg_db::entities::repository::Model) {
         let state = self.clone();
         self.delivery_tracker
             .spawn(async move { state.run_merge_queue(&repository).await });
+    }
+
+    /// Look at the merge queues that may have met `repo_id` while it was being moved:
+    /// its own, and those that one of its branches is in. They waited for that, and
+    /// nothing else says when it is over.
+    pub(crate) async fn wake_merge_queues_waiting_for(&self, repo_id: i64) {
+        let looked = async {
+            let waiting =
+                rg_db::ops::merge_queue_ops::repositories_waiting_for(&self.db, repo_id).await?;
+            for waiting in waiting {
+                if let Some(repository) =
+                    rg_db::ops::repo_ops::find_by_id(&self.db, waiting).await?
+                {
+                    self.spawn_merge_queue_pass(repository);
+                }
+            }
+            anyhow::Ok(())
+        };
+        if let Err(error) = looked.await {
+            tracing::warn!(
+                repo_id,
+                error = %format!("{error:#}"),
+                "could not look at the merge queues that wait for a repository; the next regular \
+                 pass will"
+            );
+        }
     }
 
     async fn run_merge_queue(&self, repository: &rg_db::entities::repository::Model) {
@@ -1207,6 +1216,7 @@ async fn run_with_listener(
         encryption_key: Arc::new(config.encryption_key),
         instance_keys: config.instance_keys,
         git_sessions: rg_core::git_sessions::global(),
+        git_bodies: rg_core::git_sessions::GitBodyRoom::global(),
         external_webhook_secret: config.external_webhook_secret.map(Arc::new),
         docker_enabled: config.docker_enabled,
         external_runners: config.external_runners,
@@ -1799,7 +1809,7 @@ pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
     }
     let mut stuck = Vec::new();
     for (job_id, word) in heard.silent_jobs(hearing::JOB_SILENCE) {
-        match rg_db::ops::pipeline_ops::get_job(&state.db, job_id).await {
+        match rg_db::ops::pipeline_ops::get_job_without_log(&state.db, job_id).await {
             // Something may have been said since.
             Ok(job) => stuck.extend(job.filter(|job| {
                 matches!(job.status.as_str(), "assigned" | "running")
@@ -2484,7 +2494,7 @@ async fn recover_one_pipeline(
     // own: the watchdog ends it, or puts it back, when the runner is silent. An
     // embedded runner cannot go past such a job, and is started after it.
     let held_by_a_registered_runner = !state.external_runners
-        && rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&state.db, pipeline.id)
+        && rg_db::ops::pipeline_ops::list_jobs_by_pipeline_without_logs(&state.db, pipeline.id)
             .await
             .context("list the jobs of an interrupted pipeline")?
             .iter()

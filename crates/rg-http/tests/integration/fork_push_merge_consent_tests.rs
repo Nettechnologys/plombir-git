@@ -545,7 +545,7 @@ async fn a_late_hook_does_not_vouch_for_the_push_that_came_after_its_own() {
     };
     f.state
         .post_push_context()
-        .run(&f.db, &fork, "mallory", "app", Some(f.alice_id), &[update])
+        .run(&f.db, fork_id, Some(f.alice_id), &[update])
         .await;
     f.settle().await;
 

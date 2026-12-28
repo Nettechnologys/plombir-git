@@ -45,6 +45,7 @@
 //! - **But for an upload that has arrived.** Refusing it means sending all of it
 //!   again, and a rename is over in a moment, so it asks for a while before it is
 //!   refused ([`share_for_upload`]). It holds no lock on a repository meanwhile.
+//!   A push is one too, until its refs are written.
 //! - **And for the one that is held for a moment.** [`Subject::Bases`] covers a
 //!   look at the database and one write, and is waited for ([`wait`]). It is
 //!   taken after every other lock and never inside a database transaction.
@@ -310,6 +311,17 @@ impl OperationLock {
         async move { HELD.scope(self.clone(), operation).await }
     }
 
+    /// [`Self::scope`] for an `operation` of another crate that may be dropped before
+    /// it is done. A step that blocks goes on then, and keeps the lock until it ends
+    /// (`rg_process::run_blocking`).
+    pub fn scope_with_steps<F: Future>(
+        &self,
+        operation: F,
+    ) -> impl Future<Output = F::Output> + use<'_, F> {
+        let steps = rg_process::work_lock::WorkLock::new(self.file(), self.clone());
+        self.scope(steps.scope(operation))
+    }
+
     /// The locked file, for a child process that is to hold the lock too should
     /// this one be killed. Nothing where the file system has no locks.
     pub fn file(&self) -> Option<Arc<File>> {
@@ -467,9 +479,13 @@ async fn hold(
         Answer::Locked(at_work, file) => Ok(Some(OperationLock::new(subject, at_work, Some(file)))),
         Answer::Busy => Ok(None),
         Answer::Unsupported(at_work, error) => {
-            // Every push asks for the one, every pass of a mirror for the other. The
-            // server said it once, at its start.
-            if matches!(subject, Subject::Objects(_) | Subject::MirrorClone(_)) {
+            // Every push asks for the first two, every pass of a mirror for the
+            // third. The server said it once, at its start.
+            if matches!(
+                (subject, sharing),
+                (Subject::Repository(_), Sharing::Together)
+                    | (Subject::Objects(_) | Subject::MirrorClone(_), _)
+            ) {
                 return Ok(Some(OperationLock::new(subject, at_work, None)));
             }
             tracing::warn!(

@@ -58,6 +58,7 @@ pub(crate) fn pack_artifact(
     paths: &[String],
     archive: &std::path::Path,
     most: Option<u64>,
+    stop: &rg_process::packing::Stop,
 ) -> Result<()> {
     use anyhow::Context;
 
@@ -68,24 +69,16 @@ pub(crate) fn pack_artifact(
         )
     })?;
     let file = rg_process::archive_limit::Limited::new(file, most);
-    let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?;
-    let mut packed = 0usize;
-    for path in paths {
-        if builder
-            .append_declared(path)
-            .with_context(|| format!("failed to pack `{path}`"))?
-        {
-            packed += 1;
-        }
-    }
+    let mut builder =
+        rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
+    let kept = builder
+        .append_declared(paths)
+        .context("failed to pack the declared paths")?;
     builder
         .finish()
         .context("failed to finalize the artifact archive")?;
-    if packed == 0 {
-        anyhow::bail!(
-            "none of the declared artifact paths exist in the workspace: {}",
-            paths.join(", ")
-        );
+    if let Some(why) = kept.is_no_artifact(paths) {
+        anyhow::bail!(why);
     }
     Ok(())
 }
@@ -172,6 +165,7 @@ pub async fn run_job_docker(
     limits: &rg_process::docker_job::JobLimits,
     live: rg_process::live_log::LiveOutput,
     egress: Option<&rg_process::egress::EgressPolicy>,
+    home: rg_process::docker_job::ContainerHome,
 ) -> (i32, String) {
     // Check if Docker daemon is running
     let docker_ok = rg_process::docker_job::client("docker")
@@ -219,6 +213,7 @@ pub async fn run_job_docker(
         user_notice,
         network.as_deref(),
         proxy.as_deref(),
+        home,
     )
     .await;
     let Some(started) = egress else {
@@ -248,6 +243,7 @@ async fn run_container(
     user_notice: Option<String>,
     network: Option<&str>,
     proxy: Option<&str>,
+    home: rg_process::docker_job::ContainerHome,
 ) -> (i32, String) {
     // The image is found or pulled with the operator's credentials, then
     // the container is created from its ID with the job's variables; see
@@ -267,6 +263,7 @@ async fn run_container(
             network,
             tool_cache: None,
             proxy,
+            home,
         },
     )
     .await
@@ -373,6 +370,7 @@ mod tests {
                 network: None,
                 tool_cache: None,
                 proxy: None,
+                home: Default::default(),
             },
             "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
@@ -698,8 +696,14 @@ mod tests {
         let archive = workspace.path().join("packed.tar");
 
         let declared = ["out/report.txt".to_string()];
-        pack_artifact(workspace.path(), &declared, &archive, None)
-            .expect("a declared path that exists must pack");
+        pack_artifact(
+            workspace.path(),
+            &declared,
+            &archive,
+            None,
+            &Default::default(),
+        )
+        .expect("a declared path that exists must pack");
         let mut unpacked = tar::Archive::new(std::fs::File::open(&archive).unwrap());
         let entries: Vec<String> = unpacked
             .entries()
@@ -713,6 +717,7 @@ mod tests {
             &["out/never-built.txt".to_string()],
             &workspace.path().join("empty.tar"),
             None,
+            &Default::default(),
         )
         .expect_err("an archive with nothing in it must not pass for a published artifact");
         assert!(
@@ -757,7 +762,14 @@ mod tests {
         };
 
         let archive = output.path().join("out.tar");
-        pack_artifact(&workspace, &["out".to_string()], &archive, None).expect("out must pack");
+        pack_artifact(
+            &workspace,
+            &["out".to_string()],
+            &archive,
+            None,
+            &Default::default(),
+        )
+        .expect("out must pack");
         assert!(
             !carries_secret(&archive),
             "the artifact carries a file a symlink inside `out` points at"
@@ -765,8 +777,14 @@ mod tests {
 
         for declared in ["leak-relative", "leak-absolute"] {
             let archive = output.path().join(format!("{declared}.tar"));
-            let error = pack_artifact(&workspace, &[declared.to_string()], &archive, None)
-                .expect_err("a declared symlink out of the workspace must be refused");
+            let error = pack_artifact(
+                &workspace,
+                &[declared.to_string()],
+                &archive,
+                None,
+                &Default::default(),
+            )
+            .expect_err("a declared symlink out of the workspace must be refused");
             assert!(
                 format!("{error:#}").contains("leaves the CI workspace"),
                 "{declared}: {error:#}"

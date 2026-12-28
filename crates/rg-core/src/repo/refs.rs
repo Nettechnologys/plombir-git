@@ -454,14 +454,14 @@ async fn delete_named_ref(
 /// the repository it lives in (a fork they do not own), or when a push rule
 /// refuses the deletion — the same rules as `git push origin :<branch>`.
 ///
-/// Returns the head repository's `(owner, name, path)` with the deletion, for
-/// the caller's post-push hooks.
+/// Returns the id of the head repository with the deletion, for the caller's
+/// post-push hooks.
 pub async fn delete_merged_head_branch(
     db: &DatabaseConnection,
     repo_root: &Path,
     pr: &rg_db::entities::pull_request::Model,
     actor_id: i64,
-) -> Result<(String, String, std::path::PathBuf, RefUpdate)> {
+) -> Result<(i64, RefUpdate)> {
     let head_repo_id = pr.head_repo_id.unwrap_or(pr.repo_id);
     let head_repo = rg_db::ops::repo_ops::find_by_id(db, head_repo_id)
         .await?
@@ -501,7 +501,7 @@ pub async fn delete_merged_head_branch(
         NULL_SHA,
     )
     .await?;
-    Ok((owner, head_repo.name, path, update))
+    Ok((head_repo.id, update))
 }
 
 #[cfg(test)]

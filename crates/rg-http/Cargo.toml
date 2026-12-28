@@ -48,6 +48,9 @@ http-body = { workspace = true }
 tempfile = { workspace = true }
 urlencoding = { workspace = true }
 
+[target.'cfg(not(unix))'.dependencies]
+same-file = "1"
+
 [features]
 # `create_router_for_test*`: the production route set without its per-client
 # rate limiters. Only this crate's integration tests build them, through the

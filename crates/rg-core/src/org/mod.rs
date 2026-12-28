@@ -1223,7 +1223,7 @@ mod org_retirement_race_tests {
             let org_name = format!("transfer-race-org-{attempt}");
             let (owner_id, org_id, _sandbox, repo_root) = seed_org(&db, &login, &org_name).await;
             std::fs::create_dir_all(&repo_root).unwrap();
-            crate::repo::service::create_repo(
+            let moving = crate::repo::service::create_repo(
                 &db, owner_id, "moving", None, false, &repo_root, None,
             )
             .await
@@ -1237,6 +1237,7 @@ mod org_retirement_race_tests {
                 let blob_storage = LocalBlobStorage::new(&transfer_root);
                 crate::repo::service::transfer_repo(
                     &transfer_db,
+                    moving.id,
                     owner_id,
                     &transfer_login,
                     "moving",
@@ -1319,7 +1320,7 @@ mod org_retirement_race_tests {
             // namespace — the reverse direction of the destination-side test
             // above, so the organization is the namespace being retired *and* the
             // one the bytes are leaving.
-            crate::repo::service::create_repo(
+            let moving = crate::repo::service::create_repo(
                 &db,
                 owner_id,
                 "moving",
@@ -1339,6 +1340,7 @@ mod org_retirement_race_tests {
                 let blob_storage = LocalBlobStorage::new(&transfer_root);
                 crate::repo::service::transfer_repo(
                     &transfer_db,
+                    moving.id,
                     owner_id,
                     &transfer_source,
                     "moving",

@@ -618,7 +618,7 @@ pub async fn ws_job_log_handler(
     };
     let user_id = session.user_id;
 
-    let job = match rg_db::ops::pipeline_ops::get_job(&state.db, job_id).await {
+    let job = match rg_db::ops::pipeline_ops::get_job_without_log(&state.db, job_id).await {
         Ok(Some(job)) => job,
         Ok(None) => return job_not_found().into_response(),
         Err(error) => return crate::error::AppError::from(error).into_response(),

@@ -102,6 +102,24 @@ pub fn spool_in(directory: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         .tempfile_in(directory)
 }
 
+/// The size of an archive without entries: the two blocks that end every one. With
+/// one empty file in it it has three.
+const EMPTY_ARCHIVE_BYTES: i64 = 1024;
+
+/// Whether the archive of `entry` has nothing in it.
+///
+/// Runners stored such archives for paths that were not there, and old ones still
+/// send them. To a job it is no cache: told that there was one, it would leave out
+/// the installation that the cache stands for and go on without the files.
+pub fn holds_nothing(entry: &rg_db::entities::ci_cache_entry::Model) -> bool {
+    is_empty_archive(entry.size)
+}
+
+/// [`holds_nothing`] of an archive of `size` bytes that is not stored yet.
+pub fn is_empty_archive(size: i64) -> bool {
+    size == EMPTY_ARCHIVE_BYTES
+}
+
 /// Whether an archive of `size` bytes may be stored under a key whose current
 /// entry is `replaced`, against `[limits]`.
 ///

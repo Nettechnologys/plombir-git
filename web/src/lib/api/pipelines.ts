@@ -30,6 +30,14 @@ export interface WorkflowDispatchSchemaResponse {
   commit_sha: string;
   inputs: WorkflowDispatchInput[];
   workflows: WorkflowDispatchWorkflow[];
+  /** The workflow files that name an event this server never emits. */
+  notes: WorkflowNote[];
+}
+
+/** Why a workflow file does not run for all the events it names. */
+export interface WorkflowNote {
+  path: string;
+  reason: string;
 }
 
 /** One pipeline as `GET /pipelines` and `GET /pipelines/{id}` send it (`PipelineResponse`). */

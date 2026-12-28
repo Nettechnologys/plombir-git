@@ -1299,19 +1299,15 @@ impl Fixture {
                 self.app.base
             ))
             .bearer_auth(&self.token);
+        let pause = self
+            .app
+            .blob_faults
+            .pause(StoreStep::Exists, &format!("oci/{OWNER}/other/"));
         let mount = tokio::spawn(async move { mount.send().await.unwrap() });
-        // The last thing it writes before it asks for the repositories.
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            while rg_db::ops::oci_ops::find_repo_by_id(&self.app.db, app)
-                .await
-                .unwrap()
-                .is_none()
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the mount never got to the repository");
+        pause.reached().await;
+        pause.go_on();
+        // From the answer of the store to the question for the repositories.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         meanwhile.await;
         drop(busy);
         mount.await.unwrap().status().as_u16()
@@ -1519,6 +1515,174 @@ async fn a_mount_comes_from_the_repository_the_request_may_read() {
     let (_, layers, uploads) = fixture.registry_of(target).await;
     assert_eq!((layers, uploads), (Vec::new(), 1), "{status} {said}");
     assert_eq!(status, 202, "{said}");
+}
+
+impl Fixture {
+    /// The mount of `layer` of `source` in `target`.
+    fn mount(&self, target: &str, layer: &str, source: &str) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!(
+                "{}/v2/{OWNER}/{target}/blobs/uploads/?mount={layer}&from={OWNER}/{source}",
+                self.app.base
+            ))
+            .bearer_auth(&self.token)
+    }
+}
+
+/// The first layer of a repository that is given to somebody else meanwhile: the
+/// registry has it down under its new address, as the new owner's.
+#[tokio::test]
+async fn a_first_layer_is_recorded_for_the_owner_the_repository_has_by_then() {
+    let fixture = Fixture::new().await;
+    for repo in ["app", "source"] {
+        create_repo(&fixture.app.base, &fixture.token, repo).await;
+    }
+    let app = fixture.repo_id("app").await;
+    let layer = fixture.push_blob("source", PAYLOAD).await;
+    let (chief, chief_id) = register_full(&fixture.app.base, "chief", "chief@example.com").await;
+    for (path, body) in [
+        ("orgs", serde_json::json!({ "name": "guild" })),
+        (
+            "orgs/guild/members",
+            serde_json::json!({ "username": OWNER, "role": "admin" }),
+        ),
+    ] {
+        let made = fixture
+            .client
+            .post(format!("{}/api/v1/{path}", fixture.app.base))
+            .bearer_auth(&chief)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(made.status().is_success(), "{path}: {}", made.status());
+    }
+
+    let pause = fixture
+        .app
+        .blob_faults
+        .pause(StoreStep::Exists, &format!("oci/{OWNER}/source/"));
+    let mount = fixture.mount("app", &layer, "source");
+    let mount = tokio::spawn(async move { mount.send().await.unwrap() });
+    pause.reached().await;
+    let given = fixture
+        .api(reqwest::Method::POST, "app/transfer")
+        .json(&serde_json::json!({ "new_owner": "guild" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(given.status(), 200, "{}", given.text().await.unwrap());
+    pause.go_on();
+    let answer = mount.await.unwrap();
+    assert_eq!(answer.status(), 201, "{}", answer.text().await.unwrap());
+
+    let registry = rg_db::ops::oci_ops::find_repo_by_id(&fixture.app.db, app)
+        .await
+        .unwrap()
+        .expect("the registry has the repository");
+    assert_eq!(
+        (registry.namespace.as_str(), registry.owner_id),
+        ("guild/app", chief_id)
+    );
+}
+
+/// The registry has a repository down for whoever owns it, under its address. A
+/// transfer changes both, so the row is not made while one is under way.
+#[tokio::test]
+async fn a_repository_enters_the_registry_while_it_stays_in_place() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let fixture = Fixture::new().await;
+    create_repo(&fixture.app.base, &fixture.token, "source").await;
+    let layer = fixture.push_blob("source", PAYLOAD).await;
+    for (repo, query, status) in [
+        ("uploaded", String::new(), 202),
+        (
+            "mounted",
+            format!("?mount={layer}&from={OWNER}/source"),
+            201,
+        ),
+    ] {
+        let id = create_repo(&fixture.app.base, &fixture.token, repo).await;
+        let registered = async || {
+            let row = rg_db::ops::oci_ops::find_repo_by_id(&fixture.app.db, id).await;
+            row.unwrap().is_some()
+        };
+        let moving = take(&fixture.app.repo_root, Subject::Repository(id))
+            .await
+            .unwrap();
+        let push = fixture
+            .client
+            .post(format!(
+                "{}/v2/{OWNER}/{repo}/blobs/uploads/{query}",
+                fixture.app.base
+            ))
+            .bearer_auth(&fixture.token);
+        let push = tokio::spawn(async move { push.send().await.unwrap() });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!push.is_finished(), "{repo}: the push did not wait");
+        assert!(!registered().await, "{repo} is in the registry already");
+        drop(moving);
+        assert_eq!(push.await.unwrap().status(), status, "{repo}");
+        assert!(registered().await, "{repo}");
+    }
+}
+
+/// A layer stored under another spelling of its repository is where its row says,
+/// and is mounted from there as it is pulled from there.
+#[tokio::test]
+async fn a_layer_is_mounted_from_the_key_its_row_names() {
+    use rg_db::entities::oci_blob;
+
+    let fixture = Fixture::new().await;
+    for repo in ["app", "source"] {
+        create_repo(&fixture.app.base, &fixture.token, repo).await;
+    }
+    let layer = fixture.push_blob("source", PAYLOAD).await;
+    let stored = oci_blob::Entity::find()
+        .one(&fixture.app.db)
+        .await
+        .unwrap()
+        .expect("the layer has a row");
+    let elsewhere = stored.storage_path.replace("/source/", "/Source/");
+    let there = fixture.app.repo_root.join(&elsewhere);
+    std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+    std::fs::rename(fixture.app.repo_root.join(&stored.storage_path), &there).unwrap();
+    oci_blob::ActiveModel {
+        id: Set(stored.id),
+        storage_path: Set(elsewhere),
+        ..Default::default()
+    }
+    .update(&fixture.app.db)
+    .await
+    .unwrap();
+
+    let answer = fixture.mount("app", &layer, "source").send().await.unwrap();
+    assert_eq!(answer.status(), 201, "{}", answer.text().await.unwrap());
+    let pulled = fixture
+        .client
+        .get(format!("{}/v2/{OWNER}/app/blobs/{layer}", fixture.app.base))
+        .bearer_auth(&fixture.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pulled.status(), 200);
+    assert_eq!(pulled.bytes().await.unwrap(), PAYLOAD);
+
+    // The path of a layer from before there were keys, whose file is gone: there is
+    // no such layer, and the client sends its own.
+    std::fs::remove_file(&there).unwrap();
+    oci_blob::ActiveModel {
+        id: Set(stored.id),
+        storage_path: Set(there.to_str().unwrap().to_string()),
+        ..Default::default()
+    }
+    .update(&fixture.app.db)
+    .await
+    .unwrap();
+    create_repo(&fixture.app.base, &fixture.token, "next").await;
+    let answer = fixture.mount("next", &layer, "source").send().await;
+    assert_eq!(answer.unwrap().status(), 202);
 }
 
 /// An LFS object is downloaded from the repository the request was let in to: the
@@ -1954,4 +2118,232 @@ async fn a_layer_a_push_found_is_there_when_its_manifest_comes() {
     let pushed = fixture.push_image("app", &found_layer, found.len()).await;
     assert_eq!(pushed, 201, "{summary}");
     assert_eq!(fixture.pull("app", &found_layer).await, [200, 200]);
+}
+
+/// A repository of one commit that `app` knows nothing of, to be pushed to it.
+fn commit_to_push() -> tempfile::TempDir {
+    let work = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["commit", "--quiet", "--allow-empty", "-m", "a commit"],
+    ] {
+        let (done, said) = git(work.path(), args);
+        assert!(done, "git {args:?}: {said}");
+    }
+    work
+}
+
+fn git(cwd: &Path, args: &[&str]) -> (bool, String) {
+    let output = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .unwrap()
+        .run_with_env(
+            args,
+            Some(cwd),
+            &[
+                ("GIT_AUTHOR_NAME", OWNER),
+                ("GIT_AUTHOR_EMAIL", "mover@example.com"),
+                ("GIT_COMMITTER_NAME", OWNER),
+                ("GIT_COMMITTER_EMAIL", "mover@example.com"),
+                ("GIT_TERMINAL_PROMPT", "0"),
+            ],
+        )
+        .unwrap();
+    (output.success(), output.stderr_str().to_string())
+}
+
+impl Fixture {
+    /// Push what is in `work` to the branch `arrived` of the repository `app`.
+    /// Answers whether git was content, and what it said.
+    fn push(&self, work: &tempfile::TempDir) -> tokio::task::JoinHandle<(bool, String)> {
+        let host = self.app.base.strip_prefix("http://").unwrap();
+        let to = format!("http://{OWNER}:{}@{host}/{OWNER}/app.git", self.token);
+        let work = work.path().to_path_buf();
+        tokio::task::spawn_blocking(move || git(&work, &["push", &to, "HEAD:refs/heads/arrived"]))
+    }
+
+    async fn has_arrived(&self, repo: &str) -> bool {
+        let branches = self
+            .api(reqwest::Method::GET, &format!("{repo}/branches"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(branches.status(), 200);
+        branches.text().await.unwrap().contains("arrived")
+    }
+}
+
+/// card_31b9196610b7: a push is written to the directory of a name. The name stays
+/// with the repository whose access was checked until the refs are written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_goes_to_the_repository_whose_access_was_checked() {
+    use rg_core::operation_lock::{take, take_if_free, Subject};
+
+    let fixture = Fixture::new().await;
+    for repo in ["app", "other"] {
+        create_initialised_repo(&fixture.app.base, &fixture.token, repo).await;
+    }
+    let root = &fixture.app.repo_root;
+    let app = fixture.repo_id("app").await;
+    // The pack of the push waits for this one, and everything before it is done.
+    let cleaning = take(root, Subject::Objects(app)).await.unwrap();
+    let work = commit_to_push();
+    let push = fixture.push(&work);
+    for _ in 0..100 {
+        let free = take_if_free(root, Subject::Repository(app)).await.unwrap();
+        if free.is_none() {
+            break;
+        }
+        drop(free);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let moved = fixture.moves_away_for_another().await;
+    drop(cleaning);
+    let (pushed, said) = push.await.unwrap();
+    assert!(pushed, "{said}");
+    let (ours, others) = if moved {
+        ("moved", "app")
+    } else {
+        ("app", "other")
+    };
+    assert!(
+        !fixture.has_arrived(others).await,
+        "the push is in another repository"
+    );
+    assert!(fixture.has_arrived(ours).await);
+
+    // And it is in nobody's way once it is done.
+    if !moved {
+        assert!(fixture.moves_away_for_another().await);
+        assert!(fixture.has_arrived("moved").await);
+    }
+}
+
+/// A push that meets a rename waits for it a while, and can be repeated as it is
+/// when that was not enough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_waits_for_a_rename_under_way() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let app = fixture.repo_id("app").await;
+    let work = commit_to_push();
+    let renaming = take(&fixture.app.repo_root, Subject::Repository(app))
+        .await
+        .unwrap();
+    let (pushed, said) = fixture.push(&work).await.unwrap();
+    assert!(!pushed && said.contains("503"), "{said}");
+    assert!(!fixture.has_arrived("app").await);
+
+    let push = fixture.push(&work);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(!push.is_finished(), "the push did not wait");
+    drop(renaming);
+    let (pushed, said) = push.await.unwrap();
+    assert!(pushed, "{said}");
+    assert!(fixture.has_arrived("app").await);
+}
+
+/// The same while the directory has its new name already and the row does not say
+/// so: a push finds no directory then, which is no failure of the server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_waits_for_a_rename_that_has_moved_the_directory() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let fixture = Fixture::new().await;
+    let root = &fixture.app.repo_root;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let app = fixture.repo_id("app").await;
+    let address = format!("{}/{OWNER}/app.git", fixture.app.base);
+    let ask = |request: reqwest::RequestBuilder| {
+        let request = request.basic_auth(OWNER, Some(&fixture.token));
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    // How a push begins, and the end of it.
+    let begin = || {
+        ask(fixture
+            .client
+            .get(format!("{address}/info/refs?service=git-receive-pack")))
+    };
+    let send = || {
+        ask(fixture
+            .client
+            .post(format!("{address}/git-receive-pack"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-git-receive-pack-request",
+            )
+            .body("0000"))
+    };
+
+    let renaming = take(root, Subject::Repository(app)).await.unwrap();
+    let directory = |name: &str| root.join(OWNER).join(format!("{name}.git"));
+    std::fs::rename(directory("app"), directory("moved")).unwrap();
+    assert_eq!(tokio::join!(begin(), send()), (503, 503));
+
+    let done = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let renamed = rg_db::entities::repository::ActiveModel {
+            id: Set(app),
+            name: Set("moved".to_string()),
+            ..Default::default()
+        };
+        renamed.update(&fixture.app.db).await.unwrap();
+        drop(renaming);
+    };
+    let (begun, sent, ()) = tokio::join!(begin(), send(), done);
+    assert_eq!((begun, sent), (404, 404));
+}
+
+/// Whoever begins a push is asked for their access again once the wait is over: the
+/// answer lists the branches of the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_that_waited_begins_only_with_the_access_it_still_has() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let fixture = Fixture::new().await;
+    let base = &fixture.app.base;
+    create_initialised_repo(base, &fixture.token, "app").await;
+    let (guest, _) = register_full(base, "guest", "guest@example.com").await;
+    let made_private = fixture
+        .api(reqwest::Method::PATCH, "app")
+        .json(&serde_json::json!({ "is_private": true }));
+    assert_eq!(made_private.send().await.unwrap().status(), 200);
+    let invited = fixture
+        .api(reqwest::Method::POST, "app/collaborators")
+        .json(&serde_json::json!({ "username": "guest", "permission": "write" }));
+    assert_eq!(invited.send().await.unwrap().status(), 201);
+    let begin = || {
+        let request = fixture
+            .client
+            .get(format!(
+                "{base}/{OWNER}/app.git/info/refs?service=git-receive-pack"
+            ))
+            .basic_auth("guest", Some(&guest));
+        tokio::spawn(async move {
+            let answer = request.send().await.unwrap();
+            (answer.status().as_u16(), answer.text().await.unwrap())
+        })
+    };
+    let (status, said) = begin().await.unwrap();
+    assert!(status == 200 && said.contains("refs/heads/main"), "{said}");
+
+    let app = fixture.repo_id("app").await;
+    let renaming = take(&fixture.app.repo_root, Subject::Repository(app))
+        .await
+        .unwrap();
+    let begun = begin();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(!begun.is_finished(), "it did not wait");
+    let gone = rg_db::entities::repo_collaborator::Entity::delete_many()
+        .filter(rg_db::entities::repo_collaborator::Column::RepoId.eq(app))
+        .exec(&fixture.app.db)
+        .await
+        .unwrap();
+    assert_eq!(gone.rows_affected, 1);
+    drop(renaming);
+    let (status, said) = begun.await.unwrap();
+    assert_eq!(status, 404, "{said}");
 }

@@ -150,8 +150,7 @@ const CHECK_FIELD: &str = "required_status_checks";
 pub async fn create_protection(
     db: &DatabaseConnection,
     by: Option<i64>,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     branch_name: String,
     require_pr: bool,
     require_status_check: bool,
@@ -173,7 +172,6 @@ pub async fn create_protection(
     for name in required_status_checks.iter().flatten() {
         crate::check_name::validate(CHECK_FIELD, name)?;
     }
-    let repo = resolve_repo(db, owner, repo_name).await?;
 
     // `Conflict`, not `InvalidRequest`: the branch name is well-formed and an
     // existing rule refuses it. The caller edits that rule or deletes it — the
@@ -184,7 +182,7 @@ pub async fn create_protection(
         || crate::error::conflict(format!("branch '{branch_name}' is already protected"));
 
     // Check if protection already exists
-    if protected_branch_ops::find_by_repo_and_branch(db, repo.id, &branch_name)
+    if protected_branch_ops::find_by_repo_and_branch(db, repo_id, &branch_name)
         .await?
         .is_some()
     {
@@ -196,7 +194,7 @@ pub async fn create_protection(
     let duplicate = already_protected();
     let model = protected_branch::ActiveModel {
         id: sea_orm::NotSet,
-        repo_id: Set(repo.id),
+        repo_id: Set(repo_id),
         branch_name: Set(branch_name),
         require_pr: Set(require_pr),
         require_status_check: Set(require_status_check),
@@ -235,11 +233,9 @@ pub async fn create_protection(
 /// List all branch protection rules for a repo.
 pub async fn list_protections(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
 ) -> Result<Vec<ProtectedBranch>> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
-    protected_branch_ops::list_by_repo(db, repo.id).await
+    protected_branch_ops::list_by_repo(db, repo_id).await
 }
 
 /// Get a branch protection rule by ID.
@@ -261,13 +257,11 @@ async fn get_protection(db: &DatabaseConnection, protection_id: i64) -> Result<P
 /// Get a branch protection rule by ID, scoped to a repository route.
 pub async fn get_protection_for_repo(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     protection_id: i64,
 ) -> Result<ProtectedBranch> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
     let protection = get_protection(db, protection_id).await?;
-    if protection.repo_id != repo.id {
+    if protection.repo_id != repo_id {
         return Err(crate::error::not_found("protection rule"));
     }
     Ok(protection)
@@ -344,8 +338,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub async fn update_protection_for_repo(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     protection_id: i64,
     by: Option<i64>,
     require_pr: Option<bool>,
@@ -357,7 +350,7 @@ pub async fn update_protection_for_repo(
     require_signed_commits: Option<bool>,
     allowed_push_user_ids: Option<Vec<i64>>,
 ) -> Result<ProtectedBranch> {
-    let protection = get_protection_for_repo(db, owner, repo_name, protection_id).await?;
+    let protection = get_protection_for_repo(db, repo_id, protection_id).await?;
     // The rule this leaves behind, not the fields it names: turning
     // `require_pr` off is what empties the approvals an earlier call asked for.
     // A stored count is only looked at when it would be used, so a rule saved
@@ -408,12 +401,11 @@ async fn delete_protection(
 /// Delete a branch protection rule, scoped to a repository route.
 pub async fn delete_protection_for_repo(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     protection_id: i64,
     by: Option<i64>,
 ) -> Result<()> {
-    get_protection_for_repo(db, owner, repo_name, protection_id).await?;
+    get_protection_for_repo(db, repo_id, protection_id).await?;
     delete_protection(db, by, protection_id).await
 }
 
@@ -911,16 +903,6 @@ async fn status_check_pipelines(
         pull_request,
         branch,
     })
-}
-
-async fn resolve_repo(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-) -> Result<rg_db::entities::repository::Model> {
-    crate::repo::service::find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| crate::error::not_found("repository"))
 }
 
 #[cfg(test)]

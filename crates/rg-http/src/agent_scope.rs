@@ -14,6 +14,8 @@
 //!   organization) is refused outright: its answer is drawn from everything the
 //!   account can see, which is exactly what the confinement is meant to cut.
 //!   Public routes, whose answer does not depend on who asks, stay open.
+//!   The repository that passed goes on with the request, and the access gate
+//!   takes it from there: a name looked up twice can be two repositories.
 //!   The layer sees only the repository in the path, so a handler that reaches
 //!   a second one — a fork pull request's head — confines that one itself
 //!   ([`confine_pull_request_head`]), and a route that would mint a new
@@ -37,7 +39,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axum::extract::{FromRequestParts, RawPathParams, Request};
+use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sea_orm::DatabaseConnection;
@@ -412,27 +414,9 @@ pub(crate) async fn enforce(
             .into_response();
     }
 
-    let params = RawPathParams::from_request_parts(&mut parts, &())
-        .await
-        .ok()
-        .map(|params| {
-            params
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let param = |name: &str| {
-        params
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.clone())
-    };
-    let owner = param("owner");
-    let name = param("name").or_else(|| param("repo"));
-
-    let repository = match (&owner, &name) {
-        (Some(owner), Some(name)) => {
+    let named = crate::api::repo_access::route_names(&mut parts).await;
+    let repository = match &named {
+        Some((owner, name)) => {
             match rg_core::repo::service::find_repo_by_owner_name(&grant.0.db, owner, name).await {
                 Ok(repository) => repository,
                 Err(error) => return AppError::from(error).into_response(),
@@ -442,20 +426,23 @@ pub(crate) async fn enforce(
         // (`/artifacts/{id}`), or a foreign route that names none, cannot be
         // judged before its handler runs; a confined token is refused it
         // rather than trusted with it.
-        _ => None,
+        None => None,
     };
-    if repository
-        .as_ref()
-        .is_some_and(|repository| grant.admits_repository(repository.id))
+    if let Some(repository) = repository.filter(|repository| grant.admits_repository(repository.id))
     {
+        // The gate decides about this very row. Were it to look the name up
+        // again, it could be given a repository the token was not issued for.
+        parts
+            .extensions
+            .insert(crate::api::repo_access::FoundRepository(repository));
         return next.run(Request::from_parts(parts, body)).await;
     }
 
     // An unknown repository and one outside the allow-list get the same answer,
     // so the confinement is not an existence oracle the account did not have.
-    let target = match (&owner, &name) {
-        (Some(owner), Some(name)) => redact_path(&format!("{owner}/{name}")).into_owned(),
-        _ => path.clone(),
+    let target = match &named {
+        Some((owner, name)) => redact_path(&format!("{owner}/{name}")).into_owned(),
+        None => path.clone(),
     };
     grant
         .record_denial(

@@ -99,6 +99,12 @@ beforeEach(() => {
 				description: '',
 			},
 		],
+		notes: [
+			{
+				path: '.gitea/workflows/release.yml',
+				reason: '.gitea/workflows/release.yml does not run: no source',
+			},
+		],
 	});
 	routeArtifacts.list.mockResolvedValue([]);
 });
@@ -165,6 +171,9 @@ describe('manual pipeline trigger production wiring', () => {
 		// A supplied boolean false is valid; HTML required would force it to true.
 		expect(element<HTMLInputElement>(rendered.container, '#pipeline-trigger-input-deploy').checkValidity()).toBe(true);
 		expect(rendered.container.textContent).toContain('Deploy after the build');
+		expect(element(rendered.container, '.trigger-note').textContent).toBe(
+			'.gitea/workflows/release.yml does not run: no source',
+		);
 	});
 
 	it('submits the exact ref and rendered input values, then selects the created run', async () => {

@@ -209,6 +209,8 @@ fn now() -> chrono::NaiveDateTime {
 async fn a_pipeline_interrupted_by_a_restart_is_handed_back_to_a_runner() {
     let fixture = fixture("recovery-owner", "recovery-repo").await;
     let (pipeline_id, executing, waiting) = seed_pipeline(&fixture, "running").await;
+    // What the jobs logged is megabytes, and nobody needs it for this.
+    crate::common::make_job_logs_unreadable(&fixture.db).await;
 
     // The cutoff a fresh process takes at startup: everything seeded above
     // belongs to the process that is no longer running.
@@ -227,6 +229,7 @@ async fn a_pipeline_interrupted_by_a_restart_is_handed_back_to_a_runner() {
         }],
         "the interrupted pipeline must be handed to a runner"
     );
+    crate::common::empty_job_logs(&fixture.db).await;
     assert_eq!(
         job_status(&fixture.db, executing).await,
         "running",

@@ -645,17 +645,17 @@ where
 const FILE_HASH_BUF_BYTES: usize = 128 * 1024;
 
 /// Hex-encoded SHA-256 of a local file, computed by streaming the file in
-/// bounded [`FILE_HASH_BUF_BYTES`] windows.
+/// bounded [`FILE_HASH_BUF_BYTES`] windows. The file is taken open, so that the
+/// caller can still say which one it was that was read.
 ///
 /// Reading the file into a `Vec` to hash it cost the server the archive's own
 /// size in heap (`card_f357f874d69e`). This is what records the digest of an
 /// artifact published from disk; a download checks a file against its digest on
 /// the way out instead (`crate::stored_file`).
-pub(crate) async fn hash_local_file(path: &std::path::Path) -> std::io::Result<String> {
+pub(crate) async fn hash_local_file(file: &mut tokio::fs::File) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt as _;
 
-    let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; FILE_HASH_BUF_BYTES];
     loop {
@@ -998,7 +998,8 @@ mod tests {
             .collect();
         tokio::fs::write(&path, &payload).await.unwrap();
 
-        let sha = hash_local_file(&path).await.unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let sha = hash_local_file(&mut file).await.unwrap();
         assert_eq!(
             sha,
             {
@@ -1072,7 +1073,8 @@ mod tests {
         // disk, open it, and stream the file body. Draining collects the
         // delivered bytes only by length so the drain itself does not grow
         // the process either.
-        let _sha = hash_local_file(&path).await.unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let _sha = hash_local_file(&mut file).await.unwrap();
         let (file, size) = open_local_file_for_stream(&path).await.unwrap();
         assert_eq!(size as usize, TOTAL);
         let body = file_body_with_idle(file, 30);

@@ -303,19 +303,17 @@ pub fn notify_review_requested(
 /// them.
 pub async fn list_reviews(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repository: &rg_db::entities::repository::Model,
     pr_number: i64,
 ) -> Result<Vec<PrReview>> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
-    let pr = pull_request_ops::find_by_repo_and_number(db, repo.id, pr_number)
+    let pr = pull_request_ops::find_by_repo_and_number(db, repository.id, pr_number)
         .await?
         .ok_or_else(|| crate::error::not_found("pull request"))?;
 
     let reviews = pr_review_ops::list_by_pr(db, pr.id).await?;
     crate::agent::trust::visible_to_run_cleaned(
         db,
-        &repo,
+        repository,
         reviews,
         |review| (review.reviewer_id, review.original_author.is_some()),
         |review| {
@@ -1289,12 +1287,10 @@ pub async fn get_thread_root(
 /// platform.
 pub async fn list_review_comments(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repository: &rg_db::entities::repository::Model,
     pr_number: i64,
 ) -> Result<Vec<ReviewComment>> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
-    let pr = pull_request_ops::find_by_repo_and_number(db, repo.id, pr_number)
+    let pr = pull_request_ops::find_by_repo_and_number(db, repository.id, pr_number)
         .await?
         .ok_or_else(|| crate::error::not_found("pull request"))?;
 
@@ -1310,7 +1306,7 @@ pub async fn list_review_comments(
         .collect();
     crate::agent::trust::visible_to_run_cleaned(
         db,
-        &repo,
+        repository,
         comments,
         |comment| (comment.author_id, imported.contains(&comment.review_id)),
         |comment| {
@@ -1330,18 +1326,6 @@ pub async fn list_review_comments(
 // lives. It had no caller; the live answer is `branch_protection::service::
 // check_merge_allowed`, which reads the number off the rule
 // (card_ab36709fa0c7).
-
-// ── Helpers ───────────────────────────────────────────────────────────
-
-async fn resolve_repo(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-) -> Result<rg_db::entities::repository::Model> {
-    crate::repo::service::find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| crate::error::not_found("repository"))
-}
 
 #[cfg(test)]
 mod suggestion_target_size_guard {

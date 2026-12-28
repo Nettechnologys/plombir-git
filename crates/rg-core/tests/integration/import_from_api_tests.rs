@@ -428,8 +428,7 @@ impl Target {
         let diff = rg_core::pull_request::service::compute_diff(
             &self.db,
             &self.repo_root(),
-            "importer",
-            "widgets",
+            self.repo_id().await,
             number,
         )
         .await?;

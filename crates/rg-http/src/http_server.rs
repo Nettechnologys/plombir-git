@@ -207,10 +207,20 @@ async fn free_place(
     }
 }
 
+/// The next connection, which sends what is written to it at once.
+///
+/// A body that is made while it is sent follows its headers in a write of its own.
+/// Left to itself, TCP holds that write back until the client acknowledges the
+/// headers, and a client that waits for the body takes 40 ms to do so.
 async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     loop {
         match listener.accept().await {
-            Ok(accepted) => return accepted,
+            Ok((socket, peer)) => {
+                if let Err(error) = socket.set_nodelay(true) {
+                    tracing::debug!(%peer, %error, "cannot turn off the delay of small writes");
+                }
+                return (socket, peer);
+            }
             // The client left before it was accepted.
             Err(error)
                 if matches!(
@@ -677,6 +687,16 @@ mod tests {
         let (stop, stopped) = watch::channel(false);
         let server = tokio::spawn(serve(listener, None, app, limits, 600, stopped, grace));
         (address, stop, server)
+    }
+
+    #[tokio::test]
+    async fn a_connection_sends_what_is_written_to_it_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _peer) = accept(&listener).await;
+        assert!(socket.nodelay().unwrap());
     }
 
     /// A request that was answered is not one to finish, whatever its client still

@@ -31,12 +31,16 @@ mod job_directory_tests;
 pub mod job_environment;
 mod job_masks;
 pub mod kept_files;
+// Elsewhere patterns are read, to be refused, and never matched.
+#[cfg_attr(not(unix), expect(dead_code))]
+pub mod kept_paths;
 pub mod leftover;
 pub mod live_log;
 pub mod log_cut;
 pub mod log_mask;
 #[cfg(all(test, unix))]
 mod node_step_tests;
+pub mod packing;
 pub mod printed;
 mod retired_environment;
 mod shell_text;

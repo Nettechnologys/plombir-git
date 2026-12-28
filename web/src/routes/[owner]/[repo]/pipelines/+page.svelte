@@ -8,7 +8,7 @@
   import Modal from '#lib/components/Modal.svelte';
   import { artifacts, connectJobLogWebSocket, pipelines, repos } from '#lib/api/client.svelte';
   import type { CiArtifact } from '#lib/api/artifacts';
-  import type { PipelineSummary, WorkflowDispatchInput } from '#lib/api/pipelines';
+  import type { PipelineSummary, WorkflowDispatchInput, WorkflowNote } from '#lib/api/pipelines';
   import {
     LatestRepositoryRequestFence,
     LatestRepositoryResourceRequestFence,
@@ -86,6 +86,7 @@
   let triggerSchemaRef = $state('');
   let triggerInputDefinitions = $state<WorkflowDispatchInput[]>([]);
   let triggerInputs = $state<Record<string, string>>({});
+  let triggerNotes = $state<WorkflowNote[]>([]);
   let triggerSchemaLoading = $state(false);
   let triggering = $state(false);
   let busyPipelineIds = $state<Set<number>>(new Set());
@@ -143,6 +144,7 @@
     triggerRef = '';
     triggerSchemaRef = '';
     triggerInputDefinitions = [];
+    triggerNotes = [];
     triggerInputs = {};
     triggerSchemaLoading = false;
     triggering = false;
@@ -303,6 +305,7 @@
     const claim = triggerSchemaRequests.begin(expectedOwner, expectedRepo, requestedRef);
     triggerSchemaRef = '';
     triggerInputDefinitions = [];
+    triggerNotes = [];
     triggerInputs = {};
     if (!requestedRef) {
       triggerSchemaLoading = false;
@@ -315,6 +318,7 @@
       if (!triggerSchemaRequests.owns(claim, owner, repo, triggerRef.trim())) return;
       const definitions = schema.inputs;
       triggerInputDefinitions = definitions;
+      triggerNotes = schema.notes;
       triggerInputs = Object.fromEntries(
         definitions.map((input) => [input.name, initialDispatchValue(input)]),
       );
@@ -332,6 +336,7 @@
       triggerSchemaRequests.begin(owner, repo, value.trim());
       triggerSchemaRef = '';
       triggerInputDefinitions = [];
+      triggerNotes = [];
       triggerInputs = {};
       triggerSchemaLoading = false;
     }
@@ -978,6 +983,9 @@
     >
       {triggering ? t('pipeline.starting') : t('pipeline.run_pipeline')}
     </button>
+    {#each triggerNotes as note (note.path)}
+      <p class="trigger-note">{note.reason}</p>
+    {/each}
   </form>
   {/if}
 
@@ -1269,6 +1277,7 @@
     font-size: 11px;
   }
   .trigger-schema-loading { align-self: center; color: var(--text-muted); font-size: 13px; }
+  .trigger-note { flex-basis: 100%; margin: 0; color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
   .pipeline-trigger button { padding: 7px 14px; }
   .pipeline-trigger button:disabled { opacity: 0.6; cursor: default; }
 

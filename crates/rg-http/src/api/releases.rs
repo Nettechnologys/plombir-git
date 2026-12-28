@@ -427,7 +427,6 @@ pub async fn create_release(
     let repo_id = repo.id;
     match state
         .tracked_ref_operation(async move {
-            let pushed_path = repo_path.clone();
             rg_core::release::service::publish_release(
                 &rg_core::db::Db::new(owned_state.db.clone(), owned_state.db_write.clone()),
                 &repo_path,
@@ -441,9 +440,7 @@ pub async fn create_release(
                 body.is_prerelease.unwrap_or(false),
                 move |tag| {
                     owned_state.spawn_post_push_hooks(
-                        pushed_path,
-                        owner,
-                        name,
+                        repo_id,
                         Some(user_id),
                         rg_core::push_hooks::PushOrigin::of_current_credential(),
                         vec![tag],
@@ -568,9 +565,7 @@ pub async fn update_release(
                 .await?
                 {
                     owned_state.spawn_post_push_hooks(
-                        repo_path,
-                        owner,
-                        name,
+                        repo.id,
                         Some(actor_id),
                         rg_core::push_hooks::PushOrigin::of_current_credential(),
                         vec![tag],

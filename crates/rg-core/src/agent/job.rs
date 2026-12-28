@@ -213,13 +213,14 @@ pub async fn job_credentials(
     // (`[agents] max_timeout_secs`). The profile as it reads now may ask for
     // more than the instance allows, or have been edited since; a token sized
     // by it outlived its job by the difference.
-    let timeout_secs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(db, pipeline.id)
-        .await?
-        .into_iter()
-        .filter_map(|job| job.timeout_seconds)
-        .filter(|secs| *secs > 0)
-        .max()
-        .unwrap_or(saved.profile.timeout_secs);
+    let timeout_secs =
+        rg_db::ops::pipeline_ops::list_jobs_by_pipeline_without_logs(db, pipeline.id)
+            .await?
+            .into_iter()
+            .filter_map(|job| job.timeout_seconds)
+            .filter(|secs| *secs > 0)
+            .max()
+            .unwrap_or(saved.profile.timeout_secs);
 
     let grant = crate::auth::access_token::AgentRunGrant {
         bot: &bot,

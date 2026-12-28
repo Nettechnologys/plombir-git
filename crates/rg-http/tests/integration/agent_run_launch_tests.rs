@@ -334,8 +334,7 @@ impl Fixture {
     ) {
         rg_core::issue::service::update_issue(
             &self.state.db_pools(),
-            "alice",
-            "app",
+            self.repo_id,
             1,
             None,
             None,
@@ -1110,8 +1109,17 @@ impl Fixture {
         .await;
     }
 
+    /// The id of `alice/<repo>`.
+    fn id_of(&self, repo: &str) -> i64 {
+        match repo {
+            "app" => self.repo_id,
+            "other" => self.other_repo_id,
+            _ => panic!("the fixture has no repository {repo}"),
+        }
+    }
+
     async fn issue_model(&self, repo: &str, number: i64) -> rg_db::entities::issue::Model {
-        rg_core::issue::service::get_issue(&self.db, "alice", repo, number)
+        rg_core::issue::service::get_issue(&self.db, self.id_of(repo), number)
             .await
             .unwrap()
     }
@@ -1120,8 +1128,7 @@ impl Fixture {
     async fn assign_issue(&self, repo: &str, number: i64, assignee: Option<i64>) {
         rg_core::issue::service::update_issue(
             &self.state.db_pools(),
-            "alice",
-            repo,
+            self.id_of(repo),
             number,
             None,
             None,
@@ -1326,12 +1333,11 @@ async fn a_fault_between_the_assignment_and_the_queue_loses_no_run() {
     f.ci.hang.store(true, std::sync::atomic::Ordering::SeqCst);
     let request = {
         let state = f.state.clone();
-        let (alice_id, bot_id) = (f.alice_id, f.bot.id);
+        let (repo_id, alice_id, bot_id) = (f.repo_id, f.alice_id, f.bot.id);
         tokio::spawn(async move {
             rg_core::issue::service::update_issue(
                 &state.db_pools(),
-                "alice",
-                "app",
+                repo_id,
                 1,
                 None,
                 None,
@@ -2531,8 +2537,7 @@ async fn an_assignment_never_commits_without_its_run() {
     .unwrap();
     let assigned = rg_core::issue::service::update_issue(
         &f.state.db_pools(),
-        "alice",
-        "app",
+        f.repo_id,
         1,
         None,
         None,

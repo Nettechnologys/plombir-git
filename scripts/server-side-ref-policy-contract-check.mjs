@@ -86,7 +86,7 @@ const CLASSIFIED_MOVERS = new Map(
     // The clone's own HEAD, at the commit the replay ended on.
     ['crates/rg-core/src/pull_request/service.rs', 'replay_rebase', 'git:update-ref', 'scratch_clone'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'ensure_merge_group_ci', 'git:fetch', 'object_transfer_only'],
-    ['crates/rg-core/src/pull_request/merge_queue.rs', 'cleanup_merge_group_ref', 'git:update-ref', 'internal_merge_queue_ref'],
+    ['crates/rg-core/src/pull_request/merge_queue.rs', 'delete_merge_group_ref', 'git:update-ref', 'internal_merge_queue_ref'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'retire_losing_merge_group_pipeline', 'git:update-ref', 'internal_merge_queue_ref'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'publish', 'git:update-ref', 'internal_merge_queue_ref'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'drop', 'git:update-ref', 'internal_merge_queue_ref'],
@@ -131,6 +131,7 @@ const NOTHING_TO_KEEP = [
 
 const CORE = 'crates/rg-core/src';
 const RECEIVE_PACK = 'crates/rg-git/src/protocol/receive_pack.rs';
+const ARRIVED = 'crates/rg-git/src/protocol/receive_pack/arrived.rs';
 const MERGE = [`${CORE}/pull_request/service.rs`, 'merge_under_lock', 'repo::objects::keep(', 'objects.scope(merge)'];
 const MERGE_GROUP = [`${CORE}/pull_request/merge_queue.rs`, 'merge_group_ci', 'repo::objects::keep(', 'objects.scope(group)'];
 const EDITORS = [
@@ -141,7 +142,10 @@ const EDITORS = [
 
 const OBJECTS_KEPT_BY = new Map([
   ['receive_pack.rs:change_refs_of', [
-    [RECEIVE_PACK, 'process_push_with_rejections', 'keep_objects(repo_path, &commands.updates, policy)', 'under(kept, receive)'],
+    // A push over HTTP, one over SSH, and the rest of both.
+    [RECEIVE_PACK, 'process_push_with_rejections', 'read_update_commands(reader)', 'carry_out(repo_path, reader, commands, policy, applied)'],
+    [ARRIVED, 'publish', 'BufReader::new(pack)', 'carry_out(repo_path, &mut pack, self.commands, policy, applied)'],
+    [RECEIVE_PACK, 'carry_out', 'keep_objects(repo_path, &commands.updates, policy)', 'under(kept, receive)'],
     [RECEIVE_PACK, 'receive_and_publish', 'index_pack_via_git(', 'check_and_write_refs(repo_path, updates, policy, incoming, Some(applied))'],
     [RECEIVE_PACK, 'apply_server_ref_updates', 'keep_objects(repo_path, &updates, policy)', 'under(kept, publish)'],
     [RECEIVE_PACK, 'check_and_write_refs', 'run_blocking(', 'enforce_connectivity('],
@@ -173,7 +177,7 @@ const OBJECTS_KEPT_BY = new Map([
   ['service.rs:bring_replay_home', [MERGE]],
   ['service.rs:replay_rebase', [MERGE]],
   ['merge_queue.rs:ensure_merge_group_ci', [MERGE_GROUP]],
-  ['merge_queue.rs:cleanup_merge_group_ref', 'deletion'],
+  ['merge_queue.rs:delete_merge_group_ref', 'deletion'],
   ['merge_queue.rs:retire_losing_merge_group_pipeline', [MERGE_GROUP]],
   ['merge_queue.rs:publish', [MERGE_GROUP]],
   ['merge_queue.rs:drop', 'deletion'],

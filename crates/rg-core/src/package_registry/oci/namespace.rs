@@ -523,5 +523,15 @@ mod tests {
             .blob_exists_or_recorded("Alice", "MyRepo", &other, Some(&recorded))
             .await
             .unwrap());
+
+        // A path from before there were keys names nothing once its file is gone.
+        let hex = other.strip_prefix("sha256:").unwrap();
+        let gone = dir.path().join("alice/myrepo/blobs/sha256").join(hex);
+        let gone = gone.to_str().unwrap();
+        assert!(BlobKey::new(gone).is_err(), "{gone}");
+        assert!(!storage
+            .blob_exists_or_recorded("Alice", "MyRepo", &other, Some(gone))
+            .await
+            .unwrap());
     }
 }

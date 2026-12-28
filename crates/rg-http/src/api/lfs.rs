@@ -301,14 +301,14 @@ pub(crate) fn repository_refusal(
     }
 }
 
+/// The repository in the path of an LFS request. Whether the caller may do
+/// anything there is asked after this.
 pub(crate) async fn resolve_repository(
     state: &AppState,
-    headers: &HeaderMap,
-    owner: &str,
-    name: &str,
+    parts: &mut Parts,
     signed_url: bool,
 ) -> Result<rg_db::entities::repository::Model, AppError> {
-    let grant = presented_ssh_grant(state, headers).transpose()?;
+    let grant = presented_ssh_grant(state, &parts.headers).transpose()?;
     if let Some(grant) = grant {
         use rg_core::lfs::service::LfsActor;
         match grant.actor {
@@ -328,17 +328,15 @@ pub(crate) async fn resolve_repository(
             }
         }
     }
-    let repo = rg_core::repo::service::find_repo_by_owner_name(&state.db, owner, name)
+    let repo = repo_access::path_repository(parts, state)
         .await
-        .map_err(AppError::from)?;
-    let Some(repo) = repo else {
-        let error = AppError::not_found("repository not found");
-        return Err(if signed_url {
-            error
-        } else {
-            repository_refusal(state, headers, error)
-        });
-    };
+        .map_err(|error| {
+            if signed_url {
+                error
+            } else {
+                repository_refusal(state, &parts.headers, error)
+            }
+        })?;
     if grant.is_some_and(|grant| grant.repo_id != repo.id) {
         return Err(AppError::not_found("repository not found"));
     }
@@ -427,9 +425,8 @@ impl FromRequestParts<AppState> for BatchRepository {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let (owner, name) = repo_access::route_repo(parts, state).await?;
+        let repo = resolve_repository(state, parts, false).await?;
         let headers = &parts.headers;
-        let repo = resolve_repository(state, headers, &owner, &name, false).await?;
         match ssh_grant(state, headers, &repo, |_| true).await {
             Some(granted) => {
                 granted?;
@@ -563,26 +560,20 @@ pub async fn batch(
 )]
 pub async fn upload_object(
     State(state): State<AppState>,
-    Path((owner, repo, oid)): Path<(String, String, String)>,
+    Path((_, _, oid)): Path<(String, String, String)>,
     Query(query): Query<LfsActionQuery>,
-    headers: HeaderMap,
+    mut parts: Parts,
     body: Body,
 ) -> impl IntoResponse {
     if !rg_core::lfs::service::is_valid_oid(&oid) {
         return AppError::bad_request("invalid LFS object identifier").into_response();
     }
-    let repo_model = match resolve_repository(
-        &state,
-        &headers,
-        &owner,
-        &repo,
-        query.signature.is_some() || query.expires.is_some(),
-    )
-    .await
-    {
+    let signed_url = query.signature.is_some() || query.expires.is_some();
+    let repo_model = match resolve_repository(&state, &mut parts, signed_url).await {
         Ok(repo) => repo,
         Err(error) => return error.into_response(),
     };
+    let headers = parts.headers;
 
     let signed = match authorize_signed_action(
         &state,
@@ -676,25 +667,19 @@ pub async fn download_object(
     State(state): State<AppState>,
     Path((owner, repo, oid)): Path<(String, String, String)>,
     Query(query): Query<LfsActionQuery>,
-    headers: HeaderMap,
+    mut parts: Parts,
     asked: Asked,
 ) -> impl IntoResponse {
     if !rg_core::lfs::service::is_valid_oid(&oid) {
         return AppError::bad_request("invalid LFS object identifier").into_response();
     }
     // H-01: Auth check for private repos
-    let repo_model = match resolve_repository(
-        &state,
-        &headers,
-        &owner,
-        &repo,
-        query.signature.is_some() || query.expires.is_some(),
-    )
-    .await
-    {
+    let signed_url = query.signature.is_some() || query.expires.is_some();
+    let repo_model = match resolve_repository(&state, &mut parts, signed_url).await {
         Ok(repo) => repo,
         Err(error) => return error.into_response(),
     };
+    let headers = parts.headers;
 
     if let Err(response) = authorize_lfs_download(&state, &repo_model, &oid, &query, &headers).await
     {
