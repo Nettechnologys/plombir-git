@@ -93,7 +93,8 @@ fn tool_cache_ref(told: Option<&Option<String>>, variables: &[(String, String)])
 
 /// The tool cache of the ref a job is for, while the job runs. A new one begins
 /// with the tools of `default`, the ref of the default branch. Those no job used
-/// for long are deleted on the way.
+/// for long are deleted on the way, and then as many as `most` bytes have no room
+/// for.
 ///
 /// Runners of several repositories, and of several servers, may share the
 /// directory: `server` and the repository tell their refs apart.
@@ -103,6 +104,7 @@ pub(crate) async fn tool_cache_of(
     told: Option<&Option<String>>,
     default: Option<&str>,
     variables: &[(String, String)],
+    most: Option<u64>,
 ) -> Option<rg_process::tool_cache::ToolCache> {
     let reference = tool_cache_ref(told, variables)?;
     let default = default.map(str::to_string);
@@ -119,13 +121,18 @@ pub(crate) async fn tool_cache_of(
     let repository = format!("{server}\0{repository}");
     let root = cleanup_root().join(RUNNER_DIRECTORY);
     let opened = tokio::task::spawn_blocking(move || {
-        sweep_tool_caches(&root);
-        rg_process::tool_cache::ToolCache::of(
-            &root.join(TOOL_CACHES_DIRECTORY),
+        let caches = root.join(TOOL_CACHES_DIRECTORY);
+        set_aside_unused_tool_caches(&root);
+        let cache = rg_process::tool_cache::ToolCache::of(
+            &caches,
             &repository,
             &reference,
             default.as_deref(),
-        )
+        );
+        // This one is in use by now, so it is not among those that go. The job does
+        // not wait until they are gone.
+        keep_tool_caches_within(caches, most);
+        cache
     })
     .await
     .unwrap_or_else(|error| Err(std::io::Error::other(error)));
@@ -141,22 +148,31 @@ pub(crate) async fn tool_cache_of(
     }
 }
 
-fn sweep_tool_caches(root: &Path) {
-    match rg_process::tool_cache::sweep(&root.join(TOOL_CACHES_DIRECTORY), |_| false) {
-        Ok(0) => {}
-        Ok(removed) => tracing::info!(removed, "deleted unused tool caches"),
-        Err(error) => tracing::warn!(%error, "failed to delete unused tool caches"),
+/// Take away from the jobs the tool caches that are not used any more.
+fn set_aside_unused_tool_caches(root: &Path) {
+    let caches = root.join(TOOL_CACHES_DIRECTORY);
+    if let Err(error) = rg_process::tool_cache::set_aside_unused(&caches, |_| false) {
+        tracing::warn!(%error, "failed to take unused tool caches away");
     }
     let shared = root.join(SHARED_TOOL_CACHE_DIRECTORY);
-    match rg_process::tool_cache::sweep_shared(&shared, &root.join(TOOL_CACHES_DIRECTORY)) {
+    match rg_process::tool_cache::set_aside_shared(&shared, &caches) {
         Ok(false) => {}
-        Ok(true) => tracing::info!("deleted the tool cache of an earlier version"),
+        Ok(true) => tracing::info!("the tool cache of an earlier version is deleted"),
         Err(error) => tracing::warn!(
             path = %shared.display(),
             %error,
             "the tool cache of an earlier version stays"
         ),
     }
+}
+
+/// Take tool caches away until those that are left take `most` bytes, and begin to
+/// delete all that were taken away.
+fn keep_tool_caches_within(caches: PathBuf, most: Option<u64>) {
+    if let Some(most) = most {
+        rg_process::tool_cache_limit::make_room(std::slice::from_ref(&caches), most);
+    }
+    rg_process::tool_cache::delete_in_background(vec![caches]);
 }
 
 pub(crate) fn job_workspace_path(job_id: i64) -> PathBuf {
@@ -257,29 +273,33 @@ fn is_stale(metadata: &std::fs::Metadata, older_than: Duration) -> bool {
         .is_some_and(|age| age >= older_than)
 }
 
-/// Make the directory of the jobs and see that this runner may work in it.
-///
-/// Another account on the machine may have made it, in the `/tmp` they share, and
-/// every job would fail there with a permission error of its own.
-pub(crate) fn prepare_jobs_directory() -> anyhow::Result<()> {
-    prepare_jobs_directory_in(&cleanup_root())
+/// Make the directories the runner works in and see that they are its own
+/// ([`crate::own_directory`]). Another account on the machine may have made them,
+/// in the `/tmp` they share.
+pub(crate) fn prepare_directories(
+    state_permissions: rg_process::StateCreationPermissions,
+) -> anyhow::Result<()> {
+    prepare_directories_in(&cleanup_root(), state_permissions)
 }
 
-fn prepare_jobs_directory_in(temp_root: &Path) -> anyhow::Result<()> {
-    use anyhow::Context as _;
+/// [`prepare_directories`] while the runner runs. Whatever clears a `/tmp` of what
+/// is old may have deleted them since, and then anybody may make them.
+pub(crate) async fn see_directories(
+    state_permissions: rg_process::StateCreationPermissions,
+) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || prepare_directories(state_permissions)).await?
+}
 
-    let jobs = jobs_root_in(temp_root);
-    let probe = jobs.join(format!(".{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&jobs)
-        .and_then(|()| std::fs::create_dir(&probe))
-        .and_then(|()| std::fs::remove_dir(&probe))
-        .with_context(|| {
-            format!(
-                "this runner cannot work in `{}`. If a runner of another account on this machine \
-                 made that directory, set TMPDIR to a directory of its own for each of them",
-                jobs.display()
-            )
-        })
+fn prepare_directories_in(
+    temp_root: &Path,
+    state_permissions: rg_process::StateCreationPermissions,
+) -> anyhow::Result<()> {
+    crate::own_directory::make_own(
+        temp_root,
+        RUNNER_DIRECTORY,
+        &[JOBS_DIRECTORY, TOOL_CACHES_DIRECTORY],
+        state_permissions == rg_process::StateCreationPermissions::GroupWritable,
+    )
 }
 
 /// Where whoever cleans up after another runner looks for its jobs: the root
@@ -312,11 +332,29 @@ pub(crate) async fn sweep_stale_job_entries(
 }
 
 /// [`sweep_stale_job_entries`] every few hours, for as long as this is polled: a
-/// runner may go on for months, and nothing else comes back for these files.
-pub(crate) async fn keep_sweeping_stale_job_entries(mut unremoved: Unremoved) {
+/// runner may go on for months, and nothing else comes back for these files. The
+/// tool caches too, which otherwise wait for a job that uses one.
+pub(crate) async fn keep_sweeping(
+    mut unremoved: Unremoved,
+    state_permissions: rg_process::StateCreationPermissions,
+    most: Option<u64>,
+) {
     loop {
         tokio::time::sleep(STALE_JOB_ENTRIES_ASKED_EVERY).await;
+        if let Err(error) = see_directories(state_permissions).await {
+            tracing::warn!(error = %format!("{error:#}"), "nothing left behind is deleted");
+            continue;
+        }
         sweep_stale_job_entries(STALE_JOB_ENTRY_AGE, &mut unremoved).await;
+        let root = cleanup_root().join(RUNNER_DIRECTORY);
+        let swept = tokio::task::spawn_blocking(move || {
+            set_aside_unused_tool_caches(&root);
+            let caches = root.join(TOOL_CACHES_DIRECTORY);
+            keep_tool_caches_within(caches, most);
+        });
+        if let Err(error) = swept.await {
+            tracing::warn!(%error, "the sweep of the tool caches ended early");
+        }
     }
 }
 
@@ -417,9 +455,9 @@ async fn sweep_stale_job_entries_in(
 mod tests {
     use super::{
         cache_archive_path, cache_download_spool_path, job_artifact_path, job_mark_path,
-        job_processes_path, job_workspace_path_in, sweep_stale_job_entries_in, sweep_tool_caches,
-        workspace_download_spool_path, SweepReport, Unremoved, SHARED_TOOL_CACHE_DIRECTORY,
-        STALE_JOB_ENTRY_AGE, TOOL_CACHES_DIRECTORY,
+        job_processes_path, job_workspace_path_in, set_aside_unused_tool_caches,
+        sweep_stale_job_entries_in, workspace_download_spool_path, SweepReport, Unremoved,
+        SHARED_TOOL_CACHE_DIRECTORY, STALE_JOB_ENTRY_AGE, TOOL_CACHES_DIRECTORY,
     };
     use std::path::Path;
     use std::time::{Duration, SystemTime};
@@ -495,25 +533,25 @@ mod tests {
         // Installed lately, though the directory itself is as old as it gets.
         unused();
         date(&version, long_ago, SystemTime::now());
-        sweep_tool_caches(temp.path());
+        set_aside_unused_tool_caches(temp.path());
         assert!(node.is_file(), "a runner installed a tool lately");
 
         // Nothing lately, but nobody has watched it for long.
         unused();
-        sweep_tool_caches(temp.path());
+        set_aside_unused_tool_caches(temp.path());
         assert!(node.is_file(), "it was only just seen");
 
         date(&seen, long_ago, long_ago);
         date(&node, SystemTime::now(), long_ago);
-        sweep_tool_caches(temp.path());
+        set_aside_unused_tool_caches(temp.path());
         assert!(node.is_file(), "a job ran a tool lately");
 
         unused();
-        sweep_tool_caches(temp.path());
+        set_aside_unused_tool_caches(temp.path());
         assert!(node.is_file(), "a job ran a tool since it was seen");
 
         date(&seen, long_ago, long_ago);
-        sweep_tool_caches(temp.path());
+        set_aside_unused_tool_caches(temp.path());
         assert!(!shared.exists(), "nobody uses it");
         assert!(!seen.exists());
     }
@@ -684,7 +722,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let temp = tempfile::tempdir().unwrap();
-        super::prepare_jobs_directory_in(temp.path()).unwrap();
+        super::prepare_directories_in(temp.path(), Default::default()).unwrap();
         let jobs = super::jobs_root_in(temp.path());
         assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0);
 
@@ -696,7 +734,7 @@ mod tests {
             eprintln!("skipped: this account may write anywhere");
             return;
         }
-        let refused = super::prepare_jobs_directory_in(temp.path()).unwrap_err();
+        let refused = super::prepare_directories_in(temp.path(), Default::default()).unwrap_err();
         may_write(0o755);
         let refused = format!("{refused:#}");
         assert!(refused.contains(&jobs.display().to_string()), "{refused}");

@@ -21,6 +21,7 @@ mod commands;
 mod config;
 mod executor;
 mod job_mark;
+mod own_directory;
 mod workspace;
 
 pub use commands::{cmd_register, cmd_run, JobRules, RegisterCommand, RunCommand};

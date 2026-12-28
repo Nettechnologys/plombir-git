@@ -421,6 +421,12 @@ impl From<anyhow::Error> for AppError {
             return Self::Timeout(full_msg);
         }
 
+        // The right the route asked for was gone when it came to writing.
+        if let Some(refusal) = e.downcast_ref::<rg_db::ops::administration_ops::NotAdministrator>()
+        {
+            return Self::Forbidden(refusal.to_string());
+        }
+
         // Many `rg_db::ops` helpers return `anyhow::Result`, wrapping the
         // underlying `sea_orm::DbErr` with `.context("db: ...")`. A database
         // that was unreachable — or a transaction that lost to a concurrent

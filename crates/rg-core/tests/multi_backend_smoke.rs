@@ -163,6 +163,7 @@ async fn exercise_organization_update_contract(
 ) -> rg_db::entities::organization::Model {
     let org = rg_db::ops::org_ops::update_org(
         db,
+        None,
         org.id,
         Some("Cross-backend organization"),
         Some("ordinary organization update"),
@@ -200,13 +201,14 @@ async fn exercise_organization_update_contract(
         "a new organization keeps repository creation to its owners and admins"
     );
     assert!(
-        rg_db::ops::org_ops::begin_org_retirement(db, retiring_org.id)
+        rg_db::ops::org_ops::begin_org_retirement(db, retiring_org.id, None)
             .await
             .expect("claim organization for retirement")
     );
     assert!(
         rg_db::ops::org_ops::update_org(
             db,
+            None,
             retiring_org.id,
             Some("Too late"),
             Some("must not overwrite a closing namespace"),
@@ -233,6 +235,7 @@ async fn exercise_organization_update_contract(
     assert_eq!(deletion_lines(db, "org", retiring_org.id).await, 1);
     assert!(rg_db::ops::org_ops::update_org(
         db,
+        None,
         retiring_org.id,
         Some("Still too late"),
         None,
@@ -4138,7 +4141,7 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
         .iter()
         .all(|pr| pr.head_sha.as_deref() == Some(published)));
 
-    repo_collaborator_ops::update_permission(&db, collaborator.id, "read".to_string())
+    repo_collaborator_ops::update_permission(&db, None, collaborator.id, "read".to_string())
         .await
         .unwrap()
         .expect("downgrade the author's source grant");
@@ -4227,7 +4230,7 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
             "closed, other-branch and other-source PRs must remain untouched"
         );
     }
-    repo_collaborator_ops::update_permission(&db, collaborator.id, "write".to_string())
+    repo_collaborator_ops::update_permission(&db, None, collaborator.id, "write".to_string())
         .await
         .unwrap()
         .expect("restore the author's publication grant");
@@ -4670,7 +4673,8 @@ async fn push_mirror_state_transitions_are_portable() {
         mirror.id,
         "fourth",
         &"e".repeat(70_000),
-        chrono::Utc::now(),
+        2,
+        chrono::Utc::now() + chrono::Duration::hours(1),
     )
     .await
     .unwrap());
@@ -4684,6 +4688,15 @@ async fn push_mirror_state_transitions_are_portable() {
         ),
         "a long failure was not bounded"
     );
+    // The fourth pass ran into a time limit: a ref move leaves the pause as it is.
+    assert_eq!(failed.timed_out_passes, 2);
+    push_mirror_ops::mark_ref_moved(&db, repo.id).await.unwrap();
+    let paused = push_mirror_ops::find_for_repo(&db, repo.id, mirror.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused.next_sync_at, failed.next_sync_at);
+    assert_eq!(paused.pending_revision, failed.pending_revision + 1);
     let (failing, _) = push_mirror_ops::health(&db).await.unwrap();
     assert!(failing >= 1);
     assert!(push_mirror_ops::delete_for_repo(&db, repo.id, mirror.id)
@@ -6192,6 +6205,7 @@ async fn audited_account_and_organization_policy_transitions_are_portable() {
             .any(|row| row.id == org.id));
         assert!(rg_core::org::update_org(
             &db,
+            None,
             org.id,
             Some("must not change"),
             None,
@@ -6207,7 +6221,7 @@ async fn audited_account_and_organization_policy_transitions_are_portable() {
                 .unwrap(),
             org
         );
-        rg_core::org::update_org(&db, org.id, None, None, Some("private"), None)
+        rg_core::org::update_org(&db, None, org.id, None, None, Some("private"), None)
             .await
             .unwrap();
         assert!(!org_ops::invalid_visibility_sample(&db)
@@ -7126,6 +7140,55 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     tx.commit().await.expect("take the place");
     assert!(finishing.await.expect("the finishing task panicked"));
 
+    // card_3b276cf69985: what comes late is added and canceled in one transaction,
+    // which asks its questions under the lock of the group.
+    let tx = db.begin().await.expect("begin a late trigger");
+    rg_db::ops::pipeline_ops::acquire_pipeline_concurrency_lock(&tx, other_repo.id, "queue")
+        .await
+        .expect("lock the queue");
+    assert!(
+        rg_db::ops::pull_request_ops::find_by_repo_and_number(&tx, other_repo.id, i64::MAX)
+            .await
+            .expect("look for the head of a pull request")
+            .is_none()
+    );
+    assert!(rg_db::ops::pipeline_ops::find_merge_group_pipeline(
+        &tx,
+        other_repo.id,
+        &"c".repeat(40)
+    )
+    .await
+    .expect("look for the pipeline of a merge group")
+    .is_none());
+    let late = rg_db::ops::pipeline_ops::create_pipeline_row(
+        &tx,
+        rg_db::ops::pipeline_ops::NewPipeline {
+            repo_id: other_repo.id,
+            commit_sha: &"c".repeat(40),
+            ref_name: "refs/heads/main",
+            trigger_type: "push",
+            triggered_by: None,
+            concurrency_group: Some("queue"),
+            dispatch_inputs: None,
+            base_branch: None,
+            head_branch: None,
+            previous_sha: None,
+            schedule: None,
+            run_name: None,
+        },
+    )
+    .await
+    .expect("add a late pipeline");
+    rg_db::ops::pipeline_concurrency_ops::give_way(&tx, late.id, "queue", "it is a test")
+        .await
+        .expect("give way");
+    tx.commit().await.expect("write the late pipeline down");
+    let late = rg_db::ops::pipeline_ops::get_pipeline(&db, late.id)
+        .await
+        .expect("read the late pipeline")
+        .expect("the late pipeline is there");
+    assert_eq!(late.status, "canceled");
+
     // card_04db226ae9b3: the same normalized grant writer and lock sequence must
     // behave identically on PostgreSQL and MySQL. CI invokes this ignored smoke
     // once per disposable server database; SQLite has a dedicated deterministic
@@ -7893,6 +7956,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .expect("create smoke-test collaborator");
     let collaborator = rg_db::ops::repo_collaborator_ops::update_permission(
         &db,
+        None,
         collaborator.id,
         "write".to_string(),
     )
@@ -7901,13 +7965,14 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .expect("smoke-test collaborator still exists");
     assert!(collaborator.changed);
     assert_eq!(collaborator.collaborator.permission, "write");
-    assert!(
-        rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(&db, repo.id, user.id)
-            .await
-            .expect("delete smoke-test collaborator")
-    );
+    assert!(rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(
+        &db, None, repo.id, user.id
+    )
+    .await
+    .expect("delete smoke-test collaborator"));
     assert!(rg_db::ops::repo_collaborator_ops::update_permission(
         &db,
+        None,
         collaborator.collaborator.id,
         "admin".to_string(),
     )
@@ -8118,6 +8183,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             next_sync_at: Set(None),
             last_sync_at: Set(None),
             last_sync_error: Set(None),
+            timed_out_passes: Set(0),
             status: Set(rg_db::entities::mirror::STATUS_ACTIVE.to_string()),
             created_by_id: Set(None),
             created_at: Set(board_now),
@@ -8520,6 +8586,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             next_sync_at: Set(None),
             last_sync_at: Set(None),
             last_sync_error: Set(None),
+            timed_out_passes: Set(0),
             status: Set(rg_db::entities::mirror::STATUS_ACTIVE.to_string()),
             created_by_id: Set(None),
             created_at: Set(mirror_now),

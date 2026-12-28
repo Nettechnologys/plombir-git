@@ -32,6 +32,17 @@ const sources = [
   'crates/rg-core/src/branch_protection/push_rules.rs',
   'crates/rg-core/src/pull_request/held_commits.rs',
   'crates/rg-core/src/review/service.rs',
+  // Nor here, but git calls whose arguments are in a variable.
+  'crates/rg-core/src/branch_protection/authorship.rs',
+  'crates/rg-core/src/mirror/push.rs',
+  'crates/rg-core/src/pull_request/replay.rs',
+  'crates/rg-git/src/archive_text.rs',
+  'crates/rg-git/src/maintenance.rs',
+  'crates/rg-git/src/protocol/push_checks.rs',
+  'crates/rg-git/src/protocol/upload_pack.rs',
+  'crates/rg-git/src/protocol/v2.rs',
+  'crates/rg-git/src/protocol/want_check.rs',
+  'crates/rg-git/src/ref_advertisement.rs',
 ];
 
 for (const relative of sources) {
@@ -92,6 +103,34 @@ try {
       '}\n',
   );
   expectRed('new transfer mutation', 'unclassified_transfer, git:fetch');
+
+  // card_bbd1165047c1: the same with its arguments in a variable went unseen.
+  for (const [what, call] of [
+    ['transfer', 'invocation.transfer(git, &args, Some(path), None)'],
+    ['run', 'git.run(&args, Some(path))'],
+    ['run without a repository', 'git.run_or_bail(args.as_slice(), None)'],
+  ]) {
+    writeFileSync(repoService, cleanRepoService);
+    appendFileSync(
+      repoService,
+      '\nfn arguments_in_a_variable(invocation: &Invocation, git: &Gateway, url: &str, path: &Path) {\n' +
+        '    let mut args = vec!["fetch", "--progress"];\n' +
+        '    args.push(url);\n' +
+        `    let _ = ${call};\n` +
+        '}\n',
+    );
+    expectRed(`${what} with a variable mutation`, 'repo/service.rs:arguments_in_a_variable');
+  }
+  const pushMirror = path.join(fixture, 'crates/rg-core/src/mirror/push.rs');
+  const cleanPushMirror = readFileSync(pushMirror, 'utf8');
+  const fetching = cleanPushMirror.replace('vec!["push", "--porcelain",', 'vec!["fetch", "--porcelain",');
+  if (fetching === cleanPushMirror) {
+    throw new Error('the push of a mirror no longer names its command the way this mutation expects');
+  }
+  writeFileSync(repoService, cleanRepoService);
+  writeFileSync(pushMirror, fetching);
+  expectRed('a named function with another command mutation', 'in a variable and names fetch');
+  writeFileSync(pushMirror, cleanPushMirror);
 
   writeFileSync(
     repoService,

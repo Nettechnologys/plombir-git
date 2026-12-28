@@ -332,13 +332,26 @@ const ORG_MEMBERSHIP_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
     ),
     (
         MEMBERSHIP_OPS,
+        "level_through_org",
+        "card_ac4c407823df: a rule the `can_*` family and the check made again by the transaction \
+         that writes both read, and what `left_access` asks about somebody *else*, with a role or \
+         a team they are about to lose",
+    ),
+    (
+        "rg-core/src/left_access.rs",
+        "leaving",
+        "card_ac4c407823df: admits nobody. The caller is a member who leaves, let in by the \
+         route; the role only tells which of their own things they may take along",
+    ),
+    (
+        MEMBERSHIP_OPS,
         "remove_org_member_in",
         "a lookup: reads the row it is about to delete, under the organization's lock. Who may \
          ask is `role_lacking`'s answer",
     ),
     (
         MEMBERSHIP_OPS,
-        "change_role_locked",
+        "change_org_member_role_in",
         "a lookup: reads the row it is about to change, under the organization's lock. Who may \
          ask is `role_lacking`'s answer",
     ),

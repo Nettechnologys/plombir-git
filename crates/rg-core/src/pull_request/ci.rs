@@ -308,10 +308,11 @@ pub async fn trigger_pull_request_ci(
     db: &DatabaseConnection,
     repo_root: &Path,
     pr: &pull_request::Model,
-    actor_id: Option<i64>,
+    by: impl Into<crate::ci::StartedBy>,
     ci: &PipelineCi<'_>,
     mut pipelines: Option<&mut PushPipelines>,
 ) -> Result<Option<i64>> {
+    let by = by.into();
     if pr.state != "open" {
         return Ok(None);
     }
@@ -339,7 +340,7 @@ pub async fn trigger_pull_request_ci(
         &repo_path,
         pr,
         head_sha,
-        actor_id,
+        by.triggered_by,
         ci,
     )
     .await
@@ -354,7 +355,7 @@ pub async fn trigger_pull_request_ci(
 
     // A push that is still at it says so itself.
     if pipelines.is_none() {
-        fail_branch_left_out_best_effort(db, &repo_path, pr, head_sha, actor_id, ci).await;
+        fail_branch_left_out_best_effort(db, &repo_path, pr, head_sha, by, ci).await;
     }
 
     let ref_name = pull_request_ref(pr);
@@ -377,7 +378,7 @@ pub async fn trigger_pull_request_ci(
         return Ok(None);
     }
     if let Some(full) = full {
-        full.fail(failure_params(db, pr, head_sha, &ref_name, actor_id, ci))
+        full.fail(failure_params(db, pr, head_sha, &ref_name, by, ci))
             .await
             .context("record that a pull request got no pipeline")?;
         tracing::warn!(
@@ -387,9 +388,9 @@ pub async fn trigger_pull_request_ci(
         return Ok(None);
     }
 
-    let pipeline_id = match ci
-        .trigger
-        .trigger_pipeline(crate::ci::TriggerPipelineParams {
+    let started = ci.trigger.trigger_pipeline_sent_by(
+        crate::ci::TriggerPipelineParams {
+            by_hand: false,
             db,
             repo_root,
             repo_path: &repo_path,
@@ -405,7 +406,7 @@ pub async fn trigger_pull_request_ci(
             head_branch: Some(&pr.head_branch),
             previous_sha: None,
             inputs: None,
-            triggered_by: actor_id,
+            triggered_by: by.triggered_by,
             docker_enabled: ci.docker_enabled,
             external_runners: ci.external_runners,
             allow_host_runner: ci.allow_host_runner,
@@ -413,9 +414,10 @@ pub async fn trigger_pull_request_ci(
             encryption_key: ci.encryption_key,
             external_url: ci.external_url,
             schedule: None,
-        })
-        .await
-    {
+        },
+        by.sender_id,
+    );
+    let pipeline_id = match started.await {
         Ok(pipeline_id) => {
             if let Some(pipelines) = pipelines {
                 pipelines.count_started();
@@ -463,7 +465,7 @@ async fn fail_branch_left_out(
     repo_path: &Path,
     pr: &pull_request::Model,
     head_sha: &str,
-    actor_id: Option<i64>,
+    by: crate::ci::StartedBy,
     ci: &PipelineCi<'_>,
 ) -> Result<Option<i64>> {
     // The branch of a fork is pushed there. The two others start no pipeline by a push.
@@ -505,7 +507,7 @@ async fn fail_branch_left_out(
         commit_sha: head_sha,
         ref_name: &ref_name,
         trigger_type: "push",
-        triggered_by: actor_id,
+        by,
         base_branch: None,
         head_branch: None,
         previous_sha,
@@ -519,10 +521,10 @@ async fn fail_branch_left_out_best_effort(
     repo_path: &Path,
     pr: &pull_request::Model,
     head_sha: &str,
-    actor_id: Option<i64>,
+    by: crate::ci::StartedBy,
     ci: &PipelineCi<'_>,
 ) {
-    match fail_branch_left_out(db, repo_path, pr, head_sha, actor_id, ci).await {
+    match fail_branch_left_out(db, repo_path, pr, head_sha, by, ci).await {
         Ok(None) => {}
         Ok(Some(pipeline_id)) => tracing::warn!(
             pr_id = pr.id,
@@ -553,7 +555,8 @@ pub(crate) async fn fail_branches_left_out_meanwhile(
     let changed = rg_db::ops::pull_request_ops::list_open_changed_since(db, repo_id, since).await?;
     for pr in &changed {
         if let Some(head_sha) = pr.head_sha.as_deref() {
-            fail_branch_left_out_best_effort(db, repo_path, pr, head_sha, actor_id, ci).await;
+            fail_branch_left_out_best_effort(db, repo_path, pr, head_sha, actor_id.into(), ci)
+                .await;
         }
     }
     Ok(())
@@ -568,7 +571,7 @@ fn failure_params<'a>(
     pr: &'a pull_request::Model,
     head_sha: &'a str,
     ref_name: &'a str,
-    actor_id: Option<i64>,
+    by: crate::ci::StartedBy,
     ci: &'a PipelineCi<'_>,
 ) -> crate::ci::ConfigurationFailureParams<'a> {
     crate::ci::ConfigurationFailureParams {
@@ -579,7 +582,7 @@ fn failure_params<'a>(
         commit_sha: head_sha,
         ref_name,
         trigger_type: PULL_REQUEST_EVENT,
-        triggered_by: actor_id,
+        by,
         base_branch: Some(&pr.base_branch),
         head_branch: Some(&pr.head_branch),
         previous_sha: None,
@@ -599,7 +602,7 @@ pub async fn trigger_pull_request_ci_best_effort(
     actor_id: Option<i64>,
     ci: &PipelineCi<'_>,
 ) {
-    trigger_within_best_effort(db, repo_root, pr, actor_id, ci, None).await;
+    trigger_within_best_effort(db, repo_root, pr, actor_id.into(), ci, None).await;
 }
 
 /// [`trigger_pull_request_ci_best_effort`] for a push that brought the head and has
@@ -608,18 +611,18 @@ pub(crate) async fn trigger_within_best_effort(
     db: &DatabaseConnection,
     repo_root: &Path,
     pr: &pull_request::Model,
-    actor_id: Option<i64>,
+    by: crate::ci::StartedBy,
     ci: &PipelineCi<'_>,
     mut pipelines: Option<&mut PushPipelines>,
 ) {
     let triggered =
-        trigger_pull_request_ci(db, repo_root, pr, actor_id, ci, pipelines.as_deref_mut()).await;
+        trigger_pull_request_ci(db, repo_root, pr, by, ci, pipelines.as_deref_mut()).await;
     if let Err(error) = triggered {
         let ref_name = pull_request_ref(pr);
         let recorded = match pr.head_sha.as_deref() {
             Some(head_sha) => {
                 crate::ci::publish_configuration_failure(
-                    failure_params(db, pr, head_sha, &ref_name, actor_id, ci),
+                    failure_params(db, pr, head_sha, &ref_name, by, ci),
                     &error,
                 )
                 .await

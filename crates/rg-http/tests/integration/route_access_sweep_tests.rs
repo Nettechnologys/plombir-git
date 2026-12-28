@@ -397,6 +397,11 @@ const VACUOUS_ALLOW: &[(&str, &str)] = &[
          the last owner is told 409",
     ),
     (
+        "outsider global GET /api/v1/orgs/{name}/membership/left-access",
+        "asks what the caller would leave by leaving, and the outsider is no member: 404, as for \
+         the leaving itself. The owner's cell is real",
+    ),
+    (
         "DELETE /api/v1/repos/{owner}/{name}/mirror",
         "the fixture's repositories are ordinary repositories, not mirrors",
     ),

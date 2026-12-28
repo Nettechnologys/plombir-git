@@ -73,7 +73,7 @@ pub async fn create_release(
     let release = insert_release(db, row)
         .await?
         .ok_or_else(|| tag_already_released(tag_name))?;
-    announce_created(&pools, &release).await;
+    announce_created(&pools, &release, Some(author_id)).await;
     Ok(release)
 }
 
@@ -148,8 +148,13 @@ pub(crate) fn tag_already_released(tag_name: &str) -> anyhow::Error {
 ///
 /// A draft is shown to those who may write to the repository, and a webhook
 /// carries it to whoever listens. So one is announced when it is published and
-/// not when it is saved, wherever it comes from (card_dc822f3f0575).
-pub(crate) async fn announce_created(pools: &crate::db::Db, release: &Release) {
+/// not when it is saved, wherever it comes from (card_dc822f3f0575). Its sender is
+/// whoever published it, who need not be the draft's author.
+pub(crate) async fn announce_created(
+    pools: &crate::db::Db,
+    release: &Release,
+    published_by: Option<i64>,
+) {
     if release.is_draft {
         return;
     }
@@ -163,8 +168,13 @@ pub(crate) async fn announce_created(pools: &crate::db::Db, release: &Release) {
         "is_prerelease": release.is_prerelease,
         "author_id": release.author_id,
     });
-    if let Err(e) =
-        crate::webhook::service::trigger_release_created(pools, release.repo_id, &payload).await
+    if let Err(e) = crate::webhook::service::trigger_release_created(
+        pools,
+        release.repo_id,
+        published_by,
+        &payload,
+    )
+    .await
     {
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger release.created webhook");
     }
@@ -353,7 +363,7 @@ pub async fn publish_release(
         updated_at,
         ..release
     };
-    announce_created(&pools, &release).await;
+    announce_created(&pools, &release, Some(author_id)).await;
     Ok(release)
 }
 
@@ -411,6 +421,7 @@ pub async fn update_release(
     body: Option<&str>,
     is_draft: Option<bool>,
     is_prerelease: Option<bool>,
+    actor_id: i64,
 ) -> Result<Release> {
     crate::text_limits::check_optional("title", title, crate::text_limits::MAX_LINE_CHARS)?;
     crate::text_limits::check_optional("body", body, crate::text_limits::MAX_BODY_CHARS)?;
@@ -426,7 +437,7 @@ pub async fn update_release(
     )
     .await?;
     if published {
-        announce_created(&pools, &release).await;
+        announce_created(&pools, &release, Some(actor_id)).await;
     }
     Ok(release)
 }
@@ -892,8 +903,13 @@ pub async fn delete_release(
                 "tag_name": release.tag_name,
                 "title": release.title,
             });
-            if let Err(e) =
-                crate::webhook::service::trigger_release_deleted(&pools, repo_id, &payload).await
+            if let Err(e) = crate::webhook::service::trigger_release_deleted(
+                &pools,
+                repo_id,
+                audit.actor_id(),
+                &payload,
+            )
+            .await
             {
                 tracing::warn!(error = %format!("{e:#}"), "failed to trigger release.deleted webhook");
             }

@@ -468,6 +468,7 @@ async fn concurrent_collaborator_additions_leave_one_row_and_one_caller_conflict
                     "collabraced",
                     friend_id,
                     "write".to_string(),
+                    None,
                 )
                 .await
             })
@@ -549,6 +550,7 @@ async fn a_collaborator_insert_that_loses_the_membership_race_is_the_caller_s_co
         "collabplanted",
         friend_id,
         "write".to_string(),
+        None,
     )
     .await
     .expect_err("the insert lost the race");
@@ -591,6 +593,7 @@ async fn a_collaborator_insert_that_fails_for_another_reason_is_not_reported_as_
         "collabdown",
         friend_id,
         "write".to_string(),
+        None,
     )
     .await
     .expect_err("the insert was refused");

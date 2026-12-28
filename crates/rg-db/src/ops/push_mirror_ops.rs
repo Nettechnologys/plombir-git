@@ -32,13 +32,17 @@ pub fn due_now() -> chrono::DateTime<Utc> {
     Utc::now() - chrono::Duration::seconds(1)
 }
 
+/// Add a push mirror. Whoever it names as its author has to administer the
+/// repository when it is written ([`super::administration_ops`]).
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
     crate::contention::retry_transaction("create a push mirror", || create_once(db, model.clone()))
         .await
 }
 
 async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
-    let transaction = db.begin().await?;
+    let by = model.created_by_id.clone().take().flatten();
+    let repo_id = *model.repo_id.as_ref();
+    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
     let created = model.insert(&transaction).await?;
     super::security_notification_ops::repo_event(
         &transaction,
@@ -159,8 +163,9 @@ pub async fn delete_in(txn: &impl ConnectionTrait, repo_id: i64, id: i64) -> Res
 }
 
 /// Record that `repo_id`'s refs moved: every enabled push mirror now has
-/// something to send. Mirrors that sync on commit become due at once; the
-/// others keep their interval. Returns how many mirrors were marked.
+/// something to send. Mirrors that sync on commit become due at once, unless
+/// they wait because their remote ran into a time limit; the others keep their
+/// interval. Returns how many mirrors were marked.
 pub async fn mark_ref_moved(db: &DatabaseConnection, repo_id: i64) -> Result<u64> {
     let now = Utc::now();
     let marked = Entity::update_many()
@@ -175,7 +180,9 @@ pub async fn mark_ref_moved(db: &DatabaseConnection, repo_id: i64) -> Result<u64
         .col_expr(
             Column::NextSyncAt,
             Expr::case(
-                Expr::col(Column::SyncOnCommit).eq(true),
+                Expr::col(Column::SyncOnCommit)
+                    .eq(true)
+                    .and(Expr::col(Column::TimedOutPasses).eq(0)),
                 Expr::value(due_now()),
             )
             .finally(Expr::col(Column::NextSyncAt))
@@ -315,6 +322,7 @@ pub async fn record_success(
         .col_expr(Column::LastSyncAt, Expr::value(now))
         .col_expr(Column::LastSuccessAt, Expr::value(now))
         .col_expr(Column::LastSyncError, Expr::value(Option::<String>::None))
+        .col_expr(Column::TimedOutPasses, Expr::value(0))
         .col_expr(
             Column::PendingSince,
             Expr::case(
@@ -347,11 +355,13 @@ pub async fn record_success(
 }
 
 /// A pass failed. The mirror stays behind and is retried at `retry_at`.
+/// `timed_out_passes` is how many in a row ran into a time limit by now.
 pub async fn record_failure(
     db: &DatabaseConnection,
     id: i64,
     token: &str,
     error: &str,
+    timed_out_passes: i32,
     retry_at: chrono::DateTime<Utc>,
 ) -> Result<bool> {
     let recorded = Entity::update_many()
@@ -360,6 +370,7 @@ pub async fn record_failure(
             Column::LastSyncError,
             Expr::value(bounded_sync_error(error)),
         )
+        .col_expr(Column::TimedOutPasses, Expr::value(timed_out_passes))
         .col_expr(Column::NextSyncAt, Expr::value(retry_at))
         .col_expr(Column::LeaseToken, Expr::value(Option::<String>::None))
         .col_expr(

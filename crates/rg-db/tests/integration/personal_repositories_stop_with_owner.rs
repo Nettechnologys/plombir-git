@@ -55,6 +55,7 @@ async fn repositories(
             next_sync_at: Set(None),
             last_sync_at: Set(None),
             last_sync_error: Set(None),
+            timed_out_passes: Set(0),
             status: Set(mirror::STATUS_ACTIVE.to_string()),
             created_by_id: Set(None),
             created_at: Set(now),

@@ -18,6 +18,9 @@ pub struct Model {
     pub last_sync_error: Option<String>,
     /// One column, two readers — see [`STATUS_INACTIVE`] before adding a third.
     pub status: String,
+    /// How many passes in a row ran into a time limit. The more, the later
+    /// `next_sync_at`.
+    pub timed_out_passes: i32,
     /// Who configured it; `NULL` for a row older than the column and once that
     /// account is gone.
     pub created_by_id: Option<i64>,

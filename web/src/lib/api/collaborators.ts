@@ -36,6 +36,12 @@ export const collaborators = {
       method: 'PATCH',
       body: JSON.stringify({ permission }),
     }),
+  /** `updatePermission`, taking along what `leftAccess` lists for `permission`. */
+  updatePermissionWithLeftAccess: (owner: string, repo: string, id: number, permission: string) =>
+    request<any>(`${repoPath(owner, repo)}/collaborators/${id}?revoke_left_access=true`, {
+      method: 'PATCH',
+      body: JSON.stringify({ permission }),
+    }),
   // `{id}` here is the collaborator's **user** id, while `{id}` on the PATCH
   // above is the `repo_collaborators` row id — the same URL position, two
   // different keys. axum refuses to mount the two verbs with different segment
@@ -46,9 +52,11 @@ export const collaborators = {
   // no row answers 404 instead of 204, so this rejects rather than pretending.
   remove: (owner: string, repo: string, id: number) =>
     request<RunsStopping | undefined>(`${repoPath(owner, repo)}/collaborators/${id}`, { method: 'DELETE' }),
-  /** What somebody leaves behind here, by their **user** id. */
-  leftAccess: (owner: string, repo: string, id: number) =>
-    request<LeftAccess>(`${repoPath(owner, repo)}/collaborators/${id}/left-access`),
+  /** What somebody leaves behind here, by their **user** id: removed, or left with `permission`. */
+  leftAccess: (owner: string, repo: string, id: number, permission?: string) =>
+    request<LeftAccess>(
+      `${repoPath(owner, repo)}/collaborators/${id}/left-access${permission ? `?permission=${permission}` : ''}`,
+    ),
   /** `remove`, taking along what `leftAccess` lists. */
   removeWithLeftAccess: (owner: string, repo: string, id: number) =>
     request<{ revoked: LeftAccess['left'] } & RunsStopping>(

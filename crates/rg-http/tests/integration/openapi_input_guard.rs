@@ -189,6 +189,41 @@ async fn handler_inputs_reach_the_published_openapi_document() {
             "/orgs/{name}/members/{user_id}",
             &["revoke_left_access"][..],
         ),
+        (
+            "patch",
+            "/repos/{owner}/{name}/collaborators/{id}",
+            &["revoke_left_access"][..],
+        ),
+        (
+            "get",
+            "/repos/{owner}/{name}/collaborators/{id}/left-access",
+            &["permission"][..],
+        ),
+        (
+            "patch",
+            "/orgs/{name}/members/{user_id}",
+            &["revoke_left_access"][..],
+        ),
+        (
+            "get",
+            "/orgs/{name}/members/{user_id}/left-access",
+            &["role"][..],
+        ),
+        (
+            "delete",
+            "/orgs/{name}/membership",
+            &["revoke_left_access"][..],
+        ),
+        (
+            "delete",
+            "/orgs/{name}/teams/{team_id}",
+            &["revoke_left_access"][..],
+        ),
+        (
+            "delete",
+            "/orgs/{name}/teams/{team_id}/members/{user_id}",
+            &["revoke_left_access"][..],
+        ),
         ("get", "/repos/{owner}/{name}/blob/{*path}", &["ref"][..]),
         ("get", "/repos/{owner}/{name}/tree", &["path", "ref"][..]),
         (

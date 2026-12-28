@@ -324,6 +324,35 @@ artifact or a cache of a CI job and an attachment are sent the same way:
 - a file uploaded before digests were recorded is sent whole and without these
   headers.
 
+### Who a webhook is about
+
+Every webhook body has `sender` at its top level: the account that did what the event
+tells of, as in GitHub's and Gitea's.
+
+```json
+{ "event": "issue.closed", "issue": { "number": 7, "title": "Crash on start" },
+  "repository": "team/app", "sender": { "id": 12, "login": "alice" } }
+```
+
+It is who acted, not who the issue, the draft or the repository belongs to:
+
+- for `push`, `branch.*`, `tag.*` and `pull_request.synchronize`, whoever pushed or
+  changed the branch in the browser. A bot's token names the bot;
+- for a merge made by auto-merge or the merge queue, whoever turned auto-merge on or
+  put the pull request in the queue, in `pull_request.merged`, in the `push` of the
+  base branch and in the `ci.status` of what that push starts alike;
+- for `release.created`, whoever published the release;
+- for `ci.status`, whoever's the push, the merge or the pull request was that the
+  pipeline ran for, or who started or retried it by hand. This is not always the
+  `triggered_by` of the pipeline: a merge the server makes later is started for whoever
+  set it going, with an approval for example, and the workload identity of its jobs
+  names that account.
+
+`sender` is `null` when nobody acted: a scheduled pipeline, a merge or a branch move
+the server finishes after a restart, a push with a deploy key, which is no account's. It
+is also `null` when the account has been deleted since. A pull mirror's pass sends no
+`push` event at all. A delivery that is sent again has the body it had the first time.
+
 ### Reports from an external CI
 
 A CI that runs elsewhere reports its verdict on a commit with a token of an
@@ -500,20 +529,50 @@ nothing. `PATCH /orgs/{name}/members/{user_id}` with `{"role": "owner" | "admin"
 Both ask for the same recent sign-in as the other membership writes, and both
 answer `409` when they would leave the organization without an owner.
 
-`GET /repos/{owner}/{name}/collaborators/{id}/left-access` and
-`GET /orgs/{name}/members/{user_id}/left-access` list what a person would leave
-behind: `left` is what a removal can take along, `unattributed` what has no recorded
-author and stays. `?revoke_left_access=true` on the matching `DELETE` removes the
-person and everything in `left` in one transaction and answers `200` with `revoked`.
-Without the parameter both `DELETE`s behave as before. Any change that takes access
-away (these two, a lowered permission or role, leaving an organization, a deleted
-team or team member, a deactivated or deleted account or bot, a changed or deleted
-agent profile) also ends the agent runs that rested on it. If one of them could not be ended with the
-change, the answer is `202` with `agent_runs_stopping: true` beside its usual body:
-the change is made, and the run ends within a minute. Webhooks and mirrors carry
-`created_by_id`, `null` when their author is not known. The right to remove a member
-or change a role is decided when the change is made: a role that changed while the
-request was on its way answers `403` or `409`.
+Keys, webhooks, mirrors and bots go on working after the person who set them up has
+lost their access. `left-access` lists what that would be, for every change that takes
+access away:
+
+| Asked before | `GET` |
+| --- | --- |
+| removing a collaborator, or lowering their permission | `/repos/{owner}/{name}/collaborators/{user_id}/left-access`, with `?permission=` for the latter |
+| removing an organization member, or lowering their role | `/orgs/{name}/members/{user_id}/left-access`, with `?role=` for the latter |
+| leaving an organization | `/orgs/{name}/membership/left-access` |
+| removing a team member | `/orgs/{name}/teams/{team_id}/members/{user_id}/left-access` |
+| deleting a team | `/orgs/{name}/teams/{team_id}/left-access`, with `left_by` naming whose each item is |
+
+`left` is what goes on working and gives more than the person still holds; it is empty
+when the change takes nothing from them. `unattributed` is what has no recorded author,
+and stays. Nothing is taken away unasked: `?revoke_left_access=true` on the matching
+`DELETE` or `PATCH` makes the change and removes everything in `left` that is
+`revocable`, in one transaction, and the answer lists it in `revoked`. Not `revocable`
+are:
+
+- a bot that is itself a member of the organization, unless its owner is removed from
+  that organization. The bot has its access from its own membership; remove it from the
+  organization to end it. `/repos/…/collaborators/…/left-access` names it to those who
+  may see the members of the organization;
+- for a person who leaves by themselves, what they could not have deleted before
+  leaving. Their own bots and grants they may always take along. Owners and admins find
+  the rest under `/orgs/{name}/members/{user_id}/left-access`, also afterwards.
+
+The right to set up a deploy key, a webhook or a mirror, to add, change or remove a
+collaborator, a member or a team member, to create or delete a team, and to change or
+delete an organization is asked for once more in the transaction that writes it. A
+request that was on its way when the right was taken away answers `403`; one that was
+written first is in the list.
+
+Two things that have begun are not cut short. A `git` transfer or a download that was
+let in goes on to its end, and the next request is refused. A pass of a mirror that is
+running when the mirror is removed may still finish; no other follows.
+
+Any change that takes access away (those above, a deactivated or deleted account or
+bot, a changed or deleted agent profile) also ends the agent runs that rested on it. If
+one of them could not be ended with the change, the answer is `202` with
+`agent_runs_stopping: true` beside its usual body: the change is made, and the run ends
+within a minute. Webhooks and mirrors carry `created_by_id`, `null` when their author
+is not known. The right to remove a member or change a role is decided when the change
+is made: a role that changed while the request was on its way answers `403` or `409`.
 
 `GET /orgs` lists the caller's organizations with `viewer_role` and
 `viewer_can_create_repositories`, and `GET /orgs/{name}` answers a member the same

@@ -271,24 +271,21 @@ pub async fn list_orgs_owned_by(
         .context("db: list orgs owned by user")
 }
 
-/// Update an organization.
+/// Update an organization for `by`, [`RoleNeeded`] if they may not: whether its
+/// members create repositories is an owner's to say, the rest an admin's as well.
 pub async fn update_org(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     display_name: Option<&str>,
     description: Option<&str>,
     visibility: Option<&str>,
     members_can_create_repos: Option<bool>,
 ) -> Result<Option<organization::Model>> {
-    let transaction = db.begin().await?;
-    organization::Entity::update_many()
-        .col_expr(
-            organization::Column::UpdatedAt,
-            Expr::col(organization::Column::UpdatedAt).into(),
-        )
-        .filter(organization::Column::Id.eq(id))
-        .exec(&transaction)
-        .await?;
+    let Some(transaction) = begin_in_one(db, id, by, members_can_create_repos.is_some()).await?
+    else {
+        return Ok(None);
+    };
     let previous = organization::Entity::find_by_id(id)
         .one(&transaction)
         .await?;
@@ -452,20 +449,40 @@ async fn delete_org_row_once(
 /// something has to say "this namespace is closing" for the whole span, and
 /// this is it.
 ///
-/// One conditional statement, and the row count is the answer: `false` means
+/// A conditional statement, and its row count is the answer: `false` means
 /// the organization is already being retired by somebody else (or is already
 /// gone), so this caller does not own the deletion and must not start retiring
-/// storage a concurrent deleter is also retiring.
-pub async fn begin_org_retirement(db: &DatabaseConnection, id: i64) -> Result<bool> {
+/// storage a concurrent deleter is also retiring. It is made for `by`, an owner, and
+/// is [`RoleNeeded`] if they are none; `None` is an administrator of the server.
+pub async fn begin_org_retirement(
+    db: &DatabaseConnection,
+    id: i64,
+    by: Option<i64>,
+) -> Result<bool> {
+    crate::contention::retry_transaction("begin org retirement", || {
+        begin_org_retirement_once(db, id, by)
+    })
+    .await
+}
+
+async fn begin_org_retirement_once(
+    db: &DatabaseConnection,
+    id: i64,
+    by: Option<i64>,
+) -> Result<bool> {
+    let Some(transaction) = begin_in_one(db, id, by, true).await? else {
+        return Ok(false);
+    };
     let now = chrono::Utc::now();
     let result = organization::Entity::update_many()
         .col_expr(organization::Column::DeletedAt, Expr::value(Some(now)))
         .col_expr(organization::Column::UpdatedAt, Expr::value(now))
         .filter(organization::Column::Id.eq(id))
         .filter(organization::Column::DeletedAt.is_null())
-        .exec(db)
+        .exec(&transaction)
         .await
         .context("db: begin org retirement")?;
+    transaction.commit().await?;
     Ok(result.rows_affected > 0)
 }
 
@@ -533,15 +550,29 @@ pub async fn org_is_active(db: &DatabaseConnection, id: i64) -> Result<bool> {
 
 // ── Organization Member ops ──────────────────────────────────
 
-/// Add a member to an organization.
+/// Add a member to an organization on the server's own word.
 pub async fn add_org_member(
     db: &DatabaseConnection,
     org_id: i64,
     user_id: i64,
     role: &str,
 ) -> Result<organization_member::Model> {
+    add_org_member_for(db, org_id, user_id, role, None).await
+}
+
+/// Add a member to an organization for `by`. Giving the owner role is an
+/// owner's, the rest an admin's as well; that is decided here, on the role `by`
+/// holds when the row is written, as in [`remove_org_member`]. [`RoleNeeded`] if
+/// they do not hold it.
+pub async fn add_org_member_for(
+    db: &DatabaseConnection,
+    org_id: i64,
+    user_id: i64,
+    role: &str,
+    by: Option<i64>,
+) -> Result<organization_member::Model> {
     crate::contention::retry_transaction("add an organization member", || {
-        add_org_member_once(db, org_id, user_id, role)
+        add_org_member_once(db, org_id, user_id, role, by)
     })
     .await
 }
@@ -551,6 +582,7 @@ async fn add_org_member_once(
     org_id: i64,
     user_id: i64,
     role: &str,
+    by: Option<i64>,
 ) -> Result<organization_member::Model> {
     let model = organization_member::ActiveModel {
         org_id: Set(org_id),
@@ -559,15 +591,7 @@ async fn add_org_member_once(
         created_at: Set(chrono::Utc::now()),
         ..Default::default()
     };
-    let transaction = db.begin().await?;
-    organization::Entity::update_many()
-        .col_expr(
-            organization::Column::UpdatedAt,
-            Expr::col(organization::Column::UpdatedAt).into(),
-        )
-        .filter(organization::Column::Id.eq(org_id))
-        .exec(&transaction)
-        .await?;
+    let transaction = begin_in(db, org_id, by, role == "owner").await?;
     clear_team_memberships(&transaction, org_id, user_id).await?;
     let member = model
         .insert(&transaction)
@@ -599,9 +623,11 @@ pub enum RemoveOrgMemberOutcome {
 }
 
 /// The role a change of the membership takes and its author does not hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RoleNeeded {
+    #[error("the owner role is needed")]
     Owner,
+    #[error("the owner or admin role is needed")]
     AdminOrOwner,
 }
 
@@ -612,7 +638,7 @@ pub enum RoleNeeded {
 /// takes the single writer slot on SQLite. Every change of the membership
 /// starts with it, and so does the end of an account deletion: organizations
 /// come before accounts, see [`crate::namespace_locks`] for the whole order.
-pub(crate) async fn lock_org(transaction: &DatabaseTransaction, org_id: i64) -> Result<bool> {
+pub async fn lock_org(transaction: &DatabaseTransaction, org_id: i64) -> Result<bool> {
     let rows = organization::Entity::update_many()
         .col_expr(
             organization::Column::UpdatedAt,
@@ -641,7 +667,7 @@ pub(crate) async fn recorded_owner(
 /// What `by` lacks to remove or change a member, where `an_owners` says
 /// whether the owner role is among what is given or taken: that is an owner's
 /// to do, the rest an admin's as well.
-async fn role_lacking(
+pub(super) async fn role_lacking(
     transaction: &DatabaseTransaction,
     org_id: i64,
     by: i64,
@@ -656,6 +682,60 @@ async fn role_lacking(
         Some("admin") => Some(RoleNeeded::Owner),
         _ => Some(RoleNeeded::AdminOrOwner),
     })
+}
+
+/// End a transaction with [`RoleNeeded`] if `by` lacks the role, see
+/// [`role_lacking`]. `None` is the server's own word.
+async fn refuse_without_role(
+    transaction: &DatabaseTransaction,
+    org_id: i64,
+    by: Option<i64>,
+    an_owners: bool,
+) -> Result<()> {
+    let Some(by) = by else { return Ok(()) };
+    match role_lacking(transaction, org_id, by, an_owners).await? {
+        Some(needed) => Err(needed.into()),
+        None => Ok(()),
+    }
+}
+
+/// Begin a transaction that has the organization ([`lock_org`]) and writes for `by`,
+/// see [`refuse_without_role`].
+pub async fn begin_in(
+    db: &DatabaseConnection,
+    org_id: i64,
+    by: Option<i64>,
+    an_owners: bool,
+) -> Result<DatabaseTransaction> {
+    let transaction = begin_with_org(db, org_id).await?;
+    refuse_without_role(&transaction, org_id, by, an_owners).await?;
+    Ok(transaction)
+}
+
+/// [`begin_in`], or `None` if there is no such organization any more: with it went
+/// everybody's role.
+async fn begin_in_one(
+    db: &DatabaseConnection,
+    org_id: i64,
+    by: Option<i64>,
+    an_owners: bool,
+) -> Result<Option<DatabaseTransaction>> {
+    let transaction = begin_with_org(db, org_id).await?;
+    if recorded_owner(&transaction, org_id).await?.is_none() {
+        transaction.commit().await?;
+        return Ok(None);
+    }
+    refuse_without_role(&transaction, org_id, by, an_owners).await?;
+    Ok(Some(transaction))
+}
+
+async fn begin_with_org(db: &DatabaseConnection, org_id: i64) -> Result<DatabaseTransaction> {
+    let transaction = db
+        .begin()
+        .await
+        .context("db: begin a write to an organization")?;
+    lock_org(&transaction, org_id).await?;
+    Ok(transaction)
 }
 
 /// The other people holding the `owner` role of `org_id`, the longest-standing
@@ -1020,7 +1100,8 @@ pub async fn change_org_member_role(
 ) -> Result<ChangeOrgMemberRoleOutcome> {
     crate::contention::retry_transaction("change org member role", || async move {
         let transaction = db.begin().await.context("db: begin org role change")?;
-        let outcome = change_role_locked(&transaction, org_id, user_id, from, to, by).await?;
+        let outcome =
+            change_org_member_role_in(&transaction, org_id, user_id, from, to, by).await?;
         if matches!(outcome, ChangeOrgMemberRoleOutcome::Changed(_)) {
             transaction
                 .commit()
@@ -1037,7 +1118,9 @@ pub async fn change_org_member_role(
     .await
 }
 
-async fn change_role_locked(
+/// [`change_org_member_role`] as a step of the caller's transaction. Anything but
+/// `Changed` has changed nothing.
+pub async fn change_org_member_role_in(
     transaction: &DatabaseTransaction,
     org_id: i64,
     user_id: i64,
@@ -1235,6 +1318,19 @@ pub async fn create_team(
     description: Option<&str>,
     permission: &str,
 ) -> Result<team::Model> {
+    create_team_for(db, None, org_id, name, description, permission).await
+}
+
+/// [`create_team`] for `by`, an owner or admin; [`RoleNeeded`] if they are neither. A
+/// team is a way into every repository of the organization.
+pub async fn create_team_for(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    org_id: i64,
+    name: &str,
+    description: Option<&str>,
+    permission: &str,
+) -> Result<team::Model> {
     let now = chrono::Utc::now();
     let model = team::ActiveModel {
         org_id: Set(org_id),
@@ -1246,17 +1342,18 @@ pub async fn create_team(
         ..Default::default()
     };
     crate::contention::retry_transaction("create a team", || {
-        create_team_once(db, model.clone(), org_id)
+        create_team_once(db, by, model.clone(), org_id)
     })
     .await
 }
 
 async fn create_team_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: team::ActiveModel,
     org_id: i64,
 ) -> Result<team::Model> {
-    let transaction = db.begin().await?;
+    let transaction = begin_in(db, org_id, by, false).await?;
     let team = model
         .insert(&transaction)
         .await
@@ -1307,7 +1404,8 @@ pub async fn list_org_teams(db: &DatabaseConnection, org_id: i64) -> Result<Vec<
         .context("db: list org teams")
 }
 
-/// Delete a team. Returns whether a team was actually removed.
+/// Delete a team for `by`, an owner or admin, or [`RoleNeeded`]. Returns whether a team
+/// was actually removed.
 ///
 /// "There is no such team" is reported as `Ok(false)`, not as an error: this
 /// crate cannot depend on `rg-core` (the dependency runs the other way), so it
@@ -1315,10 +1413,25 @@ pub async fn list_org_teams(db: &DatabaseConnection, org_id: i64) -> Result<Vec<
 /// `anyhow!("team … not found")` here is indistinguishable at the HTTP layer
 /// from the `.context("db: …")` failures below it — which is exactly how a
 /// failed delete came to be answered with `404` (card_a253a34cf2f9). An `Err`
-/// from this function therefore always means the database itself failed; the
-/// absent-row case travels in the value and gets typed one level up.
-pub async fn delete_team(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let transaction = db.begin().await?;
+/// from this function that is no [`RoleNeeded`] therefore always means the database
+/// itself failed; the absent-row case travels in the value and gets typed one level up.
+pub async fn delete_team(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a team", || async move {
+        // Only names the lock, see `add_team_member_once`.
+        let Some(team) = get_team(db, id).await? else {
+            return Ok(false);
+        };
+        let transaction = begin_in(db, team.org_id, by, false).await?;
+        let deleted = delete_team_in(&transaction, id).await?;
+        transaction.commit().await?;
+        Ok(deleted)
+    })
+    .await
+}
+
+/// [`delete_team`] as a step of a transaction that has the organization
+/// ([`lock_org`]).
+pub async fn delete_team_in(transaction: &DatabaseTransaction, id: i64) -> Result<bool> {
     // Lock before reading the member set; concurrent grants/deletes serialize.
     team::Entity::update_many()
         .col_expr(
@@ -1326,47 +1439,45 @@ pub async fn delete_team(db: &DatabaseConnection, id: i64) -> Result<bool> {
             Expr::col(team::Column::UpdatedAt).into(),
         )
         .filter(team::Column::Id.eq(id))
-        .exec(&transaction)
+        .exec(transaction)
         .await?;
-    let Some(model) = team::Entity::find_by_id(id).one(&transaction).await? else {
-        transaction.rollback().await?;
+    let Some(model) = team::Entity::find_by_id(id).one(transaction).await? else {
         return Ok(false);
     };
     let affected: Vec<i64> = team_member::Entity::find()
         .filter(team_member::Column::TeamId.eq(id))
-        .all(&transaction)
+        .all(transaction)
         .await?
         .into_iter()
         .map(|member| member.user_id)
         .collect();
     let org_id = model.org_id;
-    model
-        .delete(&transaction)
-        .await
-        .context("db: delete team")?;
+    model.delete(transaction).await.context("db: delete team")?;
     super::security_notification_ops::org_event(
-        &transaction,
+        transaction,
         org_id,
         crate::notification::Event::OrganizationAccessChanged,
         "team_deleted",
         &affected,
     )
     .await?;
-    transaction.commit().await?;
     Ok(true)
 }
 
 // ── Team Member ops ──────────────────────────────────────────
 
-/// Add a member to a team.
+/// Add a member to a team for `by`, an owner or admin of the organization when
+/// the row is written; [`RoleNeeded`] if they are not. `None` is the server's own
+/// word.
 pub async fn add_team_member(
     db: &DatabaseConnection,
     team_id: i64,
     user_id: i64,
     role: &str,
+    by: Option<i64>,
 ) -> Result<team_member::Model> {
     crate::contention::retry_transaction("add a team member", || {
-        add_team_member_once(db, team_id, user_id, role)
+        add_team_member_once(db, team_id, user_id, role, by)
     })
     .await
 }
@@ -1376,6 +1487,7 @@ async fn add_team_member_once(
     team_id: i64,
     user_id: i64,
     role: &str,
+    by: Option<i64>,
 ) -> Result<team_member::Model> {
     let model = team_member::ActiveModel {
         team_id: Set(team_id),
@@ -1392,14 +1504,8 @@ async fn add_team_member_once(
         .ok_or(TeamAdmissionError::TeamNotFound)?
         .org_id;
     let transaction = db.begin().await?;
-    organization::Entity::update_many()
-        .col_expr(
-            organization::Column::UpdatedAt,
-            Expr::col(organization::Column::UpdatedAt).into(),
-        )
-        .filter(organization::Column::Id.eq(org_id))
-        .exec(&transaction)
-        .await?;
+    lock_org(&transaction, org_id).await?;
+    refuse_without_role(&transaction, org_id, by, false).await?;
     if !team::Entity::find_by_id(team_id)
         .one(&transaction)
         .await?
@@ -1434,38 +1540,57 @@ async fn add_team_member_once(
     Ok(member)
 }
 
-/// Remove a member from a team. Returns whether a row was removed.
+/// Remove a member from a team for `by`, an owner or admin of the organization, or
+/// [`RoleNeeded`]. Returns whether a row was removed.
 pub async fn remove_team_member(
     db: &DatabaseConnection,
+    by: Option<i64>,
     team_id: i64,
     user_id: i64,
 ) -> Result<bool> {
-    let transaction = db.begin().await?;
+    crate::contention::retry_transaction("remove a team member", || async move {
+        // Only names the lock, see `add_team_member_once`.
+        let Some(team) = get_team(db, team_id).await? else {
+            return Ok(false);
+        };
+        let transaction = begin_in(db, team.org_id, by, false).await?;
+        let removed = remove_team_member_in(&transaction, &team, user_id).await?;
+        transaction.commit().await?;
+        Ok(removed)
+    })
+    .await
+}
+
+/// [`remove_team_member`] as a step of a transaction that has the organization
+/// ([`lock_org`]).
+pub async fn remove_team_member_in(
+    transaction: &DatabaseTransaction,
+    team: &team::Model,
+    user_id: i64,
+) -> Result<bool> {
     let result = team_member::Entity::delete_many()
-        .filter(team_member::Column::TeamId.eq(team_id))
+        .filter(team_member::Column::TeamId.eq(team.id))
         .filter(team_member::Column::UserId.eq(user_id))
-        .exec(&transaction)
+        .exec(transaction)
         .await
         .context("db: remove team member")?;
-    if result.rows_affected > 0 {
-        if let Some(team) = team::Entity::find_by_id(team_id).one(&transaction).await? {
-            super::security_notification_ops::org_event(
-                &transaction,
-                team.org_id,
-                crate::notification::Event::OrganizationAccessChanged,
-                "team_member_removed",
-                &[user_id],
-            )
-            .await?;
-        }
+    if result.rows_affected == 0 {
+        return Ok(false);
     }
-    transaction.commit().await?;
-    Ok(result.rows_affected > 0)
+    super::security_notification_ops::org_event(
+        transaction,
+        team.org_id,
+        crate::notification::Event::OrganizationAccessChanged,
+        "team_member_removed",
+        &[user_id],
+    )
+    .await?;
+    Ok(true)
 }
 
 /// List members of a team.
 pub async fn list_team_members(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     team_id: i64,
 ) -> Result<Vec<team_member::Model>> {
     let members = sea_orm::sea_query::Query::select()
@@ -1502,6 +1627,57 @@ fn decode_count(row: Option<QueryResult>, what: &str) -> Result<i64> {
     let row = row.with_context(|| format!("db: {what}: aggregate returned no row"))?;
     row.try_get::<i64>("", "cnt")
         .with_context(|| format!("db: {what}: decode `cnt`"))
+}
+
+/// A membership as a change would leave it. The default is as it is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Assumed<'a> {
+    /// With this role instead of the one the member holds.
+    pub role: Option<&'a str>,
+    /// Without the seat in this team.
+    pub without_team: Option<i64>,
+}
+
+/// What `user_id` may do in every repository of `org_id` by belonging to it:
+/// `admin`, `write` or `read`, and nothing for somebody who is no member.
+///
+/// A team gives its permission on all of the organization's repositories.
+pub async fn level_through_org(
+    db: &impl ConnectionTrait,
+    org_id: i64,
+    user_id: i64,
+    assumed: Assumed<'_>,
+) -> Result<Option<&'static str>> {
+    let Some(member) = find_org_member(db, org_id, user_id).await? else {
+        return Ok(None);
+    };
+    if matches!(assumed.role.unwrap_or(&member.role), "owner" | "admin") {
+        return Ok(Some("admin"));
+    }
+    let seats = sea_orm::sea_query::Query::select()
+        .column(team_member::Column::TeamId)
+        .from(team_member::Entity)
+        .and_where(Expr::col(team_member::Column::UserId).eq(user_id))
+        .to_owned();
+    let mut teams = team::Entity::find()
+        .select_only()
+        .column(team::Column::Permission)
+        .filter(team::Column::OrgId.eq(org_id))
+        .filter(team::Column::Id.in_subquery(seats));
+    if let Some(team_id) = assumed.without_team {
+        teams = teams.filter(team::Column::Id.ne(team_id));
+    }
+    let permissions: Vec<String> = teams
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list what somebody's teams give")?;
+    let gives = |level: &str| permissions.iter().any(|permission| permission == level);
+    Ok(Some(match () {
+        () if gives("admin") => "admin",
+        () if gives("write") => "write",
+        () => "read",
+    }))
 }
 
 /// Check if a user is a member of any team with write/admin permission in an org.

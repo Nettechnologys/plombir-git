@@ -95,7 +95,8 @@ function shortAccess(access) {
 /** Route path → matcher. `{id}` matches one segment, whatever it is named. */
 function pathMatches(routeUrl, callUrl) {
   const left = routeUrl.split('/');
-  const right = callUrl.split('/');
+  // A query is no part of the path, whether it follows a parameter or a word.
+  const right = callUrl.split('?')[0].split('/');
   if (left.length !== right.length) return false;
   return left.every((segment, i) => {
     const other = right[i];

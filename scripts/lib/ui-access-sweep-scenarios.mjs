@@ -1675,11 +1675,13 @@ const organizationAdmin = privileged(
       method: 'POST',
       json: { name: 'outsider-team', permission: 'read' },
     }],
+    [`/api/v1/orgs/${context.fixture.managedOrg}/teams/${context.fixture.teamId}/left-access`],
     [`/api/v1/orgs/${context.fixture.managedOrg}/teams/${context.fixture.teamId}`, { method: 'DELETE' }],
     [`/api/v1/orgs/${context.fixture.managedOrg}/teams/${context.fixture.teamId}/members`, {
       method: 'POST',
       json: { username: context.fixture.resourceUsername, role: 'member' },
     }],
+    [`/api/v1/orgs/${context.fixture.managedOrg}/teams/${context.fixture.teamId}/members/${context.fixture.resourceUserId}/left-access`],
     [`/api/v1/orgs/${context.fixture.managedOrg}/teams/${context.fixture.teamId}/members/${context.fixture.resourceUserId}`, {
       method: 'DELETE',
     }],

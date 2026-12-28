@@ -584,6 +584,7 @@ pub async fn update_release(
                 body.body.as_deref(),
                 body.is_draft,
                 body.is_prerelease,
+                actor_id,
             )
             .await
         })

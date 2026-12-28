@@ -79,6 +79,7 @@ async fn main() -> Result<()> {
             job_memory,
             job_cpus,
             job_pids,
+            tool_cache_max_mb,
             containers_only,
             config,
         } => {
@@ -95,6 +96,7 @@ async fn main() -> Result<()> {
                 job_memory,
                 job_cpus,
                 job_pids,
+                tool_cache_max_mb,
                 containers_only,
                 config,
             })

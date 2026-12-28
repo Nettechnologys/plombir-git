@@ -100,13 +100,30 @@ export const orgs = {
       method: 'PATCH',
       body: JSON.stringify({ role }),
     }),
+  /** `changeMemberRole`, taking along what `memberLeftAccess` lists for `role`. */
+  changeMemberRoleWithLeftAccess: (name: string, userId: number, role: OrganizationMemberRole) =>
+    request<OrganizationMember & { revoked: LeftAccess['left'] } & RunsStopping>(
+      `/orgs/${pathSegment(name)}/members/${userId}?revoke_left_access=true`,
+      { method: 'PATCH', body: JSON.stringify({ role }) },
+    ),
   leave: (name: string) =>
     request<{ left: boolean }>(`/orgs/${pathSegment(name)}/membership`, { method: 'DELETE' }),
+  /** What the viewer leaves behind by leaving. */
+  ownLeftAccess: (name: string) =>
+    request<LeftAccess>(`/orgs/${pathSegment(name)}/membership/left-access`),
+  /** `leave`, taking along what `ownLeftAccess` lists as the viewer's to take. */
+  leaveWithLeftAccess: (name: string) =>
+    request<{ left: boolean; revoked: LeftAccess['left'] } & RunsStopping>(
+      `/orgs/${pathSegment(name)}/membership?revoke_left_access=true`,
+      { method: 'DELETE' },
+    ),
   removeMember: (name: string, userId: number) =>
     request<{ removed: boolean } & RunsStopping>(`/orgs/${pathSegment(name)}/members/${userId}`, { method: 'DELETE' }),
-  /** What `userId` leaves behind in the organization and its repositories. */
-  memberLeftAccess: (name: string, userId: number) =>
-    request<LeftAccess>(`/orgs/${pathSegment(name)}/members/${userId}/left-access`),
+  /** What `userId` leaves behind in the organization and its repositories: removed, or left with `role`. */
+  memberLeftAccess: (name: string, userId: number, role?: OrganizationMemberRole) =>
+    request<LeftAccess>(
+      `/orgs/${pathSegment(name)}/members/${userId}/left-access${role ? `?role=${role}` : ''}`,
+    ),
   /** `removeMember`, taking along what `memberLeftAccess` lists. */
   removeMemberWithLeftAccess: (name: string, userId: number) =>
     request<{ removed: boolean; revoked: LeftAccess['left'] } & RunsStopping>(
@@ -122,6 +139,15 @@ export const orgs = {
     }),
   deleteTeam: (name: string, teamId: number) =>
     request<{ deleted: boolean } & RunsStopping>(`/orgs/${pathSegment(name)}/teams/${teamId}`, { method: 'DELETE' }),
+  /** What the members of a team leave behind without it. */
+  teamLeftAccess: (name: string, teamId: number) =>
+    request<LeftAccess>(`/orgs/${pathSegment(name)}/teams/${teamId}/left-access`),
+  /** `deleteTeam`, taking along what `teamLeftAccess` lists. */
+  deleteTeamWithLeftAccess: (name: string, teamId: number) =>
+    request<{ deleted: boolean; revoked: LeftAccess['left'] } & RunsStopping>(
+      `/orgs/${pathSegment(name)}/teams/${teamId}?revoke_left_access=true`,
+      { method: 'DELETE' },
+    ),
   listTeamMembers: (name: string, teamId: number) =>
     request<TeamMember[]>(`/orgs/${pathSegment(name)}/teams/${teamId}/members`),
   addTeamMember: (name: string, teamId: number, user: string | number, role?: TeamMemberRole) => {
@@ -134,4 +160,13 @@ export const orgs = {
   },
   removeTeamMember: (name: string, teamId: number, userId: number) =>
     request<{ removed: boolean } & RunsStopping>(`/orgs/${pathSegment(name)}/teams/${teamId}/members/${userId}`, { method: 'DELETE' }),
+  /** What `userId` leaves behind without their seat in the team. */
+  teamMemberLeftAccess: (name: string, teamId: number, userId: number) =>
+    request<LeftAccess>(`/orgs/${pathSegment(name)}/teams/${teamId}/members/${userId}/left-access`),
+  /** `removeTeamMember`, taking along what `teamMemberLeftAccess` lists. */
+  removeTeamMemberWithLeftAccess: (name: string, teamId: number, userId: number) =>
+    request<{ removed: boolean; revoked: LeftAccess['left'] } & RunsStopping>(
+      `/orgs/${pathSegment(name)}/teams/${teamId}/members/${userId}?revoke_left_access=true`,
+      { method: 'DELETE' },
+    ),
 };

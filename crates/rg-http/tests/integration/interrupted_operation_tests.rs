@@ -32,7 +32,10 @@ use rg_core::blob_storage::{
     BlobKey, BlobMetadata, BlobStorage, BlobStorageError, LocalBlobStorage, Result,
 };
 use rg_core::deletion_recovery::{self, RecoveryReport, StagedBytes};
-use sea_orm::{ConnectionTrait as _, Statement, TransactionTrait as _};
+use sea_orm::{
+    ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait as _, EntityTrait as _,
+    PaginatorTrait as _, QueryFilter as _, Set, Statement, TransactionTrait as _,
+};
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
 
@@ -1347,7 +1350,30 @@ impl Fixture {
             .put(&package_key(&doomed.name, repo_name), b"package bytes")
             .await
             .expect("store a package file");
+        let now = chrono::Utc::now();
+        rg_db::entities::issue::ActiveModel {
+            repo_id: Set(repo.id),
+            number: Set(1),
+            title: Set("Something private".to_string()),
+            state: Set("open".to_string()),
+            author_id: Set(owner_id),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&self.state.db)
+        .await
+        .expect("open an issue");
         repo.id
+    }
+
+    async fn issues_in(&self, repo_id: i64) -> u64 {
+        use rg_db::entities::issue;
+        issue::Entity::find()
+            .filter(issue::Column::RepoId.eq(repo_id))
+            .count(&self.state.db)
+            .await
+            .expect("count the issues")
     }
 
     fn retirement_request(&self, doomed: &Doomed) -> Request<Body> {
@@ -1442,6 +1468,10 @@ impl Fixture {
                 );
                 assert!(!self.package_is_at(&doomed.name, "site").await, "{at}");
                 self.assert_journal_is_empty(at).await;
+                // The deleted repository of an organization keeps its row, which
+                // names whoever owned the organization, and what is in it.
+                let kept = u64::from(doomed.how.is_organization());
+                assert_eq!(self.issues_in(doomed.repo_id).await, kept, "{at}");
                 self.take_name(doomed.how, &doomed.name).await;
                 true
             }
@@ -1567,7 +1597,7 @@ async fn a_retirement_killed_between_two_repositories_is_settled_by_the_next_sta
         let first = fixture.repository_of(&doomed, "first").await;
         let db = &fixture.state.db;
         assert!(if how.is_organization() {
-            rg_db::ops::org_ops::begin_org_retirement(db, doomed.id).await
+            rg_db::ops::org_ops::begin_org_retirement(db, doomed.id, None).await
         } else {
             rg_db::ops::user_ops::begin_user_retirement(db, doomed.id).await
         }
@@ -1795,7 +1825,7 @@ async fn a_retirement_an_older_version_claimed_is_left_as_it_is() {
         .await
         .unwrap());
     assert!(
-        rg_db::ops::org_ops::begin_org_retirement(db, organization.id)
+        rg_db::ops::org_ops::begin_org_retirement(db, organization.id, None)
             .await
             .unwrap()
     );

@@ -27,6 +27,8 @@ pub(crate) struct RunnerConfig {
     pub(crate) job_memory: Option<String>,
     pub(crate) job_cpus: Option<String>,
     pub(crate) job_pids: Option<u64>,
+    /// What the tool caches of all refs may take together, in MiB; `0` is no limit.
+    pub(crate) tool_cache_max_mb: Option<u64>,
     /// Run no job on this host: one without an `image:` is refused.
     pub(crate) containers_only: Option<bool>,
 }
@@ -48,6 +50,9 @@ pub(crate) const DEFAULT_SERVER: &str = "http://127.0.0.1:8080";
 pub(crate) const DEFAULT_JOB_MEMORY: &str = rg_process::docker_job::MEMORY_LIMIT;
 pub(crate) const DEFAULT_JOB_CPUS: &str = rg_process::docker_job::CPU_LIMIT;
 pub(crate) const DEFAULT_JOB_PIDS: u32 = rg_process::docker_job::PIDS_LIMIT;
+
+/// Built-in default for `--tool-cache-max-mb`.
+pub(crate) const DEFAULT_TOOL_CACHE_MAX_MB: u64 = rg_process::tool_cache_limit::DEFAULT_MAX_MB;
 
 /// Last-resort runner name, used when neither the CLI, nor the config file, nor
 /// the system hostname yields one.
@@ -71,6 +76,7 @@ pub(crate) struct RunnerCliArgs {
     pub(crate) job_memory: Option<String>,
     pub(crate) job_cpus: Option<String>,
     pub(crate) job_pids: Option<u64>,
+    pub(crate) tool_cache_max_mb: Option<u64>,
     pub(crate) containers_only: bool,
 }
 
@@ -96,6 +102,8 @@ pub(crate) struct ResolvedRunner {
     pub(crate) name: String,
     pub(crate) labels: Vec<String>,
     pub(crate) job_limits: rg_process::docker_job::JobLimits,
+    /// `None` is no limit.
+    pub(crate) tool_caches_max_bytes: Option<u64>,
     pub(crate) containers_only: bool,
 }
 
@@ -198,6 +206,7 @@ pub(crate) fn resolve_runner(
             .or_else(|| cfg.and_then(|c| c.labels.clone()))
             .unwrap_or_default(),
         job_limits: resolve_job_limits(&cli.job_memory, &cli.job_cpus, cli.job_pids, cfg)?,
+        tool_caches_max_bytes: resolve_tool_caches_max(cli.tool_cache_max_mb, cfg)?,
         // Like the opt-in above: either source turns it on, and a flag that was
         // not passed cannot turn it off.
         containers_only: cli.containers_only
@@ -205,6 +214,23 @@ pub(crate) fn resolve_runner(
                 .and_then(|config| config.containers_only)
                 .unwrap_or(false),
     })
+}
+
+/// What the tool caches may take together: a flag beats `runner.toml`, which beats
+/// the built-in default, and `0` from either is no limit.
+fn resolve_tool_caches_max(cli: Option<u64>, cfg: Option<&RunnerConfig>) -> Result<Option<u64>> {
+    let (from, max_mb) = match (cli, cfg.and_then(|c| c.tool_cache_max_mb)) {
+        (Some(value), _) => ("--tool-cache-max-mb", value),
+        (None, Some(value)) => ("tool_cache_max_mb", value),
+        (None, None) => ("the built-in default", DEFAULT_TOOL_CACHE_MAX_MB),
+    };
+    if max_mb == 0 {
+        return Ok(None);
+    }
+    max_mb
+        .checked_mul(1024 * 1024)
+        .map(Some)
+        .with_context(|| format!("{from} is too large: {max_mb} MiB"))
 }
 
 /// The job container ceiling, knob by knob: a flag beats `runner.toml`, which
@@ -632,6 +658,7 @@ mod tests {
             job_memory: Some("8g".to_string()),
             job_cpus: Some("4".to_string()),
             job_pids: Some(2048),
+            tool_cache_max_mb: Some(512),
             containers_only: Some(false),
         }
     }
@@ -1134,6 +1161,7 @@ labels = ["linux", "docker"]
                 name: "builder-1".to_string(),
                 labels: vec!["linux".to_string()],
                 job_limits: limits("8g", "4", 2048),
+                tool_caches_max_bytes: Some(512 * 1024 * 1024),
                 containers_only: false,
             }
         );
@@ -1220,6 +1248,33 @@ labels = ["linux", "docker"]
         assert!(from_flag.starts_with("--job-pids = 0"), "{from_flag}");
     }
 
+    /// Unset is a limit, `0` is none, and one that no number of bytes stands for
+    /// names where it was written.
+    #[test]
+    fn the_tool_caches_have_a_limit_until_it_is_taken_off() {
+        let resolve = |cli, file| {
+            let cli = RunnerCliArgs {
+                tool_cache_max_mb: cli,
+                ..RunnerCliArgs::default()
+            };
+            let cfg = RunnerConfig {
+                tool_cache_max_mb: file,
+                ..sample_config()
+            };
+            resolve_runner(cli, Some(&cfg)).map(|resolved| resolved.tool_caches_max_bytes)
+        };
+        assert_eq!(resolve(None, None).unwrap(), Some(20 << 30));
+        assert_eq!(resolve(None, Some(0)).unwrap(), None);
+        assert_eq!(resolve(Some(3), Some(0)).unwrap(), Some(3 << 20));
+        for (cli, file, from) in [
+            (Some(u64::MAX), None, "--tool-cache-max-mb"),
+            (None, Some(u64::MAX), "tool_cache_max_mb"),
+        ] {
+            let refused = resolve(cli, file).unwrap_err().to_string();
+            assert!(refused.starts_with(from), "{refused}");
+        }
+    }
+
     #[test]
     fn cli_flags_beat_the_config_file() {
         let cli = RunnerCliArgs {
@@ -1234,6 +1289,7 @@ labels = ["linux", "docker"]
             job_memory: Some("12g".to_string()),
             job_cpus: Some("8".to_string()),
             job_pids: Some(4096),
+            tool_cache_max_mb: Some(0),
             containers_only: true,
         };
 
@@ -1253,6 +1309,7 @@ labels = ["linux", "docker"]
                 name: "from-flag".to_string(),
                 labels: vec!["docker".to_string(), "amd64".to_string()],
                 job_limits: limits("12g", "8", 4096),
+                tool_caches_max_bytes: None,
                 containers_only: true,
             }
         );
@@ -1866,6 +1923,7 @@ pub(crate) struct RunnerConfig {
             ("job_memory", DEFAULT_JOB_MEMORY, 1),
             ("job_cpus", DEFAULT_JOB_CPUS, 1),
             ("job_pids", DEFAULT_JOB_PIDS, 1),
+            ("tool_cache_max_mb", DEFAULT_TOOL_CACHE_MAX_MB, 1),
         ]
     }
 
