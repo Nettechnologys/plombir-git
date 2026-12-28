@@ -981,7 +981,8 @@ async fn instance_action_repository(
         return Ok(None);
     }
     let named = repo_root.join(format!("{namespace}/{}.git", repository.name));
-    let held = rg_core::repo::reading::hold_directory(db, repo_root, &named, &repository).await?;
+    // By its id: no request waits here, and none takes the place of this.
+    let held = rg_core::repo::reading::hold_directory_of(db, repo_root, repository.id).await?;
     Ok(Some(actions::InstanceRepository {
         directory: actions::ActionDirectory {
             named,
