@@ -8044,7 +8044,7 @@ mod matrix_tests {
             .await
             .unwrap()?;
         let (runner, _token) =
-            runner_ops::register_runner(db, repo_id, &job.name, "", None, None, None)
+            runner_ops::register_runner(db, None, repo_id, &job.name, "", None, None, None)
                 .await
                 .unwrap();
         assert!(pipeline_ops::assign_job(db, job.id, runner.id)
@@ -21526,7 +21526,7 @@ jobs:
         use rg_db::ops::{pipeline_ops, runner_ops};
 
         let (runner, _token) =
-            runner_ops::register_runner(db, repo_id, &job.name, "", None, None, None)
+            runner_ops::register_runner(db, None, repo_id, &job.name, "", None, None, None)
                 .await
                 .unwrap();
         assert!(pipeline_ops::assign_job(db, job.id, runner.id)

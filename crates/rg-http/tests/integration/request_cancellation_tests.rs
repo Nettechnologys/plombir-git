@@ -241,6 +241,7 @@ impl Fixture {
         // the row is what says the fan-out ran.
         let webhook = rg_core::webhook::service::create_webhook(
             &db,
+            None,
             repo_id,
             &rg_core::webhook::service::CreateWebhookRequest {
                 url: "https://hooks.example.invalid/plombir-git".to_string(),
@@ -458,6 +459,7 @@ impl Fixture {
         let repo_id = self.repo_id().await;
         rg_core::webhook::service::create_webhook(
             &self.db,
+            None,
             repo_id,
             &rg_core::webhook::service::CreateWebhookRequest {
                 url: "https://hooks.example.invalid/plombir-git".to_string(),
@@ -1093,6 +1095,7 @@ async fn a_finished_pipeline_is_announced_after_its_runner_has_left() {
     let repo_id = fixture.repo_id().await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &fixture.db,
+        None,
         repo_id,
         "leaving",
         "[]",

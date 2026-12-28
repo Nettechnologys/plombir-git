@@ -180,6 +180,7 @@ pub async fn create_webhook(
     };
     match rg_core::webhook::service::create_webhook(
         &state.db,
+        Some(actor_id),
         repo.id,
         &body,
         &state.encryption_key,
@@ -283,6 +284,7 @@ pub async fn update_webhook(
 
     match rg_core::webhook::service::update_webhook(
         &state.db,
+        None,
         &existing,
         &body,
         &state.encryption_key,
@@ -351,7 +353,7 @@ pub async fn delete_webhook(
         Err(e) => return e.into_response(),
     };
 
-    match rg_core::webhook::service::delete_webhook(&state.db, id).await {
+    match rg_core::webhook::service::delete_webhook(&state.db, None, id).await {
         Ok(true) => {
             // Read off the row before it went: "webhook #4 was removed" tells a
             // review neither where it delivered nor whether a signing key just
@@ -540,6 +542,7 @@ async fn create_scope(
     };
     match rg_core::webhook::service::create_scoped_webhook(
         &state.db,
+        Some(actor_id),
         kind,
         id,
         body,
@@ -565,6 +568,12 @@ async fn create_scope(
     }
 }
 
+/// Whom a write to a hook of the instance is made for: the right to it is asked for
+/// once more by the write itself.
+fn instance_administrator(scope_kind: &str, actor_id: i64) -> Option<i64> {
+    (scope_kind == "system").then_some(actor_id)
+}
+
 async fn update_scope(
     state: &AppState,
     scope: ScopeRef<'_>,
@@ -583,6 +592,7 @@ async fn update_scope(
     };
     match rg_core::webhook::service::update_webhook(
         &state.db,
+        instance_administrator(scope.kind, actor_id),
         &existing,
         body,
         &state.encryption_key,
@@ -624,7 +634,13 @@ async fn delete_scope(
         Ok(hook) => hook,
         Err(error) => return error.into_response(),
     };
-    match rg_core::webhook::service::delete_webhook(&state.db, hook_id).await {
+    match rg_core::webhook::service::delete_webhook(
+        &state.db,
+        instance_administrator(kind, actor_id),
+        hook_id,
+    )
+    .await
+    {
         Ok(true) => {
             record_scope_change(
                 state,

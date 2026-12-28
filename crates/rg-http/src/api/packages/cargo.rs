@@ -243,9 +243,9 @@ pub(crate) async fn split_cargo_publish_frame(
 pub async fn cargo_publish_new(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
-    Path((owner, name)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
     body: Body,
 ) -> axum::response::Response {
@@ -377,8 +377,7 @@ pub async fn cargo_publish_new(
         state,
         user_id,
         &headers,
-        owner,
-        name,
+        repository.id,
         "cargo".to_string(),
         query,
         vec![(filename, archive)],
@@ -429,7 +428,7 @@ pub async fn cargo_unyank(
 /// what it reads.
 pub(crate) async fn cargo_set_yanked(
     State(state): State<AppState>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
     Path((owner, name, crate_name, version)): Path<(String, String, String, String)>,
     headers: axum::http::HeaderMap,
     yanked: bool,
@@ -441,8 +440,7 @@ pub(crate) async fn cargo_set_yanked(
 
     match rg_core::package_registry::service::yank_version(
         &state.db,
-        &owner,
-        &name,
+        repo.id,
         "cargo",
         &crate_name,
         version.as_str().into(),
@@ -451,6 +449,7 @@ pub(crate) async fn cargo_set_yanked(
     .await
     {
         Ok(_) => {
+            let (owner, name) = address_for_the_journal(&state, repo.id, (&owner, &name)).await;
             rg_core::audit::record(
                 &state.db,
                 &audit_actor,

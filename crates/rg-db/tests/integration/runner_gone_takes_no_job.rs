@@ -80,7 +80,7 @@ impl Goes {
                 );
             }
             Self::Removed => {
-                runner_ops::deregister_runner(db, runner_id)
+                runner_ops::deregister_runner(db, None, runner_id)
                     .await
                     .expect("remove the runner");
             }
@@ -134,9 +134,10 @@ impl Asking {
         )
         .await
         .expect("create fixture repository");
-        let (runner, _) = runner_ops::register_runner(db, repo.id, &name, "[]", None, None, None)
-            .await
-            .expect("register fixture runner");
+        let (runner, _) =
+            runner_ops::register_runner(db, None, repo.id, &name, "[]", None, None, None)
+                .await
+                .expect("register fixture runner");
         runner_ops::mark_polling_runner_online(db, runner.id)
             .await
             .expect("the runner asks for work");

@@ -46,9 +46,9 @@ pub(crate) async fn decode_nuget_push(
 pub async fn nuget_publish(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
-    Path((owner, name)): Path<(String, String)>,
     Query(query): Query<PublishPackageQuery>,
     request: axum::extract::Request,
 ) -> axum::response::Response {
@@ -93,8 +93,7 @@ pub async fn nuget_publish(
         state,
         user_id,
         &headers,
-        owner,
-        name,
+        repository.id,
         "nuget".to_string(),
         query,
         filename,
@@ -111,22 +110,19 @@ pub async fn nuget_publish(
 /// server; a package is deleted for good in the web interface.
 pub async fn nuget_unlist(
     State(state): State<AppState>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
     Path((owner, name, pkg_name, version)): Path<(String, String, String, String)>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    let pkg_name = match resolve_nuget_id(&state, &owner, &name, &pkg_name).await {
-        Ok(resolved) => resolved,
-        Err(response) => return response,
-    };
-    let versions = match rg_core::package_registry::service::list_versions(
-        &state.db, &owner, &name, "nuget", &pkg_name,
-    )
-    .await
-    {
-        Ok(versions) => versions,
-        Err(error) => return package_error_response(error),
-    };
+    let (pkg_name, versions) =
+        match rg_core::package_registry::service::list_versions_of_repository(
+            &state.db, repo.id, "nuget", &pkg_name,
+        )
+        .await
+        {
+            Ok(found) => found,
+            Err(error) => return package_error_response(error),
+        };
     let Some(found) = versions
         .iter()
         .find(|stored| rg_core::package_registry::nuget_versions_match(&stored.version, &version))
@@ -137,7 +133,14 @@ pub async fn nuget_unlist(
         );
     };
     match withdraw_version(
-        &state, actor_id, &headers, &owner, &name, "nuget", &pkg_name, found,
+        &state,
+        actor_id,
+        &headers,
+        repo.id,
+        (&owner, &name),
+        "nuget",
+        &pkg_name,
+        found,
     )
     .await
     {

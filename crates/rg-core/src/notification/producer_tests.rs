@@ -232,8 +232,12 @@ async fn factor_password_email_and_external_link_producers_follow_successful_com
     mfa_backup_code_ops::reissue_codes(&db, user.id, &["backup-secret-three".into()])
         .await
         .unwrap();
-    crate::user::account::reset_mfa(&db, user.id).await.unwrap();
-    assert!(crate::user::account::reset_mfa(&db, user.id).await.is_err());
+    crate::user::account::reset_mfa(&db, None, user.id)
+        .await
+        .unwrap();
+    assert!(crate::user::account::reset_mfa(&db, None, user.id)
+        .await
+        .is_err());
     user_ops::disable_mfa(&db, user.id).await.unwrap(); // no second disabled event
     assert!(
         user_ops::change_password(&db, user.id, "wrong", "new-password-hash")
@@ -248,7 +252,7 @@ async fn factor_password_email_and_external_link_producers_follow_successful_com
             .is_some()
     );
     assert!(
-        user_ops::set_password_by_administrator(&db, user.id, "administrator-hash")
+        user_ops::set_password_by_administrator(&db, None, user.id, "administrator-hash")
             .await
             .unwrap()
             .is_some()
@@ -395,10 +399,18 @@ async fn deploy_and_runner_credential_events_target_only_the_actor_and_keep_scop
             .unwrap();
             assert!(deploy_key_ops::delete_by_id(&db, key.id).await.unwrap());
             assert!(!deploy_key_ops::delete_by_id(&db, key.id).await.unwrap());
-            let (runner, raw) =
-                runner_ops::register_runner(&db, repo.id, "runner-name", "[]", None, None, None)
-                    .await
-                    .unwrap();
+            let (runner, raw) = runner_ops::register_runner(
+                &db,
+                None,
+                repo.id,
+                "runner-name",
+                "[]",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             assert!(runner_ops::stop_runner(&db, runner.id)
                 .await
                 .unwrap()
@@ -409,11 +421,11 @@ async fn deploy_and_runner_credential_events_target_only_the_actor_and_keep_scop
                     .contains_key(Event::RunnerTokenRevoked.key()),
                 "going offline is not credential revocation"
             );
-            assert!(runner_ops::deregister_runner(&db, runner.id)
+            assert!(runner_ops::deregister_runner(&db, None, runner.id)
                 .await
                 .unwrap()
                 .is_some());
-            assert!(runner_ops::deregister_runner(&db, runner.id)
+            assert!(runner_ops::deregister_runner(&db, None, runner.id)
                 .await
                 .unwrap()
                 .is_none());
@@ -928,6 +940,7 @@ async fn configuration_producers_skip_no_ops_and_never_queue_destination_or_secr
     .unwrap();
     webhook_ops::update_webhook(
         &db,
+        None,
         hook.id,
         hook.url.clone(),
         hook.content_type.clone(),
@@ -939,10 +952,10 @@ async fn configuration_producers_skip_no_ops_and_never_queue_destination_or_secr
     .await
     .unwrap();
     assert_eq!(access_rows(&db, Event::WebhookChanged).await.len(), 1);
-    webhook_ops::delete_webhook_by_id(&db, hook.id)
+    webhook_ops::delete_webhook_by_id(&db, None, hook.id)
         .await
         .unwrap();
-    assert!(!webhook_ops::delete_webhook_by_id(&db, hook.id)
+    assert!(!webhook_ops::delete_webhook_by_id(&db, None, hook.id)
         .await
         .unwrap());
     assert_eq!(access_rows(&db, Event::WebhookChanged).await.len(), 2);

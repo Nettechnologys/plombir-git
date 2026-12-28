@@ -87,10 +87,11 @@ async fn runner_token_gate_refusals_are_the_api_error_envelope() {
     // ── 403: token belongs to a different runner ─────────────────────────
     // A second runner in the same repo scope, so the token itself is valid
     // but names a different id than the path — the mismatch branch.
-    let (other, other_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "other", "[]", None, None, None)
-            .await
-            .unwrap();
+    let (other, other_token) = rg_db::ops::runner_ops::register_runner(
+        &db, None, repo_id, "other", "[]", None, None, None,
+    )
+    .await
+    .unwrap();
     assert_ne!(other.id, runner_id);
     let mismatch = client
         .post(format!("{base}/api/v1/runners/{runner_id}/heartbeat"))
@@ -431,13 +432,14 @@ async fn another_runners_job_id_is_indistinguishable_from_an_unused_one() {
         .to_owned();
 
     let (mine, mine_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "mine", "[]", None, None, None)
+        rg_db::ops::runner_ops::register_runner(&db, None, repo_id, "mine", "[]", None, None, None)
             .await
             .unwrap();
-    let (stranger, stranger_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "stranger", "[]", None, None, None)
-            .await
-            .unwrap();
+    let (stranger, stranger_token) = rg_db::ops::runner_ops::register_runner(
+        &db, None, repo_id, "stranger", "[]", None, None, None,
+    )
+    .await
+    .unwrap();
     let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
         &db,
         repo_id,
@@ -566,7 +568,7 @@ async fn only_heartbeat_always_writes_last_seen_at_other_runner_requests_wait_ou
     let (token, _) = register_full(&base, "hbwindow", "hbwindow@example.com").await;
     let repo_id = crate::common::create_repo(&base, &token, "hbwindow").await;
     let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "hb", "[]", None, None, None)
+        rg_db::ops::runner_ops::register_runner(&db, None, repo_id, "hb", "[]", None, None, None)
             .await
             .unwrap();
     let client = reqwest::Client::new();

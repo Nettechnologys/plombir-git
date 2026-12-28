@@ -91,10 +91,14 @@ pub struct SsoProviderInput<'a> {
 /// This is the only statement in the crate that creates a provider row.
 /// `update_settings` never falls back to an insert, so a PATCH whose row was
 /// deleted underneath it cannot resurrect the provider under a fresh id.
+///
+/// `by` as in [`super::administration_ops::begin_on_instance`], here and in the other
+/// writes of this module.
 pub async fn create(
     db: &DatabaseConnection,
+    by: Option<i64>,
     input: SsoProviderInput<'_>,
-) -> Result<sso_provider::Model, DbErr> {
+) -> anyhow::Result<sso_provider::Model> {
     let now = chrono::Utc::now();
     let am = sso_provider::ActiveModel {
         id: NotSet,
@@ -119,14 +123,13 @@ pub async fn create(
         updated_at: Set(now),
     };
     crate::contention::retry_transaction("create a sign-in provider", || async {
-        let txn = db.begin().await?;
+        let txn = super::administration_ops::begin_on_instance(db, by).await?;
         let provider = am.clone().insert(&txn).await?;
         super::security_notification_ops::system_event(&txn, "sso_provider_created", None).await?;
         txn.commit().await?;
         Ok(provider)
     })
     .await
-    .map_err(crate::notification::db_error)
 }
 
 /// What a provider write did — and, when the slug moved, what moved with it.
@@ -234,23 +237,24 @@ async fn count_identities_on<C: ConnectionTrait>(
 /// rows off a slug that no longer exists.
 pub async fn update_settings(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     input: SsoProviderInput<'_>,
-) -> Result<SsoProviderUpdate, DbErr> {
-    crate::contention::retry_transaction("change a sign-in provider", || async {
-        Ok(update_settings_once(db, id, input.clone()).await?)
+) -> anyhow::Result<SsoProviderUpdate> {
+    crate::contention::retry_transaction("change a sign-in provider", || {
+        update_settings_once(db, by, id, input.clone())
     })
     .await
-    .map_err(crate::notification::db_error)
 }
 
 async fn update_settings_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     input: SsoProviderInput<'_>,
-) -> Result<SsoProviderUpdate, DbErr> {
+) -> anyhow::Result<SsoProviderUpdate> {
     let now = chrono::Utc::now();
-    let txn = db.begin().await?;
+    let txn = super::administration_ops::begin_on_instance(db, by).await?;
 
     // card_adbe712869d6 (sideways): SQLite has no `FOR UPDATE`, and a deferred
     // transaction that reads first is refused with `SQLITE_BUSY_SNAPSHOT` the
@@ -384,10 +388,10 @@ async fn update_settings_once(
         .await?;
     if result.rows_affected > 1 {
         txn.rollback().await?;
-        return Err(DbErr::Custom(format!(
+        anyhow::bail!(
             "sso provider update affected {} rows for id {id}",
             result.rows_affected
-        )));
+        );
     }
 
     // MySQL may report zero rows for a write that changed nothing. The identity
@@ -403,9 +407,7 @@ async fn update_settings_once(
     let mut comparable = provider.clone();
     comparable.updated_at = current.updated_at;
     if comparable != current {
-        super::security_notification_ops::system_event(&txn, "sso_provider_updated", None)
-            .await
-            .map_err(crate::notification::db_error)?;
+        super::security_notification_ops::system_event(&txn, "sso_provider_updated", None).await?;
     }
     txn.commit().await?;
     Ok(SsoProviderUpdate::Written {
@@ -420,16 +422,22 @@ async fn update_settings_once(
 /// The handler reads the provider and counts its linked identities before
 /// getting here, in statements of their own. `false` means a concurrent delete
 /// won the race — an outcome that must not come back as `{"deleted": true}`.
-pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool, DbErr> {
-    let txn = db.begin().await?;
-    let result = Entity::delete_by_id(id).exec(&txn).await?;
-    if result.rows_affected > 0 {
-        super::security_notification_ops::system_event(&txn, "sso_provider_deleted", None)
-            .await
-            .map_err(crate::notification::db_error)?;
-    }
-    txn.commit().await?;
-    Ok(result.rows_affected > 0)
+pub async fn delete_by_id(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    id: i64,
+) -> anyhow::Result<bool> {
+    crate::contention::retry_transaction("delete a sign-in provider", || async {
+        let txn = super::administration_ops::begin_on_instance(db, by).await?;
+        let result = Entity::delete_by_id(id).exec(&txn).await?;
+        if result.rows_affected > 0 {
+            super::security_notification_ops::system_event(&txn, "sso_provider_deleted", None)
+                .await?;
+        }
+        txn.commit().await?;
+        Ok(result.rows_affected > 0)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -486,19 +494,19 @@ mod tests {
         let (db, _directory) = scratch_db("sso-provider-update-race.db").await;
         let seeded = provider_count(&db).await;
 
-        let provider = create(&db, input("Directory", "dir"))
+        let provider = create(&db, None, input("Directory", "dir"))
             .await
             .expect("seed the provider a PATCH is about to target");
         assert_eq!(provider_count(&db).await, seeded + 1);
 
         assert!(
-            delete_by_id(&db, provider.id)
+            delete_by_id(&db, None, provider.id)
                 .await
                 .expect("delete the provider"),
             "the concurrent DELETE must be the call that removed the row"
         );
 
-        let outcome = update_settings(&db, provider.id, input("Renamed", "renamed"))
+        let outcome = update_settings(&db, None, provider.id, input("Renamed", "renamed"))
             .await
             .expect("an absent row is an ordinary outcome, not a database error");
 
@@ -528,12 +536,13 @@ mod tests {
         let (db, _directory) = scratch_db("sso-provider-update.db").await;
         let seeded = provider_count(&db).await;
 
-        let provider = create(&db, input("Directory", "dir"))
+        let provider = create(&db, None, input("Directory", "dir"))
             .await
             .expect("seed the provider");
 
         let outcome = update_settings(
             &db,
+            None,
             provider.id,
             SsoProviderInput {
                 enabled: false,
@@ -601,7 +610,7 @@ mod tests {
         let (db, _directory) = scratch_db("sso-provider-rename-carry.db").await;
         let user_id = seed_user(&db, "carried").await;
 
-        let provider = create(&db, input("Directory", "dir"))
+        let provider = create(&db, None, input("Directory", "dir"))
             .await
             .expect("seed the provider");
         let link = crate::ops::oauth_account_ops::link(
@@ -616,7 +625,7 @@ mod tests {
         .expect("link the identity")
         .expect("the first link must be written");
 
-        let outcome = update_settings(&db, provider.id, input("Directory", "corp"))
+        let outcome = update_settings(&db, None, provider.id, input("Directory", "corp"))
             .await
             .expect("rename the provider");
         let SsoProviderUpdate::Written {
@@ -668,7 +677,7 @@ mod tests {
         let mover = seed_user(&db, "mover").await;
         let stranded = seed_user(&db, "stranded").await;
 
-        let provider = create(&db, input("Directory", "dir"))
+        let provider = create(&db, None, input("Directory", "dir"))
             .await
             .expect("seed the provider");
         crate::ops::oauth_account_ops::link(
@@ -695,7 +704,7 @@ mod tests {
         .expect("strand an identity on the target slug")
         .expect("the link must be written");
 
-        let outcome = update_settings(&db, provider.id, input("Directory", "corp"))
+        let outcome = update_settings(&db, None, provider.id, input("Directory", "corp"))
             .await
             .expect("an occupied slug is an ordinary outcome, not a database error");
         assert!(
@@ -739,6 +748,7 @@ mod tests {
 
         let provider = create(
             &db,
+            None,
             SsoProviderInput {
                 provider_type: "ldap",
                 ..input("Directory", "dir")
@@ -757,6 +767,7 @@ mod tests {
 
         let outcome = update_settings(
             &db,
+            None,
             provider.id,
             SsoProviderInput {
                 provider_type: "oidc",
@@ -794,6 +805,7 @@ mod tests {
 
         let provider = create(
             &db,
+            None,
             SsoProviderInput {
                 provider_type: "oauth2",
                 ..input("Corporate", "corp")
@@ -815,6 +827,7 @@ mod tests {
 
         let outcome = update_settings(
             &db,
+            None,
             provider.id,
             SsoProviderInput {
                 provider_type: "oidc",

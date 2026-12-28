@@ -985,6 +985,7 @@ async fn exercise_ci_graph_transition_contract(db: &DatabaseConnection, suffix: 
     .expect("create CI graph repository");
     let (runner, _) = rg_db::ops::runner_ops::register_runner(
         db,
+        None,
         repo.id,
         &format!("cigraphrunner{suffix}"),
         "[]",
@@ -2593,6 +2594,7 @@ async fn exercise_ldap_identity_sync_contract(db: &DatabaseConnection, suffix: &
     let provider_slug = format!("ldap-sync-{suffix}");
     let provider = rg_db::ops::sso_provider_ops::create(
         db,
+        None,
         rg_db::ops::sso_provider_ops::SsoProviderInput {
             name: &provider_name,
             slug: &provider_slug,
@@ -2675,9 +2677,11 @@ async fn exercise_ldap_identity_sync_contract(db: &DatabaseConnection, suffix: &
         .is_none(),
         "LDAP sync recreated a physically deleted account"
     );
-    assert!(rg_db::ops::sso_provider_ops::delete_by_id(db, provider.id)
-        .await
-        .expect("delete the LDAP sync provider"));
+    assert!(
+        rg_db::ops::sso_provider_ops::delete_by_id(db, None, provider.id)
+            .await
+            .expect("delete the LDAP sync provider")
+    );
 }
 
 async fn exercise_mfa_account_delete_contract(db: &DatabaseConnection, suffix: &str) {
@@ -6102,7 +6106,7 @@ async fn credential_change_links_and_factor_reset_are_portable() {
     )
     .await
     .unwrap();
-    let outcome = rg_core::user::account::reset_mfa(&db, user.id)
+    let outcome = rg_core::user::account::reset_mfa(&db, None, user.id)
         .await
         .unwrap();
     assert!(outcome.totp_removed);
@@ -6502,8 +6506,7 @@ async fn npm_package_changes_are_serialized_and_whole() {
     let storage = PackageStorage::new(directory.path());
     let publish = |version: &str| {
         let info = PublishInfo {
-            owner: owner_name.clone(),
-            repo: repo_name.clone(),
+            repo_id: repo.id,
             package_type: "npm".into(),
             name: "smoke".into(),
             version: version.into(),
@@ -6551,7 +6554,7 @@ async fn npm_package_changes_are_serialized_and_whole() {
     // it has read it.
     let (_, revision) = read().await;
     let change = |message: &'static str| {
-        change_npm_package(&db, at, Some(&revision), move |package| {
+        change_npm_package(&db, repo.id, at, Some(&revision), move |package| {
             Ok(NpmPackageChanges {
                 deprecations: deprecate(package, message),
                 ..Default::default()
@@ -6570,7 +6573,7 @@ async fn npm_package_changes_are_serialized_and_whole() {
 
     // The last step fails after the others were written.
     let (_, before) = read().await;
-    let failed = change_npm_package(&db, at, Some(&before), |package| {
+    let failed = change_npm_package(&db, repo.id, at, Some(&before), |package| {
         let mut gone = package.versions[0].clone();
         gone.id = i64::MAX;
         Ok(NpmPackageChanges {
@@ -6614,12 +6617,12 @@ async fn npm_package_changes_are_serialized_and_whole() {
         after_the_holder(
             &finished,
             "yank",
-            service::yank_version(&db, at.0, at.1, "npm", at.2, "1.0.0".into(), true),
+            service::yank_version(&db, repo.id, "npm", at.2, "1.0.0".into(), true),
         ),
         after_the_holder(
             &finished,
             "tag",
-            service::set_npm_dist_tag(&db, at.0, at.1, at.2, "next", "2.0.0"),
+            service::set_npm_dist_tag(&db, repo.id, at.2, "next", "2.0.0"),
         ),
     );
     let (package, _) = read().await;
@@ -7071,6 +7074,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     // begins (card_61894acf4908).
     let (runner, _token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         other_repo.id,
         "deploys",
         "[]",
@@ -8266,6 +8270,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     assert!(sealed_secret.len() > 255);
     let webhook = rg_db::ops::webhook_ops::update_webhook(
         &db,
+        None,
         webhook.id,
         "https://example.com/updated-hook".to_string(),
         "form".to_string(),
@@ -8294,13 +8299,14 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     assert!(!webhook.active);
     assert_eq!(webhook.events, "release.created");
     assert!(
-        rg_db::ops::webhook_ops::delete_webhook_by_id(&db, webhook.id)
+        rg_db::ops::webhook_ops::delete_webhook_by_id(&db, None, webhook.id)
             .await
             .expect("delete smoke-test webhook")
     );
     assert_eq!(
         rg_db::ops::webhook_ops::update_webhook(
             &db,
+            None,
             webhook.id,
             "https://example.com/gone".to_string(),
             "json".to_string(),
@@ -9376,6 +9382,7 @@ async fn pipeline_matrix_variants_are_portable() {
     .expect("create repository");
     let (runner, _) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo.id,
         &format!("matrix-runner-{suffix}"),
         "[]",
@@ -9585,6 +9592,7 @@ async fn held_jobs_are_portable() {
     .expect("create repository");
     let (runner, _) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo.id,
         &format!("held-runner-{suffix}"),
         "[]",
@@ -10390,9 +10398,10 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
     )
     .await
     .unwrap();
-    let (runner, _) = runner_ops::register_runner(&db, repo.id, "locks", "[]", None, None, None)
-        .await
-        .unwrap();
+    let (runner, _) =
+        runner_ops::register_runner(&db, None, repo.id, "locks", "[]", None, None, None)
+            .await
+            .unwrap();
 
     // A run as `enqueue_agent_run` leaves it: queued, its job waiting for a
     // runner, and the runner asking for work.
@@ -10675,9 +10684,10 @@ async fn a_runner_is_locked_after_its_jobs(db: &rg_db::DatabaseConnection, repo_
     // Two jobs of a runner of their own, the first in the pipeline with the
     // higher id.
     let two_jobs = |name: String, first_trigger: &'static str| async move {
-        let (runner, _) = runner_ops::register_runner(db, repo_id, &name, "[]", None, None, None)
-            .await
-            .unwrap();
+        let (runner, _) =
+            runner_ops::register_runner(db, None, repo_id, &name, "[]", None, None, None)
+                .await
+                .unwrap();
         let mut stages = Vec::new();
         for trigger in ["agent_run", first_trigger] {
             let pipeline = pipeline_ops::create_pipeline(
@@ -10792,7 +10802,7 @@ async fn a_runner_is_locked_after_its_jobs(db: &rg_db::DatabaseConnection, repo_
                         "stop" => runner_ops::stop_runner(&db, runner_id)
                             .await
                             .map(|ended| ended.is_some()),
-                        "deregister" => runner_ops::deregister_runner(&db, runner_id)
+                        "deregister" => runner_ops::deregister_runner(&db, None, runner_id)
                             .await
                             .map(|ended| ended.is_some()),
                         _ => retire_as_read(&db, runner_id)
@@ -11204,6 +11214,7 @@ async fn a_gate_opens_only_where_the_pipeline_stands() {
     assert!(release("manual", pipeline_id, first.0, first.1[0]).await);
     let (runner, _) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo.id,
         &format!("gaterunner{suffix}"),
         "[]",

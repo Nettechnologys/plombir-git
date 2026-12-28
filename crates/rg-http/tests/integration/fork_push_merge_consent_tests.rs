@@ -720,7 +720,7 @@ async fn a_called_workflow_of_a_fork_waits_for_approval() {
         .unwrap();
     assert_eq!(secret.status(), 201);
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
-        &f.db, f.repo_id, "waiting", "[]", None, None, None,
+        &f.db, None, f.repo_id, "waiting", "[]", None, None, None,
     )
     .await
     .unwrap();

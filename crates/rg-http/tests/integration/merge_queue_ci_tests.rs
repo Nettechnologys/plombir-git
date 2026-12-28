@@ -2137,6 +2137,7 @@ impl GroupRun {
         let job = self.job(name).await;
         let (runner, token) = rg_db::ops::runner_ops::register_runner(
             &self.fixture.db,
+            None,
             self.fixture.repo_id,
             &format!("runner-of-{name}"),
             "[]",

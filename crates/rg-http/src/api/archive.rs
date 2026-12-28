@@ -269,12 +269,12 @@ pub async fn download_archive(
         let drained = stream.stderr.await.unwrap_or_default();
         let stderr = String::from_utf8_lossy(&drained);
 
-        let code = match status {
+        let ended = match status {
             // An empty tree is a valid, empty archive rather than a failure.
             Ok(status) if status.success() => {
                 return archive_response(&name, &sha, ext, mime, Body::empty())
             }
-            Ok(status) => status.code(),
+            Ok(status) => rg_git::cli_gateway::how_it_ended(status),
             Err(error) => {
                 return AppError::from(anyhow::Error::from(error).context("git archive failed"))
                     .into_response()
@@ -288,8 +288,7 @@ pub async fn download_archive(
         // client was told to fix a ref that was fine, and the outage reached
         // neither its retry logic nor the alerts.
         let error = anyhow::anyhow!(
-            "git archive --format={git_format} failed ({}): {}",
-            code.map_or_else(|| "signal".to_string(), |code| code.to_string()),
+            "git archive --format={git_format} failed ({ended}): {}",
             stderr.trim()
         );
         let error = if is_bad_tree_ish(&stderr) {

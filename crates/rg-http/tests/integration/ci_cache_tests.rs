@@ -157,10 +157,18 @@ async fn a_branch_cache_upload_never_reaches_the_default_branch() {
     let client = reqwest::Client::new();
     let (owner_token, _) = register_full(&base, "scope_owner", "scope_owner@example.com").await;
     let repo_id = create_private_repo(&base, &owner_token, "scoped-cache").await;
-    let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "scope-runner", "", None, None, None)
-            .await
-            .unwrap();
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        None,
+        repo_id,
+        "scope-runner",
+        "",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let cache_key = "release-target";
     let url = |job_id: i64| format!("{base}/api/v1/runners/{}/jobs/{job_id}/cache", runner.id);
 
@@ -238,15 +246,23 @@ async fn ci_cache_round_trip_records_and_verifies_content_digest() {
     let (owner_token, _owner_id) =
         register_full(&base, "cache_owner", "cache_owner@example.com").await;
     let repo_id = create_private_repo(&base, &owner_token, "private-cache").await;
-    let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "cache-runner", "", None, None, None)
-            .await
-            .unwrap();
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        None,
+        repo_id,
+        "cache-runner",
+        "",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let cache_key = "deps-v1";
     let job_id = create_cached_job(&db, repo_id, runner.id, cache_key).await;
 
-    // Cross Axum's hidden 2 MiB buffered-extractor default. The route declares
-    // 1 GiB, so this must reach the handler and survive the full round trip.
+    // Cross Axum's hidden 2 MiB buffered-extractor default. The route takes
+    // more, so this must reach the handler and survive the full round trip.
     let archive = vec![b'c'; 2 * 1024 * 1024 + 1];
     let expected_sha = hex::encode(Sha256::digest(&archive));
     assert_eq!(expected_sha.len(), 64);
@@ -404,10 +420,18 @@ async fn cache_upload_fixture(
     let (owner_token, _owner_id) =
         register_full(base, login, &format!("{login}@example.com")).await;
     let repo_id = create_private_repo(base, &owner_token, repo_name).await;
-    let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(db, repo_id, "cache-runner", "", None, None, None)
-            .await
-            .unwrap();
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        db,
+        None,
+        repo_id,
+        "cache-runner",
+        "",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let job_id = create_cached_job(db, repo_id, runner.id, cache_key).await;
     (repo_id, runner.id, job_id, runner_token)
 }
@@ -935,6 +959,7 @@ async fn an_archive_the_embedded_runner_published_is_served_over_http() {
     let repo_id = create_private_repo(&app.base, &owner_token, "two-writers").await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &app.db,
+        None,
         repo_id,
         "cache-runner-two-writers",
         "",
@@ -1118,6 +1143,7 @@ async fn published_cache(
     let repo_id = create_private_repo(&app.base, &owner_token, repo_name).await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &app.db,
+        None,
         repo_id,
         &format!("cache-runner-{cache_key}"),
         "",
@@ -1419,6 +1445,7 @@ async fn one_uncleanable_cache_entry_does_not_abandon_the_rest_of_the_sweep() {
     // route, so the sweep has something behind the failing entry to reach.
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &app.db,
+        None,
         repo_id,
         "cache-runner-follower",
         "",

@@ -256,6 +256,7 @@ async fn reset_and_initial_password_alert_only_when_their_login_is_complete() {
             let response = if initial {
                 rg_db::ops::user_ops::set_password_by_administrator(
                     &db,
+                    None,
                     id,
                     &rg_core::auth::password::hash_password(PW).await.unwrap(),
                 )

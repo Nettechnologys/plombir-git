@@ -687,8 +687,7 @@ async fn a_rename_leaves_no_file_of_a_publish_that_was_given_up() {
         BYTES.len() as u64,
     );
     let info = rg_core::package_registry::PublishInfo {
-        owner: OWNER.to_string(),
-        repo: REPO.to_string(),
+        repo_id: instance.repo_id,
         package_type: "generic".to_string(),
         name: "sample".to_string(),
         version: "1.0.0".to_string(),

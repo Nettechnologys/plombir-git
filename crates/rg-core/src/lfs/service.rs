@@ -1395,25 +1395,16 @@ pub async fn store_object_from_file(
             return Err(error);
         }
     };
-    let spool = spool_in_place(repo_root, &place, uncompressed_path).await;
-    let stored = store_object_in_place(db, repo_id, storage, &place, oid, &spool, original_size);
+    let stored = store_object_in_place(
+        db,
+        repo_id,
+        storage,
+        &place,
+        oid,
+        uncompressed_path,
+        original_size,
+    );
     place.lock.scope(stored).await
-}
-
-/// Where the spool that was opened as `path` is now. It lies in the LFS directory
-/// of its repository, and moves with it.
-pub(crate) async fn spool_in_place(
-    repo_root: &std::path::Path,
-    place: &StorageInPlace,
-    path: &std::path::Path,
-) -> PathBuf {
-    let moved = path
-        .file_name()
-        .map(|name| lfs_root(repo_root, &place.owner, &place.name).join(name));
-    match moved {
-        Some(moved) if tokio::fs::try_exists(&moved).await.unwrap_or(false) => moved,
-        _ => path.to_path_buf(),
-    }
 }
 
 /// [`store_object_from_file`] for a caller that holds `place` already.
@@ -1426,7 +1417,7 @@ pub(crate) async fn store_object_in_place(
     uncompressed_path: &std::path::Path,
     original_size: i64,
 ) -> Result<()> {
-    // Two files are staged in the repository's LFS root for the duration of
+    // Two files are staged side by side for the duration of
     // this call — the upload itself (full object size) and the compressed copy
     // — and no DB row points at either, so nothing ever comes back for them.
     // Hence one cleanup tail over the whole body instead of a discard on the

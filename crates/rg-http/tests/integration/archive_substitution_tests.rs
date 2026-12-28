@@ -263,7 +263,7 @@ async fn an_external_runner_gets_the_files_as_they_are_committed() {
 
     use rg_db::ops::{pipeline_ops, runner_ops};
     let (runner, runner_token) =
-        runner_ops::register_runner(&db, repo_id, "outside", "[]", None, None, None)
+        runner_ops::register_runner(&db, None, repo_id, "outside", "[]", None, None, None)
             .await
             .unwrap();
     let pipeline =

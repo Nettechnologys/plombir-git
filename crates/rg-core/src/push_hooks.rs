@@ -1382,18 +1382,10 @@ async fn adopt_unborn_head(
                 })
                 .collect();
 
-            let branch = created
-                .iter()
-                .find(|branch| **branch == default_branch)
-                .or_else(|| created.iter().find(|branch| **branch == "main"))
-                .or_else(|| created.iter().find(|branch| **branch == "master"))
-                .or_else(|| created.first())
-                .copied();
-            let Some(branch) = branch else {
-                return Ok(None);
-            };
-
-            Ok(Some(branch.to_string()))
+            Ok(crate::repo::default_branch::choose(
+                &created,
+                &default_branch,
+            ))
         },
     )
     .await

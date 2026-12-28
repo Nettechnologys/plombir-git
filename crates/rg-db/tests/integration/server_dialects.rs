@@ -254,7 +254,7 @@ async fn a_claim_keeps_the_log_an_older_server_left_open_on_every_backend() {
     let fixture = fixture().await;
     let db = &fixture.db;
     let (runner, _) =
-        runner_ops::register_runner(db, fixture.repo_id, "takes", "[]", None, None, None)
+        runner_ops::register_runner(db, None, fixture.repo_id, "takes", "[]", None, None, None)
             .await
             .expect("register a runner");
     let pipeline = pipeline_ops::create_pipeline(
@@ -1244,7 +1244,7 @@ async fn write_everything_named(fixture: &Fixture, name: &str, wrong: &mut Vec<S
         provider_type: "oidc",
         ..Default::default()
     };
-    if let Err(error) = sso_provider_ops::create(db, provider).await {
+    if let Err(error) = sso_provider_ops::create(db, None, provider).await {
         refused("sign-in provider", error.to_string());
     }
     let linked =
@@ -1454,9 +1454,10 @@ async fn a_name_a_workflow_or_an_organization_chose_is_answered_only_for_itself_
     )
     .await
     .expect("create an organization");
-    let (runner, _) = runner_ops::register_runner(db, repo_id, "dialects", "[]", None, None, None)
-        .await
-        .expect("register a runner");
+    let (runner, _) =
+        runner_ops::register_runner(db, None, repo_id, "dialects", "[]", None, None, None)
+            .await
+            .expect("register a runner");
     let mut mixed: Vec<String> = Vec::new();
     for (name, double) in [
         ("build", "Build"),
@@ -1705,7 +1706,7 @@ async fn a_sign_in_provider_is_the_one_of_the_very_slug_on_every_backend() {
                 ..Default::default()
             }
         }
-        let provider = sso_provider_ops::create(db, named(&slug))
+        let provider = sso_provider_ops::create(db, None, named(&slug))
             .await
             .expect("create a provider");
         oauth_account_ops::link(
@@ -1727,7 +1728,7 @@ async fn a_sign_in_provider_is_the_one_of_the_very_slug_on_every_backend() {
         let held = oauth_account_ops::count_by_provider(db, &double).await;
         same("count of links", held.expect("count the links") != 0);
 
-        let renamed = sso_provider_ops::update_settings(db, provider.id, named(&double))
+        let renamed = sso_provider_ops::update_settings(db, None, provider.id, named(&double))
             .await
             .expect("rename a provider");
         let carried = matches!(
@@ -2521,7 +2522,7 @@ async fn a_hold_keeps_what_was_left_of_it_on_every_backend() {
     .await
     .expect("create a job");
     let (runner, _) =
-        runner_ops::register_runner(db, fixture.repo_id, "holds", "[]", None, None, None)
+        runner_ops::register_runner(db, None, fixture.repo_id, "holds", "[]", None, None, None)
             .await
             .expect("register a runner");
     pipeline_job::Entity::update_many()

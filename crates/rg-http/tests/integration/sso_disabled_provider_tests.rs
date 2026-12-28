@@ -65,6 +65,7 @@ impl Harness {
         .await;
         let provider = rg_db::ops::sso_provider_ops::create(
             &db,
+            None,
             SsoProviderInput {
                 name: "Mock IdP",
                 slug: "idp",
@@ -117,6 +118,7 @@ impl Harness {
             .expect("provider must exist");
         let written = rg_db::ops::sso_provider_ops::update_settings(
             &self.db,
+            None,
             self.provider_id,
             SsoProviderInput {
                 name: &current.name,

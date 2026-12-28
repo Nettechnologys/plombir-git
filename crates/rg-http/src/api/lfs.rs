@@ -578,13 +578,12 @@ pub async fn upload_object(
     }
 
     let repo_id = repo_model.id;
-    let lfs_root = rg_core::lfs::service::lfs_root(&state.repo_root, &owner, &repo);
 
     // Stream body to temp file. The directory creation used to be discarded
-    // with `let _ =`, so an unwritable LFS root surfaced later as a failure to
+    // with `let _ =`, so an unwritable directory surfaced later as a failure to
     // *open* the temp file — pointing the operator at the file instead of at
     // the directory that actually has to be fixed.
-    let temp_path = rg_core::lfs::receive::spool_path(&lfs_root, &oid);
+    let temp_path = rg_core::lfs::receive::spool_path(&state.repo_root, &oid);
     if let Some(parent) = temp_path.parent() {
         if let Err(error) = tokio::fs::create_dir_all(parent).await {
             return lfs_path_error("LFS object directory", parent, &error).into_response();
@@ -908,7 +907,7 @@ mod staging_path_tests {
     use axum::body::Bytes;
 
     /// Every `git lfs push` stages its object at
-    /// `<owner>.lfs/<repo>/.tmp_<oid>`. A bare `?` on the io error left the
+    /// `.tmp/lfs-objects/.tmp_<oid>.<id>`. A bare `?` on the io error left the
     /// client and the log with an errno against a path only the server computes.
     #[tokio::test]
     async fn staging_failure_names_the_file_and_the_remedy() {

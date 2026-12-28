@@ -1142,9 +1142,11 @@ fn users_containing(backend: sea_orm::DatabaseBackend, query: &str) -> Option<se
     Some(sea_orm::Condition::all().add(condition))
 }
 
-/// Update any user's profile fields (admin only).
+/// Update any user's profile fields for `by`, an administrator of the instance
+/// ([`user_ops::update_by_administrator`]).
 pub async fn update_user_admin(
     db: &DatabaseConnection,
+    by: i64,
     target_user_id: i64,
     display_name: Option<Option<String>>,
     bio: Option<Option<String>>,
@@ -1153,10 +1155,17 @@ pub async fn update_user_admin(
 ) -> Result<UserInfo> {
     // Absence crosses the rg-db boundary as a value; this layer can give it the
     // typed domain meaning that the HTTP error classifier maps to a safe 404.
-    let Some(updated) =
-        user_ops::update_by_id(db, target_user_id, display_name, bio, is_admin, is_active)
-            .await
-            .map_err(last_administrator_is_a_conflict)?
+    let Some(updated) = user_ops::update_by_administrator(
+        db,
+        by,
+        target_user_id,
+        display_name,
+        bio,
+        is_admin,
+        is_active,
+    )
+    .await
+    .map_err(last_administrator_is_a_conflict)?
     else {
         return Err(crate::error::not_found("user"));
     };
@@ -1225,8 +1234,13 @@ fn last_administrator_is_a_conflict(error: anyhow::Error) -> anyhow::Error {
 /// `audit` is the line about it in the audit log, which goes in with the
 /// transaction that removes the row, whichever process comes to that
 /// ([`crate::deletion_request`]).
+///
+/// `by` is the administrator of the instance who deletes it, asked for once more
+/// by the write that closes the account; `None` when it is the holder's own, or
+/// the bot of whoever deletes it.
 pub async fn delete_user(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_root: &std::path::Path,
     blob_storage: &std::sync::Arc<dyn crate::blob_storage::BlobStorage>,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
@@ -1251,7 +1265,7 @@ pub async fn delete_user(
         }
         deletion_request::keep(repo_root, subject, audit).await?;
         let storage = blob_storage.as_ref();
-        claim_and_delete_user(db, repo_root, storage, oci_storage, user_id, audit).await
+        claim_and_delete_user(db, by, repo_root, storage, oci_storage, user_id, audit).await
     })
     .await?;
     // Here and not where the row goes: a recovery pass that finishes a deletion
@@ -1262,6 +1276,7 @@ pub async fn delete_user(
 
 async fn claim_and_delete_user(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_root: &std::path::Path,
     blob_storage: &dyn crate::blob_storage::BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
@@ -1279,10 +1294,11 @@ async fn claim_and_delete_user(
     // `DELETE FROM users` would then *destroy* that row through
     // `repositories.owner_id ON DELETE CASCADE`, leaving Git, blob, CI and
     // registry bytes with nothing naming them at all (card_da1abc6074ac).
-    if !user_ops::begin_user_retirement(db, user_id)
-        .await
-        .map_err(last_administrator_is_a_conflict)?
-    {
+    let claimed = match by {
+        Some(by) => user_ops::begin_user_retirement_by_administrator(db, by, user_id).await,
+        None => user_ops::begin_user_retirement(db, user_id).await,
+    };
+    if !claimed.map_err(last_administrator_is_a_conflict)? {
         return Err(crate::error::not_found("user"));
     }
     finish_claimed_user_deletion(
@@ -3018,6 +3034,7 @@ mod account_retirement_race_tests {
 
         let refused = delete_user(
             &db,
+            None,
             &repo_root,
             &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage_for(&repo_root),
@@ -3058,6 +3075,7 @@ mod account_retirement_race_tests {
         std::fs::write(&broken_root, b"not a directory").unwrap();
         let failed = delete_user(
             &db,
+            None,
             &repo_root,
             &crate::blob_storage::shared_for_a_test(&repo_root),
             &OciStorage::from_backend(
@@ -3134,6 +3152,7 @@ mod account_retirement_race_tests {
 
         let refused = delete_user(
             &db,
+            None,
             &repo_root,
             &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage_for(&repo_root),
@@ -3188,6 +3207,7 @@ mod account_retirement_race_tests {
             let delete = async move {
                 delete_user(
                     &delete_db,
+                    None,
                     &delete_root,
                     &crate::blob_storage::shared_for_a_test(&delete_root),
                     &oci_storage_for(&delete_root),
@@ -3410,6 +3430,7 @@ mod account_retirement_race_tests {
         let delete = || async {
             delete_user(
                 &db,
+                None,
                 &repo_root,
                 &crate::blob_storage::shared_for_a_test(&repo_root),
                 &oci_storage_for(&repo_root),

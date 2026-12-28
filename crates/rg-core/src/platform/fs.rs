@@ -134,7 +134,8 @@ pub const BLOB_STORAGE_HINT: &str =
 /// from a database row. Both halves share this hint so an operator gets the same
 /// story whichever one failed first.
 pub const LFS_STORAGE_HINT: &str =
-    "LFS objects live in `<owner>.lfs/<repo>/` under the `[server].repo_root` directory; that \
+    "LFS objects arrive in `.tmp/lfs-objects/` and are kept in `lfs/<owner>/<repo>/`, or in \
+     `<owner>.lfs/<repo>/` by older versions, under the `[server].repo_root` directory; that \
      directory must be writable by the user running plombir-git";
 
 /// [`describe_path_error`] as a ready-to-propagate [`anyhow::Error`].

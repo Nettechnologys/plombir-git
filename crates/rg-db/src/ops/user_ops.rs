@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::*;
 
+use super::administration_ops::{
+    begin_on_instance, refused, require_instance_administrator, NotAdministrator,
+};
 use crate::entities::user::{self, ActiveModel, Entity as UserEntity, Model as User};
 use crate::exact;
 
@@ -20,6 +23,15 @@ impl std::fmt::Display for LastAdministrator {
 }
 
 impl std::error::Error for LastAdministrator {}
+
+/// An administrator, active, not being retired, not a bot.
+pub(super) fn open_administrator() -> Condition {
+    Condition::all()
+        .add(user::Column::IsAdmin.eq(true))
+        .add(user::Column::IsActive.eq(true))
+        .add(user::Column::DeletedAt.is_null())
+        .add(user::Column::BotOwnerId.is_null())
+}
 
 /// The account still has organizations or repositories to its name, by name,
 /// and [`delete_by_id`] changed nothing (card_67f40facacf8). Typed for the same
@@ -106,10 +118,7 @@ async fn lock_administrators_and_touch(
         UserEntity::find()
             .select_only()
             .column(user::Column::Id)
-            .filter(user::Column::IsAdmin.eq(true))
-            .filter(user::Column::IsActive.eq(true))
-            .filter(user::Column::DeletedAt.is_null())
-            .filter(user::Column::BotOwnerId.is_null())
+            .filter(open_administrator())
             .order_by_asc(user::Column::Id)
             .lock_exclusive()
             .into_tuple::<i64>()
@@ -240,13 +249,31 @@ pub async fn find_active_by_username(
 /// Refused with [`LastAdministrator`] when the account is the instance's last
 /// open administrator, decided under the lock every demotion takes too.
 pub async fn begin_user_retirement(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    crate::contention::retry_transaction("begin user retirement", || claim_user_retirement(db, id))
-        .await
+    crate::contention::retry_transaction("begin user retirement", || {
+        claim_user_retirement(db, None, id)
+    })
+    .await
 }
 
-async fn claim_user_retirement(db: &DatabaseConnection, id: i64) -> Result<bool> {
+/// [`begin_user_retirement`] for `by`, an administrator of the instance:
+/// [`NotAdministrator::Instance`] if they are none by the time of the claim.
+pub async fn begin_user_retirement_by_administrator(
+    db: &DatabaseConnection,
+    by: i64,
+    id: i64,
+) -> Result<bool> {
+    crate::contention::retry_transaction("begin user retirement", || {
+        claim_user_retirement(db, Some(by), id)
+    })
+    .await
+}
+
+async fn claim_user_retirement(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
     let txn = db.begin().await?;
     let administrators = lock_administrators_and_touch(&txn, id).await?;
+    if by.is_some_and(|by| !administrators.contains(&by)) {
+        return refused(txn, NotAdministrator::Instance.into()).await;
+    }
     if is_last_administrator(&administrators, id) {
         txn.rollback().await?;
         return Err(LastAdministrator.into());
@@ -595,16 +622,26 @@ pub async fn list_users(
 ///
 /// MySQL answers one of two creates of one name with a deadlock. Begun again,
 /// it hears that the name is taken (card_fbe18cb6878a).
-pub async fn create(db: &DatabaseConnection, mut model: ActiveModel) -> Result<User> {
+pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<User> {
+    create_for(db, None, model).await
+}
+
+/// [`create`] for `by`, an administrator of the instance, as in
+/// [`begin_on_instance`].
+pub async fn create_for(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    mut model: ActiveModel,
+) -> Result<User> {
     if let ActiveValue::Set(email) = &model.email {
         model.email = Set(stored_email(email));
     }
-    crate::contention::retry_transaction("create an account", || create_once(db, model.clone()))
+    crate::contention::retry_transaction("create an account", || create_once(db, by, model.clone()))
         .await
 }
 
-async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<User> {
-    let txn = db.begin().await?;
+async fn create_once(db: &DatabaseConnection, by: Option<i64>, model: ActiveModel) -> Result<User> {
+    let txn = begin_on_instance(db, by).await?;
     let user = model.insert(&txn).await.context("db: create user")?;
     // A new administrator is an instance trust change like a promotion: the
     // other administrators hear of it, whether it came from the admin API, the
@@ -654,6 +691,33 @@ pub async fn update_by_id(
     is_admin: Option<bool>,
     is_active: Option<bool>,
 ) -> Result<Option<User>> {
+    update_for(db, None, id, display_name, bio, is_admin, is_active).await
+}
+
+/// [`update_by_id`] for `by`, an administrator of the instance:
+/// [`NotAdministrator::Instance`] if they are none by the time of the write. Of two
+/// administrators who demote each other, the second is refused here.
+pub async fn update_by_administrator(
+    db: &DatabaseConnection,
+    by: i64,
+    id: i64,
+    display_name: Option<Option<String>>,
+    bio: Option<Option<String>>,
+    is_admin: Option<bool>,
+    is_active: Option<bool>,
+) -> Result<Option<User>> {
+    update_for(db, Some(by), id, display_name, bio, is_admin, is_active).await
+}
+
+async fn update_for(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    id: i64,
+    display_name: Option<Option<String>>,
+    bio: Option<Option<String>>,
+    is_admin: Option<bool>,
+    is_active: Option<bool>,
+) -> Result<Option<User>> {
     let display_name = &display_name;
     let bio = &bio;
     let is_admin = &is_admin;
@@ -664,8 +728,15 @@ pub async fn update_by_id(
     crate::contention::retry_transaction("admin user update", || async move {
         let transaction = db.begin().await.context("db: begin admin user update")?;
         let administrators = if removes_authority {
-            Some(lock_administrators_and_touch(&transaction, id).await?)
+            let administrators = lock_administrators_and_touch(&transaction, id).await?;
+            if by.is_some_and(|by| !administrators.contains(&by)) {
+                return refused(transaction, NotAdministrator::Instance.into()).await;
+            }
+            Some(administrators)
         } else {
+            if let Err(refusal) = require_instance_administrator(&transaction, by).await {
+                return refused(transaction, refusal).await;
+            }
             UserEntity::update_many()
                 .col_expr(
                     user::Column::SessionVersion,
@@ -1413,16 +1484,15 @@ pub enum OperatorFactorReset {
 
 /// Revoke sessions, enrolled/pending TOTP, backup codes, passkeys and pending
 /// address changes in one commit. User-row locking precedes every child table.
+/// `by` as in [`begin_on_instance`].
 pub async fn reset_factors_by_administrator(
     db: &DatabaseConnection,
+    by: Option<i64>,
     user_id: i64,
 ) -> Result<OperatorFactorReset> {
     use crate::entities::passkey_credential;
     crate::contention::retry_transaction("operator factor reset", || async {
-        let txn = db
-            .begin()
-            .await
-            .context("db: begin operator factor reset")?;
+        let txn = begin_on_instance(db, by).await?;
         UserEntity::update_many()
             .col_expr(
                 user::Column::SessionVersion,
@@ -2238,6 +2308,7 @@ pub async fn change_password(
 ) -> Result<Option<User>> {
     write_password(
         db,
+        None,
         user_id,
         Some(expected_hash),
         new_hash,
@@ -2252,14 +2323,17 @@ pub async fn change_password(
 ///
 /// Local accounts only: a directory or identity-provider account has no
 /// password here to set. Revokes the account's sessions and reset links in the
-/// same commit. `None` when there is no such local, open account.
+/// same commit. `None` when there is no such local, open account. `by` as in
+/// [`begin_on_instance`].
 pub async fn set_password_by_administrator(
     db: &DatabaseConnection,
+    by: Option<i64>,
     user_id: i64,
     new_hash: &str,
 ) -> Result<Option<User>> {
     write_password(
         db,
+        by,
         user_id,
         None,
         new_hash,
@@ -2271,6 +2345,7 @@ pub async fn set_password_by_administrator(
 
 async fn write_password(
     db: &DatabaseConnection,
+    by: Option<i64>,
     user_id: i64,
     expected_hash: Option<&str>,
     new_hash: &str,
@@ -2278,8 +2353,7 @@ async fn write_password(
     what: &'static str,
 ) -> Result<Option<User>> {
     crate::contention::retry_transaction(what, || async move {
-        let transaction = db
-            .begin()
+        let transaction = begin_on_instance(db, by)
             .await
             .with_context(|| format!("db: begin {what}"))?;
         let result: Result<Option<User>> = async {
@@ -2547,9 +2621,23 @@ pub async fn count_active_admins(db: &DatabaseConnection) -> Result<u64> {
         .context("db: count instance administrators")
 }
 
-/// Explicit administrator unlock, distinct from successful authentication.
-pub async fn admin_unlock(db: &DatabaseConnection, user_id: i64) -> Result<Option<User>> {
-    let transaction = db.begin().await?;
+/// Explicit administrator unlock, distinct from successful authentication. `by`
+/// as in [`begin_on_instance`].
+pub async fn admin_unlock(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    user_id: i64,
+) -> Result<Option<User>> {
+    crate::contention::retry_transaction("unlock an account", || admin_unlock_once(db, by, user_id))
+        .await
+}
+
+async fn admin_unlock_once(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    user_id: i64,
+) -> Result<Option<User>> {
+    let transaction = begin_on_instance(db, by).await?;
     UserEntity::update_many()
         .col_expr(
             user::Column::SessionVersion,

@@ -28,7 +28,10 @@ impl NpmPackage {
         repo: &str,
         name: &str,
     ) -> Result<Self> {
-        Self::read(db, package_id(db, owner, repo, name).await?).await
+        let packages =
+            service::packages_named(db, owner, repo, service::package_types::NPM, name).await?;
+        // npm has no two spellings of one name.
+        Self::read(db, packages[0].id).await
     }
 
     async fn read(db: &impl ConnectionTrait, package_id: i64) -> Result<Self> {
@@ -85,8 +88,8 @@ impl NpmPackage {
         build_npm_metadata_with_dist_tags(name, &versions, &self.dist_tags, base_url, owner, repo)
     }
 
-    /// Names this state of the package. The address a client used is not part
-    /// of it.
+    /// Names this state of the package as it is read under `owner`/`repo`, by the
+    /// links in it.
     pub fn revision(&self, owner: &str, repo: &str, name: &str) -> Result<String> {
         let document = self.document("", owner, repo, name)?;
         Ok(hex::encode(Sha256::digest(document.to_string())))
@@ -95,13 +98,6 @@ impl NpmPackage {
     pub fn version(&self, number: &str) -> Option<&VersionDetail> {
         self.versions.iter().find(|v| v.version == number)
     }
-}
-
-async fn package_id(db: &DatabaseConnection, owner: &str, repo: &str, name: &str) -> Result<i64> {
-    let packages =
-        service::packages_named(db, owner, repo, service::package_types::NPM, name).await?;
-    // npm has no two spellings of one name.
-    Ok(packages[0].id)
 }
 
 /// A new deprecation message of a version, or an empty one to take it back.
@@ -122,19 +118,25 @@ pub struct NpmPackageChanges {
     pub withdrawn: Vec<VersionDetail>,
 }
 
-/// Change a package a client has read, if it is still in the state named by
-/// `revision`, and answer with what was changed.
+/// Change a package of repository `repo_id` that a client has read, if it is still
+/// in the state named by `revision`, and answer with what was changed.
+///
+/// `owner` and `repo` are the address the client read it under. The repository may
+/// have another by now, and the address another repository.
 ///
 /// `plan` is given the package as it is and says what to change. It is asked
 /// again if the database has the transaction repeated, so it must not do
 /// anything else.
 pub async fn change_npm_package(
     db: &DatabaseConnection,
+    repo_id: i64,
     (owner, repo, name): (&str, &str, &str),
     revision: Option<&str>,
     plan: impl Fn(&NpmPackage) -> Result<NpmPackageChanges> + Send + Sync,
 ) -> Result<NpmPackageChanges> {
-    let package_id = package_id(db, owner, repo, name).await?;
+    let packages =
+        service::packages_of_repository(db, repo_id, service::package_types::NPM, name).await?;
+    let package_id = packages[0].id;
     let plan = &plan;
     rg_db::contention::retry_transaction("change npm package", || async move {
         let transaction = db.begin().await?;

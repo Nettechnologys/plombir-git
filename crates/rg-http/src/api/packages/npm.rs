@@ -1229,6 +1229,7 @@ async fn commit_npm_changes(
     state: &AppState,
     actor_id: i64,
     headers: &axum::http::HeaderMap,
+    repo_id: i64,
     (owner, name, pkg_name): (&str, &str, &str),
     revision: Option<&str>,
     plan: impl Fn(&NpmPackage) -> anyhow::Result<NpmPackageChanges> + Send + Sync,
@@ -1238,12 +1239,14 @@ async fn commit_npm_changes(
         .map_err(package_error_response)?;
     let changes = rg_core::package_registry::change_npm_package(
         &state.db,
+        repo_id,
         (owner, name, pkg_name),
         revision,
         plan,
     )
     .await
     .map_err(package_error_response)?;
+    let (owner, name) = &address_for_the_journal(state, repo_id, (owner, name)).await;
     for deprecation in &changes.deprecations {
         let action = if deprecation.message.is_empty() {
             "package.undeprecate"
@@ -1300,6 +1303,7 @@ pub(crate) async fn change_npm_package(
     state: &AppState,
     actor_id: i64,
     headers: &axum::http::HeaderMap,
+    repo_id: i64,
     (owner, name, pkg_name): (&str, &str, &str),
     document: &NpmPublishPackument,
     with_removals: bool,
@@ -1317,6 +1321,7 @@ pub(crate) async fn change_npm_package(
         state,
         actor_id,
         headers,
+        repo_id,
         (owner, name, pkg_name),
         document.revision.as_deref(),
         |package| plan_npm_changes(package, document, with_removals),
@@ -1390,7 +1395,7 @@ pub(crate) fn npm_changed() -> axum::response::Response {
 /// its number stays taken, and the owner can bring it back.
 pub async fn npm_unpublish_version(
     State(state): State<AppState>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
     Path((owner, name, pkg_name, revision)): Path<(String, String, String, String)>,
     headers: axum::http::HeaderMap,
     body: Body,
@@ -1408,7 +1413,11 @@ pub async fn npm_unpublish_version(
     }
     document.revision = Some(revision);
     let package = (owner.as_str(), name.as_str(), pkg_name.as_str());
-    match change_npm_package(&state, actor_id, &headers, package, &document, true).await {
+    match change_npm_package(
+        &state, actor_id, &headers, repo.id, package, &document, true,
+    )
+    .await
+    {
         Ok(()) => npm_changed(),
         Err(response) => response,
     }
@@ -1418,7 +1427,7 @@ pub async fn npm_unpublish_version(
 /// and of its only version.
 pub async fn npm_unpublish_package(
     State(state): State<AppState>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
     Path((owner, name, pkg_name, revision)): Path<(String, String, String, String)>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
@@ -1427,6 +1436,7 @@ pub async fn npm_unpublish_package(
         &state,
         actor_id,
         &headers,
+        repo.id,
         package,
         Some(&revision),
         |package| {
@@ -1448,7 +1458,7 @@ pub async fn npm_unpublish_package(
 /// version was withdrawn by the one before; sent alone, this withdraws it.
 pub async fn npm_unpublish_tarball(
     State(state): State<AppState>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
     Path((owner, name, pkg_name, version, _file, revision)): Path<(
         String,
         String,
@@ -1464,6 +1474,7 @@ pub async fn npm_unpublish_tarball(
         &state,
         actor_id,
         &headers,
+        repo.id,
         package,
         Some(&revision),
         |package| {

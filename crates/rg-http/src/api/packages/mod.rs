@@ -622,9 +622,10 @@ fn resolve_publish_info(
 pub async fn publish(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
-    Path((owner, name, pkg_type)): Path<(String, String, String)>,
+    Path((_, _, pkg_type)): Path<(String, String, String)>,
     Query(query): Query<PublishPackageQuery>,
     headers: axum::http::HeaderMap,
     body: Body,
@@ -635,7 +636,14 @@ pub async fn publish(
         Err(response) => return response,
     };
     publish_package(
-        state, user_id, &headers, owner, name, pkg_type, query, filename, body,
+        state,
+        user_id,
+        &headers,
+        repository.id,
+        pkg_type,
+        query,
+        filename,
+        body,
     )
     .await
 }
@@ -697,7 +705,8 @@ fn package_multipart_error(
 pub async fn pypi_legacy_upload(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
     Path((owner, name)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
@@ -801,8 +810,7 @@ pub async fn pypi_legacy_upload(
         state,
         user_id,
         &headers,
-        owner,
-        name,
+        repository.id,
         "pypi".to_string(),
         query,
         filename,
@@ -823,8 +831,7 @@ async fn publish_package(
     state: AppState,
     user_id: i64,
     headers: &axum::http::HeaderMap,
-    owner: String,
-    name: String,
+    repo_id: i64,
     pkg_type: String,
     query: PublishPackageQuery,
     filename: String,
@@ -834,8 +841,7 @@ async fn publish_package(
         state,
         user_id,
         headers,
-        owner,
-        name,
+        repo_id,
         pkg_type,
         query,
         filename,
@@ -859,8 +865,7 @@ async fn publish_package_with_extra_files(
     state: AppState,
     user_id: i64,
     headers: &axum::http::HeaderMap,
-    owner: String,
-    name: String,
+    repo_id: i64,
     pkg_type: String,
     query: PublishPackageQuery,
     filename: String,
@@ -954,8 +959,7 @@ async fn publish_package_with_extra_files(
         state,
         user_id,
         headers,
-        owner,
-        name,
+        repo_id,
         pkg_type,
         query,
         files,
@@ -970,8 +974,7 @@ async fn persist_package(
     state: AppState,
     user_id: i64,
     headers: &axum::http::HeaderMap,
-    owner: String,
-    name: String,
+    repo_id: i64,
     pkg_type: String,
     query: PublishPackageQuery,
     files: Vec<(String, PackageArtifact)>,
@@ -993,15 +996,13 @@ async fn persist_package(
         rg_core::package_registry::PackageStorage::from_backend(state.blob_storage.clone());
 
     // Kept for the journal: `info` moves into the publish below.
-    let coordinates = PublishedCoordinates {
-        repo: format!("{owner}/{name}"),
-        pkg_type: pkg_type.clone(),
-        pkg_name: resolved.name.clone(),
-        version: resolved.version.clone(),
-    };
+    let (published_type, pkg_name, version) = (
+        pkg_type.clone(),
+        resolved.name.clone(),
+        resolved.version.clone(),
+    );
     let info = rg_core::package_registry::PublishInfo {
-        owner,
-        repo: name,
+        repo_id,
         package_type: pkg_type,
         name: resolved.name,
         version: resolved.version,
@@ -1026,6 +1027,12 @@ async fn persist_package(
     {
         Ok(result) => {
             if !result.added_files.is_empty() {
+                let coordinates = PublishedCoordinates {
+                    repo: result.repository,
+                    pkg_type: published_type,
+                    pkg_name,
+                    version,
+                };
                 record_added_package_files(
                     &state,
                     user_id,
@@ -1144,9 +1151,9 @@ async fn record_added_package_files(
 pub async fn publish_npm(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
-    Path((owner, name)): Path<(String, String)>,
     Query(query): Query<PublishPackageQuery>,
     headers: axum::http::HeaderMap,
     body: Body,
@@ -1160,8 +1167,7 @@ pub async fn publish_npm(
         state,
         user_id,
         &headers,
-        owner,
-        name,
+        repository.id,
         "npm".to_string(),
         query,
         filename,
@@ -1216,8 +1222,16 @@ pub async fn publish_npm_packument(
     // `npm deprecate` sends the whole document back, and no tarball.
     if staged.packument.attachments.is_empty() {
         let package = (owner.as_str(), repo.as_str(), pkg_name.as_str());
-        let changed =
-            change_npm_package(&state, user_id, &headers, package, &staged.packument, false).await;
+        let changed = change_npm_package(
+            &state,
+            user_id,
+            &headers,
+            repository.id,
+            package,
+            &staged.packument,
+            false,
+        )
+        .await;
         return match changed {
             Ok(()) => npm_changed(),
             Err(response) => response,
@@ -1336,8 +1350,7 @@ pub async fn publish_npm_packument(
         state,
         user_id,
         &headers,
-        owner,
-        repo,
+        repository.id,
         "npm".to_string(),
         query,
         files,
@@ -1746,7 +1759,7 @@ pub async fn yank_version(
         String,
     )>,
     Query(query): Query<VersionQuery>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
     headers: axum::http::HeaderMap,
     Json(body): Json<YankRequest>,
 ) -> axum::response::Response {
@@ -1762,8 +1775,7 @@ pub async fn yank_version(
 
     match rg_core::package_registry::service::yank_version(
         &state.db,
-        &owner,
-        &name,
+        repo.id,
         &pkg_type,
         &pkg_name,
         query.address(&version),
@@ -1772,6 +1784,7 @@ pub async fn yank_version(
     .await
     {
         Ok(_) => {
+            let (owner, name) = address_for_the_journal(&state, repo.id, (&owner, &name)).await;
             // Two actions, not one flag: a journal is read by filtering on
             // `action`, and "who yanked this" and "who put it back" are
             // different questions.
@@ -1807,6 +1820,28 @@ pub async fn yank_version(
     }
 }
 
+/// The address of repository `repo_id` for the journal row of what was changed in
+/// it. The one the request came with, `asked`, can be another repository's by now.
+async fn address_for_the_journal(
+    state: &AppState,
+    repo_id: i64,
+    asked: (&str, &str),
+) -> (String, String) {
+    match rg_core::repo::service::current_address(&state.db, repo_id).await {
+        Ok(Some(address)) => address,
+        // Deleted since, and nobody has its name in the journal but this row.
+        Ok(None) => (asked.0.to_string(), asked.1.to_string()),
+        Err(error) => {
+            tracing::warn!(
+                repo_id,
+                error = %format!("{error:#}"),
+                "a journal row names the repository by the address the request came with"
+            );
+            (asked.0.to_string(), asked.1.to_string())
+        }
+    }
+}
+
 /// Withdraw a version for a package client whose own request names it, and
 /// write the same journal row as [`yank_version`].
 #[allow(clippy::too_many_arguments)]
@@ -1814,8 +1849,8 @@ async fn withdraw_version(
     state: &AppState,
     actor_id: i64,
     headers: &axum::http::HeaderMap,
-    owner: &str,
-    name: &str,
+    repo_id: i64,
+    address: (&str, &str),
     pkg_type: &str,
     pkg_name: &str,
     version: &rg_core::package_registry::VersionDetail,
@@ -1825,8 +1860,7 @@ async fn withdraw_version(
         .map_err(package_error_response)?;
     rg_core::package_registry::service::yank_version(
         &state.db,
-        owner,
-        name,
+        repo_id,
         pkg_type,
         pkg_name,
         version.address(),
@@ -1834,6 +1868,7 @@ async fn withdraw_version(
     )
     .await
     .map_err(package_error_response)?;
+    let (owner, name) = &address_for_the_journal(state, repo_id, address).await;
     record_withdrawal(
         state,
         &audit_actor,
@@ -2222,7 +2257,10 @@ pub async fn npm_dist_tags(
 )]
 pub async fn set_npm_dist_tag(
     State(state): State<AppState>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite {
+        repo: repository,
+        actor_id,
+    }: RepoWrite,
     Path((owner, repo, pkg_name, tag)): Path<(String, String, String, String)>,
     headers: axum::http::HeaderMap,
     Json(version): Json<String>,
@@ -2237,11 +2275,17 @@ pub async fn set_npm_dist_tag(
     };
 
     match rg_core::package_registry::service::set_npm_dist_tag(
-        &state.db, &owner, &repo, &pkg_name, &tag, &version,
+        &state.db,
+        repository.id,
+        &pkg_name,
+        &tag,
+        &version,
     )
     .await
     {
         Ok(()) => {
+            let (owner, repo) =
+                address_for_the_journal(&state, repository.id, (&owner, &repo)).await;
             record_npm_dist_tag_event(
                 &state,
                 &audit_actor,
@@ -2278,7 +2322,10 @@ pub async fn set_npm_dist_tag(
 )]
 pub async fn delete_npm_dist_tag(
     State(state): State<AppState>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite {
+        repo: repository,
+        actor_id,
+    }: RepoWrite,
     Path((owner, repo, pkg_name, tag)): Path<(String, String, String, String)>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
@@ -2288,11 +2335,16 @@ pub async fn delete_npm_dist_tag(
     };
 
     match rg_core::package_registry::service::remove_npm_dist_tag(
-        &state.db, &owner, &repo, &pkg_name, &tag,
+        &state.db,
+        repository.id,
+        &pkg_name,
+        &tag,
     )
     .await
     {
         Ok(()) => {
+            let (owner, repo) =
+                address_for_the_journal(&state, repository.id, (&owner, &repo)).await;
             record_npm_dist_tag_event(
                 &state,
                 &audit_actor,

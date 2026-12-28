@@ -464,6 +464,21 @@ pub async fn repository_identity(
     Ok((owner, repository.name))
 }
 
+/// Under which `<owner>/<name>` repository `repo_id` is now, and `None` when it is
+/// deleted. For whoever works on it longer than one request takes: it may be
+/// renamed meanwhile, and the next repository can take the name.
+pub async fn current_address(
+    db: &DatabaseConnection,
+    repo_id: i64,
+) -> Result<Option<(String, String)>> {
+    let repository = repo_ops::find_by_id(db, repo_id).await?;
+    let Some(repository) = repository.filter(|repository| repository.deleted_at.is_none()) else {
+        return Ok(None);
+    };
+    let owner = repository_namespace_name(db, repository.owner_id, repository.org_id).await?;
+    Ok(Some((owner, repository.name)))
+}
+
 /// Where a repository keeps what it stores, for as long as this is held.
 pub struct StorageInPlace {
     /// Shared with others who work on what the repository stores. Whoever wants
@@ -492,13 +507,15 @@ pub async fn keep_storage_in_place(
 /// as [`RepositoryInUse`](operation_lock::RepositoryInUse).
 ///
 /// Whoever works under the repository's lock already, as an import does, stores
-/// under that one: asking for another would refuse it because of itself.
+/// under that one, and whatever else it holds: asking for another would refuse it
+/// because of itself.
 pub async fn keep_storage_for_upload(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
     repo_id: i64,
 ) -> Result<StorageInPlace> {
-    let lock = match operation_lock::held_on(Subject::Repository(repo_id)) {
+    let held = operation_lock::held_on(Subject::Repository(repo_id));
+    let lock = match held.and_then(|_| operation_lock::held()) {
         Some(lock) => lock,
         None => operation_lock::share_for_upload(repo_root, repo_id).await?,
     };
@@ -509,12 +526,19 @@ pub async fn keep_storage_for_upload(
 /// image. None of the repository is deleted either while this is held
 /// ([`super::objects`]): what is stored may be there already, and about to go as
 /// unused. Waited for a while, and refused as [`crate::error::TryAgain`].
+///
+/// A merge keeps the objects already when it takes over those of a fork. They are
+/// not asked for twice.
 pub async fn keep_objects_for_upload(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
     repo_id: i64,
 ) -> Result<StorageInPlace> {
     let mut place = keep_storage_for_upload(db, repo_root, repo_id).await?;
+    if operation_lock::held_on(Subject::Objects(repo_id)).is_some() {
+        // `place.lock` was taken under it, or is it.
+        return Ok(place);
+    }
     let objects = super::objects::keep(repo_root, repo_id);
     // Taken under the first, which it holds along.
     place.lock = place.lock.scope(objects).await?;
@@ -5160,6 +5184,50 @@ mod default_branch_change_tests {
         assert_eq!(head(&bare("club/third")), "ref: refs/heads/release");
         assert_eq!(row(others[1]).await.default_branch, "release");
 
+        // Its first push did not get to a default branch.
+        let packed = bare("passer/second");
+        git(&["pack-refs", "--all"], Some(&packed));
+        git(&["branch", "-D", "main"], Some(&bare("club/third")));
+        for (repo_id, address) in [(others[0], "passer/second"), (others[1], "club/third")] {
+            git(
+                &["symbolic-ref", "HEAD", "refs/heads/unborn"],
+                Some(&bare(address)),
+            );
+            assert!(
+                rg_db::ops::repo_ops::set_default_branch(&db, repo_id, "unborn")
+                    .await
+                    .unwrap()
+            );
+        }
+        // A mirror is asked about the one its upstream has.
+        let now = chrono::Utc::now();
+        let mirror = rg_db::ops::mirror_ops::create(
+            &db,
+            rg_db::entities::mirror::ActiveModel {
+                repo_id: sea_orm::Set(others[0]),
+                url: sea_orm::Set("https://upstream.invalid/second.git".into()),
+                sync_interval_seconds: sea_orm::Set(3600),
+                status: sea_orm::Set(rg_db::entities::mirror::STATUS_ACTIVE.into()),
+                created_at: sea_orm::Set(now),
+                updated_at: sea_orm::Set(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        crate::repo::settle_default_branches(&db, root).await;
+        assert_eq!(head(&packed), "ref: refs/heads/unborn");
+        let mut mirror: rg_db::entities::mirror::ActiveModel = mirror.into();
+        mirror.status = sea_orm::Set(rg_db::entities::mirror::STATUS_INACTIVE.into());
+        sea_orm::ActiveModelTrait::update(mirror, &db)
+            .await
+            .unwrap();
+        crate::repo::settle_default_branches(&db, root).await;
+        assert_eq!(head(&packed), "ref: refs/heads/main");
+        assert_eq!(row(others[0]).await.default_branch, "main");
+        assert_eq!(head(&bare("club/third")), "ref: refs/heads/dev");
+        assert_eq!(row(others[1]).await.default_branch, "dev");
+
         drop(rename);
         let settled = row(others[0]).await.updated_at;
         crate::repo::settle_default_branches(&db, root).await;
@@ -9102,8 +9170,7 @@ mod repository_deletion_tests {
             &package_storage,
             &repo_root,
             crate::package_registry::PublishInfo {
-                owner: "transfer-source".to_string(),
-                repo: "portable".to_string(),
+                repo_id: repository.id,
                 package_type: "generic".to_string(),
                 name: "widget".to_string(),
                 version: "1.0.0".to_string(),
@@ -9950,6 +10017,7 @@ mod repository_deletion_tests {
 
         let refused = crate::user::service::delete_user(
             &db,
+            None,
             &repo_root,
             &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage,
@@ -10411,6 +10479,7 @@ mod repository_deletion_tests {
 
         crate::user::service::delete_user(
             &db,
+            None,
             &repo_root,
             &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage,

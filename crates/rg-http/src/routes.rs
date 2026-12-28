@@ -1190,8 +1190,8 @@ pub(crate) fn build_all_routes(
     // replace the check the route declares. Artifact staging is the same
     // transfer in the other product's spelling — a runner handing over one tar
     // of build output — and shares the number rather than repeating the literal.
-    let runner_auth_1gb =
-        Wrap::runner_auth_with_body_limit(state, api::runners::CACHE_ARCHIVE_MAX_BYTES);
+    let runner_auth_archive =
+        Wrap::runner_auth_with_body_limit(state, api::runners::archive_max_bytes(state));
     // Artifact bytes are staged out of band; only their small JSON metadata is
     // accepted here. Keep that wire contract explicit instead of inheriting
     // Axum's unrelated 2 MiB default.
@@ -3224,7 +3224,7 @@ pub(crate) fn build_all_routes(
             RUNNER_TOKEN,
             "/runners/{id}/jobs/{job_id}/cache",
             api::runners::upload_cache,
-            &runner_auth_1gb,
+            &runner_auth_archive,
         )
         // A job of steps hands its outputs over here: up to 1 MiB, which JSON
         // escaping can take to six times that — past Axum's 2 MiB default.
@@ -3238,7 +3238,7 @@ pub(crate) fn build_all_routes(
             RUNNER_TOKEN,
             "/runners/{id}/jobs/{job_id}/artifacts/staging",
             api::artifacts::stage_artifact,
-            &runner_auth_1gb,
+            &runner_auth_archive,
         )
         .post_with(
             RUNNER_TOKEN,
