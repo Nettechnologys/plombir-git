@@ -64,7 +64,8 @@ const GIX_REF_METHODS = new Map([
 const CLASSIFIED_MOVERS = new Map(
   [
     ['crates/rg-git/src/protocol/receive_pack.rs', 'update_ref', 'gix:reference', 'canonical_receive_pack'],
-    ['crates/rg-git/src/protocol/receive_pack.rs', 'delete_ref', 'gix:edit_reference', 'canonical_receive_pack'],
+    // For a push that takes a branch or a tag away, and for the server's own refs.
+    ['crates/rg-git/src/ref_deletion.rs', 'delete_refs', 'git:update-ref', 'ref_deletion'],
     ['crates/rg-core/src/repo/service.rs', 'auto_init_repo', 'git:push', 'repository_initialization'],
     ['crates/rg-core/src/repo/service.rs', 'push_branch_with_lease', 'git:push', 'leased_server_side_publish'],
     ['crates/rg-core/src/repo/service.rs', 'set_bare_repo_head_to_branch', 'gix:edit_reference', 'head_metadata'],
@@ -145,7 +146,7 @@ const OBJECTS_KEPT_BY = new Map([
     [RECEIVE_PACK, 'check_and_write_refs', 'run_blocking(', 'enforce_connectivity('],
     [`${CORE}/branch_protection/push_rules.rs`, 'load_receive_pack_policy', 'keep_objects: Some(', 'objects::ObjectsOf(repo_id)'],
   ]],
-  ['receive_pack.rs:delete_ref', 'deletion'],
+  ['ref_deletion.rs:delete_refs', 'deletion'],
   ['service.rs:auto_init_repo', 'creation'],
   ['service.rs:push_branch_with_lease', EDITORS],
   ['service.rs:set_bare_repo_head_to_branch', 'names_a_branch'],
@@ -295,12 +296,28 @@ function callArguments(source, code, open) {
 
 const variableCalls = [];
 
+// gix reads `packed-refs` before it locks it, also in 0.70.0, and writes back what it
+// read without the ref that goes. What `git gc` packed in between is lost, branches of
+// others among it (card_a91643041f41). An update does not write that file, but a fetch
+// told to write packed refs does.
+const WRITES_PACKED_REFS =
+  /\bChange\s*::\s*(?:Delete\b|\*|\{[^}]*\bDelete\b)|\bRefEdit\s*::\s*delete\w*|\.\s*delete\s*\(\s*\)|\bPackedRefs\s*::\s*DeletionsAnd\w+/g;
+const gixDeletions = [];
+
 function discoverMovers(file) {
   const bytes = readFileSync(file, 'utf8');
   const code = productionRustCode(bytes);
   const source = productionRustSource(bytes);
   const ranges = functionRanges(code);
   const movers = [];
+
+  if (!file.endsWith('_tests.rs')) {
+    for (const { index, 0: written } of code.matchAll(WRITES_PACKED_REFS)) {
+      const line = code.slice(0, index).split('\n').length;
+      const symbol = ownerAt(ranges, index)?.symbol ?? '<outside-function>';
+      gixDeletions.push(`${relative(file)}:${line} (${symbol}, ${written.replace(/\s+/g, ' ')})`);
+    }
+  }
 
   const record = (index, primitive, call) => {
     const owner = ownerAt(ranges, index);
@@ -373,6 +390,12 @@ const files = rustFiles(cratesDir).filter((file) => /^crates\/rg-[^/]+\//.test(r
 const movers = files.flatMap(discoverMovers);
 const failures = [];
 const seen = new Set();
+
+for (const deletion of gixDeletions) {
+  failures.push(
+    `${deletion} lets gix write packed-refs, which loses the refs that git packs at that moment: delete with rg_git::ref_deletion::delete_refs.`,
+  );
+}
 
 for (const mover of movers) {
   const key = `${mover.file}:${mover.symbol}:${mover.primitive}`;

@@ -112,7 +112,7 @@ fn keep_if_blocking(
     write_refs(
         &repo,
         refs.iter()
-            .map(|(name, commit)| (name.as_str(), Some(commit.as_str()))),
+            .map(|(name, commit)| (name.as_str(), commit.as_str())),
         expected,
     )
 }
@@ -148,11 +148,11 @@ pub fn release_blocking(repo_path: &Path, refnames: &[String]) -> Result<()> {
     if refnames.is_empty() {
         return Ok(());
     }
-    write_refs(
-        &open(repo_path)?,
-        refnames.iter().map(|name| (name.as_str(), None)),
-        &PreviousValue::Any,
-    )
+    for name in refnames {
+        ensure_ours(name)?;
+    }
+    let refs: Vec<_> = refnames.iter().map(|name| (name.as_str(), None)).collect();
+    crate::ref_deletion::delete_refs(repo_path, &refs)
 }
 
 /// Which of `commits` this repository holds as commits.
@@ -234,35 +234,33 @@ fn open(repo_path: &Path) -> Result<gix::Repository> {
         .with_context(|| format!("failed to open repository: {}", repo_path.display()))
 }
 
-/// Set each ref to its object, or delete it for `None`, in one transaction, which
+fn ensure_ours(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        crate::ref_advertisement::is_server_private(name),
+        "{name} is not a ref of the server's own"
+    );
+    Ok(())
+}
+
+/// Set each ref to its object in one transaction, which
 /// is refused if one of them is not as `expected`. Waits for a lock that somebody
 /// else has ([`REF_LOCK_WAIT`]): nothing is written before all of them are taken.
 fn write_refs<'a>(
     repo: &gix::Repository,
-    refs: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    refs: impl Iterator<Item = (&'a str, &'a str)>,
     expected: &PreviousValue,
 ) -> Result<()> {
-    use gix::refs::transaction::{Change, LogChange, RefEdit, RefLog};
+    use gix::refs::transaction::{Change, LogChange, RefEdit};
 
     let edits = refs
         .map(|(name, object)| {
-            anyhow::ensure!(
-                crate::ref_advertisement::is_server_private(name),
-                "{name} is not a ref of the server's own"
-            );
-            let change = match object {
-                Some(object) => Change::Update {
+            ensure_ours(name)?;
+            Ok(RefEdit {
+                change: Change::Update {
                     log: LogChange::default(),
                     expected: expected.clone(),
                     new: Target::Object(object_id(object)?),
                 },
-                None => Change::Delete {
-                    expected: expected.clone(),
-                    log: RefLog::AndReference,
-                },
-            };
-            Ok(RefEdit {
-                change,
                 name: name
                     .try_into()
                     .map_err(|error| anyhow::anyhow!("invalid refname {name}: {error}"))?,
