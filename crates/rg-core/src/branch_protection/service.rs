@@ -778,33 +778,26 @@ async fn check_matching_merge_rule(
             )));
         }
 
-        // Whether each job of the run passed. Of two jobs of one name, one that
-        // passed is enough.
-        let mut jobs: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-        if let Some(p) = run {
-            for (name, status) in pipeline_ops::job_names_and_statuses(db, p.id).await? {
-                *jobs.entry(canonical(&name)).or_default() |= status == "success";
-            }
-        }
-        // A required check the pull request's run does not *have* at all — not
-        // one it ran and failed — may be the job of an `on: push` workflow
-        // the pull request's workflows never declare. That job's verdict is the
-        // branch's own latest run, as it was before the pull request's run took
-        // precedence; a job the pull request's run did have is judged there and
-        // nowhere else.
+        let mut jobs = match run {
+            Some(p) => job_results(db, p.id).await?,
+            None => Default::default(),
+        };
+        // A required check the pull request's run did not *run* — it has no such
+        // job, or skipped it — may be one for the push of the branch: of an
+        // `on: push` workflow, or with an `if:` that asks for one. That job's
+        // verdict is the branch's own latest run at this very commit. One the pull
+        // request's run did run is judged there and nowhere else.
         if let Some(branch_run) = candidates.branch_run_beside_pull_request() {
+            let not_run =
+                |result: Option<&JobResult>| matches!(result, None | Some(JobResult::Skipped));
             if required_checks
                 .iter()
-                .any(|name| !jobs.contains_key(&canonical(name)))
+                .any(|name| not_run(jobs.get(&canonical(name))))
             {
-                let mut branch_jobs = std::collections::HashMap::<String, bool>::new();
-                for (name, status) in
-                    pipeline_ops::job_names_and_statuses(db, branch_run.id).await?
-                {
-                    *branch_jobs.entry(canonical(&name)).or_default() |= status == "success";
-                }
-                for (name, passed) in branch_jobs {
-                    jobs.entry(name).or_insert(passed);
+                for (name, result) in job_results(db, branch_run.id).await? {
+                    if not_run(jobs.get(&name)) {
+                        jobs.insert(name, result);
+                    }
                 }
             }
         }
@@ -818,7 +811,9 @@ async fn check_matching_merge_rule(
                 let name = canonical(name);
                 match (jobs.get(&name), reported.get(&name)) {
                     (None, None) => true,
-                    (job, report) => job == Some(&false) || report == Some(&false),
+                    (job, report) => {
+                        job.is_some_and(|job| *job != JobResult::Passed) || report == Some(&false)
+                    }
                 }
             })
             .collect();
@@ -857,6 +852,35 @@ pub(crate) fn required_check_names(rule: &ProtectedBranch) -> Result<Vec<String>
     })
 }
 
+/// What a required check reads of the jobs of one name in a pipeline. Of several,
+/// the greatest counts: one that passed is enough, and one that ran is no longer
+/// skipped.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum JobResult {
+    Skipped,
+    /// It ran and did not pass, or has not ended.
+    NotPassed,
+    Passed,
+}
+
+/// The [`JobResult`] of each name in the pipeline, as [`canonical`] writes it.
+async fn job_results(
+    db: &DatabaseConnection,
+    pipeline_id: i64,
+) -> Result<std::collections::HashMap<String, JobResult>> {
+    let mut results = std::collections::HashMap::new();
+    for (name, status) in pipeline_ops::job_names_and_statuses(db, pipeline_id).await? {
+        let result = match status.as_str() {
+            "success" => JobResult::Passed,
+            "skipped" => JobResult::Skipped,
+            _ => JobResult::NotPassed,
+        };
+        let known = results.entry(canonical(&name)).or_insert(result);
+        *known = result.max(*known);
+    }
+    Ok(results)
+}
+
 /// The pipelines a pull request's status checks are judged by.
 struct StatusCheckPipelines {
     /// The latest run of the pull request itself (`refs/pull/<n>/head`).
@@ -882,7 +906,7 @@ impl StatusCheckPipelines {
     }
 
     /// The branch's run when the verdict is the pull request's — the place a
-    /// required check only an `on: push` workflow declares is found.
+    /// required check that only a push runs is found.
     fn branch_run_beside_pull_request(&self) -> Option<&rg_db::entities::pipeline::Model> {
         self.pull_request.as_ref().and(self.branch.as_ref())
     }

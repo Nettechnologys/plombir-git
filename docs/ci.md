@@ -171,6 +171,12 @@ run and the pull request in the queue say which event is missing.
   write `on: pull_request`. A [`concurrency`](#concurrency) group with `${{ ref }}` in it
   and `cancel_in_progress: true` stops the run of the older commit in each of the two;
   one group for both would have them cancel each other.
+- **A [branch rule](branch-protection.md#which-status-checks-count) goes by the pipeline
+  of the pull request** when there are two. One that names no checks lets the merge
+  through when that one is green, also when the pipeline of the push has failed: name
+  the jobs, or do without `push`. A job the rule names and the pull request's pipeline
+  skipped, for its `if: github.event_name == 'push'`, is looked for in the pipeline of
+  the push.
 - **There are no filters** of branches or paths here, as an Actions workflow has under
   its `on`. A job has [`only`](#only) and [`if`](#if).
 - An unknown name, a name that is there twice, an empty list or an empty value is
