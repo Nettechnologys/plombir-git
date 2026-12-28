@@ -93,6 +93,20 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -j 6 -- -D warnings
 
+      # `rg-runner` and the `rg-process` under it have code of their own for
+      # Windows, and nothing else here compiles it: an import that is private only
+      # there broke that build unseen (card_1c0946de7ba2). A check links nothing;
+      # the C compiler is for the build script of `ring`.
+      - name: Install what a check for Windows needs
+        run: |
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Check the runner for Windows
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check -p rg-process -p rg-runner --target x86_64-pc-windows-gnu -j 6
+
   # `[workspace.lints.rustdoc]` denies `broken_intra_doc_links`, and until this
   # job existed nothing in the repository ran rustdoc — so that deny was a
   # declaration, exactly as the clippy denies above were before their job. The
