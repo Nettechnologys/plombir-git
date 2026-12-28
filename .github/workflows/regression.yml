@@ -192,7 +192,7 @@ jobs:
 
       # Prebuilt binary — no from-source compile, keeps the gate fast.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-nextest
 
@@ -328,7 +328,7 @@ jobs:
 
       # Prebuilt binaries — no from-source compile, keeps the gate fast.
       - name: Install cargo-audit and cargo-deny
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-audit,cargo-deny
 
@@ -355,7 +355,7 @@ jobs:
       # scripts/advisory-ignore-list-contract-check.mjs keeps equal to
       # .cargo/audit.toml and deny.toml; everything else is red.
       - name: Install osv-scanner
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: osv-scanner
 
