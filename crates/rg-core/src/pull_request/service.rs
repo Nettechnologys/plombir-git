@@ -1187,7 +1187,7 @@ pub async fn compute_diff(
     let base_repo_path = repo_root.join(format!("{owner}/{repo_name}.git"));
     let source = super::fork_source::resolve(db, &pr).await?;
     let frozen = matches!(source, super::fork_source::Source::Unavailable);
-    let (head_repo_path, head_namespace) =
+    let (head_repo_path, head_namespace, fork) =
         if let super::fork_source::Source::Available(head_repo) = source {
             // `repository_namespace`, not the owner's username: an organization's
             // repository lives on disk under the organization's name while its row
@@ -1199,9 +1199,9 @@ pub async fn compute_diff(
             // succeeded.
             let head_namespace = repository_namespace(db, &head_repo).await?;
             let head_repo_path = repo_root.join(format!("{head_namespace}/{}.git", head_repo.name));
-            (head_repo_path, Some(head_namespace))
+            (head_repo_path, Some(head_namespace), Some(head_repo))
         } else {
-            (base_repo_path.clone(), None)
+            (base_repo_path.clone(), None, None)
         };
 
     // The commits of a fork are brought over for the length of the diff, unless
@@ -1233,10 +1233,10 @@ pub async fn compute_diff(
                 .ok_or_else(super::fork_source::unavailable)?;
             let mut diff = diff_between(&base_repo_path, &pr, &base_sha, &head_sha)?;
             diff.head_source_unavailable = true;
-            return Ok(diff);
+            return Ok((diff, None));
         }
         if let Some(diff) = settled_diff(&base_repo_path, &pr)? {
-            return Ok(diff);
+            return Ok((diff, None));
         }
         require_pull_request_branch(&base_repo_path, "base", &pr.base_branch)?;
         require_pull_request_branch(&head_repo_path, "head", &pr.head_branch)?;
@@ -1256,7 +1256,7 @@ pub async fn compute_diff(
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
         {
-            return Ok(diff);
+            return Ok((diff, None));
         }
 
         let diff = if let Some(head_namespace) = head_namespace {
@@ -1288,20 +1288,24 @@ pub async fn compute_diff(
         // A push during the cold computation must not publish a diff under a
         // key for the earlier tips. It can still serve this one response, as
         // the uncached implementation always could.
-        if get_ref_sha(&base_repo_path, &pr.base_branch).ok().as_ref() == Some(&key.base_sha)
-            && get_ref_sha(&head_repo_path, &pr.head_branch).ok().as_ref() == Some(&key.head_sha)
-        {
-            pr_diff_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, diff.clone());
-        }
-        Ok(diff)
+        let stands = get_ref_sha(&base_repo_path, &pr.base_branch).ok().as_ref()
+            == Some(&key.base_sha)
+            && get_ref_sha(&head_repo_path, &pr.head_branch).ok().as_ref() == Some(&key.head_sha);
+        Ok((diff, stands.then_some(key)))
     });
-    match objects {
+    let read = match objects {
         Some(objects) => objects.scope(diff).await,
         None => diff.await,
+    };
+    super::fork_source::still_in_place(db, fork.as_deref()).await?;
+    let (diff, key) = read?;
+    if let Some(key) = key {
+        pr_diff_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, diff.clone());
     }
+    Ok(diff)
 }
 
 /// The diff of a pull request that is no longer open.
@@ -1833,15 +1837,15 @@ pub async fn compare_branches(
             return Err(missing_branch(side, branch));
         }
     }
-    let head_path =
-        if let Some(head_repo) = head_repo.filter(|head_repo| head_repo.id != base_repo.id) {
-            let head_namespace = repository_namespace(db, head_repo).await?;
-            repo_root.join(format!("{head_namespace}/{}.git", head_repo.name))
-        } else {
-            base_path.clone()
-        };
+    let fork = head_repo.filter(|head_repo| head_repo.id != base_repo.id);
+    let head_path = if let Some(fork) = fork {
+        let head_namespace = repository_namespace(db, fork).await?;
+        repo_root.join(format!("{head_namespace}/{}.git", fork.name))
+    } else {
+        base_path.clone()
+    };
     let base = base.to_string();
-    let same_repo = head_path == base_path;
+    let same_repo = fork.is_none();
     // The commits of a fork are brought over for the length of the comparison.
     let objects = match same_repo {
         true => None,
@@ -1873,7 +1877,7 @@ pub async fn compare_branches(
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
         {
-            return Ok(comparison);
+            return Ok((comparison, None));
         }
 
         // Both sides are read at the ids resolved above, so the answer is the
@@ -1913,24 +1917,27 @@ pub async fn compare_branches(
             drop(scratch);
             compared?
         };
-        if resolve_compared_rev(&base_path, &base)
+        let stands = resolve_compared_rev(&base_path, &base)
             .ok()
             .flatten()
             .as_ref()
             == Some(&key.base_sha)
-            && resolve_head(&head_branch).ok().flatten().as_ref() == Some(&key.head_sha)
-        {
-            comparison_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, comparison.clone());
-        }
-        Ok(comparison)
+            && resolve_head(&head_branch).ok().flatten().as_ref() == Some(&key.head_sha);
+        Ok((comparison, stands.then_some(key)))
     });
-    match objects {
+    let read = match objects {
         Some(objects) => objects.scope(comparison).await,
         None => comparison.await,
+    };
+    super::fork_source::still_in_place(db, fork).await?;
+    let (comparison, key) = read?;
+    if let Some(key) = key {
+        comparison_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, comparison.clone());
     }
+    Ok(comparison)
 }
 
 /// The commit id `name` stands for on one side of a comparison: the commit with

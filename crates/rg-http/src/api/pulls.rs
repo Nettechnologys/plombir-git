@@ -712,6 +712,7 @@ pub async fn update_pr(
     responses(
         (status = 200, description = "The changes between `base_sha` and `head_sha`. `truncated` says that a file or a patch was left out, `truncation_reason` why, and `files_complete` whether every changed file is listed; a file without its patch has `patch: null` and the reason in `patch_omitted`", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 503, description = "The fork of the head was renamed, transferred or deleted meanwhile; `Retry-After` says when to come again", body = serde_json::Value),
     ),
 )]
 pub async fn get_diff(
@@ -793,6 +794,7 @@ pub struct CompareQuery {
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "The token may not read the head repository", body = serde_json::Value),
         (status = 404, description = "Repository not found", body = serde_json::Value),
+        (status = 503, description = "The fork of the head was renamed, transferred or deleted meanwhile; `Retry-After` says when to come again", body = serde_json::Value),
     ),
 )]
 pub async fn compare(

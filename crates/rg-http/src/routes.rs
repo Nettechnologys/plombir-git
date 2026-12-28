@@ -1768,10 +1768,11 @@ pub(crate) fn build_all_routes(
             "/repos/{owner}/{name}/pulls",
             api::pulls::create_pr,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/pulls/{number}",
             api::pulls::get_pr,
+            &in_place,
         )
         .patch(
             RepoWrite,
