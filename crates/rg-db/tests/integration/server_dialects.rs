@@ -3357,6 +3357,10 @@ async fn nothing_in_the_repositories_of_a_deleted_account_stays_on_every_backend
     assert_eq!(left(1).await, rows[1]);
 }
 
+/// Held by a test for as long as it has the next numbers named: two that name them at
+/// once in one database name the same.
+static NEXT_NUMBERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The numbers that the next repositories get, all of them to be purged. More than the
 /// tests beside this one can take before it does.
 async fn name_the_next_numbers(theirs: &Fixture) -> Vec<i64> {
@@ -3406,6 +3410,7 @@ async fn a_new_repository_does_not_get_a_number_that_is_being_purged_on_every_ba
 
     let ours = fixture().await;
     let db = &ours.db;
+    let _alone = NEXT_NUMBERS.lock().await;
     let named = name_the_next_numbers(&ours).await;
     let looked = std::sync::Arc::new(AtomicUsize::new(0));
     let count = looked.clone();
@@ -3446,6 +3451,7 @@ async fn a_purge_that_ends_meanwhile_does_not_refuse_a_new_repository_on_every_b
     if ours.db.get_database_backend() == DatabaseBackend::Sqlite {
         return; // Nothing is purged there while the creation has the only writer.
     }
+    let _alone = NEXT_NUMBERS.lock().await;
     let named = name_the_next_numbers(&ours).await;
     // Held up once it has read that its number is taken, until none is any more.
     let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel::<std::sync::mpsc::Sender<()>>();
