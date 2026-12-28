@@ -11013,6 +11013,40 @@ mod matrix_tests {
         assert_eq!(concurrency.group, "nightly");
     }
 
+    /// card_6db512245607: a group without its block cancels nothing.
+    #[test]
+    fn a_concurrency_group_without_the_block_cancels_nothing() {
+        let (temp, sha) = commit_repo(&[(
+            ".gitea/workflows/deploy.yml",
+            b"on: push\nconcurrency: deploy\njobs:\n  ship:\n    steps:\n      - run: echo ship\n"
+                as &[u8],
+        )]);
+        let config =
+            read_ci_config_for_test(temp.path(), &sha, "refs/heads/main", "push", None, None);
+        let concurrency = config.unwrap().concurrency.expect("a group is declared");
+        assert!(!concurrency.cancel_in_progress);
+    }
+
+    /// A job has no group of its own here, however it is written: the workflow is
+    /// refused by the key, not run without the serialization it asks for.
+    #[test]
+    fn the_concurrency_of_a_job_is_refused_by_name() {
+        for written in ["deploy", "{ group: deploy }"] {
+            let workflow = format!(
+                "on: push\njobs:\n  ship:\n    concurrency: {written}\n    steps:\n      - run: echo ship\n"
+            );
+            let (temp, sha) = commit_repo(&[(".gitea/workflows/deploy.yml", workflow.as_bytes())]);
+            let error =
+                read_ci_config_for_test(temp.path(), &sha, "refs/heads/main", "push", None, None)
+                    .expect_err("the job would run without its group");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("deploy.yml") && message.contains("unknown field `concurrency`"),
+                "{message}"
+            );
+        }
+    }
+
     /// Agreement is the case the merge can represent: two workflows asking for
     /// the same group get it, rather than the field vanishing because there
     /// were two of them.
@@ -16011,6 +16045,62 @@ jobs:
             .unwrap()
             .expect("the pipeline was published")
             .concurrency_group)
+    }
+
+    /// card_6db512245607: a text in place of the `concurrency:` block is its group,
+    /// expressions included, and says nothing of canceling the run before.
+    #[tokio::test]
+    async fn a_concurrency_group_may_be_written_without_the_block() {
+        let publish = |concurrency: String, event: &'static str, inputs| {
+            let workflow = format!(
+                "name: Ship\non:\n  push:\n  workflow_dispatch:\n    inputs:\n      target:\n        \
+                 type: string\nconcurrency:{concurrency}\njobs:\n  ship:\n    steps:\n      \
+                 - run: echo ship\n"
+            );
+            async move {
+                let (db, id, _, _temp) = publish_pipeline_on(&workflow, &[], event, inputs).await?;
+                let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&db, id).await?;
+                anyhow::Ok(pipeline.expect("it was published").concurrency_group)
+            }
+        };
+        let dispatch = rg_core::ci::WORKFLOW_DISPATCH_EVENT;
+        let staging = Some(&[("target", "staging")][..]);
+        for (group, event, inputs, expected) in [
+            ("deploy", "push", None, "deploy"),
+            (
+                "${{ github.workflow }}-${{ github.ref }}",
+                "push",
+                None,
+                "Ship-refs/heads/main",
+            ),
+            (
+                "deploy-${{ inputs.target || 'qa' }}",
+                "push",
+                None,
+                "deploy-qa",
+            ),
+            ("${{ inputs.target }}", dispatch, staging, "staging"),
+        ] {
+            for written in [format!(" {group}"), format!("\n  group: {group}")] {
+                let published = publish(written.clone(), event, inputs).await;
+                let published = published.unwrap_or_else(|error| panic!("{written}: {error:#}"));
+                assert_eq!(published.as_deref(), Some(expected), "{written}");
+            }
+        }
+
+        // What a group in the block is refused for, it is refused for here.
+        for (written, named) in [
+            (" ${{ inputs.target }}", "empty"),
+            (" ${{ inputs.nothing }}", "nothing"),
+            (
+                " [deploy]",
+                "the name of a group, or a mapping with `group`",
+            ),
+        ] {
+            let error = publish(written.to_owned(), "push", None).await.unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(named), "{written}: {message}");
+        }
     }
 
     /// card_b06309f3cefb: one deploy per environment. Two dispatches with

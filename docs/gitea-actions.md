@@ -166,7 +166,7 @@ jobs:
 | `run-name` | string | What a run is shown under in the pipeline list. See [Run name](#run-name). |
 | `on` | string, list or mapping | The events that trigger it. **Required.** |
 | `jobs` | mapping | The jobs, keyed by id. **Required.** |
-| `concurrency` | block | Pipeline-level serialization. See [Concurrency](#concurrency). |
+| `concurrency` | string or block | Pipeline-level serialization. See [Concurrency](#concurrency). |
 | `env` | map string→string | Variables every job inherits. |
 | `defaults` | block | `run:` defaults every job inherits. See [Defaults](#defaults). |
 | `permissions` | `read-all`, `write-all` or map scope→level | What every job's `CI_JOB_TOKEN` may do. See [Permissions](#permissions). |
@@ -2085,7 +2085,12 @@ jobs:
       - run: ./deploy.sh
 ```
 
-`group` and `cancel-in-progress` are the two keys. `group` additionally
+`group` and `cancel-in-progress` are the two keys. A text in place of the block is
+the group alone: `concurrency: deploy-${{ github.ref }}` is the block above without
+`cancel-in-progress`. A single job has no `concurrency:` of its own here; the key is
+refused there in either form.
+
+`group` additionally
 understands `${{ github.workflow }}`, so the canonical GitHub group
 `${{ github.workflow }}-${{ github.ref }}` works.
 
