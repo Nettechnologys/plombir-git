@@ -47,6 +47,11 @@ impl Importer {
         self.account_id
     }
 
+    /// Whose right a write asks for, or `None` for the operator's word.
+    pub(super) fn asks_as(self) -> Option<i64> {
+        (!self.by_operator).then_some(self.account_id)
+    }
+
     /// Why the import has to stop, if it does: the account was disabled or
     /// deleted since it began, or is a bot whose owner was, or may not write to
     /// `repo_id` any more. An error is a question that was not answered.

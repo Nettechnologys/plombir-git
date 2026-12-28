@@ -137,6 +137,7 @@ async fn a_web_editor_commit_runs_the_post_push_hooks() {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await
@@ -299,6 +300,7 @@ async fn a_web_editor_delete_runs_the_post_push_hooks() {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await

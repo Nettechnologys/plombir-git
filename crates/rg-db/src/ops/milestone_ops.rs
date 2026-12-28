@@ -115,10 +115,10 @@ pub async fn update(
 /// Keep a milestone from being deleted until `tx` ends, for whoever is about
 /// to put something into it. `Ok(false)`: there is none to put it into.
 ///
-/// Has to be the first thing `tx` does. A delete takes the milestone's row
-/// before the rows that name it, and so must everybody else, or the two wait
-/// for each other; and a write is what a transaction may begin with on SQLite
-/// and still wait for the writer before it.
+/// Has to be the first thing `tx` does, unless it takes the repository. A
+/// delete takes the milestone's row before the rows that name it, and so must
+/// everybody else, or the two wait for each other; and a write is what a
+/// transaction may begin with on SQLite and still wait for the writer before it.
 pub async fn hold(tx: &DatabaseTransaction, id: i64) -> Result<bool> {
     MilestoneEntity::update_many()
         .col_expr(

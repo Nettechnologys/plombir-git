@@ -588,7 +588,7 @@ pub async fn list_non_ascii_names(db: &DatabaseConnection) -> Result<Vec<(String
 /// rename or transfer is released in the same transaction: the new repository
 /// owns the address now (card_e83bf21a5e5b).
 pub async fn create(db: &DatabaseConnection, model: RepoActiveModel) -> Result<Repo> {
-    create_with_lfs_objects(db, model, Vec::new()).await
+    create_with_lfs_objects(db, None, model, Vec::new()).await
 }
 
 /// [`create`] a repository together with the LFS objects it already stores,
@@ -601,16 +601,21 @@ pub async fn create(db: &DatabaseConnection, model: RepoActiveModel) -> Result<R
 /// looked (card_8f62efb07651). Whoever goes on with the repository takes the
 /// owner from the row that is returned.
 ///
+/// `by` is who asks for it, and must still have the right to create it in that
+/// organization: [`super::administration_ops::NotAdministrator`] otherwise. `None` is
+/// the server's own word.
+///
 /// An error that is not [`crate::CommitOutcomeUnknown`] leaves no row.
 pub async fn create_with_lfs_objects(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: RepoActiveModel,
     objects: Vec<(String, i64)>,
 ) -> Result<Repo> {
     let mut refused = None;
     loop {
         let created = crate::contention::retry_transaction("create a repository", || {
-            create_once(db, model.clone(), objects.clone())
+            create_once(db, by, model.clone(), objects.clone())
         })
         .await?;
         let number = match created {
@@ -638,6 +643,7 @@ enum Created {
 
 async fn create_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     mut model: RepoActiveModel,
     objects: Vec<(String, i64)>,
 ) -> Result<Created> {
@@ -661,6 +667,10 @@ async fn create_once(
         super::org_ops::lock_org(&transaction, org_id).await?;
         if let Some(org) = super::org_ops::recorded_owner(&transaction, org_id).await? {
             model.owner_id = Set(org);
+        }
+        if let (Some(by), Some((namespace, name))) = (by, &address) {
+            super::administration_ops::ask_for_address(&transaction, *namespace, name, None, by)
+                .await?;
         }
     }
     // The row next: it takes the owner's account through its foreign key, and
@@ -1761,6 +1771,23 @@ pub async fn transfer_owner(
     };
     if let Some(by) = settings.by {
         super::administration_ops::ask_again(&transaction, repo_id, source_org_id, by).await?;
+        let stays = match org_id {
+            Some(_) => org_id == source_org_id,
+            None => source_org_id.is_none() && owner_id == source_owner_id,
+        };
+        let resident = stays.then_some(repo_id);
+        // Into an account nobody but its owner lets anything in, and that is not taken
+        // away from them.
+        if org_id.is_some() || resident.is_some() {
+            super::administration_ops::ask_for_address(
+                &transaction,
+                crate::ops::repo_redirect_ops::Namespace::of(owner_id, org_id),
+                destination_repo_name,
+                resident,
+                by.user_id(),
+            )
+            .await?;
+        }
     }
     let mut moved = write_repository_owner(
         &transaction,

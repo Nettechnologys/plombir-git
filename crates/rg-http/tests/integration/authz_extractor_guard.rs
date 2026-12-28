@@ -338,6 +338,14 @@ const ORG_MEMBERSHIP_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
          a team they are about to lose",
     ),
     (
+        "rg-db/src/ops/administration_ops.rs",
+        "ask_for_address",
+        "card_68c85395e402: a rule, asked a second time on purpose. The route's `NamespaceCreate` \
+         has let the caller in; whether they still hold the role is asked again under the \
+         organization's lock by the transaction that brings the repository in, where no gate can \
+         reach. Both read `may_create_repositories` and `may_reuse_addresses`",
+    ),
+    (
         "rg-core/src/left_access.rs",
         "leaving",
         "card_ac4c407823df: admits nobody. The caller is a member who leaves, let in by the \

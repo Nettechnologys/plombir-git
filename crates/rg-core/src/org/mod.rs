@@ -47,26 +47,7 @@ pub async fn report_invalid_visibility(db: &DatabaseConnection) {
     }
 }
 
-/// Whether a member holding `role` may bring a repository into `org` — create
-/// it there, fork or transfer it in, import it.
-///
-/// The one place that decides it, for every door and for the clients the API
-/// tells: a new repository takes a name in the organization's namespace, so it
-/// is a right over the organization and not something membership brings along,
-/// unless an owner has said so for this organization.
-pub fn may_create_repositories(org: &rg_db::entities::organization::Model, role: &str) -> bool {
-    may_reuse_addresses(role) || (org.members_can_create_repos && role == "member")
-}
-
-/// Whether a member holding `role` may give a repository a name that still
-/// leads to another one, left behind by a rename or a transfer.
-///
-/// Whoever follows that address arrives at the new repository from then on
-/// (audit finding F6). That is why `members_can_create_repos` does not reach
-/// this far: it hands out free names.
-pub fn may_reuse_addresses(role: &str) -> bool {
-    matches!(role, "owner" | "admin")
-}
+pub use rg_db::ops::administration_ops::{may_create_repositories, may_reuse_addresses};
 
 /// Refuse a role there is not, as the caller's fault.
 pub fn check_org_role(role: &str) -> Result<()> {

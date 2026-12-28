@@ -412,6 +412,7 @@ async fn suggestion_policy_refusal(
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await

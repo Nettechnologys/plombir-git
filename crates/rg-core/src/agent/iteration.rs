@@ -277,7 +277,15 @@ async fn try_after_review_mention(
                 .begin()
                 .await
                 .context("db: begin recording an agent run iteration")?;
-            match run::reserve_in(&txn, planned, issue_id, trigger_key).await {
+            let reserved = async {
+                // The run names the issue and the pull request as well, and MySQL
+                // comes to them first. Whoever deletes one of them has the repository
+                // by then.
+                rg_db::ops::administration_ops::lock_repository(&txn, planned.repository_id)
+                    .await?;
+                run::reserve_in(&txn, planned, issue_id, trigger_key).await
+            };
+            match reserved.await {
                 Ok(reserved) => {
                     txn.commit()
                         .await

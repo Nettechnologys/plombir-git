@@ -78,6 +78,8 @@ export interface Issue {
    * text an agent run trusts. Only on the issue itself, never in a list.
    */
   author_can_write?: boolean;
+  /** The pull request whose merge closed the issue; absent when nobody's did. */
+  closed_by_pull_number?: number;
   milestone_id: number | null;
   labels: string[];
   created_at: string;

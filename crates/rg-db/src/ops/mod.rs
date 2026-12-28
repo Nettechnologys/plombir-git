@@ -33,6 +33,7 @@ pub mod left_access_ops;
 pub mod lfs_lock_ops;
 pub mod lfs_object_ops;
 pub mod login_log_ops;
+pub mod merge_completion_ops;
 pub mod merge_queue_ops;
 pub mod mfa_backup_code_ops;
 pub mod milestone_ops;

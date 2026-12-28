@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use sea_orm::{NotSet, Set, TransactionTrait};
+use sea_orm::{NotSet, Set};
 
 use crate::committed_blob::CommittedFiles;
 use crate::db::DbPools;
 use crate::pull_request::ChangedPaths;
 use rg_db::entities::pr_reviewer_request;
 use rg_db::entities::repository::Model as Repository;
+use rg_db::namespace_locks::RepositoryTransaction;
 use rg_db::ops::{pr_reviewer_request_ops, user_ops};
 
 /// Where a CODEOWNERS file may live, in priority order: the first path that
@@ -868,59 +869,62 @@ pub async fn request_codeowners(
             // not leave that owner requested without its audit trail, and it
             // must not prevent independent owners later in the rule from being
             // considered.
-            let transaction = db
-                .begin()
-                .await
-                .context("db: begin CODEOWNER reviewer request")?;
-            let request = pr_reviewer_request_ops::create(
-                &transaction,
-                pr_reviewer_request::ActiveModel {
+            let named = [requested_by_id, user.id];
+            let request = || async {
+                let transaction = RepositoryTransaction::begin(db, repository.id, &named).await?;
+                let request = pr_reviewer_request::ActiveModel {
                     id: NotSet,
                     pr_id: Set(pr_id),
                     reviewer_id: Set(user.id),
                     requested_by_id: Set(requested_by_id),
                     created_at: Set(Utc::now()),
-                },
-            )
-            .await?;
-            if let Err(error) = rg_db::ops::pr_event_ops::record(
-                &transaction,
-                repository.id,
-                pr_id,
-                Some(requested_by_id),
-                "reviewer_requested",
-                None,
-                serde_json::json!({
-                    "request_id": request.id,
-                    "reviewer_id": user.id,
-                    "reviewer": user.username.clone(),
-                    "source": "codeowners"
-                }),
-            )
-            .await
-            {
-                let error_chain = format!("{error:#}");
-                if let Err(rollback_error) = transaction.rollback().await {
-                    return Err(error).context(format!(
-                        "CODEOWNER @{owner} timeline write failed and its reviewer request could \
-                         not be rolled back: {rollback_error}"
-                    ));
+                };
+                let request = pr_reviewer_request_ops::create(&*transaction, request).await?;
+                let recorded = rg_db::ops::pr_event_ops::record_in(
+                    &transaction,
+                    pr_id,
+                    Some(requested_by_id),
+                    "reviewer_requested",
+                    None,
+                    serde_json::json!({
+                        "request_id": request.id,
+                        "reviewer_id": user.id,
+                        "reviewer": user.username.clone(),
+                        "source": "codeowners"
+                    }),
+                );
+                match recorded.await {
+                    Ok(_) => {
+                        transaction.commit("CODEOWNER reviewer request").await?;
+                        Ok(None)
+                    }
+                    Err(error) if rg_db::is_retryable_transaction_error_anyhow(&error) => {
+                        Err(error)
+                    }
+                    Err(error) => match transaction.rollback().await {
+                        Ok(()) => Ok(Some(error)),
+                        Err(rollback_error) => Err(error).context(format!(
+                            "CODEOWNER @{owner} timeline write failed and its reviewer request \
+                             could not be rolled back: {rollback_error:#}"
+                        )),
+                    },
                 }
+            };
+            let unrecorded =
+                rg_db::contention::retry_transaction("request a CODEOWNER's review", request)
+                    .await?;
+            if let Some(error) = unrecorded {
                 tracing::error!(
                     repo_id = repository.id,
                     pr_id,
                     reviewer_id = user.id,
                     reviewer = %user.username,
                     line,
-                    error = %error_chain,
+                    error = %format!("{error:#}"),
                     "CODEOWNER reviewer request was rolled back because its timeline event could not be recorded"
                 );
                 continue;
             }
-            transaction
-                .commit()
-                .await
-                .context("db: commit CODEOWNER reviewer request")?;
             crate::review::service::notify_review_requested(
                 &pools,
                 pr_id,
@@ -2233,6 +2237,7 @@ mod tests {
                 original_author: NotSet,
                 original_author_id: NotSet,
                 original_service: NotSet,
+                closing_issues: sea_orm::NotSet,
             },
         )
         .await
@@ -2396,6 +2401,7 @@ mod tests {
                 original_author: NotSet,
                 original_author_id: NotSet,
                 original_service: NotSet,
+                closing_issues: sea_orm::NotSet,
             },
         )
         .await

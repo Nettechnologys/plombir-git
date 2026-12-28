@@ -36,6 +36,11 @@ pub struct Model {
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
     pub closed_at: Option<DateTimeUtc>,
+    /// The pull request whose merge closed this issue. `None` when somebody
+    /// closed it by hand, and once it is open again. Clients are told its number
+    /// instead.
+    #[serde(skip)]
+    pub closed_by_pull_id: Option<i64>,
     pub deleted_at: Option<DateTimeUtc>,
 }
 

@@ -12,8 +12,9 @@ use anyhow::{Context, Result};
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
+use super::repo_redirect_ops::{self, Namespace};
 use super::{org_ops, user_ops};
-use crate::entities::{repo_collaborator, repository, user};
+use crate::entities::{organization, repo_collaborator, repository, user};
 use crate::user_grants;
 
 /// Whoever asked for the write may not, or not any more.
@@ -28,6 +29,14 @@ pub enum NotAdministrator {
     Instance,
     #[error("only the repository owner can do this")]
     Owner,
+    /// Not in a namespace of this kind, or not on a role this low.
+    #[error("you may not create a repository under this owner")]
+    Newcomer,
+    #[error(
+        "that name still leads to a repository that used to have it; only the account or the \
+         organization's owners and admins may reuse it"
+    )]
+    FollowedAddress,
 }
 
 /// Who asks for a change of a repository, and the right it takes.
@@ -78,6 +87,70 @@ pub(super) async fn ask_again(
         (false, Asker::Administrator(_)) => Err(NotAdministrator::Repository.into()),
         (false, Asker::Owner(_)) => Err(NotAdministrator::Owner.into()),
     }
+}
+
+/// Whether a member holding `role` may bring a repository into `org` — create
+/// it there, fork or transfer it in, import it.
+///
+/// The one place that decides it, for every door and for the clients the API
+/// tells: a new repository takes a name in the organization's namespace, so it
+/// is a right over the organization and not something membership brings along,
+/// unless an owner has said so for this organization.
+pub fn may_create_repositories(org: &organization::Model, role: &str) -> bool {
+    may_reuse_addresses(role) || (org.members_can_create_repos && role == "member")
+}
+
+/// Whether a member holding `role` may give a repository a name that still
+/// leads to another one, left behind by a rename or a transfer.
+///
+/// Whoever follows that address arrives at the new repository from then on
+/// (audit finding F6). That is why `members_can_create_repos` does not reach
+/// this far: it hands out free names.
+pub fn may_reuse_addresses(role: &str) -> bool {
+    matches!(role, "owner" | "admin")
+}
+
+/// [`NotAdministrator`] if `by` has not the right any more to give a repository the
+/// address `name` in `namespace`, which `transaction` holds if it is an organization's.
+/// `resident` is the repository that has been in that namespace and only changes its
+/// name; one that comes from outside takes the right to create one as well.
+///
+/// An organization that is gone took everybody's role with it. That is no refusal:
+/// whoever writes the row finds it closed and says so.
+pub(super) async fn ask_for_address(
+    transaction: &DatabaseTransaction,
+    namespace: Namespace,
+    name: &str,
+    resident: Option<i64>,
+    by: i64,
+) -> Result<()> {
+    let governs = match namespace {
+        Namespace::User(id) => id == by,
+        Namespace::Org(org_id) => {
+            let org = organization::Entity::find_by_id(org_id)
+                .filter(organization::Column::DeletedAt.is_null())
+                .one(transaction)
+                .await
+                .context("db: read the organization a repository comes into")?;
+            let Some(org) = org else { return Ok(()) };
+            let role = org_ops::find_org_member(transaction, org_id, by)
+                .await?
+                .map(|member| member.role);
+            let role = role.as_deref();
+            if resident.is_none() && !role.is_some_and(|role| may_create_repositories(&org, role)) {
+                return Err(NotAdministrator::Newcomer.into());
+            }
+            role.is_some_and(may_reuse_addresses)
+        }
+    };
+    let followed = !governs
+        && repo_redirect_ops::target(transaction, namespace, name)
+            .await?
+            .is_some_and(|target| Some(target.id) != resident);
+    if followed {
+        return Err(NotAdministrator::FollowedAddress.into());
+    }
+    Ok(())
 }
 
 /// The organization to lock for a write to `repo_id`. It only says that, and is asked

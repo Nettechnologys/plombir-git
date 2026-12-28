@@ -104,6 +104,7 @@ async fn create_pr_suggestion(
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await

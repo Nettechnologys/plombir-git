@@ -4,7 +4,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
-use sea_orm::{EntityTrait, TransactionTrait};
+use sea_orm::EntityTrait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use utoipa::ToSchema;
@@ -1683,39 +1683,9 @@ pub async fn request_reviewer(
         Err(error) => return AppError::from(error).into_response(),
     }
 
-    let model = rg_db::entities::pr_reviewer_request::ActiveModel {
-        id: sea_orm::NotSet,
-        pr_id: sea_orm::Set(pr.id),
-        reviewer_id: sea_orm::Set(reviewer.id),
-        requested_by_id: sea_orm::Set(actor_id),
-        created_at: sea_orm::Set(chrono::Utc::now()),
-    };
-    let transaction = match state.db.begin().await {
-        Ok(transaction) => transaction,
-        Err(error) => return AppError::from(error).into_response(),
-    };
-    match rg_db::ops::pr_reviewer_request_ops::create(&transaction, model).await {
+    let requested = rg_core::review::service::request_review(&state.db, &pr, &reviewer, actor_id);
+    match requested.await {
         Ok(request) => {
-            if let Err(error) = rg_db::ops::pr_event_ops::record(
-                &transaction,
-                repo_model.id,
-                pr.id,
-                Some(actor_id),
-                "reviewer_requested",
-                None,
-                serde_json::json!({
-                    "request_id": request.id,
-                    "reviewer_id": request.reviewer_id,
-                    "reviewer": reviewer.username
-                }),
-            )
-            .await
-            {
-                return AppError::from(error).into_response();
-            }
-            if let Err(error) = transaction.commit().await {
-                return AppError::from(error).into_response();
-            }
             rg_core::review::service::notify_review_requested(
                 &state.db_pools(),
                 pr.id,
@@ -1764,7 +1734,7 @@ pub async fn remove_requested_reviewer(
         actor_id: actor_gate,
     }: RepoAuthRead,
 ) -> impl IntoResponse {
-    let (repo_model, actor_id, pr) =
+    let (_, actor_id, pr) =
         match require_pr_manager(&state, repo_gate, actor_gate, &owner, &repo, number).await {
             Ok(result) => result,
             Err(error) => return error.into_response(),
@@ -1774,34 +1744,11 @@ pub async fn remove_requested_reviewer(
         Ok(None) => return AppError::not_found("requested reviewer not found").into_response(),
         Err(error) => return AppError::from(error).into_response(),
     };
-    let transaction = match state.db.begin().await {
-        Ok(transaction) => transaction,
-        Err(error) => return AppError::from(error).into_response(),
-    };
-    match rg_db::ops::pr_reviewer_request_ops::delete(&transaction, pr.id, reviewer.id).await {
-        Ok(0) => AppError::not_found("requested reviewer not found").into_response(),
-        Ok(_) => {
-            if let Err(error) = rg_db::ops::pr_event_ops::record(
-                &transaction,
-                repo_model.id,
-                pr.id,
-                Some(actor_id),
-                "reviewer_removed",
-                None,
-                serde_json::json!({
-                    "reviewer_id": reviewer.id,
-                    "reviewer": reviewer.username
-                }),
-            )
-            .await
-            {
-                return AppError::from(error).into_response();
-            }
-            if let Err(error) = transaction.commit().await {
-                return AppError::from(error).into_response();
-            }
-            StatusCode::NO_CONTENT.into_response()
-        }
+    match rg_core::review::service::withdraw_review_request(&state.db, &pr, &reviewer, actor_id)
+        .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => AppError::not_found("requested reviewer not found").into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
 }

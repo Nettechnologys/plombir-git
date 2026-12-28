@@ -4181,6 +4181,7 @@ mod tests {
                 original_author: NotSet,
                 original_author_id: NotSet,
                 original_service: NotSet,
+                closing_issues: sea_orm::NotSet,
             },
         )
         .await
@@ -4825,11 +4826,15 @@ mod tests {
             .await
             .expect("read")
             .expect("the first pull request");
-        assert!(
-            rg_db::ops::pull_request_ops::claim_merge(&lag.db, first.id, "merge", None)
-                .await
-                .expect("claim it for a merge")
-        );
+        assert!(rg_db::ops::pull_request_ops::claim_merge(
+            &lag.db,
+            first.id,
+            "merge",
+            None,
+            |_| Vec::new()
+        )
+        .await
+        .expect("claim it for a merge"));
 
         let merge_fails = async {
             loop {

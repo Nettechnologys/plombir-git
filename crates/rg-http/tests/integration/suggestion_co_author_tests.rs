@@ -95,6 +95,7 @@ async fn applied_suggestions_credit_every_other_suggestion_author_once() {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await

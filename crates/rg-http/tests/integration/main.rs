@@ -164,6 +164,7 @@ mod maintenance_mode_tests;
 mod malformed_client_ref_tests;
 mod mcp_content_tools_tests;
 mod mcp_route_coverage_tests;
+mod merge_closes_issues_tests;
 mod merge_queue_cancel_status_tests;
 mod merge_queue_ci_tests;
 mod merge_queue_enqueue_cascade_tests;
@@ -375,6 +376,7 @@ mod request_cancellation_tests;
 mod request_log_tests;
 
 mod interrupted_operation_tests;
+mod pr_event_writer_guard;
 
 mod repository_name_key_tests;
 

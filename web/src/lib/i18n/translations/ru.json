@@ -874,6 +874,7 @@
     "empty_all": "Задач пока нет.",
     "meta": "№{number} · {author} · {date}",
     "opened_by": "Автор: {author} · {date}",
+    "closed_in": "Закрыта пул-реквестом",
     "commented": "{author} · комментарий от {date}",
     "state_label": {
       "open": "открыто",
