@@ -780,6 +780,11 @@ deploy:
   names the pipeline it waits for. One pipeline waits at most: a newer one takes
   the place of the one that waited, which is `canceled` with the reason in the
   log of its jobs.
+- Newer is the commit, not the moment. If the server comes to an older commit of a
+  branch, a tag or a pull request only when the pipeline of a newer one is in the group,
+  that pipeline stays, and the one of the older commit is `canceled` with the reason in
+  the log of its jobs. A run that a person starts or retries takes its place whatever
+  its commit is.
 - A group is also busy while a registered runner stops a job of a canceled
   pipeline, or one that `fail-fast` canceled. The runner hears of it within
   fifteen seconds and reports when the job has stopped; a job in Docker has when

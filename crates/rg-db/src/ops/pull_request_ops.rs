@@ -34,7 +34,7 @@ pub async fn lock_by_id_for_update(
 
 /// Find a PR by (repo_id, number).
 pub async fn find_by_repo_and_number(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     repo_id: i64,
     number: i64,
 ) -> Result<Option<PullRequest>> {

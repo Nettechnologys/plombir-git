@@ -1114,6 +1114,7 @@ pub async fn trigger_pipeline(
     match state
         .ci_engine
         .trigger_pipeline(rg_core::ci::TriggerPipelineParams {
+            by_hand: true,
             db: &state.db,
             repo_root: &state.repo_root,
             repo_path: &repo_path,
@@ -1275,6 +1276,7 @@ pub async fn retry_pipeline(
     match state
         .ci_engine
         .trigger_pipeline(rg_core::ci::TriggerPipelineParams {
+            by_hand: true,
             db: &state.db,
             repo_root: &state.repo_root,
             repo_path: &repo_path,

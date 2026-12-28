@@ -2143,8 +2143,9 @@ is `''`, is grouped by its ref.
 Without `cancel-in-progress: true` a run whose group is busy waits, `pending`,
 until the one before it has finished, and its page names the pipeline it waits
 for. As on GitHub, one run waits at most: a newer one takes the place of the one
-that waited, which is `canceled` with the reason in the log of its jobs. The name
-of a group is compared without regard to case. A run that stopped at an approval
+that waited, which is `canceled` with the reason in the log of its jobs. A run of an
+older commit that starts late does not take the place of a newer one, nor cancel it.
+The name of a group is compared without regard to case. A run that stopped at an approval
 still holds its group. A run also waits until the jobs of a canceled one have
 really stopped, on a registered runner for five minutes at most
 ([details](ci.md#concurrency)). GitHub's `queue:` is not supported and is refused by name,

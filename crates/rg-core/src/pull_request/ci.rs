@@ -385,6 +385,7 @@ pub async fn trigger_pull_request_ci(
     let pipeline_id = match ci
         .trigger
         .trigger_pipeline(crate::ci::TriggerPipelineParams {
+            by_hand: false,
             db,
             repo_root,
             repo_path: &repo_path,
