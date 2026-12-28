@@ -184,9 +184,9 @@ jobs:
   rust:
     name: Rust tests and migration smoke
     runs-on: ubuntu-latest
-    # On a slow machine without a cache every step passes in just under an hour,
-    # and saving the cache for the next run comes after them.
-    timeout-minutes: 90
+    # On a slow machine without a cache the job has taken 80 minutes, and saving
+    # the cache for the next run comes after every step.
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -522,7 +522,7 @@ jobs:
   postgres-smoke:
     name: PostgreSQL migration, CRUD and FTS smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         # PostgreSQL 18.6. Pinned by the multi-platform index digest so a rerun
@@ -556,30 +556,40 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Every test of the steps below, built once. The features of a dependency
+      # are those that the packages named with `-p` ask for together, so a step
+      # that names fewer packages builds most of them a second time: with a set
+      # of its own for each step that was most of this job. So each step names
+      # the same five packages, and which test it runs its filter says.
+      - name: Build the tests
+        run: >-
+          cargo test --no-run -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6
+          --lib --bins --test integration --test multi_backend_smoke
+
       # First, deliberately: this reproduces the original failure only while the
       # database is still empty, because that is when concurrent migrators race
       # inside `CREATE TABLE`. Every step below leaves the schema applied, after
       # which the same test can only prove that the lock path does not break a
       # no-op run.
       - name: Prove concurrent PostgreSQL migrators are serialized
-        run: "cargo test -p rg-db -j 6 --test integration server_migration_serialization:: -- --ignored --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration server_migration_serialization:: -- --ignored --nocapture"
 
       # Second, while no step has written an account yet: the guard reads every
       # administrator on the instance, so the race needs a database with none.
       - name: Prove racing removals keep a PostgreSQL instance administered
-        run: "cargo test -p rg-db -j 6 --test integration last_administrator_guard:: -- --ignored --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration last_administrator_guard:: -- --ignored --nocapture"
 
       - name: Prove an account deletion and an organization handover wait on PostgreSQL
-        run: "cargo test -p rg-db -j 6 --test integration org_member_removal_guards:: -- --ignored --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration org_member_removal_guards:: -- --ignored --nocapture"
 
       - name: Prove a member leaving and a repository transfer wait on PostgreSQL
-        run: "cargo test -p rg-db -j 6 --test integration namespace_lock_order:: -- --ignored --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration namespace_lock_order:: -- --ignored --nocapture"
 
       # The claim that the migration lock removed the need for `--test-threads=1`
       # on a server backend: this file's tests migrate the same database in
       # parallel, which is exactly what used to collide.
       - name: Prove a parallel rg-db test file migrates PostgreSQL safely
-        run: "cargo test -p rg-db -j 6 --test integration password_reset_token_single_use:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration password_reset_token_single_use:: -- --nocapture"
 
       # Single-use and compare-and-swap are claims the *database* arbitrates, so
       # they are claims about each backend. Both files honour
@@ -587,56 +597,56 @@ jobs:
       # SQLite answers `SUM(integer)` with an INTEGER; this backend does not,
       # and only a non-NULL total exposes the difference.
       - name: Prove integer SUM aggregates decode on PostgreSQL
-        run: "cargo test -p rg-db -j 6 --test integration aggregate_sums_decode:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration aggregate_sums_decode:: -- --nocapture"
 
       - name: Prove notification channels and queue state on PostgreSQL
-        run: "cargo test -p rg-db -j 6 --test integration notification_channels_schema:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration notification_channels_schema:: -- --nocapture"
 
       # The page query is a window function over a subquery with a bound rank;
       # a dialect that rejected it would stop every notification. The test
       # dates its rows ten years back, so the job's other rows do not reorder
       # them.
       - name: Prove the notification page query on PostgreSQL
-        run: "cargo test -p rg-db -j 6 --test integration notification_due_order:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration notification_due_order:: -- --nocapture"
 
       # Statements every SQLite test ran and one server backend refused.
       - name: Prove dialect-dependent statements on PostgreSQL
-        run: "cargo test -p rg-db -j 6 --test integration server_dialects:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration server_dialects:: -- --nocapture"
 
       - name: Prove single-use credentials hold on PostgreSQL
         run: >-
-          cargo test -p rg-db -j 6 --test integration -- --nocapture
+          cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration -- --nocapture
           mfa_backup_code_single_use::
           passkey_counter_compare_and_swap::
           totp_step_single_use::
           webauthn_ceremony_single_use::
 
       - name: Prove a runner that is gone takes no job on PostgreSQL
-        run: "cargo test -p rg-db -j 6 --test integration runner_gone_takes_no_job:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration runner_gone_takes_no_job:: -- --nocapture"
 
       - name: Prove PostgreSQL code FTS create/retry boundary
-        run: cargo test -p rg-db-migration -j 6 server_create_preserves_live_rows_and_recovers_after_every_stage -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_create_preserves_live_rows_and_recovers_after_every_stage -- --ignored --nocapture
 
       - name: Prove PostgreSQL CI secret scoping converges and reverses
-        run: cargo test -p rg-db-migration -j 6 server_up_converges_after_an_interrupted_run_and_down_reverses_it -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_up_converges_after_an_interrupted_run_and_down_reverses_it -- --ignored --nocapture
       - name: Instance signing keys migration (carry-over, resumption, single active key)
-        run: cargo test -p rg-db-migration -j 6 server_instance_signing_keys_carry_over_and_resume -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_instance_signing_keys_carry_over_and_resume -- --ignored --nocapture
       - name: Instance signing key lifecycle (rotation CAS, single active key, row checks)
-        run: cargo test -p rg-core -j 6 --lib server_instance_key_lifecycle_holds_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_instance_key_lifecycle_holds_on_a_server_database -- --ignored --nocapture
       - name: Instance signing key establishment by replicas starting together
-        run: cargo test -p rg-core -j 6 --lib server_concurrent_establish_converges_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_concurrent_establish_converges_on_a_server_database -- --ignored --nocapture
 
       - name: Prove PostgreSQL code index refresh boundary
-        run: cargo test -p rg-core -j 6 server_code_index_rebuild_publishes_atomically_without_holding_writers -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_code_index_rebuild_publishes_atomically_without_holding_writers -- --ignored --nocapture
 
       # Server-database tests that no step ran until the ignored-tests gate
       # read this workflow (card_0c68a0dc41e8).
       - name: Prove default-branch and import adoption serialize on PostgreSQL
-        run: cargo test -p rg-core -j 6 --lib adoption_and_settings_serialize_on_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib adoption_and_settings_serialize_on_server_database -- --ignored --nocapture
 
       - name: Prove hook, secret and provider storage limits, and pipelines, on PostgreSQL
         run: >-
-          cargo test -p rg-http --test integration -j 6 -- --ignored --nocapture
+          cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test integration -j 6 -- --ignored --nocapture
           ci_secrets_tag_protection_tests::
           organization_deletion_storage_tests::
           pipeline_publication_tests::
@@ -654,25 +664,25 @@ jobs:
       - name: Prove the issue-comment reference installs over orphans on PostgreSQL
         env:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_exclusive
-        run: cargo test -p rg-db-migration -j 6 --lib the_reference_installs_over_orphans_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib the_reference_installs_over_orphans_on_a_server_database -- --ignored --nocapture
 
       # After the step above, on the same database: it carries the exclusive
       # database on from where that one left it to just before its own migration.
       - name: Prove the agent-run schema arrives over live tokens on PostgreSQL
         env:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_exclusive
-        run: cargo test -p rg-db-migration -j 6 --lib the_schema_arrives_over_live_tokens_and_profiles_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib the_schema_arrives_over_live_tokens_and_profiles_on_a_server_database -- --ignored --nocapture
 
       # The next two carry the same exclusive database on, in migration order.
       - name: Prove imported GitLab merge requests lose their foreign head on PostgreSQL
         env:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_exclusive
-        run: cargo test -p rg-db-migration -j 6 --lib only_imported_merge_requests_lose_their_head_repository_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib only_imported_merge_requests_lose_their_head_repository_on_a_server_database -- --ignored --nocapture
 
       - name: Prove reviews reference their pull request on PostgreSQL
         env:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_exclusive
-        run: cargo test -p rg-db-migration -j 6 --lib the_references_install_over_orphans_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib the_references_install_over_orphans_on_a_server_database -- --ignored --nocapture
 
       # Drops everything in the database it is given, so it gets its own.
       - name: Create a PostgreSQL database to interrupt migrations in
@@ -683,23 +693,23 @@ jobs:
       - name: Prove every migration survives being stopped after any statement on PostgreSQL
         env:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
-        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_finishes_every_migration_stopped_after_any_statement -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_database_finishes_every_migration_stopped_after_any_statement -- --ignored --nocapture
 
       - name: Prove a migration refuses a name taken by something else on PostgreSQL
         env:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
-        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_keeps_what_it_finds_under_a_migrations_name -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_database_keeps_what_it_finds_under_a_migrations_name -- --ignored --nocapture
 
       - name: Prove a tag saved while the tags move is kept on PostgreSQL
         env:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
-        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_keeps_a_tag_saved_while_the_tags_move -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_database_keeps_a_tag_saved_while_the_tags_move -- --ignored --nocapture
 
       - name: Prove servers and an encryption key rotation keep apart on PostgreSQL
-        run: cargo test -p rg-db -j 6 --lib servers_run_side_by_side_and_never_beside_a_rotation -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib servers_run_side_by_side_and_never_beside_a_rotation -- --ignored --nocapture
 
       - name: Prove rotate-encryption-key refuses beside a server on PostgreSQL
-        run: cargo test -p rg-cli -j 6 rotate_encryption_key_refuses_a_database_a_server_runs_on -- --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --bins rotate_encryption_key_refuses_a_database_a_server_runs_on -- --nocapture
 
       # Rotates every secret in the database it is given, so it gets its own.
       - name: Create a PostgreSQL database to rotate the encryption key of
@@ -710,36 +720,38 @@ jobs:
       - name: Prove every secret opens after a rotation on PostgreSQL
         env:
           PLOMBIR_GIT_TEST_ROTATION_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_rotation
-        run: cargo test -p rg-core --test integration -j 6 a_server_database_rotates_once_its_server_is_gone -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test integration -j 6 a_server_database_rotates_once_its_server_is_gone -- --ignored --nocapture
 
       - name: Run PostgreSQL runtime smoke
-        run: cargo test -p rg-core --test multi_backend_smoke -j 6 -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test multi_backend_smoke -j 6 -- --ignored --nocapture
 
       - name: Prove remote values and repository credential retirement on PostgreSQL
-        run: "cargo test -p rg-http --test integration -j 6 remote_storage_lifecycle_tests:: -- --ignored --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test integration -j 6 remote_storage_lifecycle_tests:: -- --ignored --nocapture"
 
       # PostgreSQL compares repository names exactly; the folded key is what
       # makes `payments` next to `Payments` a conflict here (card_552648b36416).
       - name: Prove a repository name is taken in any case on PostgreSQL
-        run: "cargo test -p rg-http --test integration -j 6 repo_name_case_tests:: -- --ignored --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test integration -j 6 repo_name_case_tests:: -- --ignored --nocapture"
 
       - name: Prove remote column widening keeps live PostgreSQL rows
-        run: cargo test -p rg-db --test integration -j 6 widened_columns_keep_live_rows_and_hold_accepted_values -- --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test integration -j 6 widened_columns_keep_live_rows_and_hold_accepted_values -- --nocapture
 
       - name: Prove large webhook deliveries remain replayable on PostgreSQL
-        run: cargo test -p rg-core -j 6 large_delivery_is_journaled_and_replayable_on_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib large_delivery_is_journaled_and_replayable_on_server_database -- --ignored --nocapture
 
       # Last because the focused migration test replaces only package_files in
       # this disposable database to exercise the pre-migration schema directly.
       - name: Prove package filename uniqueness on PostgreSQL
         env:
           PLOMBIR_GIT_PACKAGE_FILE_MIGRATION_TEST_DATABASE_URL: ${{ env.PLOMBIR_GIT_TEST_DATABASE_URL }}
-        run: cargo test -p rg-db-migration -j 6 one_filename_per_version_is_owned_by_the_database -- --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib one_filename_per_version_is_owned_by_the_database -- --nocapture
 
   mysql-smoke:
     name: MySQL migration, CRUD and FTS smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A slow machine without a cache took 30 minutes and was stopped, before the
+    # tests were built once.
+    timeout-minutes: 45
     services:
       mysql:
         # MySQL 8.4.13, pinned by digest for the reason given on postgres-smoke.
@@ -770,6 +782,12 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Once for all the steps, as in postgres-smoke: each names the same packages.
+      - name: Build the tests
+        run: >-
+          cargo test --no-run -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6
+          --lib --bins --test integration --test multi_backend_smoke
+
       # While the server is as it comes: the next step lifts what it refuses. The
       # database is left without a table for the steps after it.
       - name: Prove a MySQL that allows no triggers is refused before the first migration
@@ -778,7 +796,7 @@ jobs:
         # Managed servers often want a primary key on every table as well.
         run: |
           docker exec "${{ job.services.mysql.id }}" mysql -uroot -proot -e "SET GLOBAL sql_require_primary_key = ON"
-          cargo test -p rg-db-migration -j 6 a_server_that_allows_no_triggers_is_refused_before_the_first_migration -- --ignored --nocapture
+          cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_that_allows_no_triggers_is_refused_before_the_first_migration -- --ignored --nocapture
           docker exec "${{ job.services.mysql.id }}" mysql -uroot -proot -e "SET GLOBAL sql_require_primary_key = OFF"
 
       - name: Allow the migration account to create triggers with binary logging
@@ -790,21 +808,21 @@ jobs:
       # First test step, for the same reason as in the PostgreSQL job: concurrent
       # migrators only collide while the schema is still absent.
       - name: Prove concurrent MySQL migrators are serialized
-        run: "cargo test -p rg-db -j 6 --test integration server_migration_serialization:: -- --ignored --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration server_migration_serialization:: -- --ignored --nocapture"
 
       # Second, while no step has written an account yet: the guard reads every
       # administrator on the instance, so the race needs a database with none.
       - name: Prove racing removals keep a MySQL instance administered
-        run: "cargo test -p rg-db -j 6 --test integration last_administrator_guard:: -- --ignored --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration last_administrator_guard:: -- --ignored --nocapture"
 
       - name: Prove an account deletion and an organization handover wait on MySQL
-        run: "cargo test -p rg-db -j 6 --test integration org_member_removal_guards:: -- --ignored --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration org_member_removal_guards:: -- --ignored --nocapture"
 
       - name: Prove a member leaving and a repository transfer wait on MySQL
-        run: "cargo test -p rg-db -j 6 --test integration namespace_lock_order:: -- --ignored --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration namespace_lock_order:: -- --ignored --nocapture"
 
       - name: Prove a parallel rg-db test file migrates MySQL safely
-        run: "cargo test -p rg-db -j 6 --test integration password_reset_token_single_use:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration password_reset_token_single_use:: -- --nocapture"
 
       # MySQL is the backend that makes this worth a step of its own: it counts
       # *changed* rows rather than matched ones, so a compare-and-swap that
@@ -813,59 +831,59 @@ jobs:
       # SQLite answers `SUM(integer)` with an INTEGER; this backend does not,
       # and only a non-NULL total exposes the difference.
       - name: Prove integer SUM aggregates decode on MySQL
-        run: "cargo test -p rg-db -j 6 --test integration aggregate_sums_decode:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration aggregate_sums_decode:: -- --nocapture"
 
       - name: Prove notification channels and queue state on MySQL
-        run: "cargo test -p rg-db -j 6 --test integration notification_channels_schema:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration notification_channels_schema:: -- --nocapture"
 
       # The page query is a window function over a subquery with a bound rank;
       # a dialect that rejected it would stop every notification. The test
       # dates its rows ten years back, so the job's other rows do not reorder
       # them.
       - name: Prove the notification page query on MySQL
-        run: "cargo test -p rg-db -j 6 --test integration notification_due_order:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration notification_due_order:: -- --nocapture"
 
       # Statements every SQLite test ran and one server backend refused.
       - name: Prove dialect-dependent statements on MySQL
-        run: "cargo test -p rg-db -j 6 --test integration server_dialects:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration server_dialects:: -- --nocapture"
 
       - name: Prove single-use credentials hold on MySQL
         run: >-
-          cargo test -p rg-db -j 6 --test integration -- --nocapture
+          cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration -- --nocapture
           mfa_backup_code_single_use::
           passkey_counter_compare_and_swap::
           totp_step_single_use::
           webauthn_ceremony_single_use::
 
       - name: Prove a runner that is gone takes no job on MySQL
-        run: "cargo test -p rg-db -j 6 --test integration runner_gone_takes_no_job:: -- --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration runner_gone_takes_no_job:: -- --nocapture"
 
       - name: Prove MySQL FTS migration maintenance boundary
-        run: cargo test -p rg-db-migration -j 6 mysql_fts_maintenance_holds_an_offline_boundary -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib mysql_fts_maintenance_holds_an_offline_boundary -- --ignored --nocapture
 
       - name: Prove MySQL code FTS create/retry boundary
-        run: cargo test -p rg-db-migration -j 6 server_create_preserves_live_rows_and_recovers_after_every_stage -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_create_preserves_live_rows_and_recovers_after_every_stage -- --ignored --nocapture
 
       - name: Prove MySQL CI secret scoping converges and reverses
-        run: cargo test -p rg-db-migration -j 6 server_up_converges_after_an_interrupted_run_and_down_reverses_it -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_up_converges_after_an_interrupted_run_and_down_reverses_it -- --ignored --nocapture
       - name: Instance signing keys migration (carry-over, resumption, single active key)
-        run: cargo test -p rg-db-migration -j 6 server_instance_signing_keys_carry_over_and_resume -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_instance_signing_keys_carry_over_and_resume -- --ignored --nocapture
       - name: Instance signing key lifecycle (rotation CAS, single active key, row checks)
-        run: cargo test -p rg-core -j 6 --lib server_instance_key_lifecycle_holds_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_instance_key_lifecycle_holds_on_a_server_database -- --ignored --nocapture
       - name: Instance signing key establishment by replicas starting together
-        run: cargo test -p rg-core -j 6 --lib server_concurrent_establish_converges_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_concurrent_establish_converges_on_a_server_database -- --ignored --nocapture
 
       - name: Prove MySQL code index refresh boundary
-        run: cargo test -p rg-core -j 6 server_code_index_rebuild_publishes_atomically_without_holding_writers -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib server_code_index_rebuild_publishes_atomically_without_holding_writers -- --ignored --nocapture
 
       # Server-database tests that no step ran until the ignored-tests gate
       # read this workflow (card_0c68a0dc41e8).
       - name: Prove default-branch and import adoption serialize on MySQL
-        run: cargo test -p rg-core -j 6 --lib adoption_and_settings_serialize_on_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib adoption_and_settings_serialize_on_server_database -- --ignored --nocapture
 
       - name: Prove hook, secret and provider storage limits, and pipelines, on MySQL
         run: >-
-          cargo test -p rg-http --test integration -j 6 -- --ignored --nocapture
+          cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test integration -j 6 -- --ignored --nocapture
           ci_secrets_tag_protection_tests::
           organization_deletion_storage_tests::
           pipeline_publication_tests::
@@ -884,25 +902,25 @@ jobs:
       - name: Prove the issue-comment reference installs over orphans on MySQL
         env:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_exclusive
-        run: cargo test -p rg-db-migration -j 6 --lib the_reference_installs_over_orphans_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib the_reference_installs_over_orphans_on_a_server_database -- --ignored --nocapture
 
       # After the step above, on the same database: it carries the exclusive
       # database on from where that one left it to just before its own migration.
       - name: Prove the agent-run schema arrives over live tokens on MySQL
         env:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_exclusive
-        run: cargo test -p rg-db-migration -j 6 --lib the_schema_arrives_over_live_tokens_and_profiles_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib the_schema_arrives_over_live_tokens_and_profiles_on_a_server_database -- --ignored --nocapture
 
       # The next two carry the same exclusive database on, in migration order.
       - name: Prove imported GitLab merge requests lose their foreign head on MySQL
         env:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_exclusive
-        run: cargo test -p rg-db-migration -j 6 --lib only_imported_merge_requests_lose_their_head_repository_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib only_imported_merge_requests_lose_their_head_repository_on_a_server_database -- --ignored --nocapture
 
       - name: Prove reviews reference their pull request on MySQL
         env:
           PLOMBIR_GIT_TEST_EXCLUSIVE_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_exclusive
-        run: cargo test -p rg-db-migration -j 6 --lib the_references_install_over_orphans_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib the_references_install_over_orphans_on_a_server_database -- --ignored --nocapture
 
       # MySQL commits each DDL statement by itself, so this is where a migration
       # can be left half done. Drops everything in the database it is given.
@@ -915,26 +933,26 @@ jobs:
       - name: Prove every migration survives being stopped after any statement on MySQL
         env:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_interrupted
-        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_finishes_every_migration_stopped_after_any_statement -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_database_finishes_every_migration_stopped_after_any_statement -- --ignored --nocapture
 
       - name: Prove a migration refuses a name taken by something else on MySQL
         env:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_interrupted
-        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_keeps_what_it_finds_under_a_migrations_name -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_database_keeps_what_it_finds_under_a_migrations_name -- --ignored --nocapture
 
       - name: Prove a tag saved while the tags move is kept on MySQL
         env:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_interrupted
-        run: cargo test -p rg-db-migration -j 6 --lib a_server_database_keeps_a_tag_saved_while_the_tags_move -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_database_keeps_a_tag_saved_while_the_tags_move -- --ignored --nocapture
 
       - name: Prove servers and an encryption key rotation keep apart on MySQL
-        run: cargo test -p rg-db -j 6 --lib servers_run_side_by_side_and_never_beside_a_rotation -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib servers_run_side_by_side_and_never_beside_a_rotation -- --ignored --nocapture
 
       - name: Prove an exact name is found through its index on MySQL
-        run: cargo test -p rg-db -j 6 --lib an_exact_name_is_found_through_the_same_index_on_a_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib an_exact_name_is_found_through_the_same_index_on_a_server_database -- --ignored --nocapture
 
       - name: Prove rotate-encryption-key refuses beside a server on MySQL
-        run: cargo test -p rg-cli -j 6 rotate_encryption_key_refuses_a_database_a_server_runs_on -- --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --bins rotate_encryption_key_refuses_a_database_a_server_runs_on -- --nocapture
 
       # Rotates every secret in the database it is given, so it gets its own.
       - name: Create a MySQL database to rotate the encryption key of
@@ -946,37 +964,37 @@ jobs:
       - name: Prove every secret opens after a rotation on MySQL
         env:
           PLOMBIR_GIT_TEST_ROTATION_DATABASE_URL: mysql://plombir_git:plombir_git@127.0.0.1:3306/plombir_git_rotation
-        run: cargo test -p rg-core --test integration -j 6 a_server_database_rotates_once_its_server_is_gone -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test integration -j 6 a_server_database_rotates_once_its_server_is_gone -- --ignored --nocapture
 
       - name: Run MySQL runtime smoke
-        run: cargo test -p rg-core --test multi_backend_smoke -j 6 -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test multi_backend_smoke -j 6 -- --ignored --nocapture
 
       - name: Prove remote values and repository credential retirement on MySQL
-        run: "cargo test -p rg-http --test integration -j 6 remote_storage_lifecycle_tests:: -- --ignored --nocapture"
+        run: "cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test integration -j 6 remote_storage_lifecycle_tests:: -- --ignored --nocapture"
 
       # MySQL's default collation hands one repository to several spellings of
       # its address, and only here can a durable key built from the request's
       # spelling show (card_7e82c1b1f642, card_3f1936e7d4a7, card_3b3d49c60ab1).
       - name: Prove storage follows the rows' spelling, and names fold, on MySQL
         run: >-
-          cargo test -p rg-http --test integration -j 6 -- --ignored --nocapture
+          cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test integration -j 6 -- --ignored --nocapture
           oci_namespace_spelling_tests::
           repo_rebind_spelling_tests::
           repo_name_case_tests::
           repo_address_spelling_tests::
 
       - name: Prove remote column widening keeps live MySQL rows
-        run: cargo test -p rg-db --test integration -j 6 widened_columns_keep_live_rows_and_hold_accepted_values -- --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli --test integration -j 6 widened_columns_keep_live_rows_and_hold_accepted_values -- --nocapture
 
       - name: Prove large webhook deliveries remain replayable on MySQL
-        run: cargo test -p rg-core -j 6 large_delivery_is_journaled_and_replayable_on_server_database -- --ignored --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib large_delivery_is_journaled_and_replayable_on_server_database -- --ignored --nocapture
 
       # Last for the same reason as PostgreSQL: this is an isolated schema
       # migration proof, not another consumer of the runtime-smoke fixtures.
       - name: Prove package filename uniqueness on MySQL
         env:
           PLOMBIR_GIT_PACKAGE_FILE_MIGRATION_TEST_DATABASE_URL: ${{ env.PLOMBIR_GIT_TEST_DATABASE_URL }}
-        run: cargo test -p rg-db-migration -j 6 one_filename_per_version_is_owned_by_the_database -- --nocapture
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib one_filename_per_version_is_owned_by_the_database -- --nocapture
 
   # What a person does on a forge, over HTTP, on each of the three databases:
   # an issue and its notification, a pull request to its merge, a push to the
