@@ -35,6 +35,8 @@ mod budget;
 pub mod condition;
 pub mod config;
 pub mod gitea_actions;
+#[cfg(test)]
+mod job_group_tests;
 mod job_row;
 mod matrix;
 mod permissions;
@@ -44,7 +46,7 @@ use crate::budget::Budget;
 use crate::job_row::{JobRow, Start};
 use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
-use rg_db::ops::pipeline_concurrency_ops::EndedPipeline;
+use rg_db::ops::pipeline_concurrency_ops::{EndedPipeline, Joining};
 use rg_process::ci_condition::end_of_expression;
 use rg_process::ci_steps::named;
 use rg_process::step_text::{edit_pieces, is_no_code, TextPiece};
@@ -388,7 +390,7 @@ impl rg_core::ci::CiTrigger for CiEngine {
         job: &'a rg_db::entities::pipeline_job::Model,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<EndedPipeline>>> + Send + 'a>>
     {
-        Box::pin(decide_deferred_condition(db, job))
+        Box::pin(decide_deferred_condition(db, job, true))
     }
 
     fn trigger_pipeline<'a>(
@@ -1119,7 +1121,7 @@ async fn trigger_pipeline_with_barrier_and_engine(
             ended = rg_db::ops::pipeline_concurrency_ops::make_room_for_a_pipeline(
                 &tx,
                 repo_id,
-                rg_db::ops::pipeline_concurrency_ops::Joining {
+                Joining {
                     group,
                     cancel_in_progress: concurrency.cancel_in_progress,
                     // The embedded runner walks its pipelines to their end.
@@ -1763,7 +1765,8 @@ async fn create_variant_jobs(
         trigger_type,
         ..
     } = *rows;
-    for variant in variants {
+    let number_of_variants = variants.len();
+    for (variant_index, variant) in variants.into_iter().enumerate() {
         let of_no_variant;
         let written_for_all = if variant.refused.is_some() {
             of_no_variant = without_what_it_runs_with(job_config);
@@ -2024,28 +2027,48 @@ async fn create_variant_jobs(
             .or(field_refused)
             .or(refused);
         let must_not_start = call_refused || refused.is_some();
-        let start = if should_run && (waits_for_a_job(job_config) || must_not_start) {
+        let concurrency = job_config.concurrency.clone();
+        let start = if should_run
+            && (waits_for_a_job(job_config) || must_not_start || concurrency.is_some())
+        {
             // Held until its stage is reached: then it runs, or is skipped
             // because its condition is false or a job it depends on failed or was
             // skipped, or fails for a value its script, or the call that brings
-            // it, cannot be given.
+            // it, cannot be given. It joins its concurrency group only then, too.
             // Its environment is attached only if it runs, so a job that is
             // skipped never asks anyone for an approval.
             let condition = job_config.condition.clone().filter(|_| own.is_none());
             let reads_context =
                 condition.is_some() || calls.iter().any(|call| call.condition.is_some());
+            let mut context = std::collections::BTreeMap::new();
+            if reads_context || concurrency.is_some() {
+                context.extend(condition_context);
+            }
+            if !reads_context {
+                // No group reads one.
+                context.retain(|name, _| !name.starts_with("env."));
+            }
+            if concurrency.is_some() {
+                let strategy = job_config.matrix_strategy.unwrap_or_default();
+                let at_once = strategy.max_parallel.map(|most| most as usize);
+                let values = [
+                    strategy.fail_fast.to_string(),
+                    variant_index.to_string(),
+                    number_of_variants.to_string(),
+                    at_once.unwrap_or(number_of_variants).to_string(),
+                ];
+                let names = gitea_actions::STRATEGY_KEYS.map(str::to_owned);
+                context.extend(names.into_iter().zip(values));
+            }
             let held = HeldJob {
                 condition,
                 needed_calls: condition_calls(job_config),
                 needs,
                 calls,
-                context: if reads_context {
-                    condition_context.into_iter().collect()
-                } else {
-                    Default::default()
-                },
+                context,
                 environment: environment.map(|(name, _)| name.into()),
                 refused,
+                concurrency,
             };
             Start::Held(paid(
                 serde_json::to_string(&held).context("serialize a held job")?,
@@ -2495,6 +2518,8 @@ struct DeferredMatrixJob {
     /// a pipeline written before there were types: it ends as it began.
     #[serde(default)]
     typed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    concurrency: Option<config::JobGroup>,
 }
 
 impl DeferredMatrixJob {
@@ -2511,6 +2536,7 @@ impl DeferredMatrixJob {
             matrix: spec.clone(),
             strategy: job_config.matrix_strategy,
             typed: true,
+            concurrency: job_config.concurrency.clone(),
         }
     }
 
@@ -2525,6 +2551,7 @@ impl DeferredMatrixJob {
             input_variables: self.input_variables,
             actions_matrix: Some(self.matrix),
             matrix_strategy: self.strategy,
+            concurrency: self.concurrency,
             ..self.config
         }
     }
@@ -2926,6 +2953,9 @@ struct HeldJob {
     /// ([`value_refused`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<String>,
+    /// The group the job joins once nothing skips it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    concurrency: Option<config::JobGroup>,
 }
 
 /// One of the conditions a held job waits for: its own, or that of a call it
@@ -3061,6 +3091,78 @@ fn unmet_need(
     Some(format!("Skipped: `{name}`, a job {who} needs, {how}.\n"))
 }
 
+/// Add what the jobs `needs` names left to the `context` that reads `needs.*`. The
+/// inner `Err` is why it cannot be read.
+async fn add_needed_jobs(
+    db: &sea_orm::DatabaseConnection,
+    pipeline_id: i64,
+    needs: &std::collections::BTreeMap<String, String>,
+    needed_calls: &rg_process::ci_steps::NeededCalls,
+    context: &mut std::collections::HashMap<String, String>,
+) -> Result<std::result::Result<(), String>> {
+    let needed = match rg_core::ci::needed_jobs(db, pipeline_id, needs, needed_calls).await? {
+        Ok(needed) => needed,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    for (alias, needed_job) in needed {
+        for (name, value) in needed_job.outputs {
+            context.insert(format!("needs.{alias}.outputs.{name}"), value);
+        }
+        context.insert(format!("needs.{alias}.result"), needed_job.result);
+    }
+    Ok(Ok(()))
+}
+
+/// The name of the group a held job joins, and whether it cancels who is at work in
+/// it. The inner `Err` is why it can join none: the job fails for it.
+async fn group_to_join(
+    db: &sea_orm::DatabaseConnection,
+    pipeline_id: i64,
+    held: &HeldJob,
+    concurrency: &config::JobGroup,
+) -> Result<std::result::Result<(String, bool), String>> {
+    let mut context = held.context.clone().into_iter().collect();
+    let read = add_needed_jobs(
+        db,
+        pipeline_id,
+        &held.needs,
+        &held.needed_calls,
+        &mut context,
+    );
+    if let Err(reason) = read.await? {
+        return Ok(Err(format!("concurrency: {reason}")));
+    }
+    context.insert("github.workflow".into(), concurrency.workflow.clone());
+    Ok(named_group(concurrency, &context))
+}
+
+/// [`group_to_join`] in a `context` that holds all it may read.
+fn named_group(
+    concurrency: &config::JobGroup,
+    context: &std::collections::HashMap<String, String>,
+) -> std::result::Result<(String, bool), String> {
+    let group = gitea_actions::expand_for_job(&concurrency.group, context)
+        .map_err(|reason| format!("concurrency.group {reason}"))?;
+    if group.trim().is_empty() {
+        return Err(empty_concurrency_group(&concurrency.group));
+    }
+    check_stored_name("concurrency.group", &group).map_err(|error| format!("{error:#}"))?;
+    let written = &concurrency.cancel_in_progress;
+    let cancels = gitea_actions::expand_for_job(written, context)
+        .map_err(|reason| format!("concurrency.cancel-in-progress {reason}"))?;
+    match cancels.trim() {
+        "true" => Ok((group, true)),
+        "false" => Ok((group, false)),
+        "" => Err(format!(
+            "concurrency.cancel-in-progress `{written}` is empty in this run, and must be true or \
+             false"
+        )),
+        other => Err(format!(
+            "concurrency.cancel-in-progress must be true or false, and `{written}` gives `{other}`"
+        )),
+    }
+}
+
 /// Answer one condition of a held job, now that the jobs it asks about have
 /// finished.
 async fn decide_scope(
@@ -3087,26 +3189,23 @@ async fn decide_scope(
     let whose = scope.call.map_or_else(String::new, |call| {
         format!(" of `{call}`, the job that calls this workflow,")
     });
-    let needed =
-        match rg_core::ci::needed_jobs(db, pipeline_id, scope.needs, scope.needed_calls).await? {
-            Ok(needed) => needed,
-            Err(reason) => {
-                return Ok(ScopeVerdict::Fail(format!(
-                    "`if: {condition}`{whose} could not be evaluated: {reason}\n"
-                )))
-            }
-        };
     // A call's condition reads the event and nothing of the job it brings.
     let mut context = context
         .iter()
         .filter(|(name, _)| scope.call.is_none() || name.starts_with("github."))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<std::collections::HashMap<_, _>>();
-    for (alias, needed_job) in &needed {
-        context.insert(format!("needs.{alias}.result"), needed_job.result.clone());
-        for (name, value) in &needed_job.outputs {
-            context.insert(format!("needs.{alias}.outputs.{name}"), value.clone());
-        }
+    let read = add_needed_jobs(
+        db,
+        pipeline_id,
+        scope.needs,
+        scope.needed_calls,
+        &mut context,
+    );
+    if let Err(reason) = read.await? {
+        return Ok(ScopeVerdict::Fail(format!(
+            "`if: {condition}`{whose} could not be evaluated: {reason}\n"
+        )));
     }
     let status = names_status.then(|| condition::JobStatus {
         any_failed: ancestors.values().any(|result| result == "failure"),
@@ -3141,10 +3240,12 @@ async fn decide_scope(
 /// error surfacing as this server's and the job staying held for good. A job
 /// another caller already decided is left alone. Answers the pipelines that ended
 /// by it, for the caller's completion hooks: the job's own when the verdict
-/// finished it.
+/// finished it, and those of the others in the concurrency group the job joins.
+/// `roll_up` is [`Joining::roll_up`], for those.
 pub async fn decide_deferred_condition(
     db: &sea_orm::DatabaseConnection,
     job: &rg_db::entities::pipeline_job::Model,
+    roll_up: bool,
 ) -> Result<Vec<EndedPipeline>> {
     use rg_db::ops::pipeline_condition_ops::{self, Release};
     let settle = |outcome: &'static str, log: String| async move {
@@ -3179,42 +3280,48 @@ pub async fn decide_deferred_condition(
         };
         return settle(settled, log).await;
     }
-    if let Some(reason) = held.refused {
+    if let Some(reason) = held.refused.clone() {
         return settle("failed", reason).await;
     }
+    let not_started = |reason: String| format!("The job could not be started: {reason}\n");
+    let group = match &held.concurrency {
+        Some(concurrency) => match group_to_join(db, pipeline.id, &held, concurrency).await? {
+            Ok(group) => Some(group),
+            Err(reason) => return settle("failed", not_started(reason)).await,
+        },
+        None => None,
+    };
+    let joining = group.as_ref().map(|(group, cancel_in_progress)| Joining {
+        group,
+        cancel_in_progress: *cancel_in_progress,
+        roll_up,
+    });
     let environment = held.environment.as_deref();
-    let released = pipeline_condition_ops::release_deferred_job(db, job, None, |tx| async move {
-        let attached = async {
-            if let Some(name) = environment {
-                let found = resolve_job_environment(&tx, pipeline.repo_id, &job.name, name).await?;
-                rg_db::ops::ci_environment_ops::attach_job(&tx, job.id, Some(&found), name).await?;
+    let released =
+        pipeline_condition_ops::release_deferred_job(db, job, joining, |tx| async move {
+            let attached = async {
+                if let Some(name) = environment {
+                    let found =
+                        resolve_job_environment(&tx, pipeline.repo_id, &job.name, name).await?;
+                    rg_db::ops::ci_environment_ops::attach_job(&tx, job.id, Some(&found), name)
+                        .await?;
+                }
+                Ok(())
             }
-            Ok(())
-        }
+            .await;
+            (tx, attached)
+        })
         .await;
-        (tx, attached)
-    })
-    .await;
     match released {
         Ok(Release::Released(ended)) => Ok(ended),
         Ok(Release::Gone) => Ok(Vec::new()),
-        Ok(Release::Never(reason)) => {
-            settle(
-                "failed",
-                format!("The job could not be started: {reason}.\n"),
-            )
-            .await
-        }
+        Ok(Release::Never(reason)) => settle("failed", not_started(format!("{reason}."))).await,
         Err(error)
             if error
                 .downcast_ref::<rg_core::error::InvalidRequest>()
                 .is_some() =>
         {
-            settle(
-                "failed",
-                format!("The job could not be started: {error:#}\n"),
-            )
-            .await
+            settle("failed", not_started(format!("{error:#}"))).await
         }
         Err(error) => Err(error),
     }
@@ -5905,6 +6012,9 @@ fn try_read_gitea_workflows(
         for (job_name, mut job) in wf_config.jobs {
             let new_name = format!("{}/{}", wf_prefix, job_name);
             job.after_other_workflows = after_other_workflows;
+            if let Some(concurrency) = &mut job.concurrency {
+                concurrency.workflow.clone_from(&label);
+            }
             // The jobs a job needs are renamed with it, so the names its steps
             // resolve `needs.*` against are the names the pipeline carries.
             if let Some(context) = job.job_context.as_mut() {
@@ -6726,6 +6836,7 @@ mod matrix_tests {
             environment: None,
             allow_failure: None,
             timeout_seconds: None,
+            concurrency: None,
             tags: None,
             matrix: Some(matrix),
             cache: None,
@@ -11087,26 +11198,6 @@ mod matrix_tests {
             read_ci_config_for_test(temp.path(), &sha, "refs/heads/main", "push", None, None);
         let concurrency = config.unwrap().concurrency.expect("a group is declared");
         assert!(!concurrency.cancel_in_progress);
-    }
-
-    /// A job has no group of its own here, however it is written: the workflow is
-    /// refused by the key, not run without the serialization it asks for.
-    #[test]
-    fn the_concurrency_of_a_job_is_refused_by_name() {
-        for written in ["deploy", "{ group: deploy }"] {
-            let workflow = format!(
-                "on: push\njobs:\n  ship:\n    concurrency: {written}\n    steps:\n      - run: echo ship\n"
-            );
-            let (temp, sha) = commit_repo(&[(".gitea/workflows/deploy.yml", workflow.as_bytes())]);
-            let error =
-                read_ci_config_for_test(temp.path(), &sha, "refs/heads/main", "push", None, None)
-                    .expect_err("the job would run without its group");
-            let message = format!("{error:#}");
-            assert!(
-                message.contains("deploy.yml") && message.contains("unknown field `concurrency`"),
-                "{message}"
-            );
-        }
     }
 
     /// Agreement is the case the merge can represent: two workflows asking for
@@ -15564,18 +15655,18 @@ mod step_model_tests {
     /// The event a test pipeline is published for: `event` on `refs/heads/main`
     /// ([`TestEvent::on`]), or a pull request ([`TestEvent::pull_request`]).
     #[derive(Clone, Copy, Debug)]
-    struct TestEvent<'a> {
+    pub(super) struct TestEvent<'a> {
         event: &'a str,
         ref_name: &'a str,
         base_branch: Option<&'a str>,
         head_branch: Option<&'a str>,
         inputs: Option<&'a [(&'a str, &'a str)]>,
         /// The repository's `vars.*`, set before the event.
-        vars: &'a [(&'a str, &'a str)],
+        pub(super) vars: &'a [(&'a str, &'a str)],
     }
 
     impl<'a> TestEvent<'a> {
-        fn on(event: &'a str, inputs: Option<&'a [(&'a str, &'a str)]>) -> Self {
+        pub(super) fn on(event: &'a str, inputs: Option<&'a [(&'a str, &'a str)]>) -> Self {
             Self {
                 event,
                 ref_name: "refs/heads/main",
@@ -15609,7 +15700,7 @@ mod step_model_tests {
     }
 
     /// [`publish_pipeline_for`] over several files of `.gitea/workflows`.
-    async fn publish_workflows_for(
+    pub(super) async fn publish_workflows_for(
         workflows: &[(&str, &str)],
         environments: &[(&str, bool)],
         event: TestEvent<'_>,
@@ -22706,6 +22797,7 @@ jobs:
                 condition: _,
                 environment: _,
                 strategy: _,
+                concurrency: _,
                 outputs: _,
                 // Names of other jobs, no longer than a name may be.
                 needs: _,
@@ -22805,6 +22897,16 @@ jobs:
             ),
             ("if: after another job", after_another, MANY),
             ("environment:", of_the_job("    environment: TEXT\n"), "invalid environment name"),
+            (
+                "concurrency:",
+                of_the_job("    concurrency: ${{ 'TEXT' == matrix.n }}\n"),
+                MANY,
+            ),
+            (
+                "concurrency.cancel-in-progress",
+                of_the_job("    concurrency:\n      group: a\n      cancel-in-progress: ${{ 'TEXT' == matrix.n }}\n"),
+                MANY,
+            ),
             ("outputs:", of_the_job("    outputs:\n      o: TEXT\n"), MANY),
             ("step: name:", step("      - name: TEXT\n        run: echo ok\n"), MANY),
             ("step: run:", step("      - run: echo TEXT\n"), MANY),

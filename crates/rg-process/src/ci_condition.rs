@@ -847,6 +847,14 @@ pub fn evaluate_text(input: &str, context: &HashMap<String, String>) -> Result<S
     Ok(value.text())
 }
 
+/// [`evaluate_text`] for a field read as its job is about to start, by the names
+/// of the job's `if:`: what a needed job left unsaid, or a matrix does not have, is
+/// the empty string.
+pub fn evaluate_job_text(input: &str, context: &HashMap<String, String>) -> Result<String> {
+    let (value, _) = evaluate(input, &|name: &str| lookup(context, name), None, false)?;
+    Ok(value.text())
+}
+
 /// The value an expression evaluates to, with its type: what `fromJSON()` gives
 /// is a list or a mapping. Only the names `context` holds may be read.
 pub fn evaluate_value(input: &str, context: &HashMap<String, String>) -> Result<serde_json::Value> {
