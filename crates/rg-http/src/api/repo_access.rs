@@ -83,15 +83,22 @@ pub(crate) async fn answer_in_place(
     next: axum::middleware::Next,
 ) -> Response {
     let (mut parts, body) = request.into_parts();
-    // Whatever is wrong here, the gate meets it too, and has the words for it.
-    let found = path_repository(&mut parts, &state).await.ok();
+    let found = match route_names(&mut parts).await {
+        Some(_) => match to_be_asked_again(path_repository(&mut parts, &state).await) {
+            Ok(found) => found,
+            Err(error) => return error.into_response(),
+        },
+        // What is wrong with the path the gate says.
+        None => None,
+    };
     let response = next.run(Request::from_parts(parts, body)).await;
     let Some(found) = found else {
         return response;
     };
+    // Said before anything is read. A `404` can be about a file.
     if matches!(
         response.status(),
-        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
     ) {
         return response;
     }
@@ -99,6 +106,19 @@ pub(crate) async fn answer_in_place(
         Ok(true) => response,
         Ok(false) => AppError::not_found("repository not found").into_response(),
         Err(error) => AppError::from(error).into_response(),
+    }
+}
+
+/// The repository [`answer_in_place`] looks at again. Where there is none, there is
+/// nothing to look at, and the gate says so. A lookup that failed ends the request: the
+/// gate's own may succeed a moment later, and its answer would go out unseen.
+fn to_be_asked_again(
+    found: Result<rg_db::entities::repository::Model, AppError>,
+) -> Result<Option<rg_db::entities::repository::Model>, AppError> {
+    match found {
+        Ok(repo) => Ok(Some(repo)),
+        Err(AppError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -1570,5 +1590,22 @@ where
             fork: Some(fork),
             inner,
         })
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+
+    #[test]
+    fn a_lookup_that_failed_is_not_taken_for_no_repository() {
+        let missing = to_be_asked_again(Err(AppError::not_found("repository not found")));
+        assert!(matches!(missing, Ok(None)));
+        for error in [
+            AppError::ServiceUnavailable("the database is away".into()),
+            AppError::internal("the lookup broke"),
+        ] {
+            assert!(to_be_asked_again(Err(error)).is_err());
+        }
     }
 }

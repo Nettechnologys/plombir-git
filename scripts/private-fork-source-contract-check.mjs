@@ -63,6 +63,14 @@ export function checkPrivateForkSources(production) {
   requireBefore(`${SERVICE}:compute_diff`, 'fork_source::resolve(', 'change_repository(');
   requireBefore(`${SERVICE}:compute_diff`, 'if frozen', 'require_pull_request_branch(');
   requireBefore(`${SERVICE}:compute_diff`, 'recorded_diff_revs(', 'require_pull_request_branch(');
+  // A fork is found by its name, which may be another repository's by the time it is
+  // read (card_42ff5428c21d).
+  for (const name of ['compute_diff', 'compare_branches']) {
+    requireBefore(`${SERVICE}:${name}`, 'run_fork_fetch(', 'fork_source::still_in_place(');
+    requireBefore(`${SERVICE}:${name}`, 'fork_source::still_in_place(', '= read?');
+    requireBefore(`${SERVICE}:${name}`, '= read?', '.insert(key');
+  }
+  requireBefore(`${SOURCE}:still_in_place`, 'is_where_it_was(');
   requireBefore(`${SERVICE}:merge_under_lock`, 'fork_source::is_live(', 'ops::claim_merge(');
   requireBefore(`${SERVICE}:merge_claimed_pr`, 'fork_source::resolve(', 'require_pull_request_branch(');
   requireBefore(`${SERVICE}:try_auto_merge`, 'fork_source::is_live(', 'merge_pr_holding(');

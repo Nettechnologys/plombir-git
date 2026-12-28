@@ -86,7 +86,8 @@ async fn what_a_route_reads_is_from_the_repository_the_request_was_let_in_to() {
         .unwrap()
         .to_string();
 
-    for path in ["raw/mark.txt", "tree", "log"] {
+    // The last is a file the other repository does not have.
+    for path in ["raw/mark.txt", "tree", "log", "raw/for-this-token"] {
         let request = http
             .get(format!("{base}/api/v1/repos/alice/app/{path}"))
             .bearer_auth(&token);
@@ -123,7 +124,7 @@ async fn what_a_route_reads_is_from_the_repository_the_request_was_let_in_to() {
         drop(pipe);
         let (status, said) = asked.await.unwrap();
         assert!(
-            status == 404 && !said.contains(THEIRS),
+            status == 404 && said.contains("repository not found") && !said.contains(THEIRS),
             "{path} is read from a repository the token was not issued for: {status} {said}"
         );
 
@@ -159,6 +160,7 @@ const OPENS: &[&str] = &[
     "discover_issue_templates",
     "read_issue_config",
     "read_pull_request_template",
+    "merge_is_undecided",
 ];
 
 #[test]
@@ -208,5 +210,170 @@ fn every_route_that_reads_a_git_directory_answers_in_place() {
     assert!(
         in_place > 15,
         "only {in_place} routes found: the scan is broken"
+    );
+}
+
+/// The pipe in place of the HEAD of the repository at `path`, and what was in it.
+/// Whoever opens the repository waits for it.
+fn hold_head(path: &Path) -> Vec<u8> {
+    let head = std::fs::read(path.join("HEAD")).unwrap();
+    std::fs::remove_file(path.join("HEAD")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(path.join("HEAD"))
+        .status();
+    assert!(made.expect("run mkfifo").success());
+    head
+}
+
+/// Everything in the directory `from`, to `to`.
+fn copy_directory(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_directory(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+/// The name of a fork passes to a private repository while the fork is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_read_from_a_fork_is_from_that_fork() {
+    let (base, db, root) = spawn_test_app_with_db_and_repo_root().await;
+    let work = tempfile::tempdir().unwrap();
+    let (alice, _) = register_full(&base, "alice", "alice@example.com").await;
+    let (bob, _) = register_full(&base, "bob", "bob@example.com").await;
+    create_initialised_repo(&base, &alice, "app").await;
+    let http = reqwest::Client::new();
+    let send = |method: reqwest::Method, path: &str, who: &str, body: serde_json::Value| {
+        let request = http
+            .request(method, format!("{base}/api/v1/repos/{path}"))
+            .bearer_auth(who)
+            .json(&body);
+        async move {
+            let answer = request.send().await.unwrap();
+            (answer.status().as_u16(), answer.text().await.unwrap())
+        }
+    };
+    let (status, said) = send(
+        reqwest::Method::POST,
+        "alice/app/fork",
+        &bob,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, 201, "{said}");
+    let fork = serde_json::from_str::<serde_json::Value>(&said).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let secret = create_initialised_repo(&base, &bob, "other").await;
+    let at = |name: &str| root.join(format!("bob/{name}.git"));
+    // Of one history with the fork, or there would be nothing to compare.
+    std::fs::remove_dir_all(at("other")).unwrap();
+    copy_directory(&at("app"), &at("other"));
+    mark(&at("app"), &work.path().join("app"), OURS);
+    mark(&at("other"), &work.path().join("other"), THEIRS);
+    for name in ["app", "other"] {
+        let made = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .expect("git gateway")
+            .run_with_env(&["branch", "feat", "main"], Some(&at(name)), &[])
+            .expect("run git");
+        assert!(made.success(), "{name}: {}", made.stderr_str());
+    }
+    repository::ActiveModel {
+        id: Set(secret),
+        is_private: Set(true),
+        ..Default::default()
+    }
+    .update(&db)
+    .await
+    .unwrap();
+    let (status, said) = send(
+        reqwest::Method::POST,
+        "alice/app/pulls",
+        &bob,
+        serde_json::json!({ "title": "one", "head": "bob:feat", "base": "main" }),
+    )
+    .await;
+    assert_eq!(status, 201, "{said}");
+
+    for path in ["compare?base=main&head=bob:feat", "pulls/1/diff"] {
+        let ask = || {
+            let request = http
+                .get(format!("{base}/api/v1/repos/alice/app/{path}"))
+                .bearer_auth(&alice);
+            tokio::spawn(async move {
+                let answer = request.send().await.unwrap();
+                (answer.status().as_u16(), answer.text().await.unwrap())
+            })
+        };
+        let (status, said) = ask().await.unwrap();
+        assert_eq!(status, 200, "{path}: {said}");
+        assert!(said.contains(OURS) && !said.contains(THEIRS), "{said}");
+
+        let head = hold_head(&at("app"));
+        let asked = ask();
+        let mut pipe = opened(&at("app").join("HEAD")).await;
+        std::fs::rename(at("app"), at("gone")).unwrap();
+        call_it(&db, fork, "gone").await;
+        std::fs::rename(at("other"), at("app")).unwrap();
+        call_it(&db, secret, "app").await;
+        pipe.write_all(&head).await.unwrap();
+        drop(pipe);
+        let (status, said) = asked.await.unwrap();
+        assert!(
+            status == 503 && !said.contains(THEIRS),
+            "{path} is read from a repository that is not the fork: {status} {said}"
+        );
+
+        std::fs::rename(at("app"), at("other")).unwrap();
+        call_it(&db, secret, "other").await;
+        std::fs::remove_file(at("gone").join("HEAD")).unwrap();
+        std::fs::write(at("gone").join("HEAD"), &head).unwrap();
+        std::fs::rename(at("gone"), at("app")).unwrap();
+        call_it(&db, fork, "app").await;
+        let (status, said) = ask().await.unwrap();
+        assert!(status == 200 && said.contains(OURS), "{path}: {said}");
+    }
+}
+
+/// A repository that is renamed while it is read is at its new address, and whoever may
+/// read it there is sent on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_that_a_rename_overtakes_is_sent_to_the_new_address() {
+    use rg_db::ops::repo_redirect_ops::{record_move, Namespace};
+
+    let (base, db, root) = spawn_test_app_with_db_and_repo_root().await;
+    let (alice, alice_id) = register_full(&base, "alice", "alice@example.com").await;
+    let app = create_initialised_repo(&base, &alice, "app").await;
+    let at = |name: &str| root.join(format!("alice/{name}.git"));
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let head = hold_head(&at("app"));
+    let asked = tokio::spawn(
+        http.get(format!("{base}/api/v1/repos/alice/app/tree?ref=main"))
+            .bearer_auth(&alice)
+            .send(),
+    );
+    let mut pipe = opened(&at("app").join("HEAD")).await;
+    std::fs::rename(at("app"), at("new")).unwrap();
+    call_it(&db, app, "new").await;
+    let home = Namespace::User(alice_id);
+    record_move(&db, app, home, "app", home, "new")
+        .await
+        .unwrap();
+    pipe.write_all(&head).await.unwrap();
+    drop(pipe);
+    let answer = asked.await.unwrap().unwrap();
+    assert_eq!(answer.status(), 308);
+    assert_eq!(
+        answer.headers()["location"],
+        "/api/v1/repos/alice/new/tree?ref=main"
     );
 }
