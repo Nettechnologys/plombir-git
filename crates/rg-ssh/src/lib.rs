@@ -2070,31 +2070,33 @@ impl Handler for SshHandler {
             None
         };
 
-        let repo_full_path = {
-            let p = self.shared.repo_root.join(&repo_path);
-            if p.exists() {
-                p
-            } else {
-                let with_git = self.shared.repo_root.join(format!("{}.git", repo_path));
-                if with_git.exists() {
-                    with_git
+        // The address is as the client wrote it, with `.git` or without.
+        let named = self.shared.repo_root.join(&repo_path);
+        let named = if named.exists() {
+            named
+        } else {
+            self.shared.repo_root.join(format!("{repo_path}.git"))
+        };
+        let directory = match rg_core::repo::reading::hold_directory(db, &named, &repo).await {
+            Ok(directory) => directory,
+            Err(error) => {
+                // A row without a directory is the server's storage out of step with its
+                // database, not the client's mistake, and no reason to drop the
+                // connection.
+                let error = if error.is::<rg_core::error::NotFound>() {
+                    GitServiceError::RepositoryNotFound
                 } else {
-                    // The gate above found the row, so this is the server's
-                    // storage out of step with its database — not the client's
-                    // mistake, and no reason to drop the connection.
-                    reject_git_exec(
-                        session,
-                        channel_id,
-                        &GitServiceError::ServerUnavailable(anyhow::anyhow!(
-                            "repository {repo_path} is registered but has no directory under {}",
-                            self.shared.repo_root.display()
-                        )),
-                        self.authenticated_identity.as_ref(),
-                        &service,
-                        &repo_path,
-                    )?;
-                    return Ok(());
-                }
+                    GitServiceError::ServerUnavailable(error)
+                };
+                reject_git_exec(
+                    session,
+                    channel_id,
+                    &error,
+                    self.authenticated_identity.as_ref(),
+                    &service,
+                    &repo_path,
+                )?;
+                return Ok(());
             }
         };
 
@@ -2175,7 +2177,7 @@ impl Handler for SshHandler {
             let _place = place;
             let session_of_push = PlaceForPush::of(source);
             let _live_exec = live_exec;
-            tracing::info!(%service_name, path = %repo_full_path.display(), "Starting git SSH session");
+            tracing::info!(%service_name, path = %named.display(), "Starting git SSH session");
 
             // Two watchdogs guard the streaming git session:
             //   1. Idle timeout — wrapped *around the network stream itself* via
@@ -2235,7 +2237,7 @@ impl Handler for SshHandler {
                         let context = receive_pack_context
                             .context("receive-pack accepted without its protection context")?;
                         let outcome = receive_push(
-                            &repo_full_path,
+                            directory.path(),
                             &mut stream,
                             context.policy,
                             &context.open,
@@ -2247,11 +2249,11 @@ impl Handler for SshHandler {
                     }
                     "git-upload-pack" if git_protocol_version == "2" => {
                         tracing::info!(%service_name, "Using Protocol V2");
-                        handle_v2_stream(&repo_full_path, &mut stream)
+                        handle_v2_stream(directory.path(), &mut stream)
                             .await
                             .map(|_| None)
                     }
-                    "git-upload-pack" => handle_upload_pack_stream(&repo_full_path, &mut stream)
+                    "git-upload-pack" => handle_upload_pack_stream(directory.path(), &mut stream)
                         .await
                         .map(|_| None),
                     _ => Err(anyhow::anyhow!("Unknown git service: {}", service_name)),

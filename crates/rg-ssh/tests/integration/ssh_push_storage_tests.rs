@@ -99,12 +99,16 @@ impl Names {
 
     /// `git-receive-pack` over the system's ssh, for a push said by hand.
     fn open_push(&self) -> tokio::process::Child {
+        self.open("git-receive-pack")
+    }
+
+    fn open(&self, service: &str) -> tokio::process::Child {
         let (host, port) = self.fixture.server.addr().rsplit_once(':').unwrap();
         let mut ssh = self.fixture.owner.ssh_command.split(' ');
         tokio::process::Command::new(ssh.next().unwrap())
             .args(ssh)
             .args(["-p", port, &format!("git@{host}")])
-            .arg("git-receive-pack '/owner/policy.git'")
+            .arg(format!("{service} '/owner/policy.git'"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -420,4 +424,56 @@ fn large_push() -> Vec<u8> {
         *byte = state as u8;
     }
     push_of_one_commit_with(&noise).0
+}
+
+/// card_e12b7adf3c85: a fetch goes on in the repository it was let in to. Its client has
+/// the refs, and takes its time to say what it wants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_is_of_the_repository_it_was_let_in_to() {
+    for wants_its_own in [true, false] {
+        let names = names(300).await;
+        let commit_of = |name: &str| {
+            let bare = names.bare(name);
+            let as_somebody = [
+                "-c",
+                "user.name=somebody",
+                "-c",
+                "user.email=somebody@example.com",
+            ];
+            let commit = [&as_somebody[..], &["commit-tree", "one^{tree}", "-m", name]].concat();
+            let made = git(&bare, &commit, None);
+            assert!(made.success, "{}", made.output);
+            let commit = made.output.trim().to_string();
+            let set = git(&bare, &["update-ref", "refs/heads/own", &commit], None);
+            assert!(set.success, "{}", set.output);
+            commit
+        };
+        let (own, foreign) = (commit_of("policy"), commit_of("other"));
+
+        let mut client = names.open("git-upload-pack");
+        let mut say = client.stdin.take().unwrap();
+        let mut heard = client.stdout.take().unwrap();
+        let mut refs = Vec::new();
+        // The last of them and the end.
+        while !refs.ends_with(b"refs/heads/two0000") {
+            let read = tokio::io::AsyncReadExt::read_buf(&mut heard, &mut refs);
+            let read = tokio::time::timeout(Duration::from_secs(60), read).await;
+            assert_ne!(read.expect("the refs come").unwrap(), 0);
+        }
+        let refs = String::from_utf8_lossy(&refs);
+        assert!(refs.contains(&own) && !refs.contains(&foreign), "{refs}");
+
+        assert!(names.swap().await, "a fetch keeps the name");
+        let wanted = if wants_its_own { &own } else { &foreign };
+        let request = format!("0032want {wanted}\n00000009done\n");
+        say.write_all(request.as_bytes()).await.unwrap();
+        drop(say);
+        let mut answer = Vec::new();
+        let read = tokio::io::AsyncReadExt::read_to_end(&mut heard, &mut answer);
+        let read = tokio::time::timeout(Duration::from_secs(60), read).await;
+        read.expect("the fetch is answered").unwrap();
+        let sent = answer.windows(4).any(|it| it == b"PACK");
+        let answer = String::from_utf8_lossy(&answer);
+        assert_eq!(sent, wants_its_own, "{answer}");
+    }
 }

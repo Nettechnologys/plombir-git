@@ -24,6 +24,7 @@ pub mod container_start;
 pub mod docker_job;
 pub mod egress;
 mod env_flag;
+pub mod held_directory;
 pub mod image_reference;
 pub mod job_directory;
 #[cfg(all(test, unix))]

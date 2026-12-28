@@ -26,8 +26,19 @@ impl WholeTree {
             .with_context(|| format!("failed to open {}", repository.display()))?
             .common_dir()
             .to_path_buf();
-        let objects = std::fs::canonicalize(common.join("objects"))
-            .with_context(|| format!("no objects in {}", common.display()))?;
+        let objects = common.join("objects");
+        // Git takes a path from the root as it is written, but for its `..`. One that
+        // leads to a directory held open has to stay: it does not go by a name.
+        let is_plain = |path: &Path| {
+            let mut parts = path.components();
+            path.is_absolute() && !parts.any(|it| it == std::path::Component::ParentDir)
+        };
+        let objects = if is_plain(&objects) && objects.is_dir() {
+            objects
+        } else {
+            std::fs::canonicalize(&objects)
+                .with_context(|| format!("no objects in {}", common.display()))?
+        };
         let mut alternates = objects.as_os_str().as_encoded_bytes().to_vec();
         if alternates.contains(&b'\n') {
             bail!("the path {} has a line break", objects.display());
@@ -120,5 +131,33 @@ mod tests {
         let path = whole.path().to_path_buf();
         drop(whole);
         assert!(!path.exists());
+    }
+
+    /// Made from a directory that is held open, it does not go by the name of that.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tree_is_packed_from_a_repository_that_is_moved_meanwhile() {
+        let git = crate::cli_gateway::global_gateway().as_ref().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("ours.git");
+        std::fs::create_dir(&bare).unwrap();
+        let run = |args: &[&str], at: &Path| {
+            let output = git.run(args, Some(at)).unwrap();
+            output.ensure_success().unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        run(&["init", "-q", "--bare"], &bare);
+        let file = root.path().join("file");
+        std::fs::write(&file, "ours\n").unwrap();
+        let blob = run(&["hash-object", "-w", file.to_str().unwrap()], &bare);
+        let entry = format!("100644,{},file", blob.trim());
+        run(&["update-index", "--add", "--cacheinfo", &entry], &bare);
+        let tree = run(&["write-tree"], &bare);
+
+        let held = rg_process::held_directory::HeldDirectory::open(&bare).unwrap();
+        let whole = WholeTree::of(held.path()).unwrap();
+        std::fs::rename(&bare, root.path().join("gone.git")).unwrap();
+        let tar = run(&["archive", "--format=tar", tree.trim()], whole.path());
+        assert!(tar.contains("ours\n"));
     }
 }

@@ -3785,8 +3785,10 @@ async fn stream_body_to_file(
     body: Body,
     staging: &UploadFileLock,
     max_total: Option<u64>,
-    meter: Option<&mut Meter<'_>>,
+    mut meter: Option<&mut Meter<'_>>,
 ) -> anyhow::Result<StagedWrite> {
+    use futures::StreamExt;
+
     let mut file = staging.file()?;
     let original_len = file
         .seek(std::io::SeekFrom::End(0))
@@ -3797,7 +3799,44 @@ async fn stream_body_to_file(
         original_len,
     };
     let file = appending.file.insert(file);
-    let appended = append_body(body, file, staging, original_len, max_total, meter).await;
+    let appended: anyhow::Result<StagedWrite> = async {
+        let staged = |error: std::io::Error| staging.error(&error);
+        let mut stream = body.into_data_stream();
+        let mut written = 0_i64;
+        while let Some(chunk) = stream.next().await {
+            let data =
+                chunk.map_err(|error| anyhow::Error::new(error).context("body stream error"))?;
+            if let Some(limit) = max_total {
+                let after = original_len
+                    .saturating_add(u64::try_from(written).unwrap_or(0))
+                    .saturating_add(data.len() as u64);
+                if after > limit {
+                    return Err(anyhow::Error::new(UploadSessionTooLarge {
+                        limit,
+                        staged: after,
+                    }));
+                }
+            }
+            if let Some(meter) = &mut meter {
+                meter.admit(data.len() as u64).await?;
+            }
+            file.write_all(&data).await.map_err(staged)?;
+            written += data.len() as i64;
+        }
+
+        // `tokio::fs::File` buffers, and `write_all` returns once the bytes are
+        // queued for the blocking pool — not once they are in the file. `metadata`
+        // asks the *file*, so without this flush the size below is whatever had
+        // landed by then: under load a chunk reads back as the offset before it,
+        // and that number is both the `Range` the client resumes from and the
+        // `bytes_uploaded` recorded for the session. The client then re-sends bytes
+        // it already sent, and the push dies at the digest — as the client's fault.
+        file.flush().await.map_err(staged)?;
+
+        let total = file.metadata().await.map_err(staged)?.len() as i64;
+        Ok(StagedWrite { written, total })
+    }
+    .await;
     let answer = match appended {
         Ok(written) => Ok(written),
         Err(error) => Err(rollback_staged_append(file, staging, original_len, error).await),
@@ -3836,71 +3875,6 @@ impl Drop for Appending {
             }
         });
     }
-}
-
-/// Add `body` to `file`, which is `original_len` long.
-async fn append_body(
-    body: Body,
-    file: &mut tokio::fs::File,
-    staging: &UploadFileLock,
-    original_len: u64,
-    max_total: Option<u64>,
-    mut meter: Option<&mut Meter<'_>>,
-) -> anyhow::Result<StagedWrite> {
-    let staged = |error: &std::io::Error| staging.error(error);
-    use futures::StreamExt;
-    let mut stream = body.into_data_stream();
-    let mut written = 0_i64;
-    while let Some(chunk) = stream.next().await {
-        let data = match chunk {
-            Ok(data) => data,
-            Err(error) => {
-                let error = anyhow::Error::new(error).context("body stream error");
-                return Err(error);
-            }
-        };
-        if let Some(limit) = max_total {
-            let after = original_len
-                .saturating_add(u64::try_from(written).unwrap_or(0))
-                .saturating_add(data.len() as u64);
-            if after > limit {
-                let error = anyhow::Error::new(UploadSessionTooLarge {
-                    limit,
-                    staged: after,
-                });
-                return Err(error);
-            }
-        }
-        if let Some(meter) = &mut meter {
-            meter.admit(data.len() as u64).await?;
-        }
-        if let Err(error) = file.write_all(&data).await {
-            let error = staged(&error);
-            return Err(error);
-        }
-        written += data.len() as i64;
-    }
-
-    // `tokio::fs::File` buffers, and `write_all` returns once the bytes are
-    // queued for the blocking pool — not once they are in the file. `metadata`
-    // asks the *file*, so without this flush the size below is whatever had
-    // landed by then: under load a chunk reads back as the offset before it,
-    // and that number is both the `Range` the client resumes from and the
-    // `bytes_uploaded` recorded for the session. The client then re-sends bytes
-    // it already sent, and the push dies at the digest — as the client's fault.
-    if let Err(error) = file.flush().await {
-        let error = staged(&error);
-        return Err(error);
-    }
-
-    let total = match file.metadata().await {
-        Ok(metadata) => metadata.len() as i64,
-        Err(error) => {
-            let error = staged(&error);
-            return Err(error);
-        }
-    };
-    Ok(StagedWrite { written, total })
 }
 
 /// Whether a session may add `incoming` bytes under its repository's budget:

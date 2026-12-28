@@ -1734,15 +1734,14 @@ async fn outcome_of(
 ) -> Result<Option<Outcome>> {
     match pipeline.status.as_str() {
         "success" => {}
-        "canceled" | "cancelled" => return Ok(Some(Outcome::Cancelled)),
-        "failed" | "error" | "timed_out" | "skipped" => {
+        "canceled" => return Ok(Some(Outcome::Cancelled)),
+        "failed" | "error" | "skipped" => {
             let tail = log_tail(db, pipeline.id).await?;
             // Both runners end a job that outran its limit with this notice
             // in place of its log.
-            if pipeline.status == "timed_out"
-                || tail
-                    .lines()
-                    .any(|line| line.starts_with(crate::ci::JOB_TIMED_OUT_PREFIX))
+            if tail
+                .lines()
+                .any(|line| line.starts_with(crate::ci::JOB_TIMED_OUT_PREFIX))
             {
                 return Ok(Some(Outcome::TimedOut {
                     message: "I could not finish this: my run took longer than its time limit."

@@ -20,7 +20,7 @@ use crate::common::{
     spawn_test_app_with_db_and_repo_root,
 };
 
-async fn call_it(db: &rg_db::DatabaseConnection, id: i64, name: &str) {
+pub(crate) async fn call_it(db: &rg_db::DatabaseConnection, id: i64, name: &str) {
     repository::ActiveModel {
         id: Set(id),
         name: Set(name.to_string()),
@@ -32,7 +32,7 @@ async fn call_it(db: &rg_db::DatabaseConnection, id: i64, name: &str) {
 }
 
 /// A file with `mark` in it, one called `mark`, and a commit that says it.
-fn mark(repository: &Path, work: &Path, mark: &str) {
+pub(crate) fn mark(repository: &Path, work: &Path, mark: &str) {
     let run = |args: &[&str], cwd: &Path| {
         let ran = rg_git::cli_gateway::global_gateway()
             .as_ref()
@@ -116,6 +116,9 @@ async fn what_a_route_reads_is_from_the_repository_the_request_was_let_in_to() {
         call_it(&db, ours, "gone").await;
         std::fs::rename(at("other"), at("app")).unwrap();
         call_it(&db, theirs, "app").await;
+        // One that goes on in the directory it has opened need not wait for the next HEAD.
+        std::fs::write(at("gone").join("head"), &head).unwrap();
+        std::fs::rename(at("gone").join("head"), at("gone").join("HEAD")).unwrap();
         pipe.write_all(&head).await.unwrap();
         drop(pipe);
         let (status, said) = asked.await.unwrap();
@@ -126,8 +129,6 @@ async fn what_a_route_reads_is_from_the_repository_the_request_was_let_in_to() {
 
         std::fs::rename(at("app"), at("other")).unwrap();
         call_it(&db, theirs, "other").await;
-        std::fs::remove_file(at("gone").join("HEAD")).unwrap();
-        std::fs::write(at("gone").join("HEAD"), &head).unwrap();
         std::fs::rename(at("gone"), at("app")).unwrap();
         call_it(&db, ours, "app").await;
         let (status, said) = ask().await.unwrap();
@@ -136,7 +137,7 @@ async fn what_a_route_reads_is_from_the_repository_the_request_was_let_in_to() {
 }
 
 /// The pipe at `path`, once somebody has it open to read.
-async fn opened(path: &Path) -> tokio::net::unix::pipe::Sender {
+pub(crate) async fn opened(path: &Path) -> tokio::net::unix::pipe::Sender {
     for _ in 0..1000 {
         if let Ok(pipe) = tokio::net::unix::pipe::OpenOptions::new().open_sender(path) {
             return pipe;
@@ -149,6 +150,7 @@ async fn opened(path: &Path) -> tokio::net::unix::pipe::Sender {
 /// What opens the git directory of the name in a path, or hands it on.
 const OPENS: &[&str] = &[
     "ensure_repository_storage",
+    "hold_repository_storage",
     "tree_listing_response",
     "compute_diff",
     "commit_diff",

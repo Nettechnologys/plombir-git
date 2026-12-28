@@ -1570,3 +1570,48 @@ async fn ordinary_rows_cannot_take_the_budget_of_a_prior_destination_warning() {
         .expect("the warning to the previous Telegram destination");
     assert_eq!(warning.status, "queued");
 }
+
+/// card_c2076fd0dc4b: whoever asked to hear of pipelines that start is not told of one
+/// that was canceled or skipped before the notice went out.
+#[tokio::test]
+async fn a_pipeline_that_does_not_run_is_not_said_to_have_started() {
+    let (db, user) = fixture().await;
+    let repo_id = thread_repo(&db, &user).await;
+
+    let mut queued = Vec::new();
+    for status in ["running", "canceled", "skipped", "success"] {
+        let pipeline = rg_db::entities::pipeline::ActiveModel {
+            repo_id: Set(repo_id),
+            commit_sha: Set("abc".into()),
+            ref_name: Set("refs/heads/main".into()),
+            status: Set(status.into()),
+            trigger_type: Set("push".into()),
+            created_at: Set(chrono::Utc::now().naive_utc()),
+            ..Default::default()
+        };
+        let pipeline = pipeline.insert(&db).await.unwrap();
+        let mut event = queue::QueueEvent::security(user.id, Event::CiTriggered, None);
+        event.id = format!("pipeline:{}:triggered", pipeline.id);
+        event.repo_id = Some(repo_id);
+        queue::enqueue(&db, &event).await.unwrap();
+        let rows = queue::event_rows(&db, user.id, &event.id).await.unwrap();
+        let row = rows.iter().find(|row| row.channel == "telegram").unwrap();
+        queued.push((status, row.id));
+    }
+    for _ in 0..queued.len() {
+        pass(&db, &config(false), &Recorder::default())
+            .await
+            .unwrap();
+    }
+
+    for (status, id) in queued {
+        let row = notification_delivery::Entity::find_by_id(id);
+        let row = row.one(&db).await.unwrap().unwrap();
+        let expected = match status {
+            "canceled" | "skipped" => ("cancelled", Some("pipeline_unavailable")),
+            _ => ("sent", None),
+        };
+        let told = (row.status.as_str(), row.last_error.as_deref());
+        assert_eq!(told, expected, "{status}");
+    }
+}

@@ -40,7 +40,7 @@ pub mod fs;
 pub mod path;
 pub mod tls;
 pub mod upload_type;
-pub use rg_process::volume;
+pub use rg_process::{held_directory, volume};
 
 pub use fs::{discard_dir, discard_dir_async, discard_file, discard_file_async};
 pub use path::validate_repo_path;

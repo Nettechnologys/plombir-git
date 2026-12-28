@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono;
+use rg_core::platform::held_directory::HeldDirectory;
 use rg_core::repo::refs::resolve_client_ref;
 use serde::{Deserialize, Serialize};
 
@@ -851,13 +852,15 @@ pub async fn get_raw(
         return AppError::bad_request(e.to_string()).into_response();
     }
     let repo_path = state.repo_root.join(format!("{}/{}.git", owner, repo));
-    if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
-        return AppError::from(e).into_response();
-    }
     let git_ref = params.r#ref.unwrap_or_else(|| "HEAD".to_string());
 
+    // Whose it is, `answer_in_place` asks once the answer has begun.
+    let directory = match crate::error::hold_repository_storage(&repo_path) {
+        Ok(directory) => directory,
+        Err(e) => return AppError::from(e).into_response(),
+    };
     let raw = match rg_core::blocking::run_blocking_git("read raw repository blob", {
-        let repo_path = repo_path.clone();
+        let repo_path = directory.path().to_path_buf();
         let path = path.clone();
         move || read_raw_blob(&repo_path, &git_ref, &path)
     })
@@ -935,7 +938,7 @@ pub async fn get_raw(
         // Larger than any pointer and than the inline cap: stream it from git
         // rather than hold it, the way an archive is streamed.
         RawBlob::Large { id, size } => {
-            match stream_large_blob(&state, repo_path, &id.to_string(), size).await {
+            match stream_large_blob(&state, repo_path, directory, &id.to_string(), size).await {
                 Ok(response) => response,
                 Err(e) => return AppError::from(e).into_response(),
             }
@@ -975,6 +978,7 @@ fn read_raw_blob(
 async fn stream_large_blob(
     state: &AppState,
     repo_path: std::path::PathBuf,
+    directory: HeldDirectory,
     id: &str,
     size: u64,
 ) -> anyhow::Result<axum::response::Response> {
@@ -982,11 +986,12 @@ async fn stream_large_blob(
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let child = git
-        .spawn_async(&["cat-file", "blob", id], Some(&repo_path))
+        .spawn_async(&["cat-file", "blob", id], Some(directory.path()))
         .await
         .context("git cat-file failed to start")?;
-    let stream =
+    let mut stream =
         crate::http_stream::split_git_child(child).context("git cat-file has no output")?;
+    stream.directory = Some(directory);
     let body = crate::http_stream::git_child_body_with_idle(
         stream,
         state.http_idle_timeout_secs,
