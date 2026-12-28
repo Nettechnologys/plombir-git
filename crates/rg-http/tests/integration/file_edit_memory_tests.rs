@@ -10,7 +10,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::common::{
-    create_repo, register_full, spawn_test_app_with_db, spawn_test_app_with_routes_and_db,
+    build_test_app_state, create_repo, register_full, setup_test_db, spawn_test_app_with_db,
+    spawn_test_app_with_routes_and_db, wait_for_listener,
 };
 use crate::unread_body_tests::a_job_and_another_runner;
 
@@ -67,7 +68,15 @@ async fn post(base: &str, token: &str, path: &str, body: String) -> reqwest::Res
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn large_edits_take_a_bounded_amount_of_memory_and_small_ones_go_through() {
-    let (base, _db) = spawn_test_app_with_db().await;
+    // On the listener of the product: a client that sends all of an edit before it looks
+    // hears why it was refused only where the server receives the rest of it.
+    let (db, dir) = setup_test_db().await;
+    let app = rg_http::create_router_for_test(build_test_app_state(db, dir.path().join("repos")));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(rg_http::serve_for_test(listener, app));
+    wait_for_listener(&address).await;
+    let base = format!("http://{address}");
     let (token, _) = register_full(&base, "editor", "editor@example.com").await;
     let (other, _) = register_full(&base, "other", "other@example.com").await;
     create_repo(&base, &token, "files").await;

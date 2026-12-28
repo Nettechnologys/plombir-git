@@ -1537,6 +1537,21 @@ pub fn create_router_for_test_with_routes(
     routes::build_test_router_with_facts(state)
 }
 
+/// Serve `app` the way [`run`] does, for as long as this is polled.
+///
+/// `axum::serve`, which most tests use, has none of what the server does to a
+/// connection: its limits, and what becomes of a body that nobody read.
+#[cfg(feature = "test-support")]
+pub async fn serve_for_test(listener: tokio::net::TcpListener, app: Router) {
+    let limits = HttpConnectionLimits {
+        max_connections: 0,
+        header_timeout_secs: 75,
+        idle_timeout_secs: 60,
+    };
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    http_server::serve(listener, None, app, limits, 600, stopped, SHUTDOWN_DRAIN).await;
+}
+
 // ── Metrics gauge sink ────────────────────────────────────
 
 /// Refresh the entity-count gauges once. The count queries run through
