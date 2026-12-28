@@ -51,6 +51,8 @@ This project records user-facing changes here. The format follows
 - An entry of `on: schedule` takes `timezone`, a name of the IANA database in upper or
   lower case. A time the clock skips fires when it is put forward. An hour that comes
   twice fires the first time only, unless the entry's hour begins with `*`.
+- `path` of a cache and of an artifact takes patterns (`*`, `?`, `[…]`, `**`, `!`) and
+  `~/`, as on GitHub, on both runners. Patterns need a runner on Unix.
 
 ### Changed
 
@@ -96,6 +98,17 @@ This project records user-facing changes here. The format follows
   logs. They used to stay in the database, where nobody could reach them. This goes on
   in the background after the answer. Those of accounts deleted earlier are left as
   they are.
+- A workflow file that cannot be run no longer stops the other files of the event. It
+  is a failed job named `CI configuration: <file>`, with the reason in its log, and the
+  pipeline fails. A file only for events that GitHub has and this server does not, such
+  as `on: release`, is a skipped job instead, and the pipeline does not fail for it.
+- Git requests that are still arriving no longer fill the disk without a limit. Past
+  64 KiB each needs one of a bounded number of places, and has to keep arriving at 16
+  KiB a second or so. Slow pushes no longer take the places of clones and fetches.
+- The server and its proxy send small answers at once (`TCP_NODELAY`), which saves some
+  40 ms for a file read over a connection that is open already.
+- The server no longer reads the whole log of a CI job when a runner reports on it, a
+  job token is checked, an artifact is opened or a pipeline moves on.
 
 ### Fixed
 
@@ -167,6 +180,18 @@ This project records user-facing changes here. The format follows
   again.
 - What a killed `git repack` left in a repository is removed after a day, where git does
   not read it or has the same pack under its last name.
+- A cache with nothing in it is no longer saved, and one saved earlier counts as a miss.
+- An uploaded artifact is kept when its job could not be looked up because of a passing
+  database error. Archives that were never published are deleted while the server runs,
+  not only when it starts.
+- The end of an agent run that stopped with the server is announced once, and counted in
+  the metric of finished CI jobs.
+- A push that finds the disk full is told so, over HTTP and SSH, and none of its refs
+  move.
+- The merge queue waits for a repository that is being renamed or moved instead of
+  giving the entry up, goes on with the other entries when a fork is busy, and moves on
+  as soon as the repository is there again.
+- A push whose repository is renamed right after it keeps its pipeline.
 
 ### Security
 
@@ -189,6 +214,14 @@ This project records user-facing changes here. The format follows
   who had expired ones deleted.
 - A hard link in a cache or an artifact is unpacked only as a link to a file that the same
   archive has unpacked, and a file that a symlink leads to is left in place.
+- A push, over HTTP and SSH, and requests for issues, labels, reviews, pull requests,
+  collaborators and branch rules work with the repository whose access was checked, also
+  while repositories are being renamed. A push to a repository that is renamed, moved or
+  deleted meanwhile waits for up to 10 seconds and is then refused with the reason.
+- A personal access token confined to repositories is checked against the same
+  repository as the access of its owner.
+- The container registry records a repository while it stays in place, and finds a layer
+  that is stored under another spelling of its repository.
 
 ## [0.5.1] - 2026-12-28
 
