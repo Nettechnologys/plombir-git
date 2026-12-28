@@ -216,6 +216,7 @@ pub(crate) struct JobGroup {
     pub(crate) workflow: String,
     /// Whether a person asked for the run: its job takes its place in the group whatever
     /// is there ([`rg_core::ci::TriggerPipelineParams::by_hand`]).
+    #[serde(default)]
     pub(crate) by_hand: bool,
 }
 

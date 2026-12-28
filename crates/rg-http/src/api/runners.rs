@@ -1257,24 +1257,27 @@ async fn fail_unsettled_job(
 /// own and waits for a person now. Asked after whatever may have been the last
 /// thing it had to do before that: nothing more happens to it by itself.
 async fn pipeline_may_wait(state: &AppState, stage_id: i64) {
-    use rg_db::ops::pipeline_ops;
+    use rg_db::ops::{pipeline_concurrency_ops, pipeline_ops};
 
     let found = async {
         let Some(stage) = pipeline_ops::get_stage_by_id(&state.db, stage_id).await? else {
             return Ok(None);
         };
-        pipeline_ops::get_pipeline(&state.db, stage.pipeline_id).await
+        let Some(pipeline) = pipeline_ops::get_pipeline(&state.db, stage.pipeline_id).await? else {
+            return Ok(None);
+        };
+        let waits = pipeline_ops::is_active_pipeline_work(&pipeline.status)
+            && (rg_core::ci::moves_waiting_merges(&pipeline)
+                || pipeline_concurrency_ops::is_a_lost_group(&state.db, &pipeline).await?);
+        anyhow::Ok(waits.then_some(pipeline))
     };
     match found.await {
-        Ok(Some(pipeline))
-            if pipeline_ops::is_active_pipeline_work(&pipeline.status)
-                && rg_core::ci::moves_waiting_merges(&pipeline) =>
-        {
+        Ok(Some(pipeline)) => {
             state
                 .evaluate_merges_and_spawn_hooks(pipeline.repo_id, &pipeline.commit_sha, None)
                 .await;
         }
-        Ok(_) => {}
+        Ok(None) => {}
         Err(error) => tracing::warn!(
             stage_id,
             error = %format!("{error:#}"),
