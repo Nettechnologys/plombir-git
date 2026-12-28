@@ -56,7 +56,8 @@ pub struct GiteaWorkflow {
     /// Job definitions.
     pub jobs: HashMap<String, GiteaJob>,
 
-    /// Concurrency control (optional).
+    /// Concurrency control (optional): a mapping, or its group alone.
+    #[serde(default, deserialize_with = "deserialize_concurrency")]
     pub concurrency: Option<GiteaConcurrency>,
 
     /// Workflow-level environment variables.
@@ -1414,27 +1415,46 @@ pub(crate) fn secrets_named_by_step(step: &GiteaStep, names: &mut BTreeSet<Strin
     }
 }
 
-/// A `container:` or a service: a mapping, or its image alone, `node:20`.
+/// A block GitHub also takes as a text, which is the one key it cannot do without.
+trait ShortForm: From<String> {
+    /// The two forms, for whoever wrote neither.
+    const EXPECTED: &'static str;
+}
+
+impl ShortForm for GiteaContainer {
+    const EXPECTED: &'static str = "an image, or a mapping with `image`";
+}
+
+impl ShortForm for GiteaService {
+    const EXPECTED: &'static str = "an image, or a mapping with `image`";
+}
+
+impl ShortForm for GiteaConcurrency {
+    const EXPECTED: &'static str = "the name of a group, or a mapping with `group`";
+}
+
+/// A block of the workflow as a mapping or in its [`ShortForm`]: `container: node:20`,
+/// `concurrency: deploy`.
 ///
 /// Told apart by hand and not by `#[serde(untagged)]`, which would answer a key
 /// it does not know with neither the key nor the ones it does.
-struct ImageOrMapping<T>(T);
+struct TextOrMapping<T>(T);
 
-impl<'de, T: Deserialize<'de> + From<String>> Deserialize<'de> for ImageOrMapping<T> {
+impl<'de, T: Deserialize<'de> + ShortForm> Deserialize<'de> for TextOrMapping<T> {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         struct Visitor<T>(std::marker::PhantomData<T>);
 
-        impl<'de, T: Deserialize<'de> + From<String>> serde::de::Visitor<'de> for Visitor<T> {
+        impl<'de, T: Deserialize<'de> + ShortForm> serde::de::Visitor<'de> for Visitor<T> {
             type Value = T;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an image, or a mapping with `image`")
+                f.write_str(T::EXPECTED)
             }
 
-            fn visit_str<E: serde::de::Error>(self, image: &str) -> std::result::Result<T, E> {
-                Ok(T::from(image.to_owned()))
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<T, E> {
+                Ok(T::from(text.to_owned()))
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -1454,16 +1474,23 @@ impl<'de, T: Deserialize<'de> + From<String>> Deserialize<'de> for ImageOrMappin
 fn deserialize_container<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<GiteaContainer>, D::Error> {
-    let container = Option::<ImageOrMapping<GiteaContainer>>::deserialize(deserializer)?;
+    let container = Option::<TextOrMapping<GiteaContainer>>::deserialize(deserializer)?;
     Ok(container.map(|container| container.0))
 }
 
 fn deserialize_services<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<BTreeMap<String, GiteaService>, D::Error> {
-    let services = BTreeMap::<String, ImageOrMapping<GiteaService>>::deserialize(deserializer)?;
+    let services = BTreeMap::<String, TextOrMapping<GiteaService>>::deserialize(deserializer)?;
     let services = services.into_iter();
     Ok(services.map(|(key, service)| (key, service.0)).collect())
+}
+
+fn deserialize_concurrency<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<GiteaConcurrency>, D::Error> {
+    let concurrency = Option::<TextOrMapping<GiteaConcurrency>>::deserialize(deserializer)?;
+    Ok(concurrency.map(|concurrency| concurrency.0))
 }
 
 /// Container specification for a job.
@@ -1663,6 +1690,15 @@ pub struct GiteaConcurrency {
     pub group: String,
     #[serde(rename = "cancel-in-progress")]
     pub cancel_in_progress: Option<bool>,
+}
+
+impl From<String> for GiteaConcurrency {
+    fn from(group: String) -> Self {
+        Self {
+            group,
+            cancel_in_progress: None,
+        }
+    }
 }
 
 /// The `with:` inputs `actions/checkout` has an honest answer for.
