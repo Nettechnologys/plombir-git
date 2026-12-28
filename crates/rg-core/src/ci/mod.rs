@@ -276,7 +276,8 @@ pub struct WorkflowSchedule {
 pub struct ScheduleEntry {
     /// Already accepted by [`cron::CronSchedule::parse`].
     pub cron: String,
-    /// Already accepted by [`cron::TimeZone::named`]. UTC without one.
+    /// The [`cron::TimeZone::name`] of the zone, however the file spells it: the same
+    /// entry in other letters is the same entry. UTC without one.
     pub timezone: Option<String>,
 }
 

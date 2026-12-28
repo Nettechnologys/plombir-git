@@ -316,7 +316,7 @@ jobs:
   sixth field, values out of range, an entry key other than `cron` and `timezone`, an
   entry longer than 255 bytes with its time zone, and a schedule that can never fire (`0 0 30 2 *`).
 - **Times are UTC, or those of the entry's `timezone`,** a name of the IANA time zone
-  database such as `Europe/Prague`. Any other text there, an empty one too, is refused
+  database such as `Europe/Prague`, in upper or lower case. Any other text there, an empty one too, is refused
   with the key and the text. The rules of the zones are those the server was built with.
   - *The clock is put forward:* an entry whose time is skipped fires at the moment the
     clock changes, as on GitHub: `30 2 * * *` runs at 3:00 that night. It runs once,

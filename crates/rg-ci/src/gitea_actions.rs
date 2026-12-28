@@ -468,9 +468,9 @@ fn schedule_entries(
                 let name = value
                     .as_str()
                     .ok_or_else(|| format!("schedule[{index}].timezone must be a string"))?;
-                rg_core::ci::cron::TimeZone::named(name)
+                let zone = rg_core::ci::cron::TimeZone::named(name)
                     .map_err(|reason| format!("schedule[{index}].timezone `{name}`: {reason}"))?;
-                Some(name.to_string())
+                Some(zone.name().to_string())
             }
         };
         let entry = rg_core::ci::ScheduleEntry {
@@ -12320,6 +12320,27 @@ mod schedule_tests {
                 .validate_supported_triggers()
                 .expect_err(&format!("`{on}` must be refused"))
         )
+    }
+
+    /// The ledger of ticks knows an entry by its zone: spelled in other letters it is
+    /// the same one, and has fired already.
+    #[test]
+    fn a_time_zone_is_known_by_one_name() {
+        let entries = |zones: [&str; 2]| {
+            let each =
+                zones.map(|zone| format!("    - cron: '0 3 * * *'\n      timezone: {zone}\n"));
+            let yaml = format!("on:\n  schedule:\n{}{BODY}", each.concat());
+            let entries = GiteaWorkflow::parse(&yaml).unwrap().schedules();
+            entries.iter().map(|entry| entry.key()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            entries(["europe/prague", "Europe/Prague"]),
+            ["0 3 * * * Europe/Prague"; 2]
+        );
+        assert_eq!(
+            entries(["utc", "EST5EDT"]),
+            ["0 3 * * * UTC", "0 3 * * * EST5EDT"]
+        );
     }
 
     /// Every shape that parses and could never fire is refused where the file

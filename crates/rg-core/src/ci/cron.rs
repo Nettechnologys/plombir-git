@@ -45,18 +45,23 @@ const LOOKBACK: Duration = Duration::days(LOOKBACK_DAYS);
 pub struct TimeZone(jiff::tz::TimeZone);
 
 impl TimeZone {
-    /// The zone called `name`, or what is wrong with the name.
+    /// The zone called `name`, in upper or lower case, or what is wrong with the name.
     pub fn named(name: &str) -> Result<Self, String> {
         jiff::tz::TimeZoneDatabase::bundled()
             .get(name)
             .ok()
-            .filter(|zone| !zone.is_unknown())
+            .filter(|zone| zone.iana_name().is_some())
             .map(Self)
             .ok_or_else(|| {
                 "it is no name of the IANA time zone database, such as `Europe/Prague` or \
                  `America/New_York`"
                     .to_string()
             })
+    }
+
+    /// The name as the database spells it.
+    pub fn name(&self) -> &str {
+        self.0.iana_name().unwrap_or_default()
     }
 
     /// How far the zone is ahead of UTC at `at`.
@@ -720,13 +725,20 @@ mod tests {
         ] {
             assert!(TimeZone::named(name).is_err(), "{name}");
         }
-        for name in [
-            "UTC",
-            "Europe/Prague",
-            "America/Argentina/Buenos_Aires",
-            "EST5EDT",
+        for (written, name) in [
+            ("UTC", "UTC"),
+            ("utc", "UTC"),
+            ("Etc/UTC", "Etc/UTC"),
+            ("Europe/Prague", "Europe/Prague"),
+            ("europe/PRAGUE", "Europe/Prague"),
+            ("us/eastern", "US/Eastern"),
+            (
+                "America/Argentina/Buenos_Aires",
+                "America/Argentina/Buenos_Aires",
+            ),
+            ("est5edt", "EST5EDT"),
         ] {
-            assert!(TimeZone::named(name).is_ok(), "{name}");
+            assert_eq!(TimeZone::named(written).unwrap().name(), name, "{written}");
         }
     }
 }
