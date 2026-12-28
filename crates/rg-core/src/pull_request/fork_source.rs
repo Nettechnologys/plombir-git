@@ -143,6 +143,12 @@ where
     })
 }
 
+/// What a merge met on its way is the fork it fetches from, and not the repository
+/// it merges into. In the chain of the error that says so.
+#[derive(Debug, thiserror::Error)]
+#[error("the fork of the pull request is busy")]
+pub(super) struct ForkIsBusy;
+
 /// Whether the consent people gave to merge a pull request covers the head it is
 /// about to get.
 #[derive(Clone, Copy, Debug)]

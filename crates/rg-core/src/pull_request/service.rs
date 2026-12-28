@@ -6458,7 +6458,15 @@ async fn merge_claimed_pr(
     // For fork PRs, fetch head branch into target repo
     if let super::fork_source::Source::Available(head_repo) = source {
         // The fork stays where it is as well: whatever is fetched here is merged.
-        let head = keep_storage_in_place(db, repo_root, head_repo.id).await?;
+        let head = keep_storage_in_place(db, repo_root, head_repo.id)
+            .await
+            .map_err(|error| {
+                if operation_lock::is_busy(&error) {
+                    error.context(super::fork_source::ForkIsBusy)
+                } else {
+                    error
+                }
+            })?;
         let head_repo_path = repo_root.join(format!("{}/{}.git", head.owner, head.name));
 
         let fetch_ref = format!("refs/heads/{}", pr.head_branch);
