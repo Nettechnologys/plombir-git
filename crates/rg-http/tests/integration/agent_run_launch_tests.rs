@@ -2567,13 +2567,9 @@ async fn an_assignment_never_commits_without_its_run() {
     );
 }
 
-/// A run names its repository, and MySQL locks what a new row names. The repository is
-/// taken before the issue, as whoever deletes an issue does. SQLite locks no rows, but
-/// the order of the writes is the same.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_assignment_takes_the_repository_before_the_issue() {
-    use sea_orm::{ConnectionTrait as _, Statement};
-    let f = fixture().await;
+/// Write down from here on in which order the rows a run names are written.
+async fn note_the_order(f: &Fixture) {
+    use sea_orm::ConnectionTrait as _;
     f.db.execute_unprepared(
         "CREATE TABLE taken (id INTEGER PRIMARY KEY, what TEXT NOT NULL); \
          CREATE TRIGGER takes_repository AFTER UPDATE ON repositories \
@@ -2585,21 +2581,49 @@ async fn an_assignment_takes_the_repository_before_the_issue() {
     )
     .await
     .unwrap();
+}
+
+/// What was written up to the first run, since [`note_the_order`].
+async fn taken_for_the_run(f: &Fixture) -> Vec<String> {
+    use sea_orm::{ConnectionTrait as _, Statement};
+    let order = Statement::from_string(
+        f.db.get_database_backend(),
+        "SELECT what FROM taken \
+         WHERE id <= (SELECT MIN(id) FROM taken WHERE what = 'run') ORDER BY id",
+    );
+    let rows = f.db.query_all(order).await.unwrap();
+    rows.iter()
+        .map(|row| row.try_get("", "what").unwrap())
+        .collect()
+}
+
+/// A run names its repository, and MySQL locks what a new row names. The repository is
+/// taken before the issue, as whoever deletes an issue does. SQLite locks no rows, but
+/// the order of the writes is the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_takes_the_repository_before_the_issue() {
+    let f = fixture().await;
+    note_the_order(&f).await;
 
     f.assign_in_core(f.alice_id).await;
 
-    let rows =
-        f.db.query_all(Statement::from_string(
-            f.db.get_database_backend(),
-            "SELECT what FROM taken ORDER BY id",
-        ))
-        .await
-        .unwrap();
-    let taken: Vec<String> = rows
-        .iter()
-        .map(|row| row.try_get("", "what").unwrap())
-        .collect();
-    assert_eq!(taken[..3], ["repository", "issue", "run"], "{taken:?}");
+    assert_eq!(taken_for_the_run(&f).await, ["repository", "issue", "run"]);
+}
+
+/// The run that goes on with a pull request names the issue and the pull request too,
+/// so the repository is taken before the run is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_takes_the_repository_before_what_its_run_names() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    f.pushes_are_followed_up().await;
+    note_the_order(&f).await;
+
+    f.line_comment(&f.alice, pr.number, "@alice-agent say more, please")
+        .await;
+
+    assert_eq!(f.runs_by_id().await.len(), 2, "the mention started a round");
+    assert_eq!(taken_for_the_run(&f).await, ["repository", "run"]);
 }
 
 // ── What a run reads of other people's text (card_dcf93bf54722) ────────────
