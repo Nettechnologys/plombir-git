@@ -865,7 +865,9 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
             updated_at: Set(now),
             ..Default::default()
         };
-        if let Err(error) = protected_branch_ops::create_with_push_grants(db, rule, None).await {
+        if let Err(error) =
+            protected_branch_ops::create_with_push_grants(db, None, rule, None).await
+        {
             mixed.push(format!("protecting {branch}: {error:#}"));
         }
     }
@@ -1159,7 +1161,7 @@ async fn write_everything_named(fixture: &Fixture, name: &str, wrong: &mut Vec<S
         updated_at: Set(now),
         ..Default::default()
     };
-    if let Err(error) = protected_branch_ops::create_with_push_grants(db, rule, None).await {
+    if let Err(error) = protected_branch_ops::create_with_push_grants(db, None, rule, None).await {
         refused("branch rule", format!("{error:#}"));
     }
     let rule = protected_tag::ActiveModel {
@@ -1169,7 +1171,7 @@ async fn write_everything_named(fixture: &Fixture, name: &str, wrong: &mut Vec<S
         updated_at: Set(now),
         ..Default::default()
     };
-    if let Err(error) = protected_tag_ops::create_with_push_grants(db, rule, None).await {
+    if let Err(error) = protected_tag_ops::create_with_push_grants(db, None, rule, None).await {
         refused("tag rule", format!("{error:#}"));
     }
     let release = release::ActiveModel {
@@ -1480,7 +1482,7 @@ async fn a_name_a_workflow_or_an_organization_chose_is_answered_only_for_itself_
             updated_at: Set(now),
             ..Default::default()
         };
-        ci_environment_ops::create_with_approvers(db, environment(name), Vec::new())
+        ci_environment_ops::create_with_approvers(db, None, environment(name), Vec::new())
             .await
             .expect("create an environment");
         let found = ci_environment_ops::find_by_name(db, repo_id, double).await;
@@ -1494,7 +1496,7 @@ async fn a_name_a_workflow_or_an_organization_chose_is_answered_only_for_itself_
 
         // They are two names to everybody, so both can be there.
         let created =
-            ci_environment_ops::create_with_approvers(db, environment(double), Vec::new());
+            ci_environment_ops::create_with_approvers(db, None, environment(double), Vec::new());
         same("new environment", created.await.is_err());
         let created = org_ops::create_team(db, org.id, double, None, "read").await;
         same("new team", created.is_err());
@@ -3361,17 +3363,12 @@ async fn nothing_in_the_repositories_of_a_deleted_account_stays_on_every_backend
     assert_eq!(left(1).await, rows[1]);
 }
 
-/// W23S-N2: everything under a number on the list is deleted, so no new repository gets
-/// one, whatever the count of the database says.
-#[tokio::test]
-async fn a_new_repository_does_not_get_a_number_that_is_being_purged_on_every_backend() {
+/// The numbers that the next repositories get, all of them to be purged. More than the
+/// tests beside this one can take before it does.
+async fn name_the_next_numbers(theirs: &Fixture) -> Vec<i64> {
     use rg_db::entities::repository_purge;
-    use rg_db::ops::repository_purge_ops;
 
-    let ours = fixture().await;
-    let db = &ours.db;
-    let (_, last) = fixture_beside(&ours).await;
-    // More of them than the tests beside this one can take before it does.
+    let (_, last) = fixture_beside(theirs).await;
     let named: Vec<i64> = (last + 1..=last + 30).collect();
     repository_purge::Entity::insert_many(named.iter().map(|repo_id| {
         repository_purge::ActiveModel {
@@ -3379,12 +3376,23 @@ async fn a_new_repository_does_not_get_a_number_that_is_being_purged_on_every_ba
             created_at: Set(chrono::Utc::now()),
         }
     }))
-    .exec_without_returning(db)
+    .exec_without_returning(&theirs.db)
     .await
     .expect("name the numbers");
+    named
+}
 
-    let another = || repository::ActiveModel {
-        owner_id: Set(ours.user_id),
+async fn let_go(db: &DatabaseConnection, named: &[i64]) {
+    for repo_id in named {
+        rg_db::ops::repository_purge_ops::finish(db, *repo_id)
+            .await
+            .expect("let a number go");
+    }
+}
+
+fn another_repository(theirs: &Fixture) -> repository::ActiveModel {
+    repository::ActiveModel {
+        owner_id: Set(theirs.user_id),
         name: Set(format!("next-{}", uuid::Uuid::new_v4().simple())),
         is_private: Set(false),
         default_branch: Set("main".to_string()),
@@ -3393,13 +3401,30 @@ async fn a_new_repository_does_not_get_a_number_that_is_being_purged_on_every_ba
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
         ..Default::default()
-    };
-    let created = rg_db::ops::repo_ops::create(db, another()).await;
-    for repo_id in &named {
-        repository_purge_ops::finish(db, *repo_id)
-            .await
-            .expect("let a number go");
     }
+}
+
+/// W23S-N2: everything under a number on the list is deleted, so no new repository gets
+/// one, whatever the count of the database says.
+#[tokio::test]
+async fn a_new_repository_does_not_get_a_number_that_is_being_purged_on_every_backend() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ours = fixture().await;
+    let db = &ours.db;
+    let named = name_the_next_numbers(&ours).await;
+    let looked = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = looked.clone();
+    let mut creating = db.clone();
+    creating.set_metric_callback(move |info| {
+        if info.statement.sql.contains("repository_purges") {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let created = rg_db::ops::repo_ops::create(&creating, another_repository(&ours)).await;
+
+    let_go(db, &named).await;
     if db.get_database_backend() == DatabaseBackend::Sqlite {
         // The count goes back with the transaction: it is refused until the purge ends.
         let error = created.expect_err("a number that is being purged was given out");
@@ -3407,16 +3432,49 @@ async fn a_new_repository_does_not_get_a_number_that_is_being_purged_on_every_ba
             format!("{error:#}").contains("still being purged"),
             "{error:#}"
         );
-        assert!(!repository_purge_ops::is_there(db, last + 1)
+        assert_eq!(looked.load(Ordering::SeqCst), 2, "it tries in vain");
+        assert!(!rg_db::ops::repository_purge_ops::is_there(db, named[0])
             .await
             .expect("look for the row"));
     } else {
         let given = created.expect("the next number that is free").id;
         assert!(!named.contains(&given), "{given} of {named:?}");
     }
-    rg_db::ops::repo_ops::create(db, another())
+    rg_db::ops::repo_ops::create(db, another_repository(&ours))
         .await
         .expect("a number is free again");
+}
+
+/// W23S-N5: a purge that ends while a repository is created makes room for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_purge_that_ends_meanwhile_does_not_refuse_a_new_repository_on_every_backend() {
+    let ours = fixture().await;
+    if ours.db.get_database_backend() == DatabaseBackend::Sqlite {
+        return; // Nothing is purged there while the creation has the only writer.
+    }
+    let named = name_the_next_numbers(&ours).await;
+    // Held up once it has read that its number is taken, until none is any more.
+    let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel::<std::sync::mpsc::Sender<()>>();
+    let mut creating = ours.db.clone();
+    creating.set_metric_callback(move |info| {
+        if info.statement.sql.contains("repository_purges") {
+            let (done, purged) = std::sync::mpsc::channel();
+            if ask.send(done).is_ok() {
+                purged.recv_timeout(std::time::Duration::from_secs(60)).ok();
+            }
+        }
+    });
+    let (db, numbers) = (ours.db.clone(), named.clone());
+    let purging = tokio::spawn(async move {
+        let done = asked.recv().await.expect("the creation looks at the list");
+        let_go(&db, &numbers).await;
+        done.send(()).expect("the creation waits");
+    });
+
+    let created = rg_db::ops::repo_ops::create(&creating, another_repository(&ours)).await;
+
+    purging.await.expect("the purge ends");
+    created.expect("the next number is free");
 }
 
 /// The database knows of every table whose rows say which repository they are of. One
@@ -3543,10 +3601,11 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
     // A push leaves it alone where the mirror waits for its remote.
     let waits = push_mirror::ActiveModel {
         id: Set(pushed.id),
+        repo_id: Set(repo_id),
         timed_out_passes: Set(1),
         ..Default::default()
     };
-    push_mirror_ops::update(&db, waits)
+    push_mirror_ops::update(&db, None, waits)
         .await
         .expect("make it wait");
     push_mirror_ops::mark_ref_moved(&db, repo_id)

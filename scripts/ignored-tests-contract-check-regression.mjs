@@ -157,8 +157,8 @@ runFixture(
   'a test behind #[path] keeps its compiled module path',
   ({ workflow }) => replaceRequired(
     workflow,
-    'cargo test -p rg-db-migration -j 6 --lib the_reference_installs_over_orphans_on_a_server_database -- --ignored --nocapture',
-    'cargo test -p rg-db-migration -j 6 --lib -- --ignored --nocapture --exact migrations::m20261007_000003_issue_comments_reference_their_issue::tests::the_reference_installs_over_orphans_on_a_server_database',
+    'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib the_reference_installs_over_orphans_on_a_server_database -- --ignored --nocapture',
+    'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib -- --ignored --nocapture --exact migrations::m20261007_000003_issue_comments_reference_their_issue::tests::the_reference_installs_over_orphans_on_a_server_database',
   ),
   0,
   'ignored tests: 159 #[ignore] test(s) — 147 run by regression.yml',
@@ -168,11 +168,22 @@ runFixture(
   'a test confined to another target by --test is not run by it',
   ({ workflow }) => replaceRequired(
     workflow,
-    'cargo test -p rg-core -j 6 --lib adoption_and_settings_serialize_on_server_database -- --ignored --nocapture',
-    'cargo test -p rg-core -j 6 --test integration adoption_and_settings_serialize_on_server_database -- --ignored --nocapture',
+    'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib adoption_and_settings_serialize_on_server_database -- --ignored --nocapture',
+    'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration adoption_and_settings_serialize_on_server_database -- --ignored --nocapture',
   ),
   1,
   'step `Prove default-branch and import adoption serialize on PostgreSQL` asks for ignored tests and selects none of them',
+);
+
+runFixture(
+  'a step that only builds the tests runs none of them',
+  ({ workflow }) => replaceRequired(
+    workflow,
+    '--lib an_exact_name_is_found_through_the_same_index_on_a_server_database',
+    '--no-run --lib an_exact_name_is_found_through_the_same_index_on_a_server_database',
+  ),
+  1,
+  'an_exact_name_is_found_through_the_same_index_on_a_server_database` is #[ignore]d and no step of regression.yml runs it',
 );
 
 runFixture(

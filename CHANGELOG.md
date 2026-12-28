@@ -22,22 +22,40 @@ This project records user-facing changes here. The format follows
 - `[timeouts].remote_transfer_secs` (18000) and
   `[timeouts].remote_transfer_idle_secs` (300) limit how long a fetch from another
   server or a push to one may take.
+- `[ci].archive_max_mb` limits the archive of one artifact or cache that a job
+  leaves, on the server's own runner and on external ones. It is 1024 by default, and
+  `0` is no limit.
+- A transfer shows which deploy keys, webhooks, mirrors and bots go on working for
+  people who lose their access by it, and revokes them when asked:
+  `GET /repos/{owner}/{name}/transfer/left-access` and `?revoke_left_access=true`.
+- `concurrency` of a workflow may be the name of the group alone, a filter of an
+  event a single pattern (`branches: main`), and `runs-on` a block with `labels`.
+  `permissions` knows the scopes GitHub has added since.
 
 ### Changed
 
-- Three migrations run on the first start. `m20261228_000001_repository_purges`
+- Four migrations run on the first start. `m20261228_000001_repository_purges`
   creates a table. `m20261228_000010_mirror_timed_out_passes` adds a column to
   `mirrors` and `push_mirrors`, and `m20261228_000020_pipelines_name_their_sender`
-  one to `pipelines`.
+  one to `pipelines`. `m20261228_000030_later_dates_mysql` changes three date columns
+  on MySQL and MariaDB, and nothing elsewhere.
+- An artifact larger than `[ci].archive_max_mb`, or one that the server refuses
+  because of a limit or a quota, fails its job. A cache past the limit is not saved,
+  and the log of the job says so.
+- The server refuses to start with a retention window of more than 18,250 days and
+  names the setting. Such a window deleted nothing on MariaDB.
+- A transfer ends the agent runs of everybody who loses access with it at once.
 - `plombir-git-runner` starts, and runs a job, only where its directories under
   `TMPDIR` belong to its own account and not everybody may write to them. It takes
   the right to write from the group unless `state_permissions` is
   `"group-writable"`. If it does not start, give it a `TMPDIR` of its own.
 - A mirror whose remote ran out of time is left alone for longer each time, up to
   24 hours. "Sync now" still starts a pass at once.
-- Deleting an account deletes the issues, pull requests, comments and attachments of
-  its repositories with it. They used to stay in the database, where nobody could
-  reach them. Those of accounts deleted earlier are left as they are.
+- Deleting an account deletes everything its repositories had: issues, pull requests,
+  comments, attachments, wikis, milestones, package records, and pipelines with their
+  logs. They used to stay in the database, where nobody could reach them. This goes on
+  in the background after the answer. Those of accounts deleted earlier are left as
+  they are.
 
 ### Fixed
 
@@ -52,11 +70,46 @@ This project records user-facing changes here. The format follows
   also when the server was killed in the middle of a change. It looks at every
   repository when it starts, and once a day.
 - `plombir-git-runner` compiles for Windows again.
+- Refs are changed under git's own lock: a branch can no longer disappear when its
+  repository is collected while another ref is being deleted, and of two pushes to one
+  branch at that moment the second is refused instead of replacing the first.
+- A push that names one ref twice is refused for that ref, as in git. It may still be
+  deleted and created anew.
+- A pull request whose merge lost a race against another one is open again and can be
+  merged, instead of staying in the state `merging`.
+- A pull request that is opened again goes to the tip its branch has by then, also from
+  a fork. Approvals given for the old head do not count for the new one, and auto-merge
+  stays off.
+- A repository whose first push was cut short by a crash gets its default branch when
+  the server starts, instead of looking empty until the next push.
+- Uploads of container images, packages and LFS objects go on when the repository is
+  renamed meanwhile.
+- An image can be pushed while the registry is being cleaned up, and a layer that
+  `docker push` found in the registry stays until its image arrives. An upload that
+  another request has finished answers `404 BLOB_UPLOAD_UNKNOWN`.
+- A new repository is no longer refused because the purge of a deleted one ended at the
+  same moment.
+- A push gets its pipeline although the database refuses the first try to write it
+  down, as it does when two writers wait for each other.
+- Protecting a branch or tag, changing an environment, and adding a collaborator or a
+  deploy key no longer run into a deadlock with a change of the accounts they name.
+- A mirror whose LFS server runs out of time is left alone for longer each time too. Its
+  LFS objects get as long as `[timeouts].remote_transfer_secs`, and one may take longer
+  than a minute to reach a push mirror as long as it keeps moving.
+- MySQL and MariaDB keep the next turn of a mirror and the expiry of a known browser
+  past January 2038.
+- A git process that the system stops during a download is named in the server log with
+  its signal.
 
 ### Security
 
 - A key, webhook, mirror, collaborator, member or team that is added, and a role that
   is changed, while the right to do so is being taken away is refused.
+- Every change of a repository's settings, its renaming, transfer and deletion
+  included, and what an administrator of the instance changes, checks the right to it
+  again in the transaction that writes.
+- Deprecating, unpublishing or yanking a package version and moving an npm dist-tag
+  change the repository the request was let in to, even if it is renamed meanwhile.
 - The bots of a private organization are named in the list of what somebody leaves
   behind in a repository only to those who may see its members.
 

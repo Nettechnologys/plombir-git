@@ -2792,6 +2792,7 @@
       "access": "InstanceAdmin",
       "handler": "api::webhooks::system_update",
       "testedIn": [
+        "rust",
         "browser"
       ],
       "reachedFromUi": true,
@@ -2805,6 +2806,7 @@
       "access": "InstanceAdmin",
       "handler": "api::webhooks::system_delete",
       "testedIn": [
+        "rust",
         "browser"
       ],
       "reachedFromUi": true,
@@ -4852,6 +4854,20 @@
     },
     {
       "method": "GET",
+      "url": "/api/v1/repos/{owner}/{name}/transfer/left-access",
+      "access": "RepoOwner",
+      "handler": "api::repos::transfer_leftovers",
+      "testedIn": [
+        "web",
+        "browser"
+      ],
+      "reachedFromUi": true,
+      "browserScenarios": [
+        "repo-transfer"
+      ]
+    },
+    {
+      "method": "GET",
       "url": "/api/v1/repos/{owner}/{name}/packages",
       "access": "RepoRead",
       "handler": "api::packages::list_registries",
@@ -5677,6 +5693,7 @@
       "access": "InstanceAdmin",
       "handler": "api::admin::reset_user_mfa",
       "testedIn": [
+        "rust",
         "web",
         "smoke",
         "browser"
@@ -22073,7 +22090,7 @@
         {
           "tag": "form",
           "label": "i18n:settings.repository_info.description",
-          "line": 343,
+          "line": 358,
           "via": null,
           "href": null,
           "handler": "handleSave",
@@ -22102,7 +22119,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 346,
+          "line": 361,
           "via": null,
           "href": null,
           "handler": null,
@@ -22112,7 +22129,7 @@
         {
           "tag": "select",
           "label": "",
-          "line": 357,
+          "line": 372,
           "via": null,
           "href": null,
           "handler": null,
@@ -22122,7 +22139,7 @@
         {
           "tag": "button",
           "label": "i18n:common.saving",
-          "line": 370,
+          "line": 385,
           "via": null,
           "href": null,
           "handler": null,
@@ -22132,7 +22149,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.visibility.make_public",
-          "line": 385,
+          "line": 400,
           "via": null,
           "href": null,
           "handler": "openVisibility",
@@ -22142,7 +22159,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.rename.button",
-          "line": 398,
+          "line": 413,
           "via": null,
           "href": null,
           "handler": "openRename",
@@ -22152,31 +22169,42 @@
         {
           "tag": "button",
           "label": "i18n:settings.transfer.confirming",
-          "line": 463,
-          "via": null,
-          "href": null,
-          "handler": "askTransfer",
-          "calls": [],
-          "unresolved": true
-        },
-        {
-          "tag": "button",
-          "label": "i18n:settings.delete.confirming",
-          "line": 497,
-          "via": null,
-          "href": null,
-          "handler": "askDelete",
-          "calls": [],
-          "unresolved": true
-        },
-        {
-          "tag": "button",
-          "label": "i18n:settings.transfer.confirm",
-          "line": 515,
+          "line": 478,
           "via": null,
           "href": null,
           "handler": "handleTransfer",
           "calls": [
+            {
+              "symbol": "repos.leftByTransfer",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/transfer/left-access?new_owner=",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/transfer/left-access",
+              "access": "RepoOwner",
+              "handler": "api::repos::transfer_leftovers",
+              "matched": true,
+              "testedIn": [
+                "web",
+                "browser"
+              ],
+              "browserScenarios": [
+                "repo-transfer"
+              ]
+            },
+            {
+              "symbol": "repos.transferWithLeftAccess",
+              "method": "POST",
+              "url": "/api/v1/repos/{owner}/{repo}/transfer?revoke_left_access=true",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/transfer",
+              "access": "RepoOwner",
+              "handler": "api::repos::transfer_repo_handler",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
             {
               "symbol": "repos.transfer",
               "method": "POST",
@@ -22200,18 +22228,18 @@
         },
         {
           "tag": "button",
-          "label": "i18n:common.cancel",
-          "line": 518,
+          "label": "i18n:settings.delete.confirming",
+          "line": 512,
           "via": null,
           "href": null,
-          "handler": "() => (transferConfirmOpen = false)",
+          "handler": "askDelete",
           "calls": [],
           "unresolved": true
         },
         {
           "tag": "button",
           "label": "i18n:settings.delete.confirm_button",
-          "line": 529,
+          "line": 532,
           "via": null,
           "href": null,
           "handler": "handleDelete",
@@ -22236,7 +22264,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 532,
+          "line": 535,
           "via": null,
           "href": null,
           "handler": "() => (deleteConfirmOpen = false)",
@@ -22246,7 +22274,7 @@
         {
           "tag": "button",
           "label": "i18n:common.saving",
-          "line": 547,
+          "line": 550,
           "via": null,
           "href": null,
           "handler": "confirmVisibility",
@@ -22271,7 +22299,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 550,
+          "line": 553,
           "via": null,
           "href": null,
           "handler": "closeVisibility",
@@ -22281,7 +22309,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.rename.renaming",
-          "line": 564,
+          "line": 567,
           "via": null,
           "href": null,
           "handler": "confirmRename",
@@ -22306,7 +22334,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 567,
+          "line": 570,
           "via": null,
           "href": null,
           "handler": "closeRename",
@@ -22314,12 +22342,32 @@
           "unresolved": true
         },
         {
+          "tag": "input",
+          "label": "",
+          "line": 41,
+          "via": "ConfirmModal",
+          "href": null,
+          "handler": "(event) => confirmer.setOption(event.currentTarget.checked)",
+          "calls": [],
+          "unresolved": true
+        },
+        {
           "tag": "button",
           "label": "",
-          "line": 116,
-          "via": "Modal",
+          "line": 50,
+          "via": "ConfirmModal",
           "href": null,
-          "handler": "onclose",
+          "handler": "() => confirmer.answer(true)",
+          "calls": [],
+          "unresolved": true
+        },
+        {
+          "tag": "button",
+          "label": "i18n:common.cancel",
+          "line": 57,
+          "via": "ConfirmModal",
+          "href": null,
+          "handler": "() => confirmer.answer(false)",
           "calls": [],
           "unresolved": true
         },
@@ -27626,6 +27674,7 @@
               "handler": "api::webhooks::system_update",
               "matched": true,
               "testedIn": [
+                "rust",
                 "browser"
               ],
               "browserScenarios": [
@@ -27701,7 +27750,9 @@
               "access": "InstanceAdmin",
               "handler": "api::webhooks::system_update",
               "matched": true,
-              "testedIn": []
+              "testedIn": [
+                "rust"
+              ]
             },
             {
               "symbol": "organizationWebhooks.list",
@@ -27871,6 +27922,7 @@
               "handler": "api::webhooks::system_delete",
               "matched": true,
               "testedIn": [
+                "rust",
                 "browser"
               ],
               "browserScenarios": [
@@ -29052,6 +29104,7 @@
               "handler": "api::admin::reset_user_mfa",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "smoke",
                 "browser"
@@ -31570,7 +31623,9 @@
               "access": "InstanceAdmin",
               "handler": "api::webhooks::system_update",
               "matched": true,
-              "testedIn": []
+              "testedIn": [
+                "rust"
+              ]
             },
             {
               "symbol": "organizationWebhooks.list",
@@ -31641,7 +31696,9 @@
               "access": "InstanceAdmin",
               "handler": "api::webhooks::system_update",
               "matched": true,
-              "testedIn": []
+              "testedIn": [
+                "rust"
+              ]
             },
             {
               "symbol": "organizationWebhooks.list",
@@ -31815,7 +31872,9 @@
               "access": "InstanceAdmin",
               "handler": "api::webhooks::system_delete",
               "matched": true,
-              "testedIn": []
+              "testedIn": [
+                "rust"
+              ]
             },
             {
               "symbol": "organizationWebhooks.list",
@@ -34323,9 +34382,9 @@
       "outsider"
     ],
     "scenarios": 55,
-    "inventoryEntries": 1044,
-    "coveredEntries": 206,
-    "coveredRoutes": 196,
+    "inventoryEntries": 1046,
+    "coveredEntries": 207,
+    "coveredRoutes": 197,
     "maxUiRoutesWithoutFrontendTest": 9
   }
 }

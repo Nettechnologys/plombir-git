@@ -234,6 +234,7 @@ pub async fn delete(
     let (environment_id, environment_name) = environment.unzip();
     match rg_db::ops::ci_secret_ops::delete_by_repo_and_name(
         &state.db,
+        Some(actor_id),
         repo.id,
         environment_id,
         &secret_name,

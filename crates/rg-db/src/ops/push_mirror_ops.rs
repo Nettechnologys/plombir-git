@@ -10,7 +10,7 @@ use chrono::Utc;
 use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
 };
 
 use super::bounded_sync_error;
@@ -88,13 +88,21 @@ pub async fn find_for_repo(
         .context("db: find push mirror")
 }
 
-pub async fn update(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
-    crate::contention::retry_transaction("update a push mirror", || update_once(db, model.clone()))
-        .await
+/// Change a push mirror for `by`, an administrator of its repository.
+pub async fn update(db: &DatabaseConnection, by: Option<i64>, model: ActiveModel) -> Result<Model> {
+    crate::contention::retry_transaction("update a push mirror", || {
+        update_once(db, by, model.clone())
+    })
+    .await
 }
 
-async fn update_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
-    let transaction = db.begin().await?;
+async fn update_once(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    model: ActiveModel,
+) -> Result<Model> {
+    let transaction =
+        super::administration_ops::begin_in_repository(db, *model.repo_id.as_ref(), by).await?;
     let id = *model.id.as_ref();
     Entity::update_many()
         .col_expr(Column::UpdatedAt, Expr::col(Column::UpdatedAt).into())
@@ -125,16 +133,26 @@ async fn update_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Mode
     Ok(updated)
 }
 
-/// Delete one push mirror of `repo_id`. `false` when there was none.
-pub async fn delete_for_repo(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<bool> {
+/// Delete one push mirror of `repo_id` for `by`, an administrator of it. `false` when there was none.
+pub async fn delete_for_repo(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
+    id: i64,
+) -> Result<bool> {
     crate::contention::retry_transaction("delete a push mirror", || {
-        delete_for_repo_once(db, repo_id, id)
+        delete_for_repo_once(db, by, repo_id, id)
     })
     .await
 }
 
-async fn delete_for_repo_once(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<bool> {
-    let transaction = db.begin().await?;
+async fn delete_for_repo_once(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
+    id: i64,
+) -> Result<bool> {
+    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
     let deleted = delete_in(&transaction, repo_id, id).await?;
     transaction.commit().await?;
     Ok(deleted)

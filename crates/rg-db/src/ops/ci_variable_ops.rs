@@ -195,14 +195,40 @@ async fn upsert_in(
     anyhow::bail!("db: CI variable `{name}` kept changing under three writes in a row")
 }
 
-/// Remove `owner`'s variable `name`; whether there was one.
-pub async fn delete(db: &DatabaseConnection, owner: Owner, name: &str) -> Result<bool> {
-    crate::contention::retry_transaction("delete a CI variable", || delete_once(db, owner, name))
-        .await
+/// Begin a transaction that writes for `by`, an administrator of `owner`.
+async fn begin(
+    db: &DatabaseConnection,
+    owner: Owner,
+    by: Option<i64>,
+) -> Result<DatabaseTransaction> {
+    match owner {
+        Owner::Repository(id) => super::administration_ops::begin_in_repository(db, id, by).await,
+        Owner::Organization(id) => {
+            super::administration_ops::begin_in_organization(db, id, by).await
+        }
+    }
 }
 
-async fn delete_once(db: &DatabaseConnection, owner: Owner, name: &str) -> Result<bool> {
-    let transaction = db.begin().await?;
+/// Remove `owner`'s variable `name` for `by`; whether there was one.
+pub async fn delete(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    owner: Owner,
+    name: &str,
+) -> Result<bool> {
+    crate::contention::retry_transaction("delete a CI variable", || {
+        delete_once(db, by, owner, name)
+    })
+    .await
+}
+
+async fn delete_once(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    owner: Owner,
+    name: &str,
+) -> Result<bool> {
+    let transaction = begin(db, owner, by).await?;
     let rows = match owner {
         Owner::Repository(repo_id) => {
             ci_variable::Entity::delete_many()
@@ -258,7 +284,7 @@ pub async fn for_repo(db: &DatabaseConnection, repo_id: i64) -> Result<BTreeMap<
     Ok(values)
 }
 
-/// Serialize configuration changes with the owner's row and publish once.
+/// Write `owner`'s variable `name` for `actor_id`, an administrator of it.
 pub async fn upsert(
     db: &DatabaseConnection,
     owner: Owner,
@@ -279,40 +305,21 @@ async fn upsert_once(
     value: &str,
     actor_id: i64,
 ) -> Result<Written> {
-    let transaction = db.begin().await?;
+    // It holds the owner's row, which serializes the writers.
+    let transaction = begin(db, owner, Some(actor_id)).await?;
     let previous = match owner {
-        Owner::Repository(id) => {
-            repository::Entity::update_many()
-                .col_expr(
-                    repository::Column::UpdatedAt,
-                    Expr::col(repository::Column::UpdatedAt).into(),
-                )
-                .filter(repository::Column::Id.eq(id))
-                .exec(&transaction)
-                .await?;
-            ci_variable::Entity::find()
-                .filter(ci_variable::Column::RepoId.eq(id))
-                .filter(ci_variable::Column::Name.eq(name))
-                .one(&transaction)
-                .await?
-                .map(|row| row.value)
-        }
-        Owner::Organization(id) => {
-            organization::Entity::update_many()
-                .col_expr(
-                    organization::Column::UpdatedAt,
-                    Expr::col(organization::Column::UpdatedAt).into(),
-                )
-                .filter(organization::Column::Id.eq(id))
-                .exec(&transaction)
-                .await?;
-            org_ci_variable::Entity::find()
-                .filter(org_ci_variable::Column::OrgId.eq(id))
-                .filter(org_ci_variable::Column::Name.eq(name))
-                .one(&transaction)
-                .await?
-                .map(|row| row.value)
-        }
+        Owner::Repository(id) => ci_variable::Entity::find()
+            .filter(ci_variable::Column::RepoId.eq(id))
+            .filter(ci_variable::Column::Name.eq(name))
+            .one(&transaction)
+            .await?
+            .map(|row| row.value),
+        Owner::Organization(id) => org_ci_variable::Entity::find()
+            .filter(org_ci_variable::Column::OrgId.eq(id))
+            .filter(org_ci_variable::Column::Name.eq(name))
+            .one(&transaction)
+            .await?
+            .map(|row| row.value),
     };
     let result = upsert_in(&transaction, owner, name, value, actor_id).await?;
     if previous.as_deref() != Some(value) {
