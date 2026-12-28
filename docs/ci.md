@@ -14,7 +14,8 @@ so a pipeline always runs the configuration that was committed with the code.
 **Which format wins:** the Actions workflows are tried first, from the first of
 `.forgejo/workflows`, `.gitea/workflows` and `.github/workflows` the commit has —
 Forgejo's order. The native file is used when none of these directories is at
-the commit, or when no workflow in the one read is triggered by this event. If
+the commit, or when no workflow in the one read is triggered by this event, and
+its own [`on`](#on) has to name the event too. If
 nothing exists the trigger is refused with a message naming every path. Workflows that exist but sit out the event are not
 that refusal: a push to the branch of a repository whose only workflow is
 `on: pull_request` simply runs nothing — no pipeline, the way Gitea and GitHub
@@ -23,6 +24,10 @@ the event and the ref. A manual run takes a branch or a tag; any other ref, such
 as the ones the server keeps for pull requests, is answered like one that does not
 exist. The native format is also the supported escape hatch
 for everything the Actions subset cannot express.
+
+**Which events start it:** a file that does not say runs for a push, for a manual
+run and for the [merge queue](features.md#merge-queue), and **not for a pull
+request**. The key [`on`](#on) chooses.
 
 **Unknown keys are refused, not ignored.** Every job block, the `concurrency`
 block and the `cache` block carry a closed schema: a misspelled key fails the
@@ -45,6 +50,10 @@ name before its blob is loaded:
 Every key the format accepts, in one file:
 
 ```yaml
+on:
+  - push
+  - workflow_dispatch
+
 stages:
   - build
   - test
@@ -106,6 +115,7 @@ deploy:
 
 | Key | Type | Meaning |
 |-----|------|---------|
+| `on` | string or list of strings | The events that start the file. See [`on`](#on). |
 | `stages` | list of strings | Stage names, in execution order. Jobs of one stage run together; the next stage starts when the previous one finishes. Jobs of a stage are started and shown in the order of the file. Optional — see the note below. |
 | `concurrency` | block | Serializes or cancels pipelines that share a group. See [Concurrency](#concurrency). |
 | *anything else* | block | A **job**. The key is the job's name and the value is a [job block](#jobs). |
@@ -125,6 +135,52 @@ deploy:
 > second declaration would take the jobs and leave the first stage permanently
 > empty), and a file that declares no jobs at all is refused rather than run as
 > an empty, and therefore green, pipeline.
+
+## `on`
+
+Which events start the file, one name or a list of them:
+
+```yaml
+on: [push, pull_request]
+
+check:
+  image: python:3-slim
+  script:
+    - python3 ci/check.py
+```
+
+| Event | Emitted by | Without `on` |
+|-------|------------|--------------|
+| `push` | A push of a branch or a tag. | runs |
+| `pull_request` | A pull request opened, updated or reopened. | **does not run** |
+| `workflow_dispatch` | The Run button, or the API. | runs |
+| `merge_group` | The merge queue's speculative merge. | runs |
+
+With the key the file runs for what it names and for nothing else. `on: pull_request`
+alone starts nothing on a push, has no manual run, and has no pipeline for the merge
+queue, which then merges by the checks of the pull request alone. The form of a manual
+run and the pull request in the queue say which event is missing.
+
+- **A pull request** runs the file and the code of its head, not those of its base. The
+  head of a fork, or of an agent, is not read before somebody with write access has
+  approved it. `CI_EVENT` and `github.event_name` are `pull_request`, `CI_REF` is
+  `refs/pull/<n>/head`, `CI_HEAD_REF` and `CI_BASE_REF` name the two branches. A job
+  with [`only`](#only) and the name of a branch is left out: that is not its ref.
+- **`on: [push, pull_request]` starts two pipelines at one commit** when the branch of an
+  open pull request is pushed, one for each event. To check only what is to be merged,
+  write `on: pull_request`. A [`concurrency`](#concurrency) group with `${{ ref }}` in it
+  and `cancel_in_progress: true` stops the run of the older commit in each of the two;
+  one group for both would have them cancel each other.
+- **There are no filters** of branches or paths here, as an Actions workflow has under
+  its `on`. A job has [`only`](#only) and [`if`](#if).
+- An unknown name, a name that is there twice, an empty list or an empty value is
+  refused, with the name. `schedule` and `workflow_call` are for Actions workflows. An
+  event that [only GitHub has](gitea-actions.md#events-github-has-and-plombir-git-does-not),
+  such as `release`, is no mistake: a skipped job `CI configuration: .plombir-git-ci.yml`
+  tells of it, and a file that names no other never runs.
+- A job may still be called `on`: a block with a `script` is a job there as well.
+- YAML 1.1 reads an unquoted `on` as `true`. Plombir Git does not, but an editor or a
+  linter may complain; `"on":` is the same key.
 
 ## Jobs
 
@@ -362,6 +418,11 @@ accepted as a synonym.
   `format('{0}', a)`, `join(list, ',')`, `fromJSON(text)`,
   `case(condition, value, …, otherwise)`, `success()`. What each does is described
   with the [`if:` of a workflow](gitea-actions.md#if).
+
+`if` chooses among the jobs of a pipeline that has started, and starts none: with
+`github.event_name == 'pull_request'` a job is skipped every time unless
+[`on`](#on) names that event. In the example above `lint` runs for a push and is
+skipped in a manual run.
 
 Anything else — an unknown context name, an unsupported function — is refused
 when the pipeline is triggered, naming the job and the reason.

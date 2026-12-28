@@ -186,6 +186,7 @@ mod mirror_tests;
 mod mirror_transport_policy_tests;
 mod namespace_identity_tests;
 mod namespace_reservation_guard;
+mod native_events_tests;
 mod non_ascii_filename_download_tests;
 mod non_utf8_file_edit_tests;
 mod notification_tests;

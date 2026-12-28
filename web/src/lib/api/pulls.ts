@@ -94,6 +94,8 @@ export type MergeQueueEntry = {
   status: 'queued' | 'running';
   enqueued_by_id: number;
   created_at: string;
+  /** Why no pipeline checks the merge itself: no CI file names `merge_group`. */
+  no_pipeline?: string;
 };
 
 export const pulls = {

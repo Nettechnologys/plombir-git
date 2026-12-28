@@ -40,6 +40,9 @@ mod job_group_tests;
 mod job_row;
 mod late_run;
 mod matrix;
+mod native;
+#[cfg(test)]
+mod native_event_tests;
 mod permissions;
 #[cfg(test)]
 mod publication_tests;
@@ -367,6 +370,22 @@ impl rg_core::ci::CiTrigger for CiEngine {
         Box::pin(run_ci_config_gate(move || {
             would_start_pipeline(query.as_query())
         }))
+    }
+
+    fn unnamed_event_async<'a>(
+        &'a self,
+        repo_path: &'a std::path::Path,
+        commit_sha: &'a str,
+        event: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>>> + Send + 'a>>
+    {
+        let repo_path = repo_path.to_path_buf();
+        let (commit_sha, event) = (commit_sha.to_string(), event.to_string());
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || unnamed_event(&repo_path, &commit_sha, &event))
+                .await
+                .context("reading the events of the CI files did not complete")?
+        })
     }
 
     fn workflow_dispatch_schema(
@@ -1576,19 +1595,22 @@ fn persisted_replay_value(value: Option<&str>) -> Option<&str> {
 /// file is known to be sound, however, selecting no work is not a configuration
 /// failure and automatic producers must be able to distinguish it from one.
 fn select_jobs_for_ref(config: &mut CiConfig, ref_name: &str) -> Result<()> {
-    let ref_short = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
-    config.jobs.retain(|_, job| {
-        job.only.as_ref().is_none_or(|only| {
-            only.iter()
-                .any(|pattern| pattern == ref_short || pattern == ref_name)
-        })
-    });
-    if config.jobs.is_empty() {
+    config.jobs.retain(|_, job| is_for_ref(job, ref_name));
+    // What is told of the file is no work.
+    if config.jobs.values().all(|job| job.not_started.is_some()) {
         return Err(anyhow::Error::new(rg_core::ci::NoMatchingCiJobs::new(
             ref_name,
         )));
     }
     Ok(())
+}
+
+/// Whether the `only:` of a job lets it run on `ref_name`.
+fn is_for_ref(job: &config::JobConfig, ref_name: &str) -> bool {
+    let ref_short = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
+    let is_it = |pattern: &String| pattern == ref_short || pattern == ref_name;
+    let only = job.only.as_ref();
+    only.is_none_or(|only| only.iter().any(is_it))
 }
 
 /// Everything one trigger has to write before its pipeline exists: the pipeline
@@ -5737,8 +5759,8 @@ fn read_ci_config_with_inputs(
             GiteaWorkflows::Absent => (None, Vec::new()),
         };
 
-    // A tick names one workflow file, and the native format has no `on:` at
-    // all: falling through would run `.plombir-git-ci.yml` — a pipeline nobody
+    // A tick names one workflow file, and the native format has no schedule:
+    // falling through would run `.plombir-git-ci.yml` — a pipeline nobody
     // scheduled — every time a cron entry that no longer exists comes round.
     if invocation.event == rg_core::ci::SCHEDULE_EVENT {
         let named = invocation
@@ -5767,12 +5789,77 @@ fn read_ci_config_with_inputs(
         ));
     }
 
-    // Fall back to the native CI config. The entry is carried out of this
-    // lookup rather than looked up a second time: the second call ended in
-    // `.expect("the CI config was found above")`, an invariant that held only
-    // because two independent operations happened to agree about a tree the
-    // client committed.
-    let (ci_filename, entry) = rg_core::ci::NATIVE_CI_FILES
+    // Fall back to the native CI config.
+    let untriggered = |why: String| {
+        let notes = notes.iter().map(|note| format!("\n{}", note.reason));
+        anyhow::Error::new(rg_core::ci::NoMatchingCiJobs::untriggered(
+            ref_name,
+            format!("{why}{}", notes.collect::<String>()),
+        ))
+    };
+    let Some((ci_filename, ci_yml)) = native_file(&repo, &tree, commit_sha)? else {
+        // Workflows that exist but sit out this event are not "no config",
+        // and not a broken one either: there is simply nothing to run, the
+        // way an `only:` filter excluding every job is (card_1d3af3ad4f55).
+        // Automatic producers publish no pipeline for it; a manual run or a
+        // retry still answers `400` with this text, which is the difference
+        // between fixing an `on:` filter and hunting for a file that is
+        // already there.
+        return Err(match untriggered_dir {
+            Some(dir) => untriggered(format!(
+                "no workflow in {}/ is triggered by event {} on {}, and no native CI config (.plombir-git-ci.yml) at commit {}",
+                dir, invocation.event, ref_name, commit_sha,
+            )),
+            None => rg_core::error::invalid_request(format!(
+                "no CI config found ({}/*.yml or .plombir-git-ci.yml) at commit {}",
+                WORKFLOW_DIRS.join("/*.yml, "),
+                commit_sha
+            )),
+        });
+    };
+    let started_by =
+        native::StartedBy::read(ci_filename, &ci_yml).map_err(rg_core::error::invalid_request)?;
+    if !started_by.is(invocation.event) {
+        let why = started_by.why_not(ci_filename, invocation.event);
+        return Err(untriggered(match untriggered_dir {
+            Some(dir) => format!(
+                "no workflow in {dir}/ is triggered by event {} on {ref_name}, and {why}",
+                invocation.event
+            ),
+            None => why,
+        }));
+    }
+
+    // The reason (with its line/column) goes into the message, not into a
+    // `with_context` source: callers log this with `Display`, and the client
+    // that just typed the broken YAML is shown this text verbatim. Dumping the
+    // whole file here used to bury the actual complaint. `rg_core::yaml`
+    // reports only a line/column and its own complaint — no filesystem path and
+    // no snippet of the file — so it is safe to hand over (H-05).
+    let mut config: CiConfig = rg_core::yaml::from_str(&ci_yml).map_err(|e| {
+        rg_core::error::invalid_request(format!("failed to parse {ci_filename}: {e}"))
+    })?;
+    if let Some(reason) = started_by.note(ci_filename) {
+        config.note_workflow(config::WorkflowNote {
+            file: ci_filename.to_owned(),
+            reason,
+        });
+    }
+
+    Ok(config)
+}
+
+/// The native file at the commit and what is in it. `None` when there is none.
+fn native_file(
+    repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+    commit_sha: &str,
+) -> Result<Option<(&'static str, String)>> {
+    // The entry is carried out of this lookup rather than looked up a second time:
+    // the second call ended in `.expect("the CI config was found above")`, an
+    // invariant that held only because two independent operations happened to agree
+    // about a tree the client committed.
+    let found = rg_core::ci::NATIVE_CI_FILES
         .into_iter()
         .find_map(|name| {
             tree.lookup_entry_by_path(name)
@@ -5780,37 +5867,10 @@ fn read_ci_config_with_inputs(
                 .transpose()
                 .map(|entry| entry.map(|entry| (name, entry)))
         })
-        .transpose()?
-        .ok_or_else(|| {
-            // Workflows that exist but sit out this event are not "no config",
-            // and not a broken one either: there is simply nothing to run, the
-            // way an `only:` filter excluding every job is (card_1d3af3ad4f55).
-            // Automatic producers publish no pipeline for it; a manual run or a
-            // retry still answers `400` with this text, which is the difference
-            // between fixing an `on:` filter and hunting for a file that is
-            // already there.
-            match untriggered_dir {
-                Some(dir) => anyhow::Error::new(rg_core::ci::NoMatchingCiJobs::untriggered(
-                    ref_name,
-                    format!(
-                        "no workflow in {}/ is triggered by event {} on {}, and no native CI config (.plombir-git-ci.yml) at commit {}{}",
-                        dir,
-                        invocation.event,
-                        ref_name,
-                        commit_sha,
-                        notes
-                            .iter()
-                            .map(|note| format!("\n{}", note.reason))
-                            .collect::<String>()
-                    ),
-                )),
-                None => rg_core::error::invalid_request(format!(
-                    "no CI config found ({}/*.yml or .plombir-git-ci.yml) at commit {}",
-                    WORKFLOW_DIRS.join("/*.yml, "),
-                    commit_sha
-                )),
-            }
-        })?;
+        .transpose()?;
+    let Some((ci_filename, entry)) = found else {
+        return Ok(None);
+    };
 
     // What the entry IS is written in its committed mode; an object header only
     // describes what its oid happens to point at. A gitlink (mode `160000`)
@@ -5864,18 +5924,7 @@ fn read_ci_config_with_inputs(
     let ci_yml = String::from_utf8(blob.data.to_vec()).map_err(|_| {
         rg_core::error::invalid_request(format!("{ci_filename} is not valid UTF-8"))
     })?;
-
-    // The reason (with its line/column) goes into the message, not into a
-    // `with_context` source: callers log this with `Display`, and the client
-    // that just typed the broken YAML is shown this text verbatim. Dumping the
-    // whole file here used to bury the actual complaint. `rg_core::yaml`
-    // reports only a line/column and its own complaint — no filesystem path and
-    // no snippet of the file — so it is safe to hand over (H-05).
-    let config: CiConfig = rg_core::yaml::from_str(&ci_yml).map_err(|e| {
-        rg_core::error::invalid_request(format!("failed to parse {ci_filename}: {e}"))
-    })?;
-
-    Ok(config)
+    Ok(Some((ci_filename, ci_yml)))
 }
 
 /// Read the validated `workflow_dispatch` forms committed at `commit_sha`.
@@ -5891,8 +5940,28 @@ pub fn workflow_dispatch_schema(
 ) -> Result<rg_core::ci::WorkflowDispatchSchema> {
     let repo = rg_git::repository::open(repo_path)
         .with_context(|| format!("failed to open repository at {}", repo_path.display()))?;
+    // Why the native file, which has no form, will not run either.
+    let of_native = || {
+        let event = rg_core::ci::WORKFLOW_DISPATCH_EVENT;
+        let (path, reason) = match native_starts(&repo, commit_sha) {
+            Ok(None) => return Ok(None),
+            Ok(Some(file)) if file.started_by.is(event) => return Ok(None),
+            Ok(Some(file)) => (file.name, file.started_by.why_not(file.name, event)),
+            Err(error) if error.is::<rg_core::error::InvalidRequest>() => {
+                (rg_core::ci::NATIVE_CI_FILES[0], format!("{error:#}"))
+            }
+            Err(error) => return Err(error),
+        };
+        anyhow::Ok(Some(rg_core::ci::WorkflowNote {
+            path: path.to_owned(),
+            reason,
+        }))
+    };
     let Some(sources) = load_workflow_sources(&repo, commit_sha)? else {
-        return Ok(rg_core::ci::WorkflowDispatchSchema::default());
+        return Ok(rg_core::ci::WorkflowDispatchSchema {
+            notes: of_native()?.into_iter().collect(),
+            ..Default::default()
+        });
     };
     let ParsedWorkflows {
         mut workflows,
@@ -5908,8 +5977,13 @@ pub fn workflow_dispatch_schema(
         path: format!("{}/{}", sources.dir, note.file),
         reason: note.reason,
     });
+    let of_native = if contract.workflows.is_empty() {
+        of_native()?
+    } else {
+        None
+    };
     Ok(rg_core::ci::WorkflowDispatchSchema {
-        notes: notes.collect(),
+        notes: notes.chain(of_native).collect(),
         ..contract.into_schema()
     })
 }
@@ -6953,8 +7027,18 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
     } = query;
     let repo = rg_git::repository::open(repo_path)
         .with_context(|| format!("failed to open repository: {:?}", repo_path))?;
+    let native_matches = || {
+        let Some(native) = native_starts(&repo, commit_sha)? else {
+            return Ok(false);
+        };
+        // What else is wrong with the file is for the trigger to say.
+        Ok(native.started_by.is(event)
+            && rg_core::yaml::from_str::<CiConfig>(&native.yaml).map_or(true, |config| {
+                config.jobs.values().any(|job| is_for_ref(job, ref_name))
+            }))
+    };
     let Some(sources) = load_workflow_sources(&repo, commit_sha)? else {
-        return Ok(false);
+        return native_matches();
     };
     let match_branch = event_match_branch(&repo, base_branch)?;
     let changed = gitea_actions::ChangedPaths::of_event(
@@ -6978,7 +7062,69 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
     if !refused.is_empty() {
         return Err(all_refused(&refused));
     }
-    Ok(false)
+    native_matches()
+}
+
+/// A native file and which events start it.
+struct NativeFile {
+    name: &'static str,
+    yaml: String,
+    started_by: native::StartedBy,
+}
+
+/// The native file at the commit. `None` when there is none.
+fn native_starts(repo: &gix::Repository, commit_sha: &str) -> Result<Option<NativeFile>> {
+    let Some((name, yaml)) = native_file(repo, &tree_at_commit(repo, commit_sha)?, commit_sha)?
+    else {
+        return Ok(None);
+    };
+    let started_by =
+        native::StartedBy::read(name, &yaml).map_err(rg_core::error::invalid_request)?;
+    Ok(Some(NativeFile {
+        name,
+        yaml,
+        started_by,
+    }))
+}
+
+/// Why nothing at `commit_sha` runs for `event`, when no file there names it. `None`
+/// when one does or cannot be read, and when there is no CI at all.
+fn unnamed_event(
+    repo_path: &std::path::Path,
+    commit_sha: &str,
+    event: &str,
+) -> Result<Option<String>> {
+    let repo = rg_git::repository::open(repo_path)
+        .with_context(|| format!("failed to open repository: {repo_path:?}"))?;
+    let native = match native_starts(&repo, commit_sha) {
+        Err(error) if error.is::<rg_core::error::InvalidRequest>() => return Ok(None),
+        native => native?,
+    };
+    if native
+        .as_ref()
+        .is_some_and(|file| file.started_by.is(event))
+    {
+        return Ok(None);
+    }
+    let native = native.map(|file| file.started_by.why_not(file.name, event));
+    let sources = match load_workflow_sources(&repo, commit_sha) {
+        Err(error) if error.is::<rg_core::error::InvalidRequest>() => return Ok(None),
+        sources => sources?,
+    };
+    let Some(sources) = sources else {
+        return Ok(native);
+    };
+    let ParsedWorkflows {
+        workflows, refused, ..
+    } = parse_gitea_workflows(&sources);
+    if !refused.is_empty() || workflows.iter().any(|(_, workflow)| workflow.names(event)) {
+        return Ok(None);
+    }
+    let none = format!("no workflow in {}/ is triggered by {event}", sources.dir);
+    Ok(Some(match native {
+        Some(native) => format!("{none}, and {native}"),
+        None => none,
+    }))
 }
 
 /// The branch a detached `HEAD` is matched against, for lack of a better name.
@@ -12082,7 +12228,7 @@ mod matrix_tests {
                 Some("main")
             )
             .unwrap(),
-            "a native config declares no events — it must not answer for pull_request"
+            "a native config without `on:` must not answer for pull_request"
         );
     }
 
@@ -14147,7 +14293,7 @@ jobs:
             (".gitea/workflows/pr.yml", BOTH_EVENTS),
             (
                 ".plombir-git-ci.yml",
-                b"native:\n  script:\n    - echo native\n",
+                b"on: [push, pull_request]\nnative:\n  script:\n    - echo native\n",
             ),
         ]);
 

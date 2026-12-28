@@ -135,7 +135,10 @@ impl rg_core::ci::CiTrigger for RecordingCiEngine {
 
 /// Drain the detached hook tasks the way `rg_http::run` drains them on shutdown,
 /// so the assertions are deterministic instead of sleep-and-hope.
-async fn drain_delivery_tracker(tracker: &rg_core::task_tracker::TaskTracker, what: &str) {
+pub(crate) async fn drain_delivery_tracker(
+    tracker: &rg_core::task_tracker::TaskTracker,
+    what: &str,
+) {
     tracker.close();
     tokio::time::timeout(Duration::from_secs(120), tracker.wait())
         .await

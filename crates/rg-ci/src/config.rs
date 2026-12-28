@@ -56,7 +56,9 @@ pub struct CiConfig {
     ///
     /// In the order of the file, which the jobs are written, handed out and shown
     /// in: who comes first into a `concurrency` group is not left to chance.
-    #[serde(flatten)]
+    ///
+    /// Not an `on:` that names events: [`crate::native`] reads that one.
+    #[serde(flatten, deserialize_with = "crate::native::jobs")]
     pub jobs: IndexMap<String, JobConfig>,
 
     /// Whether this config was translated from a Gitea/GitHub Actions workflow
@@ -236,7 +238,9 @@ impl CiConfig {
         if !stages.iter().any(|stage| stage == REFUSED_STAGE) {
             stages.insert(0, REFUSED_STAGE.to_owned());
         }
-        for job in self.jobs.values_mut() {
+        // The stages of a native file are its author's order.
+        let of_workflows = |job: &&mut JobConfig| job.workflow_file.is_some();
+        for job in self.jobs.values_mut().filter(of_workflows) {
             job.after_other_workflows = true;
         }
     }
@@ -1044,8 +1048,8 @@ pub struct CacheConfig {
     const NAMED_BY_THE_READER: [(&str, &str, &str); 1] = [(
         "CiConfig",
         "jobs",
-        "flattened: every top-level key that is not `stages` or `concurrency` \
-         is a job, and the names are the author's own — the document describes \
+        "flattened: every top-level key that is not `stages`, `concurrency` or the \
+         events of `on` is a job, and the names are the author's own — the document describes \
          the shape instead of a key",
     )];
 

@@ -42,16 +42,16 @@ jobs:
 
 const REFUSED: &str = "CI configuration: release.yml";
 
-struct Ran {
-    db: rg_db::DatabaseConnection,
+pub(super) struct Ran {
+    pub(super) db: rg_db::DatabaseConnection,
     repo_id: i64,
-    pipeline: i64,
+    pub(super) pipeline: i64,
     temp: tempfile::TempDir,
 }
 
 impl Ran {
     /// What `files` leave of `event` once the runner is through with it.
-    async fn of(files: &[(&str, &str)], event: TestEvent<'_>) -> anyhow::Result<Self> {
+    pub(super) async fn of(files: &[(&str, &str)], event: TestEvent<'_>) -> anyhow::Result<Self> {
         let (db, pipeline, repo_id, temp) = publish_workflows_for(files, &[], event).await?;
         let ran = Self {
             db,
@@ -73,14 +73,14 @@ impl Ran {
         runner.run().await.unwrap();
     }
 
-    async fn jobs(&self) -> BTreeMap<String, pipeline_job::Model> {
+    pub(super) async fn jobs(&self) -> BTreeMap<String, pipeline_job::Model> {
         let jobs = pipeline_ops::list_jobs_by_pipeline(&self.db, self.pipeline).await;
         let jobs = jobs.unwrap().into_iter();
         jobs.map(|job| (job.name.clone(), job)).collect()
     }
 
     /// The status of each job, and after them that of the pipeline.
-    async fn statuses(&self) -> Vec<(String, String)> {
+    pub(super) async fn statuses(&self) -> Vec<(String, String)> {
         let jobs = self.jobs().await.into_iter();
         let mut statuses: Vec<_> = jobs.map(|(name, job)| (name, job.status)).collect();
         let pipeline = pipeline_ops::get_pipeline(&self.db, self.pipeline).await;
@@ -88,7 +88,7 @@ impl Ran {
         statuses
     }
 
-    async fn log(&self, job: &str) -> String {
+    pub(super) async fn log(&self, job: &str) -> String {
         let job = self.jobs().await.remove(job).unwrap();
         job.log.unwrap_or_default()
     }
@@ -125,7 +125,7 @@ impl Ran {
     }
 }
 
-fn expected(jobs: &[(&str, &str)]) -> Vec<(String, String)> {
+pub(super) fn expected(jobs: &[(&str, &str)]) -> Vec<(String, String)> {
     let owned = |(name, status): &(&str, &str)| ((*name).to_owned(), (*status).to_owned());
     jobs.iter().map(owned).collect()
 }
