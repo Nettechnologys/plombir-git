@@ -574,11 +574,12 @@ jobs:
       - name: Prove default-branch and import adoption serialize on PostgreSQL
         run: cargo test -p rg-core -j 6 --lib adoption_and_settings_serialize_on_server_database -- --ignored --nocapture
 
-      - name: Prove hook, secret and provider storage limits on PostgreSQL
+      - name: Prove hook, secret and provider storage limits, and pipelines, on PostgreSQL
         run: >-
           cargo test -p rg-http --test integration -j 6 -- --ignored --nocapture
           ci_secrets_tag_protection_tests::
           organization_deletion_storage_tests::
+          pipeline_publication_tests::
           sso_provider_storage_limit_tests::
           webhook_lifecycle_storage_tests::
           webhook_secret_at_rest_tests::
@@ -802,11 +803,12 @@ jobs:
       - name: Prove default-branch and import adoption serialize on MySQL
         run: cargo test -p rg-core -j 6 --lib adoption_and_settings_serialize_on_server_database -- --ignored --nocapture
 
-      - name: Prove hook, secret and provider storage limits on MySQL
+      - name: Prove hook, secret and provider storage limits, and pipelines, on MySQL
         run: >-
           cargo test -p rg-http --test integration -j 6 -- --ignored --nocapture
           ci_secrets_tag_protection_tests::
           organization_deletion_storage_tests::
+          pipeline_publication_tests::
           sso_provider_storage_limit_tests::
           webhook_lifecycle_storage_tests::
           webhook_secret_at_rest_tests::
