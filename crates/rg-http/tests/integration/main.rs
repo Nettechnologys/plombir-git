@@ -258,6 +258,7 @@ mod push_hook_rename_tests;
 mod push_policy_tests;
 mod pypi_simple_index_tests;
 mod rate_limit_mounted_tests;
+mod read_in_place_tests;
 mod registration_toggle_tests;
 mod registry_lockout_tests;
 mod registry_mfa_tests;
