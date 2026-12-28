@@ -286,6 +286,7 @@ mod route_gate_rank_guard;
 mod runner_artifact_publication_tests;
 mod runner_auth_tests;
 mod runner_cancel_tests;
+mod runner_claim_answer_tests;
 mod runner_concurrency_group_tests;
 mod runner_job_log_tests;
 mod runner_lookup_failure_status_tests;

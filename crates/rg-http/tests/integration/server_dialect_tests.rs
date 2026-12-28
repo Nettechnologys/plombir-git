@@ -2273,3 +2273,18 @@ async fn reactions_live_through_the_api_on_a_server_database() {
     crate::comment_reaction_tests::reactions_are_given_read_and_taken_back(&base, &db, &unique(""))
         .await;
 }
+
+/// How a claim is written, and whether it goes on when nobody waits for it any
+/// more, is the database's.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+async fn a_job_is_the_runners_only_if_it_is_told_on_a_server_database() {
+    use crate::runner_claim_answer_tests::{
+        the_deadline_passes_during_the_claim, the_runner_leaves_during_the_claim,
+    };
+
+    let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+    let (base, db, _dir) = server_app().await;
+    the_deadline_passes_during_the_claim(&base, &db, &unique("deadline")).await;
+    the_runner_leaves_during_the_claim(&base, &db, &unique("left")).await;
+}
