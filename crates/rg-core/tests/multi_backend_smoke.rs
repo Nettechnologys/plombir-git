@@ -4624,7 +4624,8 @@ async fn push_mirror_state_transitions_are_portable() {
         marked.next_sync_at.is_some(),
         "CASE did not make a sync-on-commit mirror due"
     );
-    let due = push_mirror_ops::list_due(&db, 10).await.unwrap();
+    // The earliest come first, and other tests leave some in this database.
+    let due = push_mirror_ops::list_due(&db, 100_000).await.unwrap();
     assert!(
         due.iter().any(|row| row.id == mirror.id),
         "the due listing missed it"
