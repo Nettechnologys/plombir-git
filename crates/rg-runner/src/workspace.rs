@@ -262,7 +262,7 @@ fn is_stale(metadata: &std::fs::Metadata, older_than: Duration) -> bool {
 /// Another account on the machine may have made it, in the `/tmp` they share, and
 /// every job would fail there with a permission error of its own.
 pub(crate) fn prepare_jobs_directory() -> anyhow::Result<()> {
-    prepare_jobs_directory_in(&std::env::temp_dir())
+    prepare_jobs_directory_in(&cleanup_root())
 }
 
 fn prepare_jobs_directory_in(temp_root: &Path) -> anyhow::Result<()> {
