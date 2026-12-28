@@ -289,6 +289,9 @@ async fn run_container(
             if code != 0 && log.is_empty() {
                 log = format!("Docker exited with code {}", code);
             }
+            if let Some(notice) = rg_process::docker_job::missing_shell_notice(code, &log) {
+                log = format!("{}\n[plombir-git-runner] {notice}\n", log.trim_end());
+            }
             if !prepared.pull_log.is_empty() {
                 log = format!("{}\n{log}", prepared.pull_log.trim_end());
             }
