@@ -150,6 +150,7 @@ impl Harness {
         let discovery_url = format!("{idp_base}/.well-known/openid-configuration");
         rg_db::ops::sso_provider_ops::create(
             &db,
+            None,
             SsoProviderInput {
                 name: "Corp IdP",
                 slug: "idp",

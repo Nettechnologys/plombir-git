@@ -10008,6 +10008,7 @@ mod repository_deletion_tests {
 
         let refused = crate::user::service::delete_user(
             &db,
+            None,
             &repo_root,
             &blob_storage,
             &oci_storage,
@@ -10470,6 +10471,7 @@ mod repository_deletion_tests {
 
         crate::user::service::delete_user(
             &db,
+            None,
             &repo_root,
             &blob_storage,
             &oci_storage,

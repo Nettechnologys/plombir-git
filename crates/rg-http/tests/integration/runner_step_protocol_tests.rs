@@ -39,6 +39,7 @@ async fn seed(base: &str, db: &rg_db::DatabaseConnection, suffix: &str) -> Seede
         .unwrap();
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         db,
+        None,
         repo_id,
         &format!("runner-{suffix}"),
         r#"["linux"]"#,
@@ -624,6 +625,7 @@ async fn the_external_runner_runs_and_reports_each_step() {
 
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "steps-runner",
         "[]",
@@ -1339,6 +1341,7 @@ async fn the_external_runner_hands_a_jobs_outputs_to_the_job_that_needs_it() {
 
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "outputs-runner",
         "[]",
@@ -1517,6 +1520,7 @@ async fn the_external_runner_reads_a_working_directory_from_the_jobs_variables()
 
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "directory-runner",
         "[]",
@@ -1722,6 +1726,7 @@ async fn the_external_runner_reads_event_data_as_text() {
 
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "text-runner",
         "[]",
@@ -3314,6 +3319,7 @@ async fn run_within(
     let agent = if external {
         let (registered, runner_token) = rg_db::ops::runner_ops::register_runner(
             &db,
+            None,
             repo_id,
             "ran",
             r#"["ubuntu-latest"]"#,

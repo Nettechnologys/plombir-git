@@ -254,6 +254,7 @@ async fn a_job_reads_its_own_environment_scope_and_the_environment_value_wins() 
     }
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "scope-runner",
         "[]",
@@ -356,6 +357,7 @@ async fn an_agent_run_job_reaches_a_runner_without_repository_secrets() {
     assert_eq!(response.status(), 201);
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "agent-runner",
         "[]",

@@ -3408,6 +3408,7 @@ async fn an_external_runner_gets_the_key_and_token_and_no_secret() {
     .unwrap();
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &f.db,
+        None,
         f.repo_id,
         "agent-runner",
         "[]",
@@ -3611,10 +3612,11 @@ async fn an_older_runner_is_handed_the_jobs_behind_an_agent_runs() {
     )
     .await
     .unwrap();
-    let (runner, token) =
-        rg_db::ops::runner_ops::register_runner(&f.db, f.repo_id, "old", "[]", None, None, None)
-            .await
-            .unwrap();
+    let (runner, token) = rg_db::ops::runner_ops::register_runner(
+        &f.db, None, f.repo_id, "old", "[]", None, None, None,
+    )
+    .await
+    .unwrap();
 
     for (protocol, handed) in [
         (1, Some(plain)),
@@ -3694,6 +3696,7 @@ async fn an_ended_attempt_is_handed_to_no_runner() {
     finished.update(&f.db).await.unwrap();
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &f.db,
+        None,
         f.repo_id,
         "agent-runner",
         "[]",
@@ -3768,14 +3771,16 @@ async fn only_the_winning_claim_writes_the_hand_out() {
     )
     .await
     .unwrap();
-    let (first, _) =
-        rg_db::ops::runner_ops::register_runner(&f.db, f.repo_id, "a", "[]", None, None, None)
-            .await
-            .unwrap();
-    let (second, _) =
-        rg_db::ops::runner_ops::register_runner(&f.db, f.repo_id, "b", "[]", None, None, None)
-            .await
-            .unwrap();
+    let (first, _) = rg_db::ops::runner_ops::register_runner(
+        &f.db, None, f.repo_id, "a", "[]", None, None, None,
+    )
+    .await
+    .unwrap();
+    let (second, _) = rg_db::ops::runner_ops::register_runner(
+        &f.db, None, f.repo_id, "b", "[]", None, None, None,
+    )
+    .await
+    .unwrap();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hand_out: Box<rg_db::ops::pipeline_ops::HandOutFn> = {
         let calls = calls.clone();
@@ -3871,6 +3876,7 @@ impl Fixture {
         .unwrap();
         let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
             &self.db,
+            None,
             self.repo_id,
             "agent-runner",
             "[]",
@@ -4960,10 +4966,11 @@ async fn a_lost_runner_fails_the_agent_run_instead_of_restarting_it() {
     let f = fixture().await;
     let (run, attempt, token) = f.launched_with_token(f.alice_id).await;
     let pipeline_id = attempt.pipeline_id.unwrap();
-    let (runner, _) =
-        rg_db::ops::runner_ops::register_runner(&f.db, f.repo_id, "lost", "", None, None, None)
-            .await
-            .unwrap();
+    let (runner, _) = rg_db::ops::runner_ops::register_runner(
+        &f.db, None, f.repo_id, "lost", "", None, None, None,
+    )
+    .await
+    .unwrap();
     let agent_job = f.agent_job(pipeline_id).await;
     // An ordinary job held by the same runner.
     let other = rg_db::ops::pipeline_ops::create_pipeline(
@@ -6540,6 +6547,7 @@ async fn an_external_runner_gets_no_agent_job_where_agents_are_switched_off() {
     let agent_job = f.agent_job(attempt.pipeline_id.expect("queued")).await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &f.db,
+        None,
         f.repo_id,
         "agent-runner",
         "[]",

@@ -453,37 +453,60 @@ async fn delete_org_row_once(
 /// the organization is already being retired by somebody else (or is already
 /// gone), so this caller does not own the deletion and must not start retiring
 /// storage a concurrent deleter is also retiring. It is made for `by`, an owner, and
-/// is [`RoleNeeded`] if they are none; `None` is an administrator of the server.
+/// is [`RoleNeeded`] if they are none; `None` is the server's own word. An
+/// administrator of it has [`begin_org_retirement_by_administrator`].
 pub async fn begin_org_retirement(
     db: &DatabaseConnection,
     id: i64,
     by: Option<i64>,
 ) -> Result<bool> {
-    crate::contention::retry_transaction("begin org retirement", || {
-        begin_org_retirement_once(db, id, by)
+    crate::contention::retry_transaction("begin org retirement", || async move {
+        let Some(transaction) = begin_in_one(db, id, by, true).await? else {
+            return Ok(false);
+        };
+        let claimed = claim_org_retirement(&transaction, id).await?;
+        transaction.commit().await?;
+        Ok(claimed)
     })
     .await
 }
 
-async fn begin_org_retirement_once(
-    db: &DatabaseConnection,
-    id: i64,
-    by: Option<i64>,
-) -> Result<bool> {
-    let Some(transaction) = begin_in_one(db, id, by, true).await? else {
-        return Ok(false);
-    };
+async fn claim_org_retirement(transaction: &DatabaseTransaction, id: i64) -> Result<bool> {
     let now = chrono::Utc::now();
     let result = organization::Entity::update_many()
         .col_expr(organization::Column::DeletedAt, Expr::value(Some(now)))
         .col_expr(organization::Column::UpdatedAt, Expr::value(now))
         .filter(organization::Column::Id.eq(id))
         .filter(organization::Column::DeletedAt.is_null())
-        .exec(&transaction)
+        .exec(transaction)
         .await
         .context("db: begin org retirement")?;
-    transaction.commit().await?;
     Ok(result.rows_affected > 0)
+}
+
+/// [`begin_org_retirement`] for `by`, an administrator of the instance, asked for
+/// once more as in [`super::administration_ops::begin_on_instance`]. The organization
+/// is written first: it comes before the account in [`crate::namespace_locks`].
+pub async fn begin_org_retirement_by_administrator(
+    db: &DatabaseConnection,
+    by: i64,
+    id: i64,
+) -> Result<bool> {
+    crate::contention::retry_transaction("begin org retirement", || async move {
+        let transaction = db.begin().await.context("db: begin org retirement")?;
+        let claimed = claim_org_retirement(&transaction, id).await?;
+        if let Err(refusal) =
+            super::administration_ops::require_instance_administrator(&transaction, Some(by)).await
+        {
+            return super::administration_ops::refused(transaction, refusal).await;
+        }
+        transaction
+            .commit()
+            .await
+            .context("db: commit org retirement")?;
+        Ok(claimed)
+    })
+    .await
 }
 
 /// Release a retirement claim whose deletion could not finish.

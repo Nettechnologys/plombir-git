@@ -214,6 +214,7 @@ pub(crate) async fn spawn_runner(
 ) {
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         db,
+        None,
         repo_id,
         "deploy-runner",
         "[]",
@@ -378,6 +379,7 @@ async fn the_server_refuses_to_publish_for_a_canceled_job_and_says_so() {
         repo_with_a_publishing_job(&base, &db, "gate-owner", "true").await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "gate-runner",
         "[]",

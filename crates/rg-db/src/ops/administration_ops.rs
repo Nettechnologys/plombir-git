@@ -1,5 +1,5 @@
-//! Writing on the word of somebody who administers a repository or an
-//! organization.
+//! Writing on the word of somebody who administers a repository, an organization
+//! or the instance.
 //!
 //! A route asks for the right when the request comes in, and the row is written
 //! some time later. A key, a webhook or a mirror opens the repository on its own
@@ -12,8 +12,8 @@ use anyhow::{Context, Result};
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
-use super::org_ops;
-use crate::entities::{repo_collaborator, repository};
+use super::{org_ops, user_ops};
+use crate::entities::{repo_collaborator, repository, user};
 
 /// Whoever asked for the write may not, or not any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -22,6 +22,9 @@ pub enum NotAdministrator {
     Repository,
     #[error("only organization owners and admins can do this")]
     Organization,
+    /// The words of the routes that only an administrator of the instance may use.
+    #[error("admin required")]
+    Instance,
 }
 
 /// Begin a transaction that writes into repository `repo_id` for `by`, an
@@ -65,11 +68,7 @@ pub async fn begin_in_repository(
         None => false,
     };
     if !allowed {
-        transaction
-            .rollback()
-            .await
-            .context("db: roll back a refused write to a repository")?;
-        return Err(NotAdministrator::Repository.into());
+        return refused(transaction, NotAdministrator::Repository.into()).await;
     }
     Ok(transaction)
 }
@@ -93,13 +92,72 @@ pub async fn begin_in_organization(
         .await?
         .is_some()
     {
-        transaction
-            .rollback()
-            .await
-            .context("db: roll back a refused write to an organization")?;
-        return Err(NotAdministrator::Organization.into());
+        return refused(transaction, NotAdministrator::Organization.into()).await;
     }
     Ok(transaction)
+}
+
+/// [`begin_in_repository`] for what belongs to the instance, which its
+/// administrators run. `None` is also the word of whoever runs commands on its
+/// host.
+///
+/// The administrator's own row is what is locked. Demoting, deactivating and
+/// deleting the account write it too: either the withdrawal is seen here, or it
+/// waits until this transaction has ended (card_f4cbaa4879b4).
+///
+/// It is the first statement, so on SQLite it takes the writer slot, and on
+/// MySQL it comes before the read that fixes what the later ones see. It holds an
+/// account (step 2 of [`crate::namespace_locks`]): a caller that locks an
+/// organization as well locks that first and calls
+/// [`require_instance_administrator`].
+pub async fn begin_on_instance(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+) -> Result<DatabaseTransaction> {
+    let transaction = db
+        .begin()
+        .await
+        .context("db: begin an administrator's write")?;
+    if let Err(refusal) = require_instance_administrator(&transaction, by).await {
+        return refused(transaction, refusal).await;
+    }
+    Ok(transaction)
+}
+
+/// The question of [`begin_on_instance`], in a transaction there is.
+pub(super) async fn require_instance_administrator(
+    transaction: &DatabaseTransaction,
+    by: Option<i64>,
+) -> Result<()> {
+    let Some(by) = by else {
+        return Ok(());
+    };
+    let held = user::Entity::update_many()
+        .col_expr(
+            user::Column::SessionVersion,
+            Expr::col(user::Column::SessionVersion).into(),
+        )
+        .filter(user::Column::Id.eq(by))
+        .filter(user_ops::open_administrator())
+        .exec(transaction)
+        .await
+        .context("db: hold the administrator's account")?;
+    if held.rows_affected == 0 {
+        return Err(NotAdministrator::Instance.into());
+    }
+    Ok(())
+}
+
+/// Undo `transaction` and report `refusal`.
+pub(super) async fn refused<T>(
+    transaction: DatabaseTransaction,
+    refusal: anyhow::Error,
+) -> Result<T> {
+    transaction
+        .rollback()
+        .await
+        .context("db: roll back a refused write")?;
+    Err(refusal)
 }
 
 /// Lock the row of `repo_id` until `transaction` ends, with a write that changes

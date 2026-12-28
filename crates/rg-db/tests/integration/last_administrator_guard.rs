@@ -10,6 +10,7 @@
 //! with `--ignored`.
 
 use rg_db::entities::user;
+use rg_db::ops::administration_ops::{self, NotAdministrator};
 use rg_db::ops::user_ops::{self, LastAdministrator};
 use rg_db::sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
@@ -234,4 +235,193 @@ async fn racing_removals_never_leave_a_server_instance_without_an_administrator(
         "the SQLite case runs by default"
     );
     racing_removals_leave_one_administrator(&url).await;
+    administrators_who_demote_each_other(&url).await;
+}
+
+/// Two of three administrators take the right from each other at once. One of them
+/// does; the other has none by then and is refused as such, although a third
+/// administrator keeps the instance open.
+async fn administrators_who_demote_each_other(url: &str) {
+    let db = open_database(url).await;
+    let _third = administrator(&db, "third").await;
+    for round in 0..40 {
+        let (first, second) = (
+            administrator(&db, "one").await,
+            administrator(&db, "two").await,
+        );
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let remove = |by: i64, id: i64, kind: usize| {
+            let (db, barrier) = (db.clone(), barrier.clone());
+            tokio::spawn(async move {
+                barrier.wait().await;
+                match kind % 3 {
+                    0 => user_ops::update_by_administrator(
+                        &db,
+                        by,
+                        id,
+                        None,
+                        None,
+                        Some(false),
+                        None,
+                    )
+                    .await
+                    .map(|_| ()),
+                    1 => user_ops::update_by_administrator(
+                        &db,
+                        by,
+                        id,
+                        None,
+                        None,
+                        None,
+                        Some(false),
+                    )
+                    .await
+                    .map(|_| ()),
+                    _ => user_ops::begin_user_retirement_by_administrator(&db, by, id)
+                        .await
+                        .map(|_| ()),
+                }
+            })
+        };
+        let one = remove(first, second, round);
+        let two = remove(second, first, round + 1);
+        let outcomes = [one.await.unwrap(), two.await.unwrap()];
+        assert_eq!(
+            (
+                outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+                outcomes
+                    .iter()
+                    .filter(|outcome| outcome.as_ref().is_err_and(is_no_administrator))
+                    .count()
+            ),
+            (1, 1),
+            "round {round}: {outcomes:?}"
+        );
+    }
+}
+
+fn is_no_administrator(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<NotAdministrator>() == Some(&NotAdministrator::Instance)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_administrators_who_demote_each_other_the_second_is_refused() {
+    let temp = TempDb::new();
+    administrators_who_demote_each_other(&temp.url()).await;
+}
+
+/// Every way an account stops being an open administrator ends its right to write
+/// as one, and two of them writing at once do not end each other's transactions.
+async fn only_an_open_administrator_writes_as_one(url: &str) {
+    let db = open_database(url).await;
+    let keeper = administrator(&db, "keeper").await;
+    let account = administrator(&db, "leaving").await;
+    let written = |by: i64| {
+        let db = db.clone();
+        async move {
+            administration_ops::begin_on_instance(&db, Some(by))
+                .await?
+                .commit()
+                .await?;
+            anyhow::Ok(())
+        }
+    };
+    written(account).await.expect("an open administrator");
+    for (what, change) in [
+        (
+            "demoted",
+            user::ActiveModel {
+                is_admin: Set(false),
+                ..Default::default()
+            },
+        ),
+        (
+            "deactivated",
+            user::ActiveModel {
+                is_active: Set(false),
+                ..Default::default()
+            },
+        ),
+        (
+            "being deleted",
+            user::ActiveModel {
+                deleted_at: Set(Some(chrono::Utc::now())),
+                ..Default::default()
+            },
+        ),
+        (
+            "a bot",
+            user::ActiveModel {
+                bot_owner_id: Set(Some(keeper)),
+                ..Default::default()
+            },
+        ),
+    ] {
+        user::ActiveModel {
+            id: Set(account),
+            ..change
+        }
+        .update(&db)
+        .await
+        .expect(what);
+        let refused = written(account).await;
+        assert!(
+            refused.as_ref().is_err_and(is_no_administrator),
+            "{what}: {refused:?}"
+        );
+        user::ActiveModel {
+            id: Set(account),
+            is_admin: Set(true),
+            is_active: Set(true),
+            deleted_at: Set(None),
+            bot_owner_id: Set(None),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .expect("make it an administrator again");
+    }
+
+    // Each write tells every administrator, which holds the other's row too.
+    for round in 0..20 {
+        let create = |by: i64, name: &'static str| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let name = format!("{name}{}", uuid::Uuid::new_v4().simple());
+                user_ops::create_for(
+                    &db,
+                    Some(by),
+                    user::ActiveModel {
+                        username: Set(name.clone()),
+                        email: Set(format!("{name}@example.invalid")),
+                        password_hash: Set(String::new()),
+                        is_admin: Set(true),
+                        is_active: Set(true),
+                        created_at: Set(chrono::Utc::now()),
+                        updated_at: Set(chrono::Utc::now()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })
+        };
+        let (one, two) = (create(keeper, "a"), create(account, "b"));
+        for made in [one.await.unwrap(), two.await.unwrap()] {
+            made.unwrap_or_else(|error| panic!("round {round}: {error:#}"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_is_no_open_administrator_does_not_write_as_one() {
+    let temp = TempDb::new();
+    only_an_open_administrator_writes_as_one(&temp.url()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a PostgreSQL or MySQL database"]
+async fn whoever_is_no_open_administrator_does_not_write_as_one_on_a_server() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    only_an_open_administrator_writes_as_one(&url).await;
 }

@@ -3,7 +3,7 @@
 //! These describe one running instance, so they live in that instance's
 //! database and are cached by the process state that serves it.
 
-use sea_orm::{DatabaseConnection, TransactionTrait};
+use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -158,41 +158,74 @@ impl InstanceSettingsCache {
     pub async fn update(
         &self,
         db: &DatabaseConnection,
-        f: impl FnOnce(&mut InstanceSettings),
+        f: impl Fn(&mut InstanceSettings),
+    ) -> anyhow::Result<SettingsChange> {
+        self.change(db, None, f).await
+    }
+
+    /// [`Self::update`] for `by`, an administrator of the instance, refused if they
+    /// are none by the time of the write
+    /// ([`rg_db::ops::administration_ops::begin_on_instance`]).
+    pub async fn update_by_administrator(
+        &self,
+        db: &DatabaseConnection,
+        by: i64,
+        f: impl Fn(&mut InstanceSettings),
+    ) -> anyhow::Result<SettingsChange> {
+        self.change(db, Some(by), f).await
+    }
+
+    async fn change(
+        &self,
+        db: &DatabaseConnection,
+        by: Option<i64>,
+        f: impl Fn(&mut InstanceSettings),
     ) -> anyhow::Result<SettingsChange> {
         let mut guard = self.cached.write().await;
         rg_db::ops::instance_settings_ops::ensure_exists(db).await?;
-        let transaction = db.begin().await?;
-        let row = rg_db::ops::instance_settings_ops::find_for_update(&transaction)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("db: the instance settings row is missing"))?;
-        let previous = InstanceSettings::from(row.clone());
-        let mut current = previous.clone();
+        let change = rg_db::contention::retry_transaction("change the instance settings", || {
+            change_once(db, by, &f)
+        })
+        .await?;
+        *guard = Some((change.current.clone(), Instant::now()));
+        Ok(change)
+    }
+}
 
-        f(&mut current);
+/// The transaction of [`InstanceSettingsCache::update`].
+async fn change_once(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    f: &impl Fn(&mut InstanceSettings),
+) -> anyhow::Result<SettingsChange> {
+    let transaction = rg_db::ops::administration_ops::begin_on_instance(db, by).await?;
+    let row = rg_db::ops::instance_settings_ops::find_for_update(&transaction)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("db: the instance settings row is missing"))?;
+    let previous = InstanceSettings::from(row.clone());
+    let mut current = previous.clone();
 
-        rg_db::ops::instance_settings_ops::apply_settings(
+    f(&mut current);
+
+    rg_db::ops::instance_settings_ops::apply_settings(
+        &transaction,
+        row,
+        current.maintenance_mode,
+        current.banner_message.as_deref(),
+        &current.banner_type,
+        chrono::Utc::now(),
+    )
+    .await?;
+    if current != previous {
+        rg_db::ops::security_notification_ops::system_event(
             &transaction,
-            row,
-            current.maintenance_mode,
-            current.banner_message.as_deref(),
-            &current.banner_type,
-            chrono::Utc::now(),
+            "instance_settings_changed",
+            None,
         )
         .await?;
-        if current != previous {
-            rg_db::ops::security_notification_ops::system_event(
-                &transaction,
-                "instance_settings_changed",
-                None,
-            )
-            .await?;
-        }
-        transaction.commit().await?;
-
-        *guard = Some((current.clone(), Instant::now()));
-        Ok(SettingsChange { previous, current })
     }
+    transaction.commit().await?;
+    Ok(SettingsChange { previous, current })
 }
 
 /// What a settings change found and what it left.

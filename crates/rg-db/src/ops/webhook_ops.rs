@@ -104,7 +104,9 @@ async fn create_webhook_once(
         ActiveValue::NotSet => None,
     };
     let Some(owner) = owner else {
-        let transaction = db.begin().await?;
+        // A hook of the instance, which an administrator sets up.
+        let by = model.created_by_id.clone().take().flatten();
+        let transaction = super::administration_ops::begin_on_instance(db, by).await?;
         let created = model
             .insert(&transaction)
             .await
@@ -231,10 +233,13 @@ pub async fn delete_owned_hooks(
 /// Update a webhook in one conditional statement.
 ///
 /// The repository-scoped read happens before this call. `None` therefore means
-/// a concurrent delete won, while database failures remain errors.
+/// a concurrent delete won, while database failures remain errors. `by` is the
+/// administrator who changes a hook of the instance, see
+/// [`super::administration_ops::begin_on_instance`]; `None` for any other hook.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_webhook(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     url: String,
     content_type: String,
@@ -246,6 +251,7 @@ pub async fn update_webhook(
     crate::contention::retry_transaction("update a webhook", || {
         update_webhook_once(
             db,
+            by,
             id,
             url.clone(),
             content_type.clone(),
@@ -261,6 +267,7 @@ pub async fn update_webhook(
 #[allow(clippy::too_many_arguments)]
 async fn update_webhook_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     url: String,
     content_type: String,
@@ -269,7 +276,7 @@ async fn update_webhook_once(
     events: String,
     updated_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Webhook>> {
-    let transaction = db.begin().await?;
+    let transaction = super::administration_ops::begin_on_instance(db, by).await?;
     WebhookEntity::update_many()
         .col_expr(
             webhook::Column::UpdatedAt,
@@ -326,14 +333,24 @@ async fn update_webhook_once(
 /// sweep. On a server backend the hook is locked first so a delivery whose
 /// network request finishes now either commits before this cleanup or finds
 /// no hook ([`create_delivery`]); on SQLite the first statement is a write,
-/// which takes the single writer slot outright.
-pub async fn delete_webhook_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    crate::contention::retry_transaction("delete a webhook", || delete_webhook_by_id_once(db, id))
-        .await
+/// which takes the single writer slot outright. `by` as in [`update_webhook`].
+pub async fn delete_webhook_by_id(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    id: i64,
+) -> Result<bool> {
+    crate::contention::retry_transaction("delete a webhook", || {
+        delete_webhook_by_id_once(db, by, id)
+    })
+    .await
 }
 
-async fn delete_webhook_by_id_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let transaction = db.begin().await.context("db: begin webhook delete")?;
+async fn delete_webhook_by_id_once(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    id: i64,
+) -> Result<bool> {
+    let transaction = super::administration_ops::begin_on_instance(db, by).await?;
     if !delete_in(&transaction, id).await? {
         transaction
             .rollback()

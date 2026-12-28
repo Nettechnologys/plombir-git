@@ -1093,6 +1093,7 @@ async fn a_finished_pipeline_is_announced_after_its_runner_has_left() {
     let repo_id = fixture.repo_id().await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &fixture.db,
+        None,
         repo_id,
         "leaving",
         "[]",

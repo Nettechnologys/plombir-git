@@ -87,6 +87,7 @@ async fn artifact_metadata_upload_crosses_two_mib_and_download_respects_repo_rea
     let repo_id = create_private_repo(&base, &owner_token, "private-artifacts").await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "artifact-runner",
         "",
@@ -236,6 +237,7 @@ async fn artifact_upload_rejects_raw_bodies_and_authenticates_before_the_metadat
     let repo_id = create_private_repo(&base, &owner_token, "artifact-contract").await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "artifact-contract-runner",
         "",
@@ -317,6 +319,7 @@ async fn artifact_metadata_upload_separates_missing_files_from_storage_failures(
     let repo_id = create_private_repo(&app.base, &owner_token, "artifact-metadata-errors").await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &app.db,
+        None,
         repo_id,
         "artifact-metadata-runner",
         "",
@@ -418,6 +421,7 @@ async fn a_private_artifact_is_refused_to_an_outsider_and_kept_for_its_owner() {
     let other_repo_id = create_private_repo(&base, &owner_token, "gated-artifacts-two").await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "artifact-gate-runner",
         "",
@@ -650,7 +654,7 @@ async fn artifacts_of_one_name_do_not_replace_each_other() {
     let (token, _) = register_full(&base, "artifact_twins", "artifact_twins@example.com").await;
     let repo_id = create_private_repo(&base, &token, "twins").await;
     let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "twins", "", None, None, None)
+        rg_db::ops::runner_ops::register_runner(&db, None, repo_id, "twins", "", None, None, None)
             .await
             .unwrap();
     let mut published = Vec::new();

@@ -227,6 +227,7 @@ pub async fn update_user(
     let is_active = body.is_active;
     match rg_core::user::service::update_user_admin(
         &state.db,
+        current_id,
         user_id,
         display_name,
         bio,
@@ -313,6 +314,7 @@ pub async fn create_user(
     };
     match rg_core::user::account::create_account(
         &state.db,
+        Some(current_id),
         directories,
         body.username.trim(),
         body.email.trim(),
@@ -381,7 +383,7 @@ pub async fn reset_user_password(
         Ok(actor) => actor,
         Err(error) => return AppError::from(error).into_response(),
     };
-    match rg_core::user::account::reset_password(&state.db, user_id).await {
+    match rg_core::user::account::reset_password(&state.db, Some(current_id), user_id).await {
         Ok(provisioned) => {
             state.notification_hub.sessions_changed(user_id);
             rg_core::audit::record(
@@ -453,7 +455,7 @@ pub async fn reset_user_mfa(
         Ok(actor) => actor,
         Err(error) => return AppError::from(error).into_response(),
     };
-    match rg_core::user::account::reset_mfa(&state.db, user_id).await {
+    match rg_core::user::account::reset_mfa(&state.db, Some(current_id), user_id).await {
         Ok(reset) => {
             state.notification_hub.sessions_changed(user_id);
             rg_core::audit::record(
@@ -513,7 +515,7 @@ pub async fn unlock_user(
         Ok(actor) => actor,
         Err(error) => return AppError::from(error).into_response(),
     };
-    match rg_db::ops::user_ops::admin_unlock(&state.db, user_id).await {
+    match rg_db::ops::user_ops::admin_unlock(&state.db, Some(current_id), user_id).await {
         Ok(Some(updated)) => {
             rg_core::audit::record(
                 &state.db,
@@ -593,6 +595,7 @@ pub async fn delete_user(
         .tracked_ref_operation(async move {
             let deleted = rg_core::user::service::delete_user(
                 &operation.db,
+                Some(current_id),
                 &operation.repo_root,
                 operation.blob_storage.as_ref(),
                 operation.oci_storage.as_ref(),
@@ -763,7 +766,7 @@ pub async fn delete_org(
                 operation.blob_storage.as_ref(),
                 operation.oci_storage.as_ref(),
                 org.id,
-                rg_core::org::OrgDeleteActor::InstanceAdmin,
+                rg_core::org::OrgDeleteActor::InstanceAdmin(current_id),
                 &audit,
             )
             .await;
@@ -1169,6 +1172,7 @@ pub async fn create_sso_provider(
 
     match rg_db::ops::sso_provider_ops::create(
         &state.db,
+        Some(admin_id),
         rg_db::ops::sso_provider_ops::SsoProviderInput {
             name: &body.name,
             slug: &body.slug,
@@ -1217,7 +1221,7 @@ pub async fn create_sso_provider(
         // of its own would make the response a side channel for "you lost the
         // race". Every other database failure remains a 5xx through the normal
         // error funnel.
-        Err(error) if rg_db::is_unique_violation(&error) => AppError::conflict(format!(
+        Err(error) if rg_db::is_unique_violation_anyhow(&error) => AppError::conflict(format!(
             "an SSO provider with slug '{}' already exists",
             body.slug
         ))
@@ -1357,6 +1361,7 @@ pub async fn update_sso_provider(
 
     match rg_db::ops::sso_provider_ops::update_settings(
         &state.db,
+        Some(admin_id),
         id,
         rg_db::ops::sso_provider_ops::SsoProviderInput {
             name: &body.name,
@@ -1450,7 +1455,7 @@ pub async fn update_sso_provider(
         // created in the meantime can still take the name this PATCH is moving
         // to. Same outcome in the same words as on create; every other database
         // failure stays a 5xx through the normal error funnel.
-        Err(error) if rg_db::is_unique_violation(&error) => AppError::conflict(format!(
+        Err(error) if rg_db::is_unique_violation_anyhow(&error) => AppError::conflict(format!(
             "an SSO provider with slug '{}' already exists",
             body.slug
         ))
@@ -1562,7 +1567,7 @@ pub async fn delete_sso_provider(
         Err(error) => return error.into_response(),
     };
 
-    match rg_db::ops::sso_provider_ops::delete_by_id(&state.db, id).await {
+    match rg_db::ops::sso_provider_ops::delete_by_id(&state.db, Some(admin_id), id).await {
         Ok(true) => {
             // Details read off the row before it went: `sso_provider #4 was
             // removed` names nothing an incident review can start from.
@@ -1735,7 +1740,7 @@ pub async fn update_settings(
     };
     let updated = state
         .instance_settings
-        .update(&state.db, |s| {
+        .update_by_administrator(&state.db, current_id, |s| {
             if let Some(mm) = body.get("maintenance_mode").and_then(|v| v.as_bool()) {
                 s.maintenance_mode = mm;
             }
@@ -1774,6 +1779,9 @@ pub async fn update_settings(
                 .await;
             }
             (StatusCode::OK, Json(serde_json::json!(change.current))).into_response()
+        }
+        Err(e) if e.is::<rg_db::ops::administration_ops::NotAdministrator>() => {
+            AppError::from(e).into_response()
         }
         Err(e) => {
             tracing::error!(error = %e, "failed to persist instance settings");

@@ -151,6 +151,7 @@ async fn an_update_that_omits_the_secret_keeps_the_sealed_one() {
 
     let updated = rg_core::webhook::service::update_webhook(
         &db,
+        None,
         &hook,
         &UpdateWebhookRequest {
             url: None,
@@ -171,6 +172,7 @@ async fn an_update_that_omits_the_secret_keeps_the_sealed_one() {
     // A supplied secret replaces it, still sealed.
     let replaced = rg_core::webhook::service::update_webhook(
         &db,
+        None,
         &updated,
         &UpdateWebhookRequest {
             url: None,

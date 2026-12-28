@@ -495,22 +495,33 @@ pub async fn get_webhook(db: &DatabaseConnection, id: i64) -> Result<Option<webh
 /// The secret follows the same write-only rule the API does: `None` keeps the
 /// stored ciphertext (the caller cannot read it back to resend it), a value
 /// replaces it, and an empty string clears it.
+///
+/// `by` is the administrator who changes a hook of the instance, asked for once
+/// more by the write; `None` for any other hook.
 pub async fn update_webhook(
     db: &DatabaseConnection,
+    by: Option<i64>,
     existing: &webhook::Model,
     req: &UpdateWebhookRequest,
     encryption_key: &str,
     transport_policy: crate::webhook::transport::WebhookTransportPolicy,
 ) -> Result<webhook::Model> {
-    update_webhook_after_read(db, existing, req, encryption_key, transport_policy, || {
-        std::future::ready(Ok(()))
-    })
+    update_webhook_after_read(
+        db,
+        by,
+        existing,
+        req,
+        encryption_key,
+        transport_policy,
+        || std::future::ready(Ok(())),
+    )
     .await
 }
 
 /// Testable boundary between the handler's scoped read and conditional write.
 async fn update_webhook_after_read<F, Fut>(
     db: &DatabaseConnection,
+    by: Option<i64>,
     existing: &webhook::Model,
     req: &UpdateWebhookRequest,
     encryption_key: &str,
@@ -542,6 +553,7 @@ where
     after_read().await?;
     webhook_ops::update_webhook(
         db,
+        by,
         existing.id,
         req.url.clone().unwrap_or_else(|| existing.url.clone()),
         content_type.to_string(),
@@ -555,9 +567,9 @@ where
 }
 
 /// Delete a webhook. `false` means the row was already gone — see
-/// [`webhook_ops::delete_webhook_by_id`].
-pub async fn delete_webhook(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    webhook_ops::delete_webhook_by_id(db, id).await
+/// [`webhook_ops::delete_webhook_by_id`]. `by` as in [`update_webhook`].
+pub async fn delete_webhook(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
+    webhook_ops::delete_webhook_by_id(db, by, id).await
 }
 
 // ── Event dispatch ────────────────────────────────────────────────────────
@@ -1472,6 +1484,7 @@ mod tests {
 
         let error = update_webhook_after_read(
             &db,
+            None,
             &hook,
             &UpdateWebhookRequest {
                 url: Some("https://example.com/updated".to_string()),
@@ -1483,7 +1496,7 @@ mod tests {
             KEY,
             crate::webhook::transport::WebhookTransportPolicy::default(),
             || async {
-                assert!(webhook_ops::delete_webhook_by_id(&db, hook_id)
+                assert!(webhook_ops::delete_webhook_by_id(&db, None, hook_id)
                     .await
                     .expect("the competing webhook delete succeeds"));
                 Ok(())

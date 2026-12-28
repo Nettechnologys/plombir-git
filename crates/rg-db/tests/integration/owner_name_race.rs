@@ -484,7 +484,7 @@ async fn whoever_comes_second_is_told_it_is_taken() {
                     provider_type: "oidc",
                     ..Default::default()
                 };
-                sso_provider_ops::create(&db, input).await?;
+                sso_provider_ops::create(&db, None, input).await?;
                 Ok(())
             })
         });
@@ -519,7 +519,7 @@ async fn whoever_comes_second_is_told_it_is_taken() {
                 provider_type: "oidc",
                 ..Default::default()
             };
-            let provider = sso_provider_ops::create(&db, input)
+            let provider = sso_provider_ops::create(&db, None, input)
                 .await
                 .expect("a provider to rename")
                 .id;
@@ -531,7 +531,7 @@ async fn whoever_comes_second_is_told_it_is_taken() {
                     provider_type: "oidc",
                     ..Default::default()
                 };
-                sso_provider_ops::update_settings(&db, provider, input).await?;
+                sso_provider_ops::update_settings(&db, None, provider, input).await?;
                 Ok(())
             }));
         }

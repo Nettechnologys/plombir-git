@@ -2934,6 +2934,7 @@ async fn a_ci_artifact_whose_row_was_never_written_leaves_no_blob() {
     let repo_id = create_repo(&app.base, &token, "orphan-artifact").await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &app.db,
+        None,
         repo_id,
         "orphan-runner",
         "",

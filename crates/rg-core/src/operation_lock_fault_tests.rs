@@ -118,6 +118,7 @@ impl Instance {
     async fn delete_owner(&self) -> anyhow::Result<()> {
         crate::user::service::delete_user(
             &self.db,
+            None,
             &self.root,
             &self.storage,
             &self.oci,

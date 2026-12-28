@@ -1404,19 +1404,28 @@ impl Fixture {
             let what = if how.is_organization() { "org" } else { "user" };
             let audit = asked_for_by(&state, &login, how.audited_as(), what, id).await;
             if how.is_organization() {
+                let asks = rg_db::ops::user_ops::find_by_username(&state.db, &login);
+                let asks = asks.await?.expect("the account that asks").id;
+                let asks = match how {
+                    Retirement::OrganizationByAdmin => {
+                        rg_core::org::OrgDeleteActor::InstanceAdmin(asks)
+                    }
+                    _ => rg_core::org::OrgDeleteActor::Owner(asks),
+                };
                 rg_core::org::delete_org(
                     &state.db,
                     &state.repo_root,
                     state.blob_storage.as_ref(),
                     state.oci_storage.as_ref(),
                     id,
-                    rg_core::org::OrgDeleteActor::InstanceAdmin,
+                    asks,
                     &audit,
                 )
                 .await
             } else {
                 rg_core::user::service::delete_user(
                     &state.db,
+                    None,
                     &state.repo_root,
                     state.blob_storage.as_ref(),
                     state.oci_storage.as_ref(),

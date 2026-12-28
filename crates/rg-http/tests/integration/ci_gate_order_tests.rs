@@ -311,6 +311,7 @@ impl Gated {
     async fn run(&self, job_id: i64) {
         let (runner, _) = runner_ops::register_runner(
             &self.db,
+            None,
             self.repo_id,
             &format!("runner-{job_id}"),
             "[]",

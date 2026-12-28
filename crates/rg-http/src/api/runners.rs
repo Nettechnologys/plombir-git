@@ -475,6 +475,7 @@ pub async fn register(
 
     match rg_db::ops::runner_ops::register_runner(
         &state.db,
+        Some(actor_id),
         repository.id,
         &req.name,
         &labels_json,
@@ -4677,7 +4678,7 @@ pub async fn delete_runner_admin(
         Err(error) => return error.into_response(),
     };
 
-    match rg_db::ops::runner_ops::deregister_runner(&state.db, runner_id).await {
+    match rg_db::ops::runner_ops::deregister_runner(&state.db, Some(actor_id), runner_id).await {
         Ok(Some(ended)) => {
             record_instance_credential(
                 &state,

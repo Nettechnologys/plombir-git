@@ -1406,6 +1406,7 @@ async fn an_sso_slug_lost_after_the_update_precheck_is_the_same_conflict() {
 
     let provider = rg_db::ops::sso_provider_ops::create(
         &db,
+        None,
         rg_db::ops::sso_provider_ops::SsoProviderInput {
             name: "Race SSO original",
             slug: "race-sso-before",

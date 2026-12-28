@@ -277,6 +277,7 @@ async fn exercise_retirement(base: &str, db: &rg_db::DatabaseConnection) {
     let fingerprint = seed_owned_rows(db, repo_id, &unique("key")).await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         db,
+        None,
         repo_id,
         "retired-runner",
         "[]",
@@ -345,6 +346,7 @@ async fn exercise_retirement(base: &str, db: &rg_db::DatabaseConnection) {
     seed_owned_rows(db, org_repo_id, &unique("orgkey")).await;
     let (org_runner, org_runner_token) = rg_db::ops::runner_ops::register_runner(
         db,
+        None,
         org_repo_id,
         "org-retired-runner",
         "[]",
@@ -411,6 +413,7 @@ async fn server_database_runner_delete_failure_preserves_repo_and_token() {
     let repo_id = create_repo(&base, &token, "project").await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "rollback-runner",
         "[]",

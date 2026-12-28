@@ -117,10 +117,10 @@ async fn an_unrelated_write_waits_for_the_settings_transaction_instead_of_breaki
         .await
         .expect("seed the settings row");
 
-    let other_db = db.clone();
-    let mut other = None;
+    let other = std::sync::Mutex::new(None);
     let updated = cache
         .update(&db, |settings| {
+            let other_db = db.clone();
             let writer = tokio::spawn(async move { account(&other_db, "otherwriter").await });
             // Give the other request every chance to commit in the middle: the
             // old shape let it (and then failed with 517); the fixed one holds
@@ -131,10 +131,11 @@ async fn an_unrelated_write_waits_for_the_settings_transaction_instead_of_breaki
                     writer.is_finished()
                 })
             });
-            other = Some((writer, finished_inside));
+            *other.lock().unwrap() = Some((writer, finished_inside));
             settings.banner_message = Some("after".into());
         })
         .await;
+    let other = other.into_inner().unwrap();
     let (writer, finished_inside) = other.expect("the update ran its closure");
 
     updated.unwrap_or_else(|error| panic!("a committed unrelated write broke settings: {error:#}"));
@@ -208,14 +209,15 @@ async fn an_sso_provider_update_survives_a_writer_committing_mid_transaction() {
         allowed_email_domains: None,
         icon_url: None,
     };
-    let provider = rg_db::ops::sso_provider_ops::create(&db, input("Corp"))
+    let provider = rg_db::ops::sso_provider_ops::create(&db, None, input("Corp"))
         .await
         .expect("create the provider");
 
     let holder = hold_the_write_lock(&db).await;
     let started = std::time::Instant::now();
     let updated =
-        rg_db::ops::sso_provider_ops::update_settings(&db, provider.id, input("Renamed")).await;
+        rg_db::ops::sso_provider_ops::update_settings(&db, None, provider.id, input("Renamed"))
+            .await;
     holder.await.expect("the holding writer finished");
 
     let outcome = updated.unwrap_or_else(|error| {
@@ -258,6 +260,7 @@ async fn a_runner_registration_survives_a_writer_committing_mid_transaction() {
     let started = std::time::Instant::now();
     let registered = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo.id,
         "contended",
         r#"["linux"]"#,

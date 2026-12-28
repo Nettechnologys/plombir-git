@@ -753,6 +753,7 @@ async fn fixture() -> Fixture {
     let artifact_id = seed_artifact(&base, &http, &db, &repo_root, repo_id, "cred-artifacts").await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "cred-runner",
         "[]",

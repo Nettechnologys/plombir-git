@@ -56,7 +56,7 @@ pub(crate) async fn another_runner(
         .unwrap()
         .repo_id;
     let (runner, token) =
-        rg_db::ops::runner_ops::register_runner(db, repo_id, name, "[]", None, None, None)
+        rg_db::ops::runner_ops::register_runner(db, None, repo_id, name, "[]", None, None, None)
             .await
             .unwrap();
     Seeded {

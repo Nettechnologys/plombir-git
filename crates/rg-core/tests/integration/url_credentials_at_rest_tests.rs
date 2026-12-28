@@ -477,6 +477,7 @@ async fn a_webhook_url_may_not_carry_a_credential() {
     // …and the same rule applies to moving an existing hook to such a URL.
     let error = rg_core::webhook::service::update_webhook(
         &db,
+        None,
         &hook,
         &UpdateWebhookRequest {
             url: Some(format!("https://receiver:{TOKEN}@hooks.example.invalid/fk")),

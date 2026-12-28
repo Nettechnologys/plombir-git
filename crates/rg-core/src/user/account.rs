@@ -140,6 +140,7 @@ pub struct ProvisionedAccount {
 /// and opens nothing until its holder has chosen their own.
 pub async fn create_account(
     db: &DatabaseConnection,
+    by: Option<i64>,
     directories: LdapDirectories<'_>,
     username: &str,
     email: &str,
@@ -160,8 +161,9 @@ pub async fn create_account(
         .await
         .context("failed to hash the temporary password")?;
     let now = Utc::now();
-    let user = user_ops::create(
+    let user = user_ops::create_for(
         db,
+        by,
         rg_db::entities::user::ActiveModel {
             username: Set(username.to_string()),
             email: Set(email.to_string()),
@@ -362,9 +364,11 @@ pub async fn promote_to_admin(
 
 /// Give `target_user_id` a new password chosen by an administrator, which its
 /// holder must replace on first use. Every session and reset link the account
-/// had is revoked in the same commit.
+/// had is revoked in the same commit. `by` is that administrator, asked for once
+/// more by the write ([`administration_ops::begin_on_instance`]).
 pub async fn reset_password(
     db: &DatabaseConnection,
+    by: Option<i64>,
     target_user_id: i64,
 ) -> Result<ProvisionedAccount> {
     let target = user_ops::find_by_id(db, target_user_id)
@@ -380,7 +384,7 @@ pub async fn reset_password(
     let password_hash = password::hash_password(&temporary_password)
         .await
         .context("failed to hash the temporary password")?;
-    let user = user_ops::set_password_by_administrator(db, target.id, &password_hash)
+    let user = user_ops::set_password_by_administrator(db, by, target.id, &password_hash)
         .await?
         .ok_or_else(|| crate::error::not_found("user"))?;
     Ok(ProvisionedAccount {
@@ -411,8 +415,14 @@ pub struct SecondFactorReset {
 /// them back, including durable notification rows. An account with no
 /// second factor is refused rather than quietly "reset": its problem is
 /// elsewhere, and its sessions need not be revoked for it.
-pub async fn reset_mfa(db: &DatabaseConnection, target_user_id: i64) -> Result<SecondFactorReset> {
-    match user_ops::reset_factors_by_administrator(db, target_user_id).await? {
+///
+/// `by` as in [`reset_password`]; whoever runs the command on the host is `None`.
+pub async fn reset_mfa(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    target_user_id: i64,
+) -> Result<SecondFactorReset> {
+    match user_ops::reset_factors_by_administrator(db, by, target_user_id).await? {
         user_ops::OperatorFactorReset::Missing => Err(crate::error::not_found("user")),
         user_ops::OperatorFactorReset::NoFactors => Err(crate::error::conflict(
             "this account has no second factor to reset",
@@ -1057,7 +1067,7 @@ mod tests {
 
         let db = crate::test_support::migrated_memory_database().await;
         let user = local_account(&db, "carol").await;
-        let reset = reset_password(&db, user.id).await.unwrap();
+        let reset = reset_password(&db, None, user.id).await.unwrap();
         assert!(reset.user.password_change_required);
 
         let attempt = settle_password_attempt(
@@ -1108,8 +1118,8 @@ mod tests {
     async fn a_change_loses_to_a_reset_that_landed_first() {
         let db = crate::test_support::migrated_memory_database().await;
         let user = local_account(&db, "dora").await;
-        let stale = reset_password(&db, user.id).await.unwrap().user;
-        let reset_again = reset_password(&db, user.id).await.unwrap();
+        let stale = reset_password(&db, None, user.id).await.unwrap().user;
+        let reset_again = reset_password(&db, None, user.id).await.unwrap();
         let error = change_password(&db, &stale, "D0ra$own").await.unwrap_err();
         assert!(format!("{error:#}").contains("changed while"), "{error:#}");
         let now = user_ops::find_by_id(&db, user.id).await.unwrap().unwrap();
