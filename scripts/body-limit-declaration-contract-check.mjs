@@ -249,7 +249,7 @@ function bufferingExtractors(source, fn) {
   }
   // A handler that asks who is there before it reads the body takes the `Request`,
   // and has the same extractor read it.
-  for (const [, read] of (block?.body ?? '').matchAll(/\bbody_room::read_as::<([^(]+)>\s*\(/g)) {
+  for (const [, read] of (block?.body ?? '').matchAll(/\bbody_room::read_(?:as|report)::<([^(]+)>\s*\(/g)) {
     for (const extractor of BUFFERING) {
       if (extractor.matches(read.replace(/\s+/g, ''))) kinds.add(extractor.kind);
     }

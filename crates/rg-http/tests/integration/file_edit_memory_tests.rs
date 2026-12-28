@@ -9,13 +9,16 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use crate::common::{create_repo, register_full, spawn_test_app_with_db};
+use crate::common::{
+    create_repo, register_full, spawn_test_app_with_db, spawn_test_app_with_routes_and_db,
+};
+use crate::unread_body_tests::a_job_and_another_runner;
 
 const MIB: usize = 1024 * 1024;
 /// How many edits begin at the same time.
 const EDITS: usize = 40;
-/// How many of them one account has room for: 64 MiB of bodies.
-const FIT: usize = 12;
+/// How many of them one account has room for: 32 MiB of bodies.
+const FIT: usize = 6;
 
 fn resident_bytes() -> usize {
     let status = std::fs::read_to_string("/proc/self/status").expect("read the process status");
@@ -102,7 +105,7 @@ async fn large_edits_take_a_bounded_amount_of_memory_and_small_ones_go_through()
 
     let grown = resident_bytes().saturating_sub(before) / MIB;
     println!("{} edits are held in {grown} MiB", open.len());
-    assert!(grown < 110, "{} edits take {grown} MiB", open.len());
+    assert!(grown < 70, "{} edits take {grown} MiB", open.len());
     assert_eq!(open.len(), FIT);
     for answer in refused {
         assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
@@ -172,12 +175,12 @@ async fn a_manifest_is_not_waited_for_when_nobody_may_push_it() {
     assert!(refused.starts_with("HTTP/1.1 401 "), "{refused}");
     assert!(refused.contains("UNAUTHORIZED"), "{refused}");
 
-    // Who may push has room for 16 of the largest, and hears so in the words of the
+    // Who may push has room for 8 of the largest, and hears so in the words of the
     // registry when there is none.
     let bearer = || format!("Authorization: Bearer {token}\r\n");
     let mut open = Vec::new();
     let busy = loop {
-        assert!(open.len() <= 16, "there is room for more");
+        assert!(open.len() <= 8, "there is room for more");
         let mut one = put(bearer(), 4 * MIB).await;
         let soon = Duration::from_millis(500);
         match tokio::time::timeout(soon, answer(&mut one)).await {
@@ -185,7 +188,7 @@ async fn a_manifest_is_not_waited_for_when_nobody_may_push_it() {
             Err(_) => open.push(one),
         }
     };
-    assert_eq!(open.len(), 16, "{busy}");
+    assert_eq!(open.len(), 8, "{busy}");
     assert!(busy.starts_with("HTTP/1.1 503 "), "{busy}");
     assert!(
         busy.to_lowercase().contains("\r\nretry-after: 5\r\n"),
@@ -206,4 +209,82 @@ async fn a_manifest_is_not_waited_for_when_nobody_may_push_it() {
     small.write_all(b"{}").await.unwrap();
     let small = answer(&mut small).await;
     assert!(small.contains("MANIFEST_INVALID"), "{small}");
+}
+
+/// The head of a request to `path` that will have a body of `length`.
+async fn begin_at(
+    base: &str,
+    token: &str,
+    path: &str,
+    content_type: &str,
+    length: usize,
+) -> TcpStream {
+    let authority = base.strip_prefix("http://").unwrap();
+    let mut socket = TcpStream::connect(authority).await.unwrap();
+    let head = format!(
+        "POST /api/v1{path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: {content_type}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket
+}
+
+/// The messages of agents have the room that edits have.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_messages_of_an_agent_are_bounded_and_small_ones_are_not() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "agent", "agent@example.com").await;
+    let begin = |length| begin_at(&base, &token, "/mcp", "application/json", length);
+    let mut open = Vec::new();
+    let busy = loop {
+        assert!(open.len() <= 8, "there is room for more");
+        let mut one = begin(4 * MIB).await;
+        match tokio::time::timeout(Duration::from_millis(500), answer(&mut one)).await {
+            Ok(busy) => break busy,
+            Err(_) => open.push(one),
+        }
+    };
+    assert_eq!(open.len(), 8, "{busy}");
+    assert!(busy.starts_with("HTTP/1.1 503 "), "{busy}");
+    assert!(busy.contains("SERVER_BUSY"), "{busy}");
+
+    let ping = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let mut small = begin(ping.len()).await;
+    small.write_all(ping).await.unwrap();
+    let small = answer(&mut small).await;
+    assert!(small.starts_with("HTTP/1.1 200 "), "{small}");
+}
+
+/// What a runner has to say exists nowhere else, so it waits for room, and the edits
+/// of accounts leave it its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_waits_for_its_turn_and_is_kept_whole() {
+    let (base, _facts, db) = spawn_test_app_with_routes_and_db().await;
+    let (job, [(runner, token), _]) = a_job_and_another_runner(&base, &db).await;
+    let path = format!("/runners/{runner}/jobs/{job}/log");
+    let begin = |length| begin_at(&base, &token, &path, "text/plain", length);
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        open.push(begin(8 * MIB).await);
+    }
+    // They have their room once the server has seen all their heads.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let log = format!("{}\nthe last line\n", "a line of a log\n".repeat(20_000));
+    let mut late = begin(log.len()).await;
+    late.write_all(log.as_bytes()).await.unwrap();
+    let mut byte = [0];
+    let waits = tokio::time::timeout(Duration::from_secs(2), late.peek(&mut byte)).await;
+    assert!(waits.is_err(), "it was not to be answered yet");
+
+    drop(open);
+    let taken = answer(&mut late).await;
+    assert!(taken.starts_with("HTTP/1.1 200 "), "{taken}");
+    let kept = rg_db::ops::pipeline_ops::get_job_log_slice(&db, job, 0, 1_000_000)
+        .await
+        .unwrap()
+        .unwrap()
+        .content
+        .unwrap_or_default();
+    assert!(kept.contains(&log), "{} bytes are kept", kept.len());
 }

@@ -115,6 +115,9 @@ pub enum AppError {
     TooManyRequests(String),
     #[error("{0}")]
     PayloadTooLarge(String),
+    /// 408: the client did not send its request within the time for its size.
+    #[error("{0}")]
+    TooSlow(String),
     /// 502 — a host this instance does not own failed to answer: an identity
     /// provider that timed out, an upstream API that returned a `5xx`. The
     /// request was well-formed and no edit to it can help, so it must not be
@@ -164,6 +167,7 @@ impl AppError {
             Self::Gone(_) => "GONE",
             Self::TooManyRequests(_) => "RATE_LIMITED",
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
+            Self::TooSlow(_) => "REQUEST_TIMEOUT",
             Self::BadGateway(_) => "UPSTREAM_ERROR",
             Self::ServiceUnavailable(_) => "DB_UNAVAILABLE",
             Self::Maintenance(_) => "MAINTENANCE_MODE",
@@ -189,6 +193,7 @@ impl AppError {
             Self::Gone(_) => StatusCode::GONE,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::TooSlow(_) => StatusCode::REQUEST_TIMEOUT,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::ServiceUnavailable(_)
             | Self::Maintenance(_)

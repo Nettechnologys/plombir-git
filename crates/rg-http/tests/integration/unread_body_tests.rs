@@ -143,41 +143,52 @@ async fn no_route_waits_for_a_large_body_of_somebody_who_may_not_send_it() {
     );
 }
 
-/// A runner's credential is for its own jobs. One that counts no attempts names the
-/// job in the path alone.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_runner_is_not_waited_for_about_the_job_of_another() {
+/// A running job, and two runners with their tokens: the one that has it, and another
+/// of the same repository.
+pub(crate) async fn a_job_and_another_runner(
+    base: &str,
+    db: &sea_orm::DatabaseConnection,
+) -> (i64, [(i64, String); 2]) {
     use rg_db::ops::{pipeline_ops, runner_ops};
 
-    let (base, _facts, db) = spawn_test_app_with_routes_and_db().await;
-    let (token, _) = register_full(&base, "editor", "editor@example.com").await;
-    let repo = crate::common::create_repo(&base, &token, "files").await;
+    let (token, _) = register_full(base, "editor", "editor@example.com").await;
+    let repo = crate::common::create_repo(base, &token, "files").await;
     let register = |name: &'static str| {
-        runner_ops::register_runner(&db, None, repo, name, "", None, None, None)
+        runner_ops::register_runner(db, None, repo, name, "", None, None, None)
     };
     let (holder, holder_token) = register("holder").await.unwrap();
     let (other, other_token) = register("other").await.unwrap();
     let commit = "1".repeat(40);
     let pipeline =
-        pipeline_ops::create_pipeline(&db, repo, &commit, "refs/heads/main", "manual", None)
+        pipeline_ops::create_pipeline(db, repo, &commit, "refs/heads/main", "manual", None)
             .await
             .unwrap();
-    let stage = pipeline_ops::create_stage(&db, pipeline.id, "build", 0)
+    let stage = pipeline_ops::create_stage(db, pipeline.id, "build", 0)
         .await
         .unwrap();
     let job = pipeline_ops::create_job(
-        &db, stage.id, "job", "true", None, None, None, None, None, None, false, None, None, None,
+        db, stage.id, "job", "true", None, None, None, None, None, None, false, None, None, None,
     )
     .await
     .unwrap();
     let key = rg_core::auth::encryption::derive_key(crate::common::TEST_ENCRYPTION_KEY);
     let mask = rg_core::auth::encryption::encrypt("[]", &key).unwrap();
-    runner_ops::mark_polling_runner_online(&db, holder.id)
+    runner_ops::mark_polling_runner_online(db, holder.id)
         .await
         .unwrap();
-    pipeline_ops::assign_job_with_mask_snapshot(&db, job.id, holder.id, &mask, None)
+    pipeline_ops::assign_job_with_mask_snapshot(db, job.id, holder.id, &mask, None)
         .await
         .unwrap();
+    (job.id, [(holder.id, holder_token), (other.id, other_token)])
+}
+
+/// A runner's credential is for its own jobs. One that counts no attempts names the
+/// job in the path alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_is_not_waited_for_about_the_job_of_another() {
+    let (base, _facts, db) = spawn_test_app_with_routes_and_db().await;
+    let (job, [(holder, holder_token), (other, other_token)]) =
+        a_job_and_another_runner(&base, &db).await;
 
     for (what, kind) in [
         ("log", "text/plain"),
@@ -185,14 +196,12 @@ async fn a_runner_is_not_waited_for_about_the_job_of_another() {
         ("finish", "application/json"),
     ] {
         let status = |runner: i64, token: &str| {
-            let path = format!("/api/v1/runners/{runner}/jobs/{}/{what}", job.id);
+            let path = format!("/api/v1/runners/{runner}/jobs/{job}/{what}");
             let (base, token) = (base.clone(), token.to_string());
             async move { status_without_body(&base, "POST", &path, Some(&token), kind).await }
         };
-        let (others, own) = tokio::join!(
-            status(other.id, &other_token),
-            status(holder.id, &holder_token)
-        );
+        let (others, own) =
+            tokio::join!(status(other, &other_token), status(holder, &holder_token));
         assert_eq!(others.as_deref(), Some("404"), "{what} of another's job");
         assert_eq!(own, None, "{what} of its own job is waited for");
     }

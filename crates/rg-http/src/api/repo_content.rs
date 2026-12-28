@@ -2330,6 +2330,7 @@ async fn commit_author(
         (status = 403, description = "Forbidden", body = serde_json::Value),
         (status = 404, description = "Not found", body = serde_json::Value),
         (status = 409, description = "The file is no longer the one `sha` names, the edit changes nothing, `branch` does not exist and `from` is absent, or the file is a pointer to an LFS object that is being removed", body = serde_json::Value),
+        (status = 408, description = "The request took too long to arrive", body = serde_json::Value),
         (status = 413, description = "File content exceeds the API limit", body = serde_json::Value),
         (status = 503, description = "`SERVER_BUSY`: too many large files are being saved, by this account or by all; `Retry-After` says when to come again", body = serde_json::Value),
     ),

@@ -26,7 +26,7 @@ use rg_core::package_registry::oci::{
     StoredManifest, TagListResponse, API_VERSION,
 };
 
-use crate::api::body_room::{self, NotRead};
+use crate::api::body_room;
 use crate::api::repo_access;
 use crate::error::AppError;
 use crate::failure_words::{failure_in_words, refusal_in_words};
@@ -1632,14 +1632,11 @@ pub async fn put_manifest(
     let (body, _room) =
         match body_room::read_as::<String>(request, user_id, MANIFEST_MAX_BYTES).await {
             Ok(read) => read,
-            Err(NotRead::Refused(rejection)) => return manifest_body_rejection(&rejection),
-            Err(NotRead::NoRoom(why)) => return oci_refused(&AppError::Busy(why.to_string())),
-            Err(NotRead::TooSlow) => {
-                return oci_err(
-                    StatusCode::BAD_REQUEST,
-                    error_codes::MANIFEST_INVALID,
-                    "the manifest took too long to arrive",
-                )
+            Err(not_read) => {
+                return match not_read.told("large manifests") {
+                    Ok(error) => oci_refused(&error),
+                    Err(rejection) => manifest_body_rejection(&rejection),
+                }
             }
         };
 

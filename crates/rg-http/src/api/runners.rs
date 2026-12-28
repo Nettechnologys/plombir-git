@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::access_audit::{grant_actor, record_instance_credential, InstanceResource};
 use crate::api::admin::InstanceAdmin;
 use crate::api::auth::SudoUser;
+use crate::api::body_room;
 use crate::api::repo_access::RepoAdmin;
 use crate::error::AppError;
 use crate::stored_file::{Asked, Packing, StoredFile};
@@ -2862,15 +2863,19 @@ pub async fn job_status(
         (status = 404, description = "Job not found", body = serde_json::Value),
         (status = 409, description = "The live log takes no more of this attempt (its final log is there, it is at its limit of 8 MiB, or the piece does not follow the last one taken), or an attempt's log after the job ended", body = serde_json::Value),
         (status = 413, description = "Log above the 8 MiB per-request ceiling"),
-        (status = 503, description = "Log write queue is full or unavailable; retry the upload"),
+        (status = 503, description = "Too many large logs at once, or the log write queue is full or unavailable; retry the upload"),
     ),
 )]
 pub async fn upload_log(
     State(state): State<AppState>,
     Path((runner_id, job_id)): Path<(i64, i64)>,
     headers: HeaderMap,
-    body: String,
+    request: Request,
 ) -> impl IntoResponse {
+    let (body, _room) = match body_room::read_report::<String>(request).await {
+        Ok(read) => read,
+        Err(answer) => return answer,
+    };
     let job = match reported_job(&state, runner_id, job_id, &headers).await {
         Ok(job) => job,
         Err(error) => return error.into_response(),
@@ -3118,8 +3123,13 @@ pub async fn report_step(
     State(state): State<AppState>,
     Path((runner_id, job_id, number)): Path<(i64, i64, i32)>,
     headers: HeaderMap,
-    Json(report): Json<StepReportRequest>,
+    request: Request,
 ) -> impl IntoResponse {
+    let read = body_room::read_report::<Json<StepReportRequest>>(request).await;
+    let (Json(report), _room) = match read {
+        Ok(read) => read,
+        Err(answer) => return answer,
+    };
     let job = match reported_job(&state, runner_id, job_id, &headers).await {
         Ok(job) => job,
         Err(error) => return error.into_response(),
@@ -4066,8 +4076,13 @@ pub async fn finish_job(
     State(state): State<AppState>,
     Path((runner_id, job_id)): Path<(i64, i64)>,
     headers: HeaderMap,
-    Json(req): Json<FinishJobRequest>,
+    request: Request,
 ) -> impl IntoResponse {
+    let read = body_room::read_report::<Json<FinishJobRequest>>(request).await;
+    let (Json(req), _room) = match read {
+        Ok(read) => read,
+        Err(answer) => return answer,
+    };
     // Ahead of the lookup: a status this server cannot classify must not reach
     // the column at all. Stored verbatim it settled the job while every roll-up
     // read it as unfinished, so the stage and the pipeline stayed `running` for

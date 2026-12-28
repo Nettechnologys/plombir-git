@@ -155,18 +155,31 @@ pub struct GitSessionPermit {
     places: usize,
 }
 
-impl Drop for GitSessionPermit {
-    fn drop(&mut self) {
+impl GitSessionPermit {
+    /// Give back all but `places`, for something that turned out smaller.
+    pub fn shrink_to(&mut self, places: usize) {
+        let kept = self.places.min(places);
+        self.give_back(self.places - kept);
+        self.places = kept;
+    }
+
+    fn give_back(&self, places: usize) {
         let mut running = lock(&self.running);
-        running.total -= self.places;
+        running.total -= places;
         if let Some(source) = self.source {
             if let Entry::Occupied(mut held) = running.by_source.entry(source) {
-                *held.get_mut() -= self.places;
+                *held.get_mut() -= places;
                 if *held.get() == 0 {
                     held.remove();
                 }
             }
         }
+    }
+}
+
+impl Drop for GitSessionPermit {
+    fn drop(&mut self) {
+        self.give_back(self.places);
     }
 }
 
@@ -257,7 +270,14 @@ mod tests {
             GitSessionsSaturated::Server
         );
         drop(held);
-        assert!(limiter.try_acquire_many(account, 4).is_ok());
+        let mut held = limiter.try_acquire_many(account, 4).unwrap();
+        // One that turned out smaller leaves the rest to others, and never grows.
+        held.shrink_to(1);
+        held.shrink_to(3);
+        assert!(limiter.try_acquire_many(account, 4).is_err());
+        let _more = limiter.try_acquire_many(account, 3).unwrap();
+        drop(held);
+        assert!(limiter.try_acquire_many(account, 1).is_ok());
     }
 
     #[test]
