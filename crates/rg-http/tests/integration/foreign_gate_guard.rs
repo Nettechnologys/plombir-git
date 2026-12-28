@@ -332,14 +332,30 @@ impl FromRequestParts<AppState> for Writer {
 impl FromRequestParts<AppState> for Anybody {
     async fn from_request_parts() { /* check_write_for() */ }
 }
-pub async fn gated(Writer { repo }: Writer, Json(body): Json<Body>) { act(repo) }
-pub async fn bare(Json(body): Json<Body>) { act() }
-pub async fn optional(writer: Option<Writer>) { act() }
-pub async fn answered(writer: Result<Writer, Response>) { act() }
-pub async fn borrowed(writer: elsewhere::Writer) { act() }
-pub async fn open(caller: Anybody) { act() }
-pub async fn open_and_asks(caller: Anybody) { repo_access::check_write_for() }
-pub async fn asks() { repo_access::check_write_for() }
+pub async fn gated(Writer { repo }: Writer, Json(body): Json<Body>) {
+    act(repo)
+}
+pub async fn bare(Json(body): Json<Body>) {
+    act()
+}
+pub async fn optional(writer: Option<Writer>) {
+    act()
+}
+pub async fn answered(writer: Result<Writer, Response>) {
+    act()
+}
+pub async fn borrowed(writer: elsewhere::Writer) {
+    act()
+}
+pub async fn open(caller: Anybody) {
+    act()
+}
+pub async fn open_and_asks(caller: Anybody) {
+    repo_access::check_write_for()
+}
+pub async fn asks() {
+    repo_access::check_write_for()
+}
 "####;
     let gated = |name: &str| ungated(SAMPLE, name, &["check_write_for"]).is_none();
     assert!(gated("gated"));

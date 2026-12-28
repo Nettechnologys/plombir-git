@@ -12,6 +12,10 @@
 //!
 //! How long the last two wait is for the request to say: [`IdleLimits`].
 //!
+//! A request may be answered before its body is read: it is too large, there is no
+//! room for it, or nobody may send it. What the client has still under way is then
+//! thrown away for a while before the socket is closed: [`Lingering`].
+//!
 //! None of them bounds a request as a whole. The last two are started over by
 //! every byte that moves, and none runs while the server itself is what the
 //! client waits for, so a clone over a slow link, a long `pack-objects` and a
@@ -21,7 +25,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -77,6 +81,13 @@ impl IdleLimits {
     }
 }
 
+/// How long a client that was answered early may go on sending, altogether and
+/// without a byte arriving, and how much. The last is past the largest body that is
+/// taken into memory; an upload of gigabytes is not received to be thrown away.
+const LINGERS: Duration = Duration::from_secs(30);
+const LINGERS_IN_SILENCE: Duration = Duration::from_secs(5);
+const LINGERS_FOR_BYTES: usize = 64 * 1024 * 1024;
+
 /// Serve `app` on `listener` until `shutdown` fires, then give the requests
 /// under way `grace` to finish.
 ///
@@ -119,15 +130,19 @@ pub(crate) async fn serve(
             accepted = accept(&listener) => accepted,
         };
         let idle_secs = Arc::new(AtomicU64::new(idle.other));
+        let unread = Arc::new(AtomicBool::new(false));
         let connection = Connection {
             socket,
             patience: Patience::new(idle_secs.clone()),
+            unread: unread.clone(),
+            lingering: None,
             _place: place,
         };
         let app = Watched {
             app: app.clone(),
             idle,
             idle_secs,
+            unread,
         };
         let (tls, shutdown) = (tls.clone(), shutdown.clone());
         let open = open.clone();
@@ -230,6 +245,8 @@ struct Watched {
     /// The limit of the request the connection is at, which its [`Patience`]s
     /// go by. HTTP/1 answers one before it starts on the next.
     idle_secs: Arc<AtomicU64>,
+    /// Whether some of the body of that request has not been read.
+    unread: Arc<AtomicBool>,
 }
 
 /// Answer the requests of one connection until it closes, is upgraded, or
@@ -250,9 +267,12 @@ async fn serve_connection<S>(
             let idle_secs = &watched.idle_secs;
             idle_secs.store(watched.idle.of(request.uri().path()), Ordering::Relaxed);
             let request = request.map(|body| {
+                let unread = watched.unread.clone();
+                unread.store(!http_body::Body::is_end_stream(&body), Ordering::Relaxed);
                 Body::new(IdleBody {
                     body,
                     patience: Patience::new(idle_secs.clone()),
+                    unread,
                 })
             });
             watched.app.clone().oneshot(request)
@@ -333,6 +353,8 @@ impl Patience {
 struct IdleBody<B> {
     body: B,
     patience: Patience,
+    /// Cleared once all of it has been read, for the [`Connection`] to know.
+    unread: Arc<AtomicBool>,
 }
 
 impl<B> http_body::Body for IdleBody<B>
@@ -349,6 +371,9 @@ where
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
         let this = &mut *self;
         let frame = Pin::new(&mut this.body).poll_frame(cx);
+        if matches!(frame, Poll::Ready(None)) || this.body.is_end_stream() {
+            this.unread.store(false, Ordering::Relaxed);
+        }
         match this.patience.wait_for(frame, cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(frame)) => Poll::Ready(frame.map(|frame| frame.map_err(Into::into))),
@@ -371,7 +396,58 @@ where
 struct Connection<S> {
     socket: S,
     patience: Patience,
+    /// Whether the last request was answered with some of its body not read.
+    unread: Arc<AtomicBool>,
+    lingering: Option<Lingering>,
     _place: OwnedSemaphorePermit,
+}
+
+/// The end of a connection whose client may still be sending.
+///
+/// A socket that is closed with something in it that nobody read tells the other
+/// side to drop everything, the answer it has not got to included. A client that
+/// writes its whole request first then sees a broken connection, and never the `413`
+/// or the `Retry-After` that was the reason. So the server says that it has finished,
+/// and receives what comes without keeping any of it, until the client closes its side
+/// or has had long enough.
+struct Lingering {
+    until: Instant,
+    /// Ends [`LINGERS_IN_SILENCE`] after the last byte, and not past `until`.
+    silence: Pin<Box<Sleep>>,
+    /// How much more is received.
+    bytes: usize,
+}
+
+impl Lingering {
+    fn begin() -> Self {
+        Self {
+            until: Instant::now() + LINGERS,
+            silence: Box::pin(tokio::time::sleep(LINGERS_IN_SILENCE)),
+            bytes: LINGERS_FOR_BYTES,
+        }
+    }
+
+    /// Receive from `socket` until there is no reason to go on.
+    fn poll<S: AsyncRead + Unpin>(&mut self, socket: &mut S, cx: &mut Context<'_>) -> Poll<()> {
+        let mut thrown_away = [std::mem::MaybeUninit::uninit(); 16 * 1024];
+        loop {
+            let mut part = ReadBuf::uninit(&mut thrown_away);
+            match Pin::new(&mut *socket).poll_read(cx, &mut part) {
+                Poll::Pending => return self.silence.as_mut().poll(cx),
+                Poll::Ready(Err(_gone)) => return Poll::Ready(()),
+                Poll::Ready(Ok(())) => {
+                    let received = part.filled().len();
+                    let now = Instant::now();
+                    self.bytes = self.bytes.saturating_sub(received);
+                    if received == 0 || self.bytes == 0 || now >= self.until {
+                        return Poll::Ready(());
+                    }
+                    let silent_until = self.until.min(now + LINGERS_IN_SILENCE);
+                    self.silence.as_mut().reset(silent_until);
+                }
+            }
+        }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Connection<S> {
@@ -384,7 +460,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Connection<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Connection<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Connection<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -418,7 +494,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Connection<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.socket).poll_shutdown(cx)
+        let this = &mut *self;
+        if this.lingering.is_none() {
+            std::task::ready!(Pin::new(&mut this.socket).poll_shutdown(cx))?;
+            if !this.unread.load(Ordering::Relaxed) {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        let lingering = this.lingering.get_or_insert_with(Lingering::begin);
+        lingering.poll(&mut this.socket, cx).map(Ok)
     }
 }
 
@@ -442,7 +526,114 @@ mod tests {
                 parts,
             )),
             patience: patience(),
+            unread: Arc::default(),
         }
+    }
+
+    fn connection<S>(socket: S, places: &Arc<Semaphore>, unread: bool) -> Connection<S> {
+        Connection {
+            socket,
+            patience: patience(),
+            unread: Arc::new(AtomicBool::new(unread)),
+            lingering: None,
+            _place: places.clone().try_acquire_owned().unwrap(),
+        }
+    }
+
+    /// The end of the answer is told at once, and what still arrives is received
+    /// for a bounded time.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_is_still_sending_is_heard_out_within_bounds() {
+        let places = Arc::new(Semaphore::new(8));
+        let close = |unread| {
+            let (server, client) = tokio::io::duplex(1024);
+            let mut server = connection(server, &places, unread);
+            let began = Instant::now();
+            let closed = tokio::spawn(async move {
+                server.shutdown().await.unwrap();
+                began.elapsed()
+            });
+            (client, closed)
+        };
+
+        let (_client, closed) = close(false);
+        assert_eq!(closed.await.unwrap(), Duration::ZERO, "all of it was read");
+
+        // It sends more than there is room for on the way, and then looks.
+        let (mut client, closed) = close(true);
+        client.write_all(&[0; 100_000]).await.unwrap();
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        drop(client);
+        assert_eq!(closed.await.unwrap(), Duration::ZERO, "the client is done");
+
+        let (_client, closed) = close(true);
+        assert_eq!(closed.await.unwrap().as_secs(), 5, "it keeps still");
+
+        let (mut client, closed) = close(true);
+        let sends = tokio::spawn(async move {
+            while client.write_all(&[0]).await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+        });
+        assert_eq!(closed.await.unwrap().as_secs(), 30, "a byte now and then");
+        sends.await.unwrap();
+
+        let (mut client, closed) = close(true);
+        let mut sent = 0;
+        while client.write_all(&[0; 1024]).await.is_ok() {
+            sent += 1024;
+        }
+        assert_eq!(closed.await.unwrap(), Duration::ZERO, "as fast as it can");
+        assert!((LINGERS_FOR_BYTES..LINGERS_FOR_BYTES + 4096).contains(&sent));
+    }
+
+    /// A client that looks for the answer once it has sent everything, as Python's
+    /// does, and `reqwest` when it is not scheduled in between.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_that_sends_everything_first_hears_why_it_was_refused() {
+        const SENT: usize = 20 * 1024 * 1024;
+        let refused = || async { (axum::http::StatusCode::PAYLOAD_TOO_LARGE, "too large") };
+        let app = Router::new()
+            .route(
+                "/read",
+                axum::routing::post(|body: Bytes| async move { body.len().to_string() }),
+            )
+            .fallback(refused);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = HttpConnectionLimits {
+            max_connections: 0,
+            header_timeout_secs: 5,
+            idle_timeout_secs: 5,
+        };
+        let (_stop, stopped) = watch::channel(false);
+        let served = serve(listener, None, app, limits, 600, stopped, Duration::ZERO);
+        tokio::spawn(served);
+
+        let sent = |path: &'static str, length: usize, close: &'static str| async move {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n{close}\r\n"
+            );
+            client.write_all(head.as_bytes()).await.unwrap();
+            let body = vec![0; 64 * 1024];
+            for _ in 0..length / body.len() {
+                client.write_all(&body).await.expect("the server went away");
+            }
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).await.expect("an answer");
+            String::from_utf8(answer).unwrap()
+        };
+        for close in ["", "Connection: close\r\n"] {
+            let answer = sent("/", SENT, close).await;
+            assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+            assert!(answer.ends_with("too large"), "{answer}");
+        }
+        let began = Instant::now();
+        let answer = sent("/read", 64 * 1024, "Connection: close\r\n").await;
+        assert!(answer.ends_with("65536"), "{answer}");
+        assert!(began.elapsed() < LINGERS_IN_SILENCE, "all of it was read");
     }
 
     #[tokio::test(start_paused = true)]
@@ -473,11 +664,7 @@ mod tests {
     async fn a_write_fails_only_after_the_client_took_nothing_for_the_limit() {
         let (server, mut client) = tokio::io::duplex(4);
         let places = Arc::new(Semaphore::new(1));
-        let mut connection = Connection {
-            socket: server,
-            patience: patience(),
-            _place: places.clone().acquire_owned().await.unwrap(),
-        };
+        let mut connection = connection(server, &places, false);
         let slow = tokio::spawn(async move {
             let mut part = [0; 4];
             for _ in 0..5 {
