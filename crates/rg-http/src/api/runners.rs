@@ -1354,14 +1354,15 @@ async fn decide_ready_conditions(state: &AppState, repo_id: i64, round: &mut Set
         let job = held.clone();
         let polled = state.clone();
         let decided = state.tracked_ref_operation(async move {
-            let settled = polled
+            let ended = polled
                 .ci_engine
                 .decide_deferred_condition(&polled.db, &held)
                 .await?;
-            match settled {
-                Some(pipeline) => pipeline_finished(&polled, &pipeline, true).await,
-                None => pipeline_may_wait(&polled, held.stage_id).await,
+            for ended in &ended {
+                pipeline_finished(&polled, &ended.pipeline, ended.by_its_last_job).await;
             }
+            // Of its own pipeline, unless that is among them.
+            pipeline_may_wait(&polled, held.stage_id).await;
             Ok(())
         });
         if let Err(error) = decided.await {

@@ -1095,6 +1095,8 @@
                         {/if}
                         {#if gate && !gate.ready}
                           <span class="job-waits">{waitText(gate)}</span>
+                        {:else if job.waits_for && job.status === 'pending'}
+                          <span class="job-waits">{t('pipeline.waits_for', { id: String(job.waits_for) })}</span>
                         {/if}
                       </div>
                     {/each}

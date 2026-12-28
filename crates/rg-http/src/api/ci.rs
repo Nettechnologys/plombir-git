@@ -86,6 +86,10 @@ struct JobSummaryResponse {
     /// The person the job waits for, and whether the caller is one. Absent for
     /// a job that waits for nobody.
     gate: Option<JobGateResponse>,
+    /// The pipeline whose turn it is in the `concurrency` group of this job, which
+    /// runs one at a time. Absent when the job waits for none; what its whole
+    /// pipeline waits for is said there.
+    waits_for: Option<i64>,
 }
 
 /// One step of a job, as the job page lists it.
@@ -217,6 +221,7 @@ impl From<rg_db::ops::pipeline_ops::PipelineJobSummary> for JobSummaryResponse {
             finished_at: job.finished_at.map(|t| t.to_string()),
             steps: Vec::new(),
             gate: None,
+            waits_for: None,
         }
     }
 }
@@ -622,6 +627,16 @@ pub async fn get_pipeline(
         .collect::<Vec<_>>();
     if let Err(error) = attach_steps(&state.db, &mut jobs).await {
         return error.into_response();
+    }
+    let pending = jobs.iter().filter(|job| job.status == "pending");
+    let pending: Vec<i64> = pending.map(|job| job.id).collect();
+    match rg_db::ops::pipeline_concurrency_ops::jobs_wait_for(&state.db, pending).await {
+        Ok(waits_for) => {
+            for job in &mut jobs {
+                job.waits_for = waits_for.get(&job.id).copied();
+            }
+        }
+        Err(error) => return AppError::from(error).into_response(),
     }
     let grant = grant.as_ref().map(|Extension(grant)| grant);
     if let Err(error) = attach_gates(&state, &repo, &pipeline, &headers, grant, &mut jobs).await {
@@ -1860,6 +1875,7 @@ mod tests {
             finished_at: Some(text()),
             steps: vec![step],
             gate: None,
+            waits_for: Some(2),
         };
         let mut stage = StageResponse {
             id: 2,
