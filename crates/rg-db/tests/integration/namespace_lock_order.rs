@@ -9,17 +9,18 @@
 use std::time::Duration;
 
 use rg_db::entities::{
-    ci_environment, deploy_key, notification_delivery, organization, protected_branch,
-    protected_tag, repo_collaborator, repository, user,
+    ci_environment, deploy_key, notification, notification_delivery, organization,
+    protected_branch, protected_tag, repo_collaborator, repository, user,
 };
 use rg_db::ops::administration_ops::Asker;
+use rg_db::ops::notification_ops;
 use rg_db::ops::org_ops::{self, RemoveOrgMemberOutcome};
 use rg_db::ops::repo_ops::{self, MovedKeyPrefix, TransferLeaseBid, TransferOwnerOutcome};
 use rg_db::ops::user_ops;
 use rg_db::sea_orm::sea_query::Expr;
 use rg_db::sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, NotSet, PaginatorTrait, QueryFilter, QuerySelect,
-    Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, NotSet, PaginatorTrait,
+    QueryFilter, QuerySelect, Set, TransactionTrait,
 };
 
 /// Long enough for a statement that is not waiting to have finished.
@@ -945,4 +946,63 @@ async fn a_promotion_takes_the_administrators_before_the_account_on_a_server() {
         set_right(id, false).await.unwrap();
     }
     assert!(free, "the promotion holds the account while it waits");
+}
+
+/// Whoever deletes an issue removes the notifications about it, and holds no
+/// others while it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn forgetting_one_subject_leaves_other_notifications_alone_on_a_server() {
+    let (db, _temp, suffix) = setup().await;
+    let reader = account(&db, &format!("nlt{suffix}")).await;
+    let mut notes = Vec::new();
+    // Subjects of no issue there is, so that no other test asks for them.
+    for subject in [-reader, -reader - 1_000_000_000] {
+        let note = notification::ActiveModel {
+            user_id: Set(reader),
+            event_type: Set("issue".to_string()),
+            title: Set("Something happened".to_string()),
+            is_read: Set(false),
+            email_pending: Set(false),
+            subject_type: Set(Some("issue".to_string())),
+            subject_id: Set(Some(subject)),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("notify");
+        notes.push((note.id, subject));
+    }
+    let [(other, _), (note, subject)] = notes[..] else {
+        unreachable!("two were written");
+    };
+    let holder = db.begin().await.unwrap();
+    notification::Entity::find_by_id(note)
+        .lock_exclusive()
+        .one(&holder)
+        .await
+        .unwrap();
+    let forgetting_db = db.clone();
+    let forgetting = tokio::spawn(async move {
+        notification_ops::delete_for_subject(&forgetting_db, "issue", subject).await
+    });
+    tokio::time::sleep(SETTLED).await;
+    assert!(!forgetting.is_finished(), "baseline: the deletion is held");
+    let read = tokio::time::timeout(
+        PROMPT,
+        notification::Entity::update_many()
+            .col_expr(notification::Column::IsRead, Expr::value(true))
+            .filter(notification::Column::Id.eq(other))
+            .exec(&db),
+    )
+    .await;
+    holder.rollback().await.unwrap();
+    assert_eq!(forgetting.await.unwrap().expect("forget the subject"), 1);
+    assert_eq!(
+        read.expect("a notification about something else was held")
+            .expect("mark it read")
+            .rows_affected,
+        1
+    );
 }
