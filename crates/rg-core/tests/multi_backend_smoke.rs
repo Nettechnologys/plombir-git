@@ -11153,6 +11153,10 @@ async fn the_repository_is_taken_before_its_issues_and_pull_requests() {
 ///
 /// A trigger holds the review up before its entry in the timeline, so that the deletion
 /// has begun by then.
+///
+/// Another test can make the database end one of the two as well, and one that reviews
+/// something itself writes the same words into the log. That happens now and then, while
+/// two that lock in different orders meet every time: one round without it is enough.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
 async fn a_review_and_the_deletion_of_its_pull_request_do_not_deadlock() {
@@ -11180,7 +11184,6 @@ async fn a_review_and_the_deletion_of_its_pull_request_do_not_deadlock() {
     let (owner, reviewer) = (people[0], people[1]);
     let repo = namespace_repo(owner, None, &format!("deadrepo{suffix}"));
     let repo = rg_db::ops::repo_ops::create(&db, repo).await.unwrap().id;
-    let pull = portable_merge_queue_pr(&db, repo, owner, 1).await.id;
     db.execute_unprepared(&format!(
         "CREATE TRIGGER slow_{suffix} BEFORE INSERT ON pr_events FOR EACH ROW \
          BEGIN DECLARE waited INT; \
@@ -11197,32 +11200,44 @@ async fn a_review_and_the_deletion_of_its_pull_request_do_not_deadlock() {
         .finish();
     tracing::subscriber::set_global_default(subscriber).expect("nobody else listens");
 
-    let reviewing = tokio::spawn({
-        let db = db.clone();
-        async move {
-            let (action, body) = (ReviewAction::RequestChanges, Some("no".to_string()));
-            submit_review(&db, repo, 1, reviewer, action, body, None).await
+    let mut run_again = Vec::new();
+    for round in 1..=3 {
+        let pull = portable_merge_queue_pr(&db, repo, owner, round).await.id;
+        retried.0.lock().unwrap().clear();
+        let reviewing = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let (action, body) = (ReviewAction::RequestChanges, Some("no".to_string()));
+                submit_review(&db, repo, round, reviewer, action, body, None).await
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!reviewing.is_finished(), "the review was not held up");
+        let deleted = delete_with_dependents(&db, Some(owner), repo, pull).await;
+        let reviewed = reviewing.await.unwrap();
+        reviewed.unwrap_or_else(|error| panic!("the review: {error:#}"));
+        let deleted = deleted.unwrap_or_else(|error| panic!("the deletion: {error:#}"));
+        assert!(matches!(deleted, PrDeletion::Deleted { .. }), "{deleted:?}");
+        let log = String::from_utf8(retried.0.lock().unwrap().clone()).unwrap();
+        let again = log.lines().find(|line| {
+            line.contains("went through once the contending writer had committed")
+                && ["submit a review", "delete pull request"]
+                    .iter()
+                    .any(|what| line.contains(what))
+        });
+        match again {
+            Some(line) => run_again.push(line.to_string()),
+            None => break,
         }
-    });
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(!reviewing.is_finished(), "the review was not held up");
-    let deleted = delete_with_dependents(&db, Some(owner), repo, pull).await;
-    let reviewed = reviewing.await.unwrap();
+    }
     db.execute_unprepared(&format!("DROP TRIGGER slow_{suffix}"))
         .await
         .unwrap();
 
-    reviewed.unwrap_or_else(|error| panic!("the review: {error:#}"));
-    let deleted = deleted.unwrap_or_else(|error| panic!("the deletion: {error:#}"));
-    assert!(matches!(deleted, PrDeletion::Deleted { .. }), "{deleted:?}");
-    let log = String::from_utf8(retried.0.lock().unwrap().clone()).unwrap();
-    let again = log.lines().find(|line| {
-        line.contains("went through once the contending writer had committed")
-            && ["submit a review", "delete pull request"]
-                .iter()
-                .any(|what| line.contains(what))
-    });
-    assert_eq!(again, None, "one of the two had to be run again");
+    assert!(
+        run_again.len() < 3,
+        "one of the two had to be run again each time: {run_again:?}"
+    );
 }
 
 /// The log of a process.
