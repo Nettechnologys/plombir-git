@@ -822,7 +822,10 @@ async fn resume_pipeline_with_engine(
 ) -> Result<()> {
     let mut work = RunnerWork::Everything;
     if params.external_runners {
-        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(params.db, params.pipeline_id);
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline_without_logs(
+            params.db,
+            params.pipeline_id,
+        );
         // Whoever released the pipeline has done so, and an error here undoes
         // nothing of it. The runner reads the jobs again.
         let interrupted = jobs.await.map_or(true, |jobs| {

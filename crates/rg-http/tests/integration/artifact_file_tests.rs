@@ -208,6 +208,7 @@ async fn artifact_metadata_upload_crosses_two_mib_and_download_respects_repo_rea
         (chrono::Utc::now() - chrono::Duration::minutes(1)).into(),
     ));
     expired.update(&db).await.unwrap();
+    crate::common::make_job_logs_unreadable(&db).await;
     let cleanup = client
         .delete(format!("{policy_url}/expired"))
         .bearer_auth(&owner_token)
@@ -691,19 +692,13 @@ async fn artifacts_of_one_name_do_not_replace_each_other() {
 /// shows whether it was read.
 #[tokio::test]
 async fn the_artifacts_of_a_pipeline_are_listed_without_reading_its_logs() {
-    use sea_orm::ConnectionTrait as _;
-
     let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
     let client = reqwest::Client::new();
     let (token, _) = register_full(&base, "lister", "lister@example.com").await;
     let repo = create_private_repo(&base, &token, "logs").await;
     let artifact =
         crate::common::seed_artifact(&base, &client, &db, &repo_root, repo, "lister-runner").await;
-    let spoiled = db
-        .execute_unprepared("UPDATE pipeline_jobs SET log = X'FF'")
-        .await
-        .unwrap();
-    assert_eq!(spoiled.rows_affected(), 1);
+    crate::common::make_job_logs_unreadable(&db).await;
 
     let (pipelines, _) =
         rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo, 0, 1)
@@ -716,4 +711,10 @@ async fn the_artifacts_of_a_pipeline_are_listed_without_reading_its_logs() {
     let (status, body) = get_answer(&client, &url, Some(&token)).await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains(&format!("\"id\":{artifact}")), "{body}");
+
+    let one = format!("{base}/api/v1/artifacts/{artifact}");
+    for url in [one.clone(), format!("{one}/download")] {
+        let (status, body) = get_answer(&client, &url, Some(&token)).await;
+        assert_eq!(status, 200, "{url}: {body}");
+    }
 }

@@ -54,7 +54,7 @@ impl RepoAnchor for Artifact {
             .await
             .map_err(AppError::from)?
             .ok_or_else(Self::masked)?;
-        let job = rg_db::ops::pipeline_ops::get_job(&state.db, artifact.job_id)
+        let job = rg_db::ops::pipeline_ops::get_job_without_log(&state.db, artifact.job_id)
             .await
             .map_err(AppError::from)?
             .ok_or_else(|| broken_chain(artifact_id, "job", artifact.job_id))?;

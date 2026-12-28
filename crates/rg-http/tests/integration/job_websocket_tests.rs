@@ -429,3 +429,18 @@ async fn job_websocket_rejects_invalid_token_before_upgrade() {
         other => panic!("expected unauthorized WebSocket handshake, got {other:?}"),
     }
 }
+
+/// The log itself goes out in pieces, each asked for by its place.
+#[tokio::test]
+async fn a_socket_opens_without_the_whole_log_being_read() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let (token, owner_id) = register_full(&base, "ws_log", "ws_log@example.com").await;
+    let job_id = create_private_job(&base, &db, &token, owner_id).await;
+    crate::common::make_job_logs_unreadable(&db).await;
+
+    let request = websocket_request(&base, job_id, Some(&token));
+    let (_socket, response) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("the owner may follow the job");
+    assert_eq!(response.status(), 101);
+}
