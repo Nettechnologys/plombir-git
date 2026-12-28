@@ -1216,28 +1216,35 @@ impl GiteaRunsOn {
                     ));
                 }
                 match labels {
-                    Some(labels) if !labels.is_object() => Self::from_yaml(labels),
-                    _ => {
-                        Err("runs-on.labels must be a string or a non-empty list of strings".into())
-                    }
+                    Some(labels) => Self::from_labels(labels, "runs-on.labels"),
+                    None => Err(Self::no_labels("runs-on.labels")),
                 }
             }
+            labels => Self::from_labels(labels, "runs-on"),
+        }
+    }
+
+    fn no_labels(field: &str) -> String {
+        format!("{field} must be a string or a non-empty list of strings")
+    }
+
+    /// `field` is where the labels stand in the file, for a message.
+    fn from_labels(labels: serde_json::Value, field: &str) -> std::result::Result<Self, String> {
+        match labels {
             serde_json::Value::String(label) => Ok(Self::Label(label)),
-            serde_json::Value::Array(labels) if labels.is_empty() => {
-                Err("runs-on must be a string or a non-empty list of strings".into())
-            }
+            serde_json::Value::Array(labels) if labels.is_empty() => Err(Self::no_labels(field)),
             serde_json::Value::Array(labels) => {
                 let labels = labels
                     .into_iter()
                     .enumerate()
                     .map(|(index, label)| match label {
                         serde_json::Value::String(label) => Ok(label),
-                        _ => Err(format!("runs-on[{index}] must be a string")),
+                        _ => Err(format!("{field}[{index}] must be a string")),
                     })
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 Ok(Self::Labels(labels))
             }
-            _ => Err("runs-on must be a string or a non-empty list of strings".into()),
+            _ => Err(Self::no_labels(field)),
         }
     }
 

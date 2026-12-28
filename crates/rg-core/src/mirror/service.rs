@@ -224,9 +224,8 @@ pub async fn create_mirror(
     // error, because telling a client to fix a request that was never the
     // problem is exactly the misattribution this costs.
     match rg_db::ops::mirror_ops::create(db, model).await {
-        Ok(mirror) => Ok(mirror),
         Err(error) if rg_db::is_unique_violation_anyhow(&error) => Err(mirror_already_exists()),
-        Err(error) => Err(error),
+        created => created,
     }
 }
 

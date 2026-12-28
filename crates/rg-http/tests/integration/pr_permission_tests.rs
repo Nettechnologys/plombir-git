@@ -1218,7 +1218,7 @@ async fn creating_pr_requests_matching_codeowner_user() {
     rg_db::ops::org_ops::add_org_member(&db, org.id, reviewer_id, "member")
         .await
         .unwrap();
-    rg_db::ops::org_ops::add_team_member(&db, team.id, reviewer_id, "member")
+    rg_db::ops::org_ops::add_team_member(&db, team.id, reviewer_id, "member", None)
         .await
         .unwrap();
     git.run(&["fetch", "origin", "main"], Some(worktree_path))

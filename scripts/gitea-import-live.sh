@@ -58,6 +58,7 @@ case "${2:-gitea}" in
 esac
 IMAGE="${GITEA_LIVE_IMAGE:-${PINNED}}"
 
+"$(dirname "$0")/docker-pull.sh" "$IMAGE"
 down
 docker run -d --rm --name "$NAME" -p "127.0.0.1:${PORT}:3000" \
   -e GITEA__security__INSTALL_LOCK=true \
@@ -70,7 +71,11 @@ for _ in $(seq 1 60); do
   curl -fsS "${BASE}/api/v1/version" >/dev/null 2>&1 && break
   sleep 2
 done
-curl -fsS "${BASE}/api/v1/version" >/dev/null
+if ! curl -fsS "${BASE}/api/v1/version" >/dev/null; then
+  echo "❌ ${IMAGE} was started and does not answer on ${BASE}. Its log:" >&2
+  docker logs --tail 40 "$NAME" >&2 || true
+  exit 1
+fi
 
 user() { # name password -> token
   docker exec -u git "$NAME" gitea admin user create --username "$1" --password "$2" \

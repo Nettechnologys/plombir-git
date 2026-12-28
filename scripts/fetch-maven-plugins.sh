@@ -65,5 +65,6 @@ if [ -z "${fetched}" ]; then
   echo "Maven Central did not give all of the plugins" >&2
   exit 1
 fi
-# The project itself is no plugin.
+# The project itself is no plugin, and what an attempt could not fetch is not worth keeping.
 rm -rf "${repository}/plombir"
+find "${repository}" -name '*.lastUpdated' -delete

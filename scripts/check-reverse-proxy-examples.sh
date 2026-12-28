@@ -60,6 +60,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=git.example.com" \
   -keyout "${scratch}/live/privkey.pem" -out "${scratch}/live/fullchain.pem" 2>/dev/null
 chmod 0644 "${scratch}/live/privkey.pem"
 
+bash scripts/docker-pull.sh "${NGINX_IMAGE}" "${CADDY_IMAGE}"
+
 echo "Validating deploy/nginx.conf.example with ${NGINX_IMAGE}"
 docker run --rm \
   -v "${PWD}/deploy/nginx.conf.example:/etc/nginx/conf.d/plombir-git.conf:ro" \

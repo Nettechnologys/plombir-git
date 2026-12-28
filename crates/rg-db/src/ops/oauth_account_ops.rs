@@ -237,10 +237,13 @@ async fn link_with_new_user_once(
             Ok(rows)
         }
         Err(error) => {
+            // Whoever calls tells by the error whether to come back: a connection
+            // that is lost fails both.
             if let Err(rollback_error) = transaction.rollback().await {
-                return Err(DbErr::Custom(format!(
-                    "{error}; rolling back the first SSO login also failed: {rollback_error}"
-                )));
+                tracing::error!(
+                    error = %rollback_error,
+                    "could not roll back the account of a first sign-in that was not written"
+                );
             }
             Err(error)
         }

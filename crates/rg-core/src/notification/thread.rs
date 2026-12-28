@@ -1230,6 +1230,7 @@ mod write_pool_tests {
             &pools,
             repo.id,
             "push",
+            None,
             &serde_json::json!({"ref":"refs/heads/main"}),
             &tracker,
         )

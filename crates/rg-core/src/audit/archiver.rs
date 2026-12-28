@@ -31,6 +31,9 @@ pub const DEFAULT_BATCH_SIZE: u64 = 1_000;
 /// the ceiling is the same one.
 pub const MAX_BATCH_SIZE: u64 = crate::retention::MAX_BATCH_SIZE;
 
+/// The longest a row may stay in the database, as for the retention sweep.
+pub const MAX_DAYS: i64 = crate::retention::MAX_DAYS;
+
 #[derive(Clone, Debug)]
 pub struct AuditArchiveConfig {
     pub archive_dir: PathBuf,
@@ -51,12 +54,14 @@ impl AuditArchiveConfig {
 
     fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.archive_after_days > 0,
-            "archive_after_days must be positive"
+            (1..=MAX_DAYS).contains(&self.archive_after_days),
+            "[audit].archive_after_days must be between 1 and {MAX_DAYS} (got {}); set \
+             `[audit].enabled = false` to keep every row in the database instead",
+            self.archive_after_days
         );
         anyhow::ensure!(
             self.interval_minutes > 0,
-            "interval_minutes must be positive"
+            "[audit].interval_minutes must be positive"
         );
         // A batch that cannot be deleted stays in the database after its file is
         // written, and every later pass would write it to one more file.
@@ -302,7 +307,7 @@ async fn write_archive_atomically(
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_archive_dir, run_archive_once, AuditArchiveConfig};
+    use super::{ensure_archive_dir, run_archive_once, AuditArchiveConfig, MAX_DAYS};
     use chrono::{Duration, Utc};
     use sea_orm::{ConnectionTrait, NotSet, Set, TransactionTrait};
     use std::io::Cursor;
@@ -459,6 +464,22 @@ mod tests {
         }
         assert!(!archive_dir.exists(), "a refused start left a directory");
         with_batch(10_000).validate().unwrap();
+    }
+
+    #[test]
+    fn a_window_that_goes_back_too_far_is_refused_by_its_name() {
+        let with = |archive_after_days| {
+            AuditArchiveConfig {
+                archive_after_days,
+                ..AuditArchiveConfig::with_archive_dir("unused".into())
+            }
+            .validate()
+        };
+        with(MAX_DAYS).unwrap();
+        for days in [0, MAX_DAYS + 1, i64::MAX] {
+            let refusal = with(days).expect_err("out of range").to_string();
+            assert!(refusal.contains("[audit].archive_after_days "), "{refusal}");
+        }
     }
 
     /// The archive directory can lose write access while the server is up (a

@@ -4290,6 +4290,17 @@
     },
     {
       "method": "GET",
+      "url": "/api/v1/orgs/{name}/membership/left-access",
+      "access": "User",
+      "handler": "api::orgs::own_leftovers",
+      "testedIn": [
+        "rust",
+        "web"
+      ],
+      "reachedFromUi": true
+    },
+    {
+      "method": "GET",
       "url": "/api/v1/orgs/{name}/teams",
       "access": "OrgRead",
       "handler": "api::orgs::list_org_teams",
@@ -4341,6 +4352,20 @@
     },
     {
       "method": "GET",
+      "url": "/api/v1/orgs/{name}/teams/{team_id}/left-access",
+      "access": "OrgAdmin",
+      "handler": "api::orgs::team_leftovers",
+      "testedIn": [
+        "web",
+        "browser"
+      ],
+      "reachedFromUi": true,
+      "browserScenarios": [
+        "organization-admin"
+      ]
+    },
+    {
+      "method": "GET",
       "url": "/api/v1/orgs/{name}/teams/{team_id}/members",
       "access": "OrgRead",
       "handler": "api::orgs::list_team_members",
@@ -4372,6 +4397,21 @@
       "handler": "api::orgs::remove_team_member",
       "testedIn": [
         "rust",
+        "web",
+        "smoke",
+        "browser"
+      ],
+      "reachedFromUi": true,
+      "browserScenarios": [
+        "organization-admin"
+      ]
+    },
+    {
+      "method": "GET",
+      "url": "/api/v1/orgs/{name}/teams/{team_id}/members/{user_id}/left-access",
+      "access": "OrgAdmin",
+      "handler": "api::orgs::team_member_leftovers",
+      "testedIn": [
         "web",
         "browser"
       ],
@@ -22843,7 +22883,7 @@
         {
           "tag": "form",
           "label": "i18n:settings.collaborators.user_identifier",
-          "line": 244,
+          "line": 271,
           "via": null,
           "href": null,
           "handler": "handleAdd",
@@ -22891,7 +22931,7 @@
         {
           "tag": "select",
           "label": "",
-          "line": 258,
+          "line": 285,
           "via": null,
           "href": null,
           "handler": null,
@@ -22901,7 +22941,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.collaborators.adding",
-          "line": 265,
+          "line": 292,
           "via": null,
           "href": null,
           "handler": null,
@@ -22911,7 +22951,7 @@
         {
           "tag": "select",
           "label": "",
-          "line": 304,
+          "line": 331,
           "via": null,
           "href": null,
           "handler": "(event) => (picked[collaborator.id] = event.currentTarget.value)",
@@ -22921,11 +22961,38 @@
         {
           "tag": "button",
           "label": "i18n:common.save",
-          "line": 316,
+          "line": 343,
           "via": null,
           "href": null,
           "handler": "() => savePermission(collaborator)",
           "calls": [
+            {
+              "symbol": "collaborators.leftAccess",
+              "method": "GET",
+              "url": "/api/v1/repos/{owner}/{repo}/collaborators/{id}/left-access",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/collaborators/{id}/left-access",
+              "access": "RepoAdmin",
+              "handler": "api::collaborators::collaborator_leftovers",
+              "matched": true,
+              "testedIn": [
+                "web"
+              ]
+            },
+            {
+              "symbol": "collaborators.updatePermissionWithLeftAccess",
+              "method": "PATCH",
+              "url": "/api/v1/repos/{owner}/{repo}/collaborators/{id}?revoke_left_access=true",
+              "opaque": false,
+              "routeUrl": "/api/v1/repos/{owner}/{name}/collaborators/{id}",
+              "access": "RepoAdmin",
+              "handler": "api::collaborators::update_permission",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
             {
               "symbol": "collaborators.updatePermission",
               "method": "PATCH",
@@ -22964,7 +23031,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 324,
+          "line": 351,
           "via": null,
           "href": null,
           "handler": "() => removeCollaborator(collaborator)",
@@ -30496,7 +30563,7 @@
         {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 666,
+          "line": 712,
           "via": null,
           "href": null,
           "handler": "startEditingOrganization",
@@ -30506,7 +30573,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 670,
+          "line": 716,
           "via": null,
           "href": null,
           "handler": "deleteOrganization",
@@ -30536,7 +30603,7 @@
         {
           "tag": "a",
           "label": "i18n:settings.webhooks.title",
-          "line": 674,
+          "line": 720,
           "via": null,
           "href": "`/orgs/${pathSegment(org.name)}/hooks`",
           "handler": null,
@@ -30546,7 +30613,7 @@
         {
           "tag": "a",
           "label": "i18n:settings.ci_variables.title",
-          "line": 675,
+          "line": 721,
           "via": null,
           "href": "`/orgs/${pathSegment(org.name)}/variables`",
           "handler": null,
@@ -30556,7 +30623,7 @@
         {
           "tag": "form",
           "label": "editingOrg = false} disabled= >",
-          "line": 681,
+          "line": 727,
           "via": null,
           "href": null,
           "handler": "saveOrganization",
@@ -30586,7 +30653,7 @@
         {
           "tag": "select",
           "label": "i18n:orgs.visibility_public",
-          "line": 690,
+          "line": 736,
           "via": null,
           "href": null,
           "handler": null,
@@ -30596,7 +30663,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 697,
+          "line": 743,
           "via": null,
           "href": null,
           "handler": null,
@@ -30606,7 +30673,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 702,
+          "line": 748,
           "via": null,
           "href": null,
           "handler": null,
@@ -30616,7 +30683,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 715,
+          "line": 761,
           "via": null,
           "href": null,
           "handler": null,
@@ -30626,7 +30693,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 718,
+          "line": 764,
           "via": null,
           "href": null,
           "handler": "() => editingOrg = false",
@@ -30636,7 +30703,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 744,
+          "line": 790,
           "via": null,
           "href": null,
           "handler": null,
@@ -30646,7 +30713,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 747,
+          "line": 793,
           "via": null,
           "href": null,
           "handler": "createOrgRepo",
@@ -30686,7 +30753,7 @@
         {
           "tag": "a",
           "label": "i18n:orgs.create_repo_advanced",
-          "line": 760,
+          "line": 806,
           "via": null,
           "href": "`/dashboard?owner=${encodeURIComponent(org.name)}`",
           "handler": null,
@@ -30696,7 +30763,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 768,
+          "line": 814,
           "via": null,
           "href": "`/${org.name}/${repo.name}`",
           "handler": null,
@@ -30706,7 +30773,7 @@
         {
           "tag": "form",
           "label": "i18n:orgs.new_team",
-          "line": 784,
+          "line": 830,
           "via": null,
           "href": null,
           "handler": "createTeam",
@@ -30748,7 +30815,7 @@
         {
           "tag": "select",
           "label": "i18n:orgs.permission.read",
-          "line": 786,
+          "line": 832,
           "via": null,
           "href": null,
           "handler": null,
@@ -30758,7 +30825,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 791,
+          "line": 837,
           "via": null,
           "href": null,
           "handler": null,
@@ -30768,7 +30835,7 @@
         {
           "tag": "button",
           "label": "i18n:orgs.hide_team_members",
-          "line": 809,
+          "line": 855,
           "via": null,
           "href": null,
           "handler": "() => toggleTeamMembers(team.id)",
@@ -30793,11 +30860,43 @@
         {
           "tag": "button",
           "label": "` ? t('common.loading') : t('common.delete')}",
-          "line": 813,
+          "line": 859,
           "via": null,
           "href": null,
           "handler": "() => deleteTeam(team)",
           "calls": [
+            {
+              "symbol": "orgs.teamLeftAccess",
+              "method": "GET",
+              "url": "/api/v1/orgs/{name}/teams/{teamId}/left-access",
+              "opaque": false,
+              "routeUrl": "/api/v1/orgs/{name}/teams/{team_id}/left-access",
+              "access": "OrgAdmin",
+              "handler": "api::orgs::team_leftovers",
+              "matched": true,
+              "testedIn": [
+                "web",
+                "browser"
+              ],
+              "browserScenarios": [
+                "organization-admin"
+              ]
+            },
+            {
+              "symbol": "orgs.deleteTeamWithLeftAccess",
+              "method": "DELETE",
+              "url": "/api/v1/orgs/{name}/teams/{teamId}?revoke_left_access=true",
+              "opaque": false,
+              "routeUrl": "/api/v1/orgs/{name}/teams/{team_id}",
+              "access": "OrgAdmin",
+              "handler": "api::orgs::delete_team",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web",
+                "smoke"
+              ]
+            },
             {
               "symbol": "orgs.deleteTeam",
               "method": "DELETE",
@@ -30837,7 +30936,7 @@
         {
           "tag": "form",
           "label": "` ? t('common.loading') : t('common.add')}",
-          "line": 824,
+          "line": 870,
           "via": null,
           "href": null,
           "handler": "(event) => addTeamMember(event, team.id)",
@@ -30880,7 +30979,7 @@
         {
           "tag": "select",
           "label": "i18n:orgs.role_member",
-          "line": 831,
+          "line": 877,
           "via": null,
           "href": null,
           "handler": null,
@@ -30890,7 +30989,7 @@
         {
           "tag": "button",
           "label": "` ? t('common.loading') : t('common.add')}",
-          "line": 835,
+          "line": 881,
           "via": null,
           "href": null,
           "handler": null,
@@ -30900,11 +30999,43 @@
         {
           "tag": "button",
           "label": "-$ ` ? t('common.loading') : t('common.delete')}",
-          "line": 852,
+          "line": 898,
           "via": null,
           "href": null,
           "handler": "() => removeTeamMember(team.id, teamMember)",
           "calls": [
+            {
+              "symbol": "orgs.teamMemberLeftAccess",
+              "method": "GET",
+              "url": "/api/v1/orgs/{name}/teams/{teamId}/members/{userId}/left-access",
+              "opaque": false,
+              "routeUrl": "/api/v1/orgs/{name}/teams/{team_id}/members/{user_id}/left-access",
+              "access": "OrgAdmin",
+              "handler": "api::orgs::team_member_leftovers",
+              "matched": true,
+              "testedIn": [
+                "web",
+                "browser"
+              ],
+              "browserScenarios": [
+                "organization-admin"
+              ]
+            },
+            {
+              "symbol": "orgs.removeTeamMemberWithLeftAccess",
+              "method": "DELETE",
+              "url": "/api/v1/orgs/{name}/teams/{teamId}/members/{userId}?revoke_left_access=true",
+              "opaque": false,
+              "routeUrl": "/api/v1/orgs/{name}/teams/{team_id}/members/{user_id}",
+              "access": "OrgAdmin",
+              "handler": "api::orgs::remove_team_member",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web",
+                "smoke"
+              ]
+            },
             {
               "symbol": "orgs.removeTeamMember",
               "method": "DELETE",
@@ -30917,6 +31048,7 @@
               "testedIn": [
                 "rust",
                 "web",
+                "smoke",
                 "browser"
               ],
               "browserScenarios": [
@@ -30943,7 +31075,7 @@
         {
           "tag": "form",
           "label": "i18n:orgs.member_placeholder",
-          "line": 877,
+          "line": 923,
           "via": null,
           "href": null,
           "handler": "addOrganizationMember",
@@ -30987,7 +31119,7 @@
         {
           "tag": "select",
           "label": "i18n:orgs.role_member",
-          "line": 884,
+          "line": 930,
           "via": null,
           "href": null,
           "handler": null,
@@ -30997,7 +31129,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 891,
+          "line": 937,
           "via": null,
           "href": null,
           "handler": null,
@@ -31007,11 +31139,39 @@
         {
           "tag": "select",
           "label": "i18n:orgs.role_member",
-          "line": 904,
+          "line": 950,
           "via": null,
           "href": null,
           "handler": "(event) => changeMemberRole(member, event.currentTarget)",
           "calls": [
+            {
+              "symbol": "orgs.memberLeftAccess",
+              "method": "GET",
+              "url": "/api/v1/orgs/{name}/members/{userId}/left-access",
+              "opaque": false,
+              "routeUrl": "/api/v1/orgs/{name}/members/{user_id}/left-access",
+              "access": "OrgAdmin",
+              "handler": "api::orgs::org_member_leftovers",
+              "matched": true,
+              "testedIn": [
+                "web"
+              ]
+            },
+            {
+              "symbol": "orgs.changeMemberRoleWithLeftAccess",
+              "method": "PATCH",
+              "url": "/api/v1/orgs/{name}/members/{userId}?revoke_left_access=true",
+              "opaque": false,
+              "routeUrl": "/api/v1/orgs/{name}/members/{user_id}",
+              "access": "OrgAdmin",
+              "handler": "api::orgs::change_org_member_role",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web",
+                "smoke"
+              ]
+            },
             {
               "symbol": "orgs.changeMemberRole",
               "method": "PATCH",
@@ -31094,11 +31254,38 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 922,
+          "line": 968,
           "via": null,
           "href": null,
           "handler": "leaveOrganization",
           "calls": [
+            {
+              "symbol": "orgs.ownLeftAccess",
+              "method": "GET",
+              "url": "/api/v1/orgs/{name}/membership/left-access",
+              "opaque": false,
+              "routeUrl": "/api/v1/orgs/{name}/membership/left-access",
+              "access": "User",
+              "handler": "api::orgs::own_leftovers",
+              "matched": true,
+              "testedIn": [
+                "rust",
+                "web"
+              ]
+            },
+            {
+              "symbol": "orgs.leaveWithLeftAccess",
+              "method": "DELETE",
+              "url": "/api/v1/orgs/{name}/membership?revoke_left_access=true",
+              "opaque": false,
+              "routeUrl": "/api/v1/orgs/{name}/membership",
+              "access": "User",
+              "handler": "api::orgs::leave_org",
+              "matched": true,
+              "testedIn": [
+                "web"
+              ]
+            },
             {
               "symbol": "orgs.leave",
               "method": "DELETE",
@@ -31118,7 +31305,7 @@
         {
           "tag": "button",
           "label": "` ? t('common.loading') : t('common.delete')}",
-          "line": 932,
+          "line": 978,
           "via": null,
           "href": null,
           "handler": "() => removeOrganizationMember(member)",
@@ -34136,9 +34323,9 @@
       "outsider"
     ],
     "scenarios": 55,
-    "inventoryEntries": 1034,
-    "coveredEntries": 204,
-    "coveredRoutes": 194,
+    "inventoryEntries": 1044,
+    "coveredEntries": 206,
+    "coveredRoutes": 196,
     "maxUiRoutesWithoutFrontendTest": 9
   }
 }

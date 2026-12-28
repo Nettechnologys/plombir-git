@@ -111,7 +111,13 @@ async fn bot_owners(
         .collect())
 }
 
-/// Whether a removal takes along what the person left.
+/// The permission somebody is asked about having, instead of being removed.
+#[derive(Deserialize)]
+pub struct PermissionQuery {
+    pub permission: Option<String>,
+}
+
+/// Whether a change that takes access away takes along what the person left.
 #[derive(Deserialize)]
 pub struct RemovalQuery {
     #[serde(default)]
@@ -336,6 +342,7 @@ pub async fn add_collaborator(
         &repo,
         user.id,
         req.permission,
+        Some(actor_id),
     )
     .await
     {
@@ -389,10 +396,14 @@ pub async fn add_collaborator(
         ("id" = i64, Path, description = "repo_collaborators row id of the membership to \
           update (repo_collaborators.id — unlike DELETE on this path, which takes the \
           collaborator's users.id)"),
+        ("revoke_left_access" = Option<bool>, Query, description = "Also take away what the \
+          person set up here with the permission they lose (see …/left-access?permission=). \
+          Default: false"),
     ),
     request_body(content = serde_json::Value),
     responses(
-        (status = 200, description = "Updated", body = serde_json::Value),
+        (status = 200, description = "Updated; with `revoke_left_access`, `revoked` lists what \
+          was taken away", body = serde_json::Value),
         (status = 202, description = "The same change, and an agent run that rested on it is still \
           going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
@@ -411,6 +422,7 @@ pub async fn update_permission(
     // scopes the update.
     RepoAdmin { repo, actor_id }: RepoAdmin,
     super::auth::SudoUser(_): super::auth::SudoUser,
+    Query(query): Query<RemovalQuery>,
     headers: HeaderMap,
     Json(req): Json<UpdatePermissionRequest>,
 ) -> impl IntoResponse {
@@ -418,13 +430,33 @@ pub async fn update_permission(
         Ok(actor) => actor,
         Err(error) => return error.into_response(),
     };
-    match rg_core::collaborator::service::update_permission(&state.db, repo.id, id, req.permission)
+    let outcome = if query.revoke_left_access {
+        rg_core::left_access::lower_permission(
+            &state.db,
+            actor_id,
+            &owner,
+            &repo,
+            id,
+            &req.permission,
+        )
         .await
-    {
-        Ok(collab) => {
-            let runs =
-                rg_core::left_access::end_runs(&state.db_pools(), &[collab.user_id], actor_id)
-                    .await;
+        .map(|(collab, revoked)| (collab, Some(revoked)))
+    } else {
+        rg_core::collaborator::service::update_permission(
+            &state.db,
+            Some(actor_id),
+            repo.id,
+            id,
+            req.permission,
+        )
+        .await
+        .map(|collab| (collab, None))
+    };
+    match outcome {
+        Ok((collab, revoked)) => {
+            let people =
+                rg_core::left_access::who_lost_access([collab.user_id], revoked.as_deref());
+            let runs = rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
             // One lookup for the one row this answers with. A failure here is
             // ours, not the caller's — the permission change already happened.
             let named = match accounts_by_id(&state.db, &[collab.user_id]).await {
@@ -450,6 +482,7 @@ pub async fn update_permission(
                     "user_id": collab.user_id,
                     "username": user.map(|user| user.username.clone()),
                     "permission": collab.permission,
+                    "revoked": revoked,
                 }),
             )
             .await;
@@ -463,15 +496,30 @@ pub async fn update_permission(
             );
             withdrawn_answer(
                 runs,
-                serde_json::json!(CollaboratorResponse::new(collab, user, bot_owner)),
+                with_revoked(
+                    serde_json::json!(CollaboratorResponse::new(collab, user, bot_owner)),
+                    revoked,
+                ),
             )
         }
         Err(e) => AppError::from(e).into_response(),
     }
 }
 
-/// What somebody leaves in the repository when they are removed from it: keys,
-/// webhooks and mirrors they set up, and bots of theirs.
+/// `body` with what a change took away, if it was asked to take anything.
+pub(super) fn with_revoked(
+    mut body: serde_json::Value,
+    revoked: Option<Vec<rg_core::left_access::Left>>,
+) -> serde_json::Value {
+    if let Some(revoked) = revoked {
+        body["revoked"] = serde_json::json!(revoked);
+    }
+    body
+}
+
+/// What somebody leaves in the repository when they are removed from it, or when
+/// their permission is lowered: keys, webhooks and mirrors they set up, and bots
+/// of theirs.
 /// GET /api/v1/repos/:owner/:name/collaborators/:id/left-access
 #[utoipa::path(
     get,
@@ -482,11 +530,14 @@ pub async fn update_permission(
         ("name" = String, Path, description = "name"),
         ("id" = i64, Path, description = "user id of the person (users.id, as DELETE of the \
           collaborator takes it)"),
+        ("permission" = Option<String>, Query, description = "What the person would leave by \
+          having this permission: read, write or admin. Default: by being removed"),
     ),
     responses(
-        (status = 200, description = "`left`: what a removal with `revoke_left_access` takes \
-          along. `unattributed`: what is there without anybody's name on it, which it does not",
-          body = serde_json::Value),
+        (status = 200, description = "`left`: what goes on working; what is `revocable` of it, \
+          the change takes along with `revoke_left_access`. `unattributed`: what is there without \
+          anybody's name on it, which it does not", body = serde_json::Value),
+        (status = 400, description = "No such permission", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Repository admin access required", body = serde_json::Value),
         (status = 404, description = "Repository not found", body = serde_json::Value),
@@ -495,15 +546,40 @@ pub async fn update_permission(
 pub async fn collaborator_leftovers(
     State(state): State<AppState>,
     Path((owner, _, user_id)): Path<(String, String, i64)>,
-    RepoAdmin { repo, .. }: RepoAdmin,
+    RepoAdmin { repo, actor_id }: RepoAdmin,
+    Query(query): Query<PermissionQuery>,
 ) -> impl IntoResponse {
+    let change = match query.permission.as_deref() {
+        Some(permission) => {
+            if let Err(error) = rg_core::collaborator::service::check_permission(permission) {
+                return AppError::from(error).into_response();
+            }
+            rg_core::left_access::Change::Permission(permission)
+        }
+        None => rg_core::left_access::Change::Removed,
+    };
     let place = rg_core::left_access::Place::Repository {
         namespace: &owner,
         repo: &repo,
     };
-    match rg_core::left_access::find(&state.db, place, user_id).await {
-        Ok(found) => Json(found).into_response(),
-        Err(e) => AppError::from(e).into_response(),
+    let found = match rg_core::left_access::find(&state.db, place, user_id, change).await {
+        Ok(found) => found,
+        Err(e) => return AppError::from(e).into_response(),
+    };
+    // Who administers the repository need not be in its organization.
+    let org_id = repo.org_id.filter(|_| found.names_members());
+    let Some(org_id) = org_id else {
+        return Json(found).into_response();
+    };
+    let may_see = match rg_db::ops::org_ops::get_org(&state.db, org_id).await {
+        Ok(Some(org)) => super::orgs::may_see_org(&state.db, &org, Some(actor_id)).await,
+        Ok(None) => Ok(false),
+        Err(e) => Err(AppError::from(e)),
+    };
+    match may_see {
+        Ok(true) => Json(found).into_response(),
+        Ok(false) => Json(found.without_members()).into_response(),
+        Err(e) => e.into_response(),
     }
 }
 
@@ -558,18 +634,23 @@ pub async fn remove_collaborator(
         Err(error) => return AppError::from(error).into_response(),
     };
     let outcome = if query.revoke_left_access {
-        rg_core::left_access::remove_collaborator(&state.db, &owner, &repo, user_id)
+        rg_core::left_access::remove_collaborator(&state.db, actor_id, &owner, &repo, user_id)
             .await
             .map(Some)
     } else {
-        rg_core::collaborator::service::remove_collaborator(&state.db, repo.id, user_id)
-            .await
-            .map(|()| None)
+        rg_core::collaborator::service::remove_collaborator(
+            &state.db,
+            Some(actor_id),
+            repo.id,
+            user_id,
+        )
+        .await
+        .map(|()| None)
     };
     match outcome {
         Ok(revoked) => {
             state.notification_hub.access_changed();
-            let people = rg_core::left_access::who_lost_access(user_id, revoked.as_deref());
+            let people = rg_core::left_access::who_lost_access([user_id], revoked.as_deref());
             let runs = rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
             record_grant(
                 &state,

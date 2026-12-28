@@ -136,7 +136,7 @@ async fn a_repository_overrides_its_organization_and_both_die_with_their_owner()
     assert_eq!(ci_variable_ops::for_repo(&db, repo).await.unwrap().len(), 2);
 
     // An organization being retired no longer configures its repositories.
-    assert!(rg_db::ops::org_ops::begin_org_retirement(&db, org.id)
+    assert!(rg_db::ops::org_ops::begin_org_retirement(&db, org.id, None)
         .await
         .unwrap());
     assert_eq!(

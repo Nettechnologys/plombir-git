@@ -102,6 +102,17 @@ pub async fn create_pipeline_row(
     db: &impl ConnectionTrait,
     new: NewPipeline<'_>,
 ) -> Result<pipeline::Model> {
+    let sender_id = new.triggered_by;
+    create_pipeline_row_sent_by(db, new, sender_id).await
+}
+
+/// [`create_pipeline_row`] with a sender of its own, see
+/// [`pipeline::Model::sender_id`].
+pub async fn create_pipeline_row_sent_by(
+    db: &impl ConnectionTrait,
+    new: NewPipeline<'_>,
+    sender_id: Option<i64>,
+) -> Result<pipeline::Model> {
     let now = chrono::Utc::now().naive_utc();
     let model = pipeline::ActiveModel {
         repo_id: Set(new.repo_id),
@@ -110,6 +121,7 @@ pub async fn create_pipeline_row(
         status: Set("pending".to_string()),
         trigger_type: Set(new.trigger_type.to_string()),
         triggered_by: Set(new.triggered_by),
+        sender_id: Set(sender_id),
         concurrency_group: Set(new.concurrency_group.map(str::to_string)),
         concurrency_key: Set(new.concurrency_group.map(concurrency_key)),
         dispatch_inputs: Set(new.dispatch_inputs.map(str::to_string)),
@@ -1606,7 +1618,7 @@ pub async fn find_latest_by_repo_and_commit(
 /// `trigger_type` is part of the filter because nothing but the queue may be
 /// adopted this way.
 pub async fn find_merge_group_pipeline(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     repo_id: i64,
     commit_sha: &str,
 ) -> Result<Option<pipeline::Model>> {

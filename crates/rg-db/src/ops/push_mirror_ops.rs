@@ -32,13 +32,17 @@ pub fn due_now() -> FarDate {
     (Utc::now() - chrono::Duration::seconds(1)).into()
 }
 
+/// Add a push mirror. Whoever it names as its author has to administer the
+/// repository when it is written ([`super::administration_ops`]).
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
     crate::contention::retry_transaction("create a push mirror", || create_once(db, model.clone()))
         .await
 }
 
 async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
-    let transaction = db.begin().await?;
+    let by = model.created_by_id.clone().take().flatten();
+    let repo_id = *model.repo_id.as_ref();
+    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
     let created = model.insert(&transaction).await?;
     super::security_notification_ops::repo_event(
         &transaction,

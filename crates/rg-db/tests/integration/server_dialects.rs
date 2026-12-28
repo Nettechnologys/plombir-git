@@ -2308,7 +2308,12 @@ async fn the_documented_query_lists_what_has_no_limit() {
         .parse::<chrono::DateTime<chrono::Utc>>()
         .unwrap();
     let now = chrono::Utc::now();
-    let mut expected = Vec::new();
+    let repository = rg_db::ops::repo_ops::find_by_id(db, fixture.repo_id)
+        .await
+        .expect("look the repository up")
+        .expect("the repository")
+        .name;
+    let (mut expected, mut ids) = (Vec::new(), Vec::new());
     for limit in [None, Some(far)] {
         let token = access_token::ActiveModel {
             user_id: Set(fixture.user_id),
@@ -2323,19 +2328,26 @@ async fn the_documented_query_lists_what_has_no_limit() {
             ..Default::default()
         };
         let token = token.insert(db).await.expect("store a token");
-        let milestone = milestone::ActiveModel {
-            repo_id: Set(fixture.repo_id),
-            title: Set("release".to_string()),
-            state: Set("open".to_string()),
-            due_date: Set(limit.map(Into::into)),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        };
-        let milestone = milestone.insert(db).await.expect("store a milestone");
         if limit.is_none() {
-            expected.push(("token".to_string(), token.id, "deploy".to_string()));
-            expected.push(("milestone".to_string(), milestone.id, "release".to_string()));
+            expected.push(["token", "", "deploy", ""].map(str::to_string));
+            ids.push(token.id);
+        }
+        // One that was closed may be the reason that nothing said it was late.
+        for (state, seconds) in [("open", 0), ("closed", 1)] {
+            let milestone = milestone::ActiveModel {
+                repo_id: Set(fixture.repo_id),
+                title: Set("release".to_string()),
+                state: Set(state.to_string()),
+                due_date: Set(limit.map(Into::into)),
+                created_at: Set(now + chrono::Duration::seconds(seconds)),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+            let milestone = milestone.insert(db).await.expect("store a milestone");
+            if limit.is_none() {
+                expected.push(["milestone", &repository, "release", state].map(str::to_string));
+                ids.push(milestone.id);
+            }
         }
     }
 
@@ -2348,7 +2360,7 @@ async fn the_documented_query_lists_what_has_no_limit() {
         .query_all(Statement::from_string(db.get_database_backend(), query))
         .await
         .expect("run the documented query");
-    let listed: Vec<(String, i64, String)> = rows
+    let (listed, listed_ids): (Vec<_>, Vec<i64>) = rows
         .iter()
         .filter(|row| row.try_get::<String>("", "owner").unwrap() == owner)
         .map(|row| {
@@ -2356,10 +2368,12 @@ async fn the_documented_query_lists_what_has_no_limit() {
             assert!(row
                 .try_get::<chrono::DateTime<chrono::Utc>>("", "created_at")
                 .is_ok());
-            (value("kind"), row.try_get("", "id").unwrap(), value("name"))
+            let words = ["kind", "repository", "name", "state"].map(value);
+            (words, row.try_get::<i64>("", "id").unwrap())
         })
-        .collect();
+        .unzip();
     assert_eq!(listed, expected);
+    assert_eq!(listed_ids, ids);
 }
 
 /// card_4daf63cdfe5d: a pass may be hours about one mirror, and the queue leaves
@@ -2918,6 +2932,477 @@ async fn reactions_go_with_what_they_hang_on_on_every_backend() {
     assert_eq!((left(user_id).await, left(leaves).await), (4, 0));
 }
 
+/// card_ff84ff3e3a40: an account takes the rows of its repositories along, and the
+/// issues and pull requests in them go in portions after it. Whoever goes on with it
+/// needs to know no more than the name the deletion left. The deleted repository of an
+/// account that stays keeps everything.
+#[tokio::test]
+async fn what_the_repositories_of_a_deleted_account_left_goes_in_portions_on_every_backend() {
+    use rg_db::ops::{repo_ops, repository_purge_ops};
+    use rg_db::sea_orm::PaginatorTrait;
+
+    let theirs = fixture().await;
+    let db = &theirs.db;
+    let (stays, kept) = fixture_beside(&theirs).await;
+    let mut threads = Vec::new();
+    for (author, repo_id, comments) in [(theirs.user_id, theirs.repo_id, 5), (stays, kept, 1)] {
+        let mut rows = Vec::new();
+        for number in 1..=3 {
+            rows.push(two_comments(db, repo_id, author, number).await);
+        }
+        let now = chrono::Utc::now();
+        for _ in 1..comments {
+            issue_comment::ActiveModel {
+                issue_id: Set(rows[0][0]),
+                author_id: Set(author),
+                body: Set("words".to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("comment on the issue again");
+        }
+        // Somebody else is told of it, and that row does not go with the account.
+        notification::ActiveModel {
+            user_id: Set(stays),
+            event_type: Set("issue".to_string()),
+            title: Set("Reactions".to_string()),
+            repo_id: Set(Some(repo_id)),
+            is_read: Set(false),
+            created_at: Set(now),
+            subject_type: Set(Some("issue".to_string())),
+            subject_id: Set(Some(rows[0][0])),
+            email_pending: Set(false),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("notify the other account");
+        repo_ops::soft_delete_unless_mirror_syncing(db, repo_id, now)
+            .await
+            .expect("delete the repository");
+        threads.push(rows);
+    }
+    let left = |of: usize| {
+        let db = theirs.db.clone();
+        let rows = threads[of].clone();
+        let repo_id = [theirs.repo_id, kept][of];
+        async move {
+            let [issues, _, pulls, remarks] =
+                [0, 1, 2, 3].map(|kind| rows.iter().map(|row| row[kind]).collect::<Vec<_>>());
+            [
+                issue_comment::Entity::find()
+                    .filter(issue_comment::Column::IssueId.is_in(issues.clone()))
+                    .count(&db)
+                    .await,
+                issue::Entity::find()
+                    .filter(issue::Column::Id.is_in(issues))
+                    .count(&db)
+                    .await,
+                review_comment::Entity::find()
+                    .filter(review_comment::Column::Id.is_in(remarks))
+                    .count(&db)
+                    .await,
+                pr_review::Entity::find()
+                    .filter(pr_review::Column::PrId.is_in(pulls.clone()))
+                    .count(&db)
+                    .await,
+                pull_request::Entity::find()
+                    .filter(pull_request::Column::Id.is_in(pulls))
+                    .count(&db)
+                    .await,
+                notification::Entity::find()
+                    .filter(notification::Column::RepoId.eq(repo_id))
+                    .count(&db)
+                    .await,
+            ]
+            .map(|count| count.expect("count what is left"))
+        }
+    };
+
+    assert!(user_ops::delete_by_id(&theirs.db, theirs.user_id)
+        .await
+        .expect("delete the account"));
+    assert!(repo_ops::find_by_id(&theirs.db, theirs.repo_id)
+        .await
+        .expect("read the repository")
+        .is_none());
+    assert_eq!(left(0).await, [7, 3, 3, 3, 3, 1], "nothing has gone yet");
+
+    // Two at a time, and each portion is there before the next one is asked for.
+    let mut seen = Vec::new();
+    for kind in repository_purge_ops::EVERYTHING {
+        while repository_purge_ops::delete_portion(&theirs.db, theirs.repo_id, kind, 2)
+            .await
+            .expect("delete a portion")
+        {
+            assert!(repository_purge_ops::pending(&theirs.db)
+                .await
+                .expect("list what is to be done")
+                .contains(&theirs.repo_id));
+            seen.push(left(0).await);
+            assert!(seen.len() < 20, "it does not come to an end: {seen:?}");
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            [5, 3, 3, 3, 3, 1],
+            [3, 3, 3, 3, 3, 1],
+            [1, 3, 3, 3, 3, 1],
+            [0, 3, 3, 3, 3, 1],
+            [0, 1, 3, 3, 3, 1],
+            [0, 0, 3, 3, 3, 1],
+            [0, 0, 1, 3, 3, 1],
+            [0, 0, 0, 3, 3, 1],
+            [0, 0, 0, 1, 1, 1],
+            [0, 0, 0, 0, 0, 1],
+            [0, 0, 0, 0, 0, 0],
+        ]
+    );
+    repository_purge_ops::finish(&theirs.db, theirs.repo_id)
+        .await
+        .expect("finish");
+    let pending = repository_purge_ops::pending(&theirs.db)
+        .await
+        .expect("list what is to be done");
+    assert!(!pending.contains(&theirs.repo_id) && !pending.contains(&kept));
+    // Three of its own comments, and nothing of it has gone.
+    assert_eq!(left(1).await, [3, 3, 3, 3, 3, 1]);
+}
+
+/// Another account in the same database, with a repository of its own.
+async fn fixture_beside(theirs: &Fixture) -> (i64, i64) {
+    use rg_db::ops::repo_ops;
+
+    let db = &theirs.db;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let name = format!("stays{}", &suffix[..10]);
+    let stays = user_ops::create_user(db, &name, &format!("{name}@example.com"), "", "Stays")
+        .await
+        .expect("create the account that stays")
+        .id;
+    let created_at = chrono::Utc::now();
+    let repo = repo_ops::create(
+        db,
+        repository::ActiveModel {
+            owner_id: Set(stays),
+            name: Set(name),
+            is_private: Set(false),
+            default_branch: Set("main".to_string()),
+            stars_count: Set(0),
+            forks_count: Set(0),
+            created_at: Set(created_at),
+            updated_at: Set(created_at),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create the repository of the account that stays")
+    .id;
+    (stays, repo)
+}
+
+/// Two rows of everything that belongs to `repo_id` without a foreign key to it, as
+/// the table, the column that tells the row, and its value.
+async fn what_no_key_ties_to(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    owner: i64,
+) -> Vec<(&'static str, &'static str, i64)> {
+    use rg_db::entities::{
+        artifact, job_log_chunk, oci_blob, oci_manifest, oci_repository, oci_tag, oci_upload,
+        package, package_file, package_registry, package_version, pipeline, pipeline_job,
+        pipeline_stage, wiki_revision,
+    };
+    let now = chrono::Utc::now();
+    let text = |words: &str| Set(words.to_string());
+    let mut rows = Vec::new();
+    macro_rules! insert {
+        ($table:ident { $($field:ident: $value:expr),* $(,)? }) => {{
+            let row = $table::ActiveModel { $($field: $value,)* ..Default::default() }
+                .insert(db)
+                .await
+                .unwrap_or_else(|error| panic!("write to {}: {error}", stringify!($table)));
+            let table = rg_db::sea_orm::EntityName::table_name(&$table::Entity).to_string();
+            rows.push((&*table.leak(), "id", row.id));
+            row.id
+        }};
+    }
+    for n in 0..2 {
+        insert!(milestone {
+            repo_id: Set(repo_id),
+            title: Set(format!("m{n}")),
+            state: text("open"),
+            created_at: Set(now),
+            updated_at: Set(now),
+        });
+        let page = insert!(wiki_page {
+            repo_id: Set(repo_id),
+            title: Set(format!("p{n}")),
+            content: text("words"),
+            edit_version: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        });
+        insert!(protected_branch {
+            repo_id: Set(repo_id),
+            branch_name: Set(format!("b{n}")),
+            require_pr: Set(false),
+            require_status_check: Set(false),
+            require_approval: Set(false),
+            allow_force_push: Set(false),
+            require_signed_commits: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+        });
+        let pipeline = insert!(pipeline {
+            repo_id: Set(repo_id),
+            commit_sha: text("abc"),
+            ref_name: text("refs/heads/main"),
+            status: text("success"),
+            trigger_type: text("push"),
+            created_at: Set(now.naive_utc()),
+        });
+        let registry = insert!(package_registry {
+            repo_id: Set(repo_id),
+            package_type: Set(format!("kind{n}")),
+            enabled: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+        });
+        let image = insert!(oci_repository {
+            repo_id: Set(repo_id),
+            namespace: Set(format!("of{repo_id}/image{n}")),
+            owner_id: Set(owner),
+            is_public: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+        });
+        insert!(lfs_object {
+            repo_id: Set(repo_id),
+            oid: Set(format!("{n:064}")),
+            size: Set(1),
+            uploaded: Set(true),
+            created_at: Set(now),
+        });
+        for m in 0..2 {
+            insert!(wiki_revision {
+                wiki_page_id: Set(page),
+                content: text("words"),
+                version: Set(m),
+                created_at: Set(now),
+            });
+            let stage = insert!(pipeline_stage {
+                pipeline_id: Set(pipeline),
+                name: Set(format!("s{m}")),
+                stage_order: Set(m),
+                status: text("success"),
+            });
+            let job = insert!(pipeline_job {
+                stage_id: Set(stage),
+                repo_id: Set(Some(repo_id)),
+                name: text("build"),
+                script: text("true"),
+                allow_failure: Set(false),
+                when_condition: text("on_success"),
+                status: text("success"),
+                log_length: Set(0),
+                log_kept: Set(0),
+                log_kept_bytes: Set(0),
+                attempt: Set(1),
+                live_log_next: Set(0),
+            });
+            insert!(artifact {
+                job_id: Set(job),
+                name: text("a"),
+                size: Set(1),
+                created_at: Set(now),
+                file_path: Set(format!("artifacts/jobs/{job}/a")),
+            });
+            job_log_chunk::Entity::insert(job_log_chunk::ActiveModel {
+                job_id: Set(job),
+                start_offset: Set(0),
+                end_offset: Set(5),
+                content: text("words"),
+            })
+            .exec_without_returning(db)
+            .await
+            .expect("write a piece of a log");
+            rows.push(("job_log_chunks", "job_id", job));
+            let package = insert!(package {
+                package_registry_id: Set(registry),
+                owner_id: Set(owner),
+                name: Set(format!("package{m}")),
+                is_public: Set(false),
+                download_count: Set(0),
+                created_at: Set(now),
+                updated_at: Set(now),
+            });
+            let version = insert!(package_version {
+                package_id: Set(package),
+                version: text("1.0.0"),
+                protocol_variant_key: text(""),
+                size: Set(1),
+                is_yanked: Set(false),
+                download_count: Set(0),
+                created_at: Set(now),
+            });
+            insert!(package_file {
+                version_id: Set(version),
+                filename: text("f"),
+                size: Set(1),
+                storage_path: text("packages/f"),
+                created_at: Set(now),
+            });
+            let manifest = insert!(oci_manifest {
+                oci_repository_id: Set(image),
+                digest: Set(format!("sha256:{m}")),
+                media_type: text("m"),
+                size: Set(1),
+                manifest_json: text("{}"),
+                schema_version: Set(2),
+                created_at: Set(now),
+                updated_at: Set(now),
+            });
+            insert!(oci_tag {
+                oci_repository_id: Set(image),
+                tag: Set(format!("t{m}")),
+                oci_manifest_id: Set(manifest),
+                created_at: Set(now),
+                updated_at: Set(now),
+            });
+            insert!(oci_blob {
+                oci_repository_id: Set(image),
+                digest: Set(format!("sha256:{m}")),
+                media_type: text("m"),
+                size: Set(1),
+                storage_path: text("oci/b"),
+                created_at: Set(now),
+            });
+            insert!(oci_upload {
+                oci_repository_id: Set(image),
+                uuid: Set(uuid::Uuid::new_v4().to_string()),
+                bytes_uploaded: Set(0),
+                upload_path: text("oci/u"),
+                created_at: Set(now),
+                expires_at: Set(now),
+            });
+        }
+    }
+    rows
+}
+
+/// card_91da6ffb60ad: with an account goes everything in its repositories that no
+/// foreign key takes along. The deleted repository of an account that stays keeps it.
+#[tokio::test]
+async fn nothing_in_the_repositories_of_a_deleted_account_stays_on_every_backend() {
+    use rg_db::ops::repository_purge_ops;
+
+    let theirs = fixture().await;
+    let stays = fixture_beside(&theirs).await;
+    let mut rows = Vec::new();
+    for (owner, repo_id) in [(theirs.user_id, theirs.repo_id), stays] {
+        rows.push(what_no_key_ties_to(&theirs.db, repo_id, owner).await);
+        rg_db::ops::repo_ops::soft_delete_unless_mirror_syncing(
+            &theirs.db,
+            repo_id,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("delete the repository");
+    }
+    let left = |of: usize| {
+        let (db, rows) = (&theirs.db, &rows[of]);
+        async move {
+            let mut left = Vec::new();
+            for row @ (table, column, id) in rows {
+                let sql = format!("SELECT {column} FROM {table} WHERE {column} = {id}");
+                let found = db
+                    .query_one(Statement::from_string(db.get_database_backend(), sql))
+                    .await
+                    .expect("look for a row");
+                if found.is_some() {
+                    left.push(*row);
+                }
+            }
+            left
+        }
+    };
+
+    assert!(user_ops::delete_by_id(&theirs.db, theirs.user_id)
+        .await
+        .expect("delete the account"));
+    let kept_no_longer = rows[0].iter().filter(|row| row.0 == "artifacts").count();
+    assert_eq!(kept_no_longer, 4);
+    let artifacts = repository_purge_ops::artifacts(&theirs.db, theirs.repo_id, 0, 3)
+        .await
+        .expect("list the artifacts");
+    assert_eq!(artifacts.len(), 3, "no more than it was asked for");
+    let after = artifacts[2].0;
+    let rest = repository_purge_ops::artifacts(&theirs.db, theirs.repo_id, after, 3)
+        .await
+        .expect("list the rest of them");
+    assert_eq!(rest.len(), 1);
+    let ids: Vec<i64> = artifacts.iter().chain(&rest).map(|(id, _)| *id).collect();
+    repository_purge_ops::delete_artifacts(&theirs.db, &ids)
+        .await
+        .expect("delete the artifacts");
+    for kind in repository_purge_ops::EVERYTHING {
+        while repository_purge_ops::delete_portion(&theirs.db, theirs.repo_id, kind, 3)
+            .await
+            .expect("delete a portion")
+        {}
+    }
+    assert_eq!(left(0).await, []);
+    assert_eq!(left(1).await, rows[1]);
+}
+
+/// The database knows of every table whose rows say which repository they are of. One
+/// without a foreign key has to be in the purge, or its rows stay for good.
+#[tokio::test]
+async fn every_table_of_a_repository_has_a_foreign_key_or_is_purged() {
+    if std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").is_ok_and(|url| !url.is_empty()) {
+        return; // One schema is asked, that of SQLite.
+    }
+    // Written by hand, not taken from the code that is asked about.
+    let known = [
+        ("code_fts", "goes when the repository is deleted"),
+        ("issues", "purged"),
+        ("lfs_objects", "purged"),
+        ("milestones", "purged"),
+        ("notification_deliveries", "goes a month after it was sent"),
+        ("notifications", "purged"),
+        ("oci_repository", "purged"),
+        ("package_registry", "purged"),
+        ("pipeline_jobs", "purged"),
+        ("pipelines", "purged"),
+        ("pr_reviews", "goes with its pull request"),
+        ("protected_branches", "purged"),
+        ("pull_requests", "purged"),
+        ("repository_purges", "says what is to be purged"),
+        ("runner_job_stops", "goes with its job"),
+        ("webhooks", "goes when the repository is deleted"),
+        ("wiki_pages", "purged"),
+    ];
+    let db = fixture().await.db;
+    let sql = "SELECT t.name AS name FROM sqlite_master t JOIN pragma_table_info(t.name) c \
+               WHERE t.type = 'table' AND c.name IN ('repo_id', 'repository_id') \
+               AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_list(t.name) k \
+               WHERE k.\"from\" = c.name AND k.\"table\" = 'repositories') ORDER BY t.name";
+    let rows = db
+        .query_all(Statement::from_string(DatabaseBackend::Sqlite, sql))
+        .await
+        .expect("read the schema");
+    let tables: Vec<String> = rows
+        .iter()
+        .map(|row| row.try_get("", "name").expect("a name"))
+        .collect();
+    assert_eq!(tables, known.map(|(table, _)| table));
+}
+
 /// card_13acfa985d25: MySQL's `TIMESTAMP` refuses a date after January 2038, and
 /// MariaDB makes a `NULL` of one that is sent as such: from then on, or from 2106 on
 /// since 11.5.
@@ -2937,7 +3422,7 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
         repo_id: Set(repo_id),
         url: Set("https://upstream.example.invalid/a.git".to_owned()),
         sync_interval_seconds: Set(3600),
-        next_sync_at: Set(Some(far(2039).into())),
+        next_sync_at: Set(Some(far(2139).into())),
         status: Set(mirror::STATUS_ACTIVE.to_owned()),
         created_at: Set(now),
         updated_at: Set(now),
@@ -2953,7 +3438,7 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
         sync_interval_seconds: Set(3600),
         force: Set(false),
         enabled: Set(true),
-        next_sync_at: Set(Some(far(2039).into())),
+        next_sync_at: Set(Some(far(2139).into())),
         pending_revision: Set(0),
         created_at: Set(now),
         updated_at: Set(now),
@@ -2972,7 +3457,7 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
     };
     assert_eq!(
         (pull().await, push().await),
-        (Some(far(2039).into()), Some(far(2039).into()))
+        (Some(far(2139).into()), Some(far(2139).into()))
     );
 
     // How a pass ended is written by statements of its own.
@@ -3015,8 +3500,8 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
         user_id: Set(user_id),
         witness_hash: Set(rg_db::token_digest("a browser of 2039")),
         created_at: Set(now),
-        expires_at: Set(far(2039).into()),
+        expires_at: Set(far(2139).into()),
     };
     let browser = browser.insert(&db).await.expect("remember a browser");
-    assert_eq!(browser.expires_at, far(2039));
+    assert_eq!(browser.expires_at, far(2139));
 }

@@ -899,10 +899,11 @@ async fn the_record_of_refs_without_a_pipeline_is_not_retried() {
     let h = harness("retry-limit").await;
     let mut left_out = rg_core::ci::PushPipelines::default();
     left_out.leave_out("refs/heads/main");
-    let record = rg_core::ci::publish_left_out(&h.db, None, None, h.repo_id, None, &left_out)
-        .await
-        .expect("record what was left out")
-        .expect("something was");
+    let record =
+        rg_core::ci::publish_left_out(&h.db, None, None, h.repo_id, None.into(), &left_out)
+            .await
+            .expect("record what was left out")
+            .expect("something was");
 
     let response = reqwest::Client::new()
         .post(format!(
@@ -958,7 +959,7 @@ async fn a_pull_request_from_a_branch_left_out_of_its_push_can_have_it_run() {
         None,
         None,
         h.repo_id,
-        started.triggered_by,
+        started.triggered_by.into(),
         &left_out,
     )
     .await
@@ -1674,4 +1675,149 @@ async fn a_queued_pipeline_names_the_one_it_waits_for() {
     );
     let detail = get(format!("{pipelines}/{}", ids[1])).await;
     assert!(detail["pipeline"]["waits_for"].is_null(), "{detail}");
+}
+
+/// The engine of the server, with the first pipeline it is asked for held back.
+struct FirstIsLate {
+    engine: rg_ci::CiEngine,
+    gate: Mutex<Option<Arc<TriggerGate>>>,
+}
+
+impl rg_core::ci::CiTrigger for FirstIsLate {
+    fn has_ci_config(&self, repo_path: &Path, commit_sha: &str) -> bool {
+        self.engine.has_ci_config(repo_path, commit_sha)
+    }
+
+    fn has_workflow_for_event(&self, query: rg_core::ci::WorkflowEventQuery<'_>) -> bool {
+        self.engine.has_workflow_for_event(query)
+    }
+
+    fn trigger_pipeline<'a>(
+        &'a self,
+        params: rg_core::ci::TriggerPipelineParams<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<i64>> + Send + 'a>> {
+        let gate = self.gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            self.engine.trigger_pipeline(params).await
+        })
+    }
+
+    fn resume_pipeline<'a>(
+        &'a self,
+        params: rg_core::ci::ResumePipelineParams<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        self.engine.resume_pipeline(params)
+    }
+}
+
+/// The hooks of two pushes run apart from the answers to them, and those of the first may
+/// be done last. The pipeline of the second goes on then. Somebody who retries the first
+/// gets it run, in the place of the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_late_pipeline_of_an_older_push_leaves_the_newer_one_alone() {
+    use rg_db::entities::pipeline;
+    use sea_orm::{EntityTrait, QueryOrder};
+
+    let gate = Arc::new(TriggerGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let (db, dir) = setup_test_db().await;
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let mut state = crate::common::build_test_app_state_with(
+        db.clone(),
+        repo_root,
+        crate::common::StateOverrides {
+            ci_engine: Some(Arc::new(FirstIsLate {
+                engine: rg_ci::CiEngine::new(),
+                gate: Mutex::new(Some(gate.clone())),
+            })),
+            ..Default::default()
+        },
+    );
+    state.external_runners = true;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let base = format!("http://{address}");
+    let app = rg_http::create_router_for_test(state);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    wait_for_listener(&address).await;
+    let (token, _) = register_full(&base, "late", "late@example.com").await;
+    let post = |path: String, body: serde_json::Value| {
+        let request = reqwest::Client::new()
+            .post(format!("{base}/api/v1/repos{path}"))
+            .bearer_auth(&token)
+            .json(&body);
+        async move {
+            let answered = request.send().await.unwrap();
+            let status = answered.status();
+            let text = answered.text().await.unwrap();
+            assert!(status.is_success(), "{path}: {status} {text}");
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        }
+    };
+    let pipelines = |count: usize| {
+        let db = db.clone();
+        async move {
+            let settled = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    let rows = pipeline::Entity::find()
+                        .order_by_asc(pipeline::Column::Id)
+                        .all(&db)
+                        .await
+                        .unwrap();
+                    if rows.len() == count {
+                        break rows;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            });
+            settled.await.expect("the pipelines are there")
+        }
+    };
+
+    post(String::new(), serde_json::json!({ "name": "ci" })).await;
+    let config = "concurrency:\n  group: ${{ ref }}\n  cancel_in_progress: true\nbuild:\n  script: [echo one]\n";
+    let mut commits = Vec::new();
+    for (path, content) in [(".plombir-git-ci.yml", config), ("README.md", "newer\n")] {
+        let written = post(
+            format!("/late/ci/contents/{path}"),
+            serde_json::json!({ "branch": "main", "content": content, "message": path }),
+        )
+        .await;
+        commits.push(written["commit_sha"].as_str().unwrap().to_string());
+        if commits.len() == 1 {
+            tokio::time::timeout(std::time::Duration::from_secs(60), gate.entered.notified())
+                .await
+                .expect("the hooks of the first push get to its pipeline");
+        }
+    }
+    assert_eq!(pipelines(1).await[0].commit_sha, commits[1]);
+
+    gate.release.notify_one();
+    let seen = |rows: Vec<pipeline::Model>| -> Vec<(String, String)> {
+        rows.into_iter()
+            .map(|row| (row.commit_sha, row.status))
+            .collect()
+    };
+    let of = |commit: usize, status: &str| (commits[commit].clone(), status.to_string());
+    let rows = pipelines(2).await;
+    let late = rows[1].id;
+    assert_eq!(seen(rows), [of(1, "pending"), of(0, "canceled")]);
+
+    post(
+        format!("/late/ci/pipelines/{late}/retry"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        seen(pipelines(3).await),
+        [of(1, "canceled"), of(0, "canceled"), of(0, "pending")]
+    );
+    server.abort();
 }

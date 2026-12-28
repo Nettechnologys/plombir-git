@@ -8,6 +8,68 @@ This project records user-facing changes here. The format follows
 
 ### Added
 
+- Every webhook body names who did what it tells of, in `sender`:
+  `{"id": 7, "login": "alice"}`, or `null` when nobody did, as with a deploy key or
+  a schedule. For auto-merge and the merge queue that is whoever asked for the merge.
+- Removing somebody from a team, deleting a team, lowering a role and leaving an
+  organization show the keys, webhooks, mirrors and bots that would go on working,
+  and offer to revoke them. Removing a member did so already.
+- The tool caches of all branches together have one limit of disk space:
+  `[ci].tool_cache_max_mb` for the server's own runner, and `tool_cache_max_mb` or
+  `--tool-cache-max-mb` for `plombir-git-runner`. It is 20 GiB by default, and `0` is
+  no limit. The cache unused for longest goes first, that of a default branch last,
+  and one that a job works with never.
+- `[timeouts].remote_transfer_secs` (18000) and
+  `[timeouts].remote_transfer_idle_secs` (300) limit how long a fetch from another
+  server or a push to one may take.
+
+### Changed
+
+- Three migrations run on the first start. `m20261228_000001_repository_purges`
+  creates a table. `m20261228_000010_mirror_timed_out_passes` adds a column to
+  `mirrors` and `push_mirrors`, and `m20261228_000020_pipelines_name_their_sender`
+  one to `pipelines`.
+- `plombir-git-runner` starts, and runs a job, only where its directories under
+  `TMPDIR` belong to its own account and not everybody may write to them. It takes
+  the right to write from the group unless `state_permissions` is
+  `"group-writable"`. If it does not start, give it a `TMPDIR` of its own.
+- A mirror whose remote ran out of time is left alone for longer each time, up to
+  24 hours. "Sync now" still starts a pass at once.
+- Deleting an account deletes the issues, pull requests, comments and attachments of
+  its repositories with it. They used to stay in the database, where nobody could
+  reach them. Those of accounts deleted earlier are left as they are.
+
+### Fixed
+
+- The merge queue moves on at once also when a newer pipeline of the same
+  `concurrency` group cancels the one of a merge group.
+- A pipeline of an older commit that starts late no longer cancels the pipeline of a
+  newer one in its `concurrency` group, nor takes its place in the queue. It is
+  listed as canceled, with the reason in the log of its jobs.
+- A pipeline that failed before its first job is written again after a deadlock of
+  the database.
+- The default branch that a clone gets and the one the pages show are the same again
+  also when the server was killed in the middle of a change. It looks at every
+  repository when it starts, and once a day.
+- `plombir-git-runner` compiles for Windows again.
+
+### Security
+
+- A key, webhook, mirror, collaborator, member or team that is added, and a role that
+  is changed, while the right to do so is being taken away is refused.
+- The bots of a private organization are named in the list of what somebody leaves
+  behind in a repository only to those who may see its members.
+
+## [0.5.1] - 2026-12-28
+
+Comments can be reacted to, a runner can be told to take jobs in containers only,
+and importing issues from GitHub works again. CI follows GitHub Actions more
+closely in how it reads inputs, secrets and names, which changes some results. Two
+migrations run on the first start, so a rollback is a restore from backup; see the
+[v0.5.1 notes](docs/releases/v0.5.1.md).
+
+### Added
+
 - Reactions to the comments of issues and pull requests, line comments included:
   the eight GitHub has, for whoever may comment. In the API they are under
   `…/issues/comments/{comment_id}/reactions` and
@@ -128,6 +190,8 @@ This project records user-facing changes here. The format follows
 - Containers that the embedded runner left are stopped also after a move to external
   runners.
 - What a job had printed before the update from 0.4.6 interrupted it is kept.
+- The end of a long log that says a secret in nearly every line is no longer left
+  out in one job of twenty.
 - The directory of a job that could not be deleted is tried again every six hours,
   and not only at the next start.
 - A cache or an artifact stores a file that has several names once, and many deep
@@ -2573,7 +2637,8 @@ See the [v0.1.1 release notes](docs/releases/v0.1.1.md) for upgrade and
 rollback guidance. Publication of a release does not establish that a registry
 package is publicly accessible.
 
-[Unreleased]: https://github.com/Nettechnologys/plombir-git/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Nettechnologys/plombir-git/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.5.0
 [0.4.6]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.4.6
 [0.4.5]: https://github.com/Nettechnologys/plombir-git/releases/tag/v0.4.5

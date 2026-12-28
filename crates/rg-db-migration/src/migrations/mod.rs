@@ -212,7 +212,9 @@ pub mod m20261226_000021_milestones_that_are_gone;
 pub mod m20261226_000022_live_log_next;
 pub mod m20261227_000001_comment_reactions;
 pub mod m20261227_000010_runner_job_stops_heard_at;
+pub mod m20261228_000001_repository_purges;
 pub mod m20261228_000010_mirror_timed_out_passes;
+pub mod m20261228_000020_pipelines_name_their_sender;
 pub mod m20261228_000030_later_dates_mysql;
 #[cfg(test)]
 mod occupied_names_tests;
@@ -552,7 +554,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20261226_000022_live_log_next::Migration),
             Box::new(m20261227_000001_comment_reactions::Migration),
             Box::new(m20261227_000010_runner_job_stops_heard_at::Migration),
+            Box::new(m20261228_000001_repository_purges::Migration),
             Box::new(m20261228_000010_mirror_timed_out_passes::Migration),
+            Box::new(m20261228_000020_pipelines_name_their_sender::Migration),
             Box::new(m20261228_000030_later_dates_mysql::Migration),
         ]
     }

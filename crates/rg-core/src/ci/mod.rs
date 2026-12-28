@@ -304,6 +304,16 @@ pub struct AttemptNotWaiting {
     pub attempt_id: i64,
 }
 
+/// The merge group a run was to be started for is not the one its queue entry stands at
+/// any more, and the pipeline of the one that is shares its `concurrency.group`. Nothing
+/// was written.
+#[derive(Debug, thiserror::Error)]
+#[error("no pipeline for {commit_sha}: {reason}")]
+pub struct MergeGroupOutdated {
+    pub commit_sha: String,
+    pub reason: String,
+}
+
 /// Another request has let this withheld push run
 /// ([`CiTrigger::trigger_withheld_push`]). Nothing was written; what that one
 /// started is in [`rg_db::ops::withheld_push_ops`].
@@ -635,6 +645,10 @@ pub struct TriggerPipelineParams<'a> {
     /// `None` for every other producer. A schedule run without it selects no
     /// workflow at all — there is no "every scheduled workflow" event.
     pub schedule: Option<ScheduledRun<'a>>,
+    /// Whether a person asked for a run of this very commit, as with a retry. Such a run
+    /// takes its place in a `concurrency.group` whatever is there. One that follows an
+    /// event leaves the pipeline of a newer commit alone: it has come late.
+    pub by_hand: bool,
     pub triggered_by: Option<i64>,
     pub docker_enabled: bool,
     pub external_runners: bool,
@@ -807,6 +821,27 @@ pub struct WorkflowDispatchInput {
     pub options: Vec<String>,
 }
 
+/// Who a pipeline is started for, and whom its webhooks name.
+///
+/// They differ for what a merge of the server's starts: the merge is whoever's had asked
+/// for it, and the pipeline is started for whoever set the server going, if anybody did.
+/// The jobs of a pipeline get their workload identity in the name of `triggered_by`, so
+/// that is not changed for the sake of a webhook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartedBy {
+    pub triggered_by: Option<i64>,
+    pub sender_id: Option<i64>,
+}
+
+impl From<Option<i64>> for StartedBy {
+    fn from(actor_id: Option<i64>) -> Self {
+        Self {
+            triggered_by: actor_id,
+            sender_id: actor_id,
+        }
+    }
+}
+
 /// Identity of an automatic CI run whose repository-owned configuration was
 /// rejected before the normal pipeline graph could be published.
 pub struct ConfigurationFailureParams<'a> {
@@ -819,7 +854,7 @@ pub struct ConfigurationFailureParams<'a> {
     pub commit_sha: &'a str,
     pub ref_name: &'a str,
     pub trigger_type: &'a str,
-    pub triggered_by: Option<i64>,
+    pub by: StartedBy,
     /// The branch this run's `on:` filters would have been matched against —
     /// the same value the producer hands [`TriggerPipelineParams::base_branch`]
     /// on the path that succeeds. See [`publish_configuration_failure`] for why
@@ -986,7 +1021,7 @@ async fn write_failure_once(
         commit_sha,
         ref_name,
         trigger_type,
-        triggered_by,
+        by,
         base_branch,
         head_branch,
         previous_sha,
@@ -1016,14 +1051,14 @@ async fn write_failure_once(
                 }
             }
         }
-        let pipeline = rg_db::ops::pipeline_ops::create_pipeline_row(
+        let pipeline = rg_db::ops::pipeline_ops::create_pipeline_row_sent_by(
             &tx,
             rg_db::ops::pipeline_ops::NewPipeline {
                 repo_id,
                 commit_sha,
                 ref_name,
                 trigger_type,
-                triggered_by,
+                triggered_by: by.triggered_by,
                 concurrency_group: None,
                 dispatch_inputs: None,
                 base_branch,
@@ -1032,6 +1067,7 @@ async fn write_failure_once(
                 schedule: schedule.map(|run| (run.workflow, run.cron)),
                 run_name: text.run_name,
             },
+            by.sender_id,
         )
         .await?;
         let stage = rg_db::ops::pipeline_ops::create_stage(&tx, pipeline.id, text.stage, 0).await?;
@@ -1267,6 +1303,17 @@ pub trait CiTrigger: Send + Sync {
         params: TriggerPipelineParams<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<i64>> + Send + 'a>>;
 
+    /// [`Self::trigger_pipeline`] for an event that is not of `triggered_by`'s making:
+    /// its webhooks name `sender_id`, see [`StartedBy`]. A test double that keeps no
+    /// pipelines inherits one that forgets it.
+    fn trigger_pipeline_sent_by<'a>(
+        &'a self,
+        params: TriggerPipelineParams<'a>,
+        _sender_id: Option<i64>,
+    ) -> Pin<Box<dyn Future<Output = Result<i64>> + Send + 'a>> {
+        self.trigger_pipeline(params)
+    }
+
     /// [`Self::trigger_pipeline`] for a push that was withheld until a person
     /// approved its commit: at most one pipeline for a commit of a branch,
     /// whoever asks and however many at once. The claim of the push
@@ -1473,7 +1520,7 @@ mod configuration_failure_tests {
             commit_sha: "0123456789012345678901234567890123456789",
             ref_name: "refs/heads/main",
             trigger_type: "push",
-            triggered_by: Some(repo.owner_id),
+            by: Some(repo.owner_id).into(),
             base_branch: None,
             head_branch: None,
             previous_sha: None,
@@ -1500,7 +1547,7 @@ mod configuration_failure_tests {
             commit_sha: "0123456789012345678901234567890123456789",
             ref_name: "refs/pull/7/head",
             trigger_type: crate::pull_request::ci::PULL_REQUEST_EVENT,
-            triggered_by: Some(repo.owner_id),
+            by: Some(repo.owner_id).into(),
             base_branch: Some("develop"),
             head_branch: None,
             previous_sha: None,

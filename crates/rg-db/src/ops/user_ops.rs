@@ -2174,6 +2174,8 @@ where
                 .context("db: roll back a refused user delete")?;
             return Err(still_owns.into());
         }
+        // What they leave behind has no foreign key to go by.
+        super::repository_purge_ops::record_of_account(&transaction, id).await?;
 
         let starred = crate::ops::repo_star_ops::list_starred_repo_ids(&transaction, id).await?;
         after_read().await?;

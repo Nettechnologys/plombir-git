@@ -361,6 +361,8 @@ export function runObservability({ cwd = root } = {}) {
   }
 
   const gate = fromResult(sh(`
+    bash scripts/docker-pull.sh "\${IMAGE_PROMETHEUS}" "\${IMAGE_ALERTMANAGER}" "\${GRAFANA_IMAGE}"
+
     shopt -s nullglob
 
     configs=(deploy/prometheus/prometheus*.yml)

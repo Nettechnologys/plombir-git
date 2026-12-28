@@ -671,7 +671,10 @@ const UNSCOPED_ROW_PRIMITIVES: &[UnscopedRowPrimitives] = &[
 /// comment id, and the two that delete a reaction id beside it, scoped calls all
 /// of them — `rg_core::reaction` receives the gated repository's id, and finds
 /// the comment only in it and the reaction only on the comment.
-const CENSUS_TOTAL: usize = 176;
+/// 179 since card_ac4c407823df: `api::orgs::team_leftovers` and
+/// `api::orgs::team_member_leftovers` take a team id, anchored by
+/// `resolve_team_in_org`, and the second a user id beside it, a scoped call.
+const CENSUS_TOTAL: usize = 179;
 
 /// Path parameters that name the gated repository or organisation rather than a
 /// row inside it. A call that carries one of these is carrying the scope.

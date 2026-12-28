@@ -1252,7 +1252,11 @@ pub async fn delete_user(
         deletion_request::keep(repo_root, subject, audit).await?;
         claim_and_delete_user(db, repo_root, blob_storage, oci_storage, user_id, audit).await
     })
-    .await
+    .await?;
+    // Here and not where the row goes: a recovery pass that finishes a deletion
+    // purges what it left itself.
+    crate::repo::purge::purge_in_background(db, repo_root);
+    Ok(())
 }
 
 async fn claim_and_delete_user(
@@ -3214,5 +3218,216 @@ mod account_retirement_race_tests {
             // is that row disappearing with its bytes left behind, which is
             // what the assertion above is about.
         }
+    }
+    /// An issue and a pull request in `repo_id`, each with a comment.
+    async fn threads_in(db: &DatabaseConnection, repo_id: i64, author: i64) {
+        use rg_db::entities::{issue, issue_comment, pr_review, pull_request, review_comment};
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let now = Utc::now();
+        let issue = issue::ActiveModel {
+            repo_id: Set(repo_id),
+            number: Set(1),
+            title: Set("Something private".to_string()),
+            state: Set("open".to_string()),
+            author_id: Set(author),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("create an issue");
+        issue_comment::ActiveModel {
+            issue_id: Set(issue.id),
+            author_id: Set(author),
+            body: Set("words".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("comment on the issue");
+        let pull = pull_request::ActiveModel {
+            repo_id: Set(repo_id),
+            number: Set(1),
+            title: Set("Something private".to_string()),
+            state: Set("open".to_string()),
+            is_draft: Set(false),
+            auto_merge_enabled: Set(false),
+            author_id: Set(author),
+            head_branch: Set("feature".to_string()),
+            base_branch: Set("main".to_string()),
+            head_is_external: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("create a pull request");
+        let review = pr_review::ActiveModel {
+            pr_id: Set(pull.id),
+            repo_id: Set(repo_id),
+            reviewer_id: Set(author),
+            action: Set("comment".to_string()),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("review the pull request");
+        review_comment::ActiveModel {
+            review_id: Set(review.id),
+            pr_id: Set(pull.id),
+            author_id: Set(author),
+            path: Set("a.rs".to_string()),
+            body: Set("words".to_string()),
+            commit_named: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("comment on the pull request");
+    }
+
+    /// The repositories of all the issues, and of all the pull requests.
+    async fn threads_left(db: &DatabaseConnection) -> (Vec<i64>, Vec<i64>) {
+        use rg_db::entities::{issue, pull_request};
+        use sea_orm::{EntityTrait, QueryOrder, QuerySelect};
+
+        let issues = issue::Entity::find()
+            .select_only()
+            .column(issue::Column::RepoId)
+            .order_by_asc(issue::Column::RepoId)
+            .into_tuple()
+            .all(db)
+            .await
+            .expect("read the issues");
+        let pulls = pull_request::Entity::find()
+            .select_only()
+            .column(pull_request::Column::RepoId)
+            .order_by_asc(pull_request::Column::RepoId)
+            .into_tuple()
+            .all(db)
+            .await
+            .expect("read the pull requests");
+        (issues, pulls)
+    }
+
+    /// card_ff84ff3e3a40: the issues and pull requests of an account's repositories go
+    /// after it, also of one deleted long before. What stops in between is gone on with
+    /// by recovery, and the repository somebody else deleted keeps what is in it.
+    #[tokio::test]
+    async fn the_issues_and_pull_requests_of_a_deleted_account_go_after_it() {
+        use sea_orm::ConnectionTrait;
+
+        let db = setup_db().await;
+        let (owner_id, _sandbox, repo_root) = seed_account(&db, "leaving").await;
+        let (other_id, _other_sandbox, _) = seed_account(&db, "staying").await;
+        let storage = LocalBlobStorage::new(&repo_root);
+        let mut ids = Vec::new();
+        for (account, name, deleted) in [
+            (owner_id, "before", true),
+            (owner_id, "live", false),
+            (other_id, "kept", true),
+        ] {
+            let repo = crate::repo::service::create_repo(
+                &db, account, name, None, false, &repo_root, None,
+            )
+            .await
+            .expect("create a repository");
+            threads_in(&db, repo.id, account).await;
+            if deleted {
+                crate::repo::service::delete_repo(
+                    &db,
+                    &repo_root,
+                    &storage,
+                    &oci_storage_for(&repo_root),
+                    &repo,
+                )
+                .await
+                .expect("delete the repository");
+            }
+            ids.push(repo.id);
+        }
+        let [before, live, kept] = ids[..] else {
+            unreachable!()
+        };
+        // An upload that came to its end after the repository was deleted.
+        let late = repo_root.join(format!("attachments/{before}/late/notes.txt"));
+        std::fs::create_dir_all(late.parent().unwrap()).unwrap();
+        std::fs::write(&late, b"words").unwrap();
+        let delete = || async {
+            delete_user(
+                &db,
+                &repo_root,
+                &storage,
+                &oci_storage_for(&repo_root),
+                owner_id,
+                &crate::audit::AuditEvent::of_a_test(),
+            )
+            .await
+        };
+        let stop = |table: &str| {
+            format!(
+                "CREATE TRIGGER stop BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'stop'); \
+                 END"
+            )
+        };
+
+        // The account stays, and so does everything in the repository it deleted before.
+        db.execute_unprepared(&stop("users")).await.unwrap();
+        delete().await.expect_err("the account cannot go");
+        assert!(user_ops::user_namespace_is_open(&db, owner_id)
+            .await
+            .unwrap());
+        let all = vec![before, live, kept];
+        assert_eq!(threads_left(&db).await, (all.clone(), all.clone()));
+        assert!(late.exists());
+        db.execute_unprepared("DROP TRIGGER stop").await.unwrap();
+
+        // It goes, and what it left goes after it, in each repository as far as the
+        // first pull request: that one does not go does not keep the others back.
+        db.execute_unprepared(&stop("pull_requests")).await.unwrap();
+        delete().await.expect("the account is deleted all the same");
+        assert!(user_ops::find_by_id(&db, owner_id).await.unwrap().is_none());
+        let stopped = (vec![kept], all);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while threads_left(&db).await != stopped {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the issues of both repositories go in the background");
+        assert!(late.exists());
+        // Until the last of them is let go, it is in use.
+        let locks = [before, live].map(|id| (id, Subject::Repository(id)));
+        for (id, repository) in locks {
+            let lock = operation_lock::wait(&repo_root, repository).await;
+            drop(lock.unwrap_or_else(|error| panic!("the purge of {id} ends: {error:#}")));
+        }
+        db.execute_unprepared("DROP TRIGGER stop").await.unwrap();
+
+        let recovered = || async {
+            crate::deletion_recovery::recover_interrupted_storage_at(
+                &db,
+                &repo_root,
+                std::time::Duration::ZERO,
+            )
+            .await
+        };
+        let report = recovered().await;
+        assert_eq!(report.purged_repositories, 2, "{report:?}");
+        assert_eq!(threads_left(&db).await, (vec![kept], vec![kept]));
+        assert!(!late.exists(), "the file of an attachment is still there");
+        assert_eq!(
+            recovered().await,
+            crate::deletion_recovery::RecoveryReport::default(),
+            "there is nothing left to do"
+        );
     }
 }

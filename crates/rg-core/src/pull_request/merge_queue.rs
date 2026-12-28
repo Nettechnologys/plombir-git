@@ -1463,7 +1463,7 @@ async fn settle_refused_merge_group_config(
             commit_sha: group_sha,
             ref_name: group_ref,
             trigger_type: "merge_group",
-            triggered_by: Some(entry.enqueued_by_id),
+            by: Some(entry.enqueued_by_id).into(),
             // `merge_group` shares the `on: pull_request` filter and the ref
             // above is the synthetic group ref, so the branch the filter is
             // about is the one the queue merges into — the same value the
@@ -2219,6 +2219,7 @@ async fn ensure_merge_group_ci(
             let triggered = ci
                 .trigger
                 .trigger_pipeline(crate::ci::TriggerPipelineParams {
+                    by_hand: false,
                     db,
                     repo_root,
                     repo_path: &repo_path,
@@ -2259,6 +2260,17 @@ async fn ensure_merge_group_ci(
                         "CI config selected no jobs for this merge group"
                     );
                     return Ok(MergeGroupState::Ready { head_sha });
+                }
+                // Another pass has built the group of this entry anew. The entry is
+                // that one's.
+                Err(error) if error.is::<crate::ci::MergeGroupOutdated>() => {
+                    tracing::info!(
+                        entry_id = entry.id,
+                        ref_name = %group_ref,
+                        error = %format!("{error:#}"),
+                        "another pass over the merge queue has taken this entry on"
+                    );
+                    return Ok(MergeGroupState::Abandoned);
                 }
                 Err(error) => {
                     return settle_refused_merge_group_config(
@@ -6147,6 +6159,7 @@ mod fork_merge_group_approval_tests {
             if change == "permission" {
                 rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(
                     &f.db,
+                    None,
                     f.repository.id,
                     approver.id,
                 )
@@ -6203,7 +6216,7 @@ mod fork_merge_group_approval_tests {
 
     async fn set_source_role(f: &Fixture, user_id: i64, role: Option<&str>) {
         let source_id = f.pr.head_repo_id.unwrap();
-        rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(&f.db, source_id, user_id)
+        rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(&f.db, None, source_id, user_id)
             .await
             .unwrap();
         if let Some(role) = role {
@@ -6884,6 +6897,60 @@ mod stuck_entry_tests {
         .expect("enqueue again")
         .expect("the pull request is there");
         assert_eq!(failing_since(&fixture).await, None, "another request");
+    }
+
+    /// CI that tells the pass its merge group was built anew by another one.
+    struct Outdated;
+
+    impl crate::ci::CiTrigger for Outdated {
+        fn has_ci_config(&self, _path: &Path, _sha: &str) -> bool {
+            true
+        }
+
+        fn has_workflow_for_event(&self, _query: crate::ci::WorkflowEventQuery<'_>) -> bool {
+            true
+        }
+
+        fn trigger_pipeline<'a>(
+            &'a self,
+            params: crate::ci::TriggerPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64>> + Send + 'a>> {
+            Box::pin(async move {
+                Err(anyhow::Error::new(crate::ci::MergeGroupOutdated {
+                    commit_sha: params.commit_sha.to_string(),
+                    reason: "the merge group was built anew".to_string(),
+                }))
+            })
+        }
+
+        fn resume_pipeline<'a>(
+            &'a self,
+            _params: crate::ci::ResumePipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            unreachable!("nothing is resumed")
+        }
+    }
+
+    /// The entry is the other pass's then: it stays queued, and nobody is told that it
+    /// failed.
+    #[tokio::test]
+    async fn an_entry_whose_merge_group_another_pass_built_anew_stays_in_the_queue() {
+        let fixture = fixture("queue-outdated-group").await;
+        make_mergeable(&fixture).await;
+        let run = process_repository_with_ci(
+            &fixture.db,
+            &fixture.repo_root,
+            &fixture.repository,
+            &ci(&Outdated),
+        )
+        .await;
+        assert!(run.error.is_none(), "{:?}", run.error);
+        assert!(run.done.failed.is_empty(), "{:?}", run.done);
+        let entry = first_entry(&fixture).await;
+        assert_eq!(
+            (entry.status.as_str(), entry.merge_group_pipeline_id),
+            ("queued", None)
+        );
     }
 
     type Meanwhile<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;

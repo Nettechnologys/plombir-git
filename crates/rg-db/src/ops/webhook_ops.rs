@@ -82,6 +82,8 @@ pub async fn list_by_scope(
 ///
 /// The owner is read before the row is written, a shape SQLite refuses while
 /// anyone else writes (see `crate::contention`), so the transaction is re-run.
+/// Whoever a scoped webhook names as its author has to administer its owner when
+/// it is written ([`super::administration_ops`]).
 pub async fn create_webhook(db: &DatabaseConnection, model: WebhookActiveModel) -> Result<Webhook> {
     crate::contention::retry_transaction("create a webhook", || {
         create_webhook_once(db, model.clone())
@@ -118,10 +120,12 @@ async fn create_webhook_once(
         ActiveValue::Set(id) | ActiveValue::Unchanged(id) => *id,
         ActiveValue::NotSet => anyhow::bail!("{owner} webhook scope id was not set"),
     };
-    let transaction = db
-        .begin()
-        .await
-        .context("db: begin scoped webhook create")?;
+    let by = model.created_by_id.clone().take().flatten();
+    let transaction = if owner == "organization" {
+        super::administration_ops::begin_in_organization(db, owner_id, by).await?
+    } else {
+        super::administration_ops::begin_in_repository(db, owner_id, by).await?
+    };
     let lock = db.get_database_backend() != DatabaseBackend::Sqlite;
     let active = if owner == "organization" {
         let mut query = organization::Entity::find_by_id(owner_id)
