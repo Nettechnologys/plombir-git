@@ -15,6 +15,7 @@ use super::pack_end::OnePack;
 use super::push_checks::{commits_named, tip_kinds, Move, PushedHistory, Suspects};
 use super::ClientRefusal;
 use crate::pkt_line::{read_pkt_line, write_flush, write_pkt_line, PktLine};
+use crate::ref_transaction::{change_refs, RefChange, Refused, Unfinished, Was};
 use crate::refname::{check_new_refname_length, validate_refname};
 use crate::sideband;
 use crate::signatures::CheckEnd;
@@ -900,9 +901,28 @@ pub const CURRENT_BRANCH_DELETION: &str = "refusing to delete the current branch
 /// The `ng` reason for a deletion refused because `HEAD` could not be read.
 const CURRENT_BRANCH_UNKNOWN: &str = "deletion check could not run on the server";
 
+/// Refuse every command for a ref that the push names more than once: which of them
+/// would be the last is nobody's guess. As in git 2.56, a ref may be deleted and
+/// created anew, which is done in this order.
+fn refuse_repeated_refs(updates: &mut [RefUpdate]) {
+    let mut times = std::collections::HashMap::new();
+    for update in updates.iter().filter(|update| update.status == "ok") {
+        *times
+            .entry((update.refname.clone(), deletes(update)))
+            .or_insert(0_usize) += 1;
+    }
+    for update in updates.iter_mut().filter(|update| update.status == "ok") {
+        if times[&(update.refname.clone(), deletes(update))] > 1 {
+            update.status = "error".to_string();
+            update.message = format!("multiple updates for ref '{}' not allowed", update.refname);
+        }
+    }
+}
+
 /// Apply the caller's refusals and the deletion rules to every command that
 /// is still `ok`.
 fn enforce_ref_rules(repo_path: &Path, updates: &mut [RefUpdate], policy: &PushPolicy) {
+    refuse_repeated_refs(updates);
     if let Some(scope) = &policy.write_ref_scope {
         if refuse_outside_write_scope(scope, updates) {
             return;
@@ -919,12 +939,12 @@ fn enforce_ref_rules(repo_path: &Path, updates: &mut [RefUpdate], policy: &PushP
         }
     }
 
-    let deletes = |update: &RefUpdate| update.status == "ok" && update.new_sha == NULL_SHA1;
-    if !updates.iter().any(deletes) {
+    let to_delete = |update: &RefUpdate| update.status == "ok" && deletes(update);
+    if !updates.iter().any(to_delete) {
         return;
     }
     let current = current_branch(repo_path);
-    for update in updates.iter_mut().filter(|update| deletes(update)) {
+    for update in updates.iter_mut().filter(|update| to_delete(update)) {
         if let Some((_, message)) = policy
             .undeletable_refs
             .iter()
@@ -1260,28 +1280,125 @@ async fn check_and_write_refs(
     .await
 }
 
+/// How long a push may look for the refs that cannot be written. Every look waits for a
+/// lock that was left behind, and a push has as many refs as it likes.
+const REFUSED_REF_SEARCH: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn write_ref_updates(repo_path: &Path, updates: &mut [RefUpdate]) {
-    let mut accepted = updates
+    let accepted = updates
         .iter_mut()
         .filter(|update| update.status == "ok")
-        .peekable();
-    if accepted.peek().is_none() {
+        .filter_map(|update| match well_formed(update) {
+            Ok(()) => Some(update),
+            Err(error) => {
+                not_written(update, &error);
+                None
+            }
+        });
+    // As git does: a branch may take the place of one that goes, `a` that of `a/b`.
+    let (mut deleted, mut set): (Vec<_>, Vec<_>) = accepted.partition(|update| deletes(update));
+    let give_up = std::time::Instant::now() + REFUSED_REF_SEARCH;
+    write_accepted(repo_path, &mut deleted, give_up);
+    write_accepted(repo_path, &mut set, give_up);
+}
+
+fn deletes(update: &RefUpdate) -> bool {
+    update.new_sha == NULL_SHA1
+}
+
+fn well_formed(update: &RefUpdate) -> Result<()> {
+    validate_refname(&update.refname).context("invalid receive-pack refname")?;
+    validate_wire_object_id(&update.old_sha)?;
+    validate_wire_object_id(&update.new_sha)
+}
+
+fn not_written(update: &mut RefUpdate, error: &anyhow::Error) {
+    tracing::warn!(refname = %update.refname, error = %format!("{error:#}"),
+        "a ref of a push was not written");
+    let what = if deletes(update) { "delete" } else { "update" };
+    update.status = "error".to_string();
+    update.message = format!("failed to {what} ref {}", update.refname);
+}
+
+/// Write all of `updates`, which are all deletions or none is, at once: a push of many
+/// branches is one git and not one for each. Each is answered for itself, so if one of
+/// them stands in the way it is looked for among ever fewer, and the others are
+/// written. After `give_up` nothing more is tried.
+///
+/// `ok` is for a push that has itself moved the ref from its old value to the new one:
+/// the hooks run on it. A ref that somebody else has moved there is refused.
+fn write_accepted(repo_path: &Path, updates: &mut [&mut RefUpdate], give_up: std::time::Instant) {
+    if updates.is_empty() {
         return;
     }
-    let repo = crate::repository::open(repo_path).context("failed to open repository");
-    for update in accepted {
-        let written = match &repo {
-            Ok(repo) => update_ref(repo, &update.refname, &update.old_sha, &update.new_sha),
-            Err(error) => Err(anyhow::anyhow!("{error}")),
-        };
-        match written {
-            Ok(()) => update.message = "ok".to_string(),
-            Err(error) => {
-                update.status = "error".to_string();
-                update.message = error.to_string();
+    let written = change_refs_of(repo_path, updates);
+    match written {
+        Ok(()) => {
+            for update in updates {
+                update.message = "ok".to_string();
             }
         }
+        Err(error) if error.is::<Refused>() && updates.len() > 1 => {
+            let (first, rest) = updates.split_at_mut(updates.len() / 2);
+            for half in [first, rest] {
+                if std::time::Instant::now() < give_up {
+                    write_accepted(repo_path, half, give_up);
+                } else {
+                    half.iter_mut()
+                        .for_each(|update| not_written(update, &error));
+                }
+            }
+        }
+        Err(error) if error.is::<Unfinished>() => answer_from_disk(repo_path, updates, &error),
+        Err(error) => updates
+            .iter_mut()
+            .for_each(|update| not_written(update, &error)),
     }
+}
+
+/// Answer for `updates` that git had begun to write when it failed.
+///
+/// All of them were locked then, and at their old values. The new ones are written in
+/// this order: one that is where it was to go behind one that is not was moved by
+/// somebody else, once the locks were gone. Of the refs that are deleted no order is
+/// known.
+fn answer_from_disk(repo_path: &Path, updates: &mut [&mut RefUpdate], error: &anyhow::Error) {
+    let mut others_are_written = true;
+    for update in updates {
+        let now = crate::repository::open(repo_path).and_then(|repo| {
+            Ok(repo
+                .try_find_reference(&update.refname)?
+                .and_then(|found| found.target().try_id().map(|id| id.to_string())))
+        });
+        let written = match &now {
+            Ok(None) => deletes(update),
+            Ok(Some(now)) => *now == update.new_sha,
+            Err(_) => false,
+        };
+        if written && others_are_written {
+            update.message = "ok".to_string();
+        } else {
+            not_written(update, error);
+        }
+        others_are_written &= written || deletes(update);
+    }
+}
+
+/// Each ref is changed only if it still is at the old value from the wire.
+fn change_refs_of(repo_path: &Path, updates: &[&mut RefUpdate]) -> Result<()> {
+    let changes = updates
+        .iter()
+        .map(|update| RefChange {
+            name: &update.refname,
+            to: (update.new_sha != NULL_SHA1).then_some(&update.new_sha),
+            was: if update.old_sha == NULL_SHA1 {
+                Was::Missing
+            } else {
+                Was::At(&update.old_sha)
+            },
+        })
+        .collect::<Vec<_>>();
+    change_refs(repo_path, &changes, "update via receive-pack", None)
 }
 
 /// The final publication owns both the writes and their cancellation sink.
@@ -2301,6 +2418,7 @@ fn tips_connected(repo_path: &Path, tips: &[String], env: &[(&str, &str)]) -> Re
     // blobs included, and dies on a missing one — git's own `check_connected`
     // runs exactly this. `--verify-objects` would additionally inflate every
     // blob, which costs a second read of the whole push for nothing more.
+    let env = [env, &[crate::kept_refs::SKIP_GONE_REFS]].concat();
     let output = crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -2314,7 +2432,7 @@ fn tips_connected(repo_path: &Path, tips: &[String], env: &[(&str, &str)]) -> Re
                 "--all",
             ],
             Some(repo_path),
-            env,
+            &env,
             (tips.join("\n") + "\n").as_bytes(),
         )?;
     Ok(output.success())
@@ -2885,58 +3003,6 @@ where
             .await
             .context("failed to write incoming pack stream")?;
     }
-}
-
-/// Update a ref to point to a new SHA using the old value from the wire as a
-/// compare-and-swap precondition.
-fn update_ref(repo: &gix::Repository, refname: &str, old_sha: &str, new_sha: &str) -> Result<()> {
-    validate_refname(refname).context("invalid receive-pack refname")?;
-    validate_wire_object_id(old_sha)?;
-    validate_wire_object_id(new_sha)?;
-
-    if new_sha == NULL_SHA1 {
-        return delete_ref(repo, refname, old_sha);
-    }
-    let object_id = gix::ObjectId::from_hex(new_sha.as_bytes())
-        .map_err(|e| anyhow::anyhow!("invalid SHA: {}", e))?;
-
-    let expected = if old_sha == NULL_SHA1 {
-        gix::refs::transaction::PreviousValue::MustNotExist
-    } else {
-        let old_object_id = gix::ObjectId::from_hex(old_sha.as_bytes())
-            .map_err(|e| anyhow::anyhow!("invalid old SHA: {}", e))?;
-        gix::refs::transaction::PreviousValue::MustExistAndMatch(gix::refs::Target::Object(
-            old_object_id,
-        ))
-    };
-
-    repo.reference(refname, object_id, expected, "update via receive-pack")
-        .map_err(|e| anyhow::anyhow!("failed to update ref {}: {}", refname, e))?;
-
-    Ok(())
-}
-
-/// Delete `refname` if it still holds `old_sha` — the same compare-and-swap an
-/// update gets, so a deletion racing another push removes nothing it did not
-/// see.
-fn delete_ref(repo: &gix::Repository, refname: &str, old_sha: &str) -> Result<()> {
-    use gix::refs::transaction::{Change, PreviousValue, RefEdit, RefLog};
-
-    let old_object_id = gix::ObjectId::from_hex(old_sha.as_bytes())
-        .map_err(|e| anyhow::anyhow!("invalid old SHA: {}", e))?;
-    let name: gix::refs::FullName = refname
-        .try_into()
-        .map_err(|e| anyhow::anyhow!("invalid refname {refname}: {e}"))?;
-    repo.edit_reference(RefEdit {
-        change: Change::Delete {
-            expected: PreviousValue::MustExistAndMatch(gix::refs::Target::Object(old_object_id)),
-            log: RefLog::AndReference,
-        },
-        name,
-        deref: false,
-    })
-    .map_err(|e| anyhow::anyhow!("failed to delete ref {}: {}", refname, e))?;
-    Ok(())
 }
 
 /// Send the response back to the client using the report-status protocol —
@@ -3549,38 +3615,260 @@ mod ref_advertisement_tests {
 
 #[cfg(test)]
 mod ref_update_cas_tests {
-    use super::{update_ref, NULL_SHA1};
+    use super::{
+        answer_from_disk, enforce_ref_rules, write_accepted, write_ref_updates, PushPolicy,
+        RefUpdate, NULL_SHA1,
+    };
+
+    /// The commits `0..count` of a repository that has no refs.
+    fn repository(dir: &std::path::Path, count: usize) -> (std::path::PathBuf, Vec<String>) {
+        let bare = dir.join("cas.git");
+        gix::init_bare(&bare).unwrap();
+        let gateway = crate::cli_gateway::global_gateway();
+        let commits: String = (0..count)
+            .map(|n| {
+                format!(
+                    "commit refs/made\nmark :{0}\ncommitter a <a> {n} +0000\ndata 0\n",
+                    n + 1
+                )
+            })
+            .collect();
+        let made = gateway.as_ref().unwrap().run_with_input(
+            &["fast-import", "--quiet", "--export-marks=made"],
+            Some(&bare),
+            &[],
+            format!("{commits}\nreset refs/made\nfrom {NULL_SHA1}\n").as_bytes(),
+        );
+        made.unwrap().ensure_success().unwrap();
+        let made = std::fs::read_to_string(bare.join("made")).unwrap();
+        let commits = made.lines().map(|line| line[line.len() - 40..].into());
+        (bare.clone(), commits.collect())
+    }
+
+    fn updates(commands: &[(&str, &str, &str)]) -> Vec<RefUpdate> {
+        commands
+            .iter()
+            .map(|(refname, old_sha, new_sha)| RefUpdate {
+                refname: refname.to_string(),
+                old_sha: old_sha.to_string(),
+                new_sha: new_sha.to_string(),
+                status: "ok".to_string(),
+                message: String::new(),
+            })
+            .collect()
+    }
+
+    /// Push `(refname, old, new)`, and what the client hears of each.
+    fn push(bare: &std::path::Path, commands: &[(&str, &str, &str)]) -> Vec<String> {
+        let mut updates = updates(commands);
+        enforce_ref_rules(bare, &mut updates, &PushPolicy::default());
+        write_ref_updates(bare, &mut updates);
+        answers(updates)
+    }
+
+    fn answers(updates: Vec<RefUpdate>) -> Vec<String> {
+        updates
+            .into_iter()
+            .map(|update| format!("{} {}", update.status, update.message))
+            .collect()
+    }
+
+    fn refs(bare: &std::path::Path) -> Vec<(String, String)> {
+        let mut refs = crate::kept_refs::under_blocking(bare, "refs/").unwrap();
+        refs.sort();
+        refs
+    }
 
     #[test]
     fn ref_update_compares_the_wire_old_sha_before_publishing() {
         let dir = tempfile::tempdir().unwrap();
-        let repo_path = dir.path().join("cas.git");
-        gix::init_bare(&repo_path).unwrap();
-        let repo = crate::repository::open(&repo_path).unwrap();
+        let (bare, made) = repository(dir.path(), 3);
+        let [first, second, stale] = [0, 1, 2].map(|n| made[n].as_str());
+        const MAIN: &str = "refs/heads/main";
+        let refused = "error failed to update ref refs/heads/main";
 
-        let first = "1".repeat(40);
-        let second = "2".repeat(40);
-        let stale = "3".repeat(40);
+        assert_eq!(push(&bare, &[(MAIN, NULL_SHA1, first)]), ["ok ok"]);
+        // A second creator must not overwrite it. Nor has one that brings the same
+        // created anything, and `ok` would run the hooks for it.
+        assert_eq!(push(&bare, &[(MAIN, NULL_SHA1, stale)]), [refused]);
+        assert_eq!(push(&bare, &[(MAIN, NULL_SHA1, first)]), [refused]);
+        assert_eq!(push(&bare, &[(MAIN, first, second)]), ["ok ok"]);
+        assert_eq!(push(&bare, &[(MAIN, first, second)]), [refused]);
+        assert_eq!(push(&bare, &[(MAIN, first, stale)]), [refused]);
+        let kept = [(MAIN.to_string(), second.to_string())];
+        assert_eq!(refs(&bare), kept, "the losing update must not move the ref");
+    }
 
-        update_ref(&repo, "refs/heads/main", NULL_SHA1, &first).unwrap();
-        assert!(
-            update_ref(&repo, "refs/heads/main", NULL_SHA1, &stale).is_err(),
-            "a second creator must not overwrite the reference"
+    /// One that is refused keeps none of the others back, and they are written in the
+    /// order they came in: `a/b` has no place before `a` is gone.
+    #[test]
+    fn each_ref_of_a_push_is_answered_for_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bare, made) = repository(dir.path(), 2);
+        let (first, second) = (made[0].as_str(), made[1].as_str());
+        let set = [
+            ("refs/heads/a", NULL_SHA1, first),
+            ("refs/heads/moved", NULL_SHA1, second),
+        ];
+        assert_eq!(push(&bare, &set), ["ok ok", "ok ok"]);
+
+        let answers = push(
+            &bare,
+            &[
+                ("refs/heads/a", first, NULL_SHA1),
+                ("refs/heads/a/b", NULL_SHA1, first),
+                ("refs/heads/moved", first, NULL_SHA1),
+                ("refs/heads/new", NULL_SHA1, second),
+                ("refs/heads/moved/not", NULL_SHA1, second),
+                ("refs/heads/no..name", NULL_SHA1, second),
+            ],
+        );
+        assert_eq!(
+            answers,
+            [
+                "ok ok",
+                "ok ok",
+                "error failed to delete ref refs/heads/moved",
+                "ok ok",
+                "error failed to update ref refs/heads/moved/not",
+                "error failed to update ref refs/heads/no..name",
+            ]
+        );
+        let there = [("a/b", first), ("moved", second), ("new", second)]
+            .map(|(name, at)| (format!("refs/heads/{name}"), at.to_string()));
+        assert_eq!(refs(&bare), there);
+    }
+
+    /// What stock git answers, 2.56 at least; before that it wrote them in turn.
+    #[test]
+    fn a_ref_is_named_once_in_a_push_or_deleted_and_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bare, made) = repository(dir.path(), 3);
+        let [first, second, third] = [0, 1, 2].map(|n| made[n].as_str());
+        const REF: &str = "refs/heads/topic";
+        assert_eq!(push(&bare, &[(REF, NULL_SHA1, first)]), ["ok ok"]);
+
+        let twice = "error multiple updates for ref 'refs/heads/topic' not allowed";
+        for (old, new) in [(first, second), (first, third), (second, third)] {
+            let answers = push(
+                &bare,
+                &[
+                    (REF, first, second),
+                    ("refs/heads/other", NULL_SHA1, first),
+                    (REF, old, new),
+                    ("refs/heads/other", first, NULL_SHA1),
+                ],
+            );
+            // `other` is created in every round and deleted in none: it goes first.
+            let gone = "error failed to delete ref refs/heads/other";
+            assert_eq!(answers, [twice, "ok ok", twice, gone]);
+            assert_eq!(
+                push(&bare, &[("refs/heads/other", first, NULL_SHA1)]),
+                ["ok ok"]
+            );
+            assert_eq!(refs(&bare), [(REF.to_string(), first.to_string())]);
+        }
+
+        let anew = push(&bare, &[(REF, NULL_SHA1, second), (REF, first, NULL_SHA1)]);
+        assert_eq!(anew, ["ok ok", "ok ok"]);
+        assert_eq!(refs(&bare), [(REF.to_string(), second.to_string())]);
+    }
+
+    /// `a` takes the place of `a/b`, though the client names it first and another ref
+    /// is refused.
+    #[test]
+    fn a_branch_takes_the_place_of_those_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bare, made) = repository(dir.path(), 2);
+        let (first, second) = (made[0].as_str(), made[1].as_str());
+        const BELOW: &str = "refs/heads/a/b";
+        assert_eq!(push(&bare, &[(BELOW, NULL_SHA1, first)]), ["ok ok"]);
+        let answers = push(
+            &bare,
+            &[
+                ("refs/heads/a", NULL_SHA1, second),
+                (BELOW, first, NULL_SHA1),
+                ("refs/heads/other", first, second),
+            ],
+        );
+        let refused = "error failed to update ref refs/heads/other";
+        assert_eq!(answers, ["ok ok", "ok ok", refused]);
+        assert_eq!(
+            refs(&bare),
+            [("refs/heads/a".to_string(), second.to_string())]
+        );
+    }
+
+    /// Git had all the locks and failed at the third ref: what is written is `ok`, for
+    /// the hooks run on it, and nothing else is.
+    #[test]
+    fn a_push_that_fails_halfway_is_answered_as_far_as_it_got() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bare, made) = repository(dir.path(), 2);
+        let (first, second) = (made[0].as_str(), made[1].as_str());
+        assert_eq!(
+            push(&bare, &[("refs/heads/gone", NULL_SHA1, first)]),
+            ["ok ok"]
+        );
+        let config = std::fs::read_to_string(bare.join("config")).unwrap();
+        let logs = "[core]\n\tlogAllRefUpdates = always\n";
+        std::fs::write(bare.join("config"), config + logs).unwrap();
+        // No log can be written where there is a directory.
+        let in_the_way = bare.join("logs/refs/heads/2/in-the-way");
+        std::fs::create_dir_all(&in_the_way).unwrap();
+        std::fs::write(in_the_way.join("file"), "").unwrap();
+
+        let said = push(
+            &bare,
+            &[
+                ("refs/heads/1", NULL_SHA1, first),
+                ("refs/heads/2", NULL_SHA1, first),
+                ("refs/heads/3", NULL_SHA1, first),
+                ("refs/heads/gone", first, NULL_SHA1),
+            ],
+        );
+        let written: Vec<_> = refs(&bare).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(written, ["refs/heads/1"]);
+        let refused = |n| format!("error failed to update ref refs/heads/{n}");
+        assert_eq!(said[1..3], [refused(2), refused(3)]);
+        assert_eq!([&said[0], &said[3]], ["ok ok", "ok ok"]);
+
+        // Somebody else has moved the last one since, to the same commit.
+        let mut half = updates(&[
+            ("refs/heads/1", second, first),
+            ("refs/heads/2", NULL_SHA1, first),
+            ("refs/heads/1", second, first),
+        ]);
+        let failed = anyhow::anyhow!("stopped");
+        answer_from_disk(&bare, &mut half.iter_mut().collect::<Vec<_>>(), &failed);
+        let refused_too = "error failed to update ref refs/heads/1".to_string();
+        assert_eq!(
+            answers(half),
+            ["ok ok".to_string(), refused(2), refused_too]
         );
 
-        update_ref(&repo, "refs/heads/main", &first, &second).unwrap();
-        assert!(
-            update_ref(&repo, "refs/heads/main", &first, &stale).is_err(),
-            "a stale writer must lose the compare-and-swap"
-        );
+        let mut deleted = updates(&[
+            ("refs/heads/1", first, NULL_SHA1),
+            ("refs/heads/gone", first, NULL_SHA1),
+        ]);
+        answer_from_disk(&bare, &mut deleted.iter_mut().collect::<Vec<_>>(), &failed);
+        let refused = "error failed to delete ref refs/heads/1";
+        assert_eq!(answers(deleted), [refused, "ok ok"]);
+    }
 
-        let actual = gix::open(&repo_path)
-            .unwrap()
-            .find_reference("refs/heads/main")
-            .unwrap()
-            .id()
-            .to_string();
-        assert_eq!(actual, second, "the losing update must not move the ref");
+    /// A lock that was left behind costs every look for it five seconds.
+    #[test]
+    fn a_push_does_not_look_for_refused_refs_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bare, made) = repository(dir.path(), 2);
+        let mut updates = updates(&[
+            ("refs/heads/good", NULL_SHA1, &made[0]),
+            ("refs/heads/none", &made[0], &made[1]),
+        ]);
+        let mut together: Vec<_> = updates.iter_mut().collect();
+        write_accepted(&bare, &mut together, std::time::Instant::now());
+        assert!(updates.iter().all(|update| update.status == "error"));
+        assert_eq!(refs(&bare), []);
     }
 }
 

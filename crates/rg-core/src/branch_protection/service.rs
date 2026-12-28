@@ -145,10 +145,11 @@ async fn rules_a_direct_push_bypasses(
 /// The field of a rule a refused check name was given in.
 const CHECK_FIELD: &str = "required_status_checks";
 
-/// Create a branch protection rule.
+/// Create a branch protection rule for `by`, an administrator of the repository.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_protection(
     db: &DatabaseConnection,
+    by: Option<i64>,
     owner: &str,
     repo_name: &str,
     branch_name: String,
@@ -220,7 +221,7 @@ pub async fn create_protection(
         updated_at: Set(Utc::now()),
     };
 
-    protected_branch_ops::create_with_push_grants(db, model, allowed_push_user_ids)
+    protected_branch_ops::create_with_push_grants(db, by, model, allowed_push_user_ids)
         .await
         .map_err(|error| {
             if rg_db::is_unique_violation_anyhow(&error) {
@@ -277,6 +278,7 @@ pub async fn get_protection_for_repo(
 #[allow(clippy::too_many_arguments)]
 async fn update_protection_after_read<F, Fut>(
     db: &DatabaseConnection,
+    by: Option<i64>,
     mut protection: ProtectedBranch,
     require_pr: Option<bool>,
     require_status_check: Option<bool>,
@@ -329,7 +331,7 @@ where
     }
     protection.updated_at = Utc::now();
 
-    match protected_branch_ops::update_with_push_grants(db, protection, allowed_push_user_ids)
+    match protected_branch_ops::update_with_push_grants(db, by, protection, allowed_push_user_ids)
         .await
         .map_err(classify_grant_write_error)?
     {
@@ -345,6 +347,7 @@ pub async fn update_protection_for_repo(
     owner: &str,
     repo_name: &str,
     protection_id: i64,
+    by: Option<i64>,
     require_pr: Option<bool>,
     require_status_check: Option<bool>,
     required_status_checks: Option<Vec<String>>,
@@ -370,6 +373,7 @@ pub async fn update_protection_for_repo(
     )?;
     update_protection_after_read(
         db,
+        by,
         protection,
         require_pr,
         require_status_check,
@@ -389,8 +393,12 @@ pub async fn update_protection_for_repo(
 /// The caller's scope check and this `DELETE` are two statements, so a
 /// concurrent delete can empty the row out from under it; zero rows reports
 /// `not_found` rather than confirming a deletion this call did not perform.
-async fn delete_protection(db: &DatabaseConnection, protection_id: i64) -> Result<()> {
-    if protected_branch_ops::delete_by_id(db, protection_id).await? {
+async fn delete_protection(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    protection_id: i64,
+) -> Result<()> {
+    if protected_branch_ops::delete_by_id(db, by, protection_id).await? {
         Ok(())
     } else {
         Err(crate::error::not_found("branch protection rule"))
@@ -403,9 +411,10 @@ pub async fn delete_protection_for_repo(
     owner: &str,
     repo_name: &str,
     protection_id: i64,
+    by: Option<i64>,
 ) -> Result<()> {
     get_protection_for_repo(db, owner, repo_name, protection_id).await?;
-    delete_protection(db, protection_id).await
+    delete_protection(db, by, protection_id).await
 }
 
 // `check_push_allowed` used to live here: a second, drifted copy of the push
@@ -975,6 +984,7 @@ mod update_delete_tests {
         .expect("create repository");
         let protection = protected_branch_ops::create_with_push_grants(
             &db,
+            None,
             protected_branch::ActiveModel {
                 id: NotSet,
                 repo_id: Set(repo.id),
@@ -1005,6 +1015,7 @@ mod update_delete_tests {
 
         let error = update_protection_after_read(
             &db,
+            None,
             protection,
             Some(false),
             None,
@@ -1016,7 +1027,7 @@ mod update_delete_tests {
             Some(vec![replacement_id]),
             || async {
                 assert!(
-                    protected_branch_ops::delete_by_id(&db, protection_id).await?,
+                    protected_branch_ops::delete_by_id(&db, None, protection_id).await?,
                     "the injected DELETE must remove the protected branch"
                 );
                 Ok(())
@@ -1138,6 +1149,7 @@ mod update_delete_tests {
 
         let updated = update_protection_after_read(
             &db,
+            None,
             protection,
             Some(false),
             Some(true),

@@ -1142,9 +1142,11 @@ fn users_containing(backend: sea_orm::DatabaseBackend, query: &str) -> Option<se
     Some(sea_orm::Condition::all().add(condition))
 }
 
-/// Update any user's profile fields (admin only).
+/// Update any user's profile fields for `by`, an administrator of the instance
+/// ([`user_ops::update_by_administrator`]).
 pub async fn update_user_admin(
     db: &DatabaseConnection,
+    by: i64,
     target_user_id: i64,
     display_name: Option<Option<String>>,
     bio: Option<Option<String>>,
@@ -1153,10 +1155,17 @@ pub async fn update_user_admin(
 ) -> Result<UserInfo> {
     // Absence crosses the rg-db boundary as a value; this layer can give it the
     // typed domain meaning that the HTTP error classifier maps to a safe 404.
-    let Some(updated) =
-        user_ops::update_by_id(db, target_user_id, display_name, bio, is_admin, is_active)
-            .await
-            .map_err(last_administrator_is_a_conflict)?
+    let Some(updated) = user_ops::update_by_administrator(
+        db,
+        by,
+        target_user_id,
+        display_name,
+        bio,
+        is_admin,
+        is_active,
+    )
+    .await
+    .map_err(last_administrator_is_a_conflict)?
     else {
         return Err(crate::error::not_found("user"));
     };
@@ -1225,10 +1234,15 @@ fn last_administrator_is_a_conflict(error: anyhow::Error) -> anyhow::Error {
 /// `audit` is the line about it in the audit log, which goes in with the
 /// transaction that removes the row, whichever process comes to that
 /// ([`crate::deletion_request`]).
+///
+/// `by` is the administrator of the instance who deletes it, asked for once more
+/// by the write that closes the account; `None` when it is the holder's own, or
+/// the bot of whoever deletes it.
 pub async fn delete_user(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_root: &std::path::Path,
-    blob_storage: &dyn crate::blob_storage::BlobStorage,
+    blob_storage: &std::sync::Arc<dyn crate::blob_storage::BlobStorage>,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     user_id: i64,
     audit: &AuditEvent,
@@ -1250,13 +1264,19 @@ pub async fn delete_user(
             return Err(crate::error::not_found("user"));
         }
         deletion_request::keep(repo_root, subject, audit).await?;
-        claim_and_delete_user(db, repo_root, blob_storage, oci_storage, user_id, audit).await
+        let storage = blob_storage.as_ref();
+        claim_and_delete_user(db, by, repo_root, storage, oci_storage, user_id, audit).await
     })
-    .await
+    .await?;
+    // Here and not where the row goes: a recovery pass that finishes a deletion
+    // purges what it left itself.
+    crate::repo::purge::purge_in_background(db, repo_root, blob_storage);
+    Ok(())
 }
 
 async fn claim_and_delete_user(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_root: &std::path::Path,
     blob_storage: &dyn crate::blob_storage::BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
@@ -1274,10 +1294,11 @@ async fn claim_and_delete_user(
     // `DELETE FROM users` would then *destroy* that row through
     // `repositories.owner_id ON DELETE CASCADE`, leaving Git, blob, CI and
     // registry bytes with nothing naming them at all (card_da1abc6074ac).
-    if !user_ops::begin_user_retirement(db, user_id)
-        .await
-        .map_err(last_administrator_is_a_conflict)?
-    {
+    let claimed = match by {
+        Some(by) => user_ops::begin_user_retirement_by_administrator(db, by, user_id).await,
+        None => user_ops::begin_user_retirement(db, user_id).await,
+    };
+    if !claimed.map_err(last_administrator_is_a_conflict)? {
         return Err(crate::error::not_found("user"));
     }
     finish_claimed_user_deletion(
@@ -1342,7 +1363,6 @@ async fn finish_claimed_user_deletion(
         Ok(deleted) => {
             deletion_request::forget(repo_root, Subject::Account(user_id)).await;
             if deleted {
-                crate::repo::purge::purge_pending(db, repo_root, blob_storage).await;
                 Ok(())
             } else {
                 Err(crate::error::not_found("user"))
@@ -1545,6 +1565,7 @@ async fn retire_account_repositories(
                 oci_storage,
                 repo,
                 &audit,
+                None,
             )
             .await
             {
@@ -3012,11 +3033,11 @@ mod account_retirement_race_tests {
             .await
             .unwrap());
 
-        let blob_storage = LocalBlobStorage::new(&repo_root);
         let refused = delete_user(
             &db,
+            None,
             &repo_root,
-            &blob_storage,
+            &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage_for(&repo_root),
             owner_id,
             &crate::audit::AuditEvent::of_a_test(),
@@ -3053,11 +3074,11 @@ mod account_retirement_race_tests {
         let broken_root = repo_root.join("_oci_uploads");
         std::fs::create_dir_all(&repo_root).unwrap();
         std::fs::write(&broken_root, b"not a directory").unwrap();
-        let blob_storage = LocalBlobStorage::new(&repo_root);
         let failed = delete_user(
             &db,
+            None,
             &repo_root,
-            &blob_storage,
+            &crate::blob_storage::shared_for_a_test(&repo_root),
             &OciStorage::from_backend(
                 Arc::new(LocalBlobStorage::new(&repo_root)),
                 broken_root.join("nested"),
@@ -3130,11 +3151,11 @@ mod account_retirement_race_tests {
         .await
         .expect("plant the handover");
 
-        let blob_storage = LocalBlobStorage::new(&repo_root);
         let refused = delete_user(
             &db,
+            None,
             &repo_root,
-            &blob_storage,
+            &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage_for(&repo_root),
             leaving_id,
             &crate::audit::AuditEvent::of_a_test(),
@@ -3185,11 +3206,11 @@ mod account_retirement_race_tests {
             let delete_db = db.clone();
             let delete_root = repo_root.clone();
             let delete = async move {
-                let blob_storage = LocalBlobStorage::new(&delete_root);
                 delete_user(
                     &delete_db,
+                    None,
                     &delete_root,
-                    &blob_storage,
+                    &crate::blob_storage::shared_for_a_test(&delete_root),
                     &oci_storage_for(&delete_root),
                     owner_id,
                     &crate::audit::AuditEvent::of_a_test(),
@@ -3315,6 +3336,56 @@ mod account_retirement_race_tests {
         (issues, pulls)
     }
 
+    /// W23S-N2: what is left is deleted in the storage the server was given, wherever
+    /// that is, and not in one below its repositories.
+    #[tokio::test]
+    async fn a_deleted_account_is_purged_in_the_storage_of_the_server() {
+        let db = setup_db().await;
+        let (owner_id, _sandbox, repo_root) = seed_account(&db, "leaving").await;
+        let repo =
+            crate::repo::service::create_repo(&db, owner_id, "site", None, false, &repo_root, None)
+                .await
+                .expect("create a repository");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let blobs = crate::blob_storage::shared_for_a_test(elsewhere.path());
+        crate::repo::service::delete_repo(
+            &db,
+            &repo_root,
+            blobs.as_ref(),
+            &oci_storage_for(&repo_root),
+            &repo,
+        )
+        .await
+        .expect("delete the repository");
+        let late = elsewhere
+            .path()
+            .join(format!("attachments/{}/late/notes.txt", repo.id));
+        std::fs::create_dir_all(late.parent().unwrap()).unwrap();
+        std::fs::write(&late, b"words").unwrap();
+
+        delete_user(
+            &db,
+            None,
+            &repo_root,
+            &blobs,
+            &oci_storage_for(&repo_root),
+            owner_id,
+            &crate::audit::AuditEvent::of_a_test(),
+        )
+        .await
+        .expect("delete the account");
+
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let pending = rg_db::ops::repository_purge_ops::pending;
+            while !pending(&db).await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("it is purged in the background");
+        assert!(!late.exists(), "the late upload is still there");
+    }
+
     /// card_ff84ff3e3a40: the issues and pull requests of an account's repositories go
     /// after it, also of one deleted long before. What stops in between is gone on with
     /// by recovery, and the repository somebody else deleted keeps what is in it.
@@ -3361,8 +3432,9 @@ mod account_retirement_race_tests {
         let delete = || async {
             delete_user(
                 &db,
+                None,
                 &repo_root,
-                &storage,
+                &crate::blob_storage::shared_for_a_test(&repo_root),
                 &oci_storage_for(&repo_root),
                 owner_id,
                 &crate::audit::AuditEvent::of_a_test(),
@@ -3387,12 +3459,26 @@ mod account_retirement_race_tests {
         assert!(late.exists());
         db.execute_unprepared("DROP TRIGGER stop").await.unwrap();
 
-        // It goes, and what it left goes as far as the first pull request.
+        // It goes, and what it left goes after it, in each repository as far as the
+        // first pull request: that one does not go does not keep the others back.
         db.execute_unprepared(&stop("pull_requests")).await.unwrap();
         delete().await.expect("the account is deleted all the same");
         assert!(user_ops::find_by_id(&db, owner_id).await.unwrap().is_none());
-        assert_eq!(threads_left(&db).await, (vec![live, kept], all));
+        let stopped = (vec![kept], all);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while threads_left(&db).await != stopped {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the issues of both repositories go in the background");
         assert!(late.exists());
+        // Until the last of them is let go, it is in use.
+        let locks = [before, live].map(|id| (id, Subject::Repository(id)));
+        for (id, repository) in locks {
+            let lock = operation_lock::wait(&repo_root, repository).await;
+            drop(lock.unwrap_or_else(|error| panic!("the purge of {id} ends: {error:#}")));
+        }
         db.execute_unprepared("DROP TRIGGER stop").await.unwrap();
 
         let recovered = || async {

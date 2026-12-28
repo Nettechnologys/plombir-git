@@ -9,9 +9,10 @@
 use std::time::Duration;
 
 use rg_db::entities::{
-    ci_environment, notification_delivery, organization, protected_branch, protected_tag,
-    repository, user,
+    ci_environment, deploy_key, notification_delivery, organization, protected_branch,
+    protected_tag, repo_collaborator, repository, user,
 };
+use rg_db::ops::administration_ops::Asker;
 use rg_db::ops::org_ops::{self, RemoveOrgMemberOutcome};
 use rg_db::ops::repo_ops::{self, MovedKeyPrefix, TransferLeaseBid, TransferOwnerOutcome};
 use rg_db::ops::user_ops;
@@ -162,6 +163,8 @@ struct Transfer {
     owner: i64,
     org: Option<i64>,
     name: String,
+    /// Who asks; `None` is the server itself.
+    by: Option<i64>,
 }
 
 impl Transfer {
@@ -174,6 +177,7 @@ impl Transfer {
             owner: fixture.outsider,
             org: None,
             name: fixture.name.clone(),
+            by: Some(fixture.recorded),
         }
     }
 
@@ -211,7 +215,11 @@ impl Transfer {
                 source: "oci/source/",
                 destination: "oci/destination/",
             },
-            &Default::default(),
+            &repo_ops::SettingsUpdate {
+                by: self.by.map(Asker::Owner),
+                ..Default::default()
+            },
+            None,
             None,
         )
         .await
@@ -359,65 +367,71 @@ async fn an_owner_leaving_does_not_refuse_a_change_of_visibility_on_a_server() {
         "SQLite has one writer and no order to keep"
     );
     let (db, _temp, suffix) = setup().await;
-    let fixture = Fixture::create(&db, "nlg", &suffix).await;
+    // On the word of the server itself, and on that of the owner who stays, who has to
+    // have the organization first.
+    for (prefix, asks) in [("nlg", false), ("nlp", true)] {
+        let fixture = Fixture::create(&db, prefix, &suffix).await;
+        let by = asks.then_some(fixture.older);
 
-    // Both want the account that stays: the removal first, so that it gets it
-    // and goes on to the repository, which the change has by then.
-    let holder = db.begin().await.unwrap();
-    user::Entity::find_by_id(fixture.older)
-        .lock_exclusive()
-        .one(&holder)
-        .await
-        .unwrap();
-    let (leaving_db, org, recorded) = (db.clone(), fixture.org, fixture.recorded);
-    let leaving = tokio::spawn(async move {
-        org_ops::remove_org_member(&leaving_db, org, recorded, recorded).await
-    });
-    tokio::time::sleep(SETTLED).await;
-    assert!(!leaving.is_finished(), "baseline: the removal is held");
-    let (settings_db, changed) = (db.clone(), fixture.repo);
-    let changing = tokio::spawn(async move {
-        let made_public = repo_ops::SettingsUpdate {
-            is_private: Some(false),
-            ..Default::default()
-        };
-        repo_ops::update_settings(&settings_db, changed, &made_public).await
-    });
-    tokio::time::sleep(SETTLED).await;
-    assert!(
-        !changing.is_finished(),
-        "baseline: the change waits to tell the owner who stays"
-    );
-    holder.rollback().await.unwrap();
+        // Both want the account that stays: the removal first, so that it gets it
+        // and goes on to the repository, which the change has by then.
+        let holder = db.begin().await.unwrap();
+        user::Entity::find_by_id(fixture.older)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap();
+        let (leaving_db, org, recorded) = (db.clone(), fixture.org, fixture.recorded);
+        let leaving = tokio::spawn(async move {
+            org_ops::remove_org_member(&leaving_db, org, recorded, recorded).await
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(!leaving.is_finished(), "baseline: the removal is held");
+        let (settings_db, changed) = (db.clone(), fixture.repo);
+        let changing = tokio::spawn(async move {
+            let made_public = repo_ops::SettingsUpdate {
+                by: by.map(Asker::Administrator),
+                is_private: Some(false),
+                ..Default::default()
+            };
+            repo_ops::update_settings(&settings_db, changed, &made_public).await
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(
+            !changing.is_finished(),
+            "baseline: the change waits to tell the owner who stays"
+        );
+        holder.rollback().await.unwrap();
 
-    assert!(
-        changing
+        assert!(
+            changing
+                .await
+                .unwrap()
+                .expect("a member leaving refused a change of visibility"),
+            "the repository was there to change"
+        );
+        assert_eq!(
+            leaving.await.unwrap().unwrap(),
+            RemoveOrgMemberOutcome::Removed
+        );
+        let stored = repository::Entity::find_by_id(fixture.repo)
+            .one(&db)
             .await
             .unwrap()
-            .expect("a member leaving refused a change of visibility"),
-        "the repository was there to change"
-    );
-    assert_eq!(
-        leaving.await.unwrap().unwrap(),
-        RemoveOrgMemberOutcome::Removed
-    );
-    let stored = repository::Entity::find_by_id(fixture.repo)
-        .one(&db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (stored.is_private, stored.owner_id),
-        (false, fixture.older),
-        "one of the two changes was lost"
-    );
-    let told = notification_delivery::Entity::find()
-        .filter(notification_delivery::Column::UserId.eq(fixture.older))
-        .filter(notification_delivery::Column::RepoId.eq(fixture.repo))
-        .count(&db)
-        .await
-        .unwrap();
-    assert_eq!(told, 1, "the owner who stays is told once");
+            .unwrap();
+        assert_eq!(
+            (stored.is_private, stored.owner_id),
+            (false, fixture.older),
+            "one of the two changes was lost"
+        );
+        let told = notification_delivery::Entity::find()
+            .filter(notification_delivery::Column::UserId.eq(fixture.older))
+            .filter(notification_delivery::Column::RepoId.eq(fixture.repo))
+            .count(&db)
+            .await
+            .unwrap();
+        assert_eq!(told, 1, "the owner who stays is told once");
+    }
 }
 
 /// Whether nobody holds the row `query` finds.
@@ -473,10 +487,10 @@ async fn an_allow_list_takes_its_accounts_before_the_repository_on_a_server() {
                 .await
                 .unwrap();
             let (writing_db, known) = (db.clone(), rule);
-            let writing =
-                tokio::spawn(
-                    async move { write_rule(&writing_db, kind, known, repo, listed).await },
-                );
+            let by = Some(fixture.recorded);
+            let writing = tokio::spawn(async move {
+                write_rule(&writing_db, by, kind, known, repo, listed).await
+            });
             tokio::time::sleep(SETTLED).await;
             assert!(
                 !writing.is_finished(),
@@ -507,6 +521,7 @@ async fn an_allow_list_takes_its_accounts_before_the_repository_on_a_server() {
 /// one. Returns its id.
 async fn write_rule(
     db: &DatabaseConnection,
+    by: Option<i64>,
     kind: &str,
     known: Option<i64>,
     repo_id: i64,
@@ -532,7 +547,7 @@ async fn write_rule(
                 updated_at: Set(now),
                 ..Default::default()
             };
-            protected_branch_ops::create_with_push_grants(db, rule, Some(vec![listed]))
+            protected_branch_ops::create_with_push_grants(db, by, rule, Some(vec![listed]))
                 .await
                 .expect("create a branch rule")
                 .id
@@ -543,7 +558,7 @@ async fn write_rule(
                 .await
                 .unwrap()
                 .unwrap();
-            protected_branch_ops::update_with_push_grants(db, rule, Some(vec![listed]))
+            protected_branch_ops::update_with_push_grants(db, by, rule, Some(vec![listed]))
                 .await
                 .expect("update a branch rule")
                 .expect("the rule is there")
@@ -558,7 +573,7 @@ async fn write_rule(
                 updated_at: Set(now),
                 ..Default::default()
             };
-            protected_tag_ops::create_with_push_grants(db, rule, Some(vec![listed]))
+            protected_tag_ops::create_with_push_grants(db, by, rule, Some(vec![listed]))
                 .await
                 .expect("create a tag rule")
                 .id
@@ -569,7 +584,7 @@ async fn write_rule(
                 .await
                 .unwrap()
                 .unwrap();
-            protected_tag_ops::update_with_push_grants(db, rule, vec![listed])
+            protected_tag_ops::update_with_push_grants(db, by, rule, vec![listed])
                 .await
                 .expect("update a tag rule")
                 .expect("the rule is there")
@@ -586,7 +601,7 @@ async fn write_rule(
                 updated_at: Set(now),
                 ..Default::default()
             };
-            ci_environment_ops::create_with_approvers(db, environment, vec![listed])
+            ci_environment_ops::create_with_approvers(db, by, environment, vec![listed])
                 .await
                 .expect("create an environment")
                 .id
@@ -594,6 +609,7 @@ async fn write_rule(
         (_, Some(id)) => {
             ci_environment_ops::update_with_approvers(
                 db,
+                by,
                 id,
                 repo_id,
                 "production".to_string(),
@@ -607,6 +623,73 @@ async fn write_rule(
             .expect("the environment is there")
             .id
         }
+    }
+}
+
+/// A grant names whom it lets in, and a deploy key who has added it: whoever writes one
+/// waits for that account without the repository in hand, for the same reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn a_grant_and_a_key_take_the_account_they_name_before_the_repository_on_a_server() {
+    use rg_db::ops::{deploy_key_ops, repo_collaborator_ops};
+
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    assert!(
+        !url.starts_with("sqlite"),
+        "SQLite has one writer and no order to keep"
+    );
+    let (db, _temp, suffix) = setup().await;
+
+    for (kind, prefix) in [("grant", "nln"), ("key", "nlo")] {
+        let fixture = Fixture::create(&db, prefix, &suffix).await;
+        let (repo, admin, outsider) = (fixture.repo, fixture.recorded, fixture.outsider);
+        let named = if kind == "grant" { outsider } else { admin };
+        let holder = db.begin().await.unwrap();
+        user::Entity::find_by_id(named)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap();
+        let (writing_db, fingerprint) = (db.clone(), format!("SHA256:{prefix}{suffix}"));
+        let writing = tokio::spawn(async move {
+            let now = chrono::Utc::now();
+            if kind == "grant" {
+                let grant = repo_collaborator::ActiveModel {
+                    repo_id: Set(repo),
+                    user_id: Set(outsider),
+                    permission: Set("read".to_string()),
+                    created_at: Set(now),
+                    ..Default::default()
+                };
+                let created = repo_collaborator_ops::create_for(&writing_db, grant, Some(admin));
+                created.await.expect("add a collaborator");
+            } else {
+                let key = deploy_key::ActiveModel {
+                    repo_id: Set(repo),
+                    title: Set("ci".to_string()),
+                    public_key: Set("ssh-ed25519 AAAA".to_string()),
+                    fingerprint: Set(fingerprint),
+                    read_only: Set(true),
+                    created_by_id: Set(Some(admin)),
+                    created_at: Set(now),
+                    ..Default::default()
+                };
+                let created = deploy_key_ops::create(&writing_db, key);
+                created.await.expect("add a deploy key");
+            }
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(
+            !writing.is_finished(),
+            "baseline: a {kind} waits for the account it names"
+        );
+        assert!(
+            is_free(&db, repository::Entity::find_by_id(repo)).await,
+            "a {kind} holds the repository while it waits for an account"
+        );
+        holder.rollback().await.unwrap();
+        writing.await.unwrap();
     }
 }
 
@@ -625,6 +708,7 @@ async fn a_transfer_into_an_organization_names_its_current_owner() {
         owner: fixture.recorded,
         org: Some(fixture.org),
         name: format!("nlemoving{suffix}"),
+        by: None,
     };
     assert_eq!(
         org_ops::remove_org_member(&db, fixture.org, fixture.recorded, fixture.recorded)
@@ -673,6 +757,7 @@ async fn a_transfer_into_an_organization_outlives_its_former_owner() {
         owner: fixture.recorded,
         org: Some(fixture.org),
         name: format!("nlhmoving{suffix}"),
+        by: None,
     };
     assert_eq!(
         org_ops::remove_org_member(&db, fixture.org, fixture.recorded, fixture.recorded)
@@ -751,7 +836,11 @@ async fn a_repository_created_in_an_organization_names_its_current_owner() {
 async fn an_organizations_repository_moves_though_its_former_owner_is_being_deleted() {
     let (db, _temp, suffix) = setup().await;
     let fixture = Fixture::create(&db, "nlf", &suffix).await;
-    let transfer = Transfer::out_of(&fixture);
+    // Asked for by the owner who stays.
+    let transfer = Transfer {
+        by: Some(fixture.older),
+        ..Transfer::out_of(&fixture)
+    };
     assert_eq!(
         org_ops::remove_org_member(&db, fixture.org, fixture.recorded, fixture.recorded)
             .await

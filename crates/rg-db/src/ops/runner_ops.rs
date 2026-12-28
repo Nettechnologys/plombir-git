@@ -19,8 +19,12 @@ use crate::token_digest;
 /// hashing hard to undo by accident: there is no field left to read the secret
 /// back out of, so a future handler that wants to show a runner's token has to
 /// notice it cannot.
+///
+/// `by` as in [`super::administration_ops::begin_on_instance`].
+#[allow(clippy::too_many_arguments)]
 pub async fn register_runner(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     name: &str,
     labels: &str,
@@ -40,13 +44,15 @@ pub async fn register_runner(
     // spent before a writer of any length let go. The token is drawn per
     // attempt, and only the committed one is returned.
     crate::contention::retry_transaction("register a runner", || {
-        register_runner_once(db, repo_id, name, labels, version, os, arch)
+        register_runner_once(db, by, repo_id, name, labels, version, os, arch)
     })
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn register_runner_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     name: &str,
     labels: &str,
@@ -60,7 +66,7 @@ async fn register_runner_once(
     // The HTTP route resolves a live repository before it calls us, but that
     // read can race its soft-delete. Serialize issuance with retirement on the
     // repository row, so a credential cannot appear after the delete commits.
-    let txn = db.begin().await.context("db: begin runner registration")?;
+    let txn = super::administration_ops::begin_on_instance(db, by).await?;
     let live_repo = repository::Entity::find_by_id(repo_id)
         .filter(repository::Column::DeletedAt.is_null())
         .lock_exclusive()
@@ -575,22 +581,31 @@ pub async fn list_for_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<
 ///
 /// Returns the jobs that ended, or `None` when no runner row matched — the
 /// caller's 404 — and then nothing is written about its jobs either.
+///
+/// `by` as in [`super::administration_ops::begin_on_instance`].
 pub async fn deregister_runner(
     db: &DatabaseConnection,
+    by: Option<i64>,
     runner_id: i64,
 ) -> Result<Option<Vec<EndedJob>>> {
     until_all_seen("deregister a runner", || {
-        deregister_runner_once(db, runner_id)
+        deregister_runner_once(db, by, runner_id)
     })
     .await
 }
 
 async fn deregister_runner_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     runner_id: i64,
 ) -> Result<Try<Option<Vec<EndedJob>>>> {
     let work = pipeline_ops::work_of_runners(db, &[runner_id]).await?;
     let txn = begin_reading_committed(db).await?;
+    if let Err(refusal) = super::administration_ops::require_instance_administrator(&txn, by).await
+    {
+        txn.rollback().await.context("db: rollback transaction")?;
+        return Err(refusal);
+    }
 
     let ended = pipeline_ops::take_back_runner_jobs(&txn, &work, RunnerGoes::Removed).await?;
     let before = RunnerEntity::find_by_id(runner_id).one(&txn).await?;
@@ -681,10 +696,18 @@ mod tests {
         .await
         .expect("repository");
 
-        let (runner, token) =
-            register_runner(&db, repo.id, "issued", r#"["linux"]"#, None, None, None)
-                .await
-                .expect("register");
+        let (runner, token) = register_runner(
+            &db,
+            None,
+            repo.id,
+            "issued",
+            r#"["linux"]"#,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("register");
         let found = find_by_token(&db, &token)
             .await
             .expect("lookup")

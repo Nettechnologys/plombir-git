@@ -8,7 +8,8 @@
 //!   `VARCHAR(1024)` on MySQL and PostgreSQL, shorter than the sealed form of a
 //!   secret the admin API accepted (card_b363c2b4d07d).
 //! - `milestones.due_date` and the expiry dates were `TIMESTAMP` on MySQL, which
-//!   ends in January 2038 (card_92825dac99b1).
+//!   ends in January 2038 (card_92825dac99b1), and so were the next turn of a
+//!   mirror and the end of a known browser (card_13acfa985d25).
 //!
 //! The widening is rerun over a live row, the same `ALTER` an upgrade applies
 //! to an instance that already stores hooks and providers. This file honours
@@ -160,13 +161,14 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
     )
     .await
     .expect("create widening fixture repository");
+    let due = chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap();
     let existing_mirror = mirror::ActiveModel {
         repo_id: Set(repo.id),
         url: Set(old_remote.clone()),
         username: Set(Some("old-bot".to_string())),
         password_encrypted: Set(Some(old_mirror_ciphertext.clone())),
         sync_interval_seconds: Set(3600),
-        next_sync_at: Set(None),
+        next_sync_at: Set(Some(due.into())),
         last_sync_at: Set(None),
         last_sync_error: Set(None),
         status: Set("inactive".to_string()),
@@ -204,7 +206,6 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
     .await
     .expect("store an old import row");
 
-    let due = chrono::DateTime::from_timestamp(1_900_000_000, 0).unwrap();
     let existing_milestone = milestone::ActiveModel {
         id: NotSet,
         repo_id: Set(repo.id),
@@ -269,6 +270,10 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
         .up(&manager)
         .await
         .expect("rerun the date widening over live rows");
+    rg_db::migrations::m20261228_000030_later_dates_mysql::Migration
+        .up(&manager)
+        .await
+        .expect("rerun the widening of the later dates over live rows");
 
     let kept_milestone = milestone::Entity::find_by_id(existing_milestone.id)
         .one(&db)
@@ -283,6 +288,7 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
         .unwrap()
         .expect("mirror survived the widening");
     assert_eq!(kept_mirror.url, old_remote);
+    assert_eq!(kept_mirror.next_sync_at, Some(due.into()));
     assert_eq!(
         kept_mirror.password_encrypted.as_deref(),
         Some(old_mirror_ciphertext.as_str())
@@ -392,6 +398,9 @@ async fn widened_columns_keep_live_rows_and_hold_accepted_values() {
         ("milestones", "due_date"),
         ("artifacts", "expires_at"),
         ("ci_cache_entries", "expires_at"),
+        ("mirrors", "next_sync_at"),
+        ("push_mirrors", "next_sync_at"),
+        ("known_browsers", "expires_at"),
     ] {
         if let Some((declared, _)) = column_type(&db, table, column).await {
             assert!(

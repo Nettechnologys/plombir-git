@@ -55,6 +55,12 @@ remotes that send a drop at a time would otherwise keep the other mirrors
 waiting. `next_sync_at` says until when. A change to the repository does not end
 the wait; **Sync now** and **Push now** do, and so does another URL or credential.
 
+The LFS objects of a pass get as long again as `remote_transfer_secs`, and an LFS
+server that has moved nothing for a minute (or for `remote_transfer_idle_secs`, if
+that is less) counts as a remote that ran out of time. What is through by then
+stays, the next pass goes on with the rest, and the wait does not grow as long as
+every pass gets some of the objects through.
+
 ### Push mirrors
 
 The other direction: work here and keep a copy on another forge. A

@@ -119,6 +119,76 @@ pub async fn configured_by(
     })
 }
 
+/// Everybody who configured something in the repository or has a bot among its
+/// collaborators, each with their bots that did so, by account id.
+pub async fn authors(
+    db: &impl ConnectionTrait,
+    repo_id: i64,
+) -> Result<std::collections::BTreeMap<i64, Vec<i64>>> {
+    fn named_by(column: impl ColumnTrait, repo: impl ColumnTrait, repo_id: i64) -> SelectStatement {
+        Query::select()
+            .column(column)
+            .from(column.entity_name())
+            .and_where(repo.eq(repo_id))
+            .and_where(column.is_not_null())
+            .to_owned()
+    }
+    let id = user::Column::Id;
+    let configured = Condition::any()
+        .add(id.in_subquery(named_by(
+            deploy_key::Column::CreatedById,
+            deploy_key::Column::RepoId,
+            repo_id,
+        )))
+        .add(
+            id.in_subquery(
+                named_by(
+                    webhook::Column::CreatedById,
+                    webhook::Column::RepoId,
+                    repo_id,
+                )
+                .and_where(webhook::Column::ScopeKind.eq("repo"))
+                .to_owned(),
+            ),
+        )
+        .add(id.in_subquery(named_by(
+            push_mirror::Column::CreatedById,
+            push_mirror::Column::RepoId,
+            repo_id,
+        )))
+        .add(id.in_subquery(named_by(
+            mirror::Column::CreatedById,
+            mirror::Column::RepoId,
+            repo_id,
+        )))
+        .add(
+            Condition::all()
+                .add(user::Column::BotOwnerId.is_not_null())
+                .add(id.in_subquery(named_by(
+                    repo_collaborator::Column::UserId,
+                    repo_collaborator::Column::RepoId,
+                    repo_id,
+                ))),
+        );
+    let rows: Vec<(i64, Option<i64>)> = user::Entity::find()
+        .select_only()
+        .column(user::Column::Id)
+        .column(user::Column::BotOwnerId)
+        .filter(configured)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list who configured a repository")?;
+    let mut authors = std::collections::BTreeMap::<i64, Vec<i64>>::new();
+    for (account, owner) in rows {
+        let bots = authors.entry(owner.unwrap_or(account)).or_default();
+        if owner.is_some() {
+            bots.push(account);
+        }
+    }
+    Ok(authors)
+}
+
 /// The collaborator grants `user_id` holds in `place`.
 pub async fn own_grants(
     db: &impl ConnectionTrait,

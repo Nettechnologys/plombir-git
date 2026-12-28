@@ -910,8 +910,8 @@ mod tests {
         files: Vec<(String, PackageArtifact)>,
     ) -> crate::package_registry::PublishInfo {
         crate::package_registry::PublishInfo {
-            owner: "package-boundary".to_string(),
-            repo: "publication".to_string(),
+            // The only one of its database.
+            repo_id: 1,
             package_type: "generic".to_string(),
             name: "widget".to_string(),
             version: "1.0.0".to_string(),

@@ -106,7 +106,7 @@ async fn credential_recovery_revokes_even_an_already_read_address_link() {
                     .unwrap();
             }
             "admin-password" => {
-                user_ops::set_password_by_administrator(&db, id, "changed")
+                user_ops::set_password_by_administrator(&db, None, id, "changed")
                     .await
                     .unwrap()
                     .unwrap();
@@ -126,7 +126,9 @@ async fn credential_recovery_revokes_even_an_already_read_address_link() {
                     .unwrap();
             }
             "factor-reset" => {
-                rg_core::user::account::reset_mfa(&db, id).await.unwrap();
+                rg_core::user::account::reset_mfa(&db, None, id)
+                    .await
+                    .unwrap();
             }
             _ => unreachable!(),
         }
@@ -317,7 +319,9 @@ async fn factor_reset_and_its_notice_are_one_decision() {
     let row = pending(&db, &before, "reset-atomic-token").await;
     db.execute(Statement::from_string(db.get_database_backend(),
         "CREATE TRIGGER refuse_factor_reset_notice BEFORE INSERT ON notification_deliveries WHEN NEW.event_key = 'admin_factors_reset' BEGIN SELECT RAISE(ABORT, 'fixture outbox unavailable'); END")).await.unwrap();
-    assert!(rg_core::user::account::reset_mfa(&db, id).await.is_err());
+    assert!(rg_core::user::account::reset_mfa(&db, None, id)
+        .await
+        .is_err());
     let rolled_back = account(&db, id).await;
     assert_eq!(rolled_back.session_version, before.session_version);
     assert!(rolled_back.mfa_enabled);
@@ -348,7 +352,9 @@ async fn factor_reset_and_its_notice_are_one_decision() {
     ))
     .await
     .unwrap();
-    let result = rg_core::user::account::reset_mfa(&db, id).await.unwrap();
+    let result = rg_core::user::account::reset_mfa(&db, None, id)
+        .await
+        .unwrap();
     assert!(result.totp_removed);
     assert_eq!(result.passkeys_removed, 1);
     assert_eq!(result.user.session_version, before.session_version + 1);

@@ -258,7 +258,7 @@ async fn a_password_chosen_through_a_mailed_link_opens_the_password_door() {
     .update(&harness.db)
     .await
     .expect("make it a local account");
-    let temporary = rg_core::user::account::reset_password(&harness.db, harness.user_id)
+    let temporary = rg_core::user::account::reset_password(&harness.db, None, harness.user_id)
         .await
         .expect("reset by an administrator")
         .temporary_password;

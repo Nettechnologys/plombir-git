@@ -86,7 +86,7 @@ pub async fn list_by_pipeline(db: &DatabaseConnection, pipeline_id: i64) -> Resu
         .filter(
             Condition::any()
                 .add(Column::ExpiresAt.is_null())
-                .add(Column::ExpiresAt.gt(Utc::now())),
+                .add(Column::ExpiresAt.gt(FarDate::bound(db.get_database_backend(), Utc::now()))),
         )
         .order_by_desc(Column::CreatedAt)
         .all(db)
@@ -151,7 +151,7 @@ pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
 pub async fn list_expired(db: &DatabaseConnection) -> Result<Vec<Artifact>> {
     ArtifactEntity::find()
         .filter(Column::ExpiresAt.is_not_null())
-        .filter(Column::ExpiresAt.lte(Utc::now()))
+        .filter(Column::ExpiresAt.lte(FarDate::bound(db.get_database_backend(), Utc::now())))
         .all(db)
         .await
         .context("db: list expired artifacts")

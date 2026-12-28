@@ -2587,9 +2587,6 @@ impl SshHandler {
                 )
             }
         };
-        let Ok((owner, repo_name)) = parse_repo_owner_name(&repo_path) else {
-            return refuse(session, &GitServiceError::RepositoryNotFound, &repo_path);
-        };
         // No place in the git transports' limiter: that one bounds `git` child
         // processes, and this runs none — it is the HTTP LFS API's work on
         // another socket, which that limiter does not count either. Charging
@@ -2635,15 +2632,12 @@ impl SshHandler {
                 storage: shared.blob_storage.as_ref(),
                 repo_root: &shared.repo_root,
                 limits: &shared.storage_limits,
-                repo: &repo,
-                owner: &owner,
-                repo_name: &repo_name,
+                repo_id: repo.id,
                 operation,
                 actor,
                 gate: &OpenTransfer {
                     db: &shared.db,
                     service,
-                    repo_path: &repo_path,
                     repo_id: repo.id,
                     identity: identity.as_ref(),
                 },
@@ -3016,9 +3010,8 @@ async fn authorize_git_service(
 struct OpenTransfer<'a> {
     db: &'a DatabaseConnection,
     service: &'static str,
-    repo_path: &'a str,
-    /// The repository the session was opened on. Its path may come to name
-    /// another one.
+    /// The repository the session was opened on. It may be renamed while that is
+    /// open, and its path come to name another one.
     repo_id: i64,
     identity: Option<&'a AuthenticatedIdentity>,
 }
@@ -3026,10 +3019,13 @@ struct OpenTransfer<'a> {
 impl rg_core::lfs::transfer::TransferGate for OpenTransfer<'_> {
     fn ask(&self) -> rg_core::lfs::transfer::Admission<'_> {
         Box::pin(async move {
+            let address = rg_core::repo::service::current_address(self.db, self.repo_id);
+            let Some((owner, name)) = address.await? else {
+                return Ok(None);
+            };
+            let path = format!("{owner}/{name}.git");
             let repo =
-                match authorize_git_service(self.db, self.service, self.repo_path, self.identity)
-                    .await
-                {
+                match authorize_git_service(self.db, self.service, &path, self.identity).await {
                     Ok(repo) if repo.id == self.repo_id => repo,
                     Ok(_) => return Ok(None),
                     Err(GitServiceError::ServerUnavailable(error)) => return Err(error),

@@ -21,6 +21,7 @@ const fixture = scratchDir(path.join(tmpdir(), 'plombir-git-ref-policy-'));
 const sources = [
   'crates/rg-git/src/protocol/receive_pack.rs',
   'crates/rg-git/src/kept_refs.rs',
+  'crates/rg-git/src/ref_transaction.rs',
   'crates/rg-core/src/repo/service.rs',
   'crates/rg-core/src/pull_request/service.rs',
   'crates/rg-core/src/pull_request/merge_queue.rs',
@@ -108,7 +109,12 @@ try {
   for (const [what, call] of [
     ['transfer', 'invocation.transfer(git, &args, Some(path), None)'],
     ['run', 'git.run(&args, Some(path))'],
+    ['run in an environment', 'git.run_with_env(&args, Some(path), &[("GIT_REF_PARANOIA", "0")])'],
     ['run without a repository', 'git.run_or_bail(args.as_slice(), None)'],
+    ['run in a repository in a variable', 'git.run(&args, repo_path)'],
+    ['the same in an environment', 'git.run_with_env(&args, repo_path, &[("K", "V")])'],
+    ['run with a name like that of a database', 'git.run(&args_db, Some(path))'],
+    ['run in a tree', 'git.run_with_env(&args, &worktree, &[("K", "V")])'],
   ]) {
     writeFileSync(repoService, cleanRepoService);
     appendFileSync(
@@ -120,6 +126,37 @@ try {
         '}\n',
     );
     expectRed(`${what} with a variable mutation`, 'repo/service.rs:arguments_in_a_variable');
+  }
+  writeFileSync(
+    repoService,
+    `${cleanRepoService}\nfn moves_a_ref(path: &Path) {\n    let _ = change_refs(path, &changes, "why", None);\n}\n`,
+  );
+  expectRed('another caller of change_refs mutation', 'moves_a_ref, server:change_refs');
+
+  writeFileSync(
+    repoService,
+    `${cleanRepoService}\nfn runs_the_hooks(repo_path: &Path) {\n    hooks.run(&hook_db, &repo_path, &owner);\n}\n`,
+  );
+  expectGreen('hooks that are run on a repository');
+
+  // card_a91643041f41: a deletion through gix, alone or among updates, or an update
+  // that expects something of the ref.
+  for (const deletion of [
+    'let _ = Change::Delete { expected, log };',
+    'use gix::refs::transaction::Change::{Delete, Update};',
+    'use gix::refs::transaction::Change::*;',
+    'let _ = gix::refs::transaction::RefEdit::delete(name);',
+    'let _ = repo.find_reference(name)?.delete();',
+    'let _ = PackedRefs::DeletionsAndNonSymbolicUpdates(objects);',
+    'use gix::refs::file::transaction::PackedRefs::*;',
+    'let _ = gix::Reference::delete(reference);',
+    'let _ = repo.refs.transaction().prepare(edits, fail, fail);',
+    'let _ = transaction.packed_refs(mode);',
+    'let expected = PreviousValue::MustExistAndMatch(target);',
+    'let expected = gix::refs::transaction::PreviousValue::MustNotExist;',
+  ]) {
+    writeFileSync(repoService, `${cleanRepoService}\nfn deletes_a_ref() {\n    ${deletion}\n}\n`);
+    expectRed(`"${deletion}" mutation`, 'lets gix delete or compare a ref');
   }
   const pushMirror = path.join(fixture, 'crates/rg-core/src/mirror/push.rs');
   const cleanPushMirror = readFileSync(pushMirror, 'utf8');

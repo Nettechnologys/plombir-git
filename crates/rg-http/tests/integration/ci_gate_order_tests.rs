@@ -95,6 +95,7 @@ async fn published(name: &str, wanted: &[Vec<Option<Gate>>]) -> (Gated, Vec<i64>
     let repo_id = create_repo(&base, &token, name).await;
     let environment = ci_environment_ops::create_with_approvers(
         &db,
+        None,
         rg_db::entities::ci_environment::ActiveModel {
             repo_id: sea_orm::ActiveValue::Set(repo_id),
             name: sea_orm::ActiveValue::Set("production".to_string()),
@@ -252,6 +253,7 @@ impl Gated {
     async fn approvers(&self, protected: bool, required: i32, approvers: Vec<i64>) {
         ci_environment_ops::update_with_approvers(
             &self.db,
+            None,
             self.environment_id,
             self.repo_id,
             "production".to_string(),
@@ -311,6 +313,7 @@ impl Gated {
     async fn run(&self, job_id: i64) {
         let (runner, _) = runner_ops::register_runner(
             &self.db,
+            None,
             self.repo_id,
             &format!("runner-{job_id}"),
             "[]",

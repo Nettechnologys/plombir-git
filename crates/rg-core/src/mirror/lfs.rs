@@ -30,12 +30,15 @@
 //! `--mirror` and `git fetch --prune` deletes every local ref the
 //! upstream does not have.
 
+use std::future::Future;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rg_git::credentials::GitCredentials;
 use sea_orm::DatabaseConnection;
 
+use super::pause::{OutOfTime, Shortfall};
 use crate::lfs::fetch::{LfsFetchFailure, LfsFetchOutcome, LfsFetcher, LfsSourceGuard};
 
 /// The commits the clone's refs pointed at after the last complete LFS pass,
@@ -51,9 +54,30 @@ pub(crate) struct MirrorLfsPass {
     pub failed: Vec<LfsFetchFailure>,
     /// The tips whose history was read, if all of its objects are here.
     complete: Option<Vec<String>>,
+    /// The time for the objects was up, and this is how much there was.
+    cut_off: Option<Duration>,
+    out_of_time: Option<OutOfTime>,
 }
 
 impl MirrorLfsPass {
+    /// What the row says of the objects that did not arrive; `None` when all did.
+    pub(super) fn shortfall(&self) -> Option<Shortfall> {
+        let text = match self.cut_off {
+            Some(limit) => format!(
+                "the refs are up to date, but {} (`timeouts.remote_transfer_secs`): {} arrived, \
+                 and the next pass asks for the rest",
+                too_long(limit),
+                self.fetched
+            ),
+            None if self.failed.is_empty() => return None,
+            None => describe_shortfall(&self.failed),
+        };
+        Some(Shortfall {
+            text,
+            out_of_time: self.out_of_time,
+        })
+    }
+
     /// Let the next pass begin where this one ended. Only once the refs are
     /// published: until then nothing in the repository names the objects, and an
     /// unused one goes after a day.
@@ -69,6 +93,35 @@ impl MirrorLfsPass {
         })
         .await
     }
+}
+
+/// The limits of git's transfers with a remote. Its LFS server is held to them too,
+/// but for one it is not waited for as long when it has stopped moving.
+pub(super) fn transfer_limits() -> Result<rg_git::cli_gateway::GitTimeouts> {
+    match rg_git::cli_gateway::global_gateway() {
+        Ok(git) => Ok(git.timeouts()),
+        Err(error) => Err(anyhow::anyhow!("{error}")),
+    }
+}
+
+/// `work` on the LFS objects of a pass, for `limit` at most: a server that gives a
+/// drop at a time would have the place of the pass for hours with every object.
+/// `None` when the time was up.
+pub(super) async fn within<T>(
+    limit: Duration,
+    work: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    match tokio::time::timeout(limit, crate::blocking::unless_stopping(work)).await {
+        Ok(done) => done.map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
+pub(super) fn too_long(limit: Duration) -> String {
+    format!(
+        "the LFS objects took longer than the {} seconds they may",
+        limit.as_secs()
+    )
 }
 
 /// Give the mirror's repository the LFS objects that the history its clone
@@ -100,7 +153,10 @@ pub(crate) async fn fetch_new_objects(
     };
 
     let mut outcome = LfsFetchOutcome::default();
+    let mut cut_off = None;
+    let mut out_of_time = None;
     if !pointers.is_empty() {
+        let limits_of_time = transfer_limits()?;
         // Where the objects arrive. A pass can run for minutes, and each one is
         // stored where the repository is once it is here.
         let (owner, name) = crate::repo::service::repository_identity(db, repo_id).await?;
@@ -119,17 +175,29 @@ pub(crate) async fn fetch_new_objects(
             guard,
             limits,
         )?
-        .with_pass_allowance(allowance);
-        for chunk in pointers.chunks(crate::lfs::fetch::BATCH_SIZE) {
-            let fetched = crate::blocking::unless_stopping(fetcher.fetch(chunk));
-            outcome.absorb(fetched.await?);
+        .with_pass_allowance(allowance)
+        .wait_at_most(limits_of_time.transfer_idle);
+        let began = Instant::now();
+        let limit = limits_of_time.transfer_total;
+        match within(limit, fetcher.fetch(&pointers)).await? {
+            Some(fetched) => outcome = fetched,
+            None => {
+                outcome.fetched = fetcher.stored();
+                cut_off = Some(limit);
+            }
         }
+        out_of_time = (cut_off.is_some() || fetcher.ran_out_of_time()).then(|| OutOfTime {
+            lasted: began.elapsed(),
+            moved: fetcher.stored() > 0,
+        });
     }
 
     Ok(MirrorLfsPass {
         fetched: outcome.fetched,
-        complete: outcome.failed.is_empty().then_some(tips),
+        complete: (cut_off.is_none() && outcome.failed.is_empty()).then_some(tips),
         failed: outcome.failed,
+        cut_off,
+        out_of_time,
     })
 }
 

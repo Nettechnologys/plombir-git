@@ -1988,6 +1988,80 @@ async fn every_route_that_takes_access_away_ends_the_runs_at_once() {
     }
 }
 
+/// Nor does a repository that goes to another namespace, whatever is asked to go along with
+/// it: its members' access was that of the old one. Whoever keeps theirs goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_ends_the_runs_of_those_it_leaves_behind_at_once() {
+    use reqwest::Method;
+    use sea_orm::ConnectionTrait as _;
+    use serde_json::json;
+
+    let f = fixture().await;
+    let (_, carol_id) = register_full(&f.base, "carol", "carol@example.test").await;
+    f.send(&f.alice, Method::POST, "orgs", json!({ "name": "guild" }))
+        .await;
+    let join = json!({ "username": "carol", "role": "admin" });
+    f.send(&f.alice, Method::POST, "orgs/guild/members", join)
+        .await;
+    let to_guild = json!({ "new_owner": "guild" });
+    let to_alice = json!({ "new_owner": "alice" });
+    for (path, stuck) in [
+        ("repos/guild/app/transfer", false),
+        ("repos/guild/app/transfer?revoke_left_access=true", false),
+        ("repos/guild/app/transfer", true),
+    ] {
+        f.send(
+            &f.alice,
+            Method::POST,
+            "repos/alice/app/transfer",
+            to_guild.clone(),
+        )
+        .await;
+        let run = f.active_run(f.bot.id, carol_id).await;
+        if stuck {
+            f.db.execute_unprepared(
+                "CREATE TRIGGER refuse_the_end BEFORE UPDATE ON agent_runs \
+                 WHEN NEW.status = 'cancelled' \
+                 BEGIN SELECT RAISE(ABORT, 'injected: the run could not be ended'); END",
+            )
+            .await
+            .unwrap();
+        }
+        let (status, answer) = f
+            .answer(&f.alice, Method::POST, path, to_alice.clone())
+            .await;
+        let row = f.run_row(run).await;
+        if stuck {
+            assert_eq!(status, 202, "{path}: {answer}");
+            assert_eq!(answer["agent_runs_stopping"], true, "{path}: {answer}");
+            f.db.execute_unprepared("DROP TRIGGER refuse_the_end")
+                .await
+                .unwrap();
+            f.db.execute_unprepared("UPDATE agent_runs SET status = 'cancelled', active = NULL")
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(status, 200, "{path}: {answer}");
+            assert_eq!(
+                (row.status.as_str(), row.active),
+                ("cancelled", None),
+                "{path} left a run going"
+            );
+        }
+    }
+
+    f.send(&f.alice, Method::POST, "repos/alice/app/transfer", to_guild)
+        .await;
+    let run = f.active_run(f.bot.id, f.alice_id).await;
+    f.send(&f.alice, Method::POST, "repos/guild/app/transfer", to_alice)
+        .await;
+    assert_eq!(
+        f.run_row(run).await.active,
+        Some(true),
+        "alice lost nothing"
+    );
+}
+
 /// An account its holder deletes, and a bot its owner deletes, leave no run
 /// going either (card_108f6865e91b).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3408,6 +3482,7 @@ async fn an_external_runner_gets_the_key_and_token_and_no_secret() {
     .unwrap();
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &f.db,
+        None,
         f.repo_id,
         "agent-runner",
         "[]",
@@ -3611,10 +3686,11 @@ async fn an_older_runner_is_handed_the_jobs_behind_an_agent_runs() {
     )
     .await
     .unwrap();
-    let (runner, token) =
-        rg_db::ops::runner_ops::register_runner(&f.db, f.repo_id, "old", "[]", None, None, None)
-            .await
-            .unwrap();
+    let (runner, token) = rg_db::ops::runner_ops::register_runner(
+        &f.db, None, f.repo_id, "old", "[]", None, None, None,
+    )
+    .await
+    .unwrap();
 
     for (protocol, handed) in [
         (1, Some(plain)),
@@ -3694,6 +3770,7 @@ async fn an_ended_attempt_is_handed_to_no_runner() {
     finished.update(&f.db).await.unwrap();
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &f.db,
+        None,
         f.repo_id,
         "agent-runner",
         "[]",
@@ -3768,14 +3845,16 @@ async fn only_the_winning_claim_writes_the_hand_out() {
     )
     .await
     .unwrap();
-    let (first, _) =
-        rg_db::ops::runner_ops::register_runner(&f.db, f.repo_id, "a", "[]", None, None, None)
-            .await
-            .unwrap();
-    let (second, _) =
-        rg_db::ops::runner_ops::register_runner(&f.db, f.repo_id, "b", "[]", None, None, None)
-            .await
-            .unwrap();
+    let (first, _) = rg_db::ops::runner_ops::register_runner(
+        &f.db, None, f.repo_id, "a", "[]", None, None, None,
+    )
+    .await
+    .unwrap();
+    let (second, _) = rg_db::ops::runner_ops::register_runner(
+        &f.db, None, f.repo_id, "b", "[]", None, None, None,
+    )
+    .await
+    .unwrap();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hand_out: Box<rg_db::ops::pipeline_ops::HandOutFn> = {
         let calls = calls.clone();
@@ -3871,6 +3950,7 @@ impl Fixture {
         .unwrap();
         let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
             &self.db,
+            None,
             self.repo_id,
             "agent-runner",
             "[]",
@@ -4960,10 +5040,11 @@ async fn a_lost_runner_fails_the_agent_run_instead_of_restarting_it() {
     let f = fixture().await;
     let (run, attempt, token) = f.launched_with_token(f.alice_id).await;
     let pipeline_id = attempt.pipeline_id.unwrap();
-    let (runner, _) =
-        rg_db::ops::runner_ops::register_runner(&f.db, f.repo_id, "lost", "", None, None, None)
-            .await
-            .unwrap();
+    let (runner, _) = rg_db::ops::runner_ops::register_runner(
+        &f.db, None, f.repo_id, "lost", "", None, None, None,
+    )
+    .await
+    .unwrap();
     let agent_job = f.agent_job(pipeline_id).await;
     // An ordinary job held by the same runner.
     let other = rg_db::ops::pipeline_ops::create_pipeline(
@@ -6540,6 +6621,7 @@ async fn an_external_runner_gets_no_agent_job_where_agents_are_switched_off() {
     let agent_job = f.agent_job(attempt.pipeline_id.expect("queued")).await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &f.db,
+        None,
         f.repo_id,
         "agent-runner",
         "[]",

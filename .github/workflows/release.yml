@@ -107,8 +107,8 @@ jobs:
             PLOMBIR_GIT_VERSION=${{ github.ref_name }}
           sbom: true
           provenance: mode=max
-          cache-from: type=gha,scope=release-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
+          # No cache: GitHub gives one written on a tag to runs of that tag alone,
+          # and its 2.7 GB push the caches of main past the limit.
       - name: Extract and verify release binaries
         shell: bash
         env:
@@ -116,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           image="${REGISTRY_IMAGE}:${GITHUB_REF_NAME}-${{ matrix.arch }}"
-          docker pull "$image"
+          scripts/docker-pull.sh "$image"
           container="$(docker create "$image")"
           trap 'docker rm "$container" >/dev/null' EXIT
           mkdir -p "dist/plombir-git-linux-${{ matrix.arch }}"

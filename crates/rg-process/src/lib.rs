@@ -12,6 +12,7 @@ use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub mod archive_limit;
 pub mod cache_key;
 pub mod ci_condition;
 pub mod ci_services;

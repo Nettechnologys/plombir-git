@@ -177,6 +177,7 @@ async fn a_stopping_runner_settles_its_job_and_restarts_with_the_same_token() {
     let (repo_id, job_id) = repo_with_a_blocking_job(&base, &db, "stopping-owner", &begun).await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "stopping-runner",
         "[]",

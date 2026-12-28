@@ -81,6 +81,7 @@ async fn a_mirror_url_with_a_credential_stores_the_secret_encrypted_and_the_url_
 
     let mirror = rg_core::mirror::service::create_mirror(
         &db,
+        None,
         repo_id,
         format!("https://sync-bot:{TOKEN}@example.com/o/upstream.git"),
         None,
@@ -129,6 +130,7 @@ async fn an_explicit_credential_outranks_the_one_in_the_url() {
 
     let mirror = rg_core::mirror::service::create_mirror(
         &db,
+        None,
         repo_id,
         format!("https://from-url:{TOKEN}@example.com/o/upstream.git"),
         Some("from-form".to_string()),
@@ -163,6 +165,7 @@ async fn changing_the_url_to_one_with_a_credential_splits_it_too() {
 
     let mirror = rg_core::mirror::service::create_mirror(
         &db,
+        None,
         repo_id,
         "https://example.com/o/upstream.git".to_string(),
         None,
@@ -176,6 +179,7 @@ async fn changing_the_url_to_one_with_a_credential_splits_it_too() {
 
     rg_core::mirror::service::update_mirror(
         &db,
+        None,
         repo_id,
         Some(format!("https://sync-bot:{TOKEN}@example.com/o/moved.git")),
         None,
@@ -209,6 +213,7 @@ async fn an_ambiguous_credential_is_refused_with_an_instruction() {
 
     let error = rg_core::mirror::service::create_mirror(
         &db,
+        None,
         repo_id,
         format!("https://{TOKEN}@example.com/o/upstream.git"),
         None,
@@ -449,6 +454,7 @@ async fn a_webhook_url_may_not_carry_a_credential() {
 
     let error = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo_id,
         &request(&format!(
             "https://receiver:{TOKEN}@hooks.example.invalid/fk"
@@ -466,6 +472,7 @@ async fn a_webhook_url_may_not_carry_a_credential() {
     // not about webhooks in general.
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo_id,
         &request("https://hooks.example.invalid/fk"),
         ENCRYPTION_KEY,
@@ -477,6 +484,7 @@ async fn a_webhook_url_may_not_carry_a_credential() {
     // …and the same rule applies to moving an existing hook to such a URL.
     let error = rg_core::webhook::service::update_webhook(
         &db,
+        None,
         &hook,
         &UpdateWebhookRequest {
             url: Some(format!("https://receiver:{TOKEN}@hooks.example.invalid/fk")),

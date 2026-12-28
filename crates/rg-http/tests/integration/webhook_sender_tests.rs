@@ -314,7 +314,7 @@ async fn a_pipeline_names_whose_change_it_ran_for() {
         }
     };
     let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "one", "[]", None, None, None)
+        rg_db::ops::runner_ops::register_runner(&db, None, repo_id, "one", "[]", None, None, None)
             .await
             .expect("a runner");
     let hook = ask(

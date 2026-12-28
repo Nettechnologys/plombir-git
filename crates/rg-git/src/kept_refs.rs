@@ -12,10 +12,24 @@
 //! [`keep_all_blocking`] walks a commit's history before it writes the ref.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use gix::refs::transaction::PreviousValue;
-use gix::refs::Target;
+
+use crate::ref_transaction::{change_refs, RefChange, Was};
+
+/// How long the server waits for whoever has the lock file of a ref, or of all the
+/// packed ones. Moving a ref takes a moment and packing them not much longer, so a
+/// lock that is there for longer was left behind. Git by itself gives up on a ref
+/// after a tenth of a second.
+pub const REF_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// For a `git rev-list … --not --all` of a repository whose refs others delete: one
+/// that is gone between being listed and being read is broken to git, which then
+/// refuses to walk at all. Left out, it only makes the walk longer. The side that
+/// receives a push does such a walk, too. Not for a walk that finds something by the
+/// refs it reads, let alone deletes what they do not reach.
+pub const SKIP_GONE_REFS: (&str, &str) = ("GIT_REF_PARANOIA", "0");
 
 /// Point every `(refname, commit)` of `refs` at its commit, all or none.
 ///
@@ -30,12 +44,31 @@ use gix::refs::Target;
 /// them at the same time that is their commit: [`keep_new_blocking`] and
 /// [`replace_blocking`] are for those.
 pub fn keep_all_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<()> {
-    keep_if_blocking(repo_path, refs, &PreviousValue::Any)
+    keep_if_blocking(repo_path, refs, Was::Anything)
 }
 
 /// [`keep_all_blocking`], refused if one of the refs is at another commit already.
 pub fn keep_new_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<()> {
-    keep_if_blocking(repo_path, refs, &PreviousValue::MustNotExist)
+    let missing = |refs: &[(String, String)]| -> Result<Vec<(String, String)>> {
+        let repo = open(repo_path)?;
+        let mut missing = Vec::new();
+        for (name, commit) in refs {
+            if at(&repo, name)?.as_ref() != Some(commit) {
+                missing.push((name.clone(), commit.clone()));
+            }
+        }
+        Ok(missing)
+    };
+    let mut left = missing(refs)?;
+    while let Err(error) = keep_if_blocking(repo_path, &left, Was::Missing) {
+        // Somebody may have kept some of the same meanwhile.
+        let still = missing(&left)?;
+        if still.len() == left.len() {
+            return Err(error);
+        }
+        left = still;
+    }
+    Ok(())
 }
 
 /// Point `refname` at `commit`, provided that it is still at `was`, or still
@@ -47,25 +80,28 @@ pub fn replace_blocking(
     commit: &str,
     was: Option<&str>,
 ) -> Result<bool> {
-    let expected = match was {
-        Some(was) => PreviousValue::MustExistAndMatch(Target::Object(object_id(was)?)),
-        None => PreviousValue::MustNotExist,
-    };
+    let expected = was.map_or(Was::Missing, Was::At);
     let refs = [(refname.to_string(), commit.to_string())];
-    let Err(error) = keep_if_blocking(repo_path, &refs, &expected) else {
+    let Err(error) = keep_if_blocking(repo_path, &refs, expected) else {
         return Ok(true);
     };
     // Asked of the ref and not of the error: whoever is writing it may as well have
     // been in the way of its lock.
-    let now = open(repo_path)?
-        .try_find_reference(refname)
-        .with_context(|| format!("failed to read {refname}"))?
-        .and_then(|reference| reference.target().try_id().map(|id| id.to_string()));
+    let now = at(&open(repo_path)?, refname)?;
     if now.as_deref() == was {
         Err(error)
     } else {
-        Ok(false)
+        // Kept at this very commit by somebody else, it is kept.
+        Ok(was.is_none() && now.as_deref() == Some(commit))
     }
+}
+
+/// The object `refname` is at, if it is there.
+fn at(repo: &gix::Repository, refname: &str) -> Result<Option<String>> {
+    Ok(repo
+        .try_find_reference(refname)
+        .with_context(|| format!("failed to read {refname}"))?
+        .and_then(|reference| reference.target().try_id().map(|id| id.to_string())))
 }
 
 fn object_id(commit: &str) -> Result<gix::ObjectId> {
@@ -73,11 +109,7 @@ fn object_id(commit: &str) -> Result<gix::ObjectId> {
         .with_context(|| format!("{commit} is not an object id"))
 }
 
-fn keep_if_blocking(
-    repo_path: &Path,
-    refs: &[(String, String)],
-    expected: &PreviousValue,
-) -> Result<()> {
+fn keep_if_blocking(repo_path: &Path, refs: &[(String, String)], was: Was<'_>) -> Result<()> {
     if refs.is_empty() {
         return Ok(());
     }
@@ -91,16 +123,11 @@ fn keep_if_blocking(
     crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error}"))?
-        .run(&args, Some(repo_path))?
+        .run_with_env(&args, Some(repo_path), &[SKIP_GONE_REFS])?
         .ensure_success()
         .context("a commit to keep is not here with its whole history")?;
-    let repo = open(repo_path)?;
-    write_refs(
-        &repo,
-        refs.iter()
-            .map(|(name, commit)| (name.as_str(), Some(commit.as_str()))),
-        expected,
-    )
+    let refs = refs.iter().map(|(name, commit)| (&**name, Some(&**commit)));
+    write_refs(repo_path, refs, was)
 }
 
 /// [`under_blocking`] on a thread of its own.
@@ -134,11 +161,8 @@ pub fn release_blocking(repo_path: &Path, refnames: &[String]) -> Result<()> {
     if refnames.is_empty() {
         return Ok(());
     }
-    write_refs(
-        &open(repo_path)?,
-        refnames.iter().map(|name| (name.as_str(), None)),
-        &PreviousValue::Any,
-    )
+    let refs = refnames.iter().map(|name| (&**name, None));
+    write_refs(repo_path, refs, Was::Anything)
 }
 
 /// Which of `commits` this repository holds as commits.
@@ -220,44 +244,24 @@ fn open(repo_path: &Path) -> Result<gix::Repository> {
         .with_context(|| format!("failed to open repository: {}", repo_path.display()))
 }
 
-/// Set each ref to its object, or delete it for `None`, in one transaction, which
-/// is refused if one of them is not as `expected`.
+/// Point each ref at its commit, or delete it for `None`: all of them if every one is
+/// as `was` says, or none.
 fn write_refs<'a>(
-    repo: &gix::Repository,
+    repo_path: &Path,
     refs: impl Iterator<Item = (&'a str, Option<&'a str>)>,
-    expected: &PreviousValue,
+    was: Was<'a>,
 ) -> Result<()> {
-    use gix::refs::transaction::{Change, LogChange, RefEdit, RefLog};
-
-    let edits = refs
-        .map(|(name, object)| {
+    let changes = refs
+        .map(|(name, to)| {
             anyhow::ensure!(
                 crate::ref_advertisement::is_server_private(name),
                 "{name} is not a ref of the server's own"
             );
-            let change = match object {
-                Some(object) => Change::Update {
-                    log: LogChange::default(),
-                    expected: expected.clone(),
-                    new: Target::Object(object_id(object)?),
-                },
-                None => Change::Delete {
-                    expected: expected.clone(),
-                    log: RefLog::AndReference,
-                },
-            };
-            Ok(RefEdit {
-                change,
-                name: name
-                    .try_into()
-                    .map_err(|error| anyhow::anyhow!("invalid refname {name}: {error}"))?,
-                deref: false,
-            })
+            Ok(RefChange { name, to, was })
         })
         .collect::<Result<Vec<_>>>()?;
-    repo.edit_references(edits)
-        .map_err(|error| anyhow::anyhow!("failed to write the server's own refs: {error}"))?;
-    Ok(())
+    change_refs(repo_path, &changes, "kept by the server", None)
+        .context("failed to write the server's own refs")
 }
 
 #[cfg(test)]
@@ -300,6 +304,48 @@ mod tests {
         git(&bare, &["update-ref", "refs/heads/main", &main]);
         let unreached = commit(&bare, None, "head of a closed pull request");
         (bare, unreached)
+    }
+
+    /// card_589d9c711863: a ref another operation deletes meanwhile is listed and then
+    /// not there to be read, which to git is the same as this one.
+    #[test]
+    fn a_ref_that_cannot_be_read_is_not_a_hole_in_the_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, commit) = repository(temp.path());
+        let gone = bare.join("refs/plombir/pr/2/publishing");
+        std::fs::create_dir_all(gone.parent().unwrap()).unwrap();
+        std::fs::write(gone, "").unwrap();
+
+        keep_all_blocking(&bare, &[(REF.to_string(), commit)]).unwrap();
+    }
+
+    /// card_589d9c711863: git packs refs in the background, and has this lock for as
+    /// long as that takes.
+    #[test]
+    fn a_ref_is_written_and_deleted_once_the_lock_is_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, commit) = repository(temp.path());
+        git(&bare, &["pack-refs", "--all"]);
+        let while_locked = |lock: &str, work: &dyn Fn() -> Result<()>| {
+            let lock = bare.join(lock);
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(&lock, "").unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    std::fs::remove_file(&lock).expect("the lock was not respected");
+                });
+                work().unwrap();
+            });
+        };
+        for lock in ["packed-refs.lock".to_string(), format!("{REF}.lock")] {
+            while_locked(&lock, &|| {
+                keep_all_blocking(&bare, &[(REF.to_string(), commit.clone())])
+            });
+            assert_eq!(under_blocking(&bare, REF).unwrap().len(), 1, "{lock}");
+            while_locked(&lock, &|| release_blocking(&bare, &[REF.to_string()]));
+            assert_eq!(under_blocking(&bare, REF).unwrap(), [], "{lock}");
+        }
     }
 
     /// Written only where it was read: another commit there, a ref that has gone and

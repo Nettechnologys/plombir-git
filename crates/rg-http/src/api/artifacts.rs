@@ -24,15 +24,6 @@ use utoipa::ToSchema;
 /// request boundary.
 pub(crate) const ARTIFACT_METADATA_MAX_BYTES: usize = 64 * 1024;
 
-/// The declared ceiling for one staged artifact archive.
-///
-/// Not a second number that happens to agree: the staging route mounts the very
-/// wrapper the CI cache upload does — `routes.rs` says so in as many words —
-/// so the handler's own backstop is derived from that layer's value instead of
-/// being a literal beside it. A body over it is refused with `413`, the status
-/// the route has always declared.
-const ARTIFACT_ARCHIVE_MAX_BYTES: usize = crate::api::runners::CACHE_ARCHIVE_MAX_BYTES;
-
 // ── Access ─────────────────────────────────────────────
 
 /// The artifact routes' anchor: `/artifacts/{id}` names its repository only
@@ -190,7 +181,7 @@ pub struct UploadArtifactResponse {
     ),
     request_body(
         content = String,
-        description = "Artifact archive, 1 byte to 1 GiB",
+        description = "Artifact archive, not empty and not over `[ci].archive_max_mb`",
         content_type = "application/x-tar",
     ),
     responses(
@@ -198,7 +189,7 @@ pub struct UploadArtifactResponse {
         (status = 400, description = "Empty archive", body = serde_json::Value),
         (status = 404, description = "Job not found", body = serde_json::Value),
         (status = 409, description = "The job is no longer active (canceled or settled); nothing was staged", body = serde_json::Value),
-        (status = 413, description = "Artifact archive exceeds 1 GiB"),
+        (status = 413, description = "Artifact archive exceeds `[ci].archive_max_mb`"),
     ),
 )]
 pub async fn stage_artifact(
@@ -215,7 +206,9 @@ pub async fn stage_artifact(
 
     let directory = rg_core::artifact::staging_directory(&state.repo_root, job_id);
 
-    match stage_archive_file(body, &directory, ARTIFACT_ARCHIVE_MAX_BYTES).await {
+    // The number of the wrapper the route mounts, the CI cache upload's.
+    let most = crate::api::runners::archive_max_bytes(&state);
+    match stage_archive_file(body, &directory, most).await {
         Ok(path) => {
             // A gigabyte takes its time. The job may have been canceled since,
             // or handed back and started again.
@@ -1458,15 +1451,15 @@ mod artifact_staging_tests {
             .1;
         let (mounted_with, _) = mount.split_once(')').expect("unterminated route entry");
         assert!(
-            mounted_with.contains("&runner_auth_1gb"),
+            mounted_with.contains("&runner_auth_archive"),
             "artifact staging must keep the wrapper whose limit \
-             ARTIFACT_ARCHIVE_MAX_BYTES is derived from, got: {mounted_with}"
+             the handler reads too, got: {mounted_with}"
         );
         assert!(
             routes.contains(
-                "Wrap::runner_auth_with_body_limit(state, api::runners::CACHE_ARCHIVE_MAX_BYTES)"
+                "Wrap::runner_auth_with_body_limit(state, api::runners::archive_max_bytes(state))"
             ),
-            "that wrapper must layer the constant this handler backstops with"
+            "that wrapper must layer the ceiling this handler backstops with"
         );
     }
 }

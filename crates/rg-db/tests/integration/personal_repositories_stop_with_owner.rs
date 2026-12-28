@@ -75,7 +75,7 @@ async fn repositories(
             sync_interval_seconds: Set(0),
             force: Set(false),
             enabled: Set(true),
-            next_sync_at: Set(Some(now - chrono::Duration::seconds(5))),
+            next_sync_at: Set(Some((now - chrono::Duration::seconds(5)).into())),
             pending_since: Set(None),
             pending_revision: Set(0),
             last_sync_at: Set(None),

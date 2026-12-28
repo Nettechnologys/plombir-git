@@ -834,6 +834,12 @@ fn collect_local_metadata(root: &Path, start: &Path) -> Result<Vec<BlobMetadata>
     Ok(objects)
 }
 
+/// The storage of an instance at `root`, as a server shares it.
+#[cfg(test)]
+pub(crate) fn shared_for_a_test(root: &Path) -> std::sync::Arc<dyn BlobStorage> {
+    std::sync::Arc::new(LocalBlobStorage::new(root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BlobKey, BlobStorage, BlobStorageError, LocalBlobStorage};

@@ -49,32 +49,34 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Model
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
     model.insert(db).await.context("db: create protected tag")
 }
+/// Create a rule with its allow list for `by`, an administrator of the repository. So
+/// are the update and the delete.
 pub async fn create_with_push_grants(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: ActiveModel,
     allowed_user_ids: Option<Vec<i64>>,
 ) -> Result<Model> {
     crate::contention::retry_transaction("create a tag rule", || {
-        create_with_push_grants_once(db, model.clone(), allowed_user_ids.clone())
+        create_with_push_grants_once(db, by, model.clone(), allowed_user_ids.clone())
     })
     .await
 }
 
 async fn create_with_push_grants_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: ActiveModel,
     allowed_user_ids: Option<Vec<i64>>,
 ) -> Result<Model> {
-    let transaction = db
-        .begin()
-        .await
-        .context("db: begin protected tag grant write")?;
+    let transaction = super::administration_ops::begin_naming(
+        db,
+        *model.repo_id.as_ref(),
+        by,
+        allowed_user_ids.as_deref().unwrap_or_default(),
+    )
+    .await?;
     let result: Result<Model> = async {
-        user_grants::lock_principals(
-            &transaction,
-            allowed_user_ids.as_deref().unwrap_or_default(),
-        )
-        .await?;
         let created = model
             .insert(&transaction)
             .await
@@ -120,27 +122,26 @@ async fn create_with_push_grants_once(
 }
 pub async fn update_with_push_grants(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: Model,
     allowed_user_ids: Vec<i64>,
 ) -> Result<Option<Model>> {
     crate::contention::retry_transaction("update a tag rule", || {
-        update_with_push_grants_once(db, model.clone(), allowed_user_ids.clone())
+        update_with_push_grants_once(db, by, model.clone(), allowed_user_ids.clone())
     })
     .await
 }
 
 async fn update_with_push_grants_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: Model,
     allowed_user_ids: Vec<i64>,
 ) -> Result<Option<Model>> {
     let id = model.id;
     let repo_id = model.repo_id;
-    let transaction = db
-        .begin()
-        .await
-        .context("db: begin protected tag grant update")?;
-    user_grants::lock_principals(&transaction, &allowed_user_ids).await?;
+    let transaction =
+        super::administration_ops::begin_naming(db, repo_id, by, &allowed_user_ids).await?;
     Entity::update_many()
         .col_expr(
             protected_tag::Column::UpdatedAt,
@@ -246,12 +247,16 @@ async fn update_with_push_grants_once(
 /// The caller's scope lookup and this `DELETE` are two statements: reporting
 /// `rows_affected` is what stops a route from confirming a deletion that a
 /// concurrent request had already performed.
-pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    crate::contention::retry_transaction("delete a tag rule", || delete_by_id_once(db, id)).await
+pub async fn delete_by_id(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a tag rule", || delete_by_id_once(db, by, id))
+        .await
 }
 
-async fn delete_by_id_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let transaction = db.begin().await?;
+async fn delete_by_id_once(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
+    let Some(rule) = find_by_id(db, id).await? else {
+        return Ok(false);
+    };
+    let transaction = super::administration_ops::begin_in_repository(db, rule.repo_id, by).await?;
     Entity::update_many()
         .col_expr(
             protected_tag::Column::UpdatedAt,

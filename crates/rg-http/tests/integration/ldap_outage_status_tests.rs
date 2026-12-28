@@ -396,6 +396,7 @@ impl Harness {
         if fixture.broken_sibling {
             rg_db::ops::sso_provider_ops::create(
                 &db,
+                None,
                 SsoProviderInput {
                     name: "Broken Directory",
                     slug: "broken",
@@ -416,6 +417,7 @@ impl Harness {
 
         let provider = rg_db::ops::sso_provider_ops::create(
             &db,
+            None,
             SsoProviderInput {
                 name: "Mock Directory",
                 slug: "dir",
@@ -619,7 +621,7 @@ impl Harness {
 
     /// Store an extra provider row and return its id.
     async fn add_provider(&self, input: SsoProviderInput<'_>) -> i64 {
-        rg_db::ops::sso_provider_ops::create(&self.db, input)
+        rg_db::ops::sso_provider_ops::create(&self.db, None, input)
             .await
             .unwrap()
             .id

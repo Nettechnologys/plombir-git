@@ -75,6 +75,10 @@ impl Default for RetentionConfig {
     }
 }
 
+/// The longest a row may be kept, 50 years. Further back lies 1970, before which
+/// MariaDB takes a date for none at all and finds no row that is older.
+pub const MAX_DAYS: i64 = 50 * 365;
+
 impl RetentionConfig {
     /// Refuse a configuration the sweep cannot honour, at startup rather than
     /// an hour later inside the loop.
@@ -88,6 +92,11 @@ impl RetentionConfig {
             anyhow::ensure!(
                 days > 0,
                 "[retention].{key} must be a positive number of days (got {days}); set \
+                 `[retention].enabled = false` to keep every row instead"
+            );
+            anyhow::ensure!(
+                days <= MAX_DAYS,
+                "[retention].{key} must be at most {MAX_DAYS} days (got {days}); set \
                  `[retention].enabled = false` to keep every row instead"
             );
         }
@@ -475,6 +484,41 @@ mod tests {
             },
         ] {
             assert!(broken.validate().is_err(), "{broken:?} must be refused");
+        }
+    }
+
+    /// A window that ends before 1970 finds nothing on MariaDB, and one of more days
+    /// than a date can go back stopped the sweep for good.
+    #[test]
+    fn a_window_that_goes_back_too_far_is_refused_by_its_name() {
+        assert!(Utc::now() - Duration::days(MAX_DAYS) > DateTime::UNIX_EPOCH);
+        let with = |at: usize, days: i64| {
+            let mut config = RetentionConfig::default();
+            *[
+                &mut config.webhook_delivery_days,
+                &mut config.notification_read_days,
+                &mut config.notification_unread_days,
+                &mut config.login_log_days,
+            ][at] = days;
+            config.validate()
+        };
+        for (at, key) in [
+            "webhook_delivery_days",
+            "notification_read_days",
+            "notification_unread_days",
+            "login_log_days",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            with(at, MAX_DAYS).unwrap();
+            for days in [MAX_DAYS + 1, i64::MAX] {
+                let refusal = with(at, days).expect_err("too long").to_string();
+                assert!(
+                    refusal.contains(&format!("[retention].{key} ")),
+                    "{refusal}"
+                );
+            }
         }
     }
 }

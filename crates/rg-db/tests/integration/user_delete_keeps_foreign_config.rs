@@ -235,6 +235,7 @@ async fn deleting_an_account_keeps_the_configuration_it_left_in_another_reposito
 
     let environment = rg_db::ops::ci_environment_ops::create_with_approvers(
         &db,
+        None,
         rg_db::entities::ci_environment::ActiveModel {
             repo_id: Set(repo),
             name: Set("production".to_string()),

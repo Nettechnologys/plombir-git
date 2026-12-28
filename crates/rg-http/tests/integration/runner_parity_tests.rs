@@ -27,7 +27,7 @@ async fn seed(base: &str, db: &rg_db::DatabaseConnection, suffix: &str, jobs: us
     let (owner_token, _) = register_full(base, &owner, &format!("{owner}@example.test")).await;
     let repo_id = create_repo(base, &owner_token, &owner).await;
     let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(db, repo_id, &owner, "[]", None, None, None)
+        rg_db::ops::runner_ops::register_runner(db, None, repo_id, &owner, "[]", None, None, None)
             .await
             .unwrap();
     let pipeline = rg_db::ops::pipeline_ops::create_pipeline(

@@ -427,8 +427,9 @@ pub async fn delete_bot(
         .tracked_ref_operation(async move {
             let deleted = rg_core::user::service::delete_user(
                 &operation.db,
+                None,
                 &operation.repo_root,
-                operation.blob_storage.as_ref(),
+                &operation.blob_storage,
                 operation.oci_storage.as_ref(),
                 bot.id,
                 &audit,

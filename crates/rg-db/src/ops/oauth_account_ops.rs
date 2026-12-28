@@ -129,7 +129,7 @@ async fn link_once(
             Ok(Some(inserted))
         }
         Err(error) if crate::is_unique_violation(&error) => {
-            txn.rollback().await?;
+            crate::roll_back_failed(txn, "a link to an external account").await;
             // Lost the race for the first row. Whoever won holds this exact
             // identity, so treat it the way the existing-row branch would.
             match find_by_provider_and_uid(db, provider, provider_user_id).await? {
@@ -145,7 +145,7 @@ async fn link_once(
             }
         }
         Err(error) => {
-            txn.rollback().await?;
+            crate::roll_back_failed(txn, "a link to an external account").await;
             Err(error)
         }
     }
@@ -237,11 +237,7 @@ async fn link_with_new_user_once(
             Ok(rows)
         }
         Err(error) => {
-            if let Err(rollback_error) = transaction.rollback().await {
-                return Err(DbErr::Custom(format!(
-                    "{error}; rolling back the first SSO login also failed: {rollback_error}"
-                )));
-            }
+            crate::roll_back_failed(transaction, "the account of a first sign-in").await;
             Err(error)
         }
     }

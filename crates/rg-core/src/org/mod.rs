@@ -201,8 +201,9 @@ pub enum OrgDeleteActor {
     Owner(i64),
     /// An instance administrator. The route-level `InstanceAdmin` gate *is* the
     /// authorization here; owning the organization is deliberately not required,
-    /// otherwise an admin could only ever delete their own organizations.
-    InstanceAdmin,
+    /// otherwise an admin could only ever delete their own organizations. The
+    /// right is asked for once more by the write that closes the organization.
+    InstanceAdmin(i64),
 }
 
 /// Delete an organization and every repository in its namespace.
@@ -233,13 +234,6 @@ pub async fn delete_org(
         .await?
         .ok_or_else(|| crate::error::not_found("organization"))?;
 
-    // Both variants are decided by a route gate before this runs: `OrgOwner`
-    // or `InstanceAdmin`. An owner's role can go in between.
-    let by = match actor {
-        OrgDeleteActor::Owner(owner_id) => Some(owner_id),
-        OrgDeleteActor::InstanceAdmin => None,
-    };
-
     // Held until the organization is gone or open again, whatever happens to the
     // request, so that recovery can tell a deletion under way from a dead one.
     let subject = Subject::Organization(id);
@@ -258,7 +252,7 @@ pub async fn delete_org(
             oci_storage,
             id,
             &org.name,
-            by,
+            actor,
             audit,
         )
         .await
@@ -274,7 +268,7 @@ async fn claim_and_delete_org(
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     id: i64,
     org_name: &str,
-    by: Option<i64>,
+    actor: OrgDeleteActor,
     audit: &AuditEvent,
 ) -> Result<()> {
     // Close the namespace before inventorying it. Two concurrent deletes both
@@ -287,9 +281,14 @@ async fn claim_and_delete_org(
     // commit its repository row after the inventory had already been taken, and
     // the organization row would then disappear from underneath a live
     // repository whose bytes nothing would ever collect (card_b6dd1fb60659).
-    let claimed = org_ops::begin_org_retirement(db, id, by)
-        .await
-        .map_err(role_refusal)?;
+    let claimed = match actor {
+        OrgDeleteActor::Owner(by) => org_ops::begin_org_retirement(db, id, Some(by))
+            .await
+            .map_err(role_refusal)?,
+        OrgDeleteActor::InstanceAdmin(by) => {
+            org_ops::begin_org_retirement_by_administrator(db, by, id).await?
+        }
+    };
     if !claimed {
         return Err(crate::error::not_found("organization"));
     }
@@ -516,6 +515,7 @@ async fn retire_org_repositories(
                 oci_storage,
                 repo,
                 &audit,
+                None,
             )
             .await
             {

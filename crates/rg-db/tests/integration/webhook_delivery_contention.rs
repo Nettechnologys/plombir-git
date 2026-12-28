@@ -219,13 +219,21 @@ async fn a_hook_is_created_behind_a_writer() {
 #[tokio::test]
 async fn a_runner_is_removed_behind_a_writer() {
     let fixture = fixture().await;
-    let (runner, _) =
-        runner_ops::register_runner(&fixture.db, fixture.repo_id, "r", "", None, None, None)
-            .await
-            .expect("register a runner");
+    let (runner, _) = runner_ops::register_runner(
+        &fixture.db,
+        None,
+        fixture.repo_id,
+        "r",
+        "",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("register a runner");
     let removed = behind_a_writer(
         &fixture.db,
-        runner_ops::deregister_runner(&fixture.db, runner.id),
+        runner_ops::deregister_runner(&fixture.db, None, runner.id),
     )
     .await
     .expect("the runner is removed once the writer commits");

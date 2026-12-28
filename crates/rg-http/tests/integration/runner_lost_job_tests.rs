@@ -79,7 +79,7 @@ async fn seed_with(
         .unwrap();
     let sha = log["commits"][0]["sha"].as_str().unwrap().to_owned();
     let (runner, token) =
-        rg_db::ops::runner_ops::register_runner(db, repo_id, name, "[]", None, None, None)
+        rg_db::ops::runner_ops::register_runner(db, None, repo_id, name, "[]", None, None, None)
             .await
             .unwrap();
     let (pipeline_id, job_id) = pending_job(db, repo_id, &sha, script, extras).await;

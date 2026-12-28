@@ -391,6 +391,7 @@ async fn a_duplicate_ci_environment_name_is_classifiable_on_create_and_on_rename
 
     rg_db::ops::ci_environment_ops::create_with_approvers(
         &db,
+        None,
         environment("production"),
         Vec::new(),
     )
@@ -398,6 +399,7 @@ async fn a_duplicate_ci_environment_name_is_classifiable_on_create_and_on_rename
     .expect("the first environment is created");
     let error = rg_db::ops::ci_environment_ops::create_with_approvers(
         &db,
+        None,
         environment("production"),
         Vec::new(),
     )
@@ -408,6 +410,7 @@ async fn a_duplicate_ci_environment_name_is_classifiable_on_create_and_on_rename
     // The rename path reaches the same constraint from `update`.
     let staging = rg_db::ops::ci_environment_ops::create_with_approvers(
         &db,
+        None,
         environment("staging"),
         Vec::new(),
     )

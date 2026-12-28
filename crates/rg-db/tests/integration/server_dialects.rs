@@ -8,7 +8,7 @@
 
 use rg_db::entities::{
     access_token, audit_log, ci_environment, comment_reaction, commit_status, issue, issue_comment,
-    lfs_object, milestone, mirror, mirror_sync_lease, notification, oauth_account,
+    known_browser, lfs_object, milestone, mirror, mirror_sync_lease, notification, oauth_account,
     oci_publication_lease, pr_review, protected_branch, protected_tag, pull_request, push_mirror,
     release, repository, review_comment, wiki_page,
 };
@@ -254,7 +254,7 @@ async fn a_claim_keeps_the_log_an_older_server_left_open_on_every_backend() {
     let fixture = fixture().await;
     let db = &fixture.db;
     let (runner, _) =
-        runner_ops::register_runner(db, fixture.repo_id, "takes", "[]", None, None, None)
+        runner_ops::register_runner(db, None, fixture.repo_id, "takes", "[]", None, None, None)
             .await
             .expect("register a runner");
     let pipeline = pipeline_ops::create_pipeline(
@@ -865,7 +865,9 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
             updated_at: Set(now),
             ..Default::default()
         };
-        if let Err(error) = protected_branch_ops::create_with_push_grants(db, rule, None).await {
+        if let Err(error) =
+            protected_branch_ops::create_with_push_grants(db, None, rule, None).await
+        {
             mixed.push(format!("protecting {branch}: {error:#}"));
         }
     }
@@ -1159,7 +1161,7 @@ async fn write_everything_named(fixture: &Fixture, name: &str, wrong: &mut Vec<S
         updated_at: Set(now),
         ..Default::default()
     };
-    if let Err(error) = protected_branch_ops::create_with_push_grants(db, rule, None).await {
+    if let Err(error) = protected_branch_ops::create_with_push_grants(db, None, rule, None).await {
         refused("branch rule", format!("{error:#}"));
     }
     let rule = protected_tag::ActiveModel {
@@ -1169,7 +1171,7 @@ async fn write_everything_named(fixture: &Fixture, name: &str, wrong: &mut Vec<S
         updated_at: Set(now),
         ..Default::default()
     };
-    if let Err(error) = protected_tag_ops::create_with_push_grants(db, rule, None).await {
+    if let Err(error) = protected_tag_ops::create_with_push_grants(db, None, rule, None).await {
         refused("tag rule", format!("{error:#}"));
     }
     let release = release::ActiveModel {
@@ -1244,7 +1246,7 @@ async fn write_everything_named(fixture: &Fixture, name: &str, wrong: &mut Vec<S
         provider_type: "oidc",
         ..Default::default()
     };
-    if let Err(error) = sso_provider_ops::create(db, provider).await {
+    if let Err(error) = sso_provider_ops::create(db, None, provider).await {
         refused("sign-in provider", error.to_string());
     }
     let linked =
@@ -1454,9 +1456,10 @@ async fn a_name_a_workflow_or_an_organization_chose_is_answered_only_for_itself_
     )
     .await
     .expect("create an organization");
-    let (runner, _) = runner_ops::register_runner(db, repo_id, "dialects", "[]", None, None, None)
-        .await
-        .expect("register a runner");
+    let (runner, _) =
+        runner_ops::register_runner(db, None, repo_id, "dialects", "[]", None, None, None)
+            .await
+            .expect("register a runner");
     let mut mixed: Vec<String> = Vec::new();
     for (name, double) in [
         ("build", "Build"),
@@ -1479,7 +1482,7 @@ async fn a_name_a_workflow_or_an_organization_chose_is_answered_only_for_itself_
             updated_at: Set(now),
             ..Default::default()
         };
-        ci_environment_ops::create_with_approvers(db, environment(name), Vec::new())
+        ci_environment_ops::create_with_approvers(db, None, environment(name), Vec::new())
             .await
             .expect("create an environment");
         let found = ci_environment_ops::find_by_name(db, repo_id, double).await;
@@ -1493,7 +1496,7 @@ async fn a_name_a_workflow_or_an_organization_chose_is_answered_only_for_itself_
 
         // They are two names to everybody, so both can be there.
         let created =
-            ci_environment_ops::create_with_approvers(db, environment(double), Vec::new());
+            ci_environment_ops::create_with_approvers(db, None, environment(double), Vec::new());
         same("new environment", created.await.is_err());
         let created = org_ops::create_team(db, org.id, double, None, "read").await;
         same("new team", created.is_err());
@@ -1705,7 +1708,7 @@ async fn a_sign_in_provider_is_the_one_of_the_very_slug_on_every_backend() {
                 ..Default::default()
             }
         }
-        let provider = sso_provider_ops::create(db, named(&slug))
+        let provider = sso_provider_ops::create(db, None, named(&slug))
             .await
             .expect("create a provider");
         oauth_account_ops::link(
@@ -1727,7 +1730,7 @@ async fn a_sign_in_provider_is_the_one_of_the_very_slug_on_every_backend() {
         let held = oauth_account_ops::count_by_provider(db, &double).await;
         same("count of links", held.expect("count the links") != 0);
 
-        let renamed = sso_provider_ops::update_settings(db, provider.id, named(&double))
+        let renamed = sso_provider_ops::update_settings(db, None, provider.id, named(&double))
             .await
             .expect("rename a provider");
         let carried = matches!(
@@ -2308,7 +2311,12 @@ async fn the_documented_query_lists_what_has_no_limit() {
         .parse::<chrono::DateTime<chrono::Utc>>()
         .unwrap();
     let now = chrono::Utc::now();
-    let mut expected = Vec::new();
+    let repository = rg_db::ops::repo_ops::find_by_id(db, fixture.repo_id)
+        .await
+        .expect("look the repository up")
+        .expect("the repository")
+        .name;
+    let (mut expected, mut ids) = (Vec::new(), Vec::new());
     for limit in [None, Some(far)] {
         let token = access_token::ActiveModel {
             user_id: Set(fixture.user_id),
@@ -2323,19 +2331,26 @@ async fn the_documented_query_lists_what_has_no_limit() {
             ..Default::default()
         };
         let token = token.insert(db).await.expect("store a token");
-        let milestone = milestone::ActiveModel {
-            repo_id: Set(fixture.repo_id),
-            title: Set("release".to_string()),
-            state: Set("open".to_string()),
-            due_date: Set(limit.map(Into::into)),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        };
-        let milestone = milestone.insert(db).await.expect("store a milestone");
         if limit.is_none() {
-            expected.push(("token".to_string(), token.id, "deploy".to_string()));
-            expected.push(("milestone".to_string(), milestone.id, "release".to_string()));
+            expected.push(["token", "", "deploy", ""].map(str::to_string));
+            ids.push(token.id);
+        }
+        // One that was closed may be the reason that nothing said it was late.
+        for (state, seconds) in [("open", 0), ("closed", 1)] {
+            let milestone = milestone::ActiveModel {
+                repo_id: Set(fixture.repo_id),
+                title: Set("release".to_string()),
+                state: Set(state.to_string()),
+                due_date: Set(limit.map(Into::into)),
+                created_at: Set(now + chrono::Duration::seconds(seconds)),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+            let milestone = milestone.insert(db).await.expect("store a milestone");
+            if limit.is_none() {
+                expected.push(["milestone", &repository, "release", state].map(str::to_string));
+                ids.push(milestone.id);
+            }
         }
     }
 
@@ -2348,7 +2363,7 @@ async fn the_documented_query_lists_what_has_no_limit() {
         .query_all(Statement::from_string(db.get_database_backend(), query))
         .await
         .expect("run the documented query");
-    let listed: Vec<(String, i64, String)> = rows
+    let (listed, listed_ids): (Vec<_>, Vec<i64>) = rows
         .iter()
         .filter(|row| row.try_get::<String>("", "owner").unwrap() == owner)
         .map(|row| {
@@ -2356,10 +2371,12 @@ async fn the_documented_query_lists_what_has_no_limit() {
             assert!(row
                 .try_get::<chrono::DateTime<chrono::Utc>>("", "created_at")
                 .is_ok());
-            (value("kind"), row.try_get("", "id").unwrap(), value("name"))
+            let words = ["kind", "repository", "name", "state"].map(value);
+            (words, row.try_get::<i64>("", "id").unwrap())
         })
-        .collect();
+        .unzip();
     assert_eq!(listed, expected);
+    assert_eq!(listed_ids, ids);
 }
 
 /// card_4daf63cdfe5d: a pass may be hours about one mirror, and the queue leaves
@@ -2376,7 +2393,7 @@ async fn a_mirror_that_a_pass_is_at_is_not_due_on_every_backend() {
             repo_id: Set(repo_id),
             url: Set("https://upstream.example.invalid/a.git".to_owned()),
             sync_interval_seconds: Set(3600),
-            next_sync_at: Set(Some(now - chrono::Duration::hours(1))),
+            next_sync_at: Set(Some((now - chrono::Duration::hours(1)).into())),
             status: Set(mirror::STATUS_ACTIVE.to_owned()),
             created_at: Set(now),
             updated_at: Set(now),
@@ -2394,7 +2411,7 @@ async fn a_mirror_that_a_pass_is_at_is_not_due_on_every_backend() {
             sync_interval_seconds: Set(3600),
             force: Set(false),
             enabled: Set(true),
-            next_sync_at: Set(Some(now - chrono::Duration::hours(1))),
+            next_sync_at: Set(Some((now - chrono::Duration::hours(1)).into())),
             pending_revision: Set(0),
             created_at: Set(now),
             updated_at: Set(now),
@@ -2507,7 +2524,7 @@ async fn a_hold_keeps_what_was_left_of_it_on_every_backend() {
     .await
     .expect("create a job");
     let (runner, _) =
-        runner_ops::register_runner(db, fixture.repo_id, "holds", "[]", None, None, None)
+        runner_ops::register_runner(db, None, fixture.repo_id, "holds", "[]", None, None, None)
             .await
             .expect("register a runner");
     pipeline_job::Entity::update_many()
@@ -2929,30 +2946,7 @@ async fn what_the_repositories_of_a_deleted_account_left_goes_in_portions_on_eve
 
     let theirs = fixture().await;
     let db = &theirs.db;
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let name = format!("stays{}", &suffix[..10]);
-    let stays = user_ops::create_user(db, &name, &format!("{name}@example.com"), "", "Stays")
-        .await
-        .expect("create the account that stays")
-        .id;
-    let created_at = chrono::Utc::now();
-    let kept = repo_ops::create(
-        db,
-        repository::ActiveModel {
-            owner_id: Set(stays),
-            name: Set(name),
-            is_private: Set(false),
-            default_branch: Set("main".to_string()),
-            stars_count: Set(0),
-            forks_count: Set(0),
-            created_at: Set(created_at),
-            updated_at: Set(created_at),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("create the repository of the account that stays")
-    .id;
+    let (stays, kept) = fixture_beside(&theirs).await;
     let mut threads = Vec::new();
     for (author, repo_id, comments) in [(theirs.user_id, theirs.repo_id, 5), (stays, kept, 1)] {
         let mut rows = Vec::new();
@@ -3042,16 +3036,18 @@ async fn what_the_repositories_of_a_deleted_account_left_goes_in_portions_on_eve
 
     // Two at a time, and each portion is there before the next one is asked for.
     let mut seen = Vec::new();
-    while repository_purge_ops::delete_portion(&theirs.db, theirs.repo_id, 2)
-        .await
-        .expect("delete a portion")
-    {
-        assert!(repository_purge_ops::pending(&theirs.db)
+    for kind in repository_purge_ops::EVERYTHING {
+        while repository_purge_ops::delete_portion(&theirs.db, theirs.repo_id, kind, 2)
             .await
-            .expect("list what is to be done")
-            .contains(&theirs.repo_id));
-        seen.push(left(0).await);
-        assert!(seen.len() < 20, "it does not come to an end: {seen:?}");
+            .expect("delete a portion")
+        {
+            assert!(repository_purge_ops::pending(&theirs.db)
+                .await
+                .expect("list what is to be done")
+                .contains(&theirs.repo_id));
+            seen.push(left(0).await);
+            assert!(seen.len() < 20, "it does not come to an end: {seen:?}");
+        }
     }
     assert_eq!(
         seen,
@@ -3078,4 +3074,552 @@ async fn what_the_repositories_of_a_deleted_account_left_goes_in_portions_on_eve
     assert!(!pending.contains(&theirs.repo_id) && !pending.contains(&kept));
     // Three of its own comments, and nothing of it has gone.
     assert_eq!(left(1).await, [3, 3, 3, 3, 3, 1]);
+}
+
+/// Another account in the same database, with a repository of its own.
+async fn fixture_beside(theirs: &Fixture) -> (i64, i64) {
+    use rg_db::ops::repo_ops;
+
+    let db = &theirs.db;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let name = format!("stays{}", &suffix[..10]);
+    let stays = user_ops::create_user(db, &name, &format!("{name}@example.com"), "", "Stays")
+        .await
+        .expect("create the account that stays")
+        .id;
+    let created_at = chrono::Utc::now();
+    let repo = repo_ops::create(
+        db,
+        repository::ActiveModel {
+            owner_id: Set(stays),
+            name: Set(name),
+            is_private: Set(false),
+            default_branch: Set("main".to_string()),
+            stars_count: Set(0),
+            forks_count: Set(0),
+            created_at: Set(created_at),
+            updated_at: Set(created_at),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create the repository of the account that stays")
+    .id;
+    (stays, repo)
+}
+
+/// Two rows of everything that belongs to `repo_id` without a foreign key to it, as
+/// the table, the column that tells the row, and its value.
+async fn what_no_key_ties_to(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    owner: i64,
+) -> Vec<(&'static str, &'static str, i64)> {
+    use rg_db::entities::{
+        artifact, job_log_chunk, oci_blob, oci_manifest, oci_repository, oci_tag, oci_upload,
+        package, package_file, package_registry, package_version, pipeline, pipeline_job,
+        pipeline_stage, wiki_revision,
+    };
+    let now = chrono::Utc::now();
+    let text = |words: &str| Set(words.to_string());
+    let mut rows = Vec::new();
+    macro_rules! insert {
+        ($table:ident { $($field:ident: $value:expr),* $(,)? }) => {{
+            let row = $table::ActiveModel { $($field: $value,)* ..Default::default() }
+                .insert(db)
+                .await
+                .unwrap_or_else(|error| panic!("write to {}: {error}", stringify!($table)));
+            let table = rg_db::sea_orm::EntityName::table_name(&$table::Entity).to_string();
+            rows.push((&*table.leak(), "id", row.id));
+            row.id
+        }};
+    }
+    for n in 0..2 {
+        insert!(milestone {
+            repo_id: Set(repo_id),
+            title: Set(format!("m{n}")),
+            state: text("open"),
+            created_at: Set(now),
+            updated_at: Set(now),
+        });
+        let page = insert!(wiki_page {
+            repo_id: Set(repo_id),
+            title: Set(format!("p{n}")),
+            content: text("words"),
+            edit_version: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        });
+        insert!(protected_branch {
+            repo_id: Set(repo_id),
+            branch_name: Set(format!("b{n}")),
+            require_pr: Set(false),
+            require_status_check: Set(false),
+            require_approval: Set(false),
+            allow_force_push: Set(false),
+            require_signed_commits: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+        });
+        let pipeline = insert!(pipeline {
+            repo_id: Set(repo_id),
+            commit_sha: text("abc"),
+            ref_name: text("refs/heads/main"),
+            status: text("success"),
+            trigger_type: text("push"),
+            created_at: Set(now.naive_utc()),
+        });
+        let registry = insert!(package_registry {
+            repo_id: Set(repo_id),
+            package_type: Set(format!("kind{n}")),
+            enabled: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+        });
+        let image = insert!(oci_repository {
+            repo_id: Set(repo_id),
+            namespace: Set(format!("of{repo_id}/image{n}")),
+            owner_id: Set(owner),
+            is_public: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+        });
+        insert!(lfs_object {
+            repo_id: Set(repo_id),
+            oid: Set(format!("{n:064}")),
+            size: Set(1),
+            uploaded: Set(true),
+            created_at: Set(now),
+        });
+        for m in 0..2 {
+            insert!(wiki_revision {
+                wiki_page_id: Set(page),
+                content: text("words"),
+                version: Set(m),
+                created_at: Set(now),
+            });
+            let stage = insert!(pipeline_stage {
+                pipeline_id: Set(pipeline),
+                name: Set(format!("s{m}")),
+                stage_order: Set(m),
+                status: text("success"),
+            });
+            let job = insert!(pipeline_job {
+                stage_id: Set(stage),
+                repo_id: Set(Some(repo_id)),
+                name: text("build"),
+                script: text("true"),
+                allow_failure: Set(false),
+                when_condition: text("on_success"),
+                status: text("success"),
+                log_length: Set(0),
+                log_kept: Set(0),
+                log_kept_bytes: Set(0),
+                attempt: Set(1),
+                live_log_next: Set(0),
+            });
+            insert!(artifact {
+                job_id: Set(job),
+                name: text("a"),
+                size: Set(1),
+                created_at: Set(now),
+                file_path: Set(format!("artifacts/jobs/{job}/a")),
+            });
+            job_log_chunk::Entity::insert(job_log_chunk::ActiveModel {
+                job_id: Set(job),
+                start_offset: Set(0),
+                end_offset: Set(5),
+                content: text("words"),
+            })
+            .exec_without_returning(db)
+            .await
+            .expect("write a piece of a log");
+            rows.push(("job_log_chunks", "job_id", job));
+            let package = insert!(package {
+                package_registry_id: Set(registry),
+                owner_id: Set(owner),
+                name: Set(format!("package{m}")),
+                is_public: Set(false),
+                download_count: Set(0),
+                created_at: Set(now),
+                updated_at: Set(now),
+            });
+            let version = insert!(package_version {
+                package_id: Set(package),
+                version: text("1.0.0"),
+                protocol_variant_key: text(""),
+                size: Set(1),
+                is_yanked: Set(false),
+                download_count: Set(0),
+                created_at: Set(now),
+            });
+            insert!(package_file {
+                version_id: Set(version),
+                filename: text("f"),
+                size: Set(1),
+                storage_path: text("packages/f"),
+                created_at: Set(now),
+            });
+            let manifest = insert!(oci_manifest {
+                oci_repository_id: Set(image),
+                digest: Set(format!("sha256:{m}")),
+                media_type: text("m"),
+                size: Set(1),
+                manifest_json: text("{}"),
+                schema_version: Set(2),
+                created_at: Set(now),
+                updated_at: Set(now),
+            });
+            insert!(oci_tag {
+                oci_repository_id: Set(image),
+                tag: Set(format!("t{m}")),
+                oci_manifest_id: Set(manifest),
+                created_at: Set(now),
+                updated_at: Set(now),
+            });
+            insert!(oci_blob {
+                oci_repository_id: Set(image),
+                digest: Set(format!("sha256:{m}")),
+                media_type: text("m"),
+                size: Set(1),
+                storage_path: text("oci/b"),
+                created_at: Set(now),
+            });
+            insert!(oci_upload {
+                oci_repository_id: Set(image),
+                uuid: Set(uuid::Uuid::new_v4().to_string()),
+                bytes_uploaded: Set(0),
+                upload_path: text("oci/u"),
+                created_at: Set(now),
+                expires_at: Set(now),
+            });
+        }
+    }
+    rows
+}
+
+/// card_91da6ffb60ad: with an account goes everything in its repositories that no
+/// foreign key takes along. The deleted repository of an account that stays keeps it.
+#[tokio::test]
+async fn nothing_in_the_repositories_of_a_deleted_account_stays_on_every_backend() {
+    use rg_db::ops::repository_purge_ops;
+
+    let theirs = fixture().await;
+    let stays = fixture_beside(&theirs).await;
+    let mut rows = Vec::new();
+    for (owner, repo_id) in [(theirs.user_id, theirs.repo_id), stays] {
+        rows.push(what_no_key_ties_to(&theirs.db, repo_id, owner).await);
+        rg_db::ops::repo_ops::soft_delete_unless_mirror_syncing(
+            &theirs.db,
+            repo_id,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("delete the repository");
+    }
+    let left = |of: usize| {
+        let (db, rows) = (&theirs.db, &rows[of]);
+        async move {
+            let mut left = Vec::new();
+            for row @ (table, column, id) in rows {
+                let sql = format!("SELECT {column} FROM {table} WHERE {column} = {id}");
+                let found = db
+                    .query_one(Statement::from_string(db.get_database_backend(), sql))
+                    .await
+                    .expect("look for a row");
+                if found.is_some() {
+                    left.push(*row);
+                }
+            }
+            left
+        }
+    };
+
+    assert!(user_ops::delete_by_id(&theirs.db, theirs.user_id)
+        .await
+        .expect("delete the account"));
+    let kept_no_longer = rows[0].iter().filter(|row| row.0 == "artifacts").count();
+    assert_eq!(kept_no_longer, 4);
+    let artifacts = repository_purge_ops::artifacts(&theirs.db, theirs.repo_id, 0, 3)
+        .await
+        .expect("list the artifacts");
+    assert_eq!(artifacts.len(), 3, "no more than it was asked for");
+    let after = artifacts[2].0;
+    let rest = repository_purge_ops::artifacts(&theirs.db, theirs.repo_id, after, 3)
+        .await
+        .expect("list the rest of them");
+    assert_eq!(rest.len(), 1);
+    let ids: Vec<i64> = artifacts.iter().chain(&rest).map(|(id, _)| *id).collect();
+    repository_purge_ops::delete_artifacts(&theirs.db, &ids)
+        .await
+        .expect("delete the artifacts");
+    for kind in repository_purge_ops::EVERYTHING {
+        while repository_purge_ops::delete_portion(&theirs.db, theirs.repo_id, kind, 3)
+            .await
+            .expect("delete a portion")
+        {}
+    }
+    assert_eq!(left(0).await, []);
+    assert_eq!(left(1).await, rows[1]);
+}
+
+/// The numbers that the next repositories get, all of them to be purged. More than the
+/// tests beside this one can take before it does.
+async fn name_the_next_numbers(theirs: &Fixture) -> Vec<i64> {
+    use rg_db::entities::repository_purge;
+
+    let (_, last) = fixture_beside(theirs).await;
+    let named: Vec<i64> = (last + 1..=last + 30).collect();
+    repository_purge::Entity::insert_many(named.iter().map(|repo_id| {
+        repository_purge::ActiveModel {
+            repo_id: Set(*repo_id),
+            created_at: Set(chrono::Utc::now()),
+        }
+    }))
+    .exec_without_returning(&theirs.db)
+    .await
+    .expect("name the numbers");
+    named
+}
+
+async fn let_go(db: &DatabaseConnection, named: &[i64]) {
+    for repo_id in named {
+        rg_db::ops::repository_purge_ops::finish(db, *repo_id)
+            .await
+            .expect("let a number go");
+    }
+}
+
+fn another_repository(theirs: &Fixture) -> repository::ActiveModel {
+    repository::ActiveModel {
+        owner_id: Set(theirs.user_id),
+        name: Set(format!("next-{}", uuid::Uuid::new_v4().simple())),
+        is_private: Set(false),
+        default_branch: Set("main".to_string()),
+        stars_count: Set(0),
+        forks_count: Set(0),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+}
+
+/// W23S-N2: everything under a number on the list is deleted, so no new repository gets
+/// one, whatever the count of the database says.
+#[tokio::test]
+async fn a_new_repository_does_not_get_a_number_that_is_being_purged_on_every_backend() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ours = fixture().await;
+    let db = &ours.db;
+    let named = name_the_next_numbers(&ours).await;
+    let looked = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = looked.clone();
+    let mut creating = db.clone();
+    creating.set_metric_callback(move |info| {
+        if info.statement.sql.contains("repository_purges") {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let created = rg_db::ops::repo_ops::create(&creating, another_repository(&ours)).await;
+
+    let_go(db, &named).await;
+    if db.get_database_backend() == DatabaseBackend::Sqlite {
+        // The count goes back with the transaction: it is refused until the purge ends.
+        let error = created.expect_err("a number that is being purged was given out");
+        assert!(
+            format!("{error:#}").contains("still being purged"),
+            "{error:#}"
+        );
+        assert_eq!(looked.load(Ordering::SeqCst), 2, "it tries in vain");
+        assert!(!rg_db::ops::repository_purge_ops::is_there(db, named[0])
+            .await
+            .expect("look for the row"));
+    } else {
+        let given = created.expect("the next number that is free").id;
+        assert!(!named.contains(&given), "{given} of {named:?}");
+    }
+    rg_db::ops::repo_ops::create(db, another_repository(&ours))
+        .await
+        .expect("a number is free again");
+}
+
+/// W23S-N5: a purge that ends while a repository is created makes room for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_purge_that_ends_meanwhile_does_not_refuse_a_new_repository_on_every_backend() {
+    let ours = fixture().await;
+    if ours.db.get_database_backend() == DatabaseBackend::Sqlite {
+        return; // Nothing is purged there while the creation has the only writer.
+    }
+    let named = name_the_next_numbers(&ours).await;
+    // Held up once it has read that its number is taken, until none is any more.
+    let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel::<std::sync::mpsc::Sender<()>>();
+    let mut creating = ours.db.clone();
+    creating.set_metric_callback(move |info| {
+        if info.statement.sql.contains("repository_purges") {
+            let (done, purged) = std::sync::mpsc::channel();
+            if ask.send(done).is_ok() {
+                purged.recv_timeout(std::time::Duration::from_secs(60)).ok();
+            }
+        }
+    });
+    let (db, numbers) = (ours.db.clone(), named.clone());
+    let purging = tokio::spawn(async move {
+        let done = asked.recv().await.expect("the creation looks at the list");
+        let_go(&db, &numbers).await;
+        done.send(()).expect("the creation waits");
+    });
+
+    let created = rg_db::ops::repo_ops::create(&creating, another_repository(&ours)).await;
+
+    purging.await.expect("the purge ends");
+    created.expect("the next number is free");
+}
+
+/// The database knows of every table whose rows say which repository they are of. One
+/// without a foreign key has to be in the purge, or its rows stay for good.
+#[tokio::test]
+async fn every_table_of_a_repository_has_a_foreign_key_or_is_purged() {
+    if std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").is_ok_and(|url| !url.is_empty()) {
+        return; // One schema is asked, that of SQLite.
+    }
+    // Written by hand, not taken from the code that is asked about.
+    let known = [
+        ("code_fts", "goes when the repository is deleted"),
+        ("issues", "purged"),
+        ("lfs_objects", "purged"),
+        ("milestones", "purged"),
+        ("notification_deliveries", "goes a month after it was sent"),
+        ("notifications", "purged"),
+        ("oci_repository", "purged"),
+        ("package_registry", "purged"),
+        ("pipeline_jobs", "purged"),
+        ("pipelines", "purged"),
+        ("pr_reviews", "goes with its pull request"),
+        ("protected_branches", "purged"),
+        ("pull_requests", "purged"),
+        ("repository_purges", "says what is to be purged"),
+        ("runner_job_stops", "goes with its job"),
+        ("webhooks", "goes when the repository is deleted"),
+        ("wiki_pages", "purged"),
+    ];
+    let db = fixture().await.db;
+    let sql = "SELECT t.name AS name FROM sqlite_master t JOIN pragma_table_info(t.name) c \
+               WHERE t.type = 'table' AND c.name IN ('repo_id', 'repository_id') \
+               AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_list(t.name) k \
+               WHERE k.\"from\" = c.name AND k.\"table\" = 'repositories') ORDER BY t.name";
+    let rows = db
+        .query_all(Statement::from_string(DatabaseBackend::Sqlite, sql))
+        .await
+        .expect("read the schema");
+    let tables: Vec<String> = rows
+        .iter()
+        .map(|row| row.try_get("", "name").expect("a name"))
+        .collect();
+    assert_eq!(tables, known.map(|(table, _)| table));
+}
+
+/// card_13acfa985d25: MySQL's `TIMESTAMP` refuses a date after January 2038, and
+/// MariaDB makes a `NULL` of one that is sent as such: from then on, or from 2106 on
+/// since 11.5.
+#[tokio::test]
+async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
+    let Fixture {
+        db,
+        user_id,
+        repo_id,
+        _dir,
+    } = fixture().await;
+    let now = chrono::Utc::now();
+    let far = |year: i32| -> chrono::DateTime<chrono::Utc> {
+        format!("{year}-03-04T05:06:07.123456Z").parse().unwrap()
+    };
+    let pulled = mirror::ActiveModel {
+        repo_id: Set(repo_id),
+        url: Set("https://upstream.example.invalid/a.git".to_owned()),
+        sync_interval_seconds: Set(3600),
+        next_sync_at: Set(Some(far(2139).into())),
+        status: Set(mirror::STATUS_ACTIVE.to_owned()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let pulled = mirror_ops::create(&db, pulled)
+        .await
+        .expect("create a pull mirror");
+    let pushed = push_mirror::ActiveModel {
+        repo_id: Set(repo_id),
+        url: Set("https://target.example.invalid/a.git".to_owned()),
+        sync_on_commit: Set(true),
+        sync_interval_seconds: Set(3600),
+        force: Set(false),
+        enabled: Set(true),
+        next_sync_at: Set(Some(far(2139).into())),
+        pending_revision: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let pushed = push_mirror_ops::create(&db, pushed)
+        .await
+        .expect("create a push mirror");
+    let pull = || async {
+        let row = mirror_ops::find_by_id(&db, pulled.id).await.expect("read");
+        row.expect("the pull mirror").next_sync_at
+    };
+    let push = || async {
+        let row = push_mirror_ops::find_for_repo(&db, repo_id, pushed.id).await;
+        row.expect("read").expect("the push mirror").next_sync_at
+    };
+    assert_eq!(
+        (pull().await, push().await),
+        (Some(far(2139).into()), Some(far(2139).into()))
+    );
+
+    // How a pass ended is written by statements of its own.
+    let ended = mirror::ActiveModel {
+        next_sync_at: Set(Some(far(2140).into())),
+        ..Default::default()
+    };
+    assert!(mirror_ops::finish_pass(&db, pulled.id, ended)
+        .await
+        .expect("record the pass of the pull mirror"));
+    assert_eq!(pull().await, Some(far(2140).into()));
+    for (year, fails) in [(2141, true), (2142, false)] {
+        assert!(push_mirror_ops::acquire_lease(&db, pushed.id, "a-pass")
+            .await
+            .expect("take the lease"));
+        let recorded = if fails {
+            push_mirror_ops::record_failure(&db, pushed.id, "a-pass", "no", 0, far(year)).await
+        } else {
+            push_mirror_ops::record_success(&db, pushed.id, "a-pass", 0, Some(far(year))).await
+        };
+        assert!(recorded.expect("record the pass of the push mirror"));
+        assert_eq!(push().await, Some(far(year).into()));
+    }
+    // A push leaves it alone where the mirror waits for its remote.
+    let waits = push_mirror::ActiveModel {
+        id: Set(pushed.id),
+        repo_id: Set(repo_id),
+        timed_out_passes: Set(1),
+        ..Default::default()
+    };
+    push_mirror_ops::update(&db, None, waits)
+        .await
+        .expect("make it wait");
+    push_mirror_ops::mark_ref_moved(&db, repo_id)
+        .await
+        .expect("move a ref");
+    assert_eq!(push().await, Some(far(2142).into()));
+
+    let browser = known_browser::ActiveModel {
+        id: NotSet,
+        user_id: Set(user_id),
+        witness_hash: Set(rg_db::token_digest("a browser of 2039")),
+        created_at: Set(now),
+        expires_at: Set(far(2139).into()),
+    };
+    let browser = browser.insert(&db).await.expect("remember a browser");
+    assert_eq!(browser.expires_at, far(2139));
 }

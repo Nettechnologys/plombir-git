@@ -240,7 +240,14 @@ pub async fn create(
         created_at: Set(now),
         updated_at: Set(now),
     };
-    match rg_db::ops::ci_environment_ops::create_with_approvers(&state.db, model, approvers).await {
+    match rg_db::ops::ci_environment_ops::create_with_approvers(
+        &state.db,
+        Some(actor_id),
+        model,
+        approvers,
+    )
+    .await
+    {
         Ok(model) => match response(&state.db, model).await {
             Ok(body) => {
                 record_grant(
@@ -297,6 +304,7 @@ pub async fn update(
     let db = state.db.clone();
     match update_after_read(
         &db,
+        Some(actor_id),
         model,
         body,
         approvers,
@@ -332,6 +340,7 @@ pub async fn update(
 /// entry confirming a write that never happened.
 async fn update_after_read<F, Fut, P, PublishFut, T>(
     db: &rg_db::DatabaseConnection,
+    by: Option<i64>,
     existing: rg_db::entities::ci_environment::Model,
     body: EnvironmentRequest,
     approvers: Vec<i64>,
@@ -348,6 +357,7 @@ where
 
     let updated = match rg_db::ops::ci_environment_ops::update_with_approvers(
         db,
+        by,
         existing.id,
         existing.repo_id,
         body.name.trim().to_string(),
@@ -406,7 +416,7 @@ pub async fn delete(
         Ok(names) => names,
         Err(error) => return AppError::from(error).into_response(),
     };
-    match rg_db::ops::ci_environment_ops::delete(&state.db, id).await {
+    match rg_db::ops::ci_environment_ops::delete(&state.db, Some(actor_id), id).await {
         Ok(true) => {
             record_grant(
                 &state,
@@ -766,6 +776,7 @@ mod update_delete_tests {
         .expect("create repository");
         let environment = rg_db::ops::ci_environment_ops::create_with_approvers(
             &db,
+            None,
             rg_db::entities::ci_environment::ActiveModel {
                 id: NotSet,
                 repo_id: Set(repo.id),
@@ -807,12 +818,13 @@ mod update_delete_tests {
 
         let error = update_after_read(
             &db,
+            None,
             environment,
             update_request(replacement_id),
             vec![replacement_id],
             || async {
                 assert!(
-                    rg_db::ops::ci_environment_ops::delete(&db, environment_id)
+                    rg_db::ops::ci_environment_ops::delete(&db, None, environment_id)
                         .await
                         .map_err(AppError::from)?,
                     "the injected DELETE must be the writer that removed the row"
@@ -872,6 +884,7 @@ mod update_delete_tests {
 
         let updated = update_after_read(
             &db,
+            None,
             environment,
             update_request(replacement_id),
             vec![replacement_id],

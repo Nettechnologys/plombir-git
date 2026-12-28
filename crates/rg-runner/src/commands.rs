@@ -12,8 +12,8 @@ use rg_process::client_policy::{
 use crate::api::{
     append_log_before_exit, confirm_start, deregister_runner, download_workspace, finish_job,
     job_liveness, poll_job, publish_artifact, register_runner, report_end, report_end_before_exit,
-    report_step, restore_cache, save_cache, send_heartbeat, stage_artifact, upload_log, ClaimedJob,
-    JobEnd, JobLiveness,
+    report_step, restore_cache, save_cache, send_heartbeat, stage_artifact, upload_log,
+    AnsweredTooLarge, ClaimedJob, JobEnd, JobLiveness,
 };
 use crate::config::{
     config_not_persisted_warning, identity_of_start, load_config, resolve_auth_token,
@@ -388,8 +388,7 @@ pub async fn cmd_register(command: RegisterCommand) -> Result<()> {
 /// Pack and publish the artifact this job declared, if it declared one.
 ///
 /// Returns the line to append to the job log when something went wrong, and
-/// `None` when there was nothing to publish or the publication succeeded. The
-/// job's own result is never touched: the script has already run.
+/// `None` when there was nothing to publish or the publication succeeded.
 async fn publish_job_artifact(
     client: &reqwest::Client,
     server: &str,
@@ -398,7 +397,7 @@ async fn publish_job_artifact(
     job: &crate::api::PollJobResponse,
     taken: Option<(String, Vec<String>)>,
     workspace: &std::path::Path,
-) -> Option<String> {
+) -> Option<Unpublished> {
     let artifact = match &taken {
         Some((name, paths)) => artifact_of(name, paths).map(Some),
         None => resolved_artifacts(job),
@@ -412,9 +411,10 @@ async fn publish_job_artifact(
                 error = %format!("{error:#}"),
                 "invalid artifact configuration; nothing was published"
             );
-            return Some(format!(
-                "CI artifact was not published; job remains successful: {error:#}"
-            ));
+            return Some(Unpublished {
+                said: format!("CI artifact was not published; job remains successful: {error:#}"),
+                fails_the_job: false,
+            });
         }
     };
 
@@ -423,9 +423,11 @@ async fn publish_job_artifact(
     let archive = job_artifact_path(workspace);
     let pack_workspace = workspace.to_path_buf();
     let pack_archive = archive.clone();
-    let packed =
-        tokio::task::spawn_blocking(move || pack_artifact(&pack_workspace, &paths, &pack_archive))
-            .await;
+    let most = job.archive_most();
+    let packed = tokio::task::spawn_blocking(move || {
+        pack_artifact(&pack_workspace, &paths, &pack_archive, most)
+    })
+    .await;
 
     let outcome = match packed {
         Ok(Ok(())) => {
@@ -462,17 +464,49 @@ async fn publish_job_artifact(
     match outcome {
         Ok(()) => None,
         Err(error) => {
+            let too_large = match rg_process::archive_limit::refusal(&error) {
+                Some(refusal) => Some(format!("the archive of its artifact '{name}' {refusal}")),
+                None if error.is::<AnsweredTooLarge>() => Some(format!(
+                    "its artifact '{name}' was not published: {error:#}"
+                )),
+                None => None,
+            };
+            if let Some(why) = too_large {
+                tracing::info!(
+                    job_id = job.job_id,
+                    artifact = %name,
+                    error = %format!("{error:#}"),
+                    "the artifact is too large; the job failed"
+                );
+                return Some(Unpublished {
+                    said: format!("The job failed: {why}"),
+                    fails_the_job: true,
+                });
+            }
             tracing::warn!(
                 job_id = job.job_id,
                 artifact = %name,
                 error = %format!("{error:#}"),
                 "artifact publication failed; job remains successful"
             );
-            Some(format!(
-                "CI artifact '{name}' was not published; job remains successful: {error:#}"
-            ))
+            Some(Unpublished {
+                said: format!(
+                    "CI artifact '{name}' was not published; job remains successful: {error:#}"
+                ),
+                fails_the_job: false,
+            })
         }
     }
+}
+
+/// An artifact that was not published.
+struct Unpublished {
+    /// The line for the log of the job.
+    said: String,
+    /// One that is too large, for the server's limit or for whoever answered `413`,
+    /// fails its job, as `actions/upload-artifact` does. Any other failure leaves
+    /// the exit code of the script the answer.
+    fails_the_job: bool,
 }
 
 /// Inputs to the long-running runner command.
@@ -1467,7 +1501,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         }
                         owned => owned,
                     };
-                    let (Some((exit_code, log)), Some(end)) = (owned, end) else {
+                    let (Some((exit_code, log)), Some(mut end)) = (owned, end) else {
                         // Dropping the execution killed a local job's process
                         // tree; a container is daemon-owned and goes by name.
                         // The server keeps the job's concurrency group busy
@@ -1505,9 +1539,47 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             }
                             log.push_str(problem);
                         }
-                        if let Some((key, paths)) = &cache {
+                        // Artifacts are published only for a job that succeeded: a
+                        // failed run's output is a partial build, and publishing it
+                        // under the name a green run uses hands whoever downloads
+                        // it something broken with nothing saying so.
+                        //
+                        // What went wrong goes into the job log rather than only
+                        // this runner's, because the person who has to act on a
+                        // missing artifact is reading the pipeline, not this
+                        // process's stderr.
+                        let unpublished = publish_job_artifact(
+                            client,
+                            server,
+                            runner_id,
+                            token,
+                            &job,
+                            taken.artifact,
+                            &workspace,
+                        )
+                        .await;
+                        if let Some(unpublished) = unpublished {
+                            if !log.is_empty() {
+                                log.push('\n');
+                            }
+                            log.push_str(&unpublished.said);
+                            if unpublished.fails_the_job {
+                                end = JobEnd::of(1, end.outputs);
+                                held.ended(&end);
+                            }
+                        }
+                        // A failed job saves no cache.
+                        if let Some((key, paths)) = cache.as_ref().filter(|_| end.exit_code == 0) {
                             if let Err(error) = save_cache(
-                                client, server, runner_id, claimed, token, key, paths, &workspace,
+                                client,
+                                server,
+                                runner_id,
+                                claimed,
+                                token,
+                                key,
+                                paths,
+                                &workspace,
+                                job.archive_most(),
                             )
                             .await
                             {
@@ -1524,45 +1596,23 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 // build that keeps recompiling from scratch is
                                 // reading the pipeline, not this process's
                                 // stderr.
+                                let why = match rg_process::archive_limit::refusal(&error) {
+                                    Some(refusal) => format!("its archive {refusal}"),
+                                    None => format!("{error:#}"),
+                                };
                                 if !log.is_empty() {
                                     log.push('\n');
                                 }
                                 log.push_str(&format!(
-                                    "CI cache '{key}' was not saved; job remains successful: {error:#}"
+                                    "CI cache '{key}' was not saved; job remains successful: {why}"
                                 ));
                             }
-                        }
-                        // Artifacts are published only for a job that succeeded: a
-                        // failed run's output is a partial build, and publishing it
-                        // under the name a green run uses hands whoever downloads
-                        // it something broken with nothing saying so.
-                        //
-                        // The failure never fails the job — the script has already
-                        // run and its exit code is the answer — but the notice goes
-                        // into the job log rather than only this runner's, because
-                        // the person who has to act on a missing artifact is
-                        // reading the pipeline, not this process's stderr.
-                        if let Some(notice) = publish_job_artifact(
-                            client,
-                            server,
-                            runner_id,
-                            token,
-                            &job,
-                            taken.artifact,
-                            &workspace,
-                        )
-                        .await
-                        {
-                            if !log.is_empty() {
-                                log.push('\n');
-                            }
-                            log.push_str(&notice);
                         }
                     }
 
                     // Upload the log, then finish.
                     let log = mask_polled_job_token(&log, job.variables.as_ref());
-                    let status = end.status;
+                    let (status, exit_code) = (end.status, end.exit_code);
                     end_job(&log, end).await;
 
                     if container_is_gone.load(Ordering::Relaxed) {

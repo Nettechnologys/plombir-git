@@ -1740,11 +1740,7 @@ pub async fn put_manifest(
                 }
             };
             if !exists {
-                return oci_err(
-                    StatusCode::BAD_REQUEST,
-                    error_codes::MANIFEST_BLOB_UNKNOWN,
-                    &format!("blob {} not found", blob_digest),
-                );
+                return manifest_blob_unknown(blob_digest);
             }
         }
 
@@ -1806,7 +1802,9 @@ pub async fn put_manifest(
         // Under the metadata lease, because DELETE and the collector retire
         // manifests under the same one: a child checked before it could be gone by
         // the time the index naming it is published.
-        if let Err(refusal) = check_manifest_descriptors(&state, oci_repo.id, &parsed).await {
+        let checked =
+            check_manifest_descriptors(&state, oci_repo.id, &storage_namespace, &parsed).await;
+        if let Err(refusal) = checked {
             release_publication_lease(&state.db, &metadata_lease).await;
             return refusal;
         }
@@ -1845,6 +1843,15 @@ pub async fn put_manifest(
         response
     };
     lock.scope(stored).await
+}
+
+/// The manifest names a layer the repository does not have.
+fn manifest_blob_unknown(digest: &str) -> Response {
+    oci_err(
+        StatusCode::BAD_REQUEST,
+        error_codes::MANIFEST_BLOB_UNKNOWN,
+        &format!("blob {digest} not found"),
+    )
 }
 
 /// The `Content-Type` a manifest is pushed under has to be the type its body
@@ -1893,7 +1900,8 @@ fn manifest_media_type_refusal(content_type: &str, parsed: &ParsedManifest) -> O
 ///   reserves and what a mirror measures progress against. Only the digest was
 ///   checked, so a 2 KiB layer could be published as 2 GiB. The `oci_blob` row
 ///   was written from the bytes at upload time; a blob with bytes and no row is
-///   refused later, by the reference claim in the manifest write.
+///   refused later, by the reference claim in the manifest write. One without
+///   either was cleaned up since it was looked for, and is to be sent again.
 /// * An image index names child manifests, and a pull follows each one. A
 ///   child the repository does not hold published cleanly and surfaced as a
 ///   `404` halfway through someone's pull — after the push, the only place the
@@ -1901,6 +1909,7 @@ fn manifest_media_type_refusal(content_type: &str, parsed: &ParsedManifest) -> O
 async fn check_manifest_descriptors(
     state: &AppState,
     oci_repo_id: i64,
+    at: &StorageNamespace,
     parsed: &ParsedManifest,
 ) -> Result<(), Response> {
     let lookup_failed = |error: sea_orm::DbErr| oci_failure(error);
@@ -1921,6 +1930,13 @@ async fn check_manifest_descriptors(
                     ),
                 ));
             }
+        } else if !state
+            .oci_storage
+            .blob_exists(&at.owner, &at.repo, &descriptor.digest)
+            .await
+            .map_err(oci_blob_storage_error)?
+        {
+            return Err(manifest_blob_unknown(&descriptor.digest));
         }
     }
     for child in &parsed.manifest.manifests {
@@ -2297,6 +2313,11 @@ pub async fn head_blob(
             ),
         );
     };
+    match keep_for_a_push(&state, &headers, &owner, &repo, &blob).await {
+        Ok(true) => {}
+        Ok(false) => return oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found"),
+        Err(error) => return oci_failure(error),
+    }
     let size_hdr = blob.size.to_string();
     let mut response = (
         StatusCode::OK,
@@ -2311,6 +2332,40 @@ pub async fn head_blob(
         stored_file::describe(response.headers_mut(), &digest);
     }
     response
+}
+
+/// How old a layer may be for a push to rely on it without a word: half of what the
+/// collector of unused layers gives it.
+const LAYER_IS_FRESH_FOR: chrono::Duration = chrono::Duration::hours(12);
+
+/// A client that pushes an image asks first which layers are there, and does not
+/// send those. No image may use them yet, so they are to stay until its manifest
+/// comes: `blob` is made as new as if it had been sent.
+///
+/// Only for who may push. A reader's question writes nothing. `false` when the
+/// layer has been collected meanwhile, and is to be sent after all.
+async fn keep_for_a_push(
+    state: &AppState,
+    headers: &HeaderMap,
+    owner: &str,
+    repo: &str,
+    blob: &rg_db::entities::oci_blob::Model,
+) -> anyhow::Result<bool> {
+    if blob.created_at > chrono::Utc::now() - LAYER_IS_FRESH_FOR {
+        return Ok(true);
+    }
+    match check_access(state, headers, owner, repo, "push").await {
+        Ok((true, _)) => Ok(rg_db::ops::oci_ops::renew_blob(&state.db, blob.id).await?),
+        Ok((false, _)) => Ok(true),
+        Err(error) => {
+            tracing::warn!(
+                blob_id = blob.id,
+                status = %error.status(),
+                "a layer was not kept for longer: it cannot be told whether the request may push"
+            );
+            Ok(true)
+        }
+    }
 }
 
 /// `GET /v2/{owner}/{repo}/blobs/{digest}` — pull blob (download layer).
@@ -2711,6 +2766,30 @@ async fn upload_in_repo(
     }
 }
 
+/// `upload` read again, once its staging file is this request's: the request that
+/// had the file before may have acknowledged more, or ended the session.
+///
+/// Not looked up by the name in the request. Who may push was decided for the
+/// repository of the session, which can have been renamed meanwhile.
+async fn upload_as_it_is_now(
+    state: &AppState,
+    upload: &rg_db::entities::oci_upload::Model,
+) -> Result<rg_db::entities::oci_upload::Model, Response> {
+    match rg_db::ops::oci_ops::find_upload(&state.db, &upload.uuid).await {
+        Ok(Some(now))
+            if now.oci_repository_id == upload.oci_repository_id
+                && now.expires_at > chrono::Utc::now() =>
+        {
+            Ok(now)
+        }
+        Ok(_) => Err(oci_not_found(
+            error_codes::BLOB_UPLOAD_UNKNOWN,
+            "upload session not found",
+        )),
+        Err(error) => Err(oci_failure(error)),
+    }
+}
+
 /// `GET /v2/{owner}/{repo}/blobs/uploads/{uuid}` — report resumable-upload state.
 ///
 /// Distribution clients use this endpoint after a `416` to recover the
@@ -2728,33 +2807,27 @@ pub async fn get_upload_status(
 
     // Refuse an unknown, expired or differently-anchored session before
     // deriving and opening a path from the caller-supplied uuid.
-    let storage_namespace = match upload_in_repo(&state, &owner, &repo, &uuid).await {
-        Ok((_, namespace)) => namespace,
+    let (upload, storage_namespace) = match upload_in_repo(&state, &owner, &repo, &uuid).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
 
-    let file_path =
-        state
-            .oci_storage
-            .upload_file(&storage_namespace.owner, &storage_namespace.repo, &uuid);
-    let _upload_guard = match acquire_upload_file_lock(&file_path).await {
-        Ok(guard) => guard,
-        Err(error) => {
-            return oci_failure(error);
-        }
+    let staging = match lock_staging(&state, &storage_namespace, &uuid).await {
+        Ok(staging) => staging,
+        Err(error) => return staging_not_had(&state, &upload, error).await,
     };
-    let upload = match upload_in_repo(&state, &owner, &repo, &uuid).await {
-        Ok((upload, _)) => upload,
+    let upload = match upload_as_it_is_now(&state, &upload).await {
+        Ok(upload) => upload,
         Err(resp) => return resp,
     };
-    let staged_size = match staged_upload_size(&file_path).await {
+    let staged_size = match staged_upload_size(&staging).await {
         Ok(size) => size,
         Err(error) => {
             return oci_failure(error);
         }
     };
     if staged_size != upload.bytes_uploaded {
-        return staging_out_of_step(&file_path, upload.bytes_uploaded, staged_size);
+        return staging_out_of_step(&staging.path, upload.bytes_uploaded, staged_size);
     }
 
     upload_progress_response(
@@ -2780,26 +2853,20 @@ pub async fn chunk_upload(
     }
 
     // Verify the upload session exists *in the gated repository*.
-    let storage_namespace = match upload_in_repo(&state, &owner, &repo, &uuid).await {
-        Ok((_, namespace)) => namespace,
+    let (upload, storage_namespace) = match upload_in_repo(&state, &owner, &repo, &uuid).await {
+        Ok(found) => found,
         Err(resp) => return resp,
     };
 
-    let file_path =
-        state
-            .oci_storage
-            .upload_file(&storage_namespace.owner, &storage_namespace.repo, &uuid);
-    let upload_guard = match acquire_upload_file_lock(&file_path).await {
-        Ok(guard) => guard,
-        Err(error) => {
-            return oci_failure(error);
-        }
+    let staging = match lock_staging(&state, &storage_namespace, &uuid).await {
+        Ok(staging) => staging,
+        Err(error) => return staging_not_had(&state, &upload, error).await,
     };
     // A retry may have waited behind the request whose response it lost. The
     // model fetched before the lock is then stale, so refresh the acknowledged
     // offset while the staging file is exclusively ours.
-    let upload = match upload_in_repo(&state, &owner, &repo, &uuid).await {
-        Ok((upload, _)) => upload,
+    let upload = match upload_as_it_is_now(&state, &upload).await {
+        Ok(upload) => upload,
         Err(resp) => return resp,
     };
     let requested_range = match parse_upload_content_range(&headers) {
@@ -2828,7 +2895,7 @@ pub async fn chunk_upload(
     // request that is correct for the row can silently append to bytes the row
     // never acknowledged, recreating the very doubled staging file this range
     // check is meant to prevent.
-    let staged_size = match staged_upload_size(&file_path).await {
+    let staged_size = match staged_upload_size(&staging).await {
         Ok(size) => size,
         Err(error) => {
             return oci_failure(error);
@@ -2836,7 +2903,7 @@ pub async fn chunk_upload(
     };
     let recorded_size = upload.bytes_uploaded;
     if staged_size != recorded_size {
-        return staging_out_of_step(&file_path, recorded_size, staged_size);
+        return staging_out_of_step(&staging.path, recorded_size, staged_size);
     }
 
     match requested_range {
@@ -2845,7 +2912,7 @@ pub async fn chunk_upload(
         // different payload under an old range is out of order, not an
         // idempotent request.
         Some(range) if range.end < recorded_size => {
-            return match body_matches_staged_range(body, &file_path, range).await {
+            return match body_matches_staged_range(body, &staging, range).await {
                 Ok(true) => upload_progress_response(
                     StatusCode::ACCEPTED,
                     &owner,
@@ -2892,7 +2959,7 @@ pub async fn chunk_upload(
 
     // The request is the next chunk. Stream only after every offset check, so
     // a refusal cannot change the staging file.
-    match stream_body_to_file(body, &file_path, state.storage_limits.oci_blob_max_bytes).await {
+    match stream_body_to_file(body, &staging, state.storage_limits.oci_blob_max_bytes).await {
         Ok(staged) => {
             let total_size = staged.total;
             // Every refusal from here on is answered after the append, so each
@@ -2912,7 +2979,7 @@ pub async fn chunk_upload(
                             range.start, range.end, staged.written
                         ),
                     );
-                    return refuse_after_append(&upload_guard, recorded_size, refusal).await;
+                    return refuse_after_append(&staging, recorded_size, refusal).await;
                 }
             }
 
@@ -2925,7 +2992,7 @@ pub async fn chunk_upload(
                 session_budget_refusal(&state, upload.oci_repository_id, total_size - recorded_size)
                     .await
             {
-                return refuse_after_append(&upload_guard, recorded_size, refusal).await;
+                return refuse_after_append(&staging, recorded_size, refusal).await;
             }
 
             // The `Range` below tells the client where to resume from. Reporting
@@ -2957,7 +3024,7 @@ pub async fn chunk_upload(
                         anyhow::Error::from(e)
                             .context(format!("record the progress of upload session {uuid}")),
                     );
-                    return refuse_after_append(&upload_guard, recorded_size, refusal).await;
+                    return refuse_after_append(&staging, recorded_size, refusal).await;
                 }
             }
 
@@ -3056,41 +3123,111 @@ fn upload_file_error(file_path: &std::path::Path, error: &std::io::Error) -> any
 /// refresh the session only after the first has acknowledged its bytes.
 ///
 /// A rename of the repository moves the file and leaves this open, so it goes on
-/// being the session's when `path` no longer is.
+/// being the session's when `path`, which is for messages, no longer is.
 struct UploadFileLock {
     file: std::fs::File,
     path: std::path::PathBuf,
 }
 
-async fn acquire_upload_file_lock(file_path: &std::path::Path) -> anyhow::Result<UploadFileLock> {
+/// The staging file of session `uuid`, for this request alone. `namespace` is where
+/// the request found its repository. If the file is not there, the repository may
+/// have been renamed since, and the file with it.
+async fn lock_staging(
+    state: &AppState,
+    namespace: &StorageNamespace,
+    uuid: &str,
+) -> anyhow::Result<UploadFileLock> {
+    let file_in = |at: &StorageNamespace| state.oci_storage.upload_file(&at.owner, &at.repo, uuid);
+    let path = file_in(namespace);
+    match open_staging(&path).await {
+        Ok(file) => return UploadFileLock::of(file, path).await,
+        Err(error) if is_missing(&error) => {}
+        Err(error) => return Err(error),
+    }
+    // Also if that is the same place: it can have been renamed back.
+    let (kept, now) = keep_for_upload(state, namespace.repo_id).await?;
+    let path = file_in(&now);
+    let file = open_staging(&path).await?;
+    drop(kept);
+    UploadFileLock::of(file, path).await
+}
+
+/// The answer to a request that did not get the staging file of `upload`.
+///
+/// Whoever finishes a session takes the file first and ends the session a moment
+/// later. A request that comes in between is told that there is no such session,
+/// once there is none; a file that is missing from one that goes on is a failure
+/// of ours.
+async fn staging_not_had(
+    state: &AppState,
+    upload: &rg_db::entities::oci_upload::Model,
+    error: anyhow::Error,
+) -> Response {
+    let missing = is_missing(&error);
+    let began = std::time::Instant::now();
+    while missing && began.elapsed() < SESSION_ENDS_WITHIN {
+        if let Err(ended) = upload_as_it_is_now(state, upload).await {
+            return ended;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    oci_not_kept(error.context(format!(
+        "upload session recorded {} byte(s), but its staging file could not be locked",
+        upload.bytes_uploaded
+    )))
+}
+
+/// How long after its staging file was taken a session is waited for to end.
+const SESSION_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn open_staging(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
     let file = tokio::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(file_path)
+        .open(path)
         .await
-        .map_err(|error| upload_file_error(file_path, &error))?
-        .into_std()
-        .await;
-    loop {
-        match file.try_lock() {
-            Ok(()) => {
-                return Ok(UploadFileLock {
-                    file,
-                    path: file_path.to_path_buf(),
-                })
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                // An async wait keeps a slow first upload from occupying a
-                // Tokio blocking-pool thread per retry.
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(anyhow::Error::new(error).context(format!(
-                    "failed to lock OCI upload file {} for an upload operation",
-                    file_path.display()
-                )));
+        .map_err(|error| upload_file_error(path, &error))?;
+    Ok(file.into_std().await)
+}
+
+fn is_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rg_core::platform::fs::PathError>()
+        .is_some_and(|error| error.kind == std::io::ErrorKind::NotFound)
+}
+
+impl UploadFileLock {
+    /// Wait for the requests that have `file` already.
+    async fn of(file: std::fs::File, path: std::path::PathBuf) -> anyhow::Result<Self> {
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file, path }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    // An async wait keeps a slow first upload from occupying a
+                    // Tokio blocking-pool thread per retry.
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "failed to lock OCI upload file {} for an upload operation",
+                        path.display()
+                    )));
+                }
             }
         }
+    }
+
+    /// The file to work on. Never opened by its path again: that can be gone, or
+    /// the file of another repository.
+    fn file(&self) -> anyhow::Result<tokio::fs::File> {
+        let file = self.file.try_clone();
+        Ok(tokio::fs::File::from_std(
+            file.map_err(|error| self.error(&error))?,
+        ))
+    }
+
+    fn error(&self, error: &std::io::Error) -> anyhow::Error {
+        upload_file_error(&self.path, error)
     }
 }
 
@@ -3112,11 +3249,9 @@ fn staging_out_of_step(path: &std::path::Path, recorded: i64, staged: i64) -> Re
     )
 }
 
-async fn staged_upload_size(file_path: &std::path::Path) -> anyhow::Result<i64> {
-    let metadata = tokio::fs::metadata(file_path)
-        .await
-        .map_err(|error| upload_file_error(file_path, &error))?;
-    Ok(metadata.len() as i64)
+async fn staged_upload_size(staging: &UploadFileLock) -> anyhow::Result<i64> {
+    let metadata = staging.file()?.metadata().await;
+    Ok(metadata.map_err(|error| staging.error(&error))?.len() as i64)
 }
 
 /// Compare a retried request with an already-staged inclusive range without
@@ -3124,15 +3259,13 @@ async fn staged_upload_size(file_path: &std::path::Path) -> anyhow::Result<i64> 
 /// different or differently-sized body is an out-of-order request.
 async fn body_matches_staged_range(
     body: Body,
-    file_path: &std::path::Path,
+    staging: &UploadFileLock,
     range: UploadContentRange,
 ) -> anyhow::Result<bool> {
-    let mut file = tokio::fs::File::open(file_path)
-        .await
-        .map_err(|error| upload_file_error(file_path, &error))?;
+    let mut file = staging.file()?;
     file.seek(std::io::SeekFrom::Start(range.start as u64))
         .await
-        .map_err(|error| upload_file_error(file_path, &error))?;
+        .map_err(|error| staging.error(&error))?;
 
     use futures::StreamExt;
     let mut stream = body.into_data_stream();
@@ -3147,7 +3280,7 @@ async fn body_matches_staged_range(
         let mut staged = vec![0_u8; data.len()];
         file.read_exact(&mut staged)
             .await
-            .map_err(|error| upload_file_error(file_path, &error))?;
+            .map_err(|error| staging.error(&error))?;
         if staged.as_slice() != data.as_ref() {
             return Ok(false);
         }
@@ -3203,29 +3336,21 @@ pub async fn complete_upload(
     // else's, but the row is not: finalizing ends by deleting the session, and
     // keyed on the uuid alone that delete landed on whichever repository held
     // it — a stranger's `docker push` cancelled from outside.
-    let (upload_before_lock, storage_namespace) =
-        match upload_in_repo(&state, &owner, &repo, &uuid).await {
-            Ok(found) => found,
-            Err(resp) => return resp,
-        };
+    let (upload, storage_namespace) = match upload_in_repo(&state, &owner, &repo, &uuid).await {
+        Ok(found) => found,
+        Err(resp) => return resp,
+    };
 
-    let file_path =
-        state
-            .oci_storage
-            .upload_file(&storage_namespace.owner, &storage_namespace.repo, &uuid);
-    let upload_guard = match acquire_upload_file_lock(&file_path).await {
-        Ok(guard) => guard,
+    let staging = match lock_staging(&state, &storage_namespace, &uuid).await {
+        Ok(staging) => staging,
         Err(error) => {
-            return oci_failure(error.context(format!(
-                "upload session recorded {} byte(s), but its staging file could not be locked",
-                upload_before_lock.bytes_uploaded
-            )));
+            return staging_not_had(&state, &upload, error).await;
         }
     };
     // A PATCH may have completed while this PUT waited for the staging file.
     // Refresh the row under the same lock before using its acknowledged offset.
-    let upload = match upload_in_repo(&state, &owner, &repo, &uuid).await {
-        Ok((upload, _)) => upload,
+    let upload = match upload_as_it_is_now(&state, &upload).await {
+        Ok(upload) => upload,
         Err(resp) => return resp,
     };
     let requested_range = match parse_upload_content_range(&headers) {
@@ -3252,14 +3377,14 @@ pub async fn complete_upload(
     // Check both before the final body can touch staging, while PATCH and PUT are
     // serialized by the same lock.
     let recorded = upload.bytes_uploaded;
-    let staged_size = match staged_upload_size(&file_path).await {
+    let staged_size = match staged_upload_size(&staging).await {
         Ok(size) => size,
         Err(error) => {
             return oci_failure(error);
         }
     };
     if staged_size != recorded {
-        return staging_out_of_step(&file_path, recorded, staged_size);
+        return staging_out_of_step(&staging.path, recorded, staged_size);
     }
 
     let staged = match requested_range {
@@ -3267,9 +3392,8 @@ pub async fn complete_upload(
         // byte-identical replay is safe; finalize those bytes without appending
         // a second copy.
         Some(range) if range.end < recorded => {
-            match body_matches_staged_range(body, &file_path, range).await {
+            match body_matches_staged_range(body, &staging, range).await {
                 Ok(true) => StagedWrite {
-                    existed: true,
                     written: 0,
                     total: staged_size,
                 },
@@ -3320,14 +3444,12 @@ pub async fn complete_upload(
                 );
             }
             StagedWrite {
-                existed: true,
                 written: 0,
                 total: staged_size,
             }
         }
         Some(range) => {
-            match stream_body_to_file(body, &file_path, state.storage_limits.oci_blob_max_bytes)
-                .await
+            match stream_body_to_file(body, &staging, state.storage_limits.oci_blob_max_bytes).await
             {
                 Ok(staged) if staged.written == range.len() && staged.total == range.end + 1 => {
                     staged
@@ -3342,14 +3464,13 @@ pub async fn complete_upload(
                             range.start, range.end, staged.written, staged.total
                         ),
                     );
-                    return refuse_after_append(&upload_guard, recorded, refusal).await;
+                    return refuse_after_append(&staging, recorded, refusal).await;
                 }
                 Err(error) => return oci_body_error(error),
             }
         }
         None => {
-            match stream_body_to_file(body, &file_path, state.storage_limits.oci_blob_max_bytes)
-                .await
+            match stream_body_to_file(body, &staging, state.storage_limits.oci_blob_max_bytes).await
             {
                 Ok(staged) => staged,
                 Err(error) => return oci_body_error(error),
@@ -3363,7 +3484,7 @@ pub async fn complete_upload(
         match keep_for_publication(&state, storage_namespace.repo_id).await {
             Ok(kept) => kept,
             Err(error) => {
-                return refuse_after_append(&upload_guard, recorded, oci_not_kept(error)).await;
+                return refuse_after_append(&staging, recorded, oci_not_kept(error)).await;
             }
         };
     let file_path =
@@ -3386,7 +3507,7 @@ pub async fn complete_upload(
                 }
                 .to_string(),
             );
-            return refuse_after_append(&upload_guard, recorded, refusal).await;
+            return refuse_after_append(&staging, recorded, refusal).await;
         }
     }
     // The repository's budget, before the row that makes the blob reachable
@@ -3411,7 +3532,7 @@ pub async fn complete_upload(
             )),
         };
         if let Some(refusal) = refusal {
-            return refuse_after_append(&upload_guard, recorded, refusal).await;
+            return refuse_after_append(&staging, recorded, refusal).await;
         }
     }
 
@@ -3429,7 +3550,7 @@ pub async fn complete_upload(
     // of ours, reported as corrupt input, to a client that does not retry a
     // `4xx`. Measured here rather than inferred later, because after the hash
     // the evidence is gone.
-    let staged_is_accountable = staged.existed && staged.total == recorded + staged.written;
+    let staged_is_accountable = staged.total == recorded + staged.written;
 
     // The repository the session was anchored to, not a second lookup that
     // could resolve — or create — a different one.
@@ -3492,7 +3613,6 @@ pub async fn complete_upload(
             tracing::error!(
                 upload_uuid = %uuid,
                 staging_file = %file_path.display(),
-                staging_file_existed = staged.existed,
                 recorded_bytes = recorded,
                 appended_bytes = staged.written,
                 staged_bytes = staged.total,
@@ -3505,15 +3625,9 @@ pub async fn complete_upload(
                 "UNKNOWN",
                 &format!(
                     "the staged upload does not match this session: it recorded {recorded} \
-                     byte(s), this request appended {}, and the staging file {} {} byte(s). \
+                     byte(s), this request appended {}, and the staging file held {} byte(s). \
                      The digest cannot be blamed for bytes that changed behind the session",
-                    staged.written,
-                    if staged.existed {
-                        "held"
-                    } else {
-                        "was not there and was recreated holding"
-                    },
-                    staged.total,
+                    staged.written, staged.total,
                 ),
             )
         }
@@ -3533,7 +3647,7 @@ pub async fn complete_upload(
         Err(e) if is_client_digest_fault(&e) => {
             let refusal = oci_digest_fault(&e);
             if staged.written > 0 {
-                refuse_after_append(&upload_guard, recorded, refusal).await
+                refuse_after_append(&staging, recorded, refusal).await
             } else {
                 refusal
             }
@@ -3543,7 +3657,7 @@ pub async fn complete_upload(
         Err(e) => {
             let refusal = oci_failure(e);
             if staged.written > 0 {
-                refuse_after_append(&upload_guard, recorded, refusal).await
+                refuse_after_append(&staging, recorded, refusal).await
             } else {
                 refusal
             }
@@ -3553,22 +3667,15 @@ pub async fn complete_upload(
 
 // ── stream helper ──────────────────────────────────────────────
 
-/// What one append to a staging file did, and what it found there.
+/// What one append to a staging file did.
 ///
 /// `total` alone was the whole return value, and it is the one number that
 /// cannot answer the question the caller has to ask: whether the bytes on disk
-/// are the bytes this session accounts for. A staging file that vanished
-/// between two requests and one that was written twice both come back with a
-/// `total` that reads perfectly well on its own — see the invariant in
-/// [`complete_upload`].
+/// are the bytes this session accounts for. A staging file that was written
+/// twice comes back with a `total` that reads perfectly well on its own — see
+/// the invariant in [`complete_upload`].
 #[derive(Debug)]
 struct StagedWrite {
-    /// Whether the staging file was already there when this request opened it.
-    ///
-    /// `POST .../blobs/uploads/` creates it empty, so by the time any other
-    /// handler touches it the answer is always `true` on a healthy instance.
-    /// A `false` here means the file went away under an open session.
-    existed: bool,
     /// Bytes this request appended.
     written: i64,
     /// Size of the staging file after the append.
@@ -3582,8 +3689,7 @@ struct StagedWrite {
 /// behind the client's oversized request.
 async fn rollback_staged_append(
     mut file: tokio::fs::File,
-    file_path: &std::path::Path,
-    existed: bool,
+    staging: &UploadFileLock,
     original_len: u64,
     error: anyhow::Error,
 ) -> anyhow::Error {
@@ -3591,23 +3697,10 @@ async fn rollback_staged_append(
     if let Err(rollback_error) = file.flush().await {
         failures.push(format!("flush before rollback failed: {rollback_error}"));
     }
-
-    if existed {
-        if let Err(rollback_error) = file.set_len(original_len).await {
-            failures.push(format!(
-                "truncate back to {original_len} byte(s) failed: {rollback_error}"
-            ));
-        }
-        drop(file);
-    } else {
-        drop(file);
-        if let Err(rollback_error) = tokio::fs::remove_file(file_path).await {
-            if rollback_error.kind() != std::io::ErrorKind::NotFound {
-                failures.push(format!(
-                    "remove newly-created staging file failed: {rollback_error}"
-                ));
-            }
-        }
+    if let Err(rollback_error) = file.set_len(original_len).await {
+        failures.push(format!(
+            "truncate back to {original_len} byte(s) failed: {rollback_error}"
+        ));
     }
 
     if failures.is_empty() {
@@ -3615,7 +3708,7 @@ async fn rollback_staged_append(
     } else {
         anyhow::anyhow!(
             "failed to roll back OCI staging file {}: {}; original upload failure: {error:#}",
-            file_path.display(),
+            staging.path.display(),
             failures.join("; ")
         )
     }
@@ -3623,11 +3716,15 @@ async fn rollback_staged_append(
 
 /// Stream an Axum `Body` to a file, appending to any existing content.
 /// Never buffers the entire body in memory—each frame is written directly.
-/// Returns what the append did and what it found — see [`StagedWrite`].
+/// Returns what the append did — see [`StagedWrite`].
 ///
 /// This is the write path of every `docker push`: the staging path is derived
 /// from `repo_root` plus a generated upload UUID, so a bare `?` on the io error
 /// hands the client an errno and nothing else. Every failure names the file.
+///
+/// `POST .../blobs/uploads/` made the file, so it is there to be appended to. One
+/// that went away under an open session is not made anew: what is lost would then
+/// look like an empty layer with the wrong digest.
 ///
 /// `max_total` is the session's cumulative ceiling: what the *file* may hold
 /// once the append finishes, checked before each write, so a sequence of
@@ -3635,25 +3732,16 @@ async fn rollback_staged_append(
 /// that would cross it is rolled back like any other failed append.
 async fn stream_body_to_file(
     body: Body,
-    file_path: &std::path::Path,
+    staging: &UploadFileLock,
     max_total: Option<u64>,
 ) -> anyhow::Result<StagedWrite> {
-    let staged = |error: &std::io::Error| upload_file_error(file_path, error);
+    let staged = |error: &std::io::Error| staging.error(error);
 
-    // Read before the open, not after: `create(true)` below is what makes the
-    // difference invisible, and it has to stay — a monolithic `PUT` with no
-    // preceding `PATCH` is a legal push, and on an instance whose staging tree
-    // was wiped the honest answer is still the one finalizing gives, not an
-    // errno from here.
-    let existed = tokio::fs::try_exists(file_path).await.unwrap_or(false);
-
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file_path)
+    let mut file = staging.file()?;
+    let original_len = file
+        .seek(std::io::SeekFrom::End(0))
         .await
         .map_err(|error| staged(&error))?;
-    let original_len = file.metadata().await.map_err(|error| staged(&error))?.len();
 
     use futures::StreamExt;
     let mut stream = body.into_data_stream();
@@ -3663,9 +3751,7 @@ async fn stream_body_to_file(
             Ok(data) => data,
             Err(error) => {
                 let error = anyhow::Error::new(error).context("body stream error");
-                return Err(
-                    rollback_staged_append(file, file_path, existed, original_len, error).await,
-                );
+                return Err(rollback_staged_append(file, staging, original_len, error).await);
             }
         };
         if let Some(limit) = max_total {
@@ -3677,16 +3763,12 @@ async fn stream_body_to_file(
                     limit,
                     staged: after,
                 });
-                return Err(
-                    rollback_staged_append(file, file_path, existed, original_len, error).await,
-                );
+                return Err(rollback_staged_append(file, staging, original_len, error).await);
             }
         }
         if let Err(error) = file.write_all(&data).await {
             let error = staged(&error);
-            return Err(
-                rollback_staged_append(file, file_path, existed, original_len, error).await,
-            );
+            return Err(rollback_staged_append(file, staging, original_len, error).await);
         }
         written += data.len() as i64;
     }
@@ -3700,23 +3782,17 @@ async fn stream_body_to_file(
     // it already sent, and the push dies at the digest — as the client's fault.
     if let Err(error) = file.flush().await {
         let error = staged(&error);
-        return Err(rollback_staged_append(file, file_path, existed, original_len, error).await);
+        return Err(rollback_staged_append(file, staging, original_len, error).await);
     }
 
     let total = match file.metadata().await {
         Ok(metadata) => metadata.len() as i64,
         Err(error) => {
             let error = staged(&error);
-            return Err(
-                rollback_staged_append(file, file_path, existed, original_len, error).await,
-            );
+            return Err(rollback_staged_append(file, staging, original_len, error).await);
         }
     };
-    Ok(StagedWrite {
-        existed,
-        written,
-        total,
-    })
+    Ok(StagedWrite { written, total })
 }
 
 /// Whether a session may add `incoming` bytes under its repository's budget:
@@ -3792,7 +3868,7 @@ async fn refuse_after_append(
     .await;
     match truncated {
         Ok(()) => refusal,
-        Err(error) => oci_failure(upload_file_error(&staging.path, &error).context(format!(
+        Err(error) => oci_failure(staging.error(&error).context(format!(
             "refused an OCI upload but could not cut its staging back to {acknowledged} byte(s)"
         ))),
     }
@@ -4035,6 +4111,11 @@ mod upload_body_error_tests {
     use super::*;
     use axum::body::Bytes;
 
+    async fn staging_at(path: &std::path::Path) -> UploadFileLock {
+        let file = open_staging(path).await.unwrap();
+        UploadFileLock::of(file, path.to_path_buf()).await.unwrap()
+    }
+
     fn limited_body(chunks: &'static [&'static [u8]], max: usize) -> Body {
         let chunks = chunks
             .iter()
@@ -4049,7 +4130,8 @@ mod upload_body_error_tests {
         let path = root.path().join("upload");
         tokio::fs::write(&path, b"acknowledged").await.unwrap();
 
-        let error = stream_body_to_file(limited_body(&[b"12", b"34"], 3), &path, None)
+        let staging = staging_at(&path).await;
+        let error = stream_body_to_file(limited_body(&[b"12", b"34"], 3), &staging, None)
             .await
             .unwrap_err();
         let response = oci_body_error(error);
@@ -4058,21 +4140,33 @@ mod upload_body_error_tests {
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"acknowledged");
     }
 
+    /// card_cd66e248dc01: a rename moves the file of a session that a request has
+    /// open. It was opened by its path again for every step, and that was a 500.
     #[tokio::test]
-    async fn chunked_overflow_removes_a_staging_file_created_by_the_failed_append() {
+    async fn a_staging_file_that_moves_away_is_still_the_one_of_its_session() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("new-upload");
+        let path = root.path().join("upload");
+        tokio::fs::write(&path, b"acknowledged").await.unwrap();
+        let staging = staging_at(&path).await;
+        let moved = root.path().join("moved");
+        tokio::fs::rename(&path, &moved).await.unwrap();
 
-        let error = stream_body_to_file(limited_body(&[b"12", b"34"], 3), &path, None)
-            .await
-            .unwrap_err();
-        let response = oci_body_error(error);
-
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(
-            !path.exists(),
-            "overflow left a new OCI staging file behind"
+        assert_eq!(staged_upload_size(&staging).await.unwrap(), 12);
+        let range = UploadContentRange { start: 2, end: 4 };
+        let same = body_matches_staged_range(Body::from("kno"), &staging, range).await;
+        assert!(same.unwrap());
+        let more = stream_body_to_file(Body::from("+more"), &staging, None).await;
+        let more = more.unwrap();
+        assert_eq!((more.written, more.total), (5, 17));
+        let overflow = limited_body(&[b"12", b"34"], 3);
+        let refused = stream_body_to_file(overflow, &staging, None).await;
+        assert_eq!(
+            oci_body_error(refused.unwrap_err()).status(),
+            StatusCode::PAYLOAD_TOO_LARGE
         );
+
+        assert_eq!(tokio::fs::read(&moved).await.unwrap(), b"acknowledged+more");
+        assert!(!path.exists(), "made again where the file no longer is");
     }
 
     /// 12 acknowledged + 4 incoming = 16 > 14, although the chunk is far below
@@ -4087,7 +4181,8 @@ mod upload_body_error_tests {
         let body = Body::from_stream(futures::stream::iter([Ok::<_, std::convert::Infallible>(
             Bytes::from_static(b"more"),
         )]));
-        let error = stream_body_to_file(body, &path, Some(14))
+        let staging = staging_at(&path).await;
+        let error = stream_body_to_file(body, &staging, Some(14))
             .await
             .unwrap_err();
         let response = oci_body_error(error);
@@ -4099,7 +4194,7 @@ mod upload_body_error_tests {
         let body = Body::from_stream(futures::stream::iter([Ok::<_, std::convert::Infallible>(
             Bytes::from_static(b"!!"),
         )]));
-        let staged = stream_body_to_file(body, &path, Some(14)).await.unwrap();
+        let staged = stream_body_to_file(body, &staging, Some(14)).await.unwrap();
         assert_eq!(staged.total, 14);
     }
 
@@ -4116,7 +4211,7 @@ mod upload_body_error_tests {
             error_codes::SIZE_INVALID,
             "no",
         );
-        let staging = acquire_upload_file_lock(&path).await.unwrap();
+        let staging = staging_at(&path).await;
         let response = refuse_after_append(&staging, 12, refusal).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"acknowledged");
@@ -4147,7 +4242,8 @@ mod upload_body_error_tests {
             Err(std::io::Error::other("connection reset")),
         ]));
 
-        let error = stream_body_to_file(body, &path, None).await.unwrap_err();
+        let staging = staging_at(&path).await;
+        let error = stream_body_to_file(body, &staging, None).await.unwrap_err();
         let response = oci_body_error(error);
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -4162,7 +4258,7 @@ mod upload_body_error_tests {
 
         let range_error = body_matches_staged_range(
             limited_body(&[b"a", b"b"], 1),
-            &path,
+            &staging_at(&path).await,
             UploadContentRange { start: 0, end: 5 },
         )
         .await
