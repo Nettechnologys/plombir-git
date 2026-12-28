@@ -117,6 +117,7 @@ async fn spawn_app(discovery_url: &str, allowed_origins: &[String]) -> TestApp {
         .expect("encrypt the test client secret");
     rg_db::ops::sso_provider_ops::create(
         &db,
+        None,
         rg_db::ops::sso_provider_ops::SsoProviderInput {
             name: "Transport IdP",
             slug: "transport-idp",

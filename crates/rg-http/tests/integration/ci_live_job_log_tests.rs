@@ -35,6 +35,7 @@ async fn seed(base: &str, db: &DatabaseConnection, who: &str) -> (String, i64, i
     let repo_id = create_repo(base, &owner_token, &format!("{who}-repo")).await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         db,
+        None,
         repo_id,
         &format!("{who}-runner"),
         "",

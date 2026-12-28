@@ -1,8 +1,9 @@
 //! Where an in-flight request spools to disk, and who retires what it left.
 //!
-//! Four handlers stream a request body into a private file under
+//! Five handlers stream a request body into a private file under
 //! `<repo_root>/.tmp/` before they know whether the request will succeed:
-//! package publishes, release assets, git request bodies and issue attachments.
+//! package publishes, release assets, git request bodies, issue attachments and
+//! LFS objects.
 //! Each of them relies on `tempfile::TempPath` — or an explicit `remove_file` —
 //! to retire the spool on every path out of the handler, which covers every
 //! outcome the *process* survives: success, refusal, transport error, panic.
@@ -23,14 +24,13 @@
 //! `staging_registry_is_the_only_producer_of_tmp_paths` is what keeps a new
 //! area from being spelled past it.
 //!
-//! Not every spool can live under `.tmp/`. Four more producers write theirs
-//! *beside* the destination — an LFS object (uploaded, or fetched by an
-//! import), a CI cache archive, any blob a local backend writes, an audit
-//! archive. The reason is that publishing is a rename, and a rename that stays inside one directory cannot fail across a device
+//! Not every spool can live under `.tmp/`. Three more producers write theirs
+//! *beside* the destination — a CI cache archive, any blob a local backend
+//! writes, an audit archive. The reason is that publishing is a rename, and a rename that stays inside one directory cannot fail across a device
 //! boundary the way a move out of `<repo_root>/.tmp/` onto a bind-mounted
 //! volume can. That is a deliberate and correct choice, so [`StagingArea`] must
-//! not swallow them: their roots are per-repository (`<owner>.lfs/<repo>`,
-//! `_ci_cache/<repo_id>`) or configured somewhere else entirely. They get
+//! not swallow them: their roots are per-repository (`_ci_cache/<repo_id>`)
+//! or configured somewhere else entirely. They get
 //! [`SiblingSpool`] instead — the same pair of halves, a namer the producer
 //! calls and a matcher the sweep asks, so the two cannot drift apart.
 //!
@@ -98,6 +98,10 @@ pub enum StagingArea {
     /// An issue / pull-request / comment attachment, staged before it reaches
     /// the blob store.
     Attachments,
+    /// An LFS object, uploaded or fetched from another server, and the compressed
+    /// copy of it that is stored. An earlier version had them beside the objects
+    /// of their repository, in a directory that moves when that is renamed.
+    LfsObjects,
     /// The list at the end of a zip that is written while it is sent. The files
     /// have no name, so nothing of them is left for the sweep; the area is here
     /// for them to be on the disk of the repositories and not in a `/tmp` that
@@ -118,6 +122,7 @@ impl StagingArea {
         StagingArea::ReleaseUploads,
         StagingArea::GitRequests,
         StagingArea::Attachments,
+        StagingArea::LfsObjects,
         StagingArea::ArchiveLists,
         StagingArea::ArchiveRefs,
     ];
@@ -129,6 +134,7 @@ impl StagingArea {
             StagingArea::ReleaseUploads => "release-uploads",
             StagingArea::GitRequests => "git-requests",
             StagingArea::Attachments => "attachments",
+            StagingArea::LfsObjects => "lfs-objects",
             StagingArea::ArchiveLists => "archive-lists",
             StagingArea::ArchiveRefs => "archive-refs",
         }
@@ -258,12 +264,12 @@ pub fn is_attachment_deletion_copy(name: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SiblingSpool {
     /// `.tmp_<oid>.<uuid>` beside one repository's LFS objects, up to
-    /// `LFS_OBJECT_MAX_BYTES` — by a wide margin the most expensive of the four.
-    /// An earlier version named it `.tmp_<oid>`, and that shape is still
-    /// recognised.
+    /// `LFS_OBJECT_MAX_BYTES`. Earlier versions left it there; now it is in
+    /// [`StagingArea::LfsObjects`]. Before that it was `.tmp_<oid>`, and that
+    /// shape is still recognised.
     LfsObject,
-    /// `.fetch_<oid>.<uuid>` beside one repository's LFS objects: an object an
-    /// import downloads from its source, up to `LFS_OBJECT_MAX_BYTES`.
+    /// `.fetch_<oid>.<uuid>`, left there as well: an object an import downloads
+    /// from its source, up to `LFS_OBJECT_MAX_BYTES`.
     LfsObjectFetch,
     /// `<lfs spool>.<uuid>.zst` — the compressed copy of either LFS spool,
     /// written beside it while the object is published.
@@ -618,7 +624,7 @@ pub async fn sweep_stale_spools(repo_root: &Path, older_than: Duration) -> Sweep
 /// Retire [`SiblingSpool`] files anywhere under `root`.
 ///
 /// One walk rather than one pass per family, because there is no list of
-/// directories to pass over: two of the families are rooted per repository
+/// directories to pass over: some of the families are rooted per repository
 /// (`<owner>.lfs/<repo>`, `_ci_cache/<repo_id>`) and a blob write spools beside
 /// whatever key it is publishing, at whatever depth that key has. Enumerating
 /// those roots would mean re-deriving, here, a layout that lives in three other

@@ -283,12 +283,18 @@ impl GitOutput {
             bail!(
                 "git {} failed ({}): {}",
                 self.command,
-                self.status
-                    .code()
-                    .map_or("signal".into(), |c| c.to_string()),
+                how_it_ended(self.status),
                 self.stderr_str().trim()
             )
         }
+    }
+}
+
+/// How a git ended, for a message: its exit code, or the signal that stopped it.
+pub fn how_it_ended(status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(code) => code.to_string(),
+        None => status.to_string(),
     }
 }
 
@@ -586,6 +592,11 @@ impl Default for GitTimeouts {
 }
 
 impl GitCommandGateway {
+    /// The limits its commands are held to.
+    pub fn timeouts(&self) -> GitTimeouts {
+        self.timeouts
+    }
+
     /// Create a new gateway, validating that `git` is available and at least
     /// [`MIN_GIT_VERSION`].
     pub fn new() -> Result<Self> {
@@ -1297,6 +1308,17 @@ mod tests {
         let out = gateway.run(&["this-command-does-not-exist"], None).unwrap();
         assert!(!out.success());
         assert!(out.ensure_success().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_stopped_by_a_signal_is_said_to_be() {
+        let killed = "alias.killed=!echo out of memory >&2; kill -KILL $PPID";
+        let out = global_gateway().as_ref().unwrap();
+        let out = out.run(&["-c", killed, "killed"], None).unwrap();
+        let error = out.ensure_success().unwrap_err().to_string();
+        assert!(error.contains("(signal: 9"), "{error}");
+        assert!(error.contains("out of memory"), "{error}");
     }
 
     #[test]

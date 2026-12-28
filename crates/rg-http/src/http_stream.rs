@@ -29,6 +29,10 @@ use axum::body::{Body, Bytes};
 /// Slice size for streaming a buffered response body to the client.
 pub(crate) const RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
 
+/// How long a git whose output came to a bad end has to end by itself, before it
+/// is stopped.
+const GIT_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Bounded channel depth for the response streamer. Small on purpose: this is
 /// the coupling point where a stalled reader's socket backpressure propagates
 /// back to the producer as a blocked `send`, so a shallow queue makes the idle
@@ -374,9 +378,11 @@ pub(crate) fn split_git_child(mut child: tokio::process::Child) -> std::io::Resu
 /// left to fail with — and ending the stream normally would hand the client a
 /// well-formed, complete-looking, truncated archive. The error is yielded into
 /// the body instead, which hyper turns into a connection abort with no
-/// terminating chunk: a broken transfer, which is the truth. That verdict is
-/// only read on a clean EOF; after an abort we killed git ourselves, so its
-/// signal says nothing about the payload and is not logged.
+/// terminating chunk: a broken transfer, which is the truth.
+///
+/// A git that ended by itself is named in the log, whatever ended it: the
+/// system stops one with a signal when memory is short. Only a git that was
+/// stopped from here is not, nor any once the client is gone.
 pub(crate) fn git_child_body_with_idle(
     stream: GitChildStream,
     idle_secs: u64,
@@ -398,17 +404,27 @@ pub(crate) fn git_child_body_with_idle(
         // everything and is exiting, and a `start_kill` racing that exit turns a
         // complete archive into a signalled — that is, failed — status. Until it
         // has exited, the outlet is kept: its status says whether that was all.
-        let mut abandoned = false;
+        let mut unheard = false;
         let outlet = match pump_child_stdout(&mut stdout, &outlet, head, idle_secs, &source).await {
             Ok(()) => Some(outlet),
             Err(error) => {
-                abandoned = outlet.is_closed();
+                let abandoned = outlet.is_closed();
                 outlet.fail(error);
+                // What git wrote may end too early because git did, and its
+                // output closes a moment before its status can be asked for.
+                let ended = !abandoned
+                    && matches!(
+                        tokio::time::timeout(GIT_ENDS_WITHIN, child.wait()).await,
+                        Ok(Ok(_))
+                    );
+                unheard = !ended;
                 // Before git ends: whoever reads what it writes, to make an
                 // archive of it, is to learn first that nobody wants it.
                 drop(stdout);
-                if let Err(error) = child.start_kill() {
-                    tracing::debug!(%error, "git process already exited before kill");
+                if !ended {
+                    if let Err(error) = child.start_kill() {
+                        tracing::debug!(%error, "git process already exited before kill");
+                    }
                 }
                 None
             }
@@ -416,18 +432,16 @@ pub(crate) fn git_child_body_with_idle(
 
         let failed = match child.wait().await {
             Ok(status) if status.success() => None,
-            // Stopped from here. Of a git that ended by itself the reason is
-            // logged, unless there was no client left.
-            Ok(status) if outlet.is_none() && (abandoned || status.code().is_none()) => None,
+            Ok(_) if unheard => None,
             Ok(status) => {
                 let drained = stderr.await.unwrap_or_default();
                 tracing::warn!(
                     job_id = source.job_id,
                     repo = %source.repo_path.display(),
                     what = source.what,
-                    code = ?status.code(),
+                    %status,
                     stderr = %String::from_utf8_lossy(&drained).trim(),
-                    "git exited non-zero after the response had begun — breaking the body so the \
+                    "git failed after the response had begun — breaking the body so the \
                      client cannot read a truncated payload as a complete one"
                 );
                 Some("git exited non-zero mid-response")
@@ -1520,13 +1534,41 @@ mod git_child_stream_tests {
         let body = git_child_body_with_idle(stream, 30, source("/repo".as_ref()));
         body.collect().await.unwrap_err();
         let logged = async {
-            while !logs.text().contains("git exited non-zero") {
+            while !logs.text().contains("git failed after") {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), logged)
             .await
             .unwrap_or_else(|_| panic!("{}", logs.text()));
+    }
+
+    /// card_98cec52a99f6: the system stops a git too, and that one was taken for
+    /// one stopped from here. It says why on stderr, and dies.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_git_the_system_killed_is_named_in_the_log() {
+        let killed = "alias.killed=!echo out of memory >&2; kill -KILL $PPID";
+        for reader_fails in [true, false] {
+            let (logs, _guard) = captured();
+            let child = gw().spawn_async(&["-c", killed, "killed"], None).await;
+            let mut stream = split_git_child(child.unwrap()).unwrap();
+            stream.head = Bytes::from_static(b"begun");
+            if reader_fails {
+                stream.stdout = Box::new(FailsAfterPartialChunk { yielded: false });
+            }
+            let body = git_child_body_with_idle(stream, 30, source("/repo".as_ref()));
+            body.collect().await.unwrap_err();
+            let logged = async {
+                while !logs.text().contains("git failed after") {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            let logged = tokio::time::timeout(std::time::Duration::from_secs(5), logged).await;
+            assert!(logged.is_ok(), "{reader_fails}: {}", logs.text());
+            let logs = logs.text();
+            assert!(logs.contains("out of memory"), "{logs}");
+        }
     }
 
     /// A git that fails after the first byte has no status code left to fail

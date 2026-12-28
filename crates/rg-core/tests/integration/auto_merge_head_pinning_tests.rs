@@ -200,6 +200,7 @@ async fn enable_auto_merge_of(fixture: &Fixture, head: &str) {
 async fn protect_main_with_a_green_pipeline(fixture: &Fixture) {
     rg_core::branch_protection::service::create_protection(
         &fixture.db,
+        None,
         &fixture.owner.username,
         &fixture.repo.name,
         "main".to_string(),

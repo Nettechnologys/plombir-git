@@ -166,7 +166,7 @@ jobs:
 | `run-name` | string | What a run is shown under in the pipeline list. See [Run name](#run-name). |
 | `on` | string, list or mapping | The events that trigger it. **Required.** |
 | `jobs` | mapping | The jobs, keyed by id. **Required.** |
-| `concurrency` | block | Pipeline-level serialization. See [Concurrency](#concurrency). |
+| `concurrency` | string or block | Pipeline-level serialization. See [Concurrency](#concurrency). |
 | `env` | map string→string | Variables every job inherits. |
 | `defaults` | block | `run:` defaults every job inherits. See [Defaults](#defaults). |
 | `permissions` | `read-all`, `write-all` or map scope→level | What every job's `CI_JOB_TOKEN` may do. See [Permissions](#permissions). |
@@ -353,7 +353,8 @@ jobs:
 
 ### Event filters
 
-Six keys, on any of the event mappings:
+Six keys, on any of the event mappings, each a list of patterns or a single one
+(`branches: main`):
 
 ```yaml
 on:
@@ -566,7 +567,7 @@ See [Values are text](#values-are-text).
 | Key | Type | Meaning |
 |-----|------|---------|
 | `name` | string | What the job page shows the job under, beside its id — the id still addresses it in `needs:` and everywhere else. May read `matrix.NAME`, `github.*`, `inputs.NAME` and `github.event.inputs.NAME`, resolved for each matrix variant (`Build on ${{ matrix.os }}` → `Build on linux`); any other expression is refused by name, and so is a resolved name past 255 characters. One that resolves empty shows the id. On a job that calls a reusable workflow it must be a literal, and heads each job it brings: `Shared / Deploy`. |
-| `runs-on` | string or non-empty list of strings | Runner labels required to pick the job up. |
+| `runs-on` | string, non-empty list of strings, or `{ labels: … }` with either | Runner labels required to pick the job up. `group` beside `labels` is refused by name: runners have no groups here. |
 | `steps` | list | The job's work. See [Steps](#steps). |
 | `needs` | string or list of strings | Jobs that must finish first. |
 | `if` | string | Condition evaluated before the job is scheduled — for a job with `needs:`, once they have finished. See [`if:`](#if). |
@@ -2085,7 +2086,12 @@ jobs:
       - run: ./deploy.sh
 ```
 
-`group` and `cancel-in-progress` are the two keys. `group` additionally
+`group` and `cancel-in-progress` are the two keys. A text in place of the block is
+the group alone: `concurrency: deploy-${{ github.ref }}` is the block above without
+`cancel-in-progress`. A single job has no `concurrency:` of its own here; the key is
+refused there in either form.
+
+`group` additionally
 understands `${{ github.workflow }}`, so the canonical GitHub group
 `${{ github.workflow }}-${{ github.ref }}` works.
 

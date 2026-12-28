@@ -279,7 +279,7 @@ impl Fixture {
 
         let db = &self.db;
         let (runner, runner_token) =
-            runner_ops::register_runner(db, self.repo_id, "builder", "", None, None, None)
+            runner_ops::register_runner(db, None, self.repo_id, "builder", "", None, None, None)
                 .await
                 .unwrap();
         let sha = "1234567890123456789012345678901234567890";

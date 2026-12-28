@@ -95,6 +95,7 @@ async fn live_instance(db: &DatabaseConnection, secret: &str) -> i64 {
     // the secret is sealed exactly the way a running server seals it.
     rg_core::webhook::service::create_webhook(
         db,
+        None,
         repo.id,
         &rg_core::webhook::service::CreateWebhookRequest {
             url: "https://hooks.example.invalid/plombir-git".to_string(),
@@ -625,6 +626,7 @@ async fn store_push_mirror(
 ) -> rg_db::entities::push_mirror::Model {
     rg_core::mirror::push::create_push_mirror(
         db,
+        None,
         repo_id,
         rg_core::mirror::push::NewPushMirror {
             url: "https://mirror.example.invalid/fixture.git".to_string(),

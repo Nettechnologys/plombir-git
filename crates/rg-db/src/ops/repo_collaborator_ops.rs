@@ -151,8 +151,8 @@ async fn create_once(
     model: ActiveModel,
     by: Option<i64>,
 ) -> Result<RepoCollaborator> {
-    let repo_id = *model.repo_id.as_ref();
-    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
+    let (repo_id, user_id) = (*model.repo_id.as_ref(), *model.user_id.as_ref());
+    let transaction = super::administration_ops::begin_naming(db, repo_id, by, &[user_id]).await?;
     let created = model
         .insert(&transaction)
         .await

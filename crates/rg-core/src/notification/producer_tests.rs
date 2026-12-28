@@ -232,8 +232,12 @@ async fn factor_password_email_and_external_link_producers_follow_successful_com
     mfa_backup_code_ops::reissue_codes(&db, user.id, &["backup-secret-three".into()])
         .await
         .unwrap();
-    crate::user::account::reset_mfa(&db, user.id).await.unwrap();
-    assert!(crate::user::account::reset_mfa(&db, user.id).await.is_err());
+    crate::user::account::reset_mfa(&db, None, user.id)
+        .await
+        .unwrap();
+    assert!(crate::user::account::reset_mfa(&db, None, user.id)
+        .await
+        .is_err());
     user_ops::disable_mfa(&db, user.id).await.unwrap(); // no second disabled event
     assert!(
         user_ops::change_password(&db, user.id, "wrong", "new-password-hash")
@@ -248,7 +252,7 @@ async fn factor_password_email_and_external_link_producers_follow_successful_com
             .is_some()
     );
     assert!(
-        user_ops::set_password_by_administrator(&db, user.id, "administrator-hash")
+        user_ops::set_password_by_administrator(&db, None, user.id, "administrator-hash")
             .await
             .unwrap()
             .is_some()
@@ -393,12 +397,24 @@ async fn deploy_and_runner_credential_events_target_only_the_actor_and_keep_scop
             )
             .await
             .unwrap();
-            assert!(deploy_key_ops::delete_by_id(&db, key.id).await.unwrap());
-            assert!(!deploy_key_ops::delete_by_id(&db, key.id).await.unwrap());
-            let (runner, raw) =
-                runner_ops::register_runner(&db, repo.id, "runner-name", "[]", None, None, None)
-                    .await
-                    .unwrap();
+            assert!(deploy_key_ops::delete_by_id(&db, None, key.id)
+                .await
+                .unwrap());
+            assert!(!deploy_key_ops::delete_by_id(&db, None, key.id)
+                .await
+                .unwrap());
+            let (runner, raw) = runner_ops::register_runner(
+                &db,
+                None,
+                repo.id,
+                "runner-name",
+                "[]",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             assert!(runner_ops::stop_runner(&db, runner.id)
                 .await
                 .unwrap()
@@ -409,11 +425,11 @@ async fn deploy_and_runner_credential_events_target_only_the_actor_and_keep_scop
                     .contains_key(Event::RunnerTokenRevoked.key()),
                 "going offline is not credential revocation"
             );
-            assert!(runner_ops::deregister_runner(&db, runner.id)
+            assert!(runner_ops::deregister_runner(&db, None, runner.id)
                 .await
                 .unwrap()
                 .is_some());
-            assert!(runner_ops::deregister_runner(&db, runner.id)
+            assert!(runner_ops::deregister_runner(&db, None, runner.id)
                 .await
                 .unwrap()
                 .is_none());
@@ -489,7 +505,9 @@ async fn a_deploy_key_is_reported_to_the_owners_of_the_repository() {
             )
             .await
             .unwrap();
-            assert!(deploy_key_ops::delete_by_id(&db, key.id).await.unwrap());
+            assert!(deploy_key_ops::delete_by_id(&db, None, key.id)
+                .await
+                .unwrap());
         })
         .await;
         for event in [Event::DeployKeyAdded, Event::DeployKeyRemoved] {
@@ -928,6 +946,7 @@ async fn configuration_producers_skip_no_ops_and_never_queue_destination_or_secr
     .unwrap();
     webhook_ops::update_webhook(
         &db,
+        None,
         hook.id,
         hook.url.clone(),
         hook.content_type.clone(),
@@ -939,10 +958,10 @@ async fn configuration_producers_skip_no_ops_and_never_queue_destination_or_secr
     .await
     .unwrap();
     assert_eq!(access_rows(&db, Event::WebhookChanged).await.len(), 1);
-    webhook_ops::delete_webhook_by_id(&db, hook.id)
+    webhook_ops::delete_webhook_by_id(&db, None, hook.id)
         .await
         .unwrap();
-    assert!(!webhook_ops::delete_webhook_by_id(&db, hook.id)
+    assert!(!webhook_ops::delete_webhook_by_id(&db, None, hook.id)
         .await
         .unwrap());
     assert_eq!(access_rows(&db, Event::WebhookChanged).await.len(), 2);
@@ -963,6 +982,7 @@ async fn configuration_producers_skip_no_ops_and_never_queue_destination_or_secr
     .unwrap();
     mirror_ops::update_settings(
         &db,
+        None,
         mirror.id,
         None,
         None,
@@ -977,6 +997,7 @@ async fn configuration_producers_skip_no_ops_and_never_queue_destination_or_secr
     assert_eq!(
         mirror_ops::delete_by_id_unless_syncing(
             &db,
+            None,
             mirror.id,
             repo.id,
             now - chrono::Duration::hours(1)
@@ -988,6 +1009,7 @@ async fn configuration_producers_skip_no_ops_and_never_queue_destination_or_secr
     assert_eq!(access_rows(&db, Event::MirrorChanged).await.len(), 2);
     let tag = protected_tag_ops::create_with_push_grants(
         &db,
+        None,
         protected_tag::ActiveModel {
             repo_id: Set(repo.id),
             pattern: Set("v*".into()),
@@ -999,14 +1021,17 @@ async fn configuration_producers_skip_no_ops_and_never_queue_destination_or_secr
     )
     .await
     .unwrap();
-    protected_tag_ops::update_with_push_grants(&db, tag.clone(), vec![owner.id])
+    protected_tag_ops::update_with_push_grants(&db, None, tag.clone(), vec![owner.id])
         .await
         .unwrap();
     assert_eq!(access_rows(&db, Event::CiSecurityChanged).await.len(), 1);
-    assert!(protected_tag_ops::delete_by_id(&db, tag.id).await.unwrap());
+    assert!(protected_tag_ops::delete_by_id(&db, None, tag.id)
+        .await
+        .unwrap());
     assert_eq!(access_rows(&db, Event::CiSecurityChanged).await.len(), 2);
     let environment = ci_environment_ops::create_with_approvers(
         &db,
+        None,
         ci_environment::ActiveModel {
             repo_id: Set(repo.id),
             name: Set("production".into()),
@@ -1020,7 +1045,7 @@ async fn configuration_producers_skip_no_ops_and_never_queue_destination_or_secr
     )
     .await
     .unwrap();
-    assert!(ci_environment_ops::delete(&db, environment.id)
+    assert!(ci_environment_ops::delete(&db, None, environment.id)
         .await
         .unwrap());
     ci_secret_ops::upsert(&db, repo.id, None, "KEY", "secret-ci-ciphertext", owner.id)
@@ -1030,7 +1055,7 @@ async fn configuration_producers_skip_no_ops_and_never_queue_destination_or_secr
         .await
         .unwrap();
     assert!(
-        ci_secret_ops::delete_by_repo_and_name(&db, repo.id, None, "KEY")
+        ci_secret_ops::delete_by_repo_and_name(&db, None, repo.id, None, "KEY")
             .await
             .unwrap()
     );
@@ -1053,7 +1078,7 @@ async fn configuration_producers_skip_no_ops_and_never_queue_destination_or_secr
     )
     .await
     .unwrap();
-    assert!(ci_variable_ops::delete(&db, ci_owner, "CONFIG")
+    assert!(ci_variable_ops::delete(&db, None, ci_owner, "CONFIG")
         .await
         .unwrap());
     assert_eq!(access_rows(&db, Event::CiSecurityChanged).await.len(), 8);
@@ -1094,6 +1119,7 @@ async fn grant_only_updates_emit_once_and_identical_lists_are_no_ops() {
     let now = chrono::Utc::now();
     let branch = protected_branch_ops::create_with_push_grants(
         &db,
+        None,
         protected_branch::ActiveModel {
             repo_id: Set(repo.id),
             branch_name: Set("main".into()),
@@ -1112,6 +1138,7 @@ async fn grant_only_updates_emit_once_and_identical_lists_are_no_ops() {
     .unwrap();
     let environment = ci_environment_ops::create_with_approvers(
         &db,
+        None,
         ci_environment::ActiveModel {
             repo_id: Set(repo.id),
             name: Set("production".into()),
@@ -1126,15 +1153,16 @@ async fn grant_only_updates_emit_once_and_identical_lists_are_no_ops() {
     .await
     .unwrap();
     let baseline = access_rows(&db, Event::CiSecurityChanged).await.len();
-    let changed = protected_branch_ops::update_with_push_grants(&db, branch, Some(vec![other.id]))
-        .await
-        .unwrap()
-        .unwrap();
+    let changed =
+        protected_branch_ops::update_with_push_grants(&db, None, branch, Some(vec![other.id]))
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(
         access_rows(&db, Event::CiSecurityChanged).await.len(),
         baseline + 1
     );
-    protected_branch_ops::update_with_push_grants(&db, changed, Some(vec![other.id]))
+    protected_branch_ops::update_with_push_grants(&db, None, changed, Some(vec![other.id]))
         .await
         .unwrap()
         .unwrap();
@@ -1145,6 +1173,7 @@ async fn grant_only_updates_emit_once_and_identical_lists_are_no_ops() {
     for expected in [baseline + 2, baseline + 2] {
         ci_environment_ops::update_with_approvers(
             &db,
+            None,
             environment.id,
             repo.id,
             environment.name.clone(),
@@ -1227,6 +1256,7 @@ async fn transfer_notices_keep_the_new_private_namespace_out_of_former_principal
             destination: "oci/secret-destination/access-fixture/",
         },
         &Default::default(),
+        None,
         None,
     )
     .await

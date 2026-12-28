@@ -51,6 +51,7 @@ use crate::lfs::service::{
     decide_object, is_valid_oid, lfs_root, read_object_source, LfsActionKind, LfsObjectSource,
     ObjectDecision, LFS_OBJECT_MAX_BYTES, MAX_BATCH_OBJECTS,
 };
+use crate::repo::service::current_address;
 
 /// The largest pkt-line payload: a 4-byte length header of at most `ffff`.
 const MAX_PAYLOAD: usize = 65_516;
@@ -93,9 +94,7 @@ pub struct TransferContext<'a> {
     pub storage: &'a dyn BlobStorage,
     pub repo_root: &'a Path,
     pub limits: &'a crate::storage_quota::StorageLimits,
-    pub repo: &'a rg_db::entities::repository::Model,
-    pub owner: &'a str,
-    pub repo_name: &'a str,
+    pub repo_id: i64,
     /// What the client asked for on the command line, and was authorized for.
     pub operation: LfsActionKind,
     pub actor: TransferActor,
@@ -270,6 +269,10 @@ async fn still_admitted(
     }
 }
 
+fn repository_is_gone() -> Refusal {
+    Refusal::new(404, "the repository is not on the server any more")
+}
+
 // ── Requests ──────────────────────────────────────────────────────────────
 
 async fn batch<R, W>(
@@ -318,7 +321,10 @@ where
         }
     }
 
-    let lfs_root = lfs_root(ctx.repo_root, ctx.owner, ctx.repo_name);
+    let Some((owner, name)) = current_address(ctx.db, ctx.repo_id).await? else {
+        return out.refuse(&repository_is_gone()).await;
+    };
+    let lfs_root = lfs_root(ctx.repo_root, &owner, &name);
     let mut answers = Vec::with_capacity(lines.len());
     for line in &lines {
         let mut fields = line.split(' ');
@@ -337,11 +343,11 @@ where
         };
         let decision = decide_object(
             ctx.db,
-            ctx.repo.id,
+            ctx.repo_id,
             ctx.storage,
             &lfs_root,
-            ctx.owner,
-            ctx.repo_name,
+            &owner,
+            &name,
             ctx.operation,
             oid,
             size,
@@ -402,12 +408,11 @@ where
         }
     };
 
-    let lfs_root = lfs_root(ctx.repo_root, ctx.owner, ctx.repo_name);
-    let path = spool_path(&lfs_root, oid);
+    let path = spool_path(ctx.repo_root, oid);
     if let Some(parent) = path.parent() {
         if let Err(error) = tokio::fs::create_dir_all(parent).await {
             let error = crate::platform::fs::path_error(
-                "LFS object directory",
+                "LFS staging directory",
                 parent,
                 &error,
                 crate::platform::fs::LFS_STORAGE_HINT,
@@ -424,7 +429,7 @@ where
     let ceiling = usize::try_from(size)
         .unwrap_or(usize::MAX)
         .min(LFS_OBJECT_MAX_BYTES);
-    let mut spool = ObjectSpool::create(path, ceiling, ctx.repo.id).await?;
+    let mut spool = ObjectSpool::create(path, ceiling, ctx.repo_id).await?;
     let mut refusal = None;
     loop {
         let packet = match read_packet(reader).await {
@@ -484,7 +489,7 @@ where
         ctx.limits,
         UploadTarget {
             repo_root: ctx.repo_root,
-            repo_id: ctx.repo.id,
+            repo_id: ctx.repo_id,
             oid,
         },
         spooled,
@@ -548,7 +553,7 @@ async fn verify_object(
             "verify-object needs a `size` argument",
         )));
     };
-    let object = rg_db::ops::lfs_object_ops::find_by_repo_and_oid(ctx.db, ctx.repo.id, oid).await?;
+    let object = rg_db::ops::lfs_object_ops::find_by_repo_and_oid(ctx.db, ctx.repo_id, oid).await?;
     Ok(match object {
         Some(object) if object.uploaded && object.size == size => Ok(()),
         Some(object) if object.uploaded => Err(Refusal::new(
@@ -574,7 +579,7 @@ where
             .refuse(&Refusal::new(400, "invalid LFS object identifier"))
             .await;
     };
-    let object = rg_db::ops::lfs_object_ops::find_by_repo_and_oid(ctx.db, ctx.repo.id, oid).await?;
+    let object = rg_db::ops::lfs_object_ops::find_by_repo_and_oid(ctx.db, ctx.repo_id, oid).await?;
     let Some(object) = object.filter(|object| object.uploaded) else {
         return out
             .refuse(&Refusal::new(
@@ -583,10 +588,11 @@ where
             ))
             .await;
     };
-    let lfs_root = lfs_root(ctx.repo_root, ctx.owner, ctx.repo_name);
-    let source = match read_object_source(ctx.storage, &lfs_root, ctx.owner, ctx.repo_name, oid)
-        .await
-    {
+    let Some((owner, name)) = current_address(ctx.db, ctx.repo_id).await? else {
+        return out.refuse(&repository_is_gone()).await;
+    };
+    let lfs_root = lfs_root(ctx.repo_root, &owner, &name);
+    let source = match read_object_source(ctx.storage, &lfs_root, &owner, &name, oid).await {
         Ok(source) => source,
         Err(error) => {
             let refusal = refusal_for(&error);
@@ -629,7 +635,7 @@ where
             .await;
     };
     let ref_name = argument(&request.args, "refname");
-    match locks::create_lock(ctx.db, ctx.repo.id, user_id, path, ref_name).await {
+    match locks::create_lock(ctx.db, ctx.repo_id, user_id, path, ref_name).await {
         Ok(CreateOutcome::Created(lock)) => {
             out.did_work = true;
             out.status(201, &lock_args(&lock)).await
@@ -673,7 +679,7 @@ where
     let Some(id) = id.and_then(|id| locks::parse_lock_id(id, "id").ok()) else {
         return out.refuse(&Refusal::new(404, "lock not found")).await;
     };
-    match locks::unlock(ctx.db, ctx.repo.id, user_id, id, force).await? {
+    match locks::unlock(ctx.db, ctx.repo_id, user_id, id, force).await? {
         UnlockOutcome::Unlocked(lock) => {
             out.did_work = true;
             out.status(200, &lock_args(&lock)).await
@@ -713,7 +719,7 @@ where
         cursor: argument(&request.args, "cursor"),
         limit,
     };
-    let page = match locks::list_locks(ctx.db, ctx.repo.id, filter).await {
+    let page = match locks::list_locks(ctx.db, ctx.repo_id, filter).await {
         Ok(page) => page,
         Err(error) => return out.refuse(&refusal_for(&error)).await,
     };
@@ -1183,9 +1189,7 @@ mod tests {
                 storage: &self.storage,
                 repo_root: self.dir.path(),
                 limits: &self.limits,
-                repo: &self.repo,
-                owner: "alice",
-                repo_name: "assets",
+                repo_id: self.repo.id,
                 operation,
                 actor,
                 gate: &self.gate,
@@ -1199,15 +1203,14 @@ mod tests {
             }
         }
 
-        /// Every spool left under the repository's LFS root.
+        /// Every spool left behind.
         fn spools(&self) -> Vec<String> {
-            let root = lfs_root(self.dir.path(), "alice", "assets");
+            let root = crate::staging::StagingArea::LfsObjects.path_in(self.dir.path());
             std::fs::read_dir(root)
                 .map(|entries| {
                     entries
                         .filter_map(|entry| entry.ok())
                         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                        .filter(|name| name.starts_with(".tmp_"))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -1848,8 +1851,7 @@ mod tests {
             (LfsActionKind::Download, "noop"),
             (LfsActionKind::Upload, "upload"),
         ] {
-            let mut context = f.context(operation, f.user());
-            context.repo_name = "other";
+            let context = f.context(operation, f.user());
             session(context, |mut c| async move {
                 c.handshake().await;
                 let batch = c.send_with("batch", &[], &[object.as_bytes()]).await;

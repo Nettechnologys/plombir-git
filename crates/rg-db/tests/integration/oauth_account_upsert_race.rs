@@ -18,7 +18,7 @@
 //!   `anyhow` context `user_ops` attaches, which is the shape the SSO
 //!   first-login path actually sees.
 
-use rg_db::sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use rg_db::sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement};
 
 /// A throwaway SQLite database file, removed with its WAL siblings on drop.
 struct TempDb {
@@ -303,4 +303,69 @@ where
         out.push(handle.await.expect("task panicked"));
     }
     out
+}
+
+/// W23S-N4: the same for a link to an account that is there.
+#[tokio::test]
+async fn a_link_that_cannot_be_rolled_back_keeps_its_error() {
+    let (db, _temp) = setup("link_rollback").await;
+    let user =
+        rg_db::ops::user_ops::create_user(&db, "linked", "linked@example.invalid", "", "Linked")
+            .await
+            .expect("create an account");
+    db.execute_unprepared(
+        "CREATE TRIGGER refuse BEFORE INSERT ON oauth_accounts BEGIN \
+         SELECT RAISE(ROLLBACK, 'injected'); END",
+    )
+    .await
+    .expect("inject a failure");
+
+    let error = rg_db::ops::oauth_account_ops::link(
+        &db,
+        user.id,
+        "provider",
+        "42",
+        "linked",
+        "linked@example.invalid",
+    )
+    .await
+    .expect_err("the link is refused");
+    assert!(
+        matches!(error, DbErr::Exec(_) | DbErr::Query(_)) && error.to_string().contains("injected"),
+        "{error:?}"
+    );
+}
+
+/// card_1092e7cdd5a3: a lost connection fails the write and its rollback. Whoever
+/// calls tells by the first error whether to come back, so that one is passed on.
+#[tokio::test]
+async fn a_first_sign_in_that_cannot_be_rolled_back_keeps_its_error() {
+    let (db, _temp) = setup("rollback").await;
+    // Ends the transaction by itself, so that there is none to roll back after it.
+    db.execute_unprepared(
+        "CREATE TRIGGER refuse BEFORE INSERT ON oauth_accounts BEGIN \
+         SELECT RAISE(ROLLBACK, 'injected'); END",
+    )
+    .await
+    .expect("inject a failure");
+
+    let error = rg_db::ops::oauth_account_ops::link_with_new_user(
+        &db,
+        "first",
+        "first@example.invalid",
+        "First",
+        "provider",
+        "42",
+        "first",
+    )
+    .await
+    .expect_err("the link is refused");
+    assert!(
+        matches!(error, DbErr::Exec(_) | DbErr::Query(_)) && error.to_string().contains("injected"),
+        "{error:?}"
+    );
+    assert!(rg_db::ops::user_ops::find_by_username(&db, "first")
+        .await
+        .expect("look for the account")
+        .is_none());
 }

@@ -77,7 +77,7 @@ impl PushMirrorResponse {
             enabled: m.enabled,
             syncing: activity.syncing,
             queued: activity.queued,
-            next_sync_at: m.next_sync_at,
+            next_sync_at: m.next_sync_at.map(Into::into),
             pending_since: m.pending_since,
             last_sync_at: m.last_sync_at,
             last_success_at: m.last_success_at,
@@ -247,6 +247,7 @@ pub async fn create_push_mirror(
     };
     match rg_core::mirror::push::create_push_mirror(
         &state.db,
+        Some(actor_id),
         repo.id,
         rg_core::mirror::push::NewPushMirror {
             url: body.url,
@@ -311,6 +312,7 @@ pub async fn update_push_mirror(
     let credential = credential_change(body.password.as_ref());
     match rg_core::mirror::push::update_push_mirror(
         &state.db,
+        Some(actor_id),
         repo.id,
         id,
         rg_core::mirror::push::PushMirrorChanges {
@@ -373,7 +375,7 @@ pub async fn delete_push_mirror(
         Ok(None) => return AppError::not_found("push mirror not found").into_response(),
         Err(error) => return AppError::from(error).into_response(),
     };
-    match rg_core::mirror::push::delete_push_mirror(&state.db, repo.id, id).await {
+    match rg_core::mirror::push::delete_push_mirror(&state.db, Some(actor_id), repo.id, id).await {
         Ok(()) => {
             record_grant(
                 &state,

@@ -353,7 +353,8 @@ pub async fn maven_upload_metadata(
 pub async fn maven_upload(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
     params: axum::extract::RawPathParams,
     headers: axum::http::HeaderMap,
@@ -394,10 +395,22 @@ pub async fn maven_upload(
     if let Some((target, algorithm)) =
         rg_core::package_registry::MavenChecksum::split_sidecar(filename)
     {
+        // By its name now, and kept there while the file is read: it went along
+        // with a rename.
+        let place = match rg_core::repo::service::keep_storage_for_upload(
+            &state.db,
+            &state.repo_root,
+            repository.id,
+        )
+        .await
+        {
+            Ok(place) => place,
+            Err(error) => return AppError::from(error).into_response(),
+        };
         let expected = match hash_package_file(
             &state,
-            &request.owner,
-            &request.repo,
+            &place.owner,
+            &place.name,
             &pkg_name,
             version,
             target,
@@ -408,6 +421,7 @@ pub async fn maven_upload(
             Ok(digest) => digest,
             Err(response) => return response,
         };
+        drop(place);
         // A checksum sidecar is one hex digest and at most a filename after it.
         // Bounded rather than collected: the route's ceiling is the artifact
         // one, and nothing says a client cannot PUT half a gigabyte named
@@ -460,8 +474,7 @@ pub async fn maven_upload(
             state,
             user_id,
             &headers,
-            request.owner,
-            request.repo,
+            repository.id,
             "maven".to_string(),
             query,
             vec![(filename.clone(), body)],
@@ -475,8 +488,7 @@ pub async fn maven_upload(
         state,
         user_id,
         &headers,
-        request.owner,
-        request.repo,
+        repository.id,
         "maven".to_string(),
         query,
         filename.clone(),

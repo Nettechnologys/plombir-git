@@ -424,18 +424,32 @@ fn reject_url_credentials(url: &str) -> Result<()> {
 /// Register a webhook under the instance's explicit transport policy.
 pub async fn create_webhook(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     req: &CreateWebhookRequest,
     encryption_key: &str,
     transport_policy: crate::webhook::transport::WebhookTransportPolicy,
 ) -> Result<webhook::Model> {
-    create_scoped_webhook(db, "repo", repo_id, req, encryption_key, transport_policy).await
+    create_scoped_webhook(
+        db,
+        by,
+        "repo",
+        repo_id,
+        req,
+        encryption_key,
+        transport_policy,
+    )
+    .await
 }
 
 /// Register an organization or instance hook. The HTTP layer must have
 /// authorized the corresponding scope before passing its identifier here.
+///
+/// `by` is whoever sets the hook up. It is kept as theirs, and their right to the
+/// scope is asked for once more by the write; `None` is the server's own word.
 pub async fn create_scoped_webhook(
     db: &DatabaseConnection,
+    by: Option<i64>,
     scope_kind: &str,
     scope_id: i64,
     req: &CreateWebhookRequest,
@@ -465,7 +479,7 @@ pub async fn create_scoped_webhook(
         secret_encrypted: sea_orm::Set(seal_secret(req.secret.as_deref(), encryption_key)?),
         active: sea_orm::Set(req.active.unwrap_or(true)),
         events: sea_orm::Set(events_str),
-        created_by_id: sea_orm::Set(rg_db::notification::current_actor_id()),
+        created_by_id: sea_orm::Set(by),
         created_at: sea_orm::Set(now),
         updated_at: sea_orm::Set(now),
     };
@@ -490,27 +504,37 @@ pub async fn get_webhook(db: &DatabaseConnection, id: i64) -> Result<Option<webh
     webhook_ops::find_by_id(db, id).await
 }
 
-/// Update a webhook.
+/// Update a webhook for `by`, an administrator of what it belongs to.
 ///
 /// The secret follows the same write-only rule the API does: `None` keeps the
 /// stored ciphertext (the caller cannot read it back to resend it), a value
 /// replaces it, and an empty string clears it.
+///
+/// The right of `by` is asked for once more by the write; `None` is the server itself.
 pub async fn update_webhook(
     db: &DatabaseConnection,
+    by: Option<i64>,
     existing: &webhook::Model,
     req: &UpdateWebhookRequest,
     encryption_key: &str,
     transport_policy: crate::webhook::transport::WebhookTransportPolicy,
 ) -> Result<webhook::Model> {
-    update_webhook_after_read(db, existing, req, encryption_key, transport_policy, || {
-        std::future::ready(Ok(()))
-    })
+    update_webhook_after_read(
+        db,
+        by,
+        existing,
+        req,
+        encryption_key,
+        transport_policy,
+        || std::future::ready(Ok(())),
+    )
     .await
 }
 
 /// Testable boundary between the handler's scoped read and conditional write.
 async fn update_webhook_after_read<F, Fut>(
     db: &DatabaseConnection,
+    by: Option<i64>,
     existing: &webhook::Model,
     req: &UpdateWebhookRequest,
     encryption_key: &str,
@@ -542,6 +566,7 @@ where
     after_read().await?;
     webhook_ops::update_webhook(
         db,
+        by,
         existing.id,
         req.url.clone().unwrap_or_else(|| existing.url.clone()),
         content_type.to_string(),
@@ -555,9 +580,9 @@ where
 }
 
 /// Delete a webhook. `false` means the row was already gone — see
-/// [`webhook_ops::delete_webhook_by_id`].
-pub async fn delete_webhook(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    webhook_ops::delete_webhook_by_id(db, id).await
+/// [`webhook_ops::delete_webhook_by_id`]. `by` as in [`update_webhook`].
+pub async fn delete_webhook(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
+    webhook_ops::delete_webhook_by_id(db, by, id).await
 }
 
 // ── Event dispatch ────────────────────────────────────────────────────────
@@ -1108,6 +1133,29 @@ pub async fn trigger_pr_closed(
     trigger_event(db, repo_id, "pull_request.closed", sender_id, &payload).await
 }
 
+/// Trigger a pull_request.synchronize webhook event: `pr` is at `head_sha` now.
+pub(crate) async fn trigger_pr_synchronize(
+    db: &impl crate::db::DbPools,
+    pr: &rg_db::entities::pull_request::Model,
+    head_sha: &str,
+    sender_id: Option<i64>,
+) -> Result<()> {
+    let payload = serde_json::json!({
+        "event": "pull_request.synchronize",
+        "pull_request": { "id": pr.id, "number": pr.number },
+        "head_sha": head_sha,
+        "branch": pr.head_branch,
+    });
+    trigger_event(
+        db,
+        pr.repo_id,
+        "pull_request.synchronize",
+        sender_id,
+        &payload,
+    )
+    .await
+}
+
 /// Trigger a pull_request.merged webhook event.
 pub async fn trigger_pr_merged(
     db: &impl crate::db::DbPools,
@@ -1472,6 +1520,7 @@ mod tests {
 
         let error = update_webhook_after_read(
             &db,
+            None,
             &hook,
             &UpdateWebhookRequest {
                 url: Some("https://example.com/updated".to_string()),
@@ -1483,7 +1532,7 @@ mod tests {
             KEY,
             crate::webhook::transport::WebhookTransportPolicy::default(),
             || async {
-                assert!(webhook_ops::delete_webhook_by_id(&db, hook_id)
+                assert!(webhook_ops::delete_webhook_by_id(&db, None, hook_id)
                     .await
                     .expect("the competing webhook delete succeeds"));
                 Ok(())
@@ -1496,6 +1545,51 @@ mod tests {
             .downcast_ref::<crate::error::NotFound>()
             .expect("the lost race must stay classifiable as HTTP 404");
         assert_eq!(typed.resource, "webhook");
+    }
+
+    /// The right to a hook of the instance is that of whoever the caller names,
+    /// not of whoever the task happens to run for.
+    #[tokio::test]
+    async fn a_hook_of_the_instance_is_set_up_for_the_administrator_that_is_named() {
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1);
+        let db = Database::connect(options).await.expect("connect test db");
+        rg_db::run_migrations(&db).await.expect("migrate test db");
+        let account = |name: &'static str| {
+            let db = &db;
+            async move {
+                let email = format!("{name}@example.invalid");
+                let user = rg_db::ops::user_ops::create_user(db, name, &email, "", name);
+                user.await.expect("create an account").id
+            }
+        };
+        let administrator = account("runs-it").await;
+        let somebody = account("does-not").await;
+        let up =
+            rg_db::ops::user_ops::update_by_id(&db, administrator, None, None, Some(true), None);
+        up.await.expect("make an administrator");
+        let set_up = |by: i64| {
+            let request = CreateWebhookRequest {
+                url: "https://example.com/hook".to_string(),
+                content_type: None,
+                secret: None,
+                events: vec!["push".to_string()],
+                active: None,
+            };
+            let db = &db;
+            async move {
+                let policy = crate::webhook::transport::WebhookTransportPolicy::default();
+                create_scoped_webhook(db, Some(by), "system", 0, &request, KEY, policy).await
+            }
+        };
+
+        let refused = set_up(somebody).await.expect_err("no administrator");
+        assert_eq!(
+            refused.downcast_ref::<rg_db::ops::administration_ops::NotAdministrator>(),
+            Some(&rg_db::ops::administration_ops::NotAdministrator::Instance)
+        );
+        let hook = set_up(administrator).await.expect("an administrator");
+        assert_eq!(hook.created_by_id, Some(administrator));
     }
 
     /// The defect itself: what goes into the column must not be what the

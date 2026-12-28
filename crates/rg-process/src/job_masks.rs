@@ -200,6 +200,11 @@ impl JobMasks {
     pub(crate) fn uncut(&self) -> Uncut {
         self.uncut.clone()
     }
+
+    /// The log is going to be cut.
+    pub(crate) fn prepare_a_cut(&self) {
+        self.uncut.prepare();
+    }
 }
 
 /// The value that is `written` in a command.

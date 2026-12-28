@@ -1291,3 +1291,100 @@ async fn what_a_killed_git_left_goes_after_a_day() {
     f.git(&["cat-file", "-e", &unreachable]);
     assert!(is_free(&f.root, f.objects()).await);
 }
+
+/// Whoever stores an object works under the locks it had, and none of them is
+/// taken a second time. The git it starts has the files of all of them.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_upload_takes_no_lock_that_its_operation_has() {
+    use crate::repo::service::keep_objects_for_upload;
+
+    let f = fixture("stores-inside").await;
+    let id = f.repository.id;
+    let (repository, objects, merge) = (Subject::Repository(id), f.objects(), Subject::Merge(9));
+    for held in [
+        &[][..],
+        &[merge],
+        &[repository],
+        &[merge, objects],
+        &[repository, merge],
+        &[repository, merge, objects],
+    ] {
+        let mut outer: Option<OperationLock> = None;
+        for subject in held {
+            let take = operation_lock::share(&f.root, *subject);
+            outer = Some(match &outer {
+                Some(lock) => lock.scope(take).await.unwrap(),
+                None => take.await.unwrap(),
+            });
+        }
+        let store = async {
+            let place = keep_objects_for_upload(&f.db, &f.root, id).await.unwrap();
+            let list = async {
+                for subject in [repository, objects].iter().chain(held) {
+                    assert!(operation_lock::is_held(*subject), "{held:?}: {subject:?}");
+                    let times = operation_lock::times_shared(&f.root, *subject);
+                    assert_eq!(times, 1, "{held:?}: {subject:?}");
+                }
+                let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+                let list = ["-c", "alias.list=!ls -l /proc/self/fd", "list"];
+                let git = git.spawn_async(&list, Some(&f.root)).await.unwrap();
+                let output = git.wait_with_output().await.unwrap();
+                String::from_utf8_lossy(&output.stdout).into_owned()
+            };
+            place.lock.scope(list).await
+        };
+        let open = match &outer {
+            Some(lock) => lock.scope(store).await,
+            None => store.await,
+        };
+        for subject in [repository, objects].iter().chain(held) {
+            let file = subject.path(&f.root);
+            let name = file.file_name().unwrap().to_str().unwrap();
+            assert!(open.contains(name), "{held:?}: no {name} in {open}");
+        }
+        drop(outer);
+        for subject in [repository, objects, merge] {
+            assert_eq!(operation_lock::times_shared(&f.root, subject), 0);
+        }
+    }
+}
+
+/// Two merges that take over each other's LFS objects at the same time: each has
+/// the objects of its own repository and asks for those of the other.
+#[tokio::test]
+async fn two_repositories_take_over_each_other_s_objects() {
+    use crate::lfs::service::{adopt_objects, LfsRepository};
+
+    let f = fixture("crossing").await;
+    let other =
+        crate::repo::service::create_repo(&f.db, f.owner.id, "other", None, false, &f.root, None);
+    let other = other.await.unwrap();
+    let store = crate::blob_storage::LocalBlobStorage::new(&f.root);
+    let named =
+        |repository: &rg_db::entities::repository::Model| (repository.id, repository.name.clone());
+    let (one, other) = (named(&f.repository), named(&other));
+    let owner = f.owner.username.as_str();
+    let both_have_theirs = tokio::sync::Barrier::new(2);
+    let merge = async |base: &(i64, String), fork: &(i64, String)| {
+        let [source, destination] = [fork, base].map(|(id, name)| LfsRepository {
+            id: *id,
+            owner,
+            name,
+        });
+        while_kept(&f.root, base.0, async {
+            both_have_theirs.wait().await;
+            let oids = ["ab".repeat(32)];
+            let adopted = adopt_objects(&f.db, &store, &f.root, source, destination, &oids).await?;
+            assert_eq!(adopted.missing, oids);
+            Ok(())
+        })
+        .await
+    };
+    let both = async { tokio::join!(merge(&one, &other), merge(&other, &one)) };
+    let (a, b) = tokio::time::timeout(Duration::from_secs(20), both)
+        .await
+        .expect("they wait for each other");
+    a.unwrap();
+    b.unwrap();
+}

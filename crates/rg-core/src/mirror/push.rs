@@ -72,6 +72,7 @@ use sea_orm::DatabaseConnection;
 use std::future::Future;
 use std::path::Path;
 
+use super::pause::{OutOfTime, Shortfall};
 use super::transport::MirrorTransportPolicy;
 use super::MAX_SYNC_INTERVAL_SECONDS;
 
@@ -170,6 +171,7 @@ fn accept_remote(
 /// Add a push mirror to a repository.
 pub async fn create_push_mirror(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     new: NewPushMirror,
     transport_policy: MirrorTransportPolicy,
@@ -210,7 +212,7 @@ pub async fn create_push_mirror(
             timed_out_passes: Set(0),
             lease_token: Set(None),
             lease_acquired_at: Set(None),
-            created_by_id: Set(rg_db::notification::current_actor_id()),
+            created_by_id: Set(by),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()
@@ -228,9 +230,10 @@ fn not_found() -> anyhow::Error {
     crate::error::not_found("push mirror")
 }
 
-/// Change a push mirror's settings.
+/// Change a push mirror's settings for `by`, an administrator of the repository.
 pub async fn update_push_mirror(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     id: i64,
     changes: PushMirrorChanges,
@@ -294,7 +297,7 @@ pub async fn update_push_mirror(
         model.sync_interval_seconds = Set(seconds);
         let next = match current.pending_since {
             Some(_) => Some(rg_db::ops::push_mirror_ops::due_now()),
-            None => next_scheduled(seconds),
+            None => next_scheduled(seconds).map(Into::into),
         };
         // How often it is pushed says nothing of a remote that ran out of time:
         // it is left alone for as long as before.
@@ -323,7 +326,7 @@ pub async fn update_push_mirror(
         model.next_sync_at = Set(Some(rg_db::ops::push_mirror_ops::due_now()));
     }
     model.updated_at = Set(Utc::now());
-    let updated = rg_db::ops::push_mirror_ops::update(db, model).await?;
+    let updated = rg_db::ops::push_mirror_ops::update(db, by, model).await?;
     wake_scheduler();
     Ok(updated)
 }
@@ -362,8 +365,13 @@ pub async fn push_mirror_activity(
         .collect())
 }
 
-pub async fn delete_push_mirror(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<()> {
-    if rg_db::ops::push_mirror_ops::delete_for_repo(db, repo_id, id).await? {
+pub async fn delete_push_mirror(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
+    id: i64,
+) -> Result<()> {
+    if rg_db::ops::push_mirror_ops::delete_for_repo(db, by, repo_id, id).await? {
         Ok(())
     } else {
         Err(not_found())
@@ -724,27 +732,19 @@ async fn send_to_remote(
     };
 
     let uploaded = if pointers.is_empty() {
-        Ok(crate::lfs::upload::LfsUploadOutcome::default())
+        Ok(None)
     } else {
         upload_objects(&lfs, &remote, credentials.as_ref(), &pointers).await
     };
-    let lfs_shortfall = match uploaded {
-        Ok(outcome) if outcome.failed.is_empty() => {
-            if outcome.uploaded > 0 {
-                tracing::info!(
-                    repo_id = lfs.repository.id,
-                    uploaded = outcome.uploaded,
-                    "sent the LFS objects a push mirror pass brought pointers for"
-                );
-            }
-            None
-        }
-        Ok(outcome) => Some(super::lfs::describe_upload_shortfall(&outcome.failed)),
-        Err(error) => Some(format!(
-            "the LFS objects the pushed history points at could not be sent to the push \
-             mirror: {error:#}"
-        )),
-    };
+    let lfs_shortfall = uploaded.unwrap_or_else(|error| {
+        Some(Shortfall {
+            text: format!(
+                "the LFS objects the pushed history points at could not be sent to the push \
+                 mirror: {error:#}"
+            ),
+            out_of_time: None,
+        })
+    });
     // The next pass takes the refs the remote has for the objects behind them.
     if crate::blocking::is_stopping() {
         return (credentials, Err(crate::blocking::stopping()));
@@ -772,7 +772,11 @@ async fn send_to_remote(
     };
     let result = match (pushed, lfs_shortfall) {
         (Ok(()), None) => Ok(()),
-        (Ok(()), Some(shortfall)) => Err(anyhow::anyhow!("the refs were pushed, but {shortfall}")),
+        (Ok(()), Some(shortfall)) => Err(Shortfall {
+            text: format!("the refs were pushed, but {shortfall}"),
+            ..shortfall
+        }
+        .into()),
         (Err(error), None) => Err(error),
         (Err(error), Some(shortfall)) => Err(error.context(shortfall)),
     };
@@ -828,12 +832,14 @@ fn remote_tips(
         .collect())
 }
 
+/// Send the objects of `pointers`, and answer what did not go through.
 async fn upload_objects(
     lfs: &LfsSide<'_>,
     remote: &crate::net::GuardedGitRemote,
     credentials: Option<&GitCredentials>,
     pointers: &[crate::lfs::pointer::PointerInHistory],
-) -> Result<crate::lfs::upload::LfsUploadOutcome> {
+) -> Result<Option<Shortfall>> {
+    let limits = super::lfs::transfer_limits()?;
     let mut uploader = crate::lfs::upload::LfsUploader::new(
         lfs.storage,
         lfs.repo_root,
@@ -846,8 +852,36 @@ async fn upload_objects(
             )
         }),
         lfs.guard,
-    )?;
-    crate::blocking::unless_stopping(uploader.upload(pointers)).await
+    )?
+    .wait_at_most(limits.transfer_idle);
+    let began = std::time::Instant::now();
+    let limit = limits.transfer_total;
+    let outcome = super::lfs::within(limit, uploader.upload(pointers)).await?;
+    let sent = uploader.sent();
+    if sent > 0 {
+        tracing::info!(
+            repo_id = lfs.repository.id,
+            uploaded = sent,
+            "sent the LFS objects a push mirror pass brought pointers for"
+        );
+    }
+    let text = match &outcome {
+        None => format!(
+            "{} (`timeouts.remote_transfer_secs`): {sent} reached the push mirror, and the next \
+             pass sends the rest",
+            super::lfs::too_long(limit)
+        ),
+        Some(outcome) if outcome.failed.is_empty() => return Ok(None),
+        Some(outcome) => super::lfs::describe_upload_shortfall(&outcome.failed),
+    };
+    let ran_out = outcome.is_none() || uploader.ran_out_of_time();
+    Ok(Some(Shortfall {
+        text,
+        out_of_time: ran_out.then(|| OutOfTime {
+            lasted: began.elapsed(),
+            moved: sent > 0,
+        }),
+    }))
 }
 
 /// The refspecs a pass pushes: branches and tags only, never the server's own
@@ -1390,9 +1424,16 @@ mod tests {
         let mut new = new_mirror("https://github.example/org/repo.git");
         new.username = Some("mirror-bot".into());
         new.password = Some("s3cret".into());
-        let mirror = create_push_mirror(&db, repo_id, new, MirrorTransportPolicy::default(), KEY)
-            .await
-            .unwrap();
+        let mirror = create_push_mirror(
+            &db,
+            None,
+            repo_id,
+            new,
+            MirrorTransportPolicy::default(),
+            KEY,
+        )
+        .await
+        .unwrap();
         let change = |url: &str, password: Option<&str>| PushMirrorChanges {
             url: Some(url.to_string()),
             password: password.map(str::to_string),
@@ -1401,6 +1442,7 @@ mod tests {
 
         let error = update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             change("https://collector.example/org/repo.git", None),
@@ -1413,6 +1455,7 @@ mod tests {
 
         let moved = update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             change("https://github.example/org/renamed.git", None),
@@ -1425,6 +1468,7 @@ mod tests {
 
         let rehomed = update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             change("https://collector.example/org/repo.git", Some("")),
@@ -1489,6 +1533,7 @@ mod tests {
         let repo_id = seeded_repo(&db).await;
         let mirror = create_push_mirror(
             &db,
+            None,
             repo_id,
             new_mirror("https://mirror-bot:s3cret@example.com/org/repo.git"),
             MirrorTransportPolicy::default(),
@@ -1518,6 +1563,7 @@ mod tests {
         let repo_id = seeded_repo(&db).await;
         let mirror = create_push_mirror(
             &db,
+            None,
             repo_id,
             new_mirror("https://example.com/org/repo.git"),
             MirrorTransportPolicy::default(),
@@ -1590,6 +1636,7 @@ mod tests {
         // Switched off, a mirror is neither marked nor swept.
         update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             PushMirrorChanges {
@@ -1634,7 +1681,7 @@ mod tests {
                 sync_interval_seconds: Set(DEFAULT_SYNC_INTERVAL_SECONDS),
                 force: Set(false),
                 enabled: Set(true),
-                next_sync_at: Set(Some(now - chrono::Duration::hours(1))),
+                next_sync_at: Set(Some((now - chrono::Duration::hours(1)).into())),
                 pending_revision: Set(0),
                 created_at: Set(now),
                 updated_at: Set(now),
@@ -1690,7 +1737,7 @@ mod tests {
                 sync_interval_seconds: Set(DEFAULT_SYNC_INTERVAL_SECONDS),
                 force: Set(false),
                 enabled: Set(true),
-                next_sync_at: Set(Some(now)),
+                next_sync_at: Set(Some(now.into())),
                 pending_revision: Set(0),
                 created_at: Set(now),
                 updated_at: Set(now),
@@ -1795,7 +1842,7 @@ mod tests {
         };
         let waits = |row: &PushMirror| {
             // The two are written a moment apart.
-            let waits = row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
+            let waits = *row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
             (waits + chrono::Duration::seconds(30)).num_minutes()
         };
 
@@ -1817,7 +1864,7 @@ mod tests {
             sync_interval_seconds: Some(MIN_SYNC_INTERVAL_SECONDS),
             ..Default::default()
         };
-        let kept = update_push_mirror(&db, repo_id, mirror.id, more_often, policy, KEY)
+        let kept = update_push_mirror(&db, None, repo_id, mirror.id, more_often, policy, KEY)
             .await
             .unwrap();
         assert_eq!(kept.sync_interval_seconds, MIN_SYNC_INTERVAL_SECONDS);
@@ -1834,9 +1881,10 @@ mod tests {
             ..Default::default()
         };
         let policy = MirrorTransportPolicy::new(true);
-        let changed = update_push_mirror(&db, repo_id, mirror.id, new_credential, policy, KEY)
-            .await
-            .unwrap();
+        let changed =
+            update_push_mirror(&db, None, repo_id, mirror.id, new_credential, policy, KEY)
+                .await
+                .unwrap();
         assert_eq!(changed.timed_out_passes, 0);
         assert!(changed.next_sync_at.is_some_and(|due| due <= Utc::now()));
         the_remote("exit 1");
@@ -1883,7 +1931,7 @@ mod tests {
                 sync_interval_seconds: Set(DEFAULT_SYNC_INTERVAL_SECONDS),
                 force: Set(false),
                 enabled: Set(true),
-                next_sync_at: Set(Some(now)),
+                next_sync_at: Set(Some(now.into())),
                 pending_revision: Set(0),
                 created_at: Set(now),
                 updated_at: Set(now),
@@ -1893,6 +1941,44 @@ mod tests {
         .await
         .unwrap();
         (db, repo_root, target, mirror)
+    }
+
+    /// card_b9a2561073e5: an LFS server that says nothing takes a place of the
+    /// scheduler too. The refs go out all the same.
+    #[tokio::test]
+    async fn a_push_mirror_whose_lfs_server_is_silent_waits_longer_every_time() {
+        use rg_db::ops::push_mirror_ops;
+
+        crate::test_support::hurry_transfers();
+        let directory = tempfile::tempdir().unwrap();
+        let (db, repo_root, target, mirror) =
+            a_mirror_with_an_object_to_send(directory.path()).await;
+        for (timed_out, minutes) in [(1, 10), (2, 20)] {
+            request_push_mirror_sync(&db, mirror.repo_id, mirror.id)
+                .await
+                .unwrap();
+            let policy = MirrorTransportPolicy::new(true);
+            let ran = push_due_mirrors(&db, &repo_root, 10, policy, KEY)
+                .await
+                .unwrap();
+            assert_eq!(ran, 1);
+            let row = push_mirror_ops::find_for_repo(&db, mirror.repo_id, mirror.id)
+                .await
+                .unwrap()
+                .unwrap();
+            let error = row.last_sync_error.as_deref().unwrap_or_default();
+            assert!(
+                error.contains(
+                    "the refs were pushed, but the LFS objects took longer than the 4 seconds"
+                ),
+                "{error}"
+            );
+            // The two are written a moment apart.
+            let waits = *row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
+            let waits = (waits + chrono::Duration::seconds(30)).num_minutes();
+            assert_eq!((row.timed_out_passes, waits), (timed_out, minutes));
+        }
+        assert!(rev(&target, "refs/heads/main").is_some());
     }
 
     /// W14N-N7: the refs a remote has stand for the objects behind them, and the
@@ -2136,7 +2222,7 @@ mod tests {
                 sync_interval_seconds: Set(DEFAULT_SYNC_INTERVAL_SECONDS),
                 force: Set(false),
                 enabled: Set(true),
-                next_sync_at: Set(Some(now)),
+                next_sync_at: Set(Some(now.into())),
                 pending_since: Set(Some(now)),
                 pending_revision: Set(0),
                 last_sync_at: Set(None),

@@ -318,6 +318,22 @@ impl Fixture {
             .is_some()
     }
 
+    /// Wait for the server to have purged the repositories of a deleted account.
+    async fn purged_in_background(&self) {
+        let purged = async {
+            while !rg_db::ops::repository_purge_ops::pending(&self.state.db)
+                .await
+                .expect("list the repositories to purge")
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), purged)
+            .await
+            .expect("the repositories of a deleted account are still to be purged");
+    }
+
     async fn package_is_at(&self, owner: &str, name: &str) -> bool {
         self.state
             .blob_storage
@@ -490,6 +506,7 @@ impl Fixture {
                 state.oci_storage.as_ref(),
                 &repo,
                 &audit,
+                None,
             )
             .await
         }
@@ -1404,21 +1421,30 @@ impl Fixture {
             let what = if how.is_organization() { "org" } else { "user" };
             let audit = asked_for_by(&state, &login, how.audited_as(), what, id).await;
             if how.is_organization() {
+                let asks = rg_db::ops::user_ops::find_by_username(&state.db, &login);
+                let asks = asks.await?.expect("the account that asks").id;
+                let asks = match how {
+                    Retirement::OrganizationByAdmin => {
+                        rg_core::org::OrgDeleteActor::InstanceAdmin(asks)
+                    }
+                    _ => rg_core::org::OrgDeleteActor::Owner(asks),
+                };
                 rg_core::org::delete_org(
                     &state.db,
                     &state.repo_root,
                     state.blob_storage.as_ref(),
                     state.oci_storage.as_ref(),
                     id,
-                    rg_core::org::OrgDeleteActor::InstanceAdmin,
+                    asks,
                     &audit,
                 )
                 .await
             } else {
                 rg_core::user::service::delete_user(
                     &state.db,
+                    None,
                     &state.repo_root,
-                    state.blob_storage.as_ref(),
+                    &state.blob_storage,
                     state.oci_storage.as_ref(),
                     id,
                     &audit,
@@ -1471,6 +1497,13 @@ impl Fixture {
                 // The deleted repository of an organization keeps its row, which
                 // names whoever owned the organization, and what is in it.
                 let kept = u64::from(doomed.how.is_organization());
+                // It goes after the answer.
+                for _ in 0..3000 {
+                    if self.issues_in(doomed.repo_id).await == kept {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
                 assert_eq!(self.issues_in(doomed.repo_id).await, kept, "{at}");
                 self.take_name(doomed.how, &doomed.name).await;
                 true
@@ -1668,6 +1701,7 @@ async fn a_retirement_finished_by_the_next_start_is_in_the_audit_log() {
             RecoveryReport {
                 restored: 1,
                 finished_retirements: 1,
+                purged_repositories: usize::from(!how.is_organization()),
                 ..RecoveryReport::default()
             },
             "{name}"
@@ -1691,6 +1725,8 @@ async fn who_asked_for_a_deletion_is_kept_no_longer_than_it_takes() {
     let status = fixture.answer(fixture.retirement_request(&doomed)).await;
     assert_eq!(status, 200);
     assert_eq!(fixture.requests_kept(), Vec::<String>::new());
+    // Or the pass below finds it at work, and counts what it has not done yet.
+    fixture.purged_in_background().await;
 
     // The only administrator, whose account cannot be claimed.
     let administrator = Doomed {

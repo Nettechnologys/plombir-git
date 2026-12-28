@@ -138,7 +138,7 @@ pub enum Subject {
 }
 
 impl Subject {
-    fn path(self, repo_root: &Path) -> PathBuf {
+    pub(crate) fn path(self, repo_root: &Path) -> PathBuf {
         let name = match self {
             Self::Server(id) => format!("{SERVER_FILE}{id:016x}.lock"),
             Self::Repository(id) => format!("repository-{id}.lock"),
@@ -349,6 +349,14 @@ pub(crate) fn held_repository() -> Option<i64> {
         Subject::Repository(id) if lock.0.file.is_some() => Some(id),
         _ => None,
     })
+}
+
+/// How often this process holds the lock of `subject` beside others.
+#[cfg(test)]
+pub(crate) fn times_shared(repo_root: &Path, subject: Subject) -> usize {
+    let at_work = AT_WORK.lock().unwrap_or_else(PoisonError::into_inner);
+    let path = subject.path(repo_root);
+    at_work.get(&path).copied().unwrap_or_default()
 }
 
 /// Whether the running operation holds the lock of `subject`, so that other

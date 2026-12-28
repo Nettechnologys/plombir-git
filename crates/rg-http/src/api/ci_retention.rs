@@ -16,7 +16,7 @@ use rg_db::entities::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path as FsPath, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use utoipa::ToSchema;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -71,7 +71,7 @@ pub async fn get_policy(
 pub async fn update_policy(
     State(state): State<AppState>,
     Path((_, _)): Path<(String, String)>,
-    RepoAdmin { repo, .. }: RepoAdmin,
+    RepoAdmin { repo, actor_id }: RepoAdmin,
     Json(body): Json<RetentionPolicyRequest>,
 ) -> impl IntoResponse {
     if !(1..=3650).contains(&body.artifact_retention_days)
@@ -81,6 +81,7 @@ pub async fn update_policy(
     }
     match rg_db::ops::ci_retention_ops::upsert_policy(
         &state.db,
+        Some(actor_id),
         repo.id,
         body.artifact_retention_days,
         body.cache_retention_days,
@@ -212,27 +213,9 @@ pub async fn cleanup_expired_storage(
             tracing::error!(namespace = %oci_repo.namespace, "OCI GC skipped malformed namespace");
             continue;
         };
-        let key = format!("oci/metadata/{}", oci_repo.id);
-        let lease = match rg_core::package_registry::oci::acquire_publication_lease(&state.db, &key)
-            .await
-        {
-            Ok(lease) => lease,
-            Err(error) => {
-                summary.failures += 1;
-                tracing::error!(repo_id = oci_repo.repo_id, error = %format!("{error:#}"), "OCI GC could not acquire metadata lease");
-                continue;
-            }
-        };
-        let result = if lease.exclusive() {
-            let collection = cleanup_oci_repository(state, &lease, &oci_repo, owner, repo);
-            lock.scope(lease.scope(collection)).await
-        } else {
-            // The previous holder might still be writing after lease expiry.
-            Err(anyhow::anyhow!(
-                "OCI metadata lease was taken over; collection deferred"
-            ))
-        };
-        rg_core::package_registry::oci::release_publication_lease(&state.db, &lease).await;
+        let result = lock
+            .scope(cleanup_oci_repository(state, &oci_repo, owner, repo))
+            .await;
         match result {
             Ok((blobs, orphans)) => {
                 summary.oci_blobs_deleted += blobs;
@@ -447,10 +430,109 @@ async fn keep_registry_in_place(
     })
 }
 
+/// What the images of a registry use, as far as its manifests have been read.
+#[derive(Default)]
+struct ImagesInUse {
+    /// The last manifest read. Later ones have a higher id.
+    cursor: i64,
+    layers: HashSet<String>,
+    manifests: HashSet<String>,
+}
+
+impl ImagesInUse {
+    /// Read the manifests that have come since the last time. One that is gone
+    /// since keeps what it used until the next pass.
+    async fn read_on(
+        &mut self,
+        state: &AppState,
+        oci_repo_id: i64,
+        (owner, repo): (&str, &str),
+    ) -> anyhow::Result<()> {
+        use rg_core::package_registry::oci::ParsedManifest;
+        loop {
+            let page =
+                rg_db::ops::oci_ops::list_manifest_page(&state.db, oci_repo_id, self.cursor, 10)
+                    .await?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            for manifest in page {
+                let parsed = ParsedManifest::parse(manifest.manifest_json.as_bytes())?;
+                self.layers.extend(parsed.referenced_blobs());
+                self.manifests
+                    .insert(state.oci_storage.manifest_storage_key(
+                        owner,
+                        repo,
+                        &manifest.digest,
+                    )?);
+                self.cursor = manifest.id;
+            }
+        }
+    }
+}
+
+/// The turns a collection takes at the metadata of a registry. While it has one no
+/// manifest is published or retired, so what is in use is what `in_use` says.
+struct CollectionTurns<'a> {
+    state: &'a AppState,
+    oci_repo_id: i64,
+    address: (&'a str, &'a str),
+    in_use: ImagesInUse,
+    current: Option<(PublicationLease, Instant)>,
+}
+
+impl CollectionTurns<'_> {
+    /// How long one turn goes on, up to the end of the deletion it is at.
+    const LASTS: Duration = Duration::from_secs(1);
+    /// Between two turns: longer than whoever waits for the lease lets pass before
+    /// asking again, so that a push gets it whatever the size of the registry.
+    const APART: Duration = Duration::from_millis(600);
+
+    /// The lease to delete the next object under, and what is in use while it is
+    /// held.
+    async fn next(&mut self) -> anyhow::Result<(&PublicationLease, &ImagesInUse)> {
+        let over = |(_, since): &(PublicationLease, Instant)| since.elapsed() >= Self::LASTS;
+        if self.current.as_ref().is_some_and(over) {
+            self.end().await;
+            tokio::time::sleep(Self::APART).await;
+        }
+        if self.current.is_none() {
+            let db = &self.state.db;
+            let key = format!("oci/metadata/{}", self.oci_repo_id);
+            let lease = rg_core::package_registry::oci::acquire_publication_lease(db, &key).await?;
+            let exclusive = lease.exclusive();
+            self.current = Some((lease, Instant::now()));
+            // The previous holder might still be writing after lease expiry.
+            anyhow::ensure!(
+                exclusive,
+                "OCI metadata lease was taken over; collection deferred"
+            );
+            let (lease, _) = self.current.as_ref().expect("begun above");
+            let read = self
+                .in_use
+                .read_on(self.state, self.oci_repo_id, self.address);
+            lease.scope(read).await?;
+        }
+        let (lease, _) = self
+            .current
+            .as_ref()
+            .expect("begun above, if there was none");
+        Ok((lease, &self.in_use))
+    }
+
+    async fn end(&mut self) {
+        if let Some((lease, _)) = self.current.take() {
+            let db = &self.state.db;
+            rg_core::package_registry::oci::release_publication_lease(db, &lease).await;
+        }
+    }
+}
+
 /// Delete the layers no image of a registry uses, and the objects no row names.
 ///
-/// The caller holds `metadata`, the lease that keeps new manifests out. What is in
-/// use is read once, so it is asked for again before every deletion: nothing goes
+/// That can take long, so it is done in turns ([`CollectionTurns`]) with room for
+/// a push between them. At the beginning of each one what is in use is brought up
+/// to date, and the lease is asked for again before every deletion: nothing goes
 /// once somebody else could have pushed an image in between.
 ///
 /// Each deletion has the objects of the repository to itself
@@ -459,51 +541,58 @@ async fn keep_registry_in_place(
 /// meets a push is left for the next pass.
 async fn cleanup_oci_repository(
     state: &AppState,
-    metadata: &PublicationLease,
     oci_repo: &oci_repository::Model,
     owner: &str,
     repo: &str,
 ) -> anyhow::Result<(u64, u64)> {
+    let mut turns = CollectionTurns {
+        state,
+        oci_repo_id: oci_repo.id,
+        address: (owner, repo),
+        in_use: ImagesInUse::default(),
+        current: None,
+    };
+    // Not in a turn: there can be many, and pushes need not wait for them. The
+    // first turn reads what came meanwhile.
+    turns
+        .in_use
+        .read_on(state, oci_repo.id, (owner, repo))
+        .await?;
+    let collected = collect_in_turns(&mut turns, oci_repo).await;
+    turns.end().await;
+    collected
+}
+
+async fn collect_in_turns(
+    turns: &mut CollectionTurns<'_>,
+    oci_repo: &oci_repository::Model,
+) -> anyhow::Result<(u64, u64)> {
     use rg_core::package_registry::oci::{
         acquire_publication_lease, release_publication_lease, renew_publication_lease,
-        ParsedManifest,
     };
     /// Between two deletions. Whoever waits for the lock asks every 10 ms, and
     /// would lose to a collection that takes it again at once.
     const PAUSE: Duration = Duration::from_millis(20);
 
+    let state = turns.state;
+    let (owner, repo) = turns.address;
     let oci_repo_id = oci_repo.id;
     let alone =
         || operation_lock::take_if_free(&state.repo_root, Subject::Objects(oci_repo.repo_id));
-    let mut referenced = HashSet::new();
-    let mut live = HashSet::new();
-    let mut cursor = 0;
-    loop {
-        let page =
-            rg_db::ops::oci_ops::list_manifest_page(&state.db, oci_repo_id, cursor, 10).await?;
-        if page.is_empty() {
-            break;
-        }
-        for manifest in page {
-            cursor = manifest.id;
-            let parsed = ParsedManifest::parse(manifest.manifest_json.as_bytes())?;
-            referenced.extend(parsed.referenced_blobs());
-            live.insert(
-                state
-                    .oci_storage
-                    .manifest_storage_key(owner, repo, &manifest.digest)?,
-            );
-        }
-    }
     let before = chrono::Utc::now() - chrono::Duration::hours(24);
     let mut removed_blobs = 0;
     for candidate in rg_db::ops::oci_ops::list_mature_blobs(&state.db, oci_repo_id, before).await? {
-        if referenced.contains(&candidate.digest) {
+        if turns.in_use.layers.contains(&candidate.digest) {
+            continue;
+        }
+        let (metadata, in_use) = turns.next().await?;
+        // Asked again: the turn can have found a new image that uses it.
+        if in_use.layers.contains(&candidate.digest) {
             continue;
         }
         let lease = acquire_publication_lease(&state.db, &candidate.storage_path).await?;
-        let result = lease
-            .scope(async {
+        let result = metadata
+            .scope(lease.scope(async {
                 if !lease.exclusive() {
                     return Ok(false);
                 }
@@ -520,7 +609,8 @@ async fn cleanup_oci_repository(
                     return Ok(false);
                 }
                 renew_publication_lease(&state.db, metadata).await?;
-                if !rg_db::ops::oci_ops::delete_blob_by_id(&state.db, candidate.id).await? {
+                if !rg_db::ops::oci_ops::delete_mature_blob(&state.db, candidate.id, before).await?
+                {
                     return Ok(false);
                 }
                 let deletion = state
@@ -528,7 +618,7 @@ async fn cleanup_oci_repository(
                     .discard_published_object(&candidate.storage_path);
                 objects.scope(deletion).await?;
                 Ok::<_, anyhow::Error>(true)
-            })
+            }))
             .await;
         release_publication_lease(&state.db, &lease).await;
         if result? {
@@ -540,9 +630,11 @@ async fn cleanup_oci_repository(
     // A crash between metadata deletion and byte deletion can leave an object
     // with no row. Sweep only old objects and re-check under their key lease.
     // Every row counts, however new: another server's clock can be ahead.
-    for blob in rg_db::ops::oci_ops::list_blobs(&state.db, oci_repo_id).await? {
-        live.insert(blob.storage_path);
-    }
+    let recorded: HashSet<_> = rg_db::ops::oci_ops::list_blobs(&state.db, oci_repo_id)
+        .await?
+        .into_iter()
+        .map(|blob| blob.storage_path)
+        .collect();
     let mut removed_orphans = 0;
     for object in state
         .oci_storage
@@ -550,7 +642,8 @@ async fn cleanup_oci_repository(
         .await?
     {
         let key = object.key.as_str();
-        if live.contains(key)
+        if recorded.contains(key)
+            || turns.in_use.manifests.contains(key)
             || object.modified.is_none_or(|time| {
                 SystemTime::now().duration_since(time).unwrap_or_default()
                     < Duration::from_secs(24 * 60 * 60)
@@ -558,9 +651,13 @@ async fn cleanup_oci_repository(
         {
             continue;
         }
+        let (metadata, in_use) = turns.next().await?;
+        if in_use.manifests.contains(key) {
+            continue;
+        }
         let lease = acquire_publication_lease(&state.db, key).await?;
-        let result = lease
-            .scope(async {
+        let result = metadata
+            .scope(lease.scope(async {
                 if !lease.exclusive() {
                     return Ok(false);
                 }
@@ -579,7 +676,7 @@ async fn cleanup_oci_repository(
                     return Err(anyhow::anyhow!("could not remove orphan OCI object {key}"));
                 }
                 Ok::<_, anyhow::Error>(true)
-            })
+            }))
             .await;
         release_publication_lease(&state.db, &lease).await;
         if result? {

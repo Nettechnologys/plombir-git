@@ -76,6 +76,7 @@ export const EXCLUDED = new Map([
 //              looking identical.
 export const CARGO_JOBS = new Map([
   ['fmt', { verifier: 'cargo fmt' }],
+  // Its check of the runner for Windows is in CI alone: it needs the MinGW compiler.
   ['clippy', { verifier: 'cargo clippy' }],
   ['docs', { verifier: 'cargo doc' }],
   [
@@ -360,6 +361,8 @@ export function runObservability({ cwd = root } = {}) {
   }
 
   const gate = fromResult(sh(`
+    bash scripts/docker-pull.sh "\${IMAGE_PROMETHEUS}" "\${IMAGE_ALERTMANAGER}" "\${GRAFANA_IMAGE}"
+
     shopt -s nullglob
 
     configs=(deploy/prometheus/prometheus*.yml)

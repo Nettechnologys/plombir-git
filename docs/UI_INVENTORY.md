@@ -19,14 +19,14 @@
 
 | | |
 |---|---|
-| Router routes (with declared `Access`) | 492 |
-| Reachable from the browser | 338 (69%) |
+| Router routes (with declared `Access`) | 493 |
+| Reachable from the browser | 339 (69%) |
 | Layout modules | 3 |
 | Pages | 76 |
 | Interactive controls | 1166 |
 | Controls calling an API | 399 |
-| Controls from shared components | 489 |
-| Browser sweep: scenarios / inventory entries / routes | 55 / 206 / 196 |
+| Controls from shared components | 491 |
+| Browser sweep: scenarios / inventory entries / routes | 55 / 207 / 197 |
 | **UI routes without a web/smoke/browser test** | **9** |
 | UI routes without corpus or browser coverage | 0 |
 
@@ -48,8 +48,8 @@
 | `OrgRead` | 5 | 4 | 0 | 0 |
 | `Foreign:api/lfs_locks.rs` | 4 | 2 | 0 | 0 |
 | `PublicFiltered` | 3 | 3 | 0 | 0 |
+| `RepoOwner` | 3 | 3 | 0 | 0 |
 | `Foreign:api/lfs.rs` | 3 | 0 | 0 | 0 |
-| `RepoOwner` | 2 | 2 | 0 | 0 |
 | `Foreign:ws.rs` | 2 | 2 | 0 | 0 |
 | `Foreign:api/ci_oidc.rs` | 1 | 0 | 0 | 0 |
 
@@ -78,7 +78,7 @@
 | `/[owner]/[repo]/wiki` | 21 | 6 | 13 |
 | `/admin/settings` 🔒 | 21 | 10 | 3 |
 | `/[owner]/[repo]/releases/new` | 20 | 5 | 10 |
-| `/[owner]/[repo]/settings` | 20 | 5 | 4 |
+| `/[owner]/[repo]/settings` | 20 | 5 | 6 |
 | `/dashboard` | 20 | 4 | 2 |
 | `/[owner]/[repo]/network` | 18 | 6 | 10 |
 | `/imports` | 18 | 3 | 3 |
@@ -942,11 +942,13 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:settings.repository_info.description | :343 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web+browser |
-| i18n:settings.transfer.confirm | :515 | `POST /api/v1/repos/{owner}/{name}/transfer` | `RepoOwner` | rust+web+browser |
-| i18n:settings.delete.confirm_button | :529 | `DELETE /api/v1/repos/{owner}/{name}` | `RepoOwner` | rust+web |
-| i18n:common.saving | :547 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web |
-| i18n:settings.rename.renaming | :564 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web |
+| i18n:settings.repository_info.description | :358 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web+browser |
+| i18n:settings.transfer.confirming | :478 | `GET /api/v1/repos/{owner}/{name}/transfer/left-access` | `RepoOwner` | web+browser |
+| i18n:settings.transfer.confirming | :478 | `POST /api/v1/repos/{owner}/{name}/transfer` | `RepoOwner` | rust+web |
+| i18n:settings.transfer.confirming | :478 | `POST /api/v1/repos/{owner}/{name}/transfer` | `RepoOwner` | rust+web+browser |
+| i18n:settings.delete.confirm_button | :532 | `DELETE /api/v1/repos/{owner}/{name}` | `RepoOwner` | rust+web |
+| i18n:common.saving | :550 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web |
+| i18n:settings.rename.renaming | :567 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web |
 | _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
 | _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}/branches` | `RepoRead` | rust+web |
 
@@ -1212,11 +1214,11 @@ succeed and which must be denied.
 | selectedEvents = toggle(selectedEvents, event, input.current | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks` | `OrgAdmin` | rust+smoke |
 | selectedEvents = toggle(selectedEvents, event, input.current | `ScopedWebhooks` | `GET /api/v1/admin/hooks` | `InstanceAdmin` | rust+smoke+browser |
 | (input) => void update(hook, { active: i | `ScopedWebhooks` | `PATCH /api/v1/orgs/{name}/hooks/{id}` | `OrgAdmin` | **—** |
-| (input) => void update(hook, { active: i | `ScopedWebhooks` | `PATCH /api/v1/admin/hooks/{id}` | `InstanceAdmin` | browser |
+| (input) => void update(hook, { active: i | `ScopedWebhooks` | `PATCH /api/v1/admin/hooks/{id}` | `InstanceAdmin` | rust+browser |
 | (input) => void update(hook, { active: i | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks` | `OrgAdmin` | rust+smoke |
 | (input) => void update(hook, { active: i | `ScopedWebhooks` | `GET /api/v1/admin/hooks` | `InstanceAdmin` | rust+smoke |
 | i18n:settings.webhooks.save_events | `ScopedWebhooks` | `PATCH /api/v1/orgs/{name}/hooks/{id}` | `OrgAdmin` | **—** |
-| i18n:settings.webhooks.save_events | `ScopedWebhooks` | `PATCH /api/v1/admin/hooks/{id}` | `InstanceAdmin` | **—** |
+| i18n:settings.webhooks.save_events | `ScopedWebhooks` | `PATCH /api/v1/admin/hooks/{id}` | `InstanceAdmin` | rust |
 | i18n:settings.webhooks.save_events | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks` | `OrgAdmin` | rust+smoke |
 | i18n:settings.webhooks.save_events | `ScopedWebhooks` | `GET /api/v1/admin/hooks` | `InstanceAdmin` | rust+smoke |
 | i18n:settings.webhooks.view_deliveries | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks/{id}/deliveries` | `OrgAdmin` | **—** |
@@ -1226,7 +1228,7 @@ succeed and which must be denied.
 | i18n:settings.webhooks.redeliver | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks/{id}/deliveries` | `OrgAdmin` | **—** |
 | i18n:settings.webhooks.redeliver | `ScopedWebhooks` | `GET /api/v1/admin/hooks/{id}/deliveries` | `InstanceAdmin` | **—** |
 | i18n:common.delete | `ScopedWebhooks` | `DELETE /api/v1/orgs/{name}/hooks/{id}` | `OrgAdmin` | **—** |
-| i18n:common.delete | `ScopedWebhooks` | `DELETE /api/v1/admin/hooks/{id}` | `InstanceAdmin` | browser |
+| i18n:common.delete | `ScopedWebhooks` | `DELETE /api/v1/admin/hooks/{id}` | `InstanceAdmin` | rust+browser |
 | i18n:common.delete | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks` | `OrgAdmin` | rust+smoke |
 | i18n:common.delete | `ScopedWebhooks` | `GET /api/v1/admin/hooks` | `InstanceAdmin` | rust+smoke |
 
@@ -1279,7 +1281,7 @@ succeed and which must be denied.
 | i18n:admin.users.working | :381 | `POST /api/v1/admin/users/{id}/unlock` | `InstanceAdmin` | rust+web+smoke+browser |
 | i18n:admin.users.working | :381 | `GET /api/v1/admin/users` | `InstanceAdmin` | rust+web+browser |
 | i18n:admin.users.reset_password | :387 | `POST /api/v1/admin/users/{id}/password-reset` | `InstanceAdmin` | rust+web+smoke+browser |
-| i18n:admin.users.reset_mfa | :390 | `POST /api/v1/admin/users/{id}/mfa/reset` | `InstanceAdmin` | web+smoke+browser |
+| i18n:admin.users.reset_mfa | :390 | `POST /api/v1/admin/users/{id}/mfa/reset` | `InstanceAdmin` | rust+web+smoke+browser |
 | i18n:admin.users.reset_mfa | :390 | `GET /api/v1/admin/users` | `InstanceAdmin` | rust+web+browser |
 | i18n:common.prev_arrow | :405 | `GET /api/v1/admin/users` | `InstanceAdmin` | rust+web |
 | i18n:common.next_arrow | :407 | `GET /api/v1/admin/users` | `InstanceAdmin` | rust+web |
@@ -1395,11 +1397,11 @@ succeed and which must be denied.
 | selectedEvents = toggle(selectedEvents, event, input.current | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks` | `OrgAdmin` | rust+smoke+browser |
 | selectedEvents = toggle(selectedEvents, event, input.current | `ScopedWebhooks` | `GET /api/v1/admin/hooks` | `InstanceAdmin` | rust+smoke |
 | (input) => void update(hook, { active: i | `ScopedWebhooks` | `PATCH /api/v1/orgs/{name}/hooks/{id}` | `OrgAdmin` | browser |
-| (input) => void update(hook, { active: i | `ScopedWebhooks` | `PATCH /api/v1/admin/hooks/{id}` | `InstanceAdmin` | **—** |
+| (input) => void update(hook, { active: i | `ScopedWebhooks` | `PATCH /api/v1/admin/hooks/{id}` | `InstanceAdmin` | rust |
 | (input) => void update(hook, { active: i | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks` | `OrgAdmin` | rust+smoke |
 | (input) => void update(hook, { active: i | `ScopedWebhooks` | `GET /api/v1/admin/hooks` | `InstanceAdmin` | rust+smoke |
 | i18n:settings.webhooks.save_events | `ScopedWebhooks` | `PATCH /api/v1/orgs/{name}/hooks/{id}` | `OrgAdmin` | **—** |
-| i18n:settings.webhooks.save_events | `ScopedWebhooks` | `PATCH /api/v1/admin/hooks/{id}` | `InstanceAdmin` | **—** |
+| i18n:settings.webhooks.save_events | `ScopedWebhooks` | `PATCH /api/v1/admin/hooks/{id}` | `InstanceAdmin` | rust |
 | i18n:settings.webhooks.save_events | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks` | `OrgAdmin` | rust+smoke |
 | i18n:settings.webhooks.save_events | `ScopedWebhooks` | `GET /api/v1/admin/hooks` | `InstanceAdmin` | rust+smoke |
 | i18n:settings.webhooks.view_deliveries | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks/{id}/deliveries` | `OrgAdmin` | browser |
@@ -1409,7 +1411,7 @@ succeed and which must be denied.
 | i18n:settings.webhooks.redeliver | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks/{id}/deliveries` | `OrgAdmin` | **—** |
 | i18n:settings.webhooks.redeliver | `ScopedWebhooks` | `GET /api/v1/admin/hooks/{id}/deliveries` | `InstanceAdmin` | **—** |
 | i18n:common.delete | `ScopedWebhooks` | `DELETE /api/v1/orgs/{name}/hooks/{id}` | `OrgAdmin` | browser |
-| i18n:common.delete | `ScopedWebhooks` | `DELETE /api/v1/admin/hooks/{id}` | `InstanceAdmin` | **—** |
+| i18n:common.delete | `ScopedWebhooks` | `DELETE /api/v1/admin/hooks/{id}` | `InstanceAdmin` | rust |
 | i18n:common.delete | `ScopedWebhooks` | `GET /api/v1/orgs/{name}/hooks` | `OrgAdmin` | rust+smoke |
 | i18n:common.delete | `ScopedWebhooks` | `GET /api/v1/admin/hooks` | `InstanceAdmin` | rust+smoke |
 

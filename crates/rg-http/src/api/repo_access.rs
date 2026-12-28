@@ -1073,19 +1073,9 @@ where
         // After the body, so the refusal can record where the repository was
         // headed; before the namespace lookup, so it answers the same for a
         // namespace that exists and one that does not.
-        if let Some((grant, (method, path), headers)) = confined {
-            return Err(grant
-                .deny(
-                    &headers,
-                    "this token is confined to specific repositories and may not add a repository to a namespace",
-                    serde_json::json!({
-                        "reason": "repository_creation_not_allowed",
-                        "method": method,
-                        "path": path,
-                        "namespace": body.target_owner_or_self(),
-                    }),
-                )
-                .await);
+        if let Some((grant, refused, headers)) = confined {
+            let namespace = body.target_owner_or_self();
+            return Err(refuse_confined(&grant, &headers, refused, namespace).await);
         }
 
         // A body that leaves the name to a route without one is a fault of
@@ -1104,6 +1094,74 @@ where
             org_id,
             namespace_name,
             body,
+        })
+    }
+}
+
+/// The answer to a token confined to repositories that is about to add one, by its
+/// method and path, to `namespace`.
+async fn refuse_confined(
+    grant: &crate::agent_scope::TokenGrant,
+    headers: &HeaderMap,
+    (method, path): (String, String),
+    namespace: Option<&str>,
+) -> AppError {
+    grant
+        .deny(
+            headers,
+            "this token is confined to specific repositories and may not add a repository to a namespace",
+            serde_json::json!({
+                "reason": "repository_creation_not_allowed",
+                "method": method,
+                "path": path,
+                "namespace": namespace,
+            }),
+        )
+        .await
+}
+
+/// [`NamespaceCreate`] for somebody who asks what adding the route's repository to a
+/// namespace would do. The query names the namespace, and nothing is added.
+///
+/// The rule is the same one: the answer tells who has access to that namespace.
+pub struct NamespaceAsked<Q> {
+    pub actor_id: i64,
+    /// As in [`NamespaceCreate`].
+    pub org_id: Option<i64>,
+    pub query: Q,
+}
+
+impl<Q> FromRequestParts<AppState> for NamespaceAsked<Q>
+where
+    Q: TargetOwner + serde::de::DeserializeOwned + Send,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let actor_id = super::auth::extract_user_id(&parts.headers, &state.jwt_secret)
+            .ok_or_else(|| AppError::unauthorized("authentication required"))?;
+        let axum::extract::Query(query) =
+            axum::extract::Query::<Q>::from_request_parts(parts, state)
+                .await
+                .map_err(|rejection| AppError::bad_request(rejection.body_text()))?;
+        let namespace = query.target_owner();
+        let grant = parts.extensions.get::<crate::agent_scope::TokenGrant>();
+        if let Some(grant) = grant.filter(|grant| grant.is_repo_restricted()) {
+            let path = redact_path(parts.uri.path()).into_owned();
+            let refused = (parts.method.to_string(), path);
+            return Err(refuse_confined(grant, &parts.headers, refused, Some(namespace)).await);
+        }
+        let namespace = namespace.to_owned();
+        let (_, name) = route_repo(parts, state).await?;
+        let NamespaceCreateGrant { org_id, .. } =
+            require_namespace_create(state, actor_id, Some(&namespace), &name).await?;
+        Ok(Self {
+            actor_id,
+            org_id,
+            query,
         })
     }
 }

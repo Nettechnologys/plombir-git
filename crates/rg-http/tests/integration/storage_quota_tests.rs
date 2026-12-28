@@ -274,10 +274,18 @@ async fn ci_cache_entry_cap_refuses_a_new_key_but_still_updates_a_known_one() {
     .await;
     let (token, _) = register_full(&base, "cache-cap-owner", "cache-cap-owner@example.com").await;
     let repo_id = create_repo(&base, &token, "cache-cap").await;
-    let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "cap-runner", "", None, None, None)
-            .await
-            .unwrap();
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        None,
+        repo_id,
+        "cap-runner",
+        "",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let job_a = create_cached_job(&db, repo_id, runner.id, "a").await;
     let job_b = create_cached_job(&db, repo_id, runner.id, "b").await;
@@ -1105,10 +1113,18 @@ async fn ci_artifacts_are_checked_and_counted_against_the_budget() {
     .await;
     let (token, _) = register_full(&base, "artifact-quota", "artifact-quota@example.com").await;
     let repo_id = create_initialised_repo(&base, &token, "artifact-quota").await;
-    let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "quota-runner", "", None, None, None)
-            .await
-            .unwrap();
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        None,
+        repo_id,
+        "quota-runner",
+        "",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let job = create_cached_job(&db, repo_id, runner.id, "artifacts").await;
     let refused =
@@ -1351,10 +1367,18 @@ async fn a_cache_refresh_is_charged_only_the_difference() {
     .await;
     let (token, _) = register_full(&base, "cache-delta-owner", "cache-delta@example.com").await;
     let repo_id = create_repo(&base, &token, "cache-delta").await;
-    let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "delta-runner", "", None, None, None)
-            .await
-            .unwrap();
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        None,
+        repo_id,
+        "delta-runner",
+        "",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let job_a = create_cached_job(&db, repo_id, runner.id, "a").await;
     let job_b = create_cached_job(&db, repo_id, runner.id, "b").await;
 

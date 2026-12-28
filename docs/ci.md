@@ -202,6 +202,30 @@ Submodules and LFS objects are not laid out, so a submodule counts as one empty
 directory and an LFS file as its pointer. While `workspace_max_files` is on, the
 paths together may be 512 MiB at most.
 
+### How large what a job leaves may be
+
+One archive of a cache or of an artifact may be 1024 MiB. The operator changes
+that in `[ci]` of the server's configuration:
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `archive_max_mb` | `1024` | One archive, in MiB. `0` removes the limit. |
+
+As on GitHub, and on the server's own runner and an external one alike, an
+artifact past the limit fails the job, and a cache past it is only not saved and
+is a line in the log. The writing stops at the limit. An archive also has to fit
+the repository's quota, if there is one, and what a proxy in front of the server
+lets through. An artifact that is answered with `413` for either fails the job too,
+and the log has the answer.
+
+Artifacts are packed after the last step, so a step of the same job with
+`if: failure()` does not run then; a job that `needs` this one and has
+`if: failure()` does.
+
+An external runner of an older release does not know the limit: it sends up to
+1024 MiB, and when the server refuses the archive, its job stays successful and
+the log names the refusal.
+
 ### `image`
 
 The image the job runs in. Two instance-level settings decide whether a job is
@@ -741,7 +765,9 @@ build:
   published and the reason is appended to the job log. An empty archive is not
   published: it would show an artifact on the pipeline whose emptiness is only
   discovered by whoever unpacks it.
-- A failed publication does **not** fail the job — the script has already run
+- An archive past the limit on [what a job leaves](#how-large-what-a-job-leaves-may-be)
+  fails the job, and neither it nor the job's cache is kept.
+- Any other failed publication does **not** fail the job — the script has already run
   and its exit code is the answer — but, unlike a cache failure, the reason
   always reaches the job log, because a missing artifact is usually the point of
   the job.

@@ -97,6 +97,7 @@ async fn a_runner_publishes_the_artifact_its_job_declared() {
     let repo_id = create_private_repo(&base, &owner_token, "artifact-flow").await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "publishing-runner",
         "[]",
@@ -217,11 +218,11 @@ async fn staging_is_refused_for_a_job_this_runner_was_not_assigned() {
         register_full(&base, "artifact_gate", "artifact_gate@example.com").await;
     let repo_id = create_private_repo(&base, &owner_token, "artifact-gate").await;
     let (mine, my_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "mine", "", None, None, None)
+        rg_db::ops::runner_ops::register_runner(&db, None, repo_id, "mine", "", None, None, None)
             .await
             .unwrap();
     let (theirs, _their_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "theirs", "", None, None, None)
+        rg_db::ops::runner_ops::register_runner(&db, None, repo_id, "theirs", "", None, None, None)
             .await
             .unwrap();
     let (_pipeline_id, job_id) = create_declaring_job(&db, repo_id).await;
@@ -257,6 +258,7 @@ async fn a_settled_job_leaves_no_staged_archive_behind() {
     let repo_id = create_private_repo(&base, &owner_token, "artifact-stage").await;
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_id,
         "abandoning-runner",
         "[]",

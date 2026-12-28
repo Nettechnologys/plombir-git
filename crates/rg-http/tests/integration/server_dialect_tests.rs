@@ -2100,7 +2100,7 @@ async fn a_row_held_for_too_long_is_a_503_on_a_server_database() {
     .await;
     assert_eq!(status, 201, "{milestone}");
     let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, &owner, "", None, None, None)
+        rg_db::ops::runner_ops::register_runner(&db, None, repo_id, &owner, "", None, None, None)
             .await
             .expect("register a runner");
 

@@ -195,7 +195,7 @@ async fn a_sign_in_begun_before_the_password_was_replaced_is_not_finished() {
     let hash = rg_core::auth::password::hash_password("Tm5&vKcd")
         .await
         .expect("hash");
-    rg_db::ops::user_ops::set_password_by_administrator(&db, user_id, &hash)
+    rg_db::ops::user_ops::set_password_by_administrator(&db, None, user_id, &hash)
         .await
         .expect("the administrator's reset")
         .expect("the account");

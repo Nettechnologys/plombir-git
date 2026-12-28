@@ -34,6 +34,7 @@ async fn protect_main(fixture: &Fixture) {
     let now = chrono::Utc::now();
     rg_db::ops::protected_branch_ops::create_with_push_grants(
         &fixture.db,
+        None,
         rg_db::entities::protected_branch::ActiveModel {
             id: NotSet,
             repo_id: Set(repository(fixture).await.id),

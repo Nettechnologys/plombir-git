@@ -304,6 +304,7 @@ async fn approving_a_job_whose_environment_vanished_answers_conflict() {
     // job parked on it.
     let environment = rg_db::ops::ci_environment_ops::create_with_approvers(
         &db,
+        None,
         rg_db::entities::ci_environment::ActiveModel {
             repo_id: sea_orm::ActiveValue::Set(
                 rg_db::ops::pipeline_ops::get_pipeline(&db, fixture.pipeline_id)
@@ -327,7 +328,7 @@ async fn approving_a_job_whose_environment_vanished_answers_conflict() {
 
     park_on_approval(&db, &fixture, Some(environment.id)).await;
     assert!(
-        rg_db::ops::ci_environment_ops::delete(&db, environment.id)
+        rg_db::ops::ci_environment_ops::delete(&db, None, environment.id)
             .await
             .expect("delete environment"),
         "the environment must actually be gone for this test to mean anything"

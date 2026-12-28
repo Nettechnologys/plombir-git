@@ -46,6 +46,7 @@
 //! against.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -78,7 +79,7 @@ pub(crate) const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 /// source that has stopped sending.
 pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// How long a download may go without receiving a byte.
+/// How long a transfer may go without a byte of it moving.
 pub(crate) const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Tries per request before a transient refusal — a connection that failed,
@@ -152,6 +153,8 @@ pub struct LfsFetcher<'a> {
     /// What waits for a source that refuses requests for a while. Without it
     /// such a refusal is the reason an object did not arrive.
     patience: Option<&'a Patience>,
+    /// How many objects it has downloaded and published.
+    stored: usize,
 }
 
 /// The batch endpoint the git-lfs client derives from `remote_url`.
@@ -211,7 +214,26 @@ impl<'a> LfsFetcher<'a> {
             limits,
             pass_allowance: crate::clone_budget::PassAllowance::unlimited(),
             patience: None,
+            stored: 0,
         })
+    }
+
+    /// Wait no longer than `idle` for a source that has stopped sending, if that
+    /// is less than usual.
+    pub(crate) fn wait_at_most(mut self, idle: Duration) -> Self {
+        self.batch.wait_at_most(idle);
+        self
+    }
+
+    /// Whether the source ran into a time limit with anything asked of it.
+    pub(crate) fn ran_out_of_time(&self) -> bool {
+        self.batch.ran_out_of_time()
+    }
+
+    /// How many objects it has downloaded and published, also in a
+    /// [`Self::fetch`] that was dropped.
+    pub(crate) fn stored(&self) -> usize {
+        self.stored
     }
 
     /// Wait for a source that refuses requests for a while, as `patience` has it
@@ -376,6 +398,7 @@ impl<'a> LfsFetcher<'a> {
         let response = match sent.await {
             Ok(response) => response,
             Err(error) => {
+                self.batch.note(&error);
                 tracing::warn!(
                     oid = %entry.pointer.oid,
                     error = %format!("{error:#}"),
@@ -408,10 +431,11 @@ impl<'a> LfsFetcher<'a> {
         }
 
         let spool = self.spool_path(&entry.pointer.oid);
-        let staged = match stream_to_spool(response, &spool, entry.pointer.size).await? {
-            Ok(staged) => staged,
-            Err(reason) => return Ok(Err(reason)),
-        };
+        let staged =
+            match stream_to_spool(response, &spool, entry.pointer.size, &self.batch).await? {
+                Ok(staged) => staged,
+                Err(reason) => return Ok(Err(reason)),
+            };
         if staged.sha256 != entry.pointer.oid {
             return Ok(Err(
                 "the content the source sent does not match the object's oid".to_string(),
@@ -438,19 +462,17 @@ impl<'a> LfsFetcher<'a> {
             )
         })?;
         self.pass_allowance.charge(entry.pointer.size);
+        self.stored += 1;
         Ok(Ok(Fetched::Stored))
     }
 
     fn spool_path(&self, oid: &str) -> std::path::PathBuf {
-        crate::lfs::service::lfs_root(
-            self.repo_root,
-            self.destination.owner,
-            self.destination.name,
-        )
-        .join(crate::staging::lfs_object_fetch_spool_name(
-            oid,
-            uuid::Uuid::new_v4(),
-        ))
+        crate::staging::StagingArea::LfsObjects
+            .path_in(self.repo_root)
+            .join(crate::staging::lfs_object_fetch_spool_name(
+                oid,
+                uuid::Uuid::new_v4(),
+            ))
     }
 }
 
@@ -474,9 +496,24 @@ pub(crate) struct LfsBatchClient<'a> {
     endpoint: reqwest::Url,
     endpoint_origin: HttpOrigin,
     batch_client: reqwest::Client,
-    /// One client per action origin, each built through the guard for that
-    /// origin. A remote typically serves every object from one or two hosts.
-    action_clients: HashMap<HttpOrigin, reqwest::Client>,
+    /// One client per action origin and direction, each built through the guard
+    /// for that origin. A remote typically serves every object from one or two
+    /// hosts.
+    action_clients: HashMap<(HttpOrigin, Direction), reqwest::Client>,
+    /// How long a transfer may go without a byte of it moving.
+    idle: Duration,
+    /// Whether the remote ran into a time limit with anything asked of it.
+    out_of_time: AtomicBool,
+}
+
+/// Which way the bytes of an action go.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Direction {
+    /// To the remote. The client's own limit on silence counts from the request
+    /// to the answer, however much of the body is moving meanwhile, so whoever
+    /// sends the body has to watch it.
+    Out,
+    In,
 }
 
 impl<'a> LfsBatchClient<'a> {
@@ -507,7 +544,36 @@ impl<'a> LfsBatchClient<'a> {
             endpoint_origin,
             batch_client,
             action_clients: HashMap::new(),
+            idle: DOWNLOAD_IDLE_TIMEOUT,
+            out_of_time: AtomicBool::new(false),
         })
+    }
+
+    /// Wait no longer than `idle` for a transfer that has stopped moving, if that
+    /// is less than usual.
+    pub(crate) fn wait_at_most(&mut self, idle: Duration) {
+        self.idle = self.idle.min(idle);
+    }
+
+    pub(crate) fn idle(&self) -> Duration {
+        self.idle
+    }
+
+    /// Whether the remote ran into a time limit with anything asked of it.
+    pub(crate) fn ran_out_of_time(&self) -> bool {
+        self.out_of_time.load(Ordering::Relaxed)
+    }
+
+    /// The remote did not get done in time.
+    pub(crate) fn note_out_of_time(&self) {
+        self.out_of_time.store(true, Ordering::Relaxed);
+    }
+
+    /// Remember it if `error` says that the remote did not get done in time.
+    pub(crate) fn note(&self, error: &reqwest::Error) {
+        if error.is_timeout() {
+            self.note_out_of_time();
+        }
     }
 
     /// The remote's credential — for the batch endpoint, and for an action
@@ -589,6 +655,7 @@ impl<'a> LfsBatchClient<'a> {
         })
         .await
         .map_err(|error| {
+            self.note(&error);
             tracing::warn!(
                 endpoint = %self.endpoint_origin_label(),
                 error = %format!("{error:#}"),
@@ -624,6 +691,9 @@ impl<'a> LfsBatchClient<'a> {
         let bytes = read_bounded(response, BATCH_RESPONSE_MAX_BYTES)
             .await
             .map_err(|error| {
+                if let Some(error) = error.downcast_ref() {
+                    self.note(error);
+                }
                 tracing::warn!(
                     error = %format!("{error:#}"),
                     "{party}'s LFS batch answer could not be read"
@@ -666,17 +736,25 @@ impl<'a> LfsBatchClient<'a> {
             ));
         }
 
-        let client = match self.action_clients.get(&origin) {
+        let direction = match what {
+            "upload" => Direction::Out,
+            _ => Direction::In,
+        };
+        let served_by = (origin, direction);
+        let client = match self.action_clients.get(&served_by) {
             Some(client) => client.clone(),
             None => {
                 let client = self
                     .guard
                     .client_for(href.as_str())
                     .and_then(|builder| {
+                        let builder = match direction {
+                            Direction::Out => builder,
+                            Direction::In => builder.read_timeout(self.idle),
+                        };
                         builder
                             .redirect(crate::net::same_origin_redirect_policy())
                             .timeout(DOWNLOAD_TIMEOUT)
-                            .read_timeout(DOWNLOAD_IDLE_TIMEOUT)
                             .user_agent("PlombirGit/0.1")
                             .build()
                             .context("failed to build the LFS transfer client")
@@ -689,7 +767,7 @@ impl<'a> LfsBatchClient<'a> {
                         );
                         format!("{party}'s {what} address points where this server may not connect")
                     })?;
-                self.action_clients.insert(origin, client.clone());
+                self.action_clients.insert(served_by, client.clone());
                 client
             }
         };
@@ -854,6 +932,7 @@ async fn stream_to_spool(
     mut response: reqwest::Response,
     path: &std::path::Path,
     expected: u64,
+    source: &LfsBatchClient<'_>,
 ) -> Result<std::result::Result<StagedDownload, String>> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|error| {
@@ -893,6 +972,7 @@ async fn stream_to_spool(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(error) => {
+                source.note(&error);
                 tracing::warn!(
                     error = %format!("{error:#}"),
                     "an LFS download from the source broke off"
@@ -1176,17 +1256,15 @@ mod tests {
         }
     }
 
-    /// Spools are named `.fetch_<oid>.<id>` beside the objects; a fetch that
-    /// finished, however it finished, leaves none of them.
+    /// A fetch that finished, however it finished, leaves none of its spools.
     fn leftover_spools(repo_root: &std::path::Path) -> Vec<String> {
-        let root = crate::lfs::service::lfs_root(repo_root, OWNER, REPO);
+        let root = crate::staging::StagingArea::LfsObjects.path_in(repo_root);
         let Ok(entries) = std::fs::read_dir(&root) else {
             return Vec::new();
         };
         entries
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".fetch_"))
             .collect()
     }
 
@@ -1236,6 +1314,91 @@ mod tests {
             .fetch(pointers)
             .await
             .expect("a source's refusals are not this server's error")
+    }
+
+    /// card_b9a2561073e5: whoever asked learns that it was time that ran out, and
+    /// what arrived before that. A refusal is not one of time.
+    #[tokio::test]
+    async fn a_source_that_falls_silent_has_run_out_of_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = setup_db().await;
+        let payloads = [&b"an object that arrives"[..], b"one that never does"];
+        let oids = payloads.map(oid_of);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind source");
+        let source = listener.local_addr().expect("source address");
+        tokio::spawn({
+            let oids = oids.clone();
+            async move {
+                let mut silent = Vec::new();
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let request = read_request(&mut stream).await;
+                    if request.path().ends_with("/batch") {
+                        let objects: Vec<_> = (0..2)
+                            .map(|index| {
+                                let href = format!("http://{source}/media/{index}");
+                                serde_json::json!({
+                                    "oid": oids[index],
+                                    "size": payloads[index].len(),
+                                    "actions": {"download": {"href": href}},
+                                })
+                            })
+                            .collect();
+                        let answer = serde_json::json!({ "objects": objects }).to_string();
+                        let answer = respond("200 OK", LFS_MEDIA_TYPE, answer.as_bytes());
+                        stream.write_all(&answer).await.expect("answer the batch");
+                        continue;
+                    }
+                    let first = request.path() == "/media/0";
+                    let payload = payloads[usize::from(!first)];
+                    let answer = respond("200 OK", "application/octet-stream", payload);
+                    let sent = answer.len() - if first { 0 } else { payload.len() / 2 };
+                    stream.write_all(&answer[..sent]).await.expect("answer");
+                    if !first {
+                        // Half of it, on a connection that stays open.
+                        silent.push(stream);
+                    }
+                }
+            }
+        });
+
+        // The port of the other one is taken, by a socket that does not listen: it
+        // refuses at once.
+        let taken = tokio::net::TcpSocket::new_v4().expect("a socket");
+        taken
+            .bind("127.0.0.1:0".parse().unwrap())
+            .expect("take a port");
+        let gone = taken.local_addr().expect("the port");
+        let trusted = [source, gone].map(trusting);
+        let storage = crate::blob_storage::instance_blob_storage(dir.path());
+        let mut fetchers = [(source, &trusted[0]), (gone, &trusted[1])].map(|(at, trusted)| {
+            LfsFetcher::new(
+                &db,
+                &storage,
+                dir.path(),
+                LfsRepository {
+                    id: 1,
+                    owner: OWNER,
+                    name: REPO,
+                },
+                &format!("http://{at}/team/assets.git"),
+                None,
+                trusted,
+                crate::storage_quota::StorageLimits::default(),
+            )
+            .expect("build fetcher")
+            .wait_at_most(Duration::from_millis(300))
+        });
+        let pointers = [0, 1].map(|index| pointer(&oids[index], payloads[index].len(), "a.bin"));
+        let [silent, refusing] = &mut fetchers;
+        let outcome = silent.fetch(&pointers).await.expect("fetch");
+        assert_eq!((outcome.fetched, outcome.failed.len()), (1, 1));
+        assert_eq!(outcome.failed[0].oid, oids[1]);
+        assert_eq!((silent.stored(), silent.ran_out_of_time()), (1, true));
+        assert!(leftover_spools(dir.path()).is_empty());
+
+        let outcome = refusing.fetch(&pointers).await.expect("fetch");
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!((refusing.stored(), refusing.ran_out_of_time()), (0, false));
     }
 
     /// A mirror or an import writes to the repository the way an upload does,
@@ -1378,6 +1541,10 @@ mod tests {
                 .unwrap(),
             "the object is listed, and its bytes are under a name the repository no longer has"
         );
+        // card_cd66e248dc01: nor was it received there. The next repository can
+        // have that directory.
+        let old_place = crate::lfs::service::lfs_root(dir.path(), OWNER, REPO);
+        assert!(!old_place.exists(), "a directory under the name it had");
     }
 
     #[test]

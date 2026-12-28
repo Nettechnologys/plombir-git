@@ -221,8 +221,8 @@ async fn insert_relational(
     Ok(())
 }
 
-/// Lock the accounts an allow-list is about to name, as the first thing
-/// `transaction` does.
+/// Lock the accounts an allow-list is about to name, before `transaction` locks
+/// anything but organizations.
 ///
 /// Accounts come before the repository ([`crate::namespace_locks`]), and the
 /// rule or environment that carries the list hangs on the repository: writing

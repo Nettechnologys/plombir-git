@@ -185,6 +185,7 @@ async fn sso_logins_without_a_usable_email_are_refused_instead_of_merged() {
     std::fs::create_dir_all(&repo_root).unwrap();
     rg_db::ops::sso_provider_ops::create(
         &db,
+        None,
         rg_db::ops::sso_provider_ops::SsoProviderInput {
             name: "Mock OIDC",
             slug: "oidc-nomail",
@@ -313,6 +314,7 @@ async fn oidc_callback_uses_discovery_and_pkce_and_rejects_missing_verifier() {
     std::fs::create_dir_all(&repo_root).unwrap();
     rg_db::ops::sso_provider_ops::create(
         &db,
+        None,
         rg_db::ops::sso_provider_ops::SsoProviderInput {
             name: "Mock OIDC",
             slug: "oidc-test",
@@ -568,6 +570,7 @@ async fn linking_and_unlinking_an_external_identity_are_journalled_without_its_t
     std::fs::create_dir_all(&repo_root).unwrap();
     rg_db::ops::sso_provider_ops::create(
         &db,
+        None,
         rg_db::ops::sso_provider_ops::SsoProviderInput {
             name: "Mock OIDC",
             slug: "oidc-journal",
@@ -924,6 +927,7 @@ async fn an_sso_account_steps_up_by_signing_in_again_through_its_provider() {
     std::fs::create_dir_all(&repo_root).unwrap();
     rg_db::ops::sso_provider_ops::create(
         &db,
+        None,
         rg_db::ops::sso_provider_ops::SsoProviderInput {
             name: "Mock OIDC",
             slug: "oidc-sudo",

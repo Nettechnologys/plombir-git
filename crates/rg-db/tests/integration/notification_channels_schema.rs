@@ -54,7 +54,7 @@ async fn notification_schema_roundtrips_generations_snapshots_leases_and_cleanup
         user_id: Set(user.id),
         witness_hash: Set(rg_db::token_digest("fixture witness")),
         created_at: Set(now),
-        expires_at: Set(now + chrono::Duration::days(180)),
+        expires_at: Set((now + chrono::Duration::days(180)).into()),
     })
     .exec(&tx)
     .await

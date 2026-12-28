@@ -151,6 +151,7 @@ fn effective_sync_interval(mirror: &Mirror) -> i64 {
 #[allow(clippy::too_many_arguments)]
 pub async fn create_mirror(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     url: String,
     username: Option<String>,
@@ -206,12 +207,12 @@ pub async fn create_mirror(
         username: Set(username),
         password_encrypted: Set(encrypt_password(password.as_deref(), encryption_key)?),
         sync_interval_seconds: Set(sync_interval_seconds),
-        next_sync_at: Set(Some(next_sync)),
+        next_sync_at: Set(Some(next_sync.into())),
         last_sync_at: Set(None),
         last_sync_error: Set(None),
         timed_out_passes: Set(0),
         status: Set(STATUS_ACTIVE.to_string()),
-        created_by_id: Set(rg_db::notification::current_actor_id()),
+        created_by_id: Set(by),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
@@ -265,6 +266,7 @@ pub async fn is_syncing(db: &DatabaseConnection, repo_id: i64) -> Result<bool> {
 #[allow(clippy::too_many_arguments)]
 pub async fn update_mirror(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     url: Option<String>,
     username: Option<String>,
@@ -276,6 +278,7 @@ pub async fn update_mirror(
 ) -> Result<Mirror> {
     update_mirror_after_read(
         db,
+        by,
         repo_id,
         url,
         username,
@@ -293,6 +296,7 @@ pub async fn update_mirror(
 #[allow(clippy::too_many_arguments)]
 async fn update_mirror_after_read<F, Fut>(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     url: Option<String>,
     username: Option<String>,
@@ -395,6 +399,7 @@ where
     after_read().await?;
     rg_db::ops::mirror_ops::update_settings(
         db,
+        by,
         existing.id,
         updated_url,
         updated_username,
@@ -444,7 +449,12 @@ where
 ///
 /// The lease says nothing of a git whose server was killed: the next server gives
 /// it away. So the clone is taken as well ([`take_clone`]), until it is gone.
-pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Path) -> Result<()> {
+pub async fn delete_mirror(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
+    repo_root: &Path,
+) -> Result<()> {
     use rg_db::ops::mirror_ops::{MirrorRetirement, SYNC_LEASE_STALE_AFTER};
 
     let mirror = rg_db::ops::mirror_ops::find_by_repo_id(db, repo_id)
@@ -503,6 +513,7 @@ pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Pa
 
         let retirement = rg_db::ops::mirror_ops::delete_by_id_unless_syncing(
             db,
+            by,
             mirror.id,
             repo_id,
             Utc::now() - SYNC_LEASE_STALE_AFTER,
@@ -965,7 +976,7 @@ async fn finish_pass(
     if result.is_ok() && owner_is_disabled(db, mirror).await? {
         return Ok(SyncOutcome::OwnerDisabled);
     }
-    let pause = result
+    let mut pause = result
         .as_ref()
         .err()
         .and_then(|error| super::pause::after(error, mirror.timed_out_passes));
@@ -1001,18 +1012,25 @@ async fn finish_pass(
             )
             .await
             {
-                Ok(pass) if pass.failed.is_empty() => {
-                    if pass.fetched > 0 {
-                        tracing::info!(
-                            repo_id = mirror.repo_id,
-                            fetched = pass.fetched,
-                            "fetched the LFS objects a mirror pass brought pointers for"
-                        );
+                Ok(pass) => match pass.shortfall() {
+                    None => {
+                        if pass.fetched > 0 {
+                            tracing::info!(
+                                repo_id = mirror.repo_id,
+                                fetched = pass.fetched,
+                                "fetched the LFS objects a mirror pass brought pointers for"
+                            );
+                        }
+                        arrived = Some(pass);
+                        None
                     }
-                    arrived = Some(pass);
-                    None
-                }
-                Ok(pass) => Some(super::lfs::describe_shortfall(&pass.failed)),
+                    Some(shortfall) => {
+                        pause = shortfall.out_of_time.map(|out_of_time| {
+                            super::pause::after_objects(out_of_time, mirror.timed_out_passes)
+                        });
+                        Some(shortfall.text)
+                    }
+                },
                 Err(e) => Some(format!(
                 "the refs are up to date, but the LFS objects their history points at could not \
                  be fetched: {e:#}"
@@ -1065,7 +1083,7 @@ async fn finish_pass(
 
     let mut model: ActiveModel = mirror.clone().into();
     model.last_sync_at = Set(Some(now));
-    model.next_sync_at = Set(Some(next_sync));
+    model.next_sync_at = Set(Some(next_sync.into()));
     model.timed_out_passes = Set(pause.map_or(0, |pause| pause.timed_out));
     model.updated_at = Set(now);
 
@@ -1952,7 +1970,9 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                let waits = row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
+                // The two are kept to different digits of a second.
+                let waits = *row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
+                let waits = waits + chrono::Duration::seconds(1);
                 (row.timed_out_passes, waits.num_minutes())
             }
         };
@@ -1976,6 +1996,7 @@ mod tests {
             async move {
                 rg_db::ops::mirror_ops::update_settings(
                     &db,
+                    None,
                     mirror_id,
                     url,
                     None,
@@ -2300,14 +2321,10 @@ mod tests {
         pass.abort();
     }
 
-    /// W14L-R2: after the fetch a pass reads the clone, and its git writes to the
-    /// repository. That git outlives its server too, so the clone is taken until
-    /// the pass is over.
+    /// An upstream with a pointer to an LFS object in its history.
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_pass_has_the_clone_until_its_end() {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let (upstream, work) = small_upstream(directory.path());
+    fn upstream_with_an_object(directory: &Path) -> std::path::PathBuf {
+        let (upstream, work) = small_upstream(directory);
         let pointer = format!(
             "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 12\n",
             "ab".repeat(32)
@@ -2316,6 +2333,50 @@ mod tests {
         git_out(&work, &["add", "large.bin"]);
         commit(&work, "README.md", "second");
         git_out(&work, &["push", "-q", upstream.to_str().unwrap(), "main"]);
+        upstream
+    }
+
+    /// card_b9a2561073e5: an LFS server that says nothing takes the place of the
+    /// pass for as long as a silent upstream does, and is waited for like one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_mirror_whose_lfs_server_is_silent_waits_longer_every_time() {
+        crate::test_support::hurry_transfers();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let upstream = upstream_with_an_object(directory.path());
+        let repo_root = directory.path().join("repos");
+        let (db, mirror, pass) =
+            pass_under_way(&repo_root, spawn_unhurried_git_remote(&upstream, None)).await;
+        pass.await.unwrap().expect("the first pass");
+        let row = || async {
+            rg_db::ops::mirror_ops::find_by_repo_id(&db, mirror.repo_id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        for timed_out in [1, 2] {
+            let row = row().await;
+            let error = row.last_sync_error.as_deref().unwrap_or_default();
+            assert!(
+                error.contains("the LFS objects took longer than the 4 seconds they may"),
+                "{error}"
+            );
+            assert_eq!(row.timed_out_passes, timed_out);
+            sync_once(&db, &row, &repo_root)
+                .await
+                .expect("the next pass");
+        }
+        assert!(crate::test_support::a_remote_was_asked_for("/info/lfs/"));
+    }
+
+    /// W14L-R2: after the fetch a pass reads the clone, and its git writes to the
+    /// repository. That git outlives its server too, so the clone is taken until
+    /// the pass is over.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pass_has_the_clone_until_its_end() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let upstream = upstream_with_an_object(directory.path());
         let repo_root = directory.path().join("repos");
         let (_db, mirror, pass) =
             pass_under_way(&repo_root, spawn_unhurried_git_remote(&upstream, None)).await;
@@ -3102,6 +3163,7 @@ mod tests {
 
         let error = update_mirror_after_read(
             &db,
+            None,
             repo_id,
             None,
             Some("sync-bot".to_string()),
@@ -3114,6 +3176,7 @@ mod tests {
                 assert_eq!(
                     rg_db::ops::mirror_ops::delete_by_id_unless_syncing(
                         &db,
+                        None,
                         mirror_id,
                         repo_id,
                         Utc::now() - rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER,
@@ -3139,6 +3202,7 @@ mod tests {
     async fn store_remote(db: &DatabaseConnection, mirror_id: i64, url: &str, password: &str) {
         rg_db::ops::mirror_ops::update_settings(
             db,
+            None,
             mirror_id,
             Some(url.to_string()),
             Some(Some("admin".to_string())),
@@ -3160,6 +3224,7 @@ mod tests {
     ) -> Result<Mirror> {
         update_mirror(
             db,
+            None,
             repo_id,
             Some(url.to_string()),
             None,

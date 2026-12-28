@@ -1606,15 +1606,18 @@ const repoTransfer = privileged(
     await context.click('.transfer-section button.btn-warning');
     // The transfer confirms in the page's own dialog, which names the source
     // and the destination, not in window.confirm() (card_270a0a77fd79).
-    await context.click('[role="dialog"] .confirm-transfer');
+    await context.click('[role="dialog"] .confirm-modal-accept');
     await context.waitForPath(
       `/${context.fixture.managedOrg}/${context.fixture.settingsRepository}`,
     );
   },
-  (context) => context.request(settingsApi(context, '/transfer'), {
-    method: 'POST',
-    json: { new_owner: context.fixture.managedOrg },
-  }),
+  (context) => requestSequence(context, [
+    [settingsApi(context, `/transfer/left-access?new_owner=${context.fixture.managedOrg}`)],
+    [settingsApi(context, '/transfer'), {
+      method: 'POST',
+      json: { new_owner: context.fixture.managedOrg },
+    }],
+  ]),
 );
 
 const organizationAdmin = privileged(

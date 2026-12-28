@@ -581,6 +581,7 @@ async fn a_provider_stored_without_a_client_id_fails_before_reaching_the_idp() {
         .expect("the instance ships a disabled GitHub provider");
     let written = rg_db::ops::sso_provider_ops::update_settings(
         &db,
+        None,
         seeded.id,
         rg_db::ops::sso_provider_ops::SsoProviderInput {
             name: &seeded.name,

@@ -183,6 +183,7 @@ async fn deleting_personal_and_organization_repositories_revokes_runner_tokens()
         );
         assert!(rg_db::ops::runner_ops::register_runner(
             &db,
+            None,
             repo_id,
             "late-runner",
             "[]",

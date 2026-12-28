@@ -51,11 +51,13 @@ pub(crate) fn artifact_of(name: &str, paths: &[String]) -> Result<(String, Vec<S
 ///
 /// A declaration that matched no file at all fails instead of producing an
 /// empty archive: publishing one would show an artifact on the pipeline whose
-/// emptiness is only discovered by whoever unpacks it.
+/// emptiness is only discovered by whoever unpacks it. The writing stops at
+/// `most` bytes ([`rg_process::archive_limit`]).
 pub(crate) fn pack_artifact(
     workspace: &std::path::Path,
     paths: &[String],
     archive: &std::path::Path,
+    most: Option<u64>,
 ) -> Result<()> {
     use anyhow::Context;
 
@@ -65,6 +67,7 @@ pub(crate) fn pack_artifact(
             archive.display()
         )
     })?;
+    let file = rg_process::archive_limit::Limited::new(file, most);
     let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?;
     let mut packed = 0usize;
     for path in paths {
@@ -666,6 +669,13 @@ mod tests {
             .expect("a job that declares an artifact must resolve to one");
         assert_eq!(name, "build-report");
         assert_eq!(paths, vec!["out/report.txt".to_string()]);
+        // An older server says nothing of a limit, and takes a gigabyte.
+        assert_eq!(job.archive_most(), Some(1024 * 1024 * 1024));
+        for (said, most) in [("null", None), ("65536", Some(65536))] {
+            let body = body.replacen('{', &format!(r#"{{ "archive_max_bytes": {said},"#), 1);
+            let job: PollJobResponse = serde_json::from_str(&body).unwrap();
+            assert_eq!(job.archive_most(), most, "{said}");
+        }
 
         let escaping = PollJobResponse {
             artifact_paths: Some(vec!["../outside".into()]),
@@ -687,7 +697,8 @@ mod tests {
         std::fs::write(workspace.path().join("out/report.txt"), b"artifact-bytes").unwrap();
         let archive = workspace.path().join("packed.tar");
 
-        pack_artifact(workspace.path(), &["out/report.txt".to_string()], &archive)
+        let declared = ["out/report.txt".to_string()];
+        pack_artifact(workspace.path(), &declared, &archive, None)
             .expect("a declared path that exists must pack");
         let mut unpacked = tar::Archive::new(std::fs::File::open(&archive).unwrap());
         let entries: Vec<String> = unpacked
@@ -701,6 +712,7 @@ mod tests {
             workspace.path(),
             &["out/never-built.txt".to_string()],
             &workspace.path().join("empty.tar"),
+            None,
         )
         .expect_err("an archive with nothing in it must not pass for a published artifact");
         assert!(
@@ -745,7 +757,7 @@ mod tests {
         };
 
         let archive = output.path().join("out.tar");
-        pack_artifact(&workspace, &["out".to_string()], &archive).expect("out must pack");
+        pack_artifact(&workspace, &["out".to_string()], &archive, None).expect("out must pack");
         assert!(
             !carries_secret(&archive),
             "the artifact carries a file a symlink inside `out` points at"
@@ -753,7 +765,7 @@ mod tests {
 
         for declared in ["leak-relative", "leak-absolute"] {
             let archive = output.path().join(format!("{declared}.tar"));
-            let error = pack_artifact(&workspace, &[declared.to_string()], &archive)
+            let error = pack_artifact(&workspace, &[declared.to_string()], &archive, None)
                 .expect_err("a declared symlink out of the workspace must be refused");
             assert!(
                 format!("{error:#}").contains("leaves the CI workspace"),
@@ -790,6 +802,7 @@ mod tests {
             tool_cache_ref: None,
             repository_id: None,
             tool_cache_default_ref: None,
+            archive_max_bytes: None,
         };
         let cache = resolved_cache(&job, &[("CI_SHA".into(), "abc".into())])
             .unwrap()

@@ -13,7 +13,10 @@
 use std::path::Path;
 
 use rg_core::deletion_recovery::RecoveryWatch;
-use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, Set};
+use sea_orm::{
+    ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait as _, EntityTrait as _,
+    QueryFilter as _, Set,
+};
 use sha2::Digest as _;
 
 use crate::common::{
@@ -838,6 +841,7 @@ async fn arrives_under(spool: &Path) {
 const PAYLOAD: &[u8] = b"stored beside a rename";
 /// Where the test server keeps the layers that are arriving, from its repositories.
 const ARRIVING_LAYERS: &str = "../oci-storage/oci-uploads";
+const ARRIVING_LFS_OBJECTS: &str = ".tmp/lfs-objects";
 
 fn layer_digest() -> String {
     format!("sha256:{}", hex::encode(sha2::Sha256::digest(PAYLOAD)))
@@ -1013,7 +1017,233 @@ async fn renamed_while_arriving(what: Uploaded, spool: &str) {
 
 #[tokio::test]
 async fn a_repository_is_renamed_while_an_lfs_object_is_still_arriving() {
-    renamed_while_arriving(Uploaded::LfsObject, &format!("{OWNER}.lfs")).await;
+    renamed_while_arriving(Uploaded::LfsObject, ARRIVING_LFS_OBJECTS).await;
+}
+
+/// card_cd66e248dc01: it was looked for by the name it had come with, once it was
+/// here, and the answer was a 404.
+#[tokio::test]
+async fn a_repository_is_renamed_while_a_package_is_still_arriving() {
+    renamed_while_arriving(Uploaded::Package, ".tmp/package-uploads").await;
+}
+
+/// The journal names the repository a file was added to as it is called then.
+#[tokio::test]
+async fn a_package_file_added_across_a_rename_is_journalled_under_the_new_name() {
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let publish = |file: &str| {
+        let path = "app/packages/generic/publish?name=sample&version=1.0.0";
+        let disposition = format!("attachment; filename=\"{file}\"");
+        fixture
+            .api(reqwest::Method::POST, path)
+            .header(reqwest::header::CONTENT_DISPOSITION, disposition)
+    };
+    let first = publish("first.bin").body("first").send().await.unwrap();
+    assert_eq!(first.status(), 201);
+    let (sender, body) = SlowBody::new();
+    let second = publish("second.bin").body(body);
+    let second = tokio::spawn(async move { second.send().await.unwrap() });
+    sender.send(b"sec");
+    arrives_under(&fixture.app.repo_root.join(".tmp/package-uploads")).await;
+    assert_eq!(fixture.rename("app", "moved").await, 200);
+    sender.send(b"ond");
+    drop(sender);
+    assert_eq!(second.await.unwrap().status(), 200);
+
+    let added = rg_db::entities::audit_log::Entity::find()
+        .filter(rg_db::entities::audit_log::Column::Action.eq("package.file.add"))
+        .all(&fixture.app.db)
+        .await
+        .unwrap();
+    let named: Vec<_> = added
+        .iter()
+        .map(|row| row.resource_name.as_deref())
+        .collect();
+    assert_eq!(named, [Some("mover/moved/sample@1.0.0")]);
+}
+
+/// card_cd66e248dc01: a client that gives up after a rename. What had arrived was
+/// deleted where it no longer was, and stayed until the next start.
+#[tokio::test]
+async fn an_lfs_object_that_never_arrived_leaves_nothing_after_a_rename() {
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let (sender, body) = SlowBody::new();
+    let address = fixture.lfs_address("app", "upload", PAYLOAD).await;
+    let upload = fixture.client.put(address).body(body);
+    let upload = tokio::spawn(async move { upload.send().await });
+    sender.send(&PAYLOAD[..7]);
+    let spools = || files_named(&fixture.app.repo_root, ".tmp_");
+    let arrived = eventually(|| !spools().is_empty()).await;
+    assert!(arrived, "the server never began to take the body");
+    assert_eq!(fixture.rename("app", "moved").await, 200);
+
+    let broken = std::io::Error::other("the client gives up");
+    sender.0.send(Err(broken)).unwrap();
+    assert!(upload.await.unwrap().is_err());
+    let gone = eventually(|| spools().is_empty()).await;
+    assert!(gone, "left behind: {:?}", spools());
+}
+
+async fn eventually(mut is_so: impl FnMut() -> bool) -> bool {
+    let wait = async {
+        while !is_so() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let limit = std::time::Duration::from_secs(20);
+    tokio::time::timeout(limit, wait).await.is_ok()
+}
+
+/// The files under `root` whose names begin with `prefix`.
+fn files_named(root: &Path, prefix: &str) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let paths = entries.filter_map(|entry| Some(entry.ok()?.path()));
+    paths
+        .flat_map(
+            |path| match path.file_name().and_then(|name| name.to_str()) {
+                _ if path.is_dir() => files_named(&path, prefix),
+                Some(name) if name.starts_with(prefix) => vec![path],
+                _ => Vec::new(),
+            },
+        )
+        .collect()
+}
+
+impl Fixture {
+    /// Begin to upload a layer to `app`, and answer with the id of the session.
+    async fn begin_a_layer(&self) -> String {
+        let started = self
+            .client
+            .post(format!("{}/v2/{OWNER}/app/blobs/uploads/", self.app.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(started.status(), 202);
+        let location = started.headers()[reqwest::header::LOCATION].to_str();
+        let (_, session) = location.unwrap().rsplit_once('/').unwrap();
+        session.to_string()
+    }
+
+    fn session(
+        &self,
+        method: reqwest::Method,
+        repo: &str,
+        session: &str,
+    ) -> reqwest::RequestBuilder {
+        let base = &self.app.base;
+        self.client
+            .request(
+                method,
+                format!("{base}/v2/{OWNER}/{repo}/blobs/uploads/{session}"),
+            )
+            .bearer_auth(&self.token)
+    }
+
+    fn staging_of(&self, repo: &str, session: &str) -> std::path::PathBuf {
+        let layers = self.app.repo_root.join(ARRIVING_LAYERS);
+        layers.join(OWNER).join(repo).join(session).join("data")
+    }
+}
+
+/// How often this process, the server in it included, has `path` open.
+#[cfg(target_os = "linux")]
+fn times_open(path: &Path) -> usize {
+    let path = path.canonicalize().unwrap();
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|open| *open == path)
+        .count()
+}
+
+/// card_cd66e248dc01: a request that waits for the one before it has the staging
+/// file open. A rename meanwhile takes both along.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_chunk_that_waited_across_a_rename_is_taken() {
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let session = fixture.begin_a_layer().await;
+    let staging = fixture.staging_of("app", &session);
+    let before = std::fs::File::open(&staging).unwrap();
+    before.lock().unwrap();
+    let chunk = fixture
+        .session(reqwest::Method::PATCH, "app", &session)
+        .body(PAYLOAD);
+    let chunk = tokio::spawn(async move { chunk.send().await.unwrap() });
+    let waits = eventually(|| times_open(&staging) == 2).await;
+    assert!(waits, "the server never opened the staging file");
+
+    assert_eq!(fixture.rename("app", "moved").await, 200);
+    drop(before);
+    let chunk = chunk.await.unwrap();
+    let status = chunk.status();
+    assert_eq!(status, 202, "{}", chunk.text().await.unwrap());
+    let finished = fixture
+        .session(reqwest::Method::PUT, "moved", &session)
+        .query(&[("digest", layer_digest())])
+        .send()
+        .await
+        .unwrap();
+    Uploaded::Layer.assert_moved_along(&fixture, finished).await;
+}
+
+/// The same without an order: whatever a request finds between two renames, the
+/// staging file is there, or the name is not. Neither is a failure of the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_request_of_an_upload_fails_because_of_a_rename() {
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let session = fixture.begin_a_layer().await;
+    let first = fixture
+        .session(reqwest::Method::PATCH, "app", &session)
+        .body(PAYLOAD);
+    assert_eq!(first.send().await.unwrap().status(), 202);
+
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let ask = |again: bool| {
+        let (fixture, session, over) = (&fixture, &session, &over);
+        async move {
+            let mut taken = 0;
+            while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                for repo in ["app", "moved"] {
+                    let request = if again {
+                        fixture
+                            .session(reqwest::Method::PATCH, repo, session)
+                            .header(reqwest::header::CONTENT_RANGE, "0-6")
+                            .body(&PAYLOAD[..7])
+                    } else {
+                        fixture.session(reqwest::Method::GET, repo, session)
+                    };
+                    let answer = request.send().await.unwrap();
+                    let status = answer.status().as_u16();
+                    let said = answer.text().await.unwrap();
+                    // The last two are the answers to a name nobody has.
+                    assert!(matches!(status, 202 | 204 | 401 | 404), "{status} {said}");
+                    taken += usize::from(status < 300);
+                }
+            }
+            taken
+        }
+    };
+    let renames = async {
+        for round in 0..40 {
+            let (from, to) = [("app", "moved"), ("moved", "app")][round % 2];
+            // Refused while a request that opens the file keeps it in place.
+            let renamed = async { while fixture.rename(from, to).await != 200 {} };
+            let limit = std::time::Duration::from_secs(20);
+            let renamed = tokio::time::timeout(limit, renamed).await;
+            renamed.expect("the repository was never renamed");
+        }
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+    };
+    let (_, a, b, c, d) = tokio::join!(renames, ask(false), ask(true), ask(false), ask(true));
+    assert!(a + b + c + d > 0, "no request found the session");
 }
 
 #[tokio::test]
@@ -1105,4 +1335,407 @@ async fn a_mount_from_a_repository_that_goes_away_becomes_an_upload() {
 async fn a_mount_that_waited_for_its_repository_is_made() {
     let fixture = Fixture::new().await;
     assert_eq!(fixture.mount_while(async {}).await, 201);
+}
+
+/// Which change of a published package a client asks for in a body.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    NpmDeprecate,
+    NpmUnpublish,
+    NpmTag,
+    Yank,
+    GemYank,
+}
+
+impl Change {
+    fn registry(self) -> &'static str {
+        match self {
+            Self::GemYank => "rubygems",
+            _ => "npm",
+        }
+    }
+
+    /// The request to `app`, without its body, and the body.
+    async fn request(self, fixture: &Fixture) -> (reqwest::RequestBuilder, Vec<u8>) {
+        use reqwest::Method;
+        let (method, path, body) = match self {
+            Self::NpmDeprecate => (
+                Method::PUT,
+                "app/packages/npm/sample".to_string(),
+                serde_json::json!({
+                    "_id": "sample",
+                    "name": "sample",
+                    "versions": {
+                        "1.0.0": { "name": "sample", "version": "1.0.0", "deprecated": "old" },
+                    },
+                }),
+            ),
+            Self::NpmUnpublish => {
+                let read = fixture.api(Method::GET, "app/packages/npm/sample?write=true");
+                let mut document: serde_json::Value =
+                    read.send().await.unwrap().json().await.unwrap();
+                let versions = document["versions"].as_object_mut().unwrap();
+                assert!(versions.remove("1.0.0").is_some());
+                let revision = document["_rev"].as_str().unwrap();
+                let path = format!("app/packages/npm/sample/-rev/{revision}");
+                (Method::PUT, path, document)
+            }
+            Self::NpmTag => (
+                Method::PUT,
+                "app/packages/npm/-/package/sample/dist-tags/next".to_string(),
+                serde_json::json!("1.0.0"),
+            ),
+            Self::Yank => (
+                Method::PATCH,
+                "app/packages/npm/sample/1.0.0/yank".to_string(),
+                serde_json::json!({ "yank": true }),
+            ),
+            Self::GemYank => {
+                let path = "app/packages/rubygems/api/v1/gems/yank";
+                let form = "application/x-www-form-urlencoded";
+                let request = fixture
+                    .api(Method::DELETE, path)
+                    .header(reqwest::header::CONTENT_TYPE, form);
+                return (request, b"gem_name=sample&version=1.0.0".to_vec());
+            }
+        };
+        let request = fixture
+            .api(method, &path)
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        (request, serde_json::to_vec(&body).unwrap())
+    }
+}
+
+/// Two versions of the package `sample`, as a publish leaves them.
+async fn publish_two_versions(fixture: &Fixture, repo_id: i64, registry: &str) {
+    use rg_core::package_registry::{service, PackageArtifact, PackageStorage, PublishInfo};
+
+    let author = rg_db::ops::user_ops::find_by_username(&fixture.app.db, OWNER)
+        .await
+        .unwrap()
+        .unwrap();
+    for version in ["1.0.0", "2.0.0"] {
+        let info = PublishInfo {
+            repo_id,
+            package_type: registry.into(),
+            name: "sample".into(),
+            version: version.into(),
+            semver: Some(version.into()),
+            metadata: (registry == "rubygems").then(|| r#"{"platform":"ruby"}"#.into()),
+            description: None,
+            homepage: None,
+            repository_url: None,
+            author_id: author.id,
+            npm_dist_tag: (registry == "npm").then(|| "latest".into()),
+            files: vec![(
+                format!("sample-{version}.tgz"),
+                PackageArtifact::from_bytes(version.as_bytes()),
+            )],
+        };
+        let root = &fixture.app.repo_root;
+        let storage = PackageStorage::new(root);
+        service::publish(&fixture.app.db, &storage, root, info, &Default::default())
+            .await
+            .unwrap();
+    }
+}
+
+/// What clients are told about the package `sample` of the repository `repo`.
+async fn package_state(fixture: &Fixture, repo: &str, registry: &str) -> Vec<String> {
+    use rg_core::package_registry::service;
+
+    let db = &fixture.app.db;
+    let package = service::get_package(db, OWNER, repo, registry, "sample")
+        .await
+        .unwrap();
+    let mut state: Vec<String> = package
+        .versions
+        .iter()
+        .map(|version| {
+            format!(
+                "{} yanked={} {:?}",
+                version.version, version.is_yanked, version.metadata
+            )
+        })
+        .collect();
+    if registry == "npm" {
+        let tags = service::list_npm_dist_tags(db, OWNER, repo, "sample")
+            .await
+            .unwrap();
+        state.push(format!("{tags:?}"));
+    }
+    state
+}
+
+/// A change of a package is made in the repository the request was let in to. The
+/// body arrives after that, and until it has, the name can go to another one.
+#[tokio::test]
+async fn a_package_is_changed_in_the_repository_the_request_was_let_in_to() {
+    for change in [
+        Change::NpmDeprecate,
+        Change::NpmUnpublish,
+        Change::NpmTag,
+        Change::Yank,
+        Change::GemYank,
+    ] {
+        let fixture = Fixture::new().await;
+        let registry = change.registry();
+        for repo in ["app", "other"] {
+            let id = create_repo(&fixture.app.base, &fixture.token, repo).await;
+            publish_two_versions(&fixture, id, registry).await;
+        }
+        let untouched = package_state(&fixture, "other", registry).await;
+        let before = package_state(&fixture, "app", registry).await;
+
+        let (request, bytes) = change.request(&fixture).await;
+        let (sender, body) = SlowBody::new();
+        let request = request.body(body);
+        let answer = tokio::spawn(async move { request.send().await.unwrap() });
+        let (first, rest) = bytes.split_at(bytes.len() / 2);
+        sender.send(first);
+        // Past the question who may, and waiting for the rest.
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        assert!(fixture.moves_away_for_another().await, "{change:?}");
+        sender.send(rest);
+        drop(sender);
+        let answer = answer.await.unwrap();
+        let status = answer.status();
+        let said = answer.text().await.unwrap();
+
+        // The one that has the name `app` now was not asked about.
+        assert_eq!(
+            package_state(&fixture, "app", registry).await,
+            untouched,
+            "{change:?} changed another repository's package: {status} {said}"
+        );
+        assert!(status.is_success(), "{change:?}: {status} {said}");
+        assert_ne!(
+            package_state(&fixture, "moved", registry).await,
+            before,
+            "{change:?} was answered {status} and not made"
+        );
+        let journal = rg_db::entities::audit_log::Entity::find()
+            .filter(rg_db::entities::audit_log::Column::ResourceType.eq("package_version"))
+            .all(&fixture.app.db)
+            .await
+            .unwrap();
+        for row in &journal {
+            let named = row.resource_name.as_deref().unwrap_or_default();
+            assert!(
+                named.starts_with("mover/moved/"),
+                "{change:?} is journalled about {named}"
+            );
+        }
+    }
+}
+
+/// Another request finished the upload and took the staging file with it. The
+/// session is gone a moment later, and that is the answer, not a failure.
+#[tokio::test]
+async fn a_request_that_finds_its_upload_finished_is_told_so() {
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let get = |session: &str| fixture.session(reqwest::Method::GET, "app", session);
+    let put = |session: &str| {
+        fixture
+            .session(reqwest::Method::PUT, "app", session)
+            .query(&[("digest", layer_digest())])
+    };
+    let patch = |session: &str| {
+        fixture
+            .session(reqwest::Method::PATCH, "app", session)
+            .body(PAYLOAD)
+    };
+    let requests: [&dyn Fn(&str) -> reqwest::RequestBuilder; 3] = [&get, &put, &patch];
+    for request in requests {
+        let session = fixture.begin_a_layer().await;
+        std::fs::remove_file(fixture.staging_of("app", &session)).unwrap();
+        let answer = tokio::spawn(request(&session).send());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        rg_db::entities::oci_upload::Entity::delete_many()
+            .filter(rg_db::entities::oci_upload::Column::Uuid.eq(session))
+            .exec(&fixture.app.db)
+            .await
+            .unwrap();
+        let answer = answer.await.unwrap().unwrap();
+        assert_eq!(answer.status(), 404);
+        let said: serde_json::Value = answer.json().await.unwrap();
+        assert_eq!(said["errors"][0]["code"], "BLOB_UPLOAD_UNKNOWN", "{said}");
+    }
+
+    // A file that is missing from a session that goes on is still a failure.
+    let session = fixture.begin_a_layer().await;
+    std::fs::remove_file(fixture.staging_of("app", &session)).unwrap();
+    assert_eq!(get(&session).send().await.unwrap().status(), 500);
+}
+
+/// The same with the requests of a real upload, in whatever order they come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_request_of_an_upload_fails_because_another_finished_it() {
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    for round in 0..30 {
+        let session = fixture.begin_a_layer().await;
+        let chunk = fixture
+            .session(reqwest::Method::PATCH, "app", &session)
+            .body(PAYLOAD);
+        assert_eq!(chunk.send().await.unwrap().status(), 202);
+        let finish = || {
+            fixture
+                .session(reqwest::Method::PUT, "app", &session)
+                .query(&[("digest", layer_digest())])
+                .send()
+        };
+        let ask = || async {
+            let mut asked = Vec::new();
+            for _ in 0..6 {
+                let request = fixture.session(reqwest::Method::GET, "app", &session);
+                asked.push(request.send().await.unwrap().status().as_u16());
+            }
+            asked
+        };
+        let (one, two, a, b, c) = tokio::join!(finish(), finish(), ask(), ask(), ask());
+        let finished = [one, two].map(|answer| answer.unwrap().status().as_u16());
+        assert!(finished.contains(&201), "round {round}: {finished:?}");
+        for status in [&finished[..], &a, &b, &c].concat() {
+            assert!(
+                matches!(status, 201 | 204 | 404),
+                "round {round}: {status} among {finished:?} {a:?} {b:?} {c:?}"
+            );
+        }
+    }
+}
+
+/// A registry that was left alone for long has many layers to delete. A push does
+/// not wait for the last of them, and what its image uses stays, though the
+/// collection found it unused when it began.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_is_pushed_in_the_middle_of_a_long_collection() {
+    const UNUSED: usize = 150;
+    let fixture = Fixture::new().await;
+    let db = &fixture.app.db;
+    create_repo(&fixture.app.base, &fixture.token, "app").await;
+    for number in 0..UNUSED {
+        let payload = format!("unused layer {number}");
+        fixture.push_blob("app", payload.as_bytes()).await;
+    }
+    let long_ago = chrono::Utc::now() - chrono::Duration::days(2);
+    rg_db::entities::oci_blob::Entity::update_many()
+        .set(rg_db::entities::oci_blob::ActiveModel {
+            created_at: Set(long_ago),
+            ..Default::default()
+        })
+        .exec(db)
+        .await
+        .unwrap();
+    let registry = rg_db::ops::oci_ops::find_repo_by_id(db, fixture.repo_id("app").await).await;
+    let registry = registry.unwrap().unwrap().id;
+    let unused = rg_db::ops::oci_ops::list_mature_blobs(db, registry, chrono::Utc::now()).await;
+    // The one the collection comes to last.
+    let layer = unused.unwrap().pop().unwrap();
+    let (layer, size) = (layer.digest.as_str(), usize::try_from(layer.size).unwrap());
+
+    let pause = fixture
+        .app
+        .blob_faults
+        .pause(StoreStep::Delete, &format!("oci/{OWNER}/app/"));
+    let collection = fixture.collect("app");
+    pause.reached().await;
+    pause.go_on();
+    assert_eq!(fixture.push_image("app", layer, size).await, 201);
+    assert!(
+        !collection.is_finished(),
+        "the push waited for the whole collection"
+    );
+    let summary = collection.await.unwrap();
+    assert_eq!(fixture.pull("app", layer).await, [200, 200], "{summary}");
+    assert_eq!(summary["oci_blobs_deleted"], UNUSED - 1, "{summary}");
+    assert_eq!(summary["failures"], 0, "{summary}");
+}
+
+/// A layer that is cleaned up while its manifest waits is one the client has to send
+/// again, and it is told so.
+#[tokio::test]
+async fn an_image_whose_layer_was_just_cleaned_up_is_refused_by_that_layer() {
+    let fixture = Fixture::new().await;
+    create_repo(&fixture.app.base, &fixture.token, "app").await;
+    let payload = b"unused until now";
+    let layer = fixture.push_blob("app", payload).await;
+    let repo_id = fixture.repo_id("app").await;
+    fixture.age_blob(repo_id, &layer).await;
+    let prefix = format!("oci/{OWNER}/app/blobs/");
+    let pause = fixture.app.blob_faults.pause(StoreStep::Delete, &prefix);
+    let collection = fixture.collect("app");
+    pause.reached().await;
+    let push = fixture.image("app", &layer, payload.len());
+    let push = tokio::spawn(async move { push.send().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    assert!(!push.is_finished(), "the push did not wait");
+    pause.go_on();
+    let answer = push.await.unwrap();
+    let status = answer.status();
+    let said: serde_json::Value = answer.json().await.unwrap();
+    assert_eq!(status, 400, "{said}");
+    let code = &said["errors"][0]["code"];
+    assert_eq!(code, "MANIFEST_BLOB_UNKNOWN", "{said}");
+    collection.await.unwrap();
+}
+
+/// A client asks which layers are there, and does not send those. One nothing uses
+/// yet stays until the image comes, if it was a push that asked.
+#[tokio::test]
+async fn a_layer_a_push_found_is_there_when_its_manifest_comes() {
+    let fixture = Fixture::new().await;
+    let db = &fixture.app.db;
+    create_repo(&fixture.app.base, &fixture.token, "app").await;
+    let repo_id = fixture.repo_id("app").await;
+    let found = b"found by a push".as_slice();
+    let found_layer = fixture.push_blob("app", found).await;
+    let read_layer = fixture.push_blob("app", b"found by a reader").await;
+    let registry = rg_db::ops::oci_ops::find_repo_by_id(db, repo_id).await;
+    let registry = registry.unwrap().unwrap();
+    let since = async |layer: &str| {
+        let row = rg_db::ops::oci_ops::find_blob(db, registry.id, layer).await;
+        row.unwrap().unwrap().created_at
+    };
+    let head = async |layer: &str, token: Option<&str>| {
+        let base = &fixture.app.base;
+        let mut request = fixture
+            .client
+            .head(format!("{base}/v2/{OWNER}/app/blobs/{layer}"));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request.send().await.unwrap().status().as_u16()
+    };
+    let (reader, _) = register_full(&fixture.app.base, "reader", "reader@example.com").await;
+
+    // One that is new needs no write.
+    let new = since(&found_layer).await;
+    assert_eq!(head(&found_layer, Some(&fixture.token)).await, 200);
+    assert_eq!(since(&found_layer).await, new);
+
+    fixture.age_blob(repo_id, &found_layer).await;
+    fixture.age_blob(repo_id, &read_layer).await;
+    let aged = since(&read_layer).await;
+    for token in [None, Some(reader.as_str())] {
+        assert_eq!(head(&read_layer, token).await, 200);
+        assert_eq!(since(&read_layer).await, aged, "a reader wrote");
+    }
+    let day_ago = chrono::Utc::now() - chrono::Duration::days(1);
+    let listed = rg_db::ops::oci_ops::list_mature_blobs(db, registry.id, day_ago).await;
+    let listed = listed.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(head(&found_layer, Some(&fixture.token)).await, 200);
+
+    // A collection that has it on its list from before leaves it as well.
+    let found_row = listed.iter().find(|row| row.digest == found_layer).unwrap();
+    let deleted = rg_db::ops::oci_ops::delete_mature_blob(db, found_row.id, day_ago).await;
+    assert!(!deleted.unwrap(), "deleted although a push had found it");
+    let summary = fixture.collect("app").await.unwrap();
+    assert_eq!(summary["oci_blobs_deleted"], 1, "{summary}");
+    assert_eq!(head(&read_layer, Some(&fixture.token)).await, 404);
+    let pushed = fixture.push_image("app", &found_layer, found.len()).await;
+    assert_eq!(pushed, 201, "{summary}");
+    assert_eq!(fixture.pull("app", &found_layer).await, [200, 200]);
 }

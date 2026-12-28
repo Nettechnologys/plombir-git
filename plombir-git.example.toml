@@ -216,6 +216,11 @@ allow_host_runner = false
 # others; one that a job works with stays. 0 removes the limit. An external runner
 # has a setting of its own, `tool_cache_max_mb` in its runner.toml.
 # tool_cache_max_mb = 20480
+# How large one archive of a cache or of an artifact may be, in MiB, that a job
+# leaves on this server's own runner or on an external one. An artifact past it
+# fails the job; a cache past it is not saved, and the job's log says so. 0 removes
+# the limit.
+# archive_max_mb = 1024
 
 [releases]
 # Serve the release-asset attestation endpoints: a user with write access signs
@@ -350,6 +355,7 @@ enabled = true
 # absolute path (`/data/repos` → `/data/audit-archive`), so the archive lands on
 # the same volume as the rest of the state; otherwise `./data/audit-archive`.
 archive_dir = "./data/audit-archive"
+# 1-18250 days.
 archive_after_days = 90
 interval_minutes = 60
 # Rows per archive file (1-10000); a pass writes files until none are left.
@@ -358,7 +364,7 @@ batch_size = 1000
 [retention]
 # Webhook deliveries, notifications and login attempts are written on every
 # event and were never deleted. This sweep keeps each to a window; set
-# `enabled = false` to keep every row. Each value is a number of days (> 0).
+# `enabled = false` to keep every row. Each value is a number of days (1-18250).
 enabled = true
 # A delivery keeps the full request payload and the receiver's response body;
 # a hook's page shows the latest 50.
@@ -508,6 +514,8 @@ batch_size = 10
 # How long one clone, fetch or push between this server and a remote may take: an
 # import, a pass of a pull or push mirror. Has to be below 21600 (6 hours), or the
 # server does not start: after that another pass may take over the mirror.
+# The LFS objects of a mirror pass get as long again; what is not through by then
+# is left to the next pass.
 # remote_transfer_secs = 18000
 # How long such a transfer may go without moving anything. A mirror that runs into
 # either limit is left alone before it is tried again: for as long as the limit

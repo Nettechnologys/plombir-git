@@ -10,12 +10,13 @@ use chrono::Utc;
 use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
 };
 
 use super::bounded_sync_error;
 use crate::entities::push_mirror::{ActiveModel, Column, Entity, Model};
 use crate::entities::repository;
+use crate::far_date::FarDate;
 
 /// How long a pass that says nothing may hold a mirror before another may take it
 /// over. One that goes on renews its lease ([`renew_lease`]), so a lease this old
@@ -24,12 +25,11 @@ pub const SYNC_LEASE_STALE_AFTER: chrono::Duration = chrono::Duration::hours(6);
 
 /// The `next_sync_at` that makes a mirror due right away.
 ///
-/// A second in the past, not `now`: MySQL keeps these columns to the second
-/// and *rounds* the fraction, so `now` can be stored up to half a second in
-/// the future — and the wake-up that follows a push then lists nothing and
-/// the push waits for the next tick.
-pub fn due_now() -> chrono::DateTime<Utc> {
-    Utc::now() - chrono::Duration::seconds(1)
+/// A second in the past, not `now`: a server may round a moment up, or its clock
+/// be a little behind that of the next one, and the wake-up that follows a push
+/// then lists nothing and the push waits for the next tick.
+pub fn due_now() -> FarDate {
+    (Utc::now() - chrono::Duration::seconds(1)).into()
 }
 
 /// Add a push mirror. Whoever it names as its author has to administer the
@@ -88,13 +88,21 @@ pub async fn find_for_repo(
         .context("db: find push mirror")
 }
 
-pub async fn update(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
-    crate::contention::retry_transaction("update a push mirror", || update_once(db, model.clone()))
-        .await
+/// Change a push mirror for `by`, an administrator of its repository.
+pub async fn update(db: &DatabaseConnection, by: Option<i64>, model: ActiveModel) -> Result<Model> {
+    crate::contention::retry_transaction("update a push mirror", || {
+        update_once(db, by, model.clone())
+    })
+    .await
 }
 
-async fn update_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
-    let transaction = db.begin().await?;
+async fn update_once(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    model: ActiveModel,
+) -> Result<Model> {
+    let transaction =
+        super::administration_ops::begin_in_repository(db, *model.repo_id.as_ref(), by).await?;
     let id = *model.id.as_ref();
     Entity::update_many()
         .col_expr(Column::UpdatedAt, Expr::col(Column::UpdatedAt).into())
@@ -125,16 +133,26 @@ async fn update_once(db: &DatabaseConnection, model: ActiveModel) -> Result<Mode
     Ok(updated)
 }
 
-/// Delete one push mirror of `repo_id`. `false` when there was none.
-pub async fn delete_for_repo(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<bool> {
+/// Delete one push mirror of `repo_id` for `by`, an administrator of it. `false` when there was none.
+pub async fn delete_for_repo(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
+    id: i64,
+) -> Result<bool> {
     crate::contention::retry_transaction("delete a push mirror", || {
-        delete_for_repo_once(db, repo_id, id)
+        delete_for_repo_once(db, by, repo_id, id)
     })
     .await
 }
 
-async fn delete_for_repo_once(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<bool> {
-    let transaction = db.begin().await?;
+async fn delete_for_repo_once(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
+    id: i64,
+) -> Result<bool> {
+    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
     let deleted = delete_in(&transaction, repo_id, id).await?;
     transaction.commit().await?;
     Ok(deleted)
@@ -336,7 +354,7 @@ pub async fn record_success(
             Column::NextSyncAt,
             Expr::case(
                 caught_up.or(Expr::col(Column::SyncOnCommit).eq(false)),
-                Expr::value(next_sync_at),
+                Expr::value(next_sync_at.map(FarDate::from)),
             )
             .finally(Expr::value(due_now()))
             .into(),
@@ -371,7 +389,7 @@ pub async fn record_failure(
             Expr::value(bounded_sync_error(error)),
         )
         .col_expr(Column::TimedOutPasses, Expr::value(timed_out_passes))
-        .col_expr(Column::NextSyncAt, Expr::value(retry_at))
+        .col_expr(Column::NextSyncAt, Expr::value(FarDate::from(retry_at)))
         .col_expr(Column::LeaseToken, Expr::value(Option::<String>::None))
         .col_expr(
             Column::LeaseAcquiredAt,

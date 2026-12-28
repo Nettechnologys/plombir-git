@@ -27,7 +27,7 @@ pub struct Model {
     pub force: bool,
     /// The owner's switch. The outcome of the last pass is not here.
     pub enabled: bool,
-    pub next_sync_at: Option<DateTimeUtc>,
+    pub next_sync_at: Option<crate::far_date::FarDate>,
     /// The first ref move the remote has not received yet.
     pub pending_since: Option<DateTimeUtc>,
     /// Bumped on every ref move; a pass clears `pending_since` only if this is

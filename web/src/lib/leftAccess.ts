@@ -33,8 +33,9 @@ function describe(t: Translate, item: LeftItem): string {
 		.join(' · ');
 }
 
-/** Whose things a list shows: one other person's, the viewer's, or a team's. */
-export type LeftBy = 'person' | 'self' | 'team';
+/** Whose things a list shows: one other person's, the viewer's, a team's, or those of
+ * everybody a transfer takes access from. */
+export type LeftBy = 'person' | 'self' | 'team' | 'transfer';
 
 /**
  * `request` with what `load` finds, and the offer to take it away. When that
@@ -66,6 +67,7 @@ export async function askingAboutLeftAccess(
 				person: () => t('left_access.title'),
 				self: () => t('left_access.title_self'),
 				team: () => t('left_access.title_team'),
+				transfer: () => t('left_access.title_transfer'),
 			}[by](),
 			lines: left.map((item) => describe(t, item)),
 		},

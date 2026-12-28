@@ -734,6 +734,7 @@ async fn a_job_of_a_registered_runner_is_not_taken_from_it_by_the_recovery() {
     let (_pipeline_id, _executing, waiting) = seed_pipeline(&fixture, "running").await;
     let (runner, _token) = rg_db::ops::runner_ops::register_runner(
         &fixture.db,
+        None,
         fixture.repo_id,
         "builder",
         "[]",

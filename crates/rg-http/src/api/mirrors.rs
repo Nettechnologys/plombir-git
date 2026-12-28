@@ -89,7 +89,7 @@ impl MirrorResponse {
             username: m.username,
             has_credentials: m.password_encrypted.is_some(),
             sync_interval_seconds: m.sync_interval_seconds,
-            next_sync_at: m.next_sync_at,
+            next_sync_at: m.next_sync_at.map(Into::into),
             last_sync_at: m.last_sync_at,
             last_sync_error: m.last_sync_error,
             status: m.status,
@@ -185,6 +185,7 @@ pub async fn create_mirror(
     };
     match rg_core::mirror::service::create_mirror(
         &state.db,
+        Some(actor_id),
         repo.id,
         body.url,
         body.username,
@@ -306,6 +307,7 @@ pub async fn update_mirror(
 
     match rg_core::mirror::service::update_mirror(
         &state.db,
+        Some(actor_id),
         repo.id,
         body.url,
         body.username,
@@ -374,7 +376,14 @@ pub async fn delete_mirror(
         Err(e) => return AppError::from(e).into_response(),
     };
 
-    match rg_core::mirror::service::delete_mirror(&state.db, repo.id, &state.repo_root).await {
+    match rg_core::mirror::service::delete_mirror(
+        &state.db,
+        Some(actor_id),
+        repo.id,
+        &state.repo_root,
+    )
+    .await
+    {
         Ok(()) => {
             if let Some(mirror) = existing {
                 record_grant(

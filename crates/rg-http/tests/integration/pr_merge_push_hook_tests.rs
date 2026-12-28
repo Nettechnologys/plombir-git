@@ -164,6 +164,7 @@ async fn a_merged_pull_request_runs_the_post_push_hooks() {
     // still recorded as a delivery row carrying the payload we care about.
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo_id,
         &rg_core::webhook::service::CreateWebhookRequest {
             url: "https://hooks.example.invalid/plombir-git".to_string(),
@@ -289,6 +290,7 @@ async fn a_pipeline_going_green_runs_the_hooks_for_the_merge_it_triggers() {
 
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo_id,
         &rg_core::webhook::service::CreateWebhookRequest {
             url: "https://hooks.example.invalid/plombir-git".to_string(),
@@ -352,10 +354,18 @@ async fn a_pipeline_going_green_runs_the_hooks_for_the_merge_it_triggers() {
 
     // One runner, one job on the PR head — the shape an external-runner CI run
     // has when its last job reports in.
-    let (runner, runner_token) =
-        rg_db::ops::runner_ops::register_runner(&db, repo_id, "ci-runner", "[]", None, None, None)
-            .await
-            .expect("register runner");
+    let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        None,
+        repo_id,
+        "ci-runner",
+        "[]",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("register runner");
     let pipeline = rg_db::ops::pipeline_ops::create_pipeline(
         &db,
         repo_id,
@@ -640,6 +650,7 @@ async fn a_queue_pass_that_fails_later_still_runs_the_hooks_for_what_it_merged()
 
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo_id,
         &rg_core::webhook::service::CreateWebhookRequest {
             url: "https://hooks.example.invalid/plombir-git".to_string(),

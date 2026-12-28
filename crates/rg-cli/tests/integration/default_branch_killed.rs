@@ -112,6 +112,28 @@ impl Instance {
         serde_json::from_str(&text).expect("JSON")
     }
 
+    /// Push the first commit of `site`, to a branch `trunk`.
+    async fn push_trunk(&self) {
+        let work = tempfile::tempdir().expect("a working directory");
+        let work = work.path();
+        git(&["init", "--initial-branch=trunk", "."], work);
+        git(&["config", "user.name", "Alice"], work);
+        git(&["config", "user.email", "alice@example.invalid"], work);
+        std::fs::write(work.join("README"), "site\n").expect("write a file");
+        git(&["add", "."], work);
+        git(&["commit", "-m", "first"], work);
+        let access = self
+            .request(
+                reqwest::Method::POST,
+                "users/tokens",
+                serde_json::json!({"name": "push", "scopes": "repo"}),
+            )
+            .await;
+        let access = access["token"].as_str().expect("an access token");
+        let remote = format!("http://alice:{access}@{}/alice/site.git", self.address());
+        git(&["push", &remote, "trunk"], work);
+    }
+
     /// The default branch `HEAD` names, and the one the row does.
     async fn default_branches(&self) -> (String, String) {
         let head = std::fs::read_to_string(self.bare().join("HEAD")).expect("read HEAD");
@@ -249,32 +271,37 @@ async fn a_change_of_the_settings_killed_halfway_leaves_one_default_branch() {
 #[tokio::test]
 async fn a_first_push_killed_halfway_leaves_one_default_branch() {
     let mut instance = Instance::with_repository(false).await;
-    let work = tempfile::tempdir().expect("a working directory");
-    let work = work.path();
-    git(&["init", "--initial-branch=trunk", "."], work);
-    git(&["config", "user.name", "Alice"], work);
-    git(&["config", "user.email", "alice@example.invalid"], work);
-    std::fs::write(work.join("README"), "site\n").expect("write a file");
-    git(&["add", "."], work);
-    git(&["commit", "-m", "first"], work);
-
-    let access = instance
-        .request(
-            reqwest::Method::POST,
-            "users/tokens",
-            serde_json::json!({"name": "push", "scopes": "repo"}),
-        )
-        .await;
-    let access = access["token"].as_str().expect("an access token");
     instance.hold_the_row_write().await;
-    let remote = format!(
-        "http://alice:{access}@{}/alice/site.git",
-        instance.address()
-    );
     // It is answered before the default branch is looked at.
-    git(&["push", &remote, "trunk"], work);
+    instance.push_trunk().await;
 
     // The row names the branch the repository was created with, and nobody made it.
     instance.kill_with_head_at("trunk", "main").await;
+    instance.started_again_has("trunk").await;
+}
+
+/// card_21181a44979a: killed before it so much as looked at the default branch.
+/// `HEAD` and the row agree then, on a branch nobody made.
+#[tokio::test]
+async fn a_first_push_killed_before_a_default_branch_is_chosen_leaves_one() {
+    let mut instance = Instance::with_repository(false).await;
+    // The server chooses under this lock.
+    let lock = instance
+        .bare()
+        .with_file_name(".site.git.default-branch.lock");
+    let held = std::fs::File::create(&lock).expect("open the lock");
+    held.lock().expect("take the lock");
+    instance.push_trunk().await;
+    drop(instance.server.take());
+    drop(held);
+    git(
+        &["rev-parse", "--verify", "refs/heads/trunk"],
+        &instance.bare(),
+    );
+    assert_eq!(
+        instance.default_branches().await,
+        ("main".to_string(), "main".to_string())
+    );
+
     instance.started_again_has("trunk").await;
 }

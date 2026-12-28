@@ -103,6 +103,7 @@ async fn a_repository_admin_reads_its_runners_and_their_liveness() {
     }
     let (runner, runner_token) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_ids[0],
         "ci-box",
         r#"["linux","x64"]"#,
@@ -116,6 +117,7 @@ async fn a_repository_admin_reads_its_runners_and_their_liveness() {
     // row cannot hide every other runner's liveness from a monitor.
     let (unlabelled, _) = rg_db::ops::runner_ops::register_runner(
         &db,
+        None,
         repo_ids[0],
         "odd-box",
         "linux",
@@ -126,9 +128,18 @@ async fn a_repository_admin_reads_its_runners_and_their_liveness() {
     .await
     .unwrap();
     // A runner of the other repository is not this repository's.
-    rg_db::ops::runner_ops::register_runner(&db, repo_ids[1], "other-box", "[]", None, None, None)
-        .await
-        .unwrap();
+    rg_db::ops::runner_ops::register_runner(
+        &db,
+        None,
+        repo_ids[1],
+        "other-box",
+        "[]",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     let url = format!("{base}/api/v1/repos/runner-owner/watched/actions/runners");
     let read = |token: String| {

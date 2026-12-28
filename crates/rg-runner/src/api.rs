@@ -165,6 +165,10 @@ pub struct PollJobResponse {
     /// `None` from a server that does not say, and for a job that keeps none.
     #[serde(default)]
     pub(crate) tool_cache_default_ref: Option<String>,
+    /// `[ci].archive_max_mb` of the server in bytes, `Some(None)` when it has no
+    /// limit; `None` from a server that does not say.
+    #[serde(default, deserialize_with = "said")]
+    pub(crate) archive_max_bytes: Option<Option<u64>>,
 }
 
 /// A field that is there, `null` or not.
@@ -182,6 +186,13 @@ impl PollJobResponse {
             id: self.job_id,
             attempt: self.attempt,
         }
+    }
+
+    /// The bytes one archive of a cache or of an artifact may have; `None` is no
+    /// limit.
+    pub(crate) fn archive_most(&self) -> Option<u64> {
+        self.archive_max_bytes
+            .unwrap_or(Some(UNSAID_ARCHIVE_MAX_BYTES))
     }
 }
 
@@ -1194,7 +1205,7 @@ pub async fn restore_cache(
 /// The two runner download endpoints answer with the same class of payload the
 /// server side used to build in memory before `card_c1aa8089607d` — a workspace
 /// tar as large as the repository, a CI cache archive up to a gigabyte
-/// (`rg_http::api::runners::CACHE_ARCHIVE_MAX_BYTES`). Reading them through
+/// (`[ci].archive_max_mb` of the server says how large). Reading them through
 /// `response.bytes()` on the client rebuilt that heap allocation one hop away,
 /// so a runner in a container with a memory limit would OOM on a legitimate
 /// large cache — the transfer would land, and the process would die restoring
@@ -1266,14 +1277,9 @@ async fn remove_download_spool(spool: &std::path::Path, job_id: i64, what: &str)
     }
 }
 
-/// The ceiling the server declares for one runner-uploaded archive — the CI
-/// cache and the artifact staging route share it
-/// (`rg_http::api::runners::CACHE_ARCHIVE_MAX_BYTES`).
-///
-/// Mirrored here so an archive that cannot be accepted is answered by this
-/// runner with a sentence rather than by a gigabyte on the wire and a `413` at
-/// the end of it — the same reason `trim_log_for_upload` knows the log ceiling.
-pub(crate) const UPLOAD_ARCHIVE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// What a server that does not say its limit takes of one archive of a cache or
+/// of an artifact.
+const UNSAID_ARCHIVE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Send an already-packed archive as a request body without reading it into
 /// memory.
@@ -1296,14 +1302,17 @@ async fn archive_body(path: &std::path::Path) -> Result<reqwest::Body> {
 ///
 /// Packed to a file rather than to a `Vec`, and packed *beside* the workspace
 /// rather than inside it — an archive written into the very tree it is walking
-/// races that walk.
+/// races that walk. The writing stops at `most` bytes
+/// ([`rg_process::archive_limit`]).
 fn pack_cache_archive(
     workspace: &std::path::Path,
     paths: &[String],
     archive: &std::path::Path,
+    most: Option<u64>,
 ) -> Result<u64> {
     let file = std::fs::File::create(archive)
         .with_context(|| format!("failed to create the cache archive `{}`", archive.display()))?;
+    let file = rg_process::archive_limit::Limited::new(file, most);
     let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?;
     for path in paths {
         builder
@@ -1313,8 +1322,7 @@ fn pack_cache_archive(
     let mut file = builder.finish()?;
     use std::io::Write;
     file.flush()?;
-    let len = file
-        .metadata()
+    let len = std::fs::metadata(archive)
         .with_context(|| {
             format!(
                 "failed to measure the cache archive `{}`",
@@ -1325,6 +1333,9 @@ fn pack_cache_archive(
     Ok(len)
 }
 
+/// Pack `paths` and hand them to the server as the cache `key`, unless they are
+/// more than `most` bytes: then nothing is sent and the error is a
+/// [`rg_process::archive_limit::TooLarge`].
 #[allow(clippy::too_many_arguments)]
 pub async fn save_cache(
     client: &reqwest::Client,
@@ -1335,6 +1346,7 @@ pub async fn save_cache(
     key: &str,
     paths: &[String],
     workspace: &std::path::Path,
+    most: Option<u64>,
 ) -> Result<()> {
     let job = job.into();
     let job_id = job.id;
@@ -1343,7 +1355,7 @@ pub async fn save_cache(
     let pack_workspace = workspace.to_path_buf();
     let pack_archive = archive.clone();
     let packed = tokio::task::spawn_blocking(move || {
-        pack_cache_archive(&pack_workspace, &paths, &pack_archive)
+        pack_cache_archive(&pack_workspace, &paths, &pack_archive, most)
     })
     .await;
     let outcome = match packed {
@@ -1386,17 +1398,6 @@ async fn upload_cache_archive(
     if len == 0 {
         return Ok(());
     }
-    // Refused here rather than on the wire. The route declares this ceiling and
-    // answers a larger body with `413`, so sending it would move a gigabyte
-    // across the network to be told what this line already knows — and the
-    // runner would report a transport failure where the truth is that the cache
-    // this job declared does not fit the one the instance accepts.
-    if len > UPLOAD_ARCHIVE_MAX_BYTES {
-        anyhow::bail!(
-            "cache archive is {len} bytes, over the {UPLOAD_ARCHIVE_MAX_BYTES}-byte ceiling this \
-             server accepts; nothing was uploaded and the cache stays as it was"
-        );
-    }
     let response = client
         .put(format!(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/cache"
@@ -1416,6 +1417,32 @@ async fn upload_cache_archive(
         );
     }
     Ok(())
+}
+
+/// An artifact was answered with `413`: the words of whoever answered. That may be
+/// the server, for one of its limits, or a proxy before it, for its own.
+#[derive(Debug)]
+pub(crate) struct AnsweredTooLarge(String);
+
+impl std::fmt::Display for AnsweredTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AnsweredTooLarge {}
+
+/// Why `step` of publishing an artifact was not done; [`AnsweredTooLarge`] for a
+/// `413`.
+async fn artifact_refusal(step: &str, response: reqwest::Response) -> anyhow::Error {
+    let status = response.status();
+    let answer = response.text().await.unwrap_or_default();
+    let said = format!("{step} failed ({status}): {}", body_excerpt(&answer));
+    if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+        anyhow::Error::new(AnsweredTooLarge(said))
+    } else {
+        anyhow::Error::msg(said)
+    }
 }
 
 /// Stream a packed artifact archive into the job's server-side storage and
@@ -1448,14 +1475,6 @@ pub async fn stage_artifact(
     if len == 0 {
         anyhow::bail!("packed artifact archive is empty");
     }
-    // Same ceiling, same reason as the cache: an archive the route will refuse
-    // is refused here, before a build's worth of bytes goes on the wire.
-    if len > UPLOAD_ARCHIVE_MAX_BYTES {
-        anyhow::bail!(
-            "packed artifact archive is {len} bytes, over the {UPLOAD_ARCHIVE_MAX_BYTES}-byte \
-             ceiling this server accepts; nothing was staged"
-        );
-    }
     let response = client
         .put(format!(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/artifacts/staging"
@@ -1467,11 +1486,7 @@ pub async fn stage_artifact(
         .send()
         .await?;
     if !response.status().is_success() {
-        let status = response.status();
-        anyhow::bail!(
-            "artifact staging failed ({status}): {}",
-            response.text().await.unwrap_or_default()
-        );
+        return Err(artifact_refusal("artifact staging", response).await);
     }
     #[derive(serde::Deserialize)]
     struct Staged {
@@ -1506,11 +1521,7 @@ pub async fn publish_artifact(
         .send()
         .await?;
     if !response.status().is_success() {
-        let status = response.status();
-        anyhow::bail!(
-            "artifact publication failed ({status}): {}",
-            response.text().await.unwrap_or_default()
-        );
+        return Err(artifact_refusal("artifact publication", response).await);
     }
     Ok(())
 }
@@ -1680,9 +1691,10 @@ mod tests {
 
     use super::{
         body_excerpt, error_chain, finish_job, finish_request, job_liveness, pack_cache_archive,
-        report_end_within, send_heartbeat, start_job, trim_log_for_upload,
-        unpack_archive_from_file, upload_log, upload_log_within, ClaimedJob, JobEnd, JobLiveness,
-        JobStart, FINISH_JOB_TIMEOUT, LOG_UPLOAD_MAX_BYTES, MAX_LOGGED_BODY,
+        publish_artifact, report_end_within, send_heartbeat, stage_artifact, start_job,
+        trim_log_for_upload, unpack_archive_from_file, upload_log, upload_log_within,
+        AnsweredTooLarge, ClaimedJob, JobEnd, JobLiveness, JobStart, FINISH_JOB_TIMEOUT,
+        LOG_UPLOAD_MAX_BYTES, MAX_LOGGED_BODY,
     };
 
     /// The cache half of `executor`'s
@@ -1717,7 +1729,7 @@ mod tests {
         };
 
         let archive = output.path().join("target.tar");
-        pack_cache_archive(&workspace, &["target".to_string()], &archive)
+        pack_cache_archive(&workspace, &["target".to_string()], &archive, None)
             .expect("target must pack");
         assert!(
             !carries_secret(&archive),
@@ -1728,7 +1740,7 @@ mod tests {
             let archive = output
                 .path()
                 .join(format!("{}.tar", declared.replace('/', "-")));
-            let error = pack_cache_archive(&workspace, &[declared.to_string()], &archive)
+            let error = pack_cache_archive(&workspace, &[declared.to_string()], &archive, None)
                 .expect_err("a declared path resolving out of the workspace must be refused");
             assert!(
                 format!("{error:#}").contains("leaves the CI workspace"),
@@ -1855,6 +1867,32 @@ mod tests {
             }
         });
         FakeServer { url, requests }
+    }
+
+    /// Whoever answers an artifact with `413`, and at which step, the job fails for
+    /// it and its log has the answer. Another answer is not one about the size.
+    #[tokio::test]
+    async fn an_artifact_answered_with_413_is_told_from_another_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("artifact.tar");
+        tokio::fs::write(&archive, b"packed").await.unwrap();
+        let client = reqwest::Client::new();
+        let job = ClaimedJob::from(7);
+        let of_a_proxy = "<html>413 Request Entity Too Large</html>";
+        for (status, too_large) in [
+            ("413 Payload Too Large", true),
+            ("502 Bad Gateway", false),
+            ("403 Forbidden", false),
+        ] {
+            let server = spawn_fake_server(status, of_a_proxy).await;
+            let staged = stage_artifact(&client, &server.url, 1, job, "t", &archive).await;
+            let published = publish_artifact(&client, &server.url, 1, job, "t", "a", "p").await;
+            for refused in [staged.unwrap_err(), published.unwrap_err()] {
+                assert_eq!(refused.is::<AnsweredTooLarge>(), too_large, "{refused:#}");
+                let said = refused.to_string();
+                assert!(said.contains(status) && said.contains(of_a_proxy), "{said}");
+            }
+        }
     }
 
     /// A listener that owns its port and severs every accepted connection.
@@ -2240,7 +2278,7 @@ mod archive_upload_tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{save_cache, upload_cache_archive, ClaimedJob, UPLOAD_ARCHIVE_MAX_BYTES};
+    use super::save_cache;
 
     /// One recorded request: the raw head, and the body the head declared.
     struct Recorded {
@@ -2345,6 +2383,7 @@ mod archive_upload_tests {
             "deps-v1",
             &["target".to_string()],
             &workspace,
+            None,
         )
         .await
         .expect("the cache upload must succeed");
@@ -2381,39 +2420,64 @@ mod archive_upload_tests {
         );
     }
 
-    /// An archive over the ceiling the route declares never reaches the wire,
-    /// and the runner says why in a sentence the job log can carry.
+    /// An archive past the limit never reaches the wire, and the runner says why
+    /// in a sentence the job log can carry.
     #[tokio::test]
-    async fn an_over_ceiling_archive_is_refused_before_it_is_sent() {
+    async fn an_archive_past_the_limit_is_not_sent() {
         let server = spawn_recording_server().await;
-        let archive = tempfile::NamedTempFile::new().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("job-7");
+        std::fs::create_dir_all(workspace.join("target")).unwrap();
+        std::fs::write(workspace.join("target/dep.rlib"), vec![0; 1024 * 1024]).unwrap();
 
-        let error = upload_cache_archive(
+        let error = save_cache(
             &reqwest::Client::new(),
             &server.url,
             4,
-            ClaimedJob::from(7),
+            7,
             "token",
             "deps-v1",
-            archive.path(),
-            UPLOAD_ARCHIVE_MAX_BYTES + 1,
+            &["target".to_string()],
+            &workspace,
+            Some(64 * 1024),
         )
         .await
-        .expect_err("an over-ceiling archive must not be uploaded");
+        .expect_err("an archive past the limit must not be uploaded");
 
-        let rendered = format!("{error:#}");
         assert!(
-            rendered.contains(&UPLOAD_ARCHIVE_MAX_BYTES.to_string()),
-            "the refusal must name the ceiling: {rendered}"
-        );
-        assert!(
-            rendered.contains("nothing was uploaded"),
-            "the refusal must say the cache was left alone: {rendered}"
+            rg_process::archive_limit::refusal(&error).is_some(),
+            "{error:#}"
         );
         assert!(
             server.requests().is_empty(),
             "an archive the server would refuse was still put on the wire"
         );
+        assert!(!crate::workspace::cache_archive_path(&workspace).exists());
+    }
+
+    /// The limit is on the writing: what does not fit is never on the disk.
+    #[test]
+    fn an_archive_past_its_limit_is_not_written_to_its_end() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("job-7");
+        std::fs::create_dir_all(workspace.join("out")).unwrap();
+        std::fs::write(workspace.join("out/large"), vec![0; 4 * 1024 * 1024]).unwrap();
+        let archive = root.path().join("archive.tar");
+        let paths = ["out".to_string()];
+        let most = 64 * 1024;
+
+        let of_a_cache = super::pack_cache_archive(&workspace, &paths, &archive, Some(most));
+        assert!(rg_process::archive_limit::refusal(&of_a_cache.unwrap_err()).is_some());
+        assert!(std::fs::metadata(&archive).unwrap().len() <= most);
+
+        let of_an_artifact =
+            crate::executor::pack_artifact(&workspace, &paths, &archive, Some(most));
+        assert!(rg_process::archive_limit::refusal(&of_an_artifact.unwrap_err()).is_some());
+        assert!(std::fs::metadata(&archive).unwrap().len() <= most);
+
+        let len = super::pack_cache_archive(&workspace, &paths, &archive, None).unwrap();
+        assert!(len > 4 * 1024 * 1024);
+        assert_eq!(std::fs::metadata(&archive).unwrap().len(), len);
     }
 }
 

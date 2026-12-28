@@ -42,7 +42,7 @@ export function checkPrivateForkSources(production) {
         : call[1] === 'bring_from_fork'
           ? [`${SERVICE}:create_pr`, `${HELD}:follow_with`]
         : call[1] === 'move_head'
-          ? [`${SOURCE}:refresh_open_heads`, `${SOURCE}:advance_open_heads`]
+          ? [`${SOURCE}:refresh_open_heads`, `${SOURCE}:advance_open_heads`, `${HELD}:follow_opened`]
         : ['compare_and_swap_open_head_sha', 'move_open_head_without_consent'].includes(call[1])
           ? [`${SOURCE}:move_head`] : [];
       if (!allowed.includes(key)) failures.push(`${key}: unreviewed ${call[1]} source-publication path`);
@@ -75,6 +75,11 @@ export function checkPrivateForkSources(production) {
     // `?`: a head that could not be held never reaches the row.
     requireBefore(`${SOURCE}:${name}`, 'hold(pr.clone()).await?', 'move_head(');
   }
+  // A pull request that is opened again goes to a tip its source may still show, and
+  // only once the base holds it.
+  requireBefore(`${HELD}:readable_source`, 'fork_source::resolve(', 'repository_namespace(');
+  requireBefore(`${HELD}:follow_opened`, 'readable_source(', 'branch_tip(');
+  requireBefore(`${HELD}:follow_opened`, 'follow_with(db, repo_root, &pr, &tip).await?', 'move_head(');
   requireBefore(`${SOURCE}:cached_is_live`, 'is_live(', 'verdicts.insert(');
   for (const check of ['deleted_at.is_some()', 'is_usable()', 'can_write_repo(']) {
     requireBefore(`${SOURCE}:may_publish`, check);

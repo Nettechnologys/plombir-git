@@ -141,6 +141,7 @@ async fn seed(
 
     let (mine, mine_token) = rg_db::ops::runner_ops::register_runner(
         db,
+        None,
         repo_id,
         "foreign-mine",
         "[]",
@@ -152,6 +153,7 @@ async fn seed(
     .expect("register the owning runner");
     let (stranger, stranger_token) = rg_db::ops::runner_ops::register_runner(
         db,
+        None,
         repo_id,
         "foreign-stranger",
         "[]",

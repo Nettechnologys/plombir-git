@@ -267,6 +267,99 @@ async fn an_object_sent_across_the_removal_is_not_stored() {
     h.server.abort();
 }
 
+async fn rename_the_repository(h: &Harness) {
+    let repo_root = h.dir.path().join("repos");
+    let store = Arc::new(rg_core::blob_storage::LocalBlobStorage::new(&repo_root));
+    let images = rg_core::package_registry::oci::storage::OciStorage::from_backend(
+        store.clone(),
+        h.dir.path().join("oci-uploads"),
+        None,
+    );
+    let nobody = rg_core::audit::AuditActor::none();
+    rg_core::repo::service::rename_repo(
+        &h.db,
+        OWNER,
+        REPO,
+        "renamed",
+        Default::default(),
+        &repo_root,
+        store.as_ref(),
+        &images,
+        &rg_core::audit::AuditEvent::new(&nobody, "test", None, None, None, None, None),
+    )
+    .await
+    .expect("rename the repository");
+}
+
+/// card_cd66e248dc01: a push of many objects takes as long as it takes, and the
+/// repository may be renamed meanwhile. Nobody lost their access by that, and
+/// every object goes where the repository is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_session_goes_on_after_its_repository_was_renamed() {
+    use sha2::Digest;
+
+    let h = harness().await;
+    let put = |payload: &[u8]| {
+        let oid = hex::encode(sha2::Sha256::digest(payload));
+        let mut request = packet(format!("put-object {oid}\n").as_bytes());
+        request.extend_from_slice(&packet(format!("size={}\n", payload.len()).as_bytes()));
+        request.extend_from_slice(b"0001");
+        (oid, request)
+    };
+    let mut download = Transfer::open(&h, "download").await;
+    let mut upload = Transfer::open(&h, "upload").await;
+    let halfway = b"half of it came before the rename";
+    let (first, request) = put(halfway);
+    upload.send(request).await;
+    upload.send(packet(&halfway[..9])).await;
+    let repo_root = h.dir.path().join("repos");
+    let receiving = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !walk(&repo_root)
+            .iter()
+            .any(|name| name.starts_with(".tmp_"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(receiving.is_ok(), "baseline: the upload never started");
+
+    rename_the_repository(&h).await;
+    let mut rest = packet(&halfway[9..]);
+    rest.extend_from_slice(b"0000");
+    upload.send(rest).await;
+    let answer = upload.answer().await;
+    assert!(answer.contains("status 200"), "{answer:?}");
+    let after = b"all of it came after the rename";
+    let (second, mut request) = put(after);
+    request.extend_from_slice(&packet(after));
+    request.extend_from_slice(b"0000");
+    upload.send(request).await;
+    let answer = upload.answer().await;
+    assert!(answer.contains("status 200"), "{answer:?}");
+
+    for (oid, payload) in [(&first, &halfway[..]), (&second, &after[..])] {
+        let size = payload.len();
+        let there = upload.batch(oid, size).await;
+        assert!(there.contains(&format!("{oid} {size} noop")), "{there:?}");
+        let mut request = packet(format!("get-object {oid}\n").as_bytes());
+        request.extend_from_slice(b"0000");
+        download.send(request).await;
+        let answer = download.answer().await;
+        let bytes = String::from_utf8_lossy(payload);
+        assert!(answer.contains(&*bytes), "{answer:?}");
+    }
+    let old_place = repo_root.join(format!("{OWNER}.lfs")).join(REPO);
+    assert!(!old_place.exists(), "a directory under the name it had");
+    assert!(
+        !walk(&repo_root)
+            .iter()
+            .any(|name| name.starts_with(".tmp_")),
+        "a spool was left behind"
+    );
+    h.server.abort();
+}
+
 /// The name of every file under `root`.
 fn walk(root: &std::path::Path) -> Vec<String> {
     let mut names = Vec::new();

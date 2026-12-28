@@ -52,22 +52,22 @@ const PINNED_STEPS = [
   {
     workflow: 'regression.yml',
     job: 'postgres-smoke',
-    run: 'cargo test -p rg-db -j 6 --test integration server_migration_serialization:: -- --ignored --nocapture',
+    run: 'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration server_migration_serialization:: -- --ignored --nocapture',
   },
   {
     workflow: 'regression.yml',
     job: 'postgres-smoke',
-    run: 'cargo test -p rg-db -j 6 --test integration password_reset_token_single_use:: -- --nocapture',
+    run: 'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration password_reset_token_single_use:: -- --nocapture',
   },
   {
     workflow: 'regression.yml',
     job: 'mysql-smoke',
-    run: 'cargo test -p rg-db -j 6 --test integration server_migration_serialization:: -- --ignored --nocapture',
+    run: 'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration server_migration_serialization:: -- --ignored --nocapture',
   },
   {
     workflow: 'regression.yml',
     job: 'mysql-smoke',
-    run: 'cargo test -p rg-db -j 6 --test integration password_reset_token_single_use:: -- --nocapture',
+    run: 'cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --test integration password_reset_token_single_use:: -- --nocapture',
   },
   {
     workflow: 'regression.yml',

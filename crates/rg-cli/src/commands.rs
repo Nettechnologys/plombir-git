@@ -509,7 +509,7 @@ pub(crate) async fn reset_mfa_of(
         .await
         .context("look the account up")?
         .ok_or_else(|| anyhow::anyhow!("no account named `{username}`"))?;
-    let reset = rg_core::user::account::reset_mfa(db, user.id)
+    let reset = rg_core::user::account::reset_mfa(db, None, user.id)
         .await
         .with_context(|| format!("reset the second factors of `{username}`"))?;
     rg_core::audit::record(
