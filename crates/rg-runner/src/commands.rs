@@ -25,7 +25,7 @@ use crate::executor::{
 };
 use crate::job_mark::{retire_job, stop_abandoned_jobs, JobMark};
 use crate::workspace::{
-    job_artifact_path, keep_sweeping, prepare_jobs_directory, sweep_stale_job_entries, Unremoved,
+    job_artifact_path, keep_sweeping, prepare_directories, sweep_stale_job_entries, Unremoved,
     MAX_EXTERNAL_JOB_TIMEOUT_SECS, STALE_JOB_ENTRY_AGE,
 };
 
@@ -597,7 +597,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
     // Install before the startup sweep: cache archives, workspaces, artifact
     // spools and every child job process inherit this process-wide policy.
     state_permissions.install();
-    prepare_jobs_directory()?;
+    prepare_directories(state_permissions)?;
     tracing::info!(
         state_permissions = %state_permissions,
         umask = %format!("{:04o}", state_permissions.umask()),

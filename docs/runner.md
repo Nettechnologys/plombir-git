@@ -210,9 +210,14 @@ question for a job. If the container is gone for good, delete the job's
 - anything on a file system without file locks. The runner warns about it when
   the job starts.
 
-Runners of several accounts on one machine need a `TMPDIR` of their own each. One
-that cannot write to the `plombir-git-runner/jobs` of another does not start and
-names the directory.
+Runners of several accounts on one machine need a `TMPDIR` of their own each. A
+runner starts only where `plombir-git-runner` in it, and `jobs` and `tool-caches`
+in that, belong to its own account and not everybody may write to them: whoever
+writes there decides what its jobs run. Otherwise it names the directory and ends.
+Where the group may write, as an account with the umask `002` leaves it, the group
+loses that right and the runner starts, unless
+[`state_permissions`](#runnertoml) is `"group-writable"`: then it keeps it. A runner in a container
+works in a directory from outside only as the account that directory belongs to.
 
 Files of a job that were left behind and are two days old are deleted when a runner starts and every six hours while it runs. What
 it cannot delete, such as files a container wrote as root, it says once in its log.

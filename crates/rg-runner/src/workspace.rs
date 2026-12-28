@@ -277,29 +277,29 @@ fn is_stale(metadata: &std::fs::Metadata, older_than: Duration) -> bool {
         .is_some_and(|age| age >= older_than)
 }
 
-/// Make the directory of the jobs and see that this runner may work in it.
-///
-/// Another account on the machine may have made it, in the `/tmp` they share, and
-/// every job would fail there with a permission error of its own.
-pub(crate) fn prepare_jobs_directory() -> anyhow::Result<()> {
-    prepare_jobs_directory_in(&std::env::temp_dir())
+/// Make the directories the runner works in and see that they are its own
+/// ([`crate::own_directory`]). Another account on the machine may have made them,
+/// in the `/tmp` they share.
+pub(crate) fn prepare_directories(
+    state_permissions: rg_process::StateCreationPermissions,
+) -> anyhow::Result<()> {
+    prepare_directories_in(&cleanup_root(), state_permissions)
 }
 
-fn prepare_jobs_directory_in(temp_root: &Path) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-
-    let jobs = jobs_root_in(temp_root);
-    let probe = jobs.join(format!(".{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&jobs)
-        .and_then(|()| std::fs::create_dir(&probe))
-        .and_then(|()| std::fs::remove_dir(&probe))
-        .with_context(|| {
-            format!(
-                "this runner cannot work in `{}`. If a runner of another account on this machine \
-                 made that directory, set TMPDIR to a directory of its own for each of them",
-                jobs.display()
-            )
-        })
+fn prepare_directories_in(
+    temp_root: &Path,
+    state_permissions: rg_process::StateCreationPermissions,
+) -> anyhow::Result<()> {
+    let own = Path::new(RUNNER_DIRECTORY);
+    crate::own_directory::make_own(
+        temp_root,
+        &[
+            own,
+            &own.join(JOBS_DIRECTORY),
+            &own.join(TOOL_CACHES_DIRECTORY),
+        ],
+        state_permissions == rg_process::StateCreationPermissions::GroupWritable,
+    )
 }
 
 /// Where whoever cleans up after another runner looks for its jobs: the root
@@ -713,7 +713,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let temp = tempfile::tempdir().unwrap();
-        super::prepare_jobs_directory_in(temp.path()).unwrap();
+        super::prepare_directories_in(temp.path(), Default::default()).unwrap();
         let jobs = super::jobs_root_in(temp.path());
         assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0);
 
@@ -725,7 +725,7 @@ mod tests {
             eprintln!("skipped: this account may write anywhere");
             return;
         }
-        let refused = super::prepare_jobs_directory_in(temp.path()).unwrap_err();
+        let refused = super::prepare_directories_in(temp.path(), Default::default()).unwrap_err();
         may_write(0o755);
         let refused = format!("{refused:#}");
         assert!(refused.contains(&jobs.display().to_string()), "{refused}");
