@@ -21,12 +21,12 @@ use sea_orm::{ConnectionTrait, Set};
 
 use crate::common;
 
-struct Outcome {
-    success: bool,
-    output: String,
+pub(crate) struct Outcome {
+    pub(crate) success: bool,
+    pub(crate) output: String,
 }
 
-fn git(cwd: &Path, args: &[&str], ssh_command: Option<&str>) -> Outcome {
+pub(crate) fn git(cwd: &Path, args: &[&str], ssh_command: Option<&str>) -> Outcome {
     let mut env = vec![
         ("GIT_AUTHOR_NAME", "ssh policy"),
         ("GIT_AUTHOR_EMAIL", "ssh-policy@example.com"),
@@ -61,9 +61,9 @@ fn commit(work: &Path, file: &str, contents: &str) -> String {
 }
 
 /// One account with a registered key, and the `GIT_SSH_COMMAND` that uses it.
-struct Person {
-    id: i64,
-    ssh_command: String,
+pub(crate) struct Person {
+    pub(crate) id: i64,
+    pub(crate) ssh_command: String,
 }
 
 async fn person(db: &sea_orm::DatabaseConnection, dir: &Path, name: &str) -> Person {
@@ -105,17 +105,22 @@ async fn person(db: &sea_orm::DatabaseConnection, dir: &Path, name: &str) -> Per
 
 /// A server with one repository, `owner/policy.git`, holding one commit on
 /// `main`, and a working copy of it whose `origin` is the SSH address.
-struct Fixture {
+pub(crate) struct Fixture {
     _dir: tempfile::TempDir,
-    db: sea_orm::DatabaseConnection,
-    server: common::TestSshServer,
-    bare: PathBuf,
-    work: PathBuf,
-    repo_id: i64,
-    owner: Person,
+    pub(crate) db: sea_orm::DatabaseConnection,
+    pub(crate) server: common::TestSshServer,
+    pub(crate) bare: PathBuf,
+    pub(crate) work: PathBuf,
+    pub(crate) repo_id: i64,
+    pub(crate) owner: Person,
 }
 
 async fn fixture() -> Fixture {
+    fixture_giving_git(300).await
+}
+
+/// [`fixture`], where an exchange may take so many seconds.
+pub(crate) async fn fixture_giving_git(git_stream_timeout_secs: u64) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let db = rg_db::connect_with_pool(
         &format!("sqlite://{}?mode=rwc", dir.path().join("test.db").display()),
@@ -139,7 +144,7 @@ async fn fixture() -> Fixture {
         db: db.clone(),
         db_write: db.clone(),
         instance_settings: Default::default(),
-        git_stream_timeout_secs: 300,
+        git_stream_timeout_secs,
         git_idle_timeout_secs: 30,
         post_push: None,
         lfs: None,
@@ -178,7 +183,7 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    async fn push(&self, who: &Person, refspecs: &[&str]) -> Outcome {
+    pub(crate) async fn push(&self, who: &Person, refspecs: &[&str]) -> Outcome {
         let mut args = vec!["push", "origin"];
         args.extend_from_slice(refspecs);
         let (work, command) = (self.work.clone(), who.ssh_command.clone());
