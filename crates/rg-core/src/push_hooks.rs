@@ -620,6 +620,7 @@ struct Move {
 /// branch lives in a different repository than the one that received the push.
 /// Carrying the identity is what keeps the pipeline, the webhooks and the watch
 /// fan-out pointed at the repository whose branch actually moved.
+#[derive(Clone)]
 struct HookTarget {
     repo_id: i64,
     /// The account that owns the repository personally, and is told about its
@@ -717,7 +718,11 @@ async fn resolve_hook_target(
     // the repository to itself, so to get a share of it is to see it finished.
     // One that takes longer, or a directory that is missing for another reason, is
     // what the hooks themselves have to report.
-    if matches!(&found, Ok(Some(target)) if !target.path.exists()) {
+    let is_missing = match &found {
+        Ok(Some(target)) => matches!(tokio::fs::try_exists(&target.path).await, Ok(false)),
+        _ => false,
+    };
+    if is_missing {
         let moved = crate::operation_lock::share_for_upload(repo_root, repo_id).await;
         if moved.is_ok() {
             found = read_hook_target(db, repo_root, repo_id).await;
@@ -738,6 +743,13 @@ async fn resolve_hook_target(
             None
         }
     }
+}
+
+/// `target` as it is now, if the repository has moved on since that was read. What
+/// was looked for where it was is missing there, or is of whoever has its name now.
+async fn moved_since(params: &PostPushParams<'_>, target: &HookTarget) -> Option<HookTarget> {
+    let now = resolve_hook_target(params.db, params.repo_root, target.repo_id).await?;
+    (now.path != target.path).then_some(now)
 }
 
 async fn read_hook_target(
@@ -1046,7 +1058,7 @@ async fn run_ref_move_hooks(
             );
         } else if depth == 0 && pipelines.is_full() {
             leave_out_of_push(params, &target, &update, sender_id, &mut pipelines).await;
-        } else if trigger_ci_for_push(params, &target, &update, sender_id).await && depth == 0 {
+        } else if trigger_ci_for_push(params, &mut target, &update, sender_id).await && depth == 0 {
             pipelines.count_started();
         }
 
@@ -1750,6 +1762,12 @@ async fn hold_head_of_branch<'a>(
     if now.as_deref() != new_head {
         return Ok(HeadConsent::Superseded);
     }
+    // Asked after the branch was read: if it still is where it was read, that was
+    // the branch of this repository, and not of another one that took its name.
+    let place = read_hook_target(params.db, params.repo_root, target.repo_id).await?;
+    if place.is_none_or(|place| place.path != target.path) {
+        anyhow::bail!("the repository was moved while its branch was read");
+    }
     // Without a branch there is nothing to merge. Whoever brings it back is asked
     // about then.
     let Some(new_head) = new_head else {
@@ -1842,7 +1860,21 @@ async fn synchronize_pull_requests(
 ) -> SynchronizedPullRequests {
     let is_triggering = !matches!(pull_request_runs, PullRequestRuns::None);
     let mut outcome = SynchronizedPullRequests::default();
-    match synchronize_open_pr_heads(params, target, branch_name, update, mover, &|| {}).await {
+    let synchronize = |target| async move {
+        synchronize_open_pr_heads(params, target, branch_name, update, mover, &|| {}).await
+    };
+    let mut synchronized = synchronize(target).await;
+    // Once more where it is now. What was moved before stays this run's.
+    let moved_on = moved_since(params, target).await;
+    let target = moved_on.as_ref().unwrap_or(target);
+    if moved_on.is_some() {
+        let moved = synchronized.map(|before| before.moved).unwrap_or_default();
+        synchronized = synchronize(target).await.map(|mut now| {
+            now.moved.extend(moved);
+            now
+        });
+    }
+    match synchronized {
         Ok(mut synchronized) => {
             if let Some(only) = only {
                 // The others had their run, unless this one is what moved them: they
@@ -2145,35 +2177,31 @@ fn push_failure_params<'a>(
     }
 }
 
-/// Section 1 of the post-push hook: trigger a CI pipeline when a
-/// `.plombir-git-ci.yml` is present at the pushed commit, then fan out the
-/// real-time owner notification and the optional SMTP email.
-///
-/// Whether there is a pipeline now, be it the one that failed on its configuration.
-///
-/// `sender_id` is whose the move is, as every webhook about it says.
-async fn trigger_ci_for_push(
+/// What became of the pipeline of a push.
+enum PushPipeline {
+    Started(i64),
+    /// Nothing in the commit is for this push.
+    NotWanted,
+    /// Whether it wants one could not be read.
+    Unreadable(anyhow::Error),
+    Refused(anyhow::Error),
+}
+
+/// Start the pipeline that the commit of `update` wants, read where `target` is.
+async fn start_push_pipeline(
     params: &PostPushParams<'_>,
     target: &HookTarget,
     update: &RefUpdate,
     sender_id: Option<i64>,
-) -> bool {
-    let has_ci_config = match params
+) -> PushPipeline {
+    let has_ci_config = params
         .ci_engine
         .has_ci_config_checked_async(&target.path, &update.new_sha)
-        .await
-    {
-        Ok(present) => present,
-        Err(error) => {
-            tracing::warn!(
-                repo = %target.path.display(),
-                "CI gate: cannot open repository, treating the commit as having no CI config: {error:#}"
-            );
-            return false;
-        }
-    };
-    if !has_ci_config {
-        return false;
+        .await;
+    match has_ci_config {
+        Ok(true) => {}
+        Ok(false) => return PushPipeline::NotWanted,
+        Err(error) => return PushPipeline::Unreadable(error),
     }
     let started = params.ci_engine.trigger_pipeline_sent_by(
         crate::ci::TriggerPipelineParams {
@@ -2207,20 +2235,57 @@ async fn trigger_ci_for_push(
         },
         sender_id,
     );
-    let pipeline_id = match started.await {
-        Ok(pipeline_id) => pipeline_id,
-        Err(error)
-            if error
-                .downcast_ref::<crate::ci::NoMatchingCiJobs>()
-                .is_some() =>
-        {
+    match started.await {
+        Ok(pipeline_id) => PushPipeline::Started(pipeline_id),
+        Err(error) if error.is::<crate::ci::NoMatchingCiJobs>() => {
             tracing::info!(
                 ref_name = %update.refname,
                 "CI config selected no jobs for this push"
             );
+            PushPipeline::NotWanted
+        }
+        Err(error) => PushPipeline::Refused(error),
+    }
+}
+
+/// Section 1 of the post-push hook: trigger a CI pipeline when a
+/// `.plombir-git-ci.yml` is present at the pushed commit, then fan out the
+/// real-time owner notification and the optional SMTP email.
+///
+/// Whether there is a pipeline now, be it the one that failed on its configuration.
+/// `target` is where the repository is after that: nobody comes back for a push
+/// whose pipeline was missed because of a rename.
+///
+/// `sender_id` is whose the move is, as every webhook about it says.
+async fn trigger_ci_for_push(
+    params: &PostPushParams<'_>,
+    target: &mut HookTarget,
+    update: &RefUpdate,
+    sender_id: Option<i64>,
+) -> bool {
+    let mut pipeline = start_push_pipeline(params, target, update, sender_id).await;
+    let was_read = !matches!(pipeline, PushPipeline::Unreadable(_));
+    let is_missed = !was_read || matches!(pipeline, PushPipeline::Refused(_));
+    if is_missed && !is_no_commit(&update.new_sha) {
+        let now = resolve_hook_target(params.db, params.repo_root, target.repo_id).await;
+        // A rename that was given up leaves it where it was.
+        if let Some(now) = now.filter(|now| !was_read || now.path != target.path) {
+            *target = now;
+            pipeline = start_push_pipeline(params, target, update, sender_id).await;
+        }
+    }
+    let target = &*target;
+    let pipeline_id = match pipeline {
+        PushPipeline::Started(pipeline_id) => pipeline_id,
+        PushPipeline::NotWanted => return false,
+        PushPipeline::Unreadable(error) => {
+            tracing::warn!(
+                repo = %target.path.display(),
+                "CI gate: cannot open repository, treating the commit as having no CI config: {error:#}"
+            );
             return false;
         }
-        Err(error) => {
+        PushPipeline::Refused(error) => {
             let published = crate::ci::publish_configuration_failure(
                 push_failure_params(params, target, update, sender_id),
                 &error,
@@ -2334,13 +2399,19 @@ async fn compensate_pipeline_created_after_ref_deletion(
     let Some(ref_kind) = ref_kind(&update.refname) else {
         return false;
     };
-    let path = target.path.clone();
-    let ref_name = update.refname.clone();
-    match crate::blocking::run_blocking_git("verify CI pipeline ref", move || {
-        git_ref_exists(&path, &ref_name)
-    })
-    .await
-    {
+    let is_there = |target: &HookTarget| {
+        let (path, ref_name) = (target.path.clone(), update.refname.clone());
+        crate::blocking::run_blocking_git("verify CI pipeline ref", move || {
+            git_ref_exists(&path, &ref_name)
+        })
+    };
+    let mut answer = is_there(target).await;
+    if !matches!(answer, Ok(true)) {
+        if let Some(now) = moved_since(params, target).await {
+            answer = is_there(&now).await;
+        }
+    }
+    match answer {
         Ok(true) => false,
         Ok(false) => {
             cancel_deleted_ref_pipeline(
@@ -3036,7 +3107,8 @@ mod tests {
             "0123456789012345678901234567890123456789",
         );
 
-        trigger_ci_for_push(&params, &target, &update, None).await;
+        let mut target = HookTarget::clone(&target);
+        trigger_ci_for_push(&params, &mut target, &update, None).await;
 
         let (pipelines, total) =
             rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, target.repo_id, 0, 10)
@@ -4523,6 +4595,145 @@ mod tests {
 
     fn both_at(head: &str) -> Vec<(i64, String)> {
         vec![(1, head.to_string()), (2, head.to_string())]
+    }
+
+    impl Lag {
+        /// The repository is renamed, and another one takes its name, without
+        /// a branch.
+        async fn is_renamed(&self) {
+            use rg_db::entities::repository;
+            use sea_orm::ActiveModelTrait;
+
+            let path = &self.target.path;
+            std::fs::rename(path, path.with_file_name("moved.git")).expect("move the directory");
+            git(&["init", "-q", "--bare", path.to_str().unwrap()], None);
+            repository::ActiveModel {
+                id: Set(self.target.repo_id),
+                name: Set("moved".to_string()),
+                ..Default::default()
+            }
+            .update(&self.db)
+            .await
+            .expect("say so in the row");
+        }
+    }
+
+    /// Has the repository renamed when it is first asked what a commit wants.
+    struct RenamedAtTheGate<'a> {
+        lag: &'a Lag,
+        is_renamed: std::sync::atomic::AtomicBool,
+    }
+
+    impl CiTrigger for RenamedAtTheGate<'_> {
+        fn has_ci_config(&self, _repo_path: &Path, _commit_sha: &str) -> bool {
+            unreachable!("the hooks ask the checked form")
+        }
+
+        fn has_ci_config_checked_async<'a>(
+            &'a self,
+            repo_path: &'a Path,
+            commit_sha: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if !self
+                    .is_renamed
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.lag.is_renamed().await;
+                }
+                crate::ci::has_ci_config_checked(repo_path, commit_sha)?;
+                Ok(true)
+            })
+        }
+
+        fn has_workflow_for_event(&self, _query: crate::ci::WorkflowEventQuery<'_>) -> bool {
+            unreachable!("a push is no event of its own")
+        }
+
+        fn trigger_pipeline<'a>(
+            &'a self,
+            params: crate::ci::TriggerPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<i64>> + Send + 'a>>
+        {
+            PullRequestCi.trigger_pipeline(params)
+        }
+
+        fn resume_pipeline<'a>(
+            &'a self,
+            _params: crate::ci::ResumePipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
+        {
+            unreachable!("the test never resumes a pipeline")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_push_gets_its_pipeline_when_the_repository_is_renamed_meanwhile() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let server = lag.server();
+        let ci = RenamedAtTheGate {
+            lag: &lag,
+            is_renamed: Default::default(),
+        };
+        let params = PostPushParams {
+            ci_engine: &ci,
+            ..lag.params(&server)
+        };
+        let mut target = HookTarget::clone(&lag.target);
+        let update = branch_move(&lag.recorded, &lag.tip);
+
+        assert!(trigger_ci_for_push(&params, &mut target, &update, None).await);
+        assert_eq!(target.name, "moved", "what follows is told the old name");
+        let started = rg_db::entities::pipeline::Entity::find()
+            .all(&lag.db)
+            .await
+            .expect("read the pipelines");
+        let started: Vec<_> = started
+            .iter()
+            .map(|started| (started.ref_name.as_str(), started.status.as_str()))
+            .collect();
+        assert_eq!(started, [("refs/heads/feature", "pending")]);
+    }
+
+    /// The other repository has no such branch, and that is not to be taken for the
+    /// end of this one's.
+    #[tokio::test]
+    async fn pull_requests_follow_their_branch_when_the_repository_is_renamed_meanwhile() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let server = lag.server();
+        let params = lag.params(&server);
+        let update = branch_move(&lag.recorded, &lag.tip);
+        lag.is_renamed().await;
+
+        let misled = synchronize_open_pr_heads(
+            &params,
+            &lag.target,
+            "feature",
+            &update,
+            HeadMover::Pusher,
+            &|| {},
+        );
+        let misled = misled.await.expect("the pull requests are read");
+        assert_eq!((misled.unheld.len(), misled.moved.len()), (2, 0));
+        let recorded = Some(lag.recorded.clone());
+        assert_eq!(lag.heads().await, [recorded.clone(), recorded]);
+
+        synchronize_pull_requests(
+            &params,
+            &lag.target,
+            "feature",
+            &update,
+            None,
+            PullRequestRuns::All,
+            HeadMover::Pusher,
+            None,
+        )
+        .await;
+        let tip = Some(lag.tip.clone());
+        assert_eq!(lag.heads().await, [tip.clone(), tip]);
+        assert_eq!(lag.announced().await, both_at(&lag.tip));
+        assert_eq!(lag.run().await, both_at(&lag.tip));
     }
 
     /// Every server goes over the pull requests once a day, and two of them may
