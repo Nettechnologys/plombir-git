@@ -82,6 +82,125 @@ pub struct CiConfig {
     /// is: `.plombir-git-ci.yml` has no such key.
     #[serde(skip)]
     pub run_name: Option<String>,
+
+    /// The Actions workflows this run is made of, in the order of their files.
+    #[serde(skip)]
+    pub(crate) workflows: Vec<WorkflowRun>,
+}
+
+/// What one Actions workflow file says of the run as a whole.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkflowRun {
+    pub(crate) file: String,
+    /// Its `name:`, or what it goes by without one.
+    pub(crate) label: String,
+    /// Its `run-name:`, rendered.
+    pub(crate) run_name: Option<String>,
+    pub(crate) concurrency: Option<ConcurrencyConfig>,
+}
+
+/// One Actions workflow file, read and checked.
+pub(crate) struct WorkflowPart {
+    pub(crate) run: WorkflowRun,
+    pub(crate) stages: Vec<String>,
+    pub(crate) jobs: IndexMap<String, JobConfig>,
+}
+
+/// An Actions workflow file that cannot be run, and why. The other files of its
+/// event run without it.
+#[derive(Debug, Clone)]
+pub(crate) struct RefusedWorkflow {
+    pub(crate) file: String,
+    pub(crate) reason: String,
+}
+
+impl std::fmt::Display for RefusedWorkflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for RefusedWorkflow {}
+
+/// The stage that the refused files stand in. That of a workflow has its file's
+/// name in front.
+const REFUSED_STAGE: &str = "configuration";
+
+impl CiConfig {
+    /// Put the jobs of one more workflow file behind those of the others.
+    pub(crate) fn add_workflow(&mut self, part: WorkflowPart) {
+        self.stages.get_or_insert_default().extend(part.stages);
+        self.jobs.extend(part.jobs);
+        self.workflows.push(part.run);
+    }
+
+    /// GitHub shows each workflow's run under its own `run-name:`; here every
+    /// workflow one event triggers is one pipeline, so its name is theirs in file
+    /// order — `Deploy staging · CI` — with a workflow that has no `run-name:`
+    /// standing under its `name:`. A pipeline none of them names keeps no name,
+    /// and is shown as before.
+    pub(crate) fn name_run(&mut self) {
+        let runs = &self.workflows;
+        let is_named = runs.iter().any(|run| run.run_name.is_some());
+        let names = runs
+            .iter()
+            .map(|run| run.run_name.as_ref().unwrap_or(&run.label));
+        let names: Vec<&str> = names.map(String::as_str).collect();
+        self.run_name = is_named.then(|| names.join(" · "));
+    }
+
+    /// Have a job that fails with the reason stand for a workflow file, in place of
+    /// the jobs of the file.
+    ///
+    /// It comes first, and none of the others waits for it. It has not the name of a
+    /// job of the file: a check that waits for one of those goes on waiting.
+    pub(crate) fn refuse_workflow(&mut self, refused: RefusedWorkflow) {
+        let RefusedWorkflow { file, reason } = refused;
+        let is_of_it = |job: &JobConfig| job.workflow_file.as_deref() == Some(file.as_str());
+        let gone = self.jobs.values().filter(|job| is_of_it(job));
+        let gone: Vec<String> = gone.filter_map(|job| job.stage.clone()).collect();
+        self.jobs.retain(|_, job| !is_of_it(job));
+        let stages = self.stages.get_or_insert_default();
+        stages.retain(|stage| !gone.contains(stage));
+        if !stages.iter().any(|stage| stage == REFUSED_STAGE) {
+            stages.insert(0, REFUSED_STAGE.to_owned());
+        }
+        if self.workflows.iter().any(|run| run.file == file) {
+            self.workflows.retain(|run| run.file != file);
+            // They agreed with each other, that one included.
+            let mut declared = self.workflows.iter().map(|run| run.concurrency.clone());
+            self.concurrency = declared.find_map(|concurrency| concurrency);
+            self.name_run();
+        }
+
+        for job in self.jobs.values_mut() {
+            job.after_other_workflows = true;
+        }
+        // A file may have a longer name than a job.
+        let start: String = file.chars().take(200).collect();
+        let name = format!("CI configuration: {start}");
+        if let Some(other) = self.jobs.get_mut(&name) {
+            let told = other.refused.get_or_insert_default();
+            told.push('\n');
+            told.push_str(&reason);
+            return;
+        }
+        let before = self.jobs.values().filter(|job| job.refused.is_some());
+        let before = before.count();
+        self.jobs
+            .shift_insert(before, name, JobConfig::refused(reason));
+    }
+
+    /// Why the workflow files that are refused are.
+    pub(crate) fn reasons_refused(&self) -> Vec<&str> {
+        let refused = self.jobs.values().filter_map(|job| job.refused.as_deref());
+        refused.collect()
+    }
+
+    /// Whether no workflow file is left beside the refused ones.
+    pub(crate) fn is_all_refused(&self) -> bool {
+        self.jobs.values().all(|job| job.refused.is_some())
+    }
 }
 
 /// A single CI job configuration.
@@ -206,6 +325,15 @@ pub struct JobConfig {
     /// The `concurrency:` of an Actions job. A native job has none of its own.
     #[serde(skip)]
     pub(crate) concurrency: Option<JobGroup>,
+
+    /// The Actions workflow file the job is written in, or which calls the one it is.
+    #[serde(skip)]
+    pub(crate) workflow_file: Option<String>,
+
+    /// The job stands for a workflow file that cannot be run, and fails with this
+    /// ([`CiConfig::refuse_workflow`]).
+    #[serde(skip)]
+    pub(crate) refused: Option<String>,
 }
 
 /// `jobs.<id>.concurrency`, with its inputs and variables written in as literals:
@@ -258,6 +386,37 @@ pub(crate) struct CallGate {
 const FAIL_FAST: &str = "set -e";
 
 impl JobConfig {
+    fn refused(reason: String) -> Self {
+        Self {
+            stage: Some(REFUSED_STAGE.to_owned()),
+            script: Vec::new(),
+            image: None,
+            only: None,
+            variables: None,
+            when: None,
+            condition: None,
+            environment: None,
+            allow_failure: None,
+            timeout_seconds: None,
+            tags: None,
+            matrix: None,
+            cache: None,
+            artifacts: None,
+            action_templates: None,
+            steps: None,
+            job_context: None,
+            calls: Vec::new(),
+            needs_of_caller: false,
+            after_other_workflows: false,
+            input_variables: Default::default(),
+            actions_matrix: None,
+            matrix_strategy: None,
+            concurrency: None,
+            workflow_file: None,
+            refused: Some(reason),
+        }
+    }
+
     /// The shell program this job runs, fail-fast guaranteed.
     ///
     /// card_38e374f3ed84: this is deliberately the *one* place either config

@@ -4660,6 +4660,9 @@ impl GiteaWorkflow {
                         .filter(|strategy| strategy.matrix.is_some())
                         .map(GiteaStrategy::matrix_strategy),
                     concurrency: job.concurrency.as_ref().map(GiteaConcurrency::of_job),
+                    // Known where the files of one event are put together.
+                    workflow_file: None,
+                    refused: None,
                 },
             );
         }
@@ -4681,6 +4684,7 @@ impl GiteaWorkflow {
             jobs: job_configs,
             actions_workflow: true,
             run_name: None,
+            workflows: Vec::new(),
         })
     }
 
