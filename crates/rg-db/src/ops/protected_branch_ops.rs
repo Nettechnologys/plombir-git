@@ -128,14 +128,14 @@ async fn create_with_push_grants_once(
     model: ActiveModel,
     allowed_push_user_ids: Option<Vec<i64>>,
 ) -> Result<ProtectedBranch> {
-    let transaction =
-        super::administration_ops::begin_in_repository(db, *model.repo_id.as_ref(), by).await?;
+    let transaction = super::administration_ops::begin_naming(
+        db,
+        *model.repo_id.as_ref(),
+        by,
+        allowed_push_user_ids.as_deref().unwrap_or_default(),
+    )
+    .await?;
     let result: Result<ProtectedBranch> = async {
-        user_grants::lock_principals(
-            &transaction,
-            allowed_push_user_ids.as_deref().unwrap_or_default(),
-        )
-        .await?;
         let created = model
             .insert(&transaction)
             .await
@@ -208,9 +208,10 @@ async fn update_with_push_grants_once(
 ) -> Result<Option<ProtectedBranch>> {
     let id = model.id;
     let repo_id = model.repo_id;
-    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
-    user_grants::lock_principals(
-        &transaction,
+    let transaction = super::administration_ops::begin_naming(
+        db,
+        repo_id,
+        by,
         allowed_push_user_ids.as_deref().unwrap_or_default(),
     )
     .await?;

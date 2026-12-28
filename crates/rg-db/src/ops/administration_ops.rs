@@ -14,6 +14,7 @@ use sea_orm::*;
 
 use super::org_ops;
 use crate::entities::{repo_collaborator, repository};
+use crate::user_grants;
 
 /// Whoever asked for the write may not, or not any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -95,11 +96,26 @@ pub async fn begin_in_repository(
     repo_id: i64,
     by: Option<i64>,
 ) -> Result<DatabaseTransaction> {
+    begin_naming(db, repo_id, by, &[]).await
+}
+
+/// [`begin_in_repository`] for a write that names the accounts `named`, which it holds
+/// from here on as well: accounts come before the repository
+/// ([`crate::namespace_locks`]), and a row that names one locks it. The author of a key
+/// or a webhook is named in it, so `by` is among them.
+pub(super) async fn begin_naming(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    by: Option<i64>,
+    named: &[i64],
+) -> Result<DatabaseTransaction> {
     let Some(by) = by else {
-        return db
+        let transaction = db
             .begin()
             .await
-            .context("db: begin a write to a repository");
+            .context("db: begin a write to a repository")?;
+        user_grants::lock_principals(&transaction, named).await?;
+        return Ok(transaction);
     };
     let org_id = organization_of(db, repo_id).await?;
     let transaction = db
@@ -109,6 +125,7 @@ pub async fn begin_in_repository(
     if let Some(org_id) = org_id {
         org_ops::lock_org(&transaction, org_id).await?;
     }
+    user_grants::lock_principals(&transaction, &[named, &[by]].concat()).await?;
     if let Err(refusal) = ask_again(&transaction, repo_id, org_id, Asker::Administrator(by)).await {
         transaction
             .rollback()

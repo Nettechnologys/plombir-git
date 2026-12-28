@@ -77,10 +77,14 @@ async fn create_with_approvers_once(
     model: ci_environment::ActiveModel,
     allowed_approver_ids: Vec<i64>,
 ) -> Result<ci_environment::Model> {
-    let transaction =
-        super::administration_ops::begin_in_repository(db, *model.repo_id.as_ref(), by).await?;
+    let transaction = super::administration_ops::begin_naming(
+        db,
+        *model.repo_id.as_ref(),
+        by,
+        &allowed_approver_ids,
+    )
+    .await?;
     let result: Result<ci_environment::Model> = async {
-        user_grants::lock_principals(&transaction, &allowed_approver_ids).await?;
         let created = model
             .insert(&transaction)
             .await
@@ -177,8 +181,8 @@ async fn update_with_approvers_once(
     updated_at: chrono::DateTime<chrono::Utc>,
     allowed_approver_ids: Vec<i64>,
 ) -> Result<Option<ci_environment::Model>> {
-    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
-    user_grants::lock_principals(&transaction, &allowed_approver_ids).await?;
+    let transaction =
+        super::administration_ops::begin_naming(db, repo_id, by, &allowed_approver_ids).await?;
     ci_environment::Entity::update_many()
         .col_expr(
             ci_environment::Column::UpdatedAt,
