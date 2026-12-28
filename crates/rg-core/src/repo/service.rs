@@ -863,25 +863,6 @@ pub async fn readers_among(
     Ok(readers)
 }
 
-/// Check whether `actor_id` (None = anonymous) can read `owner/repo`.
-/// Takes into account: public repos, private repos (owner + collaborators + org members).
-///
-/// "No such repository" is returned as a typed [`crate::error::NotFound`], not
-/// as an anonymous `anyhow!`: the caller has to tell it apart from "the lookup
-/// itself failed", and with both flattened into a bare `anyhow::Error` the git
-/// transport answered `404 repository not found` to a database outage.
-pub async fn can_read(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-    actor_id: Option<i64>,
-) -> Result<bool> {
-    let repo = find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| crate::error::not_found("repository"))?;
-    can_read_repo(db, &repo, actor_id).await
-}
-
 /// May a deploy key with this row open `repo_id` for reading, or for writing?
 ///
 /// A deploy key belongs to exactly one repository and writes only when it was
@@ -1030,8 +1011,8 @@ pub async fn can_own_repo(
 /// Owner always has write. Collaborators with "write" or "admin" can write.
 /// Org admins/members with write team permission can write.
 ///
-/// Typed [`crate::error::NotFound`] for the absent repository, for the same
-/// reason as [`can_read`].
+/// Typed [`crate::error::NotFound`] for the absent repository: the caller has to
+/// tell it apart from a lookup that failed.
 pub async fn can_write(
     db: &DatabaseConnection,
     owner: &str,
