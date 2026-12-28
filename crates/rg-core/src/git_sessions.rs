@@ -116,21 +116,32 @@ impl GitSessionLimiter {
         &self,
         source: Option<SessionSource>,
     ) -> Result<GitSessionPermit, GitSessionsSaturated> {
+        self.try_acquire_many(source, 1)
+    }
+
+    /// The same for something that takes `places` of them, for a limiter whose places
+    /// are not sessions but, say, bytes.
+    pub fn try_acquire_many(
+        &self,
+        source: Option<SessionSource>,
+        places: usize,
+    ) -> Result<GitSessionPermit, GitSessionsSaturated> {
         let mut running = lock(&self.running);
-        if running.total >= self.capacity {
+        if places > self.capacity - running.total {
             return Err(GitSessionsSaturated::Server);
         }
         if let Some(source) = source {
-            let held = running.by_source.entry(source).or_insert(0);
-            if *held >= self.per_source {
+            let held = running.by_source.get(&source).copied().unwrap_or(0);
+            if places > self.per_source - held {
                 return Err(GitSessionsSaturated::Source);
             }
-            *held += 1;
+            running.by_source.insert(source, held + places);
         }
-        running.total += 1;
+        running.total += places;
         Ok(GitSessionPermit {
             running: Arc::clone(&self.running),
             source,
+            places,
         })
     }
 }
@@ -141,15 +152,16 @@ impl GitSessionLimiter {
 pub struct GitSessionPermit {
     running: Arc<Mutex<Running>>,
     source: Option<SessionSource>,
+    places: usize,
 }
 
 impl Drop for GitSessionPermit {
     fn drop(&mut self) {
         let mut running = lock(&self.running);
-        running.total -= 1;
+        running.total -= self.places;
         if let Some(source) = self.source {
             if let Entry::Occupied(mut held) = running.by_source.entry(source) {
-                *held.get_mut() -= 1;
+                *held.get_mut() -= self.places;
                 if *held.get() == 0 {
                     held.remove();
                 }
@@ -162,6 +174,7 @@ impl std::fmt::Debug for GitSessionPermit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GitSessionPermit")
             .field("source", &self.source)
+            .field("places", &self.places)
             .finish()
     }
 }
@@ -226,6 +239,25 @@ mod tests {
         assert!(limiter
             .try_acquire(SessionSource::of(Some(7), None))
             .is_ok());
+    }
+
+    #[test]
+    fn one_may_take_many_places_and_gives_all_of_them_back() {
+        let limiter = GitSessionLimiter::new(10, 6);
+        let account = SessionSource::of(Some(7), None);
+        let other = SessionSource::of(Some(8), None);
+        let held = limiter.try_acquire_many(account, 4).unwrap();
+        assert_eq!(
+            limiter.try_acquire_many(account, 3).unwrap_err(),
+            GitSessionsSaturated::Source
+        );
+        let _rest = limiter.try_acquire_many(other, 6).unwrap();
+        assert_eq!(
+            limiter.try_acquire_many(account, usize::MAX).unwrap_err(),
+            GitSessionsSaturated::Server
+        );
+        drop(held);
+        assert!(limiter.try_acquire_many(account, 4).is_ok());
     }
 
     #[test]

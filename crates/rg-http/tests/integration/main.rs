@@ -117,6 +117,7 @@ mod edit_target_branch_tests;
 mod explore_owner_enrichment_tests;
 mod failure_semantics_sweep_tests;
 mod fault_injection_tests;
+mod file_edit_memory_tests;
 mod foreign_gate_guard;
 mod foreign_id_scope_sweep_tests;
 mod fork_push_merge_consent_tests;

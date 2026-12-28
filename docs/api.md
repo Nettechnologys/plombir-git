@@ -258,6 +258,12 @@ A request that met other changes to the same data for too long answers `503` wit
 the code `TRY_AGAIN` and `Retry-After`. Nothing of it was stored, and the same
 request may be sent again.
 
+A file saved through `POST /repos/{owner}/{name}/contents/{path}` is in memory until
+it is committed, so the server takes 128 MiB of such requests at a time, 64 MiB of
+them from one account. One over that answers `503` with the code `SERVER_BUSY` and
+`Retry-After`, and nothing of it was stored. Requests of up to 64 KiB are not
+counted. One that takes longer than 5 minutes to arrive is refused with `400`.
+
 A personal or bot token with an `expires_at` in the past, and a webhook with no
 events, are refused with `400`: neither would ever have worked.
 

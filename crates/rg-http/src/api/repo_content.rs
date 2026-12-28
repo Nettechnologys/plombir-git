@@ -2331,6 +2331,7 @@ async fn commit_author(
         (status = 404, description = "Not found", body = serde_json::Value),
         (status = 409, description = "The file is no longer the one `sha` names, the edit changes nothing, `branch` does not exist and `from` is absent, or the file is a pointer to an LFS object that is being removed", body = serde_json::Value),
         (status = 413, description = "File content exceeds the API limit", body = serde_json::Value),
+        (status = 503, description = "`SERVER_BUSY`: too many large files are being saved, by this account or by all; `Retry-After` says when to come again", body = serde_json::Value),
     ),
 )]
 pub async fn create_or_update_file(
@@ -2340,8 +2341,14 @@ pub async fn create_or_update_file(
         repo: repo_model,
         actor_id,
     }: RepoWrite,
-    Json(req): Json<CreateOrUpdateFileRequest>,
+    request: axum::extract::Request,
 ) -> impl IntoResponse {
+    // The room is kept until the file is committed.
+    let (req, _room) =
+        match super::edit_body::read::<CreateOrUpdateFileRequest>(request, actor_id).await {
+            Ok(read) => read,
+            Err(answer) => return answer,
+        };
     // The body of this route may carry a NUL, in the file (see `crate::nul`);
     // the message is text like any other.
     if req.message.contains('\0') {
