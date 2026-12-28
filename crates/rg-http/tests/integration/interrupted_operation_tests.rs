@@ -1567,7 +1567,7 @@ async fn a_retirement_killed_between_two_repositories_is_settled_by_the_next_sta
         let first = fixture.repository_of(&doomed, "first").await;
         let db = &fixture.state.db;
         assert!(if how.is_organization() {
-            rg_db::ops::org_ops::begin_org_retirement(db, doomed.id).await
+            rg_db::ops::org_ops::begin_org_retirement(db, doomed.id, None).await
         } else {
             rg_db::ops::user_ops::begin_user_retirement(db, doomed.id).await
         }
@@ -1795,7 +1795,7 @@ async fn a_retirement_an_older_version_claimed_is_left_as_it_is() {
         .await
         .unwrap());
     assert!(
-        rg_db::ops::org_ops::begin_org_retirement(db, organization.id)
+        rg_db::ops::org_ops::begin_org_retirement(db, organization.id, None)
             .await
             .unwrap()
     );

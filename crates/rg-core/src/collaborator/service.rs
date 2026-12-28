@@ -74,7 +74,7 @@ pub async fn add_collaborator(
             };
             return Err(already_a_collaborator(user_id, permission));
         }
-        Err(error) => return Err(crate::error::administration_refusal(error)),
+        Err(error) => return Err(error),
     };
     crate::repo::service::invalidate_perm_cache_user(db, repo.id, user_id);
     Ok(created)
@@ -210,7 +210,7 @@ pub async fn notify_access_change(
     Ok(Some(row))
 }
 
-/// Update a collaborator's permission.
+/// Update a collaborator's permission for `by`, an administrator of the repository.
 ///
 /// `repo_id` is the repository the caller was authorized against. The
 /// collaborator id is a global primary key, so scoping the lookup to it is what
@@ -219,11 +219,12 @@ pub async fn notify_access_change(
 /// that does not exist, or the id space itself becomes an existence oracle.
 pub async fn update_permission(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     collaborator_id: i64,
     permission: String,
 ) -> Result<RepoCollaborator> {
-    update_permission_after_read(db, repo_id, collaborator_id, permission, || {
+    update_permission_after_read(db, by, repo_id, collaborator_id, permission, || {
         std::future::ready(Ok(()))
     })
     .await
@@ -232,6 +233,7 @@ pub async fn update_permission(
 /// Testable boundary between the scoped read and the conditional write.
 async fn update_permission_after_read<F, Fut>(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     collaborator_id: i64,
     permission: String,
@@ -250,7 +252,7 @@ where
 
     after_read().await?;
 
-    let updated = repo_collaborator_ops::update_permission(db, collab.id, permission)
+    let updated = repo_collaborator_ops::update_permission(db, by, collab.id, permission)
         .await?
         .ok_or_else(|| crate::error::not_found("collaborator"))?;
     if updated.changed {
@@ -259,7 +261,7 @@ where
     Ok(updated.collaborator)
 }
 
-/// Remove a collaborator from a repo.
+/// Remove a collaborator from a repo for `by`, an administrator of it.
 ///
 /// `repo_id` is the repository the caller was authorized against — the same
 /// scoping [`update_permission`] gets, and it comes from the same extractor, so
@@ -275,10 +277,11 @@ where
 /// same response.
 pub async fn remove_collaborator(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     user_id: i64,
 ) -> Result<()> {
-    if !repo_collaborator_ops::delete_by_repo_and_user(db, repo_id, user_id).await? {
+    if !repo_collaborator_ops::delete_by_repo_and_user(db, by, repo_id, user_id).await? {
         return Err(crate::error::not_found("collaborator"));
     }
     crate::repo::service::invalidate_perm_cache_user(db, repo_id, user_id);
@@ -383,15 +386,16 @@ mod update_delete_tests {
 
         let error = update_permission_after_read(
             &db,
+            None,
             repo_id,
             collaborator_id,
             "write".to_string(),
             || async {
-                assert!(
-                    repo_collaborator_ops::delete_by_repo_and_user(&db, repo_id, user_id)
-                        .await
-                        .expect("the competing collaborator delete succeeds")
-                );
+                assert!(repo_collaborator_ops::delete_by_repo_and_user(
+                    &db, None, repo_id, user_id
+                )
+                .await
+                .expect("the competing collaborator delete succeeds"));
                 Ok(())
             },
         )

@@ -430,7 +430,8 @@ Three things are listed or pointed out and stay:
   the settings.
 
 A key, a webhook or a mirror that is being added while the right to add it is taken
-away is refused. Access goes at once for open connections too: a running
+away is refused, and so is a change of who has access: to a collaborator, a member, a
+team or the organization itself. Access goes at once for open connections too: a running
 `git-lfs-transfer` session and an open job log ask for it again. A `git` transfer that
 has begun goes on to its end, and a mirror pass that is running may finish; neither is
 let in again.

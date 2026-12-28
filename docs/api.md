@@ -550,13 +550,15 @@ are:
 
 - a bot that is itself a member of the organization, unless its owner is removed from
   that organization. The bot has its access from its own membership; remove it from the
-  organization to end it;
+  organization to end it. `/repos/…/collaborators/…/left-access` names it to those who
+  may see the members of the organization;
 - for a person who leaves by themselves, what they could not have deleted before
   leaving. Their own bots and grants they may always take along. Owners and admins find
   the rest under `/orgs/{name}/members/{user_id}/left-access`, also afterwards.
 
-The right to set up a deploy key, a webhook or a mirror, or to add a collaborator, a
-member or a team member, is asked for once more in the transaction that writes it. A
+The right to set up a deploy key, a webhook or a mirror, to add, change or remove a
+collaborator, a member or a team member, to create or delete a team, and to change or
+delete an organization is asked for once more in the transaction that writes it. A
 request that was on its way when the right was taken away answers `403`; one that was
 written first is in the list.
 

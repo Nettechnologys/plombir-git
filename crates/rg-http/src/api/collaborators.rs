@@ -431,13 +431,26 @@ pub async fn update_permission(
         Err(error) => return error.into_response(),
     };
     let outcome = if query.revoke_left_access {
-        rg_core::left_access::lower_permission(&state.db, &owner, &repo, id, &req.permission)
-            .await
-            .map(|(collab, revoked)| (collab, Some(revoked)))
+        rg_core::left_access::lower_permission(
+            &state.db,
+            actor_id,
+            &owner,
+            &repo,
+            id,
+            &req.permission,
+        )
+        .await
+        .map(|(collab, revoked)| (collab, Some(revoked)))
     } else {
-        rg_core::collaborator::service::update_permission(&state.db, repo.id, id, req.permission)
-            .await
-            .map(|collab| (collab, None))
+        rg_core::collaborator::service::update_permission(
+            &state.db,
+            Some(actor_id),
+            repo.id,
+            id,
+            req.permission,
+        )
+        .await
+        .map(|collab| (collab, None))
     };
     match outcome {
         Ok((collab, revoked)) => {
@@ -533,7 +546,7 @@ pub(super) fn with_revoked(
 pub async fn collaborator_leftovers(
     State(state): State<AppState>,
     Path((owner, _, user_id)): Path<(String, String, i64)>,
-    RepoAdmin { repo, .. }: RepoAdmin,
+    RepoAdmin { repo, actor_id }: RepoAdmin,
     Query(query): Query<PermissionQuery>,
 ) -> impl IntoResponse {
     let change = match query.permission.as_deref() {
@@ -549,9 +562,24 @@ pub async fn collaborator_leftovers(
         namespace: &owner,
         repo: &repo,
     };
-    match rg_core::left_access::find(&state.db, place, user_id, change).await {
-        Ok(found) => Json(found).into_response(),
-        Err(e) => AppError::from(e).into_response(),
+    let found = match rg_core::left_access::find(&state.db, place, user_id, change).await {
+        Ok(found) => found,
+        Err(e) => return AppError::from(e).into_response(),
+    };
+    // Who administers the repository need not be in its organization.
+    let org_id = repo.org_id.filter(|_| found.names_members());
+    let Some(org_id) = org_id else {
+        return Json(found).into_response();
+    };
+    let may_see = match rg_db::ops::org_ops::get_org(&state.db, org_id).await {
+        Ok(Some(org)) => super::orgs::may_see_org(&state.db, &org, Some(actor_id)).await,
+        Ok(None) => Ok(false),
+        Err(e) => Err(AppError::from(e)),
+    };
+    match may_see {
+        Ok(true) => Json(found).into_response(),
+        Ok(false) => Json(found.without_members()).into_response(),
+        Err(e) => e.into_response(),
     }
 }
 
@@ -606,13 +634,18 @@ pub async fn remove_collaborator(
         Err(error) => return AppError::from(error).into_response(),
     };
     let outcome = if query.revoke_left_access {
-        rg_core::left_access::remove_collaborator(&state.db, &owner, &repo, user_id)
+        rg_core::left_access::remove_collaborator(&state.db, actor_id, &owner, &repo, user_id)
             .await
             .map(Some)
     } else {
-        rg_core::collaborator::service::remove_collaborator(&state.db, repo.id, user_id)
-            .await
-            .map(|()| None)
+        rg_core::collaborator::service::remove_collaborator(
+            &state.db,
+            Some(actor_id),
+            repo.id,
+            user_id,
+        )
+        .await
+        .map(|()| None)
     };
     match outcome {
         Ok(revoked) => {

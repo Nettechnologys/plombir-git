@@ -76,6 +76,8 @@ pub enum Change<'a> {
     Role(&'a str),
     /// They lose their seat in this team of the organization.
     Team(i64),
+    /// The team is deleted, and everybody in it loses their seat, bots included.
+    TeamDeleted(i64),
 }
 
 /// What somebody holds once a [`Change`] is made, as [`rank`]s.
@@ -130,7 +132,7 @@ async fn held_after<C: ConnectionTrait>(
             role: Some(role),
             ..Default::default()
         },
-        (_, Change::Team(team_id)) => Assumed {
+        (_, Change::Team(team_id) | Change::TeamDeleted(team_id)) => Assumed {
             without_team: Some(team_id),
             ..Default::default()
         },
@@ -200,6 +202,25 @@ pub struct LeftAccess {
     pub left: Vec<Left>,
     /// What is there without anybody's name on it. A removal leaves it alone.
     pub unattributed: Vec<Left>,
+}
+
+impl LeftAccess {
+    /// Whether a bot is listed because it is a member of the organization.
+    pub fn names_members(&self) -> bool {
+        self.left.iter().any(Left::is_a_member)
+    }
+
+    /// Without such bots, for somebody who may not see who the members are.
+    pub fn without_members(mut self) -> Self {
+        self.left.retain(|item| !item.is_a_member());
+        self
+    }
+}
+
+impl Left {
+    fn is_a_member(&self) -> bool {
+        self.kind == Kind::Bot && self.repo_id.is_none()
+    }
 }
 
 /// Scheme, host and port of `url`. A webhook's path is often its secret.
@@ -308,6 +329,14 @@ pub async fn find<C: ConnectionTrait>(
         Some(id) => left_access_ops::bot_memberships(db, id, user_id).await?,
         None => Vec::new(),
     };
+    // A bot has a seat of its own, which goes only with the whole team.
+    let of_a_bot = Assumed {
+        without_team: match change {
+            Change::TeamDeleted(team_id) => Some(team_id),
+            _ => None,
+        },
+        ..Default::default()
+    };
     let leaves_org = matches!(
         (place, change),
         (Place::Organization { .. }, Change::Removed)
@@ -337,8 +366,7 @@ pub async fn find<C: ConnectionTrait>(
         if leaves_org {
             left.push(item(Kind::Bot, member.user_id, None, name, &member.role));
         } else if let Some(access) =
-            org_ops::level_through_org(db, member.org_id, member.user_id, Assumed::default())
-                .await?
+            org_ops::level_through_org(db, member.org_id, member.user_id, of_a_bot).await?
         {
             left.push(Left {
                 revocable: false,
@@ -410,23 +438,21 @@ async fn revoke(
     Ok(revoked)
 }
 
-/// Remove `user_id` from the collaborators of `repo` and take away what they
-/// left there, all of it or nothing. Returns what was taken.
+/// Remove `user_id` from the collaborators of `repo` for `by`, an administrator of
+/// it, and take away what they left there, all of it or nothing. Returns what was taken.
 ///
 /// Somebody whose grant is gone already is not an error as long as something of
 /// theirs is still there.
 pub async fn remove_collaborator(
     db: &DatabaseConnection,
+    by: i64,
     namespace: &str,
     repo: &rg_db::entities::repository::Model,
     user_id: i64,
 ) -> Result<Vec<Left>> {
     let place = Place::Repository { namespace, repo };
     let revoked = rg_db::contention::retry_transaction("remove a collaborator", || async {
-        let txn = db.begin().await?;
-        // A write comes first: SQLite refuses a transaction that read
-        // before another connection wrote.
-        administration_ops::lock_repository(&txn, repo.id).await?;
+        let txn = administration_ops::begin_in_repository(db, repo.id, Some(by)).await?;
         let removed = repo_collaborator_ops::delete_in(&txn, repo.id, user_id).await?;
         let left = find(&txn, place, user_id, Change::Removed).await?.left;
         let revoked = revoke(&txn, place, left).await?;
@@ -446,6 +472,7 @@ pub async fn remove_collaborator(
 /// what the person had set up beyond it.
 pub async fn lower_permission(
     db: &DatabaseConnection,
+    by: i64,
     namespace: &str,
     repo: &rg_db::entities::repository::Model,
     collaborator_id: i64,
@@ -460,8 +487,7 @@ pub async fn lower_permission(
         .ok_or_else(gone)?
         .user_id;
     let changed = rg_db::contention::retry_transaction("lower a collaborator", || async {
-        let txn = db.begin().await?;
-        administration_ops::lock_repository(&txn, repo.id).await?;
+        let txn = administration_ops::begin_in_repository(db, repo.id, Some(by)).await?;
         administration_ops::lock_grant(&txn, repo.id, user_id).await?;
         let left = find(&txn, place, user_id, Change::Permission(permission))
             .await?
@@ -607,17 +633,20 @@ pub async fn change_org_member_role(
 }
 
 /// Take `user_id` out of `team` of `org`, and away what they had set up with
-/// what the team gave them.
+/// what the team gave them. `by` is who asks, as in
+/// [`crate::org::remove_team_member`].
 pub async fn remove_team_member(
     db: &DatabaseConnection,
+    by: i64,
     org: &rg_db::entities::organization::Model,
     team: &rg_db::entities::team::Model,
     user_id: i64,
 ) -> Result<Vec<Left>> {
     let place = whole(org);
     let revoked = rg_db::contention::retry_transaction("remove a team member", || async {
-        let txn = db.begin().await?;
-        org_ops::lock_org(&txn, org.id).await?;
+        let txn = org_ops::begin_in(db, org.id, Some(by), false)
+            .await
+            .map_err(crate::org::role_refusal)?;
         let left = find(&txn, place, user_id, Change::Team(team.id))
             .await?
             .left;
@@ -651,7 +680,7 @@ pub async fn without_team<C: ConnectionTrait>(
     // A bot can sit in the team beside its owner, and what it set up is both's.
     let mut seen = HashSet::new();
     for user_id in members {
-        let found = find(db, whole(org), user_id, Change::Team(team_id)).await?;
+        let found = find(db, whole(org), user_id, Change::TeamDeleted(team_id)).await?;
         for mut item in found.left {
             if seen.insert((item.kind, item.id, item.repo_id)) {
                 item.left_by = names.get(&user_id).cloned();
@@ -665,16 +694,18 @@ pub async fn without_team<C: ConnectionTrait>(
     Ok(all)
 }
 
-/// Delete `team` of `org`, and what its members had set up with what it gave
-/// them.
+/// Delete `team` of `org` for `by`, as [`crate::org::delete_team`] does, and what its
+/// members had set up with what it gave them.
 pub async fn delete_team(
     db: &DatabaseConnection,
+    by: i64,
     org: &rg_db::entities::organization::Model,
     team_id: i64,
 ) -> Result<Vec<Left>> {
     let revoked = rg_db::contention::retry_transaction("delete a team", || async {
-        let txn = db.begin().await?;
-        org_ops::lock_org(&txn, org.id).await?;
+        let txn = org_ops::begin_in(db, org.id, Some(by), false)
+            .await
+            .map_err(crate::org::role_refusal)?;
         let left = without_team(&txn, org, team_id).await?.left;
         if !org_ops::delete_team_in(&txn, team_id).await? {
             txn.rollback().await?;

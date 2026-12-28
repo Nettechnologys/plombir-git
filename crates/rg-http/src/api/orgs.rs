@@ -335,6 +335,7 @@ pub async fn update_org(
     };
     match rg_core::org::update_org(
         &state.db,
+        Some(actor_id),
         org.id,
         body.display_name.as_deref(),
         body.description.as_deref(),
@@ -1007,6 +1008,7 @@ pub async fn create_team(
 
     match rg_core::org::create_team(
         &state.db,
+        actor_id,
         org.id,
         &body.name,
         body.description.as_deref(),
@@ -1169,11 +1171,11 @@ pub async fn delete_team(
     };
 
     let outcome = if query.revoke_left_access {
-        rg_core::left_access::delete_team(&state.db, &org, team.id)
+        rg_core::left_access::delete_team(&state.db, actor_id, &org, team.id)
             .await
             .map(Some)
     } else {
-        rg_core::org::delete_team(&state.db, team.id)
+        rg_core::org::delete_team(&state.db, actor_id, team.id)
             .await
             .map(|()| None)
     };
@@ -1450,11 +1452,11 @@ pub async fn remove_team_member(
     };
 
     let outcome = if query.revoke_left_access {
-        rg_core::left_access::remove_team_member(&state.db, &org, &team, user_id)
+        rg_core::left_access::remove_team_member(&state.db, actor_id, &org, &team, user_id)
             .await
             .map(Some)
     } else {
-        rg_core::org::remove_team_member(&state.db, team.id, user_id)
+        rg_core::org::remove_team_member(&state.db, actor_id, team.id, user_id)
             .await
             .map(|()| None)
     };

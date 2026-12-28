@@ -10024,7 +10024,7 @@ mod repository_deletion_tests {
             // Exactly what the deletions do first, and the only state a transfer
             // that resolved a moment earlier can still discover.
             if let Some(org_id) = org_id {
-                assert!(rg_db::ops::org_ops::begin_org_retirement(&db, org_id)
+                assert!(rg_db::ops::org_ops::begin_org_retirement(&db, org_id, None)
                     .await
                     .expect("claim the organization"));
             } else {
@@ -11100,7 +11100,7 @@ mod permission_matrix_tests {
 
         // Revoke in the DB without invalidating the checking pool.
         assert!(
-            repo_collaborator_ops::delete_by_repo_and_user(&db, repo.id, collab)
+            repo_collaborator_ops::delete_by_repo_and_user(&db, None, repo.id, collab)
                 .await
                 .unwrap(),
             "the revocation matched no row, so the rest of the test proves nothing"
@@ -11144,11 +11144,14 @@ mod permission_matrix_tests {
             assert!(can_write_repo(&read, &repo, Some(collaborator))
                 .await
                 .unwrap());
-            assert!(
-                repo_collaborator_ops::delete_by_repo_and_user(&write, repo.id, collaborator)
-                    .await
-                    .unwrap()
-            );
+            assert!(repo_collaborator_ops::delete_by_repo_and_user(
+                &write,
+                None,
+                repo.id,
+                collaborator
+            )
+            .await
+            .unwrap());
             if invalidate_writer {
                 invalidate_perm_cache_user(&write, repo.id, collaborator);
             }

@@ -216,7 +216,6 @@ pub async fn create_push_mirror(
     )
     .await
     .inspect(|_| wake_scheduler())
-    .map_err(crate::error::administration_refusal)
 }
 
 pub async fn list_push_mirrors(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<PushMirror>> {

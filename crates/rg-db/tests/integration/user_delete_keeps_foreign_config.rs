@@ -133,6 +133,19 @@ async fn deleting_an_account_keeps_the_configuration_it_left_in_another_reposito
     let host = seed_user(&db, "config-host").await;
     let guest = seed_user(&db, "config-guest").await;
     let repo = seed_repo(&db, host, "shared").await;
+    // Only an administrator of the repository sets any of it up.
+    rg_db::ops::repo_collaborator_ops::create(
+        &db,
+        rg_db::entities::repo_collaborator::ActiveModel {
+            repo_id: Set(repo),
+            user_id: Set(guest),
+            permission: Set("admin".to_string()),
+            created_at: Set(now),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("let the guest administer the host's repository");
 
     rg_db::ops::ci_secret_ops::upsert(&db, repo, None, "DEPLOY_TOKEN", "ciphertext", guest)
         .await

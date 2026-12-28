@@ -163,6 +163,7 @@ async fn exercise_organization_update_contract(
 ) -> rg_db::entities::organization::Model {
     let org = rg_db::ops::org_ops::update_org(
         db,
+        None,
         org.id,
         Some("Cross-backend organization"),
         Some("ordinary organization update"),
@@ -200,13 +201,14 @@ async fn exercise_organization_update_contract(
         "a new organization keeps repository creation to its owners and admins"
     );
     assert!(
-        rg_db::ops::org_ops::begin_org_retirement(db, retiring_org.id)
+        rg_db::ops::org_ops::begin_org_retirement(db, retiring_org.id, None)
             .await
             .expect("claim organization for retirement")
     );
     assert!(
         rg_db::ops::org_ops::update_org(
             db,
+            None,
             retiring_org.id,
             Some("Too late"),
             Some("must not overwrite a closing namespace"),
@@ -233,6 +235,7 @@ async fn exercise_organization_update_contract(
     assert_eq!(deletion_lines(db, "org", retiring_org.id).await, 1);
     assert!(rg_db::ops::org_ops::update_org(
         db,
+        None,
         retiring_org.id,
         Some("Still too late"),
         None,
@@ -4138,7 +4141,7 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
         .iter()
         .all(|pr| pr.head_sha.as_deref() == Some(published)));
 
-    repo_collaborator_ops::update_permission(&db, collaborator.id, "read".to_string())
+    repo_collaborator_ops::update_permission(&db, None, collaborator.id, "read".to_string())
         .await
         .unwrap()
         .expect("downgrade the author's source grant");
@@ -4227,7 +4230,7 @@ async fn private_fork_head_refresh_freezes_each_unauthorized_pr_on_server_databa
             "closed, other-branch and other-source PRs must remain untouched"
         );
     }
-    repo_collaborator_ops::update_permission(&db, collaborator.id, "write".to_string())
+    repo_collaborator_ops::update_permission(&db, None, collaborator.id, "write".to_string())
         .await
         .unwrap()
         .expect("restore the author's publication grant");
@@ -6192,6 +6195,7 @@ async fn audited_account_and_organization_policy_transitions_are_portable() {
             .any(|row| row.id == org.id));
         assert!(rg_core::org::update_org(
             &db,
+            None,
             org.id,
             Some("must not change"),
             None,
@@ -6207,7 +6211,7 @@ async fn audited_account_and_organization_policy_transitions_are_portable() {
                 .unwrap(),
             org
         );
-        rg_core::org::update_org(&db, org.id, None, None, Some("private"), None)
+        rg_core::org::update_org(&db, None, org.id, None, None, Some("private"), None)
             .await
             .unwrap();
         assert!(!org_ops::invalid_visibility_sample(&db)
@@ -7893,6 +7897,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .expect("create smoke-test collaborator");
     let collaborator = rg_db::ops::repo_collaborator_ops::update_permission(
         &db,
+        None,
         collaborator.id,
         "write".to_string(),
     )
@@ -7901,13 +7906,14 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .expect("smoke-test collaborator still exists");
     assert!(collaborator.changed);
     assert_eq!(collaborator.collaborator.permission, "write");
-    assert!(
-        rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(&db, repo.id, user.id)
-            .await
-            .expect("delete smoke-test collaborator")
-    );
+    assert!(rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(
+        &db, None, repo.id, user.id
+    )
+    .await
+    .expect("delete smoke-test collaborator"));
     assert!(rg_db::ops::repo_collaborator_ops::update_permission(
         &db,
+        None,
         collaborator.collaborator.id,
         "admin".to_string(),
     )

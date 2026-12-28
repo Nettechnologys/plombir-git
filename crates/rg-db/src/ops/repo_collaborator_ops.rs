@@ -188,21 +188,26 @@ pub struct PermissionUpdate {
 /// each backend's affected-row convention for no-op updates.
 pub async fn update_permission(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     permission: String,
 ) -> Result<Option<PermissionUpdate>> {
     crate::contention::retry_transaction("change a collaborator", || {
-        update_permission_once(db, id, permission.clone())
+        update_permission_once(db, by, id, permission.clone())
     })
     .await
 }
 
 async fn update_permission_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     permission: String,
 ) -> Result<Option<PermissionUpdate>> {
-    let transaction = db.begin().await?;
+    let Some(grant) = find_by_id(db, id).await? else {
+        return Ok(None);
+    };
+    let transaction = super::administration_ops::begin_in_repository(db, grant.repo_id, by).await?;
     let updated = update_permission_in(&transaction, id, permission).await?;
     transaction.commit().await?;
     Ok(updated)
@@ -244,7 +249,7 @@ pub async fn update_permission_in(
     }))
 }
 
-/// Remove a collaborator by repo and user. Returns whether a row was removed.
+/// Remove a collaborator by repo and user, for `by`, an administrator. Returns whether a row was removed.
 ///
 /// The discarded `rows_affected` here is what let a delete that matched nothing
 /// answer `204`: the caller could not tell "the user is no longer a
@@ -259,21 +264,23 @@ pub async fn update_permission_in(
 /// below it. An `Err` from here always means the database itself failed.
 pub async fn delete_by_repo_and_user(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     user_id: i64,
 ) -> Result<bool> {
     crate::contention::retry_transaction("remove a collaborator", || {
-        delete_by_repo_and_user_once(db, repo_id, user_id)
+        delete_by_repo_and_user_once(db, by, repo_id, user_id)
     })
     .await
 }
 
 async fn delete_by_repo_and_user_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     user_id: i64,
 ) -> Result<bool> {
-    let transaction = db.begin().await?;
+    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
     let removed = delete_in(&transaction, repo_id, user_id).await?;
     transaction.commit().await?;
     Ok(removed)

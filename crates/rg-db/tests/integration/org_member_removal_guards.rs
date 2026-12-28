@@ -633,3 +633,126 @@ async fn a_key_waits_for_the_loss_of_the_right_to_it_on_a_server() {
         assert_eq!(left.deploy_keys[0].id, written.id);
     }
 }
+
+/// Whoever changes or removes a collaborator, or a team, takes the organization
+/// first, as the removal of a member does: neither ever waits for the other with a
+/// row in hand that the other needs. And they are refused on a role that is gone by
+/// then (card_ac4c407823df).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn grants_and_teams_wait_for_the_organization_on_a_server() {
+    use rg_db::ops::administration_ops::NotAdministrator;
+    use rg_db::ops::org_ops::RoleNeeded;
+    use rg_db::ops::repo_collaborator_ops;
+    use rg_db::sea_orm::QuerySelect;
+
+    /// Long enough for a statement that is not waiting to have finished.
+    const SETTLED: std::time::Duration = std::time::Duration::from_millis(700);
+    const PROMPT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[derive(Clone, Copy, Debug)]
+    enum Write {
+        LowerGrant,
+        RemoveGrant,
+        CreateTeam,
+        RemoveSeat,
+        DeleteTeam,
+    }
+
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    let (_small, _temp, suffix) = setup().await;
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 5)
+        .await
+        .expect("connect to the server database");
+    let owner = user(&db, &format!("gwo{suffix}")).await;
+    let org = org_ops::create_org(&db, &format!("gworg{suffix}"), None, None, owner, "private")
+        .await
+        .expect("create organization")
+        .id;
+    let repo = repository_row(owner, Some(org), &format!("gwrepo{suffix}"))
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+    let guest = user(&db, &format!("gwg{suffix}")).await;
+    let grant = rg_db::entities::repo_collaborator::ActiveModel {
+        repo_id: Set(repo),
+        user_id: Set(guest),
+        permission: Set("write".into()),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    };
+    let grant = repo_collaborator_ops::create(&db, grant).await.unwrap().id;
+    let seated = user(&db, &format!("gws{suffix}")).await;
+    org_ops::add_org_member(&db, org, seated, "member")
+        .await
+        .unwrap();
+    let team = org_ops::create_team(&db, org, "readers", None, "read")
+        .await
+        .unwrap()
+        .id;
+    org_ops::add_team_member(&db, team, seated, "member", None)
+        .await
+        .unwrap();
+    let write = |write: Write, by: i64| {
+        let db = db.clone();
+        async move {
+            let by = Some(by);
+            match write {
+                Write::LowerGrant => {
+                    repo_collaborator_ops::update_permission(&db, by, grant, "read".into())
+                        .await
+                        .map(|updated| updated.is_some())
+                }
+                Write::RemoveGrant => {
+                    repo_collaborator_ops::delete_by_repo_and_user(&db, by, repo, guest).await
+                }
+                Write::CreateTeam => org_ops::create_team_for(&db, by, org, "late", None, "admin")
+                    .await
+                    .map(|_| true),
+                Write::RemoveSeat => org_ops::remove_team_member(&db, by, team, seated).await,
+                Write::DeleteTeam => org_ops::delete_team(&db, by, team).await,
+            }
+        }
+    };
+    for (number, what) in [
+        Write::LowerGrant,
+        Write::RemoveGrant,
+        Write::CreateTeam,
+        Write::RemoveSeat,
+        Write::DeleteTeam,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let admin = user(&db, &format!("gw{number}{suffix}")).await;
+        org_ops::add_org_member(&db, org, admin, "admin")
+            .await
+            .unwrap();
+        let withdrawal = db.begin().await.unwrap();
+        org_ops::lock_org(&withdrawal, org).await.unwrap();
+        org_ops::remove_org_member_in(&withdrawal, org, admin, owner)
+            .await
+            .unwrap();
+        let writing = tokio::spawn(write(what, admin));
+        tokio::time::sleep(SETTLED).await;
+        assert!(!writing.is_finished(), "{what:?} did not wait");
+        // The removal of a member goes on to the repositories of the organization.
+        let row = repository::Entity::find_by_id(repo)
+            .lock_exclusive()
+            .one(&withdrawal);
+        let row = tokio::time::timeout(PROMPT, row).await;
+        assert!(
+            matches!(row, Ok(Ok(Some(_)))),
+            "{what:?} holds the repository while it waits: {row:?}"
+        );
+        withdrawal.commit().await.unwrap();
+        let refused = writing.await.unwrap().expect_err("the role was gone");
+        assert!(
+            refused.is::<NotAdministrator>() || refused.is::<RoleNeeded>(),
+            "{what:?}: {refused:?}"
+        );
+        assert!(write(what, owner).await.unwrap(), "{what:?} by the owner");
+    }
+}

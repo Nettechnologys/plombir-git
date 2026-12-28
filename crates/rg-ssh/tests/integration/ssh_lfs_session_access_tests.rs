@@ -197,7 +197,7 @@ impl Transfer {
 
 async fn remove_the_guest(h: &Harness) {
     assert!(rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(
-        &h.db, h.repo_id, h.guest_id
+        &h.db, None, h.repo_id, h.guest_id
     )
     .await
     .unwrap());

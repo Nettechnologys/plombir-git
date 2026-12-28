@@ -4806,7 +4806,7 @@ mod tests {
                     .expect("read a pull request")
                     .expect("it is open")
                     .repo_id;
-                crate::collaborator::service::remove_collaborator(&lag.db, base, pusher)
+                crate::collaborator::service::remove_collaborator(&lag.db, None, base, pusher)
                     .await
                     .expect("take the right to write back");
             }

@@ -6147,6 +6147,7 @@ mod fork_merge_group_approval_tests {
             if change == "permission" {
                 rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(
                     &f.db,
+                    None,
                     f.repository.id,
                     approver.id,
                 )
@@ -6203,7 +6204,7 @@ mod fork_merge_group_approval_tests {
 
     async fn set_source_role(f: &Fixture, user_id: i64, role: Option<&str>) {
         let source_id = f.pr.head_repo_id.unwrap();
-        rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(&f.db, source_id, user_id)
+        rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(&f.db, None, source_id, user_id)
             .await
             .unwrap();
         if let Some(role) = role {
