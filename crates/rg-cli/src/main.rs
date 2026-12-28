@@ -19,6 +19,8 @@ mod cli;
 mod commands;
 mod config;
 mod dbconn;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod free_memory;
 mod log_rotation;
 mod presence_watch;
 mod repo_root;
@@ -41,6 +43,8 @@ fn main() -> anyhow::Result<()> {
         let applied = unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
         anyhow::ensure!(applied != 0, "failed to cap glibc malloc arenas");
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    free_memory::give_back_when_idle()?;
 
     run()
 }

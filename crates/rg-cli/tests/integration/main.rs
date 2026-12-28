@@ -9,6 +9,8 @@
 
 #[cfg(unix)]
 mod default_branch_killed;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod free_memory;
 mod http_connections;
 #[cfg(unix)]
 mod install_guide_keys;
