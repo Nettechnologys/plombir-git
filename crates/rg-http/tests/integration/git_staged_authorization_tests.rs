@@ -93,11 +93,16 @@ impl Fixture {
         self.git(&["for-each-ref", "--format=%(refname) %(objectname)"])
     }
 
-    fn payload(&self, push: bool) -> Vec<u8> {
+    /// A request and its beginning, which is more of it than is kept in memory.
+    fn payload(&self, push: bool) -> (Vec<u8>, Vec<u8>) {
         if !push {
-            return b"0014command=ls-refs\n00010000".to_vec();
+            let agent = format!("agent={}\n", "a".repeat(1000));
+            let agent = format!("{:04x}{agent}", agent.len() + 4).repeat(100);
+            let begun = format!("0014command=ls-refs\n{agent}");
+            return (begun.into_bytes(), b"00010000".to_vec());
         }
         let head = self.git(&["rev-parse", "HEAD"]);
+        let begun = format!("0035shallow {head}\n").repeat(2000);
         let command = format!(
             "{} {head} refs/heads/after-upload\0report-status\n",
             "0".repeat(40)
@@ -110,7 +115,7 @@ impl Fixture {
                 .unwrap()
                 .as_slice(),
         );
-        data
+        (begun.into_bytes(), data)
     }
 }
 
@@ -124,24 +129,28 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let payload = fixture.payload(push);
+    let (begun, payload) = fixture.payload(push);
     let area = rg_core::staging::StagingArea::GitRequests.path_in(&fixture.state.repo_root);
     let check_area = area.clone();
     let mutation_ran = Arc::new(AtomicBool::new(false));
     let mark = mutation_ran.clone();
-    let body = Body::from_stream(futures::stream::once(async move {
-        assert!(
-            std::fs::read_dir(&check_area).unwrap().any(|entry| entry
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|ext| ext == "request")),
-            "body polled before staging: initial authorization has not run"
-        );
-        mutate().await;
-        mark.store(true, Ordering::SeqCst);
-        Ok::<_, std::io::Error>(Bytes::from(payload))
-    }));
+    let begun = futures::stream::iter([Ok(Bytes::from(begun))]);
+    let body = Body::from_stream(futures::StreamExt::chain(
+        begun,
+        futures::stream::once(async move {
+            assert!(
+                std::fs::read_dir(&check_area).unwrap().any(|entry| entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "request")),
+                "body polled before staging: initial authorization has not run"
+            );
+            mutate().await;
+            mark.store(true, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(Bytes::from(payload))
+        }),
+    ));
     let service = if push { "receive" } else { "upload" };
     let mut builder = Request::builder()
         .method("POST")

@@ -13,7 +13,7 @@ use rg_core::operation_lock::{take, take_if_free, Subject};
 use tokio::io::AsyncWriteExt;
 
 use crate::ssh_push_policy_tests::{fixture_giving_git, git, Fixture, Outcome};
-use crate::ssh_push_waits_for_lfs_tests::push_of_one_commit;
+use crate::ssh_push_waits_for_lfs_tests::{push_of_one_commit, push_of_one_commit_with};
 
 /// The repository of the fixture, and beside it one that takes its name.
 struct Names {
@@ -321,7 +321,7 @@ fn arriving(root: &Path) -> Vec<u64> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_push_that_does_not_end_leaves_nothing_on_the_disk() {
     const BUDGET: u64 = 4;
-    let (request, _) = push_of_one_commit();
+    let request = large_push();
     let names = names(BUDGET).await;
     for end in ["the client goes", "the time is up"] {
         let mut client = names.open_push();
@@ -352,28 +352,67 @@ async fn a_push_that_does_not_end_leaves_nothing_on_the_disk() {
     }
 }
 
-/// A push is kept on the disk only while it has a place among the git sessions of the
-/// server, so there are never more of them than of those, however slow the clients.
+/// A push that is not small is kept on the disk only while it has a place there, of
+/// which there are so many for both transports. A small one needs none.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_push_that_finds_no_place_is_not_kept() {
-    let (request, _) = push_of_one_commit();
     let names = names(300).await;
-    let sessions = rg_core::git_sessions::global();
-    let taken: Vec<_> = std::iter::from_fn(|| sessions.try_acquire(None).ok()).collect();
+    let room = &rg_core::git_sessions::GitBodyRoom::global().pushes;
+    let taken: Vec<_> = std::iter::from_fn(|| room.try_acquire(None).ok()).collect();
     assert!(!taken.is_empty());
 
+    for (request, said) in [
+        (large_push(), "as many git operations"),
+        (push_of_one_commit().0, "unpack ok"),
+    ] {
+        let mut client = names.open_push();
+        let mut say = client.stdin.take().unwrap();
+        say.write_all(&request[..request.len() - 10]).await.unwrap();
+        say.flush().await.unwrap();
+        for _ in 0..50 {
+            assert_eq!(arriving(&names.root), Vec::<u64>::new());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        say.write_all(&request[request.len() - 10..]).await.unwrap();
+        drop(say);
+        let answer = client.wait_with_output().await.unwrap();
+        let answer = String::from_utf8_lossy(&answer.stdout).into_owned();
+        assert!(answer.contains(said), "{answer}");
+    }
+}
+
+/// While a push arrives it has none of the places a clone or a fetch needs.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_that_arrives_slowly_is_no_git_session() {
+    let sessions = rg_core::git_sessions::global();
+    let free = || std::iter::from_fn(|| sessions.try_acquire(None).ok()).collect::<Vec<_>>();
+    let all = free().len();
+    let names = names(300).await;
+    let request = large_push();
     let mut client = names.open_push();
     let mut say = client.stdin.take().unwrap();
     say.write_all(&request[..request.len() - 10]).await.unwrap();
     say.flush().await.unwrap();
-    for _ in 0..50 {
-        assert_eq!(arriving(&names.root), Vec::<u64>::new());
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while arriving(&names.root).is_empty() {
+        assert!(tokio::time::Instant::now() < until, "nothing arrives");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    say.write_all(&request[request.len() - 10..]).await.unwrap();
-    drop(say);
-    let answer = client.wait_with_output().await.unwrap();
-    let answer = String::from_utf8_lossy(&answer.stdout).into_owned();
-    assert!(answer.contains("as many git operations"), "{answer}");
+    assert_eq!(free().len(), all);
+}
+
+/// A push of a commit with a file that is more than is kept in memory.
+#[cfg(target_os = "linux")]
+fn large_push() -> Vec<u8> {
+    let mut noise = vec![0; 300 * 1024];
+    let mut state = 1_u64;
+    for byte in &mut noise {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    push_of_one_commit_with(&noise).0
 }

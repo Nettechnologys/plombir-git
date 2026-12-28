@@ -7,11 +7,10 @@
 //! other git-over-HTTP test's, whenever `cargo test` ran them side by side in
 //! one process.
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rg_core::git_sessions::{GitSessionLimiter, GitSessionPermit, SessionSource};
+use rg_core::git_sessions::{GitBodyRoom, GitSessionLimiter, GitSessionPermit, SessionSource};
 
 use crate::common::{
     build_test_app_state_with, create_repo, register_user, setup_test_db, wait_for_listener,
@@ -33,16 +32,25 @@ async fn spawn_with_connect_info() -> (String, &'static GitSessionLimiter) {
 
 /// The same, and where the server keeps its repositories.
 async fn spawn_with_repo_root() -> (String, &'static GitSessionLimiter, std::path::PathBuf) {
+    let pool: &'static GitSessionLimiter = Box::leak(Box::new(GitSessionLimiter::new(4, 2)));
+    let (base, repo_root) = spawn_with(pool, GitBodyRoom::global()).await;
+    (base, pool, repo_root)
+}
+
+async fn spawn_with(
+    pool: &'static GitSessionLimiter,
+    bodies: &'static GitBodyRoom,
+) -> (String, std::path::PathBuf) {
     let (db, dir) = setup_test_db().await;
     let repo_root = dir.path().join("repos");
     std::fs::create_dir_all(&repo_root).unwrap();
     let returned_repo_root = repo_root.clone();
-    let pool: &'static GitSessionLimiter = Box::leak(Box::new(GitSessionLimiter::new(4, 2)));
     let app = rg_http::create_router_for_test(build_test_app_state_with(
         db,
         repo_root,
         StateOverrides {
             git_sessions: Some(pool),
+            git_bodies: Some(bodies),
             ..Default::default()
         },
     ));
@@ -50,15 +58,11 @@ async fn spawn_with_repo_root() -> (String, &'static GitSessionLimiter, std::pat
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _dir = dir;
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
+        // What was not read of a refused body is dealt with here only.
+        rg_http::serve_for_test(listener, app).await;
     });
     wait_for_listener(&addr.to_string()).await;
-    (format!("http://{addr}"), pool, returned_repo_root)
+    (format!("http://{addr}"), returned_repo_root)
 }
 
 /// An anonymous v2 fetch of a public repository: a flush, nothing wanted.
@@ -330,4 +334,213 @@ async fn a_fetch_ends_with_its_client() {
         println!("{at}: over {:?} after the client", hung_up.elapsed());
         git.release();
     }
+}
+
+/// More than is kept in memory of a request, in lines that change nothing.
+fn padding(line: &str) -> String {
+    pkt(line).repeat(100 * 1024 / line.len())
+}
+
+/// A push that makes the branch `name` where `main` is.
+fn large_push(bare: &Path, name: &str) -> Vec<u8> {
+    let head = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .unwrap()
+        .run(&["rev-parse", "main"], Some(bare))
+        .unwrap();
+    head.ensure_success().unwrap();
+    let head = head.stdout_str().trim().to_string();
+    let mut push = padding(&format!("shallow {head}\n"));
+    let zero = "0".repeat(40);
+    push += &pkt(&format!("{zero} {head} refs/heads/{name}\0report-status\n"));
+    push += "0000";
+    let mut push = push.into_bytes();
+    push.extend_from_slice(b"PACK\0\0\0\x02\0\0\0\0");
+    let end = gix::ObjectId::from_hex(b"029d08823bd8a8eab510ad6ac75c823cfd3ed31e").unwrap();
+    push.extend_from_slice(end.as_slice());
+    push
+}
+
+fn large_fetch() -> Vec<u8> {
+    let agent = padding(&format!("agent={}\n", "a".repeat(1000)));
+    format!("{}{agent}00010000", pkt("command=ls-refs\n")).into_bytes()
+}
+
+/// Somebody with a public repository that has a commit.
+struct Someone {
+    url: String,
+    token: String,
+    bare: std::path::PathBuf,
+}
+
+impl Someone {
+    async fn new(base: &str, repo_root: &Path, name: &str) -> Self {
+        let token = register_user(base, name, &format!("{name}@example.com"), "Qz7$wRtm").await;
+        create_repo(base, &token, "public").await;
+        let bare = repo_root.join(name).join("public.git");
+        two_commits(&bare);
+        Self {
+            url: format!("{base}/{name}/public"),
+            token,
+            bare,
+        }
+    }
+
+    fn request(&self, service: &str, body: impl Into<reqwest::Body>) -> reqwest::RequestBuilder {
+        let request = reqwest::Client::new()
+            .post(format!("{}/git-{service}-pack", self.url))
+            .header(
+                "Content-Type",
+                format!("application/x-git-{service}-pack-request"),
+            )
+            .body(body);
+        if service == "upload" {
+            // Anybody may ask.
+            request.header("Git-Protocol", "version=2")
+        } else {
+            request.bearer_auth(&self.token)
+        }
+    }
+
+    async fn sends(&self, service: &str, body: Vec<u8>) -> reqwest::Response {
+        self.request(service, body).send().await.unwrap()
+    }
+
+    /// Send all of `body` but its end, which goes when the sender does.
+    fn begins(&self, service: &str, mut body: Vec<u8>) -> Slow {
+        let end = body.split_off(body.len() - 4);
+        let (go_on, wait) = tokio::sync::oneshot::channel::<()>();
+        let parts = futures::stream::once(async { Ok::<_, std::io::Error>(body) });
+        let parts = futures::StreamExt::chain(
+            parts,
+            futures::stream::once(async move {
+                wait.await.ok();
+                Ok(end)
+            }),
+        );
+        let request = self.request(service, reqwest::Body::wrap_stream(parts));
+        Slow {
+            answer: tokio::spawn(async move { request.send().await.unwrap() }),
+            go_on,
+        }
+    }
+}
+
+struct Slow {
+    answer: tokio::task::JoinHandle<reqwest::Response>,
+    go_on: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Slow {
+    async fn ends(self) -> reqwest::Response {
+        self.go_on.send(()).ok();
+        self.answer.await.unwrap()
+    }
+}
+
+fn arriving(repo_root: &Path) -> usize {
+    let staging = rg_core::staging::StagingArea::GitRequests.path_in(repo_root);
+    std::fs::read_dir(staging).map_or(0, |files| files.count())
+}
+
+async fn until_arriving(repo_root: &Path, bodies: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while arriving(repo_root) != bodies {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} bodies on the disk, not {bodies}", arriving(repo_root)));
+}
+
+/// A room of two bodies, one for each account or address.
+fn small_room() -> &'static GitBodyRoom {
+    Box::leak(Box::new(GitBodyRoom {
+        pushes: GitSessionLimiter::new(2, 1),
+        fetches: GitSessionLimiter::new(2, 1),
+    }))
+}
+
+/// card_b1500925a459: a push was put on the disk whole, however many others were on
+/// their way there, and only then asked for a place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_that_finds_no_room_is_not_put_on_the_disk() {
+    let pool: &'static GitSessionLimiter = Box::leak(Box::new(GitSessionLimiter::new(4, 2)));
+    let (base, root) = spawn_with(pool, small_room()).await;
+    let first = Someone::new(&base, &root, "room_first").await;
+    let second = Someone::new(&base, &root, "room_second").await;
+    let third = Someone::new(&base, &root, "room_third").await;
+
+    let slow = first.begins("receive", large_push(&first.bare, "slow"));
+    until_arriving(&root, 1).await;
+    // The share of the account.
+    let push = large_push(&first.bare, "more");
+    assert_busy(first.sends("receive", push.clone()).await).await;
+    // Of a length that is not said it is noticed as it comes.
+    assert_busy(first.begins("receive", push.clone()).answer.await.unwrap()).await;
+    assert_eq!(arriving(&root), 1);
+
+    // The room of everybody.
+    let other = second.begins("receive", large_push(&second.bare, "slow"));
+    until_arriving(&root, 2).await;
+    assert_busy(
+        third
+            .sends("receive", large_push(&third.bare, "more"))
+            .await,
+    )
+    .await;
+    assert_eq!(arriving(&root), 2);
+
+    // Nobody who waits is in the way of a clone, however much it asks for, or of a
+    // push that needs no file.
+    assert_eq!(take_free(pool, None).len(), 4);
+    for body in [b"0000".to_vec(), large_fetch()] {
+        let fetched = third.sends("upload", body).await;
+        assert!(fetched.status().is_success(), "{}", fetched.status());
+    }
+    let mut small = large_push(&third.bare, "small");
+    let command = small.windows(5).position(|part| part == b"00000").unwrap();
+    small.drain(..command - 4);
+    let pushed = third.sends("receive", small).await;
+    assert_eq!(
+        pushed.text().await.unwrap(),
+        "000eunpack ok\n0018ok refs/heads/small\n0000"
+    );
+
+    for slow in [slow, other] {
+        let pushed = slow.ends().await.text().await.unwrap();
+        assert!(pushed.contains("ok refs/heads/slow"), "{pushed}");
+    }
+    let pushed = first.sends("receive", push).await.text().await.unwrap();
+    assert!(pushed.contains("ok refs/heads/more"), "{pushed}");
+    until_arriving(&root, 0).await;
+}
+
+/// The same for what fetches ask for, which is less but needs no account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_that_finds_no_room_is_not_put_on_the_disk() {
+    let (base, root) = spawn_with(
+        Box::leak(Box::new(GitSessionLimiter::new(4, 2))),
+        small_room(),
+    )
+    .await;
+    let owner = Someone::new(&base, &root, "room_fetch").await;
+    let slow = owner.begins("upload", large_fetch());
+    until_arriving(&root, 1).await;
+    assert_busy(owner.sends("upload", large_fetch()).await).await;
+    assert_eq!(arriving(&root), 1);
+    // An ordinary clone fits in memory, and a push has room of its own.
+    assert!(owner
+        .sends("upload", b"0000".to_vec())
+        .await
+        .status()
+        .is_success());
+    let pushed = owner
+        .sends("receive", large_push(&owner.bare, "pushed"))
+        .await;
+    let pushed = pushed.text().await.unwrap();
+    assert!(pushed.contains("ok refs/heads/pushed"), "{pushed}");
+    assert!(slow.ends().await.status().is_success());
+    let fetched = owner.sends("upload", large_fetch()).await;
+    assert!(fetched.status().is_success(), "{}", fetched.status());
 }

@@ -703,7 +703,9 @@ fn seed_branches(bare: &Path) {
 /// so the pack is the empty one.
 fn push_body(old: &str, new: &str) -> Vec<u8> {
     let command = format!("{old} {new} refs/heads/main\0report-status\n");
-    let mut body = format!("{:04x}{command}0000", command.len() + 4).into_bytes();
+    // So much of it that it is not kept in memory.
+    let padding = format!("0035shallow {old}\n").repeat(2000);
+    let mut body = format!("{padding}{:04x}{command}0000", command.len() + 4).into_bytes();
     body.extend_from_slice(b"PACK\0\0\0\x02\0\0\0\0");
     body.extend_from_slice(
         gix::ObjectId::from_hex(b"029d08823bd8a8eab510ad6ac75c823cfd3ed31e")

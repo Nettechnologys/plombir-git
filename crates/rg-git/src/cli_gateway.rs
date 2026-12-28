@@ -343,6 +343,10 @@ const DISARMED_ENV: &[(&str, &str)] = &[
     // actually written.
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CONFIG_GLOBAL", DISARMED_HOME),
+    // The words of git are read for what they say: a full disk, a limit. They are
+    // English then, and text is still UTF-8; `LANGUAGE` could ask for another one.
+    ("LC_ALL", "C.UTF-8"),
+    ("LANGUAGE", ""),
     // Nothing the server runs has a terminal behind it, so a prompt is a hang
     // until the timeout rather than a question.
     ("GIT_TERMINAL_PROMPT", "0"),
@@ -1557,6 +1561,8 @@ mod tests {
             );
         }
         assert_eq!(disarmed.get("GIT_TERMINAL_PROMPT"), Some(&"0"));
+        assert_eq!(disarmed.get("LC_ALL"), Some(&"C.UTF-8"));
+        assert_eq!(disarmed.get("LANGUAGE"), Some(&""));
         assert_eq!(
             disarmed.get("GIT_NO_REPLACE_OBJECTS"),
             Some(&"1"),

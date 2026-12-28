@@ -140,6 +140,8 @@ pub struct AppState {
     /// Production passes [`rg_core::git_sessions::global`], which the SSH
     /// transport shares; a test can give its server a pool of its own.
     pub git_sessions: &'static rg_core::git_sessions::GitSessionLimiter,
+    /// The room for git requests that are still arriving, likewise.
+    pub git_bodies: &'static rg_core::git_sessions::GitBodyRoom,
     /// Optional shared secret for verifying HMAC-SHA256 signatures on *inbound*
     /// external webhooks (defense-in-depth on `/webhooks/external/*`). `None`
     /// (the default) disables signature checking; the endpoints then rely on
@@ -1184,6 +1186,7 @@ async fn run_with_listener(
         encryption_key: Arc::new(config.encryption_key),
         instance_keys: config.instance_keys,
         git_sessions: rg_core::git_sessions::global(),
+        git_bodies: rg_core::git_sessions::GitBodyRoom::global(),
         external_webhook_secret: config.external_webhook_secret.map(Arc::new),
         docker_enabled: config.docker_enabled,
         external_runners: config.external_runners,

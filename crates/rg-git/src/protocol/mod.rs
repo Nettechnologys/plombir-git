@@ -1,4 +1,5 @@
 mod locked_paths;
+pub mod pace;
 mod pack_end;
 pub(crate) mod pack_stream;
 mod push_checks;
@@ -11,6 +12,10 @@ mod want_check;
 /// Pack data flows in the opposite direction; this bounds only client-supplied
 /// wants, haves, capabilities and command arguments.
 pub const MAX_NEGOTIATION_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// What a client sends is kept in memory up to this, while the rest is on its way, and
+/// on the disk past it. Most fetches and many pushes need no file.
+pub const KEPT_IN_MEMORY_BYTES: usize = 64 * 1024;
 
 /// Independent entry-count backstop for SSH and direct library callers, where
 /// there is no HTTP request-body layer to enforce the byte ceiling above.

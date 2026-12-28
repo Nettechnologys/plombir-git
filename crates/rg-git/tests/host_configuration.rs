@@ -73,6 +73,8 @@ fn the_host_git_configuration_never_reaches_a_gateway_child() {
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", HOST_PROBE_KEY)
         .env("GIT_CONFIG_VALUE_0", HOST_PROBE_VALUE)
+        .env("LC_ALL", "de_DE.UTF-8")
+        .env("LANGUAGE", "de")
         .args([
             "--exact",
             "host_configuration_child",
@@ -126,6 +128,9 @@ fn the_host_git_configuration_never_reaches_a_gateway_child() {
         "configuration injected through the server process's own `GIT_*` still reaches a \
          gateway child:\nstdout:\n{stdout}"
     );
+
+    // What git says is read, so it is said in one language.
+    assert_eq!(reported("gateway-language="), "C.UTF-8 none", "{stdout}");
 
     // ── The streaming path ──────────────────────────────────────
     assert_ne!(
@@ -192,6 +197,15 @@ fn host_configuration_child() {
     println!(
         "injected-gateway={}",
         git.run(&probe, Some(&repository))
+            .expect("git must run")
+            .stdout_str()
+            .trim()
+    );
+
+    let language = "alias.language=!echo $LC_ALL ${LANGUAGE:-none}";
+    println!(
+        "gateway-language={}",
+        git.run(&["-c", language, "language"], Some(&repository))
             .expect("git must run")
             .stdout_str()
             .trim()

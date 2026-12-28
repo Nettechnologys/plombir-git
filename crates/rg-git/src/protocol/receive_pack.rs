@@ -22,7 +22,7 @@ use crate::signatures::CheckEnd;
 
 mod arrived;
 use arrived::{is_out_of_room, NO_ROOM};
-pub use arrived::{ArrivedPush, PublishedPush};
+pub use arrived::{report_no_room, ArrivedPush, PublishedPush};
 
 pub use super::locked_paths::LockCheckTooLong;
 
@@ -123,19 +123,6 @@ pub struct PushPolicy {
     /// Keeps the objects of the repository from being deleted while a push that
     /// puts a ref on some of them is read, checked and published.
     pub keep_objects: Option<std::sync::Arc<dyn KeepObjects>>,
-    /// Asked once the commands of a push over SSH are there ([`ArrivedPush::receive`]),
-    /// before anything is run for it. A push it turns away moves no ref.
-    pub admission: Option<std::sync::Arc<dyn AdmitPush>>,
-}
-
-/// Lets a push in once its client has spoken ([`PushPolicy::admission`]): it may
-/// have been silent for hours before, and what it needs from here on need not be
-/// kept for it meanwhile.
-pub trait AdmitPush: Send + Sync + std::fmt::Debug {
-    /// Why the push cannot go on now, in words for the pusher. What it is given
-    /// is the implementor's to keep, for longer than the push is handled: its
-    /// last ref write outlives a handler that is cancelled.
-    fn admit(&self) -> std::result::Result<(), String>;
 }
 
 /// The caller's own step between the last check of a push and its first ref
@@ -328,7 +315,8 @@ async fn handle_receive_pack_stream_with_rejections<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let arrived = ArrivedPush::receive(repo_path, stream, &std::env::temp_dir(), &policy).await?;
+    let staging = std::env::temp_dir();
+    let arrived = ArrivedPush::receive(repo_path, stream, &staging, &policy, || Ok(())).await?;
     let published = arrived.publish(repo_path, &policy, applied).await?;
     Ok(published.report(stream).await)
 }

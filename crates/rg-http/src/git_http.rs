@@ -62,27 +62,206 @@ async fn with_git_timeout<T>(
     tokio::time::timeout(std::time::Duration::from_secs(secs), fut).await
 }
 
-#[derive(Debug)]
+/// All of a git request, in memory or on the disk.
 struct StagedGitBody {
-    file: tokio::fs::File,
-    path: tempfile::TempPath,
+    bytes: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    /// The file, if it is in one, and its place. Keep it until the request is done.
+    kept: Option<(tempfile::TempPath, rg_core::git_sessions::GitSessionPermit)>,
 }
 
-/// Spool a git request body to disk with byte and per-frame **idle** ceilings.
+/// Why a git request was not read.
+#[derive(Debug)]
+enum NotStaged {
+    Refused(StatusCode, String),
+    /// As many are on their way as may be.
+    NoPlace(rg_core::git_sessions::GitSessionsSaturated),
+    /// The disk is full. What the request begins with, up to what is kept in memory.
+    NoRoom(Vec<u8>),
+}
+
+impl NotStaged {
+    /// A failure to keep the request, which is for the log: the client hears no path of
+    /// the server.
+    fn failed(path: &std::path::Path, error: &std::io::Error) -> Self {
+        let error = anyhow::anyhow!(rg_core::platform::fs::describe_path_error(
+            "git request staging file",
+            path,
+            error,
+            rg_core::platform::fs::BLOB_STORAGE_HINT,
+        ));
+        let said = git_failure_body("keep the request", &error);
+        Self::Refused(StatusCode::INTERNAL_SERVER_ERROR, said)
+    }
+
+    async fn answer(self, is_push: bool) -> Response {
+        let (status, said) = match self {
+            Self::NoPlace(saturated) => return git_busy_response(&saturated),
+            Self::Refused(status, said) => (status, said),
+            Self::NoRoom(begun) => {
+                if is_push {
+                    let report = rg_git::protocol::receive_pack::report_no_room(&begun).await;
+                    if let Ok(report) = report {
+                        let kind = "application/x-git-receive-pack-result";
+                        return (StatusCode::OK, [(header::CONTENT_TYPE, kind)], report)
+                            .into_response();
+                    }
+                }
+                let said = "the server has no space left for this request".to_string();
+                (StatusCode::INSUFFICIENT_STORAGE, said)
+            }
+        };
+        (status, [(header::CONTENT_TYPE, "text/plain")], said).into_response()
+    }
+}
+
+/// Where the bodies of one kind of git request wait to be all there.
+struct Staging<'a> {
+    repo_root: &'a std::path::Path,
+    /// Places on the disk, and whom one is charged to.
+    room: &'a rg_core::git_sessions::GitSessionLimiter,
+    source: Option<rg_core::git_sessions::SessionSource>,
+    max_bytes: usize,
+    /// How long nothing may come; 0 for as long as it likes.
+    idle_secs: u64,
+}
+
+/// What there is of a body.
+struct Arriving<'a> {
+    staging: &'a Staging<'a>,
+    /// All of it while it is small, and then its beginning.
+    head: Vec<u8>,
+    place: Option<rg_core::git_sessions::GitSessionPermit>,
+    file: Option<(tokio::fs::File, tempfile::TempPath)>,
+    is_disk_full: bool,
+    written: usize,
+}
+
+impl Arriving<'_> {
+    fn take_place(&mut self) -> Result<(), NotStaged> {
+        if self.place.is_none() {
+            let place = self.staging.room.try_acquire(self.staging.source);
+            self.place = Some(place.map_err(|saturated| {
+                tracing::warn!(source = ?self.staging.source, %saturated, "git request refused: no place for it on the disk");
+                NotStaged::NoPlace(saturated)
+            })?);
+        }
+        Ok(())
+    }
+
+    /// Keep `bytes` too, refusing the request once it is longer than it may be.
+    async fn append(&mut self, bytes: &[u8]) -> Result<(), NotStaged> {
+        let max_bytes = self.staging.max_bytes;
+        self.written = self
+            .written
+            .checked_add(bytes.len())
+            .filter(|size| *size <= max_bytes)
+            .ok_or_else(|| {
+                let said =
+                    format!("git request body exceeds the configured {max_bytes}-byte limit");
+                NotStaged::Refused(StatusCode::PAYLOAD_TOO_LARGE, said)
+            })?;
+        let room = rg_git::protocol::KEPT_IN_MEMORY_BYTES - self.head.len();
+        let (first, rest) = bytes.split_at(room.min(bytes.len()));
+        self.head.extend_from_slice(first);
+        if rest.is_empty() || self.is_disk_full {
+            return Ok(());
+        }
+        self.take_place()?;
+        if self.file.is_none() {
+            self.begin_file().await?;
+        }
+        let Some((file, path)) = &mut self.file else {
+            return Ok(());
+        };
+        if let Err(error) = file.write_all(rest).await {
+            let failed = NotStaged::failed(path, &error);
+            return self.file_failed(&error, failed);
+        }
+        Ok(())
+    }
+
+    async fn begin_file(&mut self) -> Result<(), NotStaged> {
+        let directory = rg_core::staging::StagingArea::GitRequests.path_in(self.staging.repo_root);
+        let made = async {
+            tokio::fs::create_dir_all(&directory).await?;
+            let mut named = tempfile::Builder::new();
+            let named = named.prefix("git-").suffix(".request");
+            let (file, path) = named.tempfile_in(&directory)?.into_parts();
+            let mut file = tokio::fs::File::from_std(file);
+            file.write_all(&self.head).await?;
+            std::io::Result::Ok((file, path))
+        };
+        match made.await {
+            Ok(file) => {
+                self.file = Some(file);
+                Ok(())
+            }
+            Err(error) => {
+                let failed = NotStaged::failed(&directory, &error);
+                self.file_failed(&error, failed)
+            }
+        }
+    }
+
+    /// On a full disk the rest of the request is still read, for its client to listen to
+    /// the answer. What there was of it makes room at once.
+    fn file_failed(&mut self, error: &std::io::Error, failed: NotStaged) -> Result<(), NotStaged> {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+
+        self.file = None;
+        self.is_disk_full = matches!(error.kind(), StorageFull | QuotaExceeded);
+        if self.is_disk_full {
+            Ok(())
+        } else {
+            Err(failed)
+        }
+    }
+
+    async fn all(mut self) -> Result<StagedGitBody, NotStaged> {
+        if let Some((file, path)) = &mut self.file {
+            let ready = async {
+                file.flush().await?;
+                file.seek(std::io::SeekFrom::Start(0)).await
+            };
+            if let Err(error) = ready.await {
+                let failed = NotStaged::failed(path, &error);
+                self.file_failed(&error, failed)?;
+            }
+        }
+        if self.is_disk_full {
+            return Err(NotStaged::NoRoom(self.head));
+        }
+        Ok(match (self.file, self.place) {
+            (Some((file, path)), Some(place)) => StagedGitBody {
+                bytes: Box::new(file),
+                kept: Some((path, place)),
+            },
+            _ => StagedGitBody {
+                bytes: Box::new(std::io::Cursor::new(self.head)),
+                kept: None,
+            },
+        })
+    }
+}
+
+/// Read a git request body whole, with byte and per-frame **idle** ceilings: into
+/// memory while it is small, and on the disk past that, where it needs a place first
+/// ([`rg_core::git_sessions::GitBodyRoom`]).
 ///
 /// This is the HTTP transport's slow-drip defense, and it lives *here* rather
 /// than around the protocol handler on purpose. The network bytes arrive here,
-/// frame by frame, before the staged file is handed to rg-git. A request may be
+/// frame by frame, before the staged body is handed to rg-git. A request may be
 /// as large as a legitimate push without reserving the same amount of RAM.
 ///
 /// If no body frame arrives within `idle_secs`, the buffer aborts with a
 /// `504 Gateway Timeout` — the same status the wall-clock path returns, so a
 /// stalled git upload classifies identically regardless of which watchdog fires.
-/// `idle_secs == 0` disables the idle bound (plain disk staging).
+/// `idle_secs == 0` disables the idle bound. One that has a place is held to
+/// [`rg_git::protocol::pace`] besides, or a few clients would keep every place for good.
 ///
-/// Errors map to: idle stall → 504; over-limit (upstream `LengthLimitError` or
-/// the explicit `max_bytes` backstop) → 413; any other body error → 400; local
-/// staging failures → 500.
+/// Errors map to: a stall → 504; over-limit (upstream `LengthLimitError` or
+/// the explicit `max_bytes` backstop) → 413; any other body error → 400; no place →
+/// 503; a full disk → [`NotStaged::NoRoom`]; other local failures → 500.
 ///
 /// NOTE: this guards the *request* body (push upload / clone negotiation). The
 /// slow-drip *download* twin — a client that reads a buffered clone one byte at
@@ -90,49 +269,30 @@ struct StagedGitBody {
 /// [`git_response_body_with_idle`], which streams the finished pack through a
 /// bounded channel so socket backpressure trips the same idle window.
 async fn stage_git_body(
-    body: axum::body::Body,
+    mut body: axum::body::Body,
     coding: RequestCoding,
-    repo_root: &std::path::Path,
-    max_bytes: usize,
-    idle_secs: u64,
-) -> Result<StagedGitBody, (StatusCode, String)> {
-    use http_body_util::BodyExt;
+    staging: Staging<'_>,
+) -> Result<StagedGitBody, NotStaged> {
+    use axum::body::HttpBody as _;
+    use http_body_util::BodyExt as _;
     use std::io::Write as _;
+    use std::time::Duration;
 
-    let staging_dir = rg_core::staging::StagingArea::GitRequests.path_in(repo_root);
-    tokio::fs::create_dir_all(&staging_dir)
-        .await
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                rg_core::platform::fs::describe_path_error(
-                    "git request staging directory",
-                    &staging_dir,
-                    &error,
-                    rg_core::platform::fs::BLOB_STORAGE_HINT,
-                ),
-            )
-        })?;
-    let staged = tempfile::Builder::new()
-        .prefix("git-")
-        .suffix(".request")
-        .tempfile_in(&staging_dir)
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                rg_core::platform::fs::describe_path_error(
-                    "git request staging file",
-                    &staging_dir,
-                    &error,
-                    rg_core::platform::fs::BLOB_STORAGE_HINT,
-                ),
-            )
-        })?;
-    let (file, path) = staged.into_parts();
-    let mut file = tokio::fs::File::from_std(file);
-    let idle = (idle_secs > 0).then(|| std::time::Duration::from_secs(idle_secs));
-    let mut body = body;
-    let mut written = 0_usize;
+    let mut arriving = Arriving {
+        staging: &staging,
+        head: Vec::new(),
+        place: None,
+        file: None,
+        is_disk_full: false,
+        written: 0,
+    };
+    // One that says how long it is hears of it before it is sent.
+    if body.size_hint().lower() > rg_git::protocol::KEPT_IN_MEMORY_BYTES as u64 {
+        arriving.take_place()?;
+    }
+    let idle = (staging.idle_secs > 0).then(|| Duration::from_secs(staging.idle_secs));
+    let started = tokio::time::Instant::now();
+    let mut received = 0_u64;
     // The ceiling counts what git will read — the decoded bytes — so a small
     // compressed body cannot expand past it.
     let mut decoder = match coding {
@@ -140,19 +300,23 @@ async fn stage_git_body(
         RequestCoding::Gzip => Some(flate2::write::GzDecoder::new(Vec::new())),
     };
 
-    let stalled = || {
-        (
-            StatusCode::GATEWAY_TIMEOUT,
-            "git request body idle timeout: no data within the idle window".to_string(),
-        )
+    let stalled = |why: &str| {
+        let said = format!("git request body idle timeout: {why}");
+        NotStaged::Refused(StatusCode::GATEWAY_TIMEOUT, said)
     };
 
     loop {
         // Await the next frame, bounded by the idle window when enabled.
-        let framed = match idle {
-            Some(dur) => match tokio::time::timeout(dur, body.frame()).await {
+        let left = arriving.place.as_ref().map(|_| {
+            rg_git::protocol::pace::time_to_arrive(received).saturating_sub(started.elapsed())
+        });
+        let framed = match idle.into_iter().chain(left).min() {
+            Some(most) => match tokio::time::timeout(most, body.frame()).await {
                 Ok(framed) => framed,
-                Err(_elapsed) => return Err(stalled()),
+                Err(_elapsed) if left == Some(most) => {
+                    return Err(stalled("it arrives too slowly"))
+                }
+                Err(_elapsed) => return Err(stalled("no data within the idle window")),
             },
             None => body.frame().await,
         };
@@ -160,10 +324,9 @@ async fn stage_git_body(
         match framed {
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
+                    received += data.len() as u64;
                     match decoder.as_mut() {
-                        None => {
-                            append_staged(&mut file, &path, &mut written, max_bytes, &data).await?;
-                        }
+                        None => arriving.append(&data).await?,
                         // Fed a slice at a time, the decoded output on hand is
                         // bounded by one slice's worth of deflate expansion
                         // (~1 MiB), not by the frame the client chose to send.
@@ -171,8 +334,7 @@ async fn stage_git_body(
                             for slice in data.chunks(GZIP_INPUT_SLICE) {
                                 decoder.write_all(slice).map_err(malformed_gzip)?;
                                 let decoded = std::mem::take(decoder.get_mut());
-                                append_staged(&mut file, &path, &mut written, max_bytes, &decoded)
-                                    .await?;
+                                arriving.append(&decoded).await?;
                             }
                         }
                     }
@@ -190,15 +352,15 @@ async fn stage_git_body(
             Some(Err(err)) => {
                 let inner = err.into_inner();
                 if crate::body_limit::is_length_limit_error(&*inner) {
-                    return Err((
+                    return Err(NotStaged::Refused(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "git request body exceeds the maximum allowed size".to_string(),
                     ));
                 }
                 if crate::body_limit::is_idle_error(&*inner) {
-                    return Err(stalled());
+                    return Err(stalled("no data within the idle window"));
                 }
-                return Err((
+                return Err(NotStaged::Refused(
                     StatusCode::BAD_REQUEST,
                     format!("failed to read git request body: {inner}"),
                 ));
@@ -210,35 +372,9 @@ async fn stage_git_body(
         // A body that ends inside the gzip stream is a truncated request.
         decoder.try_finish().map_err(malformed_gzip)?;
         let decoded = std::mem::take(decoder.get_mut());
-        append_staged(&mut file, &path, &mut written, max_bytes, &decoded).await?;
+        arriving.append(&decoded).await?;
     }
-
-    file.flush().await.map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            rg_core::platform::fs::describe_path_error(
-                "git request staging file",
-                &path,
-                &error,
-                rg_core::platform::fs::BLOB_STORAGE_HINT,
-            ),
-        )
-    })?;
-    file.seek(std::io::SeekFrom::Start(0))
-        .await
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                rg_core::platform::fs::describe_path_error(
-                    "git request staging file",
-                    &path,
-                    &error,
-                    rg_core::platform::fs::BLOB_STORAGE_HINT,
-                ),
-            )
-        })?;
-
-    Ok(StagedGitBody { file, path })
+    arriving.all().await
 }
 
 /// How a git request body is encoded on the wire.
@@ -281,45 +417,9 @@ fn request_coding(headers: &axum::http::HeaderMap) -> Result<RequestCoding, (Sta
 /// ~1032:1, so this caps the decoded bytes held in memory at about 1 MiB.
 const GZIP_INPUT_SLICE: usize = 1024;
 
-fn malformed_gzip(error: std::io::Error) -> (StatusCode, String) {
-    (
-        StatusCode::BAD_REQUEST,
-        format!("git request body is not a valid gzip stream: {error}"),
-    )
-}
-
-/// Write `bytes` to the staging file, refusing the request once the total
-/// passes `max_bytes`.
-async fn append_staged(
-    file: &mut tokio::fs::File,
-    path: &std::path::Path,
-    written: &mut usize,
-    max_bytes: usize,
-    bytes: &[u8],
-) -> Result<(), (StatusCode, String)> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    *written = written
-        .checked_add(bytes.len())
-        .filter(|size| *size <= max_bytes)
-        .ok_or_else(|| {
-            (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("git request body exceeds the configured {max_bytes}-byte limit"),
-            )
-        })?;
-    file.write_all(bytes).await.map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            rg_core::platform::fs::describe_path_error(
-                "git request staging file",
-                path,
-                &error,
-                rg_core::platform::fs::BLOB_STORAGE_HINT,
-            ),
-        )
-    })
+fn malformed_gzip(error: std::io::Error) -> NotStaged {
+    let said = format!("git request body is not a valid gzip stream: {error}");
+    NotStaged::Refused(StatusCode::BAD_REQUEST, said)
 }
 
 /// What a git request is answered instead of being served.
@@ -915,26 +1015,22 @@ async fn stream_upload_pack_response(
         // The place in the git-session limiter lives exactly as long as the
         // task that owns the `git` child, however the response ends.
         let _session = session;
-        // The spool file travels with its handler: dropping the `TempPath` here
-        // rather than in the request scope unlinks it as soon as the pack that
-        // reads it is done.
-        let StagedGitBody {
-            file,
-            path: _staged_path,
-        } = staged;
+        // The spool file travels with its handler: dropped here rather than in the
+        // request scope, it is gone as soon as the pack that reads it is done.
+        let StagedGitBody { bytes, kept: _kept } = staged;
 
         let outcome = with_git_timeout(stream_timeout_secs, async {
             match protocol {
                 UploadPackProtocol::V1 => {
                     rg_git::protocol::upload_pack::handle_upload_pack_http(
                         &repo_path,
-                        file,
+                        bytes,
                         &mut buf_writer,
                     )
                     .await
                 }
                 UploadPackProtocol::V2 => {
-                    rg_git::protocol::v2::handle_v2_http(&repo_path, file, &mut buf_writer).await
+                    rg_git::protocol::v2::handle_v2_http(&repo_path, bytes, &mut buf_writer).await
                 }
             }
         })
@@ -1566,24 +1662,16 @@ pub(crate) async fn handle_git_upload_pack(
                 .into_response();
         }
     };
-    let staged = match stage_git_body(
-        body,
-        coding,
-        &state.repo_root,
-        rg_git::protocol::MAX_NEGOTIATION_INPUT_BYTES,
-        state.git_idle_timeout_secs,
-    )
-    .await
-    {
+    let staging = Staging {
+        repo_root: &state.repo_root,
+        room: &state.git_bodies.fetches,
+        source: git_session_source(credential.as_ref().map(|it| it.user_id), &headers),
+        max_bytes: rg_git::protocol::MAX_NEGOTIATION_INPUT_BYTES,
+        idle_secs: state.git_idle_timeout_secs,
+    };
+    let staged = match stage_git_body(body, coding, staging).await {
         Ok(staged) => staged,
-        Err((status, msg)) => {
-            return (
-                status,
-                [(header::CONTENT_TYPE, "text/plain")],
-                Body::from(msg),
-            )
-                .into_response();
-        }
+        Err(not_staged) => return not_staged.answer(false).await,
     };
     if let Err(response) = authorize_staged_git_request(
         &state,
@@ -1623,6 +1711,14 @@ pub(crate) async fn handle_git_upload_pack(
     .await
 }
 
+/// Whom a git request is charged to: its account, or where it comes from.
+fn git_session_source(
+    actor_id: Option<i64>,
+    headers: &axum::http::HeaderMap,
+) -> Option<rg_core::git_sessions::SessionSource> {
+    rg_core::git_sessions::SessionSource::of(actor_id, crate::client_ip::from_headers(headers))
+}
+
 /// A place for one git session in `limiter` — in production the process-wide
 /// one both transports share — charged to the account or, anonymous, to the
 /// client address the server resolved (card_444288887c81).
@@ -1637,8 +1733,7 @@ pub(crate) fn acquire_git_session(
     headers: &axum::http::HeaderMap,
     operation: &'static str,
 ) -> Result<rg_core::git_sessions::GitSessionPermit, rg_core::git_sessions::GitSessionsSaturated> {
-    let source =
-        rg_core::git_sessions::SessionSource::of(actor_id, crate::client_ip::from_headers(headers));
+    let source = git_session_source(actor_id, headers);
     limiter
         .try_acquire(source)
         .inspect_err(|saturated| {
@@ -1754,24 +1849,16 @@ pub(crate) async fn handle_git_receive_pack(
                 .into_response();
         }
     };
-    let staged = match stage_git_body(
-        body,
-        coding,
-        &state.repo_root,
-        rg_git::protocol::receive_pack::MAX_PACK_INPUT_BYTES,
-        state.git_idle_timeout_secs,
-    )
-    .await
-    {
+    let staging = Staging {
+        repo_root: &state.repo_root,
+        room: &state.git_bodies.pushes,
+        source: git_session_source(credential.as_ref().map(|it| it.user_id), &headers),
+        max_bytes: rg_git::protocol::receive_pack::MAX_PACK_INPUT_BYTES,
+        idle_secs: state.git_idle_timeout_secs,
+    };
+    let staged = match stage_git_body(body, coding, staging).await {
         Ok(staged) => staged,
-        Err((status, msg)) => {
-            return (
-                status,
-                [(header::CONTENT_TYPE, "text/plain")],
-                Body::from(msg),
-            )
-                .into_response();
-        }
+        Err(not_staged) => return not_staged.answer(true).await,
     };
     // Nobody renames the repository from here until its refs are written. The name
     // of the request is looked up once more under the lock, so `repo_path` is the
@@ -1851,10 +1938,7 @@ pub(crate) async fn handle_git_receive_pack(
         .tracked_ref_operation(async move {
             let state = operation_state;
             let _held = (session, op_timer);
-            let StagedGitBody {
-                file,
-                path: _staged_path,
-            } = staged;
+            let StagedGitBody { bytes, kept: _kept } = staged;
 
             let (buf_reader, mut buf_writer) = tokio::io::duplex(64 * 1024);
             // Spawn concurrent reader to prevent duplex deadlock when response > 64KB
@@ -1871,7 +1955,7 @@ pub(crate) async fn handle_git_receive_pack(
                 in_place.scope(
                     rg_git::protocol::receive_pack::handle_receive_pack_http_with_rejections(
                         &repo_path,
-                        file,
+                        bytes,
                         &mut buf_writer,
                         push_policy,
                         &applied,
@@ -2077,8 +2161,8 @@ async fn record_token_push_denials(
 mod tests {
     use super::{
         build_info_refs, collect_receive_pack_response, finish_landed_receive_pack,
-        git_failure_body, spawn_git_response_reader, split_failed_receive_pack, stage_git_body,
-        with_git_timeout, ReceivePackFailure,
+        git_failure_body, spawn_git_response_reader, split_failed_receive_pack, with_git_timeout,
+        ReceivePackFailure,
     };
     use axum::body::{Body, Bytes};
     use axum::http::StatusCode;
@@ -2153,6 +2237,177 @@ mod tests {
         }
     }
 
+    async fn stage(
+        body: Body,
+        coding: super::RequestCoding,
+        repo_root: &std::path::Path,
+        max_bytes: usize,
+        idle_secs: u64,
+    ) -> Result<super::StagedGitBody, super::NotStaged> {
+        let staging = super::Staging {
+            repo_root,
+            room: &rg_core::git_sessions::GitSessionLimiter::new(1, 1),
+            source: None,
+            max_bytes,
+            idle_secs,
+        };
+        super::stage_git_body(body, coding, staging).await
+    }
+
+    /// The status a request that was not kept is answered with.
+    fn refused(staged: Result<super::StagedGitBody, super::NotStaged>) -> StatusCode {
+        match staged {
+            Err(super::NotStaged::Refused(status, _)) => status,
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("the request was kept"),
+        }
+    }
+
+    /// One that has a place is held to a rate, though it is never idle; a small one is not.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_body_may_not_trickle_in() {
+        let root = tempfile::tempdir().unwrap();
+        for (first, arrives) in [(1, true), (100 * 1024, false)] {
+            let body = Body::from_stream(futures::stream::unfold(0, move |i| async move {
+                if i == 300 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let size = if i == 0 { first } else { 1 };
+                Some((Ok::<_, std::io::Error>(Bytes::from(vec![0; size])), i + 1))
+            }));
+            let started = tokio::time::Instant::now();
+            let coding = super::RequestCoding::Identity;
+            let staged = stage(body, coding, root.path(), 1 << 20, 10).await;
+            assert_eq!(staged.is_ok(), arrives, "{first}");
+            if !arrives {
+                assert_eq!(refused(staged), StatusCode::GATEWAY_TIMEOUT);
+                assert_eq!(started.elapsed().as_secs(), 66);
+                let area = rg_core::staging::StagingArea::GitRequests.path_in(root.path());
+                assert_eq!(std::fs::read_dir(area).unwrap().count(), 0);
+            }
+        }
+    }
+
+    /// The log has the path that failed; the client does not.
+    #[tokio::test]
+    async fn a_failure_to_keep_a_body_names_no_path() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(".tmp"), "in the way").unwrap();
+        let body = Body::from(vec![0; 100 * 1024]);
+        let coding = super::RequestCoding::Identity;
+        let failed = stage(body, coding, root.path(), 1 << 20, 0).await;
+        let Err(failed) = failed else {
+            panic!("there is no directory for it")
+        };
+        let response = failed.answer(true).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let said = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(said, "internal server error");
+    }
+
+    /// A body that says it is large, and never comes.
+    struct Announced;
+
+    impl http_body::Body for Announced {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            http_body::SizeHint::with_exact(100 * 1024)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_says_it_is_large_needs_its_place_before_it_comes() {
+        let root = tempfile::tempdir().unwrap();
+        let room = rg_core::git_sessions::GitSessionLimiter::new(1, 1);
+        let _taken = room.try_acquire(None).unwrap();
+        let staging = super::Staging {
+            repo_root: root.path(),
+            room: &room,
+            source: None,
+            max_bytes: 1 << 20,
+            idle_secs: 30,
+        };
+        let coding = super::RequestCoding::Identity;
+        let staged = super::stage_git_body(Body::new(Announced), coding, staging).await;
+        assert!(matches!(staged, Err(super::NotStaged::NoPlace(_))));
+    }
+
+    /// The rest of a request that found the disk full is read and not kept.
+    #[tokio::test]
+    async fn a_body_that_finds_the_disk_full_is_read_to_its_end() {
+        use std::io::ErrorKind::{PermissionDenied, QuotaExceeded, StorageFull};
+
+        let root = tempfile::tempdir().unwrap();
+        let area = rg_core::staging::StagingArea::GitRequests.path_in(root.path());
+        let staging = super::Staging {
+            repo_root: root.path(),
+            room: &rg_core::git_sessions::GitSessionLimiter::new(1, 1),
+            source: None,
+            max_bytes: 1 << 20,
+            idle_secs: 0,
+        };
+        for (kind, is_full) in [
+            (StorageFull, true),
+            (QuotaExceeded, true),
+            (PermissionDenied, false),
+        ] {
+            let mut arriving = super::Arriving {
+                staging: &staging,
+                head: Vec::new(),
+                place: None,
+                file: None,
+                is_disk_full: false,
+                written: 0,
+            };
+            arriving.append(&[7; 100 * 1024]).await.unwrap();
+            assert_eq!(std::fs::read_dir(&area).unwrap().count(), 1);
+            let error = std::io::Error::from(kind);
+            let failed = super::NotStaged::failed(&area, &error);
+            let told = arriving.file_failed(&error, failed);
+            assert_eq!(told.is_ok(), is_full, "{kind}");
+            if is_full {
+                arriving.append(&[8; 100 * 1024]).await.unwrap();
+                assert_eq!(std::fs::read_dir(&area).unwrap().count(), 0);
+                match arriving.all().await {
+                    Err(super::NotStaged::NoRoom(begun)) => assert_eq!(begun, [7; 64 * 1024]),
+                    _ => panic!("{kind}: there was room"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_is_told_in_the_report_of_a_push() {
+        let zero = "0".repeat(40);
+        let line = format!("{zero} {zero} refs/heads/gone\0report-status\n");
+        let begun = format!("{:04x}{line}0000PACK", line.len() + 4).into_bytes();
+        for (is_push, begun, status) in [
+            (true, begun.clone(), StatusCode::OK),
+            (true, begun[..40].to_vec(), StatusCode::INSUFFICIENT_STORAGE),
+            (false, begun, StatusCode::INSUFFICIENT_STORAGE),
+        ] {
+            let response = super::NotStaged::NoRoom(begun).answer(is_push).await;
+            assert_eq!(response.status(), status);
+            let said = response.into_body().collect().await.unwrap().to_bytes();
+            let said = String::from_utf8(said.to_vec()).unwrap();
+            assert!(said.contains("the server has no space left"), "{said}");
+            assert_eq!(
+                said.contains("ng refs/heads/gone"),
+                status == StatusCode::OK
+            );
+        }
+    }
+
     /// A slow-drip request body (a chunk, then a long stall) trips the idle
     /// buffer at ~the idle window and returns 504 — not after the whole stall.
     #[tokio::test(start_paused = true)]
@@ -2170,10 +2425,8 @@ mod tests {
         }));
 
         let root = tempfile::tempdir().unwrap();
-        let err = stage_git_body(body, super::RequestCoding::Identity, root.path(), 1024, 1)
-            .await
-            .unwrap_err();
-        assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT, "idle drip → 504");
+        let staged = stage(body, super::RequestCoding::Identity, root.path(), 1024, 1).await;
+        assert_eq!(refused(staged), StatusCode::GATEWAY_TIMEOUT);
     }
 
     /// The listener watches the same body, and may be the one to notice.
@@ -2184,10 +2437,8 @@ mod tests {
         )]));
         let body = Body::new(http_body_util::Limited::new(stalled, 1024));
         let root = tempfile::tempdir().unwrap();
-        let err = stage_git_body(body, super::RequestCoding::Identity, root.path(), 1024, 0)
-            .await
-            .unwrap_err();
-        assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT, "{}", err.1);
+        let staged = stage(body, super::RequestCoding::Identity, root.path(), 1024, 0).await;
+        assert_eq!(refused(staged), StatusCode::GATEWAY_TIMEOUT);
     }
 
     /// Continuous-but-slow chunks (each gap under the idle window) buffer fully:
@@ -2204,11 +2455,11 @@ mod tests {
         }));
 
         let root = tempfile::tempdir().unwrap();
-        let mut staged = stage_git_body(body, super::RequestCoding::Identity, root.path(), 1024, 1)
+        let mut staged = stage(body, super::RequestCoding::Identity, root.path(), 1024, 1)
             .await
             .expect("continuous traffic must not trip");
         let mut bytes = Vec::new();
-        staged.file.read_to_end(&mut bytes).await.unwrap();
+        staged.bytes.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, b"packpackpackpackpack");
     }
 
@@ -2226,11 +2477,11 @@ mod tests {
         }));
 
         let root = tempfile::tempdir().unwrap();
-        let mut staged = stage_git_body(body, super::RequestCoding::Identity, root.path(), 1024, 0)
+        let mut staged = stage(body, super::RequestCoding::Identity, root.path(), 1024, 0)
             .await
             .expect("disabled window must not trip");
         let mut bytes = Vec::new();
-        staged.file.read_to_end(&mut bytes).await.unwrap();
+        staged.bytes.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, b"late");
     }
 
@@ -2239,15 +2490,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let staging_dir = root.path().join(".tmp/git-requests");
         let body = Body::from_stream(futures::stream::iter([
-            Ok::<_, std::io::Error>(Bytes::from_static(b"123")),
-            Ok::<_, std::io::Error>(Bytes::from_static(b"45")),
+            Ok::<_, std::io::Error>(Bytes::from(vec![0; 100 * 1024])),
+            Ok::<_, std::io::Error>(Bytes::from_static(b"1")),
         ]));
 
-        let error = stage_git_body(body, super::RequestCoding::Identity, root.path(), 4, 0)
-            .await
-            .expect_err("the fifth byte must be refused");
+        let coding = super::RequestCoding::Identity;
+        let staged = stage(body, coding, root.path(), 100 * 1024, 0).await;
 
-        assert_eq!(error.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(refused(staged), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(std::fs::read_dir(staging_dir).unwrap().count(), 0);
     }
 
@@ -2273,11 +2523,11 @@ mod tests {
             Ok::<_, std::io::Error>(Bytes::copy_from_slice(tail)),
         ]));
         let root = tempfile::tempdir().unwrap();
-        let mut staged = stage_git_body(body, super::RequestCoding::Gzip, root.path(), 1 << 20, 0)
+        let mut staged = stage(body, super::RequestCoding::Gzip, root.path(), 1 << 20, 0)
             .await
             .expect("a gzip request is staged decoded");
         let mut bytes = Vec::new();
-        staged.file.read_to_end(&mut bytes).await.unwrap();
+        staged.bytes.read_to_end(&mut bytes).await.unwrap();
         assert_eq!(bytes, request);
     }
 
@@ -2291,16 +2541,15 @@ mod tests {
             "the fixture must be small on the wire"
         );
         let root = tempfile::tempdir().unwrap();
-        let error = stage_git_body(
+        let staged = stage(
             Body::from(bomb),
             super::RequestCoding::Gzip,
             root.path(),
             1 << 20,
             0,
         )
-        .await
-        .expect_err("the decoded bytes pass the ceiling");
-        assert_eq!(error.0, StatusCode::PAYLOAD_TOO_LARGE);
+        .await;
+        assert_eq!(refused(staged), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
@@ -2309,16 +2558,15 @@ mod tests {
         let mut truncated = gzip(b"0009done\n0000");
         truncated.truncate(truncated.len() - 6);
         for body in [b"0009done\n".to_vec(), truncated] {
-            let error = stage_git_body(
+            let staged = stage(
                 Body::from(body),
                 super::RequestCoding::Gzip,
                 root.path(),
                 1 << 20,
                 0,
             )
-            .await
-            .expect_err("not a complete gzip stream");
-            assert_eq!(error.0, StatusCode::BAD_REQUEST);
+            .await;
+            assert_eq!(refused(staged), StatusCode::BAD_REQUEST);
         }
     }
 
@@ -2757,14 +3005,12 @@ mod tests {
         encoded
     }
 
-    /// A request body spooled the way `stage_git_body` leaves it: an open file
-    /// positioned at zero, with its `TempPath` still owning the unlink.
+    /// A small request body, the way `stage_git_body` leaves it.
     async fn staged_request(bytes: &[u8]) -> super::StagedGitBody {
-        let mut file = tempfile::NamedTempFile::new().expect("spool file");
-        std::io::Write::write_all(&mut file, bytes).expect("write spool");
-        let path = file.into_temp_path();
-        let file = tokio::fs::File::open(&path).await.expect("reopen spool");
-        super::StagedGitBody { file, path }
+        super::StagedGitBody {
+            bytes: Box::new(std::io::Cursor::new(bytes.to_vec())),
+            kept: None,
+        }
     }
 
     /// Before the first byte of the response, the status is still the server's
