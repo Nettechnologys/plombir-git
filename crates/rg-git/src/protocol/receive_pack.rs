@@ -1261,44 +1261,72 @@ async fn check_and_write_refs(
     .await
 }
 
+/// How long a push may look for the refs that cannot be written. Every look waits for a
+/// lock that was left behind, and a push has as many refs as it likes.
+const REFUSED_REF_SEARCH: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn write_ref_updates(repo_path: &Path, updates: &mut [RefUpdate]) {
     let mut accepted: Vec<&mut RefUpdate> = updates
         .iter_mut()
         .filter(|update| update.status == "ok")
+        .filter_map(|update| match well_formed(update) {
+            Ok(()) => Some(update),
+            Err(error) => {
+                not_written(update, &error);
+                None
+            }
+        })
         .collect();
-    write_accepted(repo_path, &mut accepted);
+    let give_up = std::time::Instant::now() + REFUSED_REF_SEARCH;
+    write_accepted(repo_path, &mut accepted, give_up);
+}
+
+fn well_formed(update: &RefUpdate) -> Result<()> {
+    validate_refname(&update.refname).context("invalid receive-pack refname")?;
+    validate_wire_object_id(&update.old_sha)?;
+    validate_wire_object_id(&update.new_sha)
+}
+
+fn not_written(update: &mut RefUpdate, error: &anyhow::Error) {
+    tracing::warn!(refname = %update.refname, error = %format!("{error:#}"),
+        "a ref of a push was not written");
+    let what = if update.new_sha == NULL_SHA1 {
+        "delete"
+    } else {
+        "update"
+    };
+    update.status = "error".to_string();
+    update.message = format!("failed to {what} ref {}", update.refname);
 }
 
 /// Write all of `updates` at once: a push of many branches is one git and not one for
 /// each. Each is answered for itself, so if one of them stands in the way it is looked
 /// for among ever fewer, and the others are written. In the order they came in: a
-/// branch may take the place of one that is deleted before it.
-fn write_accepted(repo_path: &Path, updates: &mut [&mut RefUpdate]) {
+/// branch may take the place of one that is deleted before it. After `give_up` those
+/// that are still together are refused together.
+fn write_accepted(repo_path: &Path, updates: &mut [&mut RefUpdate], give_up: std::time::Instant) {
     if updates.is_empty() {
         return;
     }
     let written = change_refs_of(repo_path, updates);
     match written {
-        Err(error) if updates.len() > 1 && error.is::<Refused>() => {
+        Err(error)
+            if updates.len() > 1
+                && error.is::<Refused>()
+                && std::time::Instant::now() < give_up =>
+        {
             let (first, rest) = updates.split_at_mut(updates.len() / 2);
-            write_accepted(repo_path, first);
-            write_accepted(repo_path, rest);
+            write_accepted(repo_path, first, give_up);
+            write_accepted(repo_path, rest, give_up);
         }
         Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "the refs of a push were not written");
             for update in updates {
                 // Another push may have come first, with the same.
                 if is_at(repo_path, update) {
                     update.message = "ok".to_string();
-                    continue;
-                }
-                let what = if update.new_sha == NULL_SHA1 {
-                    "delete"
                 } else {
-                    "update"
-                };
-                update.status = "error".to_string();
-                update.message = format!("failed to {what} ref {}", update.refname);
+                    not_written(update, &error);
+                }
             }
         }
         Ok(()) => {
@@ -1313,21 +1341,16 @@ fn write_accepted(repo_path: &Path, updates: &mut [&mut RefUpdate]) {
 fn change_refs_of(repo_path: &Path, updates: &[&mut RefUpdate]) -> Result<()> {
     let changes = updates
         .iter()
-        .map(|update| {
-            validate_refname(&update.refname).context("invalid receive-pack refname")?;
-            validate_wire_object_id(&update.old_sha)?;
-            validate_wire_object_id(&update.new_sha)?;
-            Ok(RefChange {
-                name: &update.refname,
-                to: (update.new_sha != NULL_SHA1).then_some(&update.new_sha),
-                was: if update.old_sha == NULL_SHA1 {
-                    Was::Missing
-                } else {
-                    Was::At(&update.old_sha)
-                },
-            })
+        .map(|update| RefChange {
+            name: &update.refname,
+            to: (update.new_sha != NULL_SHA1).then_some(&update.new_sha),
+            was: if update.old_sha == NULL_SHA1 {
+                Was::Missing
+            } else {
+                Was::At(&update.old_sha)
+            },
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     change_refs(repo_path, &changes, "update via receive-pack", None)
 }
 
@@ -3555,7 +3578,7 @@ mod ref_advertisement_tests {
 
 #[cfg(test)]
 mod ref_update_cas_tests {
-    use super::{write_ref_updates, RefUpdate, NULL_SHA1};
+    use super::{write_accepted, write_ref_updates, RefUpdate, NULL_SHA1};
 
     /// The commits `0..count` of a repository that has no refs.
     fn repository(dir: &std::path::Path, count: usize) -> (std::path::PathBuf, Vec<String>) {
@@ -3582,9 +3605,8 @@ mod ref_update_cas_tests {
         (bare.clone(), commits.collect())
     }
 
-    /// Push `(refname, old, new)`, and what the client hears of each.
-    fn push(bare: &std::path::Path, commands: &[(&str, &str, &str)]) -> Vec<String> {
-        let mut updates: Vec<RefUpdate> = commands
+    fn updates(commands: &[(&str, &str, &str)]) -> Vec<RefUpdate> {
+        commands
             .iter()
             .map(|(refname, old_sha, new_sha)| RefUpdate {
                 refname: refname.to_string(),
@@ -3593,7 +3615,12 @@ mod ref_update_cas_tests {
                 status: "ok".to_string(),
                 message: String::new(),
             })
-            .collect();
+            .collect()
+    }
+
+    /// Push `(refname, old, new)`, and what the client hears of each.
+    fn push(bare: &std::path::Path, commands: &[(&str, &str, &str)]) -> Vec<String> {
+        let mut updates = updates(commands);
         write_ref_updates(bare, &mut updates);
         updates
             .into_iter()
@@ -3646,6 +3673,7 @@ mod ref_update_cas_tests {
                 ("refs/heads/moved", first, NULL_SHA1),
                 ("refs/heads/new", NULL_SHA1, second),
                 ("refs/heads/moved/not", NULL_SHA1, second),
+                ("refs/heads/no..name", NULL_SHA1, second),
             ],
         );
         assert_eq!(
@@ -3656,11 +3684,27 @@ mod ref_update_cas_tests {
                 "error failed to delete ref refs/heads/moved",
                 "ok ok",
                 "error failed to update ref refs/heads/moved/not",
+                "error failed to update ref refs/heads/no..name",
             ]
         );
         let there = [("a/b", first), ("moved", second), ("new", second)]
             .map(|(name, at)| (format!("refs/heads/{name}"), at.to_string()));
         assert_eq!(refs(&bare), there);
+    }
+
+    /// A lock that was left behind costs every look for it five seconds.
+    #[test]
+    fn a_push_does_not_look_for_refused_refs_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bare, made) = repository(dir.path(), 2);
+        let mut updates = updates(&[
+            ("refs/heads/good", NULL_SHA1, &made[0]),
+            ("refs/heads/none", &made[0], &made[1]),
+        ]);
+        let mut together: Vec<_> = updates.iter_mut().collect();
+        write_accepted(&bare, &mut together, std::time::Instant::now());
+        assert!(updates.iter().all(|update| update.status == "error"));
+        assert_eq!(refs(&bare), []);
     }
 }
 

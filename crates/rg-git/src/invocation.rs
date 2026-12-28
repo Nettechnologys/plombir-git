@@ -49,8 +49,8 @@ use crate::cli_gateway::{GitCommandGateway, GitOutput};
 
 /// The git settings Plombir Git states rather than inherits.
 ///
-/// Every value here is git's own default, so this list changes nothing on a
-/// host that configured nothing — it only takes the decision away from
+/// But for the last two every value here is git's own default, so this list changes
+/// little on a host that configured nothing — it takes the decision away from
 /// `/etc/gitconfig`, `~/.gitconfig` and injected `GIT_CONFIG_*` environment. A
 /// setting that genuinely ought to be operator-tunable belongs in
 /// `plombir-git.toml`, where it is the instance's decision and is written down.
@@ -87,7 +87,7 @@ const OWNED_SETTINGS: &[&str] = &[
     // A name this code spells out: `clone.defaultRemoteName` on the host would
     // rename the remote the fetch and push below go on to address as `origin`.
     "clone.defaultRemoteName=origin",
-    // How long to wait for the lock of a ref, and of the file of the packed ones:
+    // Longer than git waits by itself for the lock of a ref, and of the packed ones:
     // `crate::kept_refs::REF_LOCK_WAIT`, as everywhere in this server.
     "core.filesRefLockTimeout=5000",
     "core.packedRefsTimeout=5000",
