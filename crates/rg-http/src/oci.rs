@@ -2759,7 +2759,7 @@ pub async fn get_upload_status(
 
     let staging = match lock_staging(&state, &storage_namespace, &uuid).await {
         Ok(staging) => staging,
-        Err(error) => return oci_not_kept(error),
+        Err(error) => return staging_not_had(&state, &upload, error).await,
     };
     let upload = match upload_as_it_is_now(&state, &upload).await {
         Ok(upload) => upload,
@@ -2805,7 +2805,7 @@ pub async fn chunk_upload(
 
     let staging = match lock_staging(&state, &storage_namespace, &uuid).await {
         Ok(staging) => staging,
-        Err(error) => return oci_not_kept(error),
+        Err(error) => return staging_not_had(&state, &upload, error).await,
     };
     // A retry may have waited behind the request whose response it lost. The
     // model fetched before the lock is then stale, so refresh the acknowledged
@@ -3097,6 +3097,34 @@ async fn lock_staging(
     UploadFileLock::of(file, path).await
 }
 
+/// The answer to a request that did not get the staging file of `upload`.
+///
+/// Whoever finishes a session takes the file first and ends the session a moment
+/// later. A request that comes in between is told that there is no such session,
+/// once there is none; a file that is missing from one that goes on is a failure
+/// of ours.
+async fn staging_not_had(
+    state: &AppState,
+    upload: &rg_db::entities::oci_upload::Model,
+    error: anyhow::Error,
+) -> Response {
+    let missing = is_missing(&error);
+    let began = std::time::Instant::now();
+    while missing && began.elapsed() < SESSION_ENDS_WITHIN {
+        if let Err(ended) = upload_as_it_is_now(state, upload).await {
+            return ended;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    oci_not_kept(error.context(format!(
+        "upload session recorded {} byte(s), but its staging file could not be locked",
+        upload.bytes_uploaded
+    )))
+}
+
+/// How long after its staging file was taken a session is waited for to end.
+const SESSION_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn open_staging(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
     let file = tokio::fs::OpenOptions::new()
         .read(true)
@@ -3261,10 +3289,7 @@ pub async fn complete_upload(
     let staging = match lock_staging(&state, &storage_namespace, &uuid).await {
         Ok(staging) => staging,
         Err(error) => {
-            return oci_not_kept(error.context(format!(
-                "upload session recorded {} byte(s), but its staging file could not be locked",
-                upload.bytes_uploaded
-            )));
+            return staging_not_had(&state, &upload, error).await;
         }
     };
     // A PATCH may have completed while this PUT waited for the staging file.

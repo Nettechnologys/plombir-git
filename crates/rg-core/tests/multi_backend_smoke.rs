@@ -6554,7 +6554,7 @@ async fn npm_package_changes_are_serialized_and_whole() {
     // it has read it.
     let (_, revision) = read().await;
     let change = |message: &'static str| {
-        change_npm_package(&db, at, Some(&revision), move |package| {
+        change_npm_package(&db, repo.id, at, Some(&revision), move |package| {
             Ok(NpmPackageChanges {
                 deprecations: deprecate(package, message),
                 ..Default::default()
@@ -6573,7 +6573,7 @@ async fn npm_package_changes_are_serialized_and_whole() {
 
     // The last step fails after the others were written.
     let (_, before) = read().await;
-    let failed = change_npm_package(&db, at, Some(&before), |package| {
+    let failed = change_npm_package(&db, repo.id, at, Some(&before), |package| {
         let mut gone = package.versions[0].clone();
         gone.id = i64::MAX;
         Ok(NpmPackageChanges {
@@ -6617,12 +6617,12 @@ async fn npm_package_changes_are_serialized_and_whole() {
         after_the_holder(
             &finished,
             "yank",
-            service::yank_version(&db, at.0, at.1, "npm", at.2, "1.0.0".into(), true),
+            service::yank_version(&db, repo.id, "npm", at.2, "1.0.0".into(), true),
         ),
         after_the_holder(
             &finished,
             "tag",
-            service::set_npm_dist_tag(&db, at.0, at.1, at.2, "next", "2.0.0"),
+            service::set_npm_dist_tag(&db, repo.id, at.2, "next", "2.0.0"),
         ),
     );
     let (package, _) = read().await;

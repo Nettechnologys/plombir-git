@@ -333,12 +333,7 @@ async fn an_npm_dist_tag_move_survives_a_writer_committing_mid_transaction() {
     let holder = hold_the_write_lock(&db).await;
     let started = std::time::Instant::now();
     let moved = rg_core::package_registry::service::set_npm_dist_tag(
-        &db,
-        "disttagholder",
-        "packages",
-        "left-pad",
-        "stable",
-        "1.0.0",
+        &db, repo.id, "left-pad", "stable", "1.0.0",
     )
     .await;
     holder.await.expect("the holding writer finished");

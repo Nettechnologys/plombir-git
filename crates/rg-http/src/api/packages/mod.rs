@@ -1222,8 +1222,16 @@ pub async fn publish_npm_packument(
     // `npm deprecate` sends the whole document back, and no tarball.
     if staged.packument.attachments.is_empty() {
         let package = (owner.as_str(), repo.as_str(), pkg_name.as_str());
-        let changed =
-            change_npm_package(&state, user_id, &headers, package, &staged.packument, false).await;
+        let changed = change_npm_package(
+            &state,
+            user_id,
+            &headers,
+            repository.id,
+            package,
+            &staged.packument,
+            false,
+        )
+        .await;
         return match changed {
             Ok(()) => npm_changed(),
             Err(response) => response,
@@ -1751,7 +1759,7 @@ pub async fn yank_version(
         String,
     )>,
     Query(query): Query<VersionQuery>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
     headers: axum::http::HeaderMap,
     Json(body): Json<YankRequest>,
 ) -> axum::response::Response {
@@ -1767,8 +1775,7 @@ pub async fn yank_version(
 
     match rg_core::package_registry::service::yank_version(
         &state.db,
-        &owner,
-        &name,
+        repo.id,
         &pkg_type,
         &pkg_name,
         query.address(&version),
@@ -1777,6 +1784,7 @@ pub async fn yank_version(
     .await
     {
         Ok(_) => {
+            let (owner, name) = address_for_the_journal(&state, repo.id, (&owner, &name)).await;
             // Two actions, not one flag: a journal is read by filtering on
             // `action`, and "who yanked this" and "who put it back" are
             // different questions.
@@ -1812,6 +1820,28 @@ pub async fn yank_version(
     }
 }
 
+/// The address of repository `repo_id` for the journal row of what was changed in
+/// it. The one the request came with, `asked`, can be another repository's by now.
+async fn address_for_the_journal(
+    state: &AppState,
+    repo_id: i64,
+    asked: (&str, &str),
+) -> (String, String) {
+    match rg_core::repo::service::current_address(&state.db, repo_id).await {
+        Ok(Some(address)) => address,
+        // Deleted since, and nobody has its name in the journal but this row.
+        Ok(None) => (asked.0.to_string(), asked.1.to_string()),
+        Err(error) => {
+            tracing::warn!(
+                repo_id,
+                error = %format!("{error:#}"),
+                "a journal row names the repository by the address the request came with"
+            );
+            (asked.0.to_string(), asked.1.to_string())
+        }
+    }
+}
+
 /// Withdraw a version for a package client whose own request names it, and
 /// write the same journal row as [`yank_version`].
 #[allow(clippy::too_many_arguments)]
@@ -1819,8 +1849,8 @@ async fn withdraw_version(
     state: &AppState,
     actor_id: i64,
     headers: &axum::http::HeaderMap,
-    owner: &str,
-    name: &str,
+    repo_id: i64,
+    address: (&str, &str),
     pkg_type: &str,
     pkg_name: &str,
     version: &rg_core::package_registry::VersionDetail,
@@ -1830,8 +1860,7 @@ async fn withdraw_version(
         .map_err(package_error_response)?;
     rg_core::package_registry::service::yank_version(
         &state.db,
-        owner,
-        name,
+        repo_id,
         pkg_type,
         pkg_name,
         version.address(),
@@ -1839,6 +1868,7 @@ async fn withdraw_version(
     )
     .await
     .map_err(package_error_response)?;
+    let (owner, name) = &address_for_the_journal(state, repo_id, address).await;
     record_withdrawal(
         state,
         &audit_actor,
@@ -2227,7 +2257,10 @@ pub async fn npm_dist_tags(
 )]
 pub async fn set_npm_dist_tag(
     State(state): State<AppState>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite {
+        repo: repository,
+        actor_id,
+    }: RepoWrite,
     Path((owner, repo, pkg_name, tag)): Path<(String, String, String, String)>,
     headers: axum::http::HeaderMap,
     Json(version): Json<String>,
@@ -2242,11 +2275,17 @@ pub async fn set_npm_dist_tag(
     };
 
     match rg_core::package_registry::service::set_npm_dist_tag(
-        &state.db, &owner, &repo, &pkg_name, &tag, &version,
+        &state.db,
+        repository.id,
+        &pkg_name,
+        &tag,
+        &version,
     )
     .await
     {
         Ok(()) => {
+            let (owner, repo) =
+                address_for_the_journal(&state, repository.id, (&owner, &repo)).await;
             record_npm_dist_tag_event(
                 &state,
                 &audit_actor,
@@ -2283,7 +2322,10 @@ pub async fn set_npm_dist_tag(
 )]
 pub async fn delete_npm_dist_tag(
     State(state): State<AppState>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite {
+        repo: repository,
+        actor_id,
+    }: RepoWrite,
     Path((owner, repo, pkg_name, tag)): Path<(String, String, String, String)>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
@@ -2293,11 +2335,16 @@ pub async fn delete_npm_dist_tag(
     };
 
     match rg_core::package_registry::service::remove_npm_dist_tag(
-        &state.db, &owner, &repo, &pkg_name, &tag,
+        &state.db,
+        repository.id,
+        &pkg_name,
+        &tag,
     )
     .await
     {
         Ok(()) => {
+            let (owner, repo) =
+                address_for_the_journal(&state, repository.id, (&owner, &repo)).await;
             record_npm_dist_tag_event(
                 &state,
                 &audit_actor,

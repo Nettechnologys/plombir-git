@@ -413,9 +413,10 @@ pub(crate) fn git_child_body_with_idle(
                 // What git wrote may end too early because git did, and its
                 // output closes a moment before its status can be asked for.
                 let ended = !abandoned
-                    && tokio::time::timeout(GIT_ENDS_WITHIN, child.wait())
-                        .await
-                        .is_ok();
+                    && matches!(
+                        tokio::time::timeout(GIT_ENDS_WITHIN, child.wait()).await,
+                        Ok(Ok(_))
+                    );
                 unheard = !ended;
                 // Before git ends: whoever reads what it writes, to make an
                 // archive of it, is to learn first that nobody wants it.

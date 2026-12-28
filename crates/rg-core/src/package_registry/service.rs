@@ -1428,14 +1428,12 @@ pub(super) async fn packages_named(
     package_type: &str,
     name: &str,
 ) -> Result<Vec<rg_db::entities::package::Model>> {
-    let repo_model = crate::repo::service::find_repo_by_owner_name(db, owner, repo)
-        .await?
-        .ok_or_else(|| not_found("repository"))?;
-    packages_of_repository(db, repo_model.id, package_type, name).await
+    let repo_id = repository_id(db, owner, repo).await?;
+    packages_of_repository(db, repo_id, package_type, name).await
 }
 
 /// [`packages_named`], for a repository that is found already.
-async fn packages_of_repository(
+pub(super) async fn packages_of_repository(
     db: &DatabaseConnection,
     repo_id: i64,
     package_type: &str,
@@ -1567,7 +1565,18 @@ pub async fn list_versions_with_name(
     package_type: &str,
     name: &str,
 ) -> Result<(String, Vec<VersionDetail>)> {
-    let packages = packages_named(db, owner, repo, package_type, name).await?;
+    let repo_id = repository_id(db, owner, repo).await?;
+    list_versions_of_repository(db, repo_id, package_type, name).await
+}
+
+/// [`list_versions_with_name`], for a repository that is found already.
+pub async fn list_versions_of_repository(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    package_type: &str,
+    name: &str,
+) -> Result<(String, Vec<VersionDetail>)> {
+    let packages = packages_of_repository(db, repo_id, package_type, name).await?;
     let published_as = packages[0].name.clone();
     let versions = newest_first(versions_of_each(db, package_type, packages).await?);
     Ok((published_as, futures_for_versions(db, versions).await?))
@@ -1593,22 +1602,27 @@ pub async fn list_crate_versions(
     Ok(crates)
 }
 
+/// The repository a request that only reads names, which is whichever has the
+/// name now. A request that changes something was let in to one repository, and
+/// passes its id: a name can be another repository's by the time it is looked up.
+async fn repository_id(db: &DatabaseConnection, owner: &str, repo: &str) -> Result<i64> {
+    Ok(
+        crate::repo::service::find_repo_by_owner_name(db, owner, repo)
+            .await?
+            .ok_or_else(|| not_found("repository"))?
+            .id,
+    )
+}
+
 async fn resolve_npm_package(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     name: &str,
 ) -> Result<rg_db::entities::package::Model> {
-    let repo_model = crate::repo::service::find_repo_by_owner_name(db, owner, repo)
-        .await?
-        .ok_or_else(|| not_found("repository"))?;
-    let registry = rg_db::ops::package_registry_ops::find_by_repo_and_type(
-        db,
-        repo_model.id,
-        package_types::NPM,
-    )
-    .await?
-    .ok_or_else(|| not_found("package registry"))?;
+    let registry =
+        rg_db::ops::package_registry_ops::find_by_repo_and_type(db, repo_id, package_types::NPM)
+            .await?
+            .ok_or_else(|| not_found("package registry"))?;
     rg_db::ops::package_ops::find_by_registry_and_name(db, registry.id, name)
         .await?
         .ok_or_else(|| not_found("package"))
@@ -1623,7 +1637,8 @@ pub async fn list_npm_dist_tags(
     repo: &str,
     name: &str,
 ) -> Result<std::collections::BTreeMap<String, String>> {
-    let package = resolve_npm_package(db, owner, repo, name).await?;
+    let repo_id = repository_id(db, owner, repo).await?;
+    let package = resolve_npm_package(db, repo_id, name).await?;
     npm_dist_tags(db, package.id).await
 }
 
@@ -1655,17 +1670,17 @@ pub(super) async fn npm_dist_tags(
     Ok(tags)
 }
 
-/// Set or move a dist-tag to an existing live npm version.
+/// Set or move a dist-tag of a package of repository `repo_id` to an existing
+/// live npm version.
 pub async fn set_npm_dist_tag(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     name: &str,
     tag: &str,
     version: &str,
 ) -> Result<()> {
     validate_npm_dist_tag(tag)?;
-    let package = resolve_npm_package(db, owner, repo, name).await?;
+    let package = resolve_npm_package(db, repo_id, name).await?;
     rg_db::contention::retry_transaction("set npm dist-tag", || async {
         let transaction = db.begin().await?;
         rg_db::ops::package_ops::lock(&transaction, package.id).await?;
@@ -1702,13 +1717,12 @@ pub(super) async fn move_npm_dist_tag(
 /// from a legacy package whose `latest` still needs compatibility derivation.
 pub async fn remove_npm_dist_tag(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     name: &str,
     tag: &str,
 ) -> Result<()> {
     validate_npm_dist_tag(tag)?;
-    let package = resolve_npm_package(db, owner, repo, name).await?;
+    let package = resolve_npm_package(db, repo_id, name).await?;
     rg_db::contention::retry_transaction("remove npm dist-tag", || async {
         let transaction = db.begin().await?;
         rg_db::ops::package_ops::lock(&transaction, package.id).await?;
@@ -1731,7 +1745,8 @@ pub async fn get_version(
     name: &str,
     address: VersionAddress<'_>,
 ) -> Result<VersionDetail> {
-    let version = addressed_version(db, owner, repo, package_type, name, address).await?;
+    let repo_id = repository_id(db, owner, repo).await?;
+    let version = addressed_version(db, repo_id, package_type, name, address).await?;
     let files = rg_db::ops::package_file_ops::list_by_version(db, version.id).await?;
     let version_id = if package_type == package_types::RUBYGEMS {
         let builds =
@@ -1750,13 +1765,12 @@ pub async fn get_version(
 /// The row of the version a request that does not destroy it means.
 async fn addressed_version(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     package_type: &str,
     name: &str,
     address: VersionAddress<'_>,
 ) -> Result<rg_db::entities::package_version::Model> {
-    let packages = packages_named(db, owner, repo, package_type, name).await?;
+    let packages = packages_of_repository(db, repo_id, package_type, name).await?;
     let mut rows = version_rows(db, package_type, &packages, address).await?;
     // Of two spellings of the package that both have the version, the first.
     if let Some(first) = rows.first().map(|row| row.package_id) {
@@ -2258,17 +2272,16 @@ async fn delete_version_metadata(
     Ok(true)
 }
 
-/// Yank a version (soft delete — mark as pulled).
+/// Yank a version of repository `repo_id` (soft delete — mark as pulled).
 pub async fn yank_version(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     package_type: &str,
     name: &str,
     address: VersionAddress<'_>,
     yank: bool,
 ) -> Result<()> {
-    let version = addressed_version(db, owner, repo, package_type, name, address).await?;
+    let version = addressed_version(db, repo_id, package_type, name, address).await?;
     rg_db::contention::retry_transaction("yank package version", || async {
         let transaction = db.begin().await?;
         rg_db::ops::package_ops::lock(&transaction, version.package_id).await?;

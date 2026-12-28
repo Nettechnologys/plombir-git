@@ -842,21 +842,20 @@ pub struct RubyGemsYankForm {
 /// the only native one there happens to be. The answer is what `gem` prints.
 pub async fn rubygems_yank(
     State(state): State<AppState>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
     Path((owner, name)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
     axum::Form(form): axum::Form<RubyGemsYankForm>,
 ) -> Response {
-    let versions = match rg_core::package_registry::service::list_versions(
+    let versions = match rg_core::package_registry::service::list_versions_of_repository(
         &state.db,
-        &owner,
-        &name,
+        repo.id,
         "rubygems",
         &form.gem_name,
     )
     .await
     {
-        Ok(versions) => versions,
+        Ok((_, versions)) => versions,
         Err(error) => return package_error_response(error),
     };
     let platform = form
@@ -879,8 +878,8 @@ pub async fn rubygems_yank(
         &state,
         actor_id,
         &headers,
-        &owner,
-        &name,
+        repo.id,
+        (&owner, &name),
         "rubygems",
         &form.gem_name,
         found,
