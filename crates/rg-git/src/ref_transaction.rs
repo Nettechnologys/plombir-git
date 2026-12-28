@@ -13,7 +13,9 @@
 //! git locks the ref first and reads then. A write that expects nothing of the ref may
 //! be left to gix: it does not touch `packed-refs`.
 
+use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{ensure, Context, Result};
 use gix::actor::SignatureRef;
@@ -38,15 +40,21 @@ pub struct RefChange<'a> {
 }
 
 /// Marks the error of a change that git looked at and did not make: a ref is not at
-/// what it was to be, or its lock was not to be had. Any other error leaves open what
-/// became of it.
+/// what it was to be, or its lock was not to be had. None of the refs is changed.
 #[derive(Debug, thiserror::Error)]
 #[error("git did not change the refs")]
 pub struct Refused;
 
+/// Marks the error of a change that git had begun to make: it had the locks of all the
+/// refs, and each was at what it was to be. Some may be changed, the first ones first.
+#[derive(Debug, thiserror::Error)]
+#[error("git did not get to change all of the refs")]
+pub struct Unfinished;
+
 /// Make every one of `changes`, or none, in the order given: a crash leaves the first
 /// ones made. `why` and `by` are for the reflog, where there is one; without `by` it is
-/// the server.
+/// the server. An error that is neither [`Refused`] nor [`Unfinished`] is one of
+/// something else than the refs, and changed none of them.
 ///
 /// The names are taken as they are, a symbolic ref is not followed. Blocking, and waits
 /// for the locks of others ([`crate::kept_refs::REF_LOCK_WAIT`]).
@@ -59,10 +67,11 @@ pub fn change_refs(
     if changes.is_empty() {
         return Ok(());
     }
-    let mut instructions = String::new();
+    let mut instructions = "start\0".to_string();
     for change in changes {
         instructions.push_str(&instruction(change)?);
     }
+    instructions.push_str("prepare\0commit\0");
     let (name, email) = by.map_or_else(
         || ("Plombir Git".into(), "noreply@plombir-git.local".into()),
         |by| (by.name.to_string(), by.email.to_string()),
@@ -78,19 +87,41 @@ pub fn change_refs(
     let git = gateway
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let output = crate::invocation::local(git).run_with_input(
+    // It says so before it writes the first one, and is heard also if it is stopped.
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let hears = Arc::clone(&said);
+    let output = crate::invocation::local(git).run_with_input_into(
         &["update-ref", "-m", why, "--no-deref", "--stdin", "-z"],
         Some(repo_path),
         &who,
         instructions.as_bytes(),
-    )?;
-    let made = output.ensure_success();
-    // Stopped by a signal it says nothing of how far it got.
-    if output.status.code().is_some() {
+        Box::new(move |bytes| {
+            lock(&hears).extend_from_slice(bytes);
+            ControlFlow::Continue(())
+        }),
+    );
+    let exited = matches!(&output, Ok(Some(output)) if output.status.code().is_some());
+    let made = output.and_then(|output| {
+        output
+            .context("nobody stops git from here")?
+            .ensure_success()
+    });
+    let begun = lock(&said)
+        .split(|byte| *byte == b'\n')
+        .any(|line| line == b"prepare: ok");
+    if begun {
+        made.context(Unfinished)
+    } else if exited {
         made.context(Refused)
     } else {
         made
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// `change` for `git update-ref --stdin -z`, where a NUL ends every field and an empty
@@ -101,31 +132,24 @@ fn instruction(change: &RefChange<'_>) -> Result<String> {
         !name.is_empty() && !name.contains('\0'),
         "{name:?} is not the name of a ref"
     );
-    for object in [
-        to,
-        if let Was::At(at) = was {
-            Some(at)
-        } else {
-            None
-        },
-    ] {
-        let Some(object) = object else { continue };
+    let id = |object: &str| -> Result<gix::ObjectId> {
         let id = gix::ObjectId::from_hex(object.as_bytes())
             .with_context(|| format!("{object:?} is not an object id"))?;
         ensure!(!id.is_null(), "{name} cannot be at no object");
-    }
-    let nothing = gix::ObjectId::null(gix::hash::Kind::Sha1).to_string();
+        Ok(id)
+    };
+    let kind = to.map(id).transpose()?.map(|id| id.kind());
     let was = match was {
-        Was::Anything => "",
-        Was::Missing => nothing.as_str(),
-        Was::At(at) => at,
+        Was::Anything => String::new(),
+        Was::Missing => {
+            let kind = kind.with_context(|| format!("{name} is to be deleted though missing"))?;
+            gix::ObjectId::null(kind).to_string()
+        }
+        Was::At(at) => id(at)?.to_string(),
     };
     Ok(match to {
         Some(to) => format!("update {name}\0{to}\0{was}\0"),
-        None => {
-            ensure!(was != nothing, "{name} is to be deleted though missing");
-            format!("delete {name}\0{was}\0")
-        }
+        None => format!("delete {name}\0{was}\0"),
     })
 }
 
@@ -319,6 +343,7 @@ mod tests {
         ] {
             let error = change(&bare, &[delete(one, Was::Anything), refused]).unwrap_err();
             assert!(error.is::<Refused>(), "{refused:?}: {error:#}");
+            assert!(!error.is::<Unfinished>(), "{refused:?}: {error:#}");
             assert_eq!(refs(), before, "{refused:?}");
         }
         change(
@@ -379,7 +404,11 @@ mod tests {
             to: Some(&first),
             was: Was::Missing,
         });
-        change(&bare, &changes).unwrap_err();
+        let error = change(&bare, &changes).unwrap_err();
+        assert!(
+            error.is::<Unfinished>() && !error.is::<Refused>(),
+            "{error:#}"
+        );
         let written = git(&bare, &["for-each-ref", "--format=%(refname)"]);
         assert_eq!(written, "refs/heads/main\nrefs/z/1");
     }

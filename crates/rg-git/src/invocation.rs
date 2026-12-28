@@ -167,18 +167,20 @@ impl LocalGitInvocation<'_> {
         self.git.run_with_env(&full_args, repo_path, env)
     }
 
-    /// [`Self::run_with_env`] for a command that reads `input`.
-    pub(crate) fn run_with_input(
+    /// [`Self::run_into`] with an environment, for a command that reads `input`.
+    pub(crate) fn run_with_input_into(
         &self,
         args: &[&str],
         repo_path: Option<&Path>,
         env: &[(&str, &str)],
         input: &[u8],
-    ) -> Result<GitOutput> {
+        stdout_sink: rg_process::StdoutSink,
+    ) -> Result<Option<GitOutput>> {
         let mut full_args: Vec<&str> = self.args.iter().map(String::as_str).collect();
         full_args.extend_from_slice(args);
 
-        self.git.run_with_input(&full_args, repo_path, env, input)
+        self.git
+            .run_with_input_into(&full_args, repo_path, env, input, None, stdout_sink)
     }
 }
 

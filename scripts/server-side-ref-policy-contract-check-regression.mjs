@@ -113,6 +113,8 @@ try {
     ['run without a repository', 'git.run_or_bail(args.as_slice(), None)'],
     ['run in a repository in a variable', 'git.run(&args, repo_path)'],
     ['the same in an environment', 'git.run_with_env(&args, repo_path, &[("K", "V")])'],
+    ['run with a name like that of a database', 'git.run(&args_db, Some(path))'],
+    ['run in a tree', 'git.run_with_env(&args, &worktree, &[("K", "V")])'],
   ]) {
     writeFileSync(repoService, cleanRepoService);
     appendFileSync(

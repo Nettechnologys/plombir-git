@@ -49,24 +49,26 @@ pub fn keep_all_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<
 
 /// [`keep_all_blocking`], refused if one of the refs is at another commit already.
 pub fn keep_new_blocking(repo_path: &Path, refs: &[(String, String)]) -> Result<()> {
-    let missing = || -> Result<Vec<(String, String)>> {
-        let mut missing = refs.to_vec();
+    let missing = |refs: &[(String, String)]| -> Result<Vec<(String, String)>> {
         let repo = open(repo_path)?;
+        let mut missing = Vec::new();
         for (name, commit) in refs {
-            if at(&repo, name)?.as_ref() == Some(commit) {
-                missing.retain(|(other, _)| other != name);
+            if at(&repo, name)?.as_ref() != Some(commit) {
+                missing.push((name.clone(), commit.clone()));
             }
         }
         Ok(missing)
     };
-    let Err(error) = keep_if_blocking(repo_path, &missing()?, Was::Missing) else {
-        return Ok(());
-    };
-    // Somebody may have kept the same meanwhile.
-    if missing()?.is_empty() {
-        return Ok(());
+    let mut left = missing(refs)?;
+    while let Err(error) = keep_if_blocking(repo_path, &left, Was::Missing) {
+        // Somebody may have kept some of the same meanwhile.
+        let still = missing(&left)?;
+        if still.len() == left.len() {
+            return Err(error);
+        }
+        left = still;
     }
-    Err(error)
+    Ok(())
 }
 
 /// Point `refname` at `commit`, provided that it is still at `was`, or still

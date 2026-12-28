@@ -343,15 +343,15 @@ function discoverMovers(file) {
   };
 
   // The arguments of git come first, behind the gateway for an `Invocation`, and the
-  // repository it runs in after them. The hooks of a push are run on a database and
-  // a repository, and are no git.
+  // repository it runs in after them: as an option, or as a path. The hooks of a push
+  // are run on a database and a path, and are no git.
   const argumentsAt = (args) => (/^&?\s*(?:self\s*\.\s*)?(?:git|gateway)$/.test(args[0]) ? 1 : 0);
   const inAVariable = (args) => {
-    const at = argumentsAt(args);
-    return (
-      /^&?\s*(?!\w*db$)[a-z_]\w*(?:\.as_slice\(\))?$/.test(args[at] ?? '') &&
-      /^(?:None$|Some\s*\(|&?\s*(?:self\s*\.\s*)?\w*(?:repo|path|dir|bare)\w*$)/.test(args[at + 1] ?? '')
-    );
+    const [list = '', repository = ''] = args.slice(argumentsAt(args));
+    if (!/^&?\s*[a-z_]\w*(?:\.as_slice\(\))?$/.test(list)) return false;
+    if (/^(?:None$|Some\s*\()/.test(repository)) return true;
+    const path = /^&?\s*(?:self\s*\.\s*)?\w*(?:repo|path|dir|bare|tree)\w*(?:\.as_path\(\))?$/;
+    return path.test(repository) && !/^&?\s*(?:\w+_)?db$/.test(list);
   };
   const recordVariable = (index) => {
     if (GIT_PLUMBING.includes(relative(file)) || file.endsWith('_tests.rs')) return;
@@ -363,7 +363,6 @@ function discoverMovers(file) {
     });
   };
 
-  // A list behind a variable is the environment, and says nothing of the command.
   const runCall = /\.(?:run\w*|transfer|spawn_async)\s*\(/g;
   for (const match of code.matchAll(runCall)) {
     const open = code.indexOf('(', match.index);
@@ -372,7 +371,7 @@ function discoverMovers(file) {
       recordVariable(match.index);
       continue;
     }
-    const list = args?.find((arg) => /^&\s*(?:vec!\s*)?\[/s.test(arg));
+    const list = args?.[argumentsAt(args)];
     const command = list?.match(/^&\s*(?:vec!\s*)?\[\s*"([a-z-]+)"/s)?.[1];
     if (command && GIT_REF_COMMANDS.includes(command)) {
       record(match.index, `git:${command}`, list);
