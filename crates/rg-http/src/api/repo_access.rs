@@ -73,7 +73,8 @@ pub(crate) async fn path_repository(
 /// the path. The name can pass to another repository after access was decided, and
 /// then the directory is that one's. The row loses the name before another
 /// repository can have it, so a row that is still what it was says whose directory
-/// has been read.
+/// has been read. The directory loses it first, so a request that comes in between waits
+/// for the rename a little.
 ///
 /// Not seen: a name that went and came back meanwhile, and what a streamed body
 /// opens after the answer has begun.
@@ -91,6 +92,14 @@ pub(crate) async fn answer_in_place(
         // What is wrong with the path the gate says.
         None => None,
     };
+    if let (Some(found), Some((owner, name))) = (&found, route_names(&mut parts).await) {
+        let directory = state.repo_root.join(owner).join(format!("{name}.git"));
+        let there =
+            rg_core::repo::reading::wait_until_it_is_there(&state.repo_root, &directory, found.id);
+        if let Err(error) = there.await {
+            return AppError::from(error).into_response();
+        }
+    }
     let response = next.run(Request::from_parts(parts, body)).await;
     let Some(found) = found else {
         return response;
@@ -622,7 +631,7 @@ pub(crate) async fn require_namespace_write(
     actor_id: i64,
     owner: &str,
     name: &str,
-) -> Result<(), AppError> {
+) -> Result<Option<rg_db::entities::repository::Model>, AppError> {
     let existing = rg_core::repo::service::find_repo_by_owner_name(&state.db, owner, name)
         .await
         .map_err(AppError::from)?;
@@ -633,11 +642,11 @@ pub(crate) async fn require_namespace_write(
                 require_namespace_create(state, actor_id, Some(owner), name).await?;
                 Err(hidden)
             }
-            decided => decided,
+            decided => decided.map(|()| Some(repo)),
         },
         None => require_namespace_create(state, actor_id, Some(owner), name)
             .await
-            .map(|_| ()),
+            .map(|_| None),
     }
 }
 
@@ -1013,6 +1022,9 @@ impl FromRequestParts<AppState> for RepoOwner {
 /// Being a body extractor, it must be the *last* argument of the handler.
 pub struct NamespaceWrite<B> {
     pub actor_id: i64,
+    /// The repository that was there, and that the caller may write to; `None` for a
+    /// free name. Whoever looked for it by the name once more could find another one.
+    pub repository: Option<rg_db::entities::repository::Model>,
     pub body: B,
 }
 
@@ -1034,9 +1046,15 @@ where
             .await
             .map_err(|rejection| AppError::bad_request(rejection.body_text()))?;
 
-        require_namespace_write(state, actor_id, body.target_owner(), &body.target_name()).await?;
+        let repository =
+            require_namespace_write(state, actor_id, body.target_owner(), &body.target_name())
+                .await?;
 
-        Ok(Self { actor_id, body })
+        Ok(Self {
+            actor_id,
+            repository,
+            body,
+        })
     }
 }
 

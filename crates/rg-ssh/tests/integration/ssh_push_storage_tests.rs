@@ -477,3 +477,23 @@ async fn a_fetch_is_of_the_repository_it_was_let_in_to() {
         assert_eq!(sent, wants_its_own, "{answer}");
     }
 }
+
+/// Between the directory and the row of a rename there is nothing to read, and the
+/// client is told to come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_during_a_rename_is_asked_to_try_again() {
+    let names = names(300).await;
+    let subject = Subject::Repository(names.fixture.repo_id);
+    let rename = take(&names.root, subject).await.unwrap();
+    std::fs::rename(names.bare("policy"), names.bare("moved")).unwrap();
+    let refused = names.open("git-upload-pack").wait_with_output();
+    let refused = tokio::time::timeout(Duration::from_secs(60), refused).await;
+    let refused = refused.expect("the fetch is answered").unwrap();
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{said}");
+    assert!(
+        said.contains("being renamed") && said.contains("try again"),
+        "{said}"
+    );
+    drop(rename);
+}

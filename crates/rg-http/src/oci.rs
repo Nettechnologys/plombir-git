@@ -3037,6 +3037,17 @@ pub async fn chunk_upload(
                 }
             }
 
+            // Until the row knows of what was added, a request that is given up takes it
+            // back.
+            let mut appending = match staging.file() {
+                Ok(file) => Appending {
+                    file: Some(file),
+                    original_len: u64::try_from(recorded_size).unwrap_or(0),
+                },
+                Err(error) => {
+                    return refuse_after_append(&staging, recorded_size, oci_failure(error)).await
+                }
+            };
             // The repository's shared budget, once the session's total is
             // known. Every answer but "fits" cuts staging back to the offset
             // the row acknowledges: a file holding more than the row records
@@ -3046,8 +3057,11 @@ pub async fn chunk_upload(
                 session_budget_refusal(&state, upload.oci_repository_id, total_size - recorded_size)
                     .await
             {
-                return refuse_after_append(&staging, recorded_size, refusal).await;
+                let refusal = refuse_after_append(&staging, recorded_size, refusal).await;
+                appending.file = None;
+                return refusal;
             }
+            appending.file = None;
 
             // The `Range` below tells the client where to resume from. Reporting
             // it while the session row still holds the old offset hands the
@@ -3866,6 +3880,11 @@ impl Drop for Appending {
         };
         runtime.spawn(async move {
             file.flush().await.ok();
+            // Cutting off nothing would still say that the upload goes on.
+            let len = file.metadata().await.map(|it| it.len());
+            if len.is_ok_and(|len| len <= original_len) {
+                return;
+            }
             if let Err(error) = file.set_len(original_len).await {
                 tracing::warn!(
                     %error,

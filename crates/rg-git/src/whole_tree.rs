@@ -8,7 +8,7 @@
 //! goes before them, and no option of git names another file in its place; one
 //! that reads the attributes from elsewhere came with git 2.41, and takes the
 //! line endings away too. So the archive is made in a repository of its own, which
-//! has nothing but that file and a reference to the objects of the first.
+//! has nothing but that file and a link to the objects of the first.
 
 use std::path::Path;
 
@@ -26,24 +26,11 @@ impl WholeTree {
             .with_context(|| format!("failed to open {}", repository.display()))?
             .common_dir()
             .to_path_buf();
-        let objects = common.join("objects");
-        // Git takes a path from the root as it is written, but for its `..`. One that
-        // leads to a directory held open has to stay: it does not go by a name.
-        let is_plain = |path: &Path| {
-            let mut parts = path.components();
-            path.is_absolute() && !parts.any(|it| it == std::path::Component::ParentDir)
-        };
-        let objects = if is_plain(&objects) && objects.is_dir() {
-            objects
-        } else {
-            std::fs::canonicalize(&objects)
-                .with_context(|| format!("no objects in {}", common.display()))?
-        };
-        let mut alternates = objects.as_os_str().as_encoded_bytes().to_vec();
-        if alternates.contains(&b'\n') {
-            bail!("the path {} has a line break", objects.display());
+        let objects = std::path::absolute(common.join("objects"))
+            .with_context(|| format!("no path to the objects of {}", common.display()))?;
+        if !objects.is_dir() {
+            bail!("no objects in {}", common.display());
         }
-        alternates.push(b'\n');
 
         // The last line that names a mark is the one that counts.
         let mut attributes = match std::fs::read(common.join("info/attributes")) {
@@ -66,8 +53,11 @@ impl WholeTree {
                 .with_context(|| format!("failed to write {}", path.display()))
         };
         write("HEAD", b"ref: refs/heads/none\n")?;
-        write("objects/info/alternates", &alternates)?;
         write("info/attributes", &attributes)?;
+        // Not as `alternates`: of those git finds the real path when it starts, and a
+        // directory that is held open would go by its name again.
+        std::os::unix::fs::symlink(&objects, made.path().join("objects"))
+            .with_context(|| format!("failed to link {}", objects.display()))?;
         std::fs::create_dir(made.path().join("refs"))
             .context("failed to make a directory for an archive")?;
         Ok(Self(made))
@@ -156,7 +146,36 @@ mod tests {
 
         let held = rg_process::held_directory::HeldDirectory::open(&bare).unwrap();
         let whole = WholeTree::of(held.path()).unwrap();
-        std::fs::rename(&bare, root.path().join("gone.git")).unwrap();
+        // Git has found the objects by the time it asks for the attributes.
+        let attributes = whole.path().join("info/attributes");
+        let written = std::fs::read(&attributes).unwrap();
+        std::fs::remove_file(&attributes).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&attributes)
+            .status();
+        assert!(made.unwrap().success());
+        let begun = std::thread::scope(|scope| {
+            let begun = scope.spawn(|| {
+                let args = ["archive", "--format=tar", tree.trim()];
+                git.run(&args, Some(whole.path())).unwrap()
+            });
+            let mut asked = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&attributes)
+                .unwrap();
+            std::fs::rename(&bare, root.path().join("gone.git")).unwrap();
+            std::fs::write(whole.path().join("info/new"), &written).unwrap();
+            std::fs::rename(whole.path().join("info/new"), &attributes).unwrap();
+            std::io::Write::write_all(&mut asked, &written).unwrap();
+            drop(asked);
+            begun.join().unwrap()
+        });
+        assert!(
+            begun.stdout_str().contains("ours\n"),
+            "{}",
+            begun.stderr_str()
+        );
+
         let tar = run(&["archive", "--format=tar", tree.trim()], whole.path());
         assert!(tar.contains("ours\n"));
     }
