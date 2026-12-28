@@ -8,6 +8,8 @@
 //! check, each against an otherwise launchable setup, so a refusal can only
 //! come from the check it names.
 
+mod questions;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -171,6 +173,8 @@ struct Fixture {
     db: rg_db::DatabaseConnection,
     state: rg_http::AppState,
     ci: Arc<RecordingCiEngine>,
+    /// Alice's username.
+    owner: String,
     alice: String,
     alice_id: i64,
     /// A collaborator with read access only.
@@ -188,6 +192,18 @@ struct Fixture {
 /// it; agents are on and CI runs in Docker. Every launch check passes.
 async fn fixture() -> Fixture {
     let (db, dir) = setup_test_db().await;
+    fixture_over(db, dir, "").await
+}
+
+/// [`fixture`] over the database `db`, with `suffix` after every name in it.
+async fn fixture_over(
+    db: rg_db::DatabaseConnection,
+    dir: tempfile::TempDir,
+    suffix: &str,
+) -> Fixture {
+    let owner = format!("alice{suffix}");
+    let reader = format!("bob{suffix}");
+    let bot_name = format!("{owner}-agent");
     let repo_root = dir.path().join("repos");
     std::fs::create_dir_all(&repo_root).unwrap();
     let ci = Arc::new(RecordingCiEngine::default());
@@ -211,9 +227,15 @@ async fn fixture() -> Fixture {
     wait_for_listener(&addr).await;
     let base = format!("http://{addr}");
 
-    register_user(&base, "root", "root@example.test", "Qz7$wRtm").await;
-    let (alice, alice_id) = register_full(&base, "alice", "alice@example.test").await;
-    let (_, bob_id) = register_full(&base, "bob", "bob@example.test").await;
+    register_user(
+        &base,
+        &format!("root{suffix}"),
+        &format!("root{suffix}@example.test"),
+        "Qz7$wRtm",
+    )
+    .await;
+    let (alice, alice_id) = register_full(&base, &owner, &format!("{owner}@example.test")).await;
+    let (_, bob_id) = register_full(&base, &reader, &format!("{reader}@example.test")).await;
     let http = reqwest::Client::new();
 
     let repo =
@@ -234,10 +256,10 @@ async fn fixture() -> Fixture {
     seed(&["commit", "-m", "seed"]);
     let main_sha = seed(&["rev-parse", "HEAD"]);
     for name in ["app", "other"] {
-        let bare = repo_root.join(format!("alice/{name}.git"));
+        let bare = repo_root.join(format!("{owner}/{name}.git"));
         let bare = bare.to_string_lossy().to_string();
         seed(&["push", &bare, "main"]);
-        seed(&["push", &bare, "main:agent/alice-agent/1-fix"]);
+        seed(&["push", &bare, &format!("main:agent/{bot_name}/1-fix")]);
     }
     for id in [repo.id, other.id] {
         rg_db::ops::repo_ops::set_default_branch(&db, id, "main")
@@ -248,14 +270,14 @@ async fn fixture() -> Fixture {
     let response = http
         .post(format!("{base}/api/v1/users/bots"))
         .bearer_auth(&alice)
-        .json(&serde_json::json!({ "username": BOT, "display_name": "Alice's agent" }))
+        .json(&serde_json::json!({ "username": bot_name, "display_name": "Alice's agent" }))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
-    for (username, permission) in [(BOT, "write"), ("bob", "read")] {
+    for (username, permission) in [(&bot_name, "write"), (&reader, "read")] {
         let response = http
-            .post(format!("{base}/api/v1/repos/alice/app/collaborators"))
+            .post(format!("{base}/api/v1/repos/{owner}/app/collaborators"))
             .bearer_auth(&alice)
             .json(&serde_json::json!({ "username": username, "permission": permission }))
             .send()
@@ -263,13 +285,13 @@ async fn fixture() -> Fixture {
             .unwrap();
         assert!(response.status().is_success(), "add {username}");
     }
-    let bot = rg_db::ops::user_ops::find_by_username(&db, BOT)
+    let bot = rg_db::ops::user_ops::find_by_username(&db, &bot_name)
         .await
         .unwrap()
         .expect("the bot exists");
 
     let response = http
-        .post(format!("{base}/api/v1/repos/alice/app/issues"))
+        .post(format!("{base}/api/v1/repos/{owner}/app/issues"))
         .bearer_auth(&alice)
         .json(&serde_json::json!({ "title": "Fix the thing", "body": "It is broken." }))
         .send()
@@ -282,6 +304,7 @@ async fn fixture() -> Fixture {
         db,
         state,
         ci,
+        owner,
         alice,
         alice_id,
         bob_id,
@@ -799,7 +822,8 @@ async fn an_agent_run_pipeline_is_not_retried() {
 #[test]
 fn every_run_tool_is_a_tool_the_mcp_server_implements() {
     let known: Vec<&str> = rg_mcp::tools::tool_names().collect();
-    for tool in rg_core::agent::run::RUN_MCP_TOOLS {
+    let asks = [rg_core::agent::run::ASK_QUESTION_TOOL];
+    for tool in rg_core::agent::run::RUN_MCP_TOOLS.iter().chain(&asks) {
         assert!(known.contains(tool), "{tool} is no MCP tool");
     }
 }
@@ -819,7 +843,13 @@ async fn the_attempt_token_writes_under_its_prefix_only_and_goes_with_the_attemp
     assert!(token.allow_git && token.deny_protected_merge && token.repo_restricted);
     assert_eq!(
         token.mcp_tools.as_deref(),
-        Some(rg_core::agent::run::RUN_MCP_TOOLS.join(",").as_str())
+        Some(
+            format!(
+                "{},ask_question",
+                rg_core::agent::run::RUN_MCP_TOOLS.join(",")
+            )
+            .as_str()
+        )
     );
     let expires = token.expires_at.expect("a run token expires");
     let ceiling = chrono::Utc::now()
