@@ -151,6 +151,7 @@ fn effective_sync_interval(mirror: &Mirror) -> i64 {
 #[allow(clippy::too_many_arguments)]
 pub async fn create_mirror(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     url: String,
     username: Option<String>,
@@ -211,7 +212,7 @@ pub async fn create_mirror(
         last_sync_error: Set(None),
         timed_out_passes: Set(0),
         status: Set(STATUS_ACTIVE.to_string()),
-        created_by_id: Set(rg_db::notification::current_actor_id()),
+        created_by_id: Set(by),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()

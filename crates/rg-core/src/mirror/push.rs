@@ -171,6 +171,7 @@ fn accept_remote(
 /// Add a push mirror to a repository.
 pub async fn create_push_mirror(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     new: NewPushMirror,
     transport_policy: MirrorTransportPolicy,
@@ -211,7 +212,7 @@ pub async fn create_push_mirror(
             timed_out_passes: Set(0),
             lease_token: Set(None),
             lease_acquired_at: Set(None),
-            created_by_id: Set(rg_db::notification::current_actor_id()),
+            created_by_id: Set(by),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()
@@ -1423,9 +1424,16 @@ mod tests {
         let mut new = new_mirror("https://github.example/org/repo.git");
         new.username = Some("mirror-bot".into());
         new.password = Some("s3cret".into());
-        let mirror = create_push_mirror(&db, repo_id, new, MirrorTransportPolicy::default(), KEY)
-            .await
-            .unwrap();
+        let mirror = create_push_mirror(
+            &db,
+            None,
+            repo_id,
+            new,
+            MirrorTransportPolicy::default(),
+            KEY,
+        )
+        .await
+        .unwrap();
         let change = |url: &str, password: Option<&str>| PushMirrorChanges {
             url: Some(url.to_string()),
             password: password.map(str::to_string),
@@ -1525,6 +1533,7 @@ mod tests {
         let repo_id = seeded_repo(&db).await;
         let mirror = create_push_mirror(
             &db,
+            None,
             repo_id,
             new_mirror("https://mirror-bot:s3cret@example.com/org/repo.git"),
             MirrorTransportPolicy::default(),
@@ -1554,6 +1563,7 @@ mod tests {
         let repo_id = seeded_repo(&db).await;
         let mirror = create_push_mirror(
             &db,
+            None,
             repo_id,
             new_mirror("https://example.com/org/repo.git"),
             MirrorTransportPolicy::default(),

@@ -424,18 +424,32 @@ fn reject_url_credentials(url: &str) -> Result<()> {
 /// Register a webhook under the instance's explicit transport policy.
 pub async fn create_webhook(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     req: &CreateWebhookRequest,
     encryption_key: &str,
     transport_policy: crate::webhook::transport::WebhookTransportPolicy,
 ) -> Result<webhook::Model> {
-    create_scoped_webhook(db, "repo", repo_id, req, encryption_key, transport_policy).await
+    create_scoped_webhook(
+        db,
+        by,
+        "repo",
+        repo_id,
+        req,
+        encryption_key,
+        transport_policy,
+    )
+    .await
 }
 
 /// Register an organization or instance hook. The HTTP layer must have
 /// authorized the corresponding scope before passing its identifier here.
+///
+/// `by` is whoever sets the hook up. It is kept as theirs, and their right to the
+/// scope is asked for once more by the write; `None` is the server's own word.
 pub async fn create_scoped_webhook(
     db: &DatabaseConnection,
+    by: Option<i64>,
     scope_kind: &str,
     scope_id: i64,
     req: &CreateWebhookRequest,
@@ -465,7 +479,7 @@ pub async fn create_scoped_webhook(
         secret_encrypted: sea_orm::Set(seal_secret(req.secret.as_deref(), encryption_key)?),
         active: sea_orm::Set(req.active.unwrap_or(true)),
         events: sea_orm::Set(events_str),
-        created_by_id: sea_orm::Set(rg_db::notification::current_actor_id()),
+        created_by_id: sea_orm::Set(by),
         created_at: sea_orm::Set(now),
         updated_at: sea_orm::Set(now),
     };

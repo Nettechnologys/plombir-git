@@ -247,6 +247,7 @@ pub async fn create_push_mirror(
     };
     match rg_core::mirror::push::create_push_mirror(
         &state.db,
+        Some(actor_id),
         repo.id,
         rg_core::mirror::push::NewPushMirror {
             url: body.url,

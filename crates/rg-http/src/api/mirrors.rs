@@ -185,6 +185,7 @@ pub async fn create_mirror(
     };
     match rg_core::mirror::service::create_mirror(
         &state.db,
+        Some(actor_id),
         repo.id,
         body.url,
         body.username,

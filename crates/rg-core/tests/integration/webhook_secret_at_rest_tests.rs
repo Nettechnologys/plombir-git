@@ -91,6 +91,7 @@ async fn the_row_never_holds_the_secret_the_operator_typed() {
 
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo,
         &create_request(Some(SECRET)),
         ENCRYPTION_KEY,
@@ -119,6 +120,7 @@ async fn a_hook_without_a_secret_stores_null() {
 
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo,
         &create_request(None),
         ENCRYPTION_KEY,
@@ -141,6 +143,7 @@ async fn an_update_that_omits_the_secret_keeps_the_sealed_one() {
 
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo,
         &create_request(Some(SECRET)),
         ENCRYPTION_KEY,
@@ -206,6 +209,7 @@ async fn the_startup_pass_seals_what_the_migration_could_not_and_repeats_harmles
     // renamed column, plaintext value.
     let hook = rg_core::webhook::service::create_webhook(
         &db,
+        None,
         repo,
         &create_request(None),
         ENCRYPTION_KEY,
