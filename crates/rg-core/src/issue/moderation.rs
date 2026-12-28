@@ -348,7 +348,7 @@ pub async fn delete_pull_request(
         }
     };
     if let Some(entry) = queued {
-        crate::pull_request::merge_queue::after_deletion(db, repo_root, repository, &entry).await;
+        crate::pull_request::merge_queue::after_deletion(db, repo_root, &entry).await;
     }
     crate::pull_request::ci::cancel_pull_request_ci(db, &pr, "the pull request was deleted").await;
     no_merge

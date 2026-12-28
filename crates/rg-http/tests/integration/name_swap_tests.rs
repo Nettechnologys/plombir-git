@@ -6,7 +6,7 @@ use sea_orm::{ActiveModelTrait as _, EntityTrait as _, Set};
 use crate::common::{
     create_initialised_repo, insert_pull_request,
     name_swap::{assert_never_theirs, swap_names, OURS, THEIRS},
-    register_full, spawn_test_app_with_db,
+    register_full, spawn_test_app_with_db, spawn_test_app_with_db_and_repo_root,
 };
 
 /// The repositories `app` and `other` of one person, and a token for `app` alone.
@@ -342,4 +342,70 @@ async fn a_pull_request_is_one_of_the_repository_the_request_was_let_in_to() {
     let reviews = pr_review::Entity::find().all(&f.db).await.unwrap();
     assert!(reviews.is_empty(), "{answers:?}: {reviews:?}");
     assert_eq!(answers.into_keys().collect::<Vec<_>>(), [400, 404]);
+}
+
+/// The repository is renamed when the pull request is written, and another one
+/// takes its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owners_of_the_code_are_those_of_the_repository_of_the_pull_request() {
+    use sea_orm::ConnectionTrait as _;
+
+    let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (session, _) = register_full(&base, "alice", "alice@example.com").await;
+    let (_, ours) = register_full(&base, OURS, "ours@example.com").await;
+    register_full(&base, THEIRS, "theirs@example.com").await;
+    let app = create_initialised_repo(&base, &session, "app").await;
+
+    let of = |name: &str| repo_root.join(format!("alice/{name}.git"));
+    let copied = std::process::Command::new("cp")
+        .args([
+            "-r".as_ref(),
+            of("app").as_os_str(),
+            of("moved").as_os_str(),
+        ])
+        .status();
+    assert!(copied.expect("cp runs").success());
+    for (name, owner) in [("moved", OURS), ("app", THEIRS)] {
+        let work = tempfile::tempdir().unwrap();
+        let bare = of(name);
+        let git = |args: &[&str]| {
+            let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+            let done = gateway.run(args, Some(work.path())).unwrap();
+            assert!(done.success(), "git {args:?}: {}", done.stderr_str());
+        };
+        let commit = |file: &str, says: &str| {
+            std::fs::write(work.path().join(file), says).unwrap();
+            git(&["add", file]);
+            let by = ["-c", "user.name=A", "-c", "user.email=a@example.com"];
+            git(&[&by[..], &["commit", "-q", "-m", file]].concat());
+        };
+        git(&["clone", "-q", bare.to_str().unwrap(), "."]);
+        commit("CODEOWNERS", &format!("* @{owner}\n"));
+        git(&["push", "-q", "origin", "HEAD"]);
+        git(&["checkout", "-q", "-b", "feature"]);
+        commit("new.txt", "new\n");
+        git(&["push", "-q", "origin", "HEAD"]);
+    }
+    db.execute_unprepared(&format!(
+        "CREATE TRIGGER renamed AFTER INSERT ON pull_requests
+         BEGIN UPDATE repositories SET name = 'moved' WHERE id = {app}; END"
+    ))
+    .await
+    .unwrap();
+
+    let made = reqwest::Client::new()
+        .post(format!("{base}/api/v1/repos/alice/app/pulls"))
+        .bearer_auth(&session)
+        .json(&serde_json::json!({ "title": "t", "head": "feature", "base": "main" }))
+        .send()
+        .await
+        .unwrap();
+    let status = made.status();
+    let made = made.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(status, 201, "{made}");
+    let asked = rg_db::ops::pr_reviewer_request_ops::list_by_pr(&db, made["id"].as_i64().unwrap())
+        .await
+        .unwrap();
+    let asked: Vec<_> = asked.iter().map(|request| request.reviewer_id).collect();
+    assert_eq!(asked, [ours]);
 }
