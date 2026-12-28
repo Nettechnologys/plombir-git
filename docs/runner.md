@@ -267,6 +267,9 @@ upgrade it together with the server:
   nothing for such a line, and a `!` line leaves nothing out. The server does not
   store a cache with nothing in it, so the next job is not told that there is one.
 
+A runner on Windows, of any version, takes no pattern and no `!` line. It keeps
+nothing of a cache or an artifact that has one, and the job's log says so.
+
 A newer runner works with an older server, which ignores the names and the
 attempts. Such a server (v0.4.6 and older) does run a job again by itself: a stop
 of the runner would put every job it still has there back in the queue at once. So

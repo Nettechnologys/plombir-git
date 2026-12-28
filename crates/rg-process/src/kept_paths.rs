@@ -24,8 +24,9 @@ const MAX_PATTERN_NAMES: usize = 32;
 const MAX_NAMES_BESIDE_PATTERNS: usize = 63;
 /// How many files and directories the lines may be held against.
 const MOST_NAMES: u64 = 1_000_000;
-/// How many characters of them.
-const MOST_COMPARED: u64 = 1 << 30;
+/// How many comparisons that may take, of a character with one in a line or with a
+/// range of a class. All of them are some two seconds.
+const MOST_COMPARED: u64 = 1 << 28;
 
 const HOME: &str = "~";
 
@@ -79,8 +80,30 @@ enum Token {
     /// `[a-z_]`, and `[!a-z_]` when `none`.
     Of {
         none: bool,
+        /// In order, and none touches the next.
         ranges: Vec<(char, char)>,
     },
+}
+
+impl Token {
+    fn fits(&self, c: char) -> bool {
+        match self {
+            Self::Char(expected) => *expected == c,
+            Self::Any => true,
+            Self::Run => false,
+            Self::Of { none, ranges } => {
+                ranges.iter().any(|(from, to)| (*from..=*to).contains(&c)) != *none
+            }
+        }
+    }
+
+    /// How many comparisons [`Self::fits`] is.
+    fn cost(&self) -> u64 {
+        match self {
+            Self::Of { ranges, .. } => ranges.len().max(1) as u64,
+            _ => 1,
+        }
+    }
 }
 
 impl Line {
@@ -236,35 +259,48 @@ fn read_class(text: &str) -> Option<(Token, &str)> {
             }
         }
     }
+    let ranges = merged(ranges);
     Some((Token::Of { none, ranges }, &inside[end + 1..]))
+}
+
+/// The same characters in as few ranges as they are.
+fn merged(mut ranges: Vec<(char, char)>) -> Vec<(char, char)> {
+    ranges.retain(|(from, to)| from <= to);
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, range| {
+        let touches = u32::from(next.0) <= u32::from(range.1) + 1;
+        if touches {
+            range.1 = range.1.max(next.1);
+        }
+        touches
+    });
+    ranges
+}
+
+/// Take `cost` from what is `left`; whether there was as much.
+fn pay(left: &mut u64, cost: u64) -> bool {
+    let paid = left.checked_sub(cost);
+    *left = paid.unwrap_or(0);
+    paid.is_some()
 }
 
 /// Whether `tokens` are `name`, and at what cost is taken from `left`. Only the last `*`
 /// is ever gone back to: what an earlier one took is as good as anything.
 fn is_name(tokens: &[Token], name: &str, left: &mut u64) -> bool {
-    let fits = |token: &Token, c: char| match token {
-        Token::Char(expected) => *expected == c,
-        Token::Any => true,
-        Token::Run => false,
-        Token::Of { none, ranges } => {
-            ranges.iter().any(|(from, to)| (*from..=*to).contains(&c)) != *none
-        }
-    };
     let (mut at, mut rest) = (0, name);
     let mut run: Option<(usize, &str)> = None;
     while let Some(c) = rest.chars().next() {
         // One that is out of its allowance answers anything: nobody asks again.
-        let Some(paid) = left.checked_sub(1) else {
+        if !pay(left, tokens.get(at).map_or(1, Token::cost)) {
             return false;
-        };
-        *left = paid;
+        }
         let after = &rest[c.len_utf8()..];
         match tokens.get(at) {
             Some(Token::Run) => {
                 at += 1;
                 run = Some((at, rest));
             }
-            Some(token) if fits(token, c) => {
+            Some(token) if token.fits(c) => {
                 at += 1;
                 rest = after;
             }
@@ -385,6 +421,8 @@ impl Selection {
                 Reached::Named | Reached::At(0) => *reached,
                 Reached::At(at) => {
                     let mut next = 0;
+                    // Each of its names is looked at, whatever is compared.
+                    pay(left, line.names.len() as u64);
                     for (n, wanted) in line.names.iter().enumerate() {
                         if at & (1 << n) == 0 {
                             continue;
@@ -492,6 +530,8 @@ mod tests {
             ("[!a-c]1", &["d1"], &["b1", "1"]),
             ("[^a]", &["b"], &["a"]),
             ("[]x]", &["]", "x"], &["[]x]"]),
+            ("[c-eb-da-ax]", &["a", "b", "e", "x"], &["f", "w"]),
+            ("[z-a]", &[], &["a", "m", "z", "-"]),
             ("[a-]", &["a", "-"], &["b"]),
             ("a[b", &["a[b"], &["ab"]),
             (r"a\*b", &["a*b"], &["axb", r"a\*b"]),
@@ -589,6 +629,19 @@ mod tests {
         assert!(!names_home(&lines(&["a", "a/~/b", "~a", "# ~/a"])));
     }
 
+    /// What a class costs is what it is compared with.
+    #[test]
+    fn a_class_is_as_few_ranges_as_it_can_be() {
+        for (class, cost) in [
+            ("[c-eb-da-ax]", 2),
+            ("[!abc]", 1),
+            ("[aceg]", 4),
+            ("[a-za-c]", 1),
+        ] {
+            assert_eq!(read_class(&class[1..]).unwrap().0.cost(), cost, "{class}");
+        }
+    }
+
     /// Going back on every `*` would take longer than the job itself.
     #[test]
     fn what_a_pattern_may_cost_is_limited() {
@@ -598,8 +651,18 @@ mod tests {
         let mut any = selection(&["**/a/**/a/**/a/**/a/**/a/**/a/**/x"; 64]);
         assert!(!at(&mut any, &["a"; 200].join("/")).is_ok_and(|place| any.keeps(&place)));
 
-        // As many names as it takes, or as many characters.
-        for paths in [vec!["nowhere/*"], vec![stars.as_str(); 64]] {
+        // Every other letter: no two of them are one range.
+        let letters = (0x100..).step_by(2).take(500).filter_map(char::from_u32);
+        let class = format!("*[{}]z", letters.collect::<String>());
+        // As many names as it takes, or as many comparisons, and what the first of the
+        // names costs at the least.
+        let cases = [
+            (vec!["nowhere/*"], 1),
+            (vec![stars.as_str(); 64], 64 * 255),
+            (vec![class.as_str(); 64], 64 * 255 * 500),
+            (vec!["**/a/**/a/**/a/**/a/**/a/**/a/**/x"; 64], 64 * 13),
+        ];
+        for (paths, cost) in cases {
             let mut selection = selection(&paths);
             assert_eq!(selection.names_left, MOST_NAMES);
             assert_eq!(selection.compared_left, MOST_COMPARED);
@@ -616,6 +679,7 @@ mod tests {
                 }
             };
             assert!(entered <= MOST_NAMES / PART, "{entered}");
+            assert!(entered * cost <= MOST_COMPARED / PART, "{entered}");
             assert!(error.contains("too long"), "{error}");
         }
     }

@@ -393,6 +393,10 @@ An Actions workflow can also say where the job deployed to, with
 Between `1` and `86400`. A value outside the range is refused with a message
 naming the job and the bounds. Omit the key to take the instance's default.
 
+The packing of an artifact and of a cache is part of that time, and so it ends when
+the job is canceled. An artifact that is not packed when the time is over fails the
+job. A cache is only not saved, and the job log says so.
+
 ### `tags`
 
 Labels a runner must carry to pick the job up. An empty or missing list means
@@ -774,8 +778,11 @@ build:
   refused. It is known before the job starts, so a `~` in a variable that a step
   sets does not change the `HOME` of a container.
 - A pattern has at most 1024 bytes and 32 names between its `/`. One set of `paths`
-  is held against at most a million files and directories. Past that nothing is kept,
-  and the job log says so: name the directory that the files are in.
+  is held against at most a million files and directories, and against fewer when it
+  has many long patterns. Past that nothing is kept, and the job log says so: name
+  the directory that the files are in.
+- Patterns and `!` need a runner on Linux or another Unix. One on Windows takes paths
+  only: with a pattern among them it keeps nothing, and the job log says why.
 - An external runner has to be of this version or newer. An older one takes a
   pattern and `~` for the name of a file.
 
@@ -824,7 +831,8 @@ build:
   links again. To unpack a single one of the other names, unpack the file it is a link
   to as well: `tar -tvf` shows which one that is.
 - An archive past the limit on [what a job leaves](#how-large-what-a-job-leaves-may-be)
-  fails the job, and neither it nor the job's cache is kept.
+  fails the job, and neither it nor the job's cache is kept. So does one that is not
+  packed before the [time of the job](#timeout_seconds) is over.
 - Any other failed publication does **not** fail the job — the script has already run
   and its exit code is the answer — but, unlike a cache failure, the reason
   always reaches the job log, because a missing artifact is usually the point of

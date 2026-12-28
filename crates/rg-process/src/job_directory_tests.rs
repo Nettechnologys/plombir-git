@@ -147,6 +147,22 @@ const HANDED_ON: [&str; 5] = ["env", "path", "summary", "output", "state"];
 
 /// A file command is read as the regular file the runner made. Anything else in
 /// its place fails the step, which says what is there.
+/// Where a directory was read to is of the handle, and two paths may lead back to
+/// the one that is held.
+#[test]
+fn a_directory_is_read_from_its_beginning_each_time_it_is_found() {
+    let machine = machine();
+    std::fs::write(machine.workspace.join("file"), b"").unwrap();
+    std::fs::create_dir(machine.workspace.join("sub")).unwrap();
+    let held = system::Directory::open(&machine.workspace).unwrap();
+    for path in [".", "sub/..", "."] {
+        let Ok(system::Found::Directory(found)) = held.find(Path::new(path), &[]) else {
+            panic!("`{path}` is a directory");
+        };
+        assert_eq!(found.names().unwrap().len(), 2, "{path}");
+    }
+}
+
 #[test]
 fn a_file_command_is_read_only_from_a_regular_file() {
     let machine = machine();

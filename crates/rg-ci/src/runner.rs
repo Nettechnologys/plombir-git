@@ -21,6 +21,7 @@ use rg_db::ops::{
 };
 use rg_process::archive_limit::{self, Limited};
 use rg_process::job_environment::valid_environment_name;
+use rg_process::packing::{Deadline, OutOfTime, Stop, StopOnDrop};
 use rg_process::work_lock::{current_file as pipeline_lock_file, run_blocking};
 
 /// A healthy embedded job must report liveness well inside the HTTP watchdog's
@@ -2441,6 +2442,8 @@ impl PipelineRunner {
             exec_future,
         );
 
+        // What the job keeps is packed in the same time.
+        let deadline = Deadline::of_a_job(timeout_secs);
         // Apply the execution timeout while independently refreshing the
         // watchdog liveness timestamp. The heartbeat future is scoped to this
         // await and disappears before the job is settled below.
@@ -2470,30 +2473,7 @@ impl PipelineRunner {
                 exec_future.await
             }
         };
-        let result = with_job_heartbeat(execution, self.job_heartbeat_interval, || async {
-            match pipeline_ops::touch_running_job(&self.db_write, job_id).await {
-                Ok(true) => true,
-                Ok(false) => {
-                    tracing::info!(
-                        job_id,
-                        "job is no longer running on the server (canceled or reclaimed) — \
-                         stopping its execution"
-                    );
-                    false
-                }
-                // Unknown is not "canceled": a database hiccup must not kill a
-                // healthy build. The next tick asks again.
-                Err(error) => {
-                    tracing::warn!(
-                        job_id,
-                        error = %format!("{error:#}"),
-                        "failed to refresh embedded job heartbeat"
-                    );
-                    true
-                }
-            }
-        })
-        .await;
+        let result = self.while_job_runs(job_id, execution).await;
         let Some(result) = result else {
             // Dropping the execution killed a local job's process tree; a
             // container is daemon-owned and has to be removed by name.
@@ -2571,12 +2551,17 @@ impl PipelineRunner {
         let mut refused = false;
         match artifact {
             Some(Ok((name, paths))) => {
-                let published = match self.pack_artifact(job_id, &name, &paths).await {
-                    Ok(packed) => self.store_artifact(job_id, &name, &packed.0).await,
-                    Err(error) => Err(error),
+                let packing = deadline.within(self.pack_artifact(job_id, &name, &paths));
+                let Some(packed) = self.while_job_runs(job_id, packing).await else {
+                    return Ok(None);
+                };
+                let published = match packed {
+                    Ok(Ok(packed)) => self.store_artifact(job_id, &name, &packed.0).await,
+                    Ok(Err(error)) => Err(error),
+                    Err(late) => Err(late.into()),
                 };
                 if let Err(error) = published {
-                    let too_large = match archive_limit::refusal(&error) {
+                    let fails_the_job = match archive_limit::refusal(&error) {
                         Some(refusal) => {
                             Some(format!("the archive of its artifact '{name}' {refusal}"))
                         }
@@ -2584,14 +2569,17 @@ impl PipelineRunner {
                         None if error.is::<rg_core::error::PayloadTooLarge>() => Some(format!(
                             "its artifact '{name}' was not published: {error:#}"
                         )),
+                        None if error.is::<OutOfTime>() => {
+                            Some(format!("its artifact '{name}' {error}"))
+                        }
                         None => None,
                     };
-                    if let Some(why) = too_large {
+                    if let Some(why) = fails_the_job {
                         tracing::info!(
                             job_id,
                             artifact = %name,
                             error = %format!("{error:#}"),
-                            "the CI artifact is too large; the job failed"
+                            "the CI artifact was given up; the job failed"
                         );
                         cache_notices.push(format!("The job failed: {why}"));
                         refused = true;
@@ -2625,14 +2613,20 @@ impl PipelineRunner {
         // A cache is an optimisation: one that is not saved, too large or for
         // any other reason, is a line in the log.
         if let Some((key, paths)) = cache.filter(|_| publish && !refused) {
-            let saved = match self.pack_cache(&paths).await {
-                Ok(packed) => self.publish_cache(&key, packed).await,
-                Err(error) => Err(error),
+            let packing = deadline.within(self.pack_cache(&paths));
+            let Some(packed) = self.while_job_runs(job_id, packing).await else {
+                return Ok(None);
+            };
+            let saved = match packed {
+                Ok(Ok(packed)) => self.publish_cache(&key, packed).await,
+                Ok(Err(error)) => Err(error),
+                Err(late) => Err(late.into()),
             };
             if let Err(error) = saved {
                 tracing::warn!(job_id, error = %format!("{error:#}"), "CI cache save failed; job remains successful");
                 let why = match archive_limit::refusal(&error) {
                     Some(refusal) => format!("its archive {refusal}"),
+                    None if error.is::<OutOfTime>() => format!("its archive {error}"),
                     None => format!("{error:#}"),
                 };
                 cache_notices.push(format!(
@@ -2648,6 +2642,39 @@ impl PipelineRunner {
                 rg_core::auth::encryption::mask_values(&log, &secret_values),
             ))
         })
+    }
+
+    /// What `work` answers, with the heartbeat of the job beside it; `None` once the
+    /// job is not running any more on the server, and the work is dropped then.
+    async fn while_job_runs<T>(
+        &self,
+        job_id: i64,
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        with_job_heartbeat(work, self.job_heartbeat_interval, || async {
+            match pipeline_ops::touch_running_job(&self.db_write, job_id).await {
+                Ok(true) => true,
+                Ok(false) => {
+                    tracing::info!(
+                        job_id,
+                        "job is no longer running on the server (canceled or reclaimed) — \
+                         stopping its execution"
+                    );
+                    false
+                }
+                // Unknown is not "canceled": a database hiccup must not kill a
+                // healthy build. The next tick asks again.
+                Err(error) => {
+                    tracing::warn!(
+                        job_id,
+                        error = %format!("{error:#}"),
+                        "failed to refresh embedded job heartbeat"
+                    );
+                    true
+                }
+            }
+        })
+        .await
     }
 
     /// Run a job of steps, each in its own process, and record each step on
@@ -3401,12 +3428,14 @@ impl PipelineRunner {
         let workspace = self.workspace_path();
         let paths = paths.to_vec();
         let most = self.storage_limits.ci_archive_max_bytes;
+        let packing = StopOnDrop::default();
+        let stop = packing.stop();
         run_blocking_archive_work("packing CI cache archive", move || {
             std::fs::create_dir_all(&directory)
                 .map_err(|error| cache_path_error("CI cache directory", &directory, &error))?;
             let spool = rg_core::ci_cache::spool_in(&directory)
                 .map_err(|error| cache_path_error("CI cache staging file", &directory, &error))?;
-            Self::pack_cache_archive(&workspace, &paths, spool.path(), most)?;
+            Self::pack_cache_archive(&workspace, &paths, spool.path(), most, &stop)?;
             let size = spool
                 .as_file()
                 .metadata()
@@ -3448,6 +3477,7 @@ impl PipelineRunner {
         paths: &[String],
         temporary: &std::path::Path,
         most: Option<u64>,
+        stop: &Stop,
     ) -> Result<()> {
         if let Some(parent) = temporary.parent() {
             std::fs::create_dir_all(parent)
@@ -3456,7 +3486,8 @@ impl PipelineRunner {
         let file = std::fs::File::create(temporary)
             .map_err(|error| cache_path_error("CI cache archive", temporary, &error))?;
         let file = Limited::new(file, most);
-        let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?;
+        let mut builder =
+            rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
         let kept = builder.append_declared(paths).with_context(|| {
             format!(
                 "failed to add to CI cache archive `{}`",
@@ -3498,8 +3529,10 @@ impl PipelineRunner {
         let most = self.storage_limits.ci_archive_max_bytes;
         // Packing walks the workspace and can take long; keep it off the async
         // worker the way the cache save does.
+        let packing = StopOnDrop::default();
+        let stop = packing.stop();
         run_blocking_archive_work("packing CI artifact archive", move || {
-            pack_archive_from(&workspace, &pack_paths, &packed.0, most)?;
+            pack_archive_from(&workspace, &pack_paths, &packed.0, most, &stop)?;
             Ok(packed)
         })
         .await
@@ -3769,6 +3802,7 @@ fn pack_archive_from(
     paths: &[String],
     archive: &std::path::Path,
     most: Option<u64>,
+    stop: &Stop,
 ) -> Result<()> {
     if let Some(parent) = archive.parent() {
         std::fs::create_dir_all(parent)
@@ -3777,7 +3811,8 @@ fn pack_archive_from(
     let file = std::fs::File::create(archive)
         .map_err(|error| artifact_path_error("CI artifact archive", archive, &error))?;
     let file = Limited::new(file, most);
-    let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?;
+    let mut builder =
+        rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
     let kept = builder
         .append_declared(paths)
         .context("failed to add to the CI artifact archive")?;
@@ -4059,15 +4094,22 @@ mod tests {
             let bytes = std::fs::read(archive).unwrap();
             bytes.windows(SECRET.len()).any(|window| window == SECRET)
         };
-        type Packer = fn(&std::path::Path, &[String], &std::path::Path, Option<u64>) -> Result<()>;
+        type Packer =
+            fn(&std::path::Path, &[String], &std::path::Path, Option<u64>, &Stop) -> Result<()>;
         let packers: [(&str, Packer); 2] = [
             ("artifact", pack_archive_from),
             ("cache", PipelineRunner::pack_cache_archive),
         ];
         for (what, pack) in packers {
             let archive = output.path().join(format!("{what}.tar"));
-            pack(&workspace, &["dist".to_string()], &archive, None)
-                .unwrap_or_else(|error| panic!("{what}: dist must pack: {error:#}"));
+            pack(
+                &workspace,
+                &["dist".to_string()],
+                &archive,
+                None,
+                &Stop::default(),
+            )
+            .unwrap_or_else(|error| panic!("{what}: dist must pack: {error:#}"));
             assert!(
                 !carries_secret(&archive),
                 "the {what} archive carries a file a symlink inside `dist` points at"
@@ -4083,8 +4125,14 @@ mod tests {
             .enumerate()
             {
                 let archive = output.path().join(format!("{what}-{index}.tar"));
-                let error = pack(&workspace, &[declared.to_string()], &archive, None)
-                    .expect_err("a declared path that resolves outside must be refused");
+                let error = pack(
+                    &workspace,
+                    &[declared.to_string()],
+                    &archive,
+                    None,
+                    &Stop::default(),
+                )
+                .expect_err("a declared path that resolves outside must be refused");
                 assert!(
                     format!("{error:#}").contains("leaves the CI workspace"),
                     "{what} {declared}: {error:#}"
@@ -9365,6 +9413,137 @@ esac
         }
     }
 
+    /// What a test build matches for ten seconds: `slow` files, each held against the
+    /// `slow` paths. They keep nothing.
+    #[cfg(unix)]
+    async fn job_that_packs_for_long(
+        temp: &std::path::Path,
+        slow: &str,
+        timeout: i64,
+    ) -> (
+        PipelineRunner,
+        rg_db::DatabaseConnection,
+        rg_db::entities::pipeline_job::Model,
+        i64,
+    ) {
+        use sea_orm::{ActiveModelTrait as _, IntoActiveModel as _};
+
+        let script = format!(
+            "mkdir small slow && echo built > small/a && cd slow && \
+             seq -f '{}%04g' 4000 | xargs touch",
+            "a".repeat(250)
+        );
+        let paths = vec![format!("slow/{}b", "a*".repeat(400)); 64];
+        let paths_of = |what: &str| {
+            let paths = if what == slow {
+                paths.clone()
+            } else {
+                vec!["small".to_string()]
+            };
+            serde_json::json!(paths)
+        };
+        let (runner, db, job, pipeline_id) = publishing_job(temp, slow, &script).await;
+        let mut job = job.into_active_model();
+        job.cache_paths = Set(Some(paths_of("cache").to_string()));
+        let artifact = serde_json::json!({ "name": "bundle", "paths": paths_of("artifact") });
+        job.artifacts = Set(Some(artifact.to_string()));
+        job.timeout_seconds = Set(Some(timeout));
+        let job = job.update(&db).await.unwrap();
+        (runner, db, job, pipeline_id)
+    }
+
+    /// The packing is on a thread that nobody waits for any more. It lets go of its
+    /// archive long before it would be done.
+    #[cfg(unix)]
+    async fn assert_packings_stop(directories: &[&std::path::Path]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        for directory in directories {
+            while !cache_dir_leftovers(directory).is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "still packing in {}",
+                    directory.display()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// What a job keeps is packed in the time of the job: an artifact that takes
+    /// longer fails it, and a cache is not saved.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_packing_ends_with_the_time_of_its_job() {
+        for (slow, status, published, said) in [
+            (
+                "artifact",
+                "failed",
+                0,
+                "The job failed: its artifact 'bundle' was not packed within the 3 seconds",
+            ),
+            (
+                "cache",
+                "success",
+                1,
+                "was not saved; job remains successful: its archive was not packed within the 3",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (runner, db, job, pipeline_id) =
+                job_that_packs_for_long(temp.path(), slow, 3).await;
+            let cache_dir = runner.cache_archive_dir();
+            let staging = rg_core::artifact::staging_directory(runner.storage_root(), job.id);
+            runner.run().await.unwrap();
+
+            assert_packings_stop(&[&cache_dir, &staging]).await;
+            let job = rg_db::ops::pipeline_ops::get_job(&db, job.id);
+            let job = job.await.unwrap().unwrap();
+            let log = job.log.unwrap_or_default();
+            assert_eq!(job.status, status, "{slow}: {log}");
+            assert!(log.contains(said), "{slow}: {log}");
+            assert_eq!(cache_dir_leftovers(&cache_dir).len(), 0, "{slow}");
+            let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&db, pipeline_id);
+            assert_eq!(artifacts.await.unwrap().len(), published, "{slow}");
+        }
+    }
+
+    /// A cancellation stops the packing too, and the runner is free at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_packing_ends_when_its_job_is_canceled() {
+        for slow in ["artifact", "cache"] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut runner, db, job, pipeline_id) =
+                job_that_packs_for_long(temp.path(), slow, 600).await;
+            runner.set_job_heartbeat_interval(std::time::Duration::from_millis(200));
+            let cache_dir = runner.cache_archive_dir();
+            let staging = rg_core::artifact::staging_directory(runner.storage_root(), job.id);
+            let packed_in = if slow == "cache" {
+                &cache_dir
+            } else {
+                &staging
+            };
+            let execution = tokio::spawn(async move { runner.run().await });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while cache_dir_leftovers(packed_in).is_empty() {
+                assert!(std::time::Instant::now() < deadline, "{slow}: never packed");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+
+            let canceled = rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, pipeline_id);
+            assert!(canceled.await.unwrap(), "{slow}");
+            tokio::time::timeout(std::time::Duration::from_secs(4), execution)
+                .await
+                .expect("the runner went on packing for a canceled job")
+                .unwrap()
+                .unwrap();
+            assert_packings_stop(&[&cache_dir, &staging]).await;
+            let job = rg_db::ops::pipeline_ops::get_job(&db, job.id);
+            assert_eq!(job.await.unwrap().unwrap().status, "canceled", "{slow}");
+            assert_eq!(cache_dir_leftovers(&cache_dir).len(), 0, "{slow}");
+        }
+    }
+
     /// The limit is on the writing: what does not fit is never on the disk.
     #[test]
     fn an_archive_past_its_limit_is_not_written_to_its_end() {
@@ -9373,11 +9552,24 @@ esac
         std::fs::write(temp.path().join("out/large"), vec![0; 4 * 1024 * 1024]).unwrap();
         let archive = temp.path().join("archive.tar");
         let most = 64 * 1024;
-        let error = pack_archive_from(temp.path(), &["out".into()], &archive, Some(most))
-            .expect_err("it does not fit");
+        let error = pack_archive_from(
+            temp.path(),
+            &["out".into()],
+            &archive,
+            Some(most),
+            &Stop::default(),
+        )
+        .expect_err("it does not fit");
         assert!(archive_limit::refusal(&error).is_some(), "{error:#}");
         assert!(std::fs::metadata(&archive).unwrap().len() <= most);
-        pack_archive_from(temp.path(), &["out".into()], &archive, None).unwrap();
+        pack_archive_from(
+            temp.path(),
+            &["out".into()],
+            &archive,
+            None,
+            &Stop::default(),
+        )
+        .unwrap();
         assert!(std::fs::metadata(&archive).unwrap().len() > 4 * 1024 * 1024);
     }
 

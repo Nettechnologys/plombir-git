@@ -398,7 +398,8 @@ pub(crate) mod unix {
             }
             Ok(Found::Directory(match entered.pop() {
                 Some(directory) => directory,
-                None => Self(self.0.try_clone()?),
+                // Opened anew: a copy of the handle is read from where this one was left.
+                None => self.directory(OsStr::new("."))?,
             }))
         }
     }
