@@ -10712,7 +10712,7 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
 
     // Nobody is in the way: whoever hands the job back is told how its pipeline
     // ended, and only the first of them.
-    let (_, _, pipeline, job) = queue_run("handed back alone").await;
+    let (run, _, pipeline, job) = queue_run("handed back alone").await;
     assert!(pipeline_ops::assign_job(&db, job.id, runner.id)
         .await
         .unwrap());
@@ -10733,6 +10733,12 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
         matches!(again, pipeline_ops::HandBack::Left),
         "it ended twice: {again:?}"
     );
+    // Whoever is told that the pipeline ended ends the run, and a bot has one run
+    // at a time.
+    assert!(end_run_in(&db, run.id, "failed", "its job was lost")
+        .await
+        .unwrap()
+        .is_some());
 
     // A pipeline that somebody else ended was not ended by whoever finds a job of
     // it, and nothing is written about it.
