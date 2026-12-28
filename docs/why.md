@@ -106,7 +106,7 @@ this table covers — their Actions entries are fixes. Plombir Git's side is spe
 | `on: schedule` | ✅ cron in UTC, from the default branch; one run per tick, missed ticks not caught up | ✅ |
 | `on:` `pull_request_target`; `on.<event>.types` | ❌ refused by name | ✅ |
 | Branch, tag and path filters, `!` negation | ✅ GitHub globs; `+`, `?` and `[…]` refused rather than read differently | ✅ |
-| `concurrency` (workflow level) | ✅ `group`, `cancel-in-progress` | ✅ since 1.26 ([notes](https://blog.gitea.com/release-of-1.26.0/)) |
+| `concurrency` (workflow level) | ✅ `group`, `cancel-in-progress`, both also as expressions | ✅ since 1.26 ([notes](https://blog.gitea.com/release-of-1.26.0/)) |
 | `jobs.<id>.timeout-minutes` | ✅ | ✅ with Runner 2.0 ([notes](https://blog.gitea.com/release-of-runner-2.0.0/)) |
 | `jobs.<id>.continue-on-error` | ✅ also an expression rendered per matrix variant (`${{ matrix.experimental }}`); such a variant failing does not fail the pipeline or trip `fail-fast` | ✅ with Runner 2.0 and Gitea ≥ 1.27 |
 | `jobs.<id>.environment` | ✅ an existing environment; a protected one waits for a person's approval | ⚠️ ignored |

@@ -1721,7 +1721,62 @@ fn expression_keys(text: &str) -> Vec<String> {
 pub struct GiteaConcurrency {
     pub group: String,
     #[serde(rename = "cancel-in-progress")]
-    pub cancel_in_progress: Option<bool>,
+    pub cancel_in_progress: Option<CancelInProgress>,
+}
+
+/// `concurrency.cancel-in-progress`: the value, or the expression that gives it
+/// once the run is known ([`GiteaWorkflow::resolve_cancel_in_progress`]).
+#[derive(Debug, Clone)]
+pub enum CancelInProgress {
+    Is(bool),
+    Reads {
+        /// As the file has it, for the refusal.
+        written: String,
+        /// `written` with its inputs and variables replaced by their values.
+        expression: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for CancelInProgress {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let text = match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::Bool(value) => return Ok(Self::Is(value)),
+            serde_json::Value::String(text) => text,
+            other => other.to_string(),
+        };
+        match text.as_str() {
+            "true" => Ok(Self::Is(true)),
+            "false" => Ok(Self::Is(false)),
+            _ if crate::condition::whole_expression(&text).is_some() => Ok(Self::Reads {
+                expression: text.clone(),
+                written: text,
+            }),
+            _ => Err(serde::de::Error::custom(format!(
+                "concurrency.cancel-in-progress must be true, false or an expression, got `{text}`"
+            ))),
+        }
+    }
+}
+
+impl GiteaConcurrency {
+    /// What `cancel-in-progress` says, where the file has it. An expression says
+    /// nothing before [`GiteaWorkflow::resolve_cancel_in_progress`].
+    fn cancels(&self) -> Option<bool> {
+        match self.cancel_in_progress {
+            Some(CancelInProgress::Is(cancels)) => Some(cancels),
+            Some(CancelInProgress::Reads { .. }) | None => None,
+        }
+    }
+
+    /// The expression of `cancel-in-progress`, while it is one.
+    fn cancel_expression(&mut self) -> Option<&mut String> {
+        match &mut self.cancel_in_progress {
+            Some(CancelInProgress::Reads { expression, .. }) => Some(expression),
+            Some(CancelInProgress::Is(_)) | None => None,
+        }
+    }
 }
 
 impl From<String> for GiteaConcurrency {
@@ -4307,11 +4362,13 @@ impl GiteaWorkflow {
 
         CiConfig {
             stages: Some(stages),
-            concurrency: self.concurrency.as_ref().map(|c| ConcurrencyConfig {
-                group: c.group.clone(),
-                cancel_in_progress: c
-                    .cancel_in_progress
-                    .unwrap_or(crate::config::DEFAULT_CANCEL_IN_PROGRESS),
+            concurrency: self.concurrency.as_ref().map(|c| {
+                let cancel_in_progress = c.cancels();
+                ConcurrencyConfig {
+                    group: c.group.clone(),
+                    cancel_in_progress: cancel_in_progress
+                        .unwrap_or(crate::config::DEFAULT_CANCEL_IN_PROGRESS),
+                }
             }),
             jobs: job_configs,
             actions_workflow: true,
@@ -6247,15 +6304,22 @@ pub(crate) fn actions_condition_context(
     context
 }
 
+/// The names a workflow's `concurrency:` reads, once its inputs and variables are
+/// literals: those of an `if:`, and `github.workflow`, which exists only at this
+/// level.
+fn concurrency_context(ctx: &WorkflowContext, workflow_label: &str) -> HashMap<String, String> {
+    let mut context = actions_condition_context(ctx, &HashMap::new());
+    context.insert("github.workflow".into(), workflow_label.to_string());
+    context
+}
+
 /// Expand the `${{ … }}` expressions a `concurrency.group` may be built from.
 ///
 /// The group is not a shell string — it is a database key that decides which
 /// pipelines wait for or cancel each other — so it is expanded *here*, against
 /// the same context the `if:` evaluator uses, rather than deferred to the job
 /// environment the way `JobEnv::substitute` defers `${{ github.ref }}` to
-/// `${CI_REF}`. `github.workflow` is added on top: it exists only at this level
-/// and the canonical GitHub group (`${{ github.workflow }}-${{ github.ref }}`)
-/// is built from it.
+/// `${CI_REF}`.
 ///
 /// A group that is more than one name — `${{ inputs.environment || 'staging' }}`,
 /// once the inputs are literals — is evaluated as an expression over the same
@@ -6272,8 +6336,7 @@ pub(crate) fn expand_concurrency_group(
     workflow_label: &str,
     budget: &Budget,
 ) -> String {
-    let mut context = actions_condition_context(ctx, &HashMap::new());
-    context.insert("github.workflow".into(), workflow_label.to_string());
+    let context = concurrency_context(ctx, workflow_label);
     budget.enter("concurrency.group");
     expand_expressions(template, |key| {
         budget.check().ok()?;
@@ -6480,6 +6543,10 @@ impl GiteaWorkflow {
         }
         if let Some(concurrency) = &mut self.concurrency {
             text(&mut concurrency.group)?;
+            if let Some(expression) = concurrency.cancel_expression() {
+                condition(expression)
+                    .map_err(|error| format!("concurrency.cancel-in-progress: {error}"))?;
+            }
         }
         for (job_name, job) in &mut self.jobs {
             let at = |error: String| format!("jobs.{job_name}: {error}");
@@ -6972,8 +7039,56 @@ impl GiteaWorkflow {
         Ok(Some(rendered.to_owned()))
     }
 
+    /// Give `concurrency.cancel-in-progress` its value for this run. It decides
+    /// whether another run is canceled, so an expression that gives anything but
+    /// `true` or `false` is refused rather than read as one of them.
+    ///
+    /// Run after the inputs and the variables are filled in.
+    pub(crate) fn resolve_cancel_in_progress(
+        &mut self,
+        ctx: &WorkflowContext,
+        workflow_label: &str,
+    ) -> std::result::Result<(), String> {
+        let Some(concurrency) = &mut self.concurrency else {
+            return Ok(());
+        };
+        let Some(CancelInProgress::Reads {
+            written,
+            expression,
+        }) = &concurrency.cancel_in_progress
+        else {
+            return Ok(());
+        };
+        let context = concurrency_context(ctx, workflow_label);
+        let value = crate::condition::evaluate_text(expression, &context).map_err(|error| {
+            format!(
+                "concurrency.cancel-in-progress `{written}`: {error:#}. It may read `github.*`, \
+                 `inputs.NAME`, `github.event.inputs.NAME` and `vars.NAME`"
+            )
+        })?;
+        let cancels = match value.trim() {
+            "true" => true,
+            "false" => false,
+            "" => {
+                return Err(format!(
+                    "concurrency.cancel-in-progress `{written}` is empty in this run, and must be \
+                     true or false. Give the expression another value for such a run, as in \
+                     `${{{{ inputs.NAME || false }}}}`"
+                ))
+            }
+            other => {
+                return Err(format!(
+                    "concurrency.cancel-in-progress must be true or false, and `{written}` gives \
+                     `{other}`"
+                ))
+            }
+        };
+        concurrency.cancel_in_progress = Some(CancelInProgress::Is(cancels));
+        Ok(())
+    }
+
     /// Read `inputs.*` in every job's and step's `if:` (card_28ac32f9c069) and
-    /// in `concurrency.group` (card_b06309f3cefb):
+    /// in `concurrency:` (card_b06309f3cefb):
     /// each becomes the input's value as a literal — `true` / `false` for a
     /// boolean input and a number for a `number` of `workflow_call`, as on
     /// GitHub, so `if: inputs.deploy` is false for an unticked box and `if:
@@ -7031,6 +7146,10 @@ impl GiteaWorkflow {
         if let Some(concurrency) = &mut self.concurrency {
             concurrency.group = context_in_text(&concurrency.group, "inputs.", literal)
                 .map_err(|error| format!("concurrency.group: {error}"))?;
+            if let Some(expression) = concurrency.cancel_expression() {
+                *expression = context_in_condition(expression, "inputs.", literal)
+                    .map_err(|error| format!("concurrency.cancel-in-progress: {error}"))?;
+            }
         }
         let mut jobs = self.jobs.iter_mut().collect::<Vec<_>>();
         jobs.sort_by_key(|(name, _)| *name);
@@ -7082,7 +7201,7 @@ impl GiteaWorkflow {
     /// them, and `''` for a run that was not dispatched. A name
     /// `workflow_dispatch` does not declare is refused, wherever it is read.
     ///
-    /// In every job's and step's `if:` and in `concurrency.group` the value is
+    /// In every job's and step's `if:` and in `concurrency:` the value is
     /// written in as a literal. A text field a job expands — `run:`, `env:`,
     /// `with:` and the rest of [`job_texts`] — reads it the way it reads
     /// `inputs.*`, from a job variable ([`event_input_environment_name`]) that
@@ -7124,6 +7243,10 @@ impl GiteaWorkflow {
             concurrency.group =
                 context_in_text(&concurrency.group, "github.event.inputs.", literal)
                     .map_err(|error| format!("concurrency.group: {error}"))?;
+            if let Some(expression) = concurrency.cancel_expression() {
+                *expression = context_in_condition(expression, "github.event.inputs.", literal)
+                    .map_err(|error| format!("concurrency.cancel-in-progress: {error}"))?;
+            }
         }
         let mut read_in_text = false;
         for name in self

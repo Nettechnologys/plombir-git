@@ -2153,8 +2153,28 @@ that waited, which is `canceled` with the reason in the log of its jobs. The nam
 of a group is compared without regard to case. A run that stopped at an approval
 still holds its group. A run also waits until the jobs of a canceled one have
 really stopped, on a registered runner for five minutes at most
-([details](ci.md#concurrency)). GitHub's `queue:` is not supported and is refused by name,
-and `cancel-in-progress` is `true` or `false`, not an expression.
+([details](ci.md#concurrency)). GitHub's `queue:` is not supported and is refused by name.
+
+`cancel-in-progress` may be an expression over the names `group` reads, so a push to a
+release branch waits for the run before it and one to any other branch cancels it:
+
+```yaml
+on: push
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !contains(github.ref, 'release/') }}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make test
+```
+
+It is read when the run is triggered and says what the new run does to the one before.
+It has to give `true` or `false`, as a boolean or as the text `vars.NAME` and
+`github.event.inputs.NAME` are; anything else refuses the workflow, naming the key. That
+includes nothing at all: a boolean input is `''` in a run that was not dispatched, and
+`${{ inputs.cancel || false }}` gives such a run a value.
 
 A group that still contains an unresolved expression after substitution is
 refused: left alone it would be one literal group shared by every ref of the

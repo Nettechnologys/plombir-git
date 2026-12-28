@@ -5796,25 +5796,29 @@ fn try_read_gitea_workflows(
 
         tracing::info!("Triggering workflow from {}/{}", dir, name);
 
-        let mut wf_config = workflow.to_ci_config(&ctx);
-
         let label = workflow
             .name
             .clone()
             .unwrap_or_else(|| workflow_prefix(&name).to_string());
+        workflow
+            .resolve_cancel_in_progress(&ctx, &label)
+            .map_err(|reason| {
+                rg_core::error::invalid_request(format!(
+                    "unsupported workflow {dir}/{name}: {reason}"
+                ))
+            })?;
+
+        let mut wf_config = workflow.to_ci_config(&ctx);
+
         let run_name = workflow.render_run_name(&ctx).map_err(|reason| {
             rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
         })?;
-        run_titles.push((run_name, label));
+        run_titles.push((run_name, label.clone()));
 
         // `concurrency.group` is expanded here rather than at trigger time: it
         // is built from `${{ github.* }}`, and only this loop still holds the
         // workflow that `github.workflow` names.
         if let Some(mut concurrency) = wf_config.concurrency.take() {
-            let label = workflow
-                .name
-                .clone()
-                .unwrap_or_else(|| workflow_prefix(&name).to_string());
             concurrency.group =
                 gitea_actions::expand_concurrency_group(&concurrency.group, &ctx, &label, &budget);
             within_budget()?;
@@ -7348,7 +7352,7 @@ mod matrix_tests {
         (temp, sha, db, user, repo)
     }
 
-    fn concurrency_trigger<'a>(
+    pub(super) fn concurrency_trigger<'a>(
         db: &'a rg_db::DatabaseConnection,
         repo_path: &'a std::path::Path,
         repo_id: i64,
@@ -16163,6 +16167,152 @@ jobs:
             let error = publish(written.to_owned(), "push", None).await.unwrap_err();
             let message = format!("{error:#}");
             assert!(message.contains(named), "{written}: {message}");
+        }
+    }
+
+    /// card_5938062699b0: `cancel-in-progress` may be an expression, over what the
+    /// group reads. Of two runs of one group the second cancels the first where it
+    /// gives `true` and waits where it gives `false`.
+    #[tokio::test]
+    async fn cancel_in_progress_may_be_an_expression() {
+        // GitHub's own example.
+        const NOT_A_RELEASE: &str = "${{ !contains(github.ref, 'release/') }}";
+        let dispatch = rg_core::ci::WORKFLOW_DISPATCH_EVENT;
+        let push = TestEvent::on("push", None);
+        let ticked = TestEvent::on(dispatch, Some(&[("cancel", "true")]));
+        let unticked = TestEvent::on(dispatch, Some(&[("cancel", "false")]));
+        let set = TestEvent {
+            vars: &[("CANCEL", "true")],
+            ..push
+        };
+        let release = TestEvent {
+            ref_name: "refs/heads/release/1",
+            ..push
+        };
+        for (written, event, cancels) in [
+            ("true", push, true),
+            ("false", push, false),
+            (NOT_A_RELEASE, push, true),
+            (NOT_A_RELEASE, release, false),
+            ("${{ github.event_name == 'pull_request' }}", push, false),
+            (
+                "${{ github.event_name == 'pull_request' }}",
+                TestEvent::pull_request("feature", "main"),
+                true,
+            ),
+            ("${{ github.workflow == 'Ship' }}", push, true),
+            ("${{ GitHub['Ref_Name'] == 'main' }}", push, true),
+            ("${{ inputs.cancel }}", ticked, true),
+            ("${{ inputs.cancel }}", unticked, false),
+            ("${{ !inputs.cancel }}", unticked, true),
+            ("${{ inputs.cancel || false }}", push, false),
+            ("${{ github.event.inputs.cancel }}", ticked, true),
+            ("${{ github.event.inputs.cancel }}", unticked, false),
+            ("${{ vars.CANCEL }}", set, true),
+            ("${{ vars.CANCEL == 'true' }}", push, false),
+        ] {
+            let canceled = second_run_cancels_the_first(written, event)
+                .await
+                .unwrap_or_else(|error| panic!("{written} on {event:?}: {error:#}"));
+            assert_eq!(canceled, cancels, "{written} on {event:?}");
+        }
+    }
+
+    fn cancel_in_progress_workflow(written: &str) -> String {
+        format!(
+            "name: Ship\non:\n  push:\n  pull_request:\n  workflow_dispatch:\n    inputs:\n      \
+             cancel:\n        type: boolean\n      note:\n        type: string\nconcurrency:\n  \
+             group: deploy\n  cancel-in-progress: {written}\njobs:\n  ship:\n    steps:\n      \
+             - run: echo ship\n"
+        )
+    }
+
+    /// Whether a second run for `event` of the workflow with this
+    /// `cancel-in-progress` cancels the first, or waits for it.
+    async fn second_run_cancels_the_first(written: &str, event: TestEvent<'_>) -> Result<bool> {
+        let workflow = cancel_in_progress_workflow(written);
+        let (db, first, _, temp) = publish_pipeline_for(&workflow, &[], event).await?;
+        let pipeline = |id| rg_db::ops::pipeline_ops::get_pipeline(&db, id);
+        let row = pipeline(first).await?.expect("it was published");
+        assert_eq!(row.status, "pending");
+        let inputs = event.inputs.map(|inputs| {
+            let inputs = inputs.iter();
+            inputs
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
+        });
+        let repo_path = temp.path().join("step-owner/steps");
+        let user = row.triggered_by.expect("a person started it");
+        let second = trigger_pipeline(
+            TriggerPipelineParams {
+                ref_name: event.ref_name,
+                base_branch: event.base_branch,
+                head_branch: event.head_branch,
+                inputs: inputs.as_ref(),
+                ..super::matrix_tests::concurrency_trigger(
+                    &db,
+                    &repo_path,
+                    row.repo_id,
+                    &row.commit_sha,
+                    user,
+                    event.event,
+                )
+            },
+            &CiNotifications::default(),
+        )
+        .await?;
+        assert_eq!(pipeline(second).await?.unwrap().status, "pending");
+        match pipeline(first).await?.unwrap().status.as_str() {
+            "canceled" => Ok(true),
+            "pending" => Ok(false),
+            other => panic!("the first run is {other}"),
+        }
+    }
+
+    /// card_5938062699b0: a `cancel-in-progress` that is neither `true` nor
+    /// `false` is refused by its key, whatever keeps it from being one.
+    #[tokio::test]
+    async fn cancel_in_progress_is_refused_by_its_key() {
+        let push = TestEvent::on("push", None);
+        let noted = TestEvent::on(
+            rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+            Some(&[("note", "' || true || '")]),
+        );
+        for (written, event, named) in [
+            ("sometimes", push, "got `sometimes`"),
+            ("1", push, "got `1`"),
+            ("inputs.cancel", push, "got `inputs.cancel`"),
+            ("tr${{ 'ue' }}", push, "got `tr${{ 'ue' }}`"),
+            ("${{ github.ref_name }}", push, "gives `main`"),
+            ("${{ 1 }}", push, "gives `1`"),
+            ("${{ inputs.note }}", noted, "gives `' || true || '`"),
+            ("${{ inputs.cancel }}", push, "is empty in this run"),
+            ("${{ vars.NOBODY_SET }}", push, "is empty in this run"),
+            ("${{ inputs.typo }}", push, "reads inputs.typo"),
+            (
+                "${{ github.event.inputs.typo }}",
+                push,
+                "reads github.event.inputs.typo",
+            ),
+            ("${{ github.actor == 'me' }}", push, "github.actor"),
+            ("${{ secrets.CANCEL }}", push, "secrets.CANCEL"),
+            ("${{ github.ref == }}", push, "`${{ github.ref == }}`"),
+        ] {
+            let workflow = cancel_in_progress_workflow(written);
+            let Err(error) = publish_pipeline_for(&workflow, &[], event).await else {
+                panic!("{written} on {event:?} started a pipeline");
+            };
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("build.yml")
+                    && message.contains("concurrency.cancel-in-progress")
+                    && message.contains(named),
+                "{written} on {event:?}: {message}"
+            );
+            assert!(
+                error.is::<rg_core::error::InvalidRequest>(),
+                "the workflow's mistake, not the server's: {message}"
+            );
         }
     }
 
