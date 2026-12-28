@@ -1520,7 +1520,7 @@ mod configuration_failure_tests {
             commit_sha: "0123456789012345678901234567890123456789",
             ref_name: "refs/heads/main",
             trigger_type: "push",
-            triggered_by: Some(repo.owner_id),
+            by: Some(repo.owner_id).into(),
             base_branch: None,
             head_branch: None,
             previous_sha: None,
