@@ -701,7 +701,19 @@ pub async fn download_object(
         return response;
     }
 
-    lfs_object_response(&state, &asked, &owner, &repo, &oid).await
+    // The bytes are found by the name in the request, which can be another
+    // repository's by now: what this one has no record of is not its object.
+    let recorded =
+        match rg_core::lfs::service::object_claims_upload(&state.db, repo_model.id, &oid).await {
+            Ok(recorded) => recorded,
+            Err(error) => return AppError::from(error).into_response(),
+        };
+    let response = lfs_object_response(&state, &asked, &owner, &repo, &oid).await;
+    // A store that cannot be read says so either way.
+    if !recorded && !response.status().is_server_error() {
+        return AppError::not_found("LFS object not found").into_response();
+    }
+    response
 }
 
 /// The stored bytes of one LFS object as a `200`, or the honest refusal.

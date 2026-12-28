@@ -1521,6 +1521,37 @@ async fn a_mount_comes_from_the_repository_the_request_may_read() {
     assert_eq!(status, 202, "{said}");
 }
 
+/// An LFS object is downloaded from the repository the request was let in to: the
+/// one that has its name when the store is asked is not a substitute.
+#[tokio::test]
+async fn an_lfs_object_comes_from_the_repository_the_request_was_let_in_to() {
+    let fixture = Fixture::new().await;
+    for repo in ["app", "other"] {
+        create_repo(&fixture.app.base, &fixture.token, repo).await;
+    }
+    let address = fixture.lfs_address("other", "upload", PAYLOAD).await;
+    let stored = fixture.client.put(address).body(PAYLOAD.to_vec()).send();
+    assert_eq!(stored.await.unwrap().status(), 200);
+    let object = format!(
+        "app/lfs/objects/{}",
+        hex::encode(sha2::Sha256::digest(PAYLOAD))
+    );
+
+    let pause = fixture
+        .app
+        .blob_faults
+        .pause(StoreStep::Exists, &format!("lfs/{OWNER}/app/"));
+    let download = fixture.api(reqwest::Method::GET, &object);
+    let download = tokio::spawn(async move { download.send().await.unwrap() });
+    pause.reached().await;
+    assert!(fixture.moves_away_for_another().await);
+    pause.go_on();
+    assert_eq!(download.await.unwrap().status(), 404);
+    // Asked again, the name means the other one, which has it.
+    let again = fixture.api(reqwest::Method::GET, &object).send().await;
+    assert_eq!(again.unwrap().status(), 200);
+}
+
 /// Which change of a published package a client asks for in a body.
 #[derive(Clone, Copy, Debug)]
 enum Change {
