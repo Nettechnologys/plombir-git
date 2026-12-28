@@ -366,6 +366,24 @@ accepted as a synonym.
 Anything else — an unknown context name, an unsupported function — is refused
 when the pipeline is triggered, naming the job and the reason.
 
+A job whose condition is false is `skipped`. It does not fail the pipeline: beside a
+job that ran and passed, the pipeline is a `success`.
+
+#### When every job is skipped
+
+The pipeline is `skipped` then, and not a `success`, because nothing has been checked.
+It ends at once if there was nothing to run from the start, and the answer to
+`POST …/pipelines` and to a retry says so in `status`. A job that failed or was canceled
+comes first: the pipeline is `failed` or `canceled`.
+
+- A [branch rule](branch-protection.md#a-pipeline-that-ran-nothing) that asks for a
+  green pipeline and names no checks does not accept it, and it starts no auto-merge.
+- The [merge queue](features.md#merge-queue) fails the entry, with the reason, and
+  goes on with the next one.
+- The webhook `ci.status` is sent once with `"status": "skipped"`, and the metric
+  `ci_pipelines_total` counts it under `status="skipped"`. Nobody is told of
+  a failure.
+
 ### `environment`
 
 The name of an environment **the repository already has**, 1–255 characters, no

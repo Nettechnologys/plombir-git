@@ -247,7 +247,7 @@ async fn an_initial_roll_up_that_cannot_finish_its_pipeline_publishes_no_stage()
         .expect("the same roll-up goes through once the database recovers");
     assert_eq!(stage_status(&db, graph.first_stage_id).await, "success");
     assert_eq!(stage_status(&db, graph.second_stage_id).await, "success");
-    assert_eq!(pipeline_status(&db, graph.pipeline_id).await, "success");
+    assert_eq!(pipeline_status(&db, graph.pipeline_id).await, "skipped");
 }
 
 /// The stage that settled first does not survive the one that could not.
@@ -275,7 +275,7 @@ async fn an_initial_roll_up_that_cannot_settle_its_second_stage_publishes_neithe
         .expect("the same roll-up goes through once the database recovers");
     assert_eq!(stage_status(&db, graph.first_stage_id).await, "success");
     assert_eq!(stage_status(&db, graph.second_stage_id).await, "success");
-    assert_eq!(pipeline_status(&db, graph.pipeline_id).await, "success");
+    assert_eq!(pipeline_status(&db, graph.pipeline_id).await, "skipped");
 }
 
 /// A graph with runnable work still on it is left exactly as it was.

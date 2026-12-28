@@ -334,8 +334,8 @@ async fn a_skipped_stage_never_outruns_the_jobs_underneath_it() {
     assert_eq!(stage_status(&db, graph.stage_id).await, "skipped");
     assert_eq!(
         pipeline_status(&db, graph.pipeline_id).await,
-        "success",
-        "skipping the last stage is what finishes the run"
+        "skipped",
+        "skipping the last stage is what finishes the run, and nothing of it ran"
     );
 }
 

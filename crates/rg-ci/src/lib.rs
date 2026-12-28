@@ -46,6 +46,8 @@ mod publication_tests;
 #[cfg(test)]
 mod refused_workflow_tests;
 pub mod runner;
+#[cfg(test)]
+mod skipped_pipeline_tests;
 
 use crate::budget::Budget;
 use crate::job_row::{JobRow, Start};
@@ -547,7 +549,6 @@ async fn enqueue_agent_run_with_engine(
         repo_root,
         repo_path,
         repo_id,
-        commit_sha,
         pipeline_id,
         docker_enabled,
         external_runners,
@@ -1388,7 +1389,6 @@ async fn trigger_pipeline_sent_by_with_engine(
         repo_root,
         repo_path,
         repo_id,
-        commit_sha,
         pipeline_id,
         docker_enabled,
         external_runners,
@@ -1421,7 +1421,6 @@ struct PublishedPipeline<'a> {
     repo_root: &'a std::path::Path,
     repo_path: &'a std::path::Path,
     repo_id: i64,
-    commit_sha: &'a str,
     pipeline_id: i64,
     docker_enabled: bool,
     external_runners: bool,
@@ -1443,7 +1442,6 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
         repo_root,
         repo_path,
         repo_id,
-        commit_sha,
         pipeline_id,
         docker_enabled,
         external_runners,
@@ -1460,19 +1458,11 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
     // between a stage write and the pipeline write used to leave terminal
     // stages under a pipeline still calling itself `pending`, with nothing
     // durable to come back for it (card_fff21eed27fe).
-    rg_db::ops::pipeline_ops::settle_initial_graph(engine.writes(db), pipeline_id).await?;
-
-    if rg_db::ops::pipeline_ops::get_pipeline(db, pipeline_id)
-        .await?
-        .is_some_and(|pipeline| {
-            pipeline.status == "success" && rg_core::ci::checks_the_commit(&pipeline.trigger_type)
-        })
-    {
-        evaluate_initial_success(
-            db,
+    let ended =
+        rg_db::ops::pipeline_ops::settle_initial_graph(engine.writes(db), pipeline_id).await?;
+    if let Some(pipeline) = ended {
+        let context = post_push_context(
             repo_root,
-            repo_id,
-            commit_sha,
             docker_enabled,
             external_runners,
             allow_host_runner,
@@ -1480,8 +1470,12 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
             encryption_key,
             external_url,
             engine,
-        )
-        .await;
+        );
+        let ended = EndedPipeline {
+            pipeline,
+            by_its_last_job: true,
+        };
+        follow_the_ended(context, db, vec![ended]);
         return Ok(pipeline_id);
     }
 
@@ -3717,38 +3711,10 @@ async fn resolve_job_environment(
     )))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn evaluate_initial_success(
-    db: &sea_orm::DatabaseConnection,
-    repo_root: &std::path::Path,
-    repo_id: i64,
-    commit_sha: &str,
-    docker_enabled: bool,
-    external_runners: bool,
-    allow_host_runner: bool,
-    jwt_secret: Option<&str>,
-    encryption_key: Option<&str>,
-    external_url: Option<&str>,
-    engine: &CiEngine,
-) {
-    post_push_context(
-        repo_root,
-        docker_enabled,
-        external_runners,
-        allow_host_runner,
-        jwt_secret,
-        encryption_key,
-        external_url,
-        engine,
-    )
-    .evaluate_merges_and_spawn_hooks(db, repo_id, commit_sha, None)
-    .await;
-}
-
 /// Do what follows the end of the pipelines that `ended` because somebody joined
-/// a concurrency group. Detached: whoever joined waits for no merge, and may be
-/// in the middle of a pass of the merge queue. One of them that is still active goes
-/// on, and is given a runner.
+/// a concurrency group, or because they were published with nothing to run. Detached:
+/// whoever joined or published waits for no merge, and may be in the middle of a pass
+/// of the merge queue. One of them that is still active goes on, and is given a runner.
 pub(crate) fn follow_the_ended(
     context: rg_core::push_hooks::PostPushContext,
     db: &sea_orm::DatabaseConnection,
@@ -7742,7 +7708,7 @@ mod matrix_tests {
                 .await
                 .unwrap()
                 .unwrap();
-        assert_eq!(all_skipped_pipeline.status, "success");
+        assert_eq!(all_skipped_pipeline.status, "skipped");
         assert!(
             rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, all_skipped_pipeline_id)
                 .await
@@ -18590,9 +18556,9 @@ jobs:
     /// the embedded runner. True, it leaves each to its own condition.
     #[tokio::test]
     async fn a_calling_jobs_condition_decides_every_job_it_brings() {
-        for (branch, ship, own, cleanup) in [
-            ("never", "skipped", "skipped", "skipped"),
-            ("main", "success", "success", "success"),
+        for (branch, ship, own, cleanup, verdict) in [
+            ("never", "skipped", "skipped", "skipped", "skipped"),
+            ("main", "success", "success", "success", "success"),
         ] {
             for condition in [
                 format!("github.ref == 'refs/heads/{branch}'"),
@@ -18618,7 +18584,7 @@ jobs:
                         jobs[name].log
                     );
                 }
-                assert_eq!(pipeline.status, "success", "{condition}");
+                assert_eq!(pipeline.status, verdict, "{condition}");
             }
         }
     }

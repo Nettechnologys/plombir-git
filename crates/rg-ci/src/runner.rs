@@ -1470,7 +1470,9 @@ impl PipelineRunner {
         // it here would both contradict that answer and release the success
         // followups below.
         let pipeline_end = chrono::Utc::now().naive_utc();
-        let pipeline_status = outcome.status();
+        let pipeline_status =
+            pipeline_ops::pipeline_outcome(&self.db_write, self.pipeline_id, outcome.status())
+                .await?;
         if !pipeline_ops::settle_pipeline_if_active(
             &self.db_write,
             self.pipeline_id,

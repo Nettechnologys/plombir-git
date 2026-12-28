@@ -229,12 +229,12 @@ pub fn checks_the_commit(trigger_type: &str) -> bool {
 /// come to its status.
 ///
 /// A success may be the one a merge waited for. The merge queue also goes on
-/// after a group that has failed or was canceled, and one that has failed may say
-/// so only by waiting for a person: the queue is what finds that out.
+/// after a group that has failed, was canceled or had every job skipped, and one that
+/// has failed may say so only by waiting for a person: the queue is what finds that out.
 pub fn moves_waiting_merges(pipeline: &rg_db::entities::pipeline::Model) -> bool {
     match pipeline.status.as_str() {
         "success" => checks_the_commit(&pipeline.trigger_type),
-        "failed" | "canceled" | "manual" | "waiting_approval" => {
+        "failed" | "canceled" | "skipped" | "manual" | "waiting_approval" => {
             pipeline.trigger_type == rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER
         }
         _ => false,

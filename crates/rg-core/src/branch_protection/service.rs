@@ -750,7 +750,28 @@ async fn check_matching_merge_rule(
                 &head_sha[..8.min(head_sha.len())]
             )));
         }
-        if let Some(p) = run.filter(|p| p.status != "success") {
+        // A pipeline every job of which was skipped has checked nothing. The names say
+        // of themselves whether they passed; without any it is the whole answer. An
+        // older server stored it as a `success`.
+        let skipped = match run {
+            Some(p) if p.status == "skipped" => true,
+            Some(p) if p.status == "success" => {
+                pipeline_ops::every_job_was_skipped(db, p.id).await?
+            }
+            _ => false,
+        };
+        if let Some(p) = run.filter(|_| skipped && required_checks.is_empty()) {
+            return Err(crate::error::forbidden(format!(
+                "branch '{}' requires status checks to pass, but every job of pipeline #{} was \
+                 skipped, so nothing has checked commit {}; let at least one job run for this \
+                 pull request, or have an administrator of the repository name the checks \
+                 the rule requires",
+                target_branch,
+                p.id,
+                &head_sha[..8.min(head_sha.len())]
+            )));
+        }
+        if let Some(p) = run.filter(|p| !skipped && p.status != "success") {
             return Err(crate::error::forbidden(format!(
                 "branch '{}' requires all status checks to pass, but pipeline #{} is {}",
                 target_branch, p.id, p.status
