@@ -316,6 +316,14 @@ pub struct NoMatchingCiJobs {
     reason: String,
 }
 
+/// A pipeline that is recorded, but could not be started. It is there: whoever asked
+/// for it does not ask again. In the chain of the error that says why.
+#[derive(Debug, thiserror::Error)]
+#[error("pipeline {pipeline_id} is recorded, but could not be started")]
+pub struct PipelineNotStarted {
+    pub pipeline_id: i64,
+}
+
 /// An agent run's attempt waits for no pipeline: its run ended before it was
 /// queued, or another request queued it first. [`CiTrigger::enqueue_agent_run`]
 /// writes nothing then, and nothing went wrong with the run.

@@ -5444,6 +5444,8 @@ pub async fn rename_repo(
         .filter(|repo| repo.deleted_at.is_none())
         .ok_or_else(|| crate::error::not_found("repository"))?;
     if new_name == repo.name {
+        // Called that already, by this request or by another. What is left are the
+        // settings, and those are the repository's wherever it is.
         return update_repo_settings(db, repo_root, &repo, settings).await;
     }
     rebind_repository_with_after_commit(
