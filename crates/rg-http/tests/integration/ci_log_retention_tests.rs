@@ -399,6 +399,40 @@ async fn the_setting_and_the_button_are_in_the_audit_log() {
     assert_eq!(said.len(), 1);
     assert_eq!(said[0]["logs_deleted"], 1);
     assert_eq!(said[0]["failures"], 0);
+    assert!(said[0].get("failed").is_none(), "{}", said[0]);
+}
+
+/// A pass that fails half way is in the audit log with what it had deleted by then.
+#[tokio::test]
+async fn a_button_that_failed_says_what_it_had_deleted() {
+    let forge = Forge::new().await;
+    let gone = "/nowhere/archive.tar";
+    rg_db::ops::ci_retention_ops::replace_cache_entry(
+        &forge.db,
+        forge.repo_id,
+        "key",
+        None,
+        gone,
+        1,
+        None,
+        -1,
+    )
+    .await
+    .unwrap();
+    // What the pass reads after the caches.
+    let outage = "ALTER TABLE oci_upload RENAME TO oci_upload_out_of_order";
+    forge.db.execute_unprepared(outage).await.unwrap();
+
+    let path = "/actions/retention/expired";
+    let (status, _) = forge
+        .send(&forge.owner, reqwest::Method::DELETE, path, None)
+        .await;
+
+    assert_eq!(status, 500);
+    let said = forge.audited("repo.clean_ci_storage").await;
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0]["failed"], true);
+    assert_eq!(said[0]["caches_deleted"], 1, "{}", said[0]);
 }
 
 /// A server that is told to stop does not go through all the old logs first.
