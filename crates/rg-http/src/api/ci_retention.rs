@@ -1,8 +1,9 @@
+use crate::api::access_audit::{grant_actor, record_grant};
 use crate::api::repo_access::RepoAdmin;
 use crate::{error::AppError, AppState};
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -13,6 +14,7 @@ use rg_db::entities::{
     artifact::Entity as ArtifactRow, ci_cache_entry, oci_repository,
     repository::Entity as Repository,
 };
+use rg_db::ops::ci_retention_ops::MAX_RETENTION_DAYS;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path as FsPath, PathBuf};
@@ -23,16 +25,40 @@ use utoipa::ToSchema;
 pub struct RetentionPolicyResponse {
     pub artifact_retention_days: i32,
     pub cache_retention_days: i32,
+    /// For how many days after its end a job keeps its log, if the repository has
+    /// chosen that.
+    pub log_retention_days: Option<i32>,
+    /// What holds for logs while `log_retention_days` is null: the setting of the
+    /// server. Null here too when logs are kept for good.
+    pub default_log_retention_days: Option<i32>,
 }
+
+impl RetentionPolicyResponse {
+    fn of(policy: rg_db::entities::ci_retention_policy::Model, state: &AppState) -> Self {
+        Self {
+            artifact_retention_days: policy.artifact_retention_days,
+            cache_retention_days: policy.cache_retention_days,
+            log_retention_days: policy.log_retention_days,
+            default_log_retention_days: state.storage_limits.ci_log_retention_days,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RetentionPolicyRequest {
     pub artifact_retention_days: i32,
     pub cache_retention_days: i32,
+    /// Null goes back to the setting of the server; absent leaves it as it is.
+    #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
+    pub log_retention_days: Option<Option<i32>>,
 }
 #[derive(Debug, Default, Serialize, ToSchema)]
 pub struct CleanupResponse {
     pub artifacts_deleted: u64,
     pub caches_deleted: u64,
+    /// The jobs whose logs were deleted because they are older than the repository
+    /// keeps them.
+    pub logs_deleted: u64,
     /// Abandoned OCI blob-upload sessions whose 24h TTL has passed. Not a CI
     /// artifact, but it is the same question — storage whose retention window
     /// closed — and this is the pass that already asks it hourly.
@@ -49,11 +75,7 @@ pub async fn get_policy(
     RepoAdmin { repo, .. }: RepoAdmin,
 ) -> impl IntoResponse {
     match rg_db::ops::ci_retention_ops::get_policy(&state.db, repo.id).await {
-        Ok(policy) => Json(RetentionPolicyResponse {
-            artifact_retention_days: policy.artifact_retention_days,
-            cache_retention_days: policy.cache_retention_days,
-        })
-        .into_response(),
+        Ok(policy) => Json(RetentionPolicyResponse::of(policy, &state)).into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
 }
@@ -70,29 +92,56 @@ pub async fn get_policy(
 )]
 pub async fn update_policy(
     State(state): State<AppState>,
-    Path((_, _)): Path<(String, String)>,
+    Path((owner, _)): Path<(String, String)>,
     RepoAdmin { repo, actor_id }: RepoAdmin,
+    headers: HeaderMap,
     Json(body): Json<RetentionPolicyRequest>,
 ) -> impl IntoResponse {
-    if !(1..=3650).contains(&body.artifact_retention_days)
-        || !(1..=3650).contains(&body.cache_retention_days)
+    let days = [body.artifact_retention_days, body.cache_retention_days];
+    let days = days.into_iter().chain(body.log_retention_days.flatten());
+    if days
+        .into_iter()
+        .any(|days| !(1..=MAX_RETENTION_DAYS).contains(&days))
     {
-        return AppError::bad_request("retention days must be between 1 and 3650").into_response();
+        return AppError::bad_request(format!(
+            "retention days must be between 1 and {MAX_RETENTION_DAYS}"
+        ))
+        .into_response();
     }
+    let audit_actor = match grant_actor(&state, actor_id).await {
+        Ok(actor) => actor,
+        Err(error) => return error.into_response(),
+    };
     match rg_db::ops::ci_retention_ops::upsert_policy(
         &state.db,
         Some(actor_id),
         repo.id,
         body.artifact_retention_days,
         body.cache_retention_days,
+        body.log_retention_days,
     )
     .await
     {
-        Ok(Some(policy)) => Json(RetentionPolicyResponse {
-            artifact_retention_days: policy.artifact_retention_days,
-            cache_retention_days: policy.cache_retention_days,
-        })
-        .into_response(),
+        Ok(Some(saved)) => {
+            let days = |policy: &rg_db::entities::ci_retention_policy::Model| {
+                serde_json::json!({
+                    "artifact_retention_days": policy.artifact_retention_days,
+                    "cache_retention_days": policy.cache_retention_days,
+                    "log_retention_days": policy.log_retention_days,
+                })
+            };
+            record_grant(
+                &state,
+                &audit_actor,
+                "repo.set_ci_retention",
+                &owner,
+                &repo,
+                &headers,
+                serde_json::json!({ "from": days(&saved.was), "to": days(&saved.is) }),
+            )
+            .await;
+            Json(RetentionPolicyResponse::of(saved.is, &state)).into_response()
+        }
         Ok(None) => AppError::from(rg_core::error::not_found("repository")).into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
@@ -101,21 +150,48 @@ pub async fn update_policy(
 #[utoipa::path(delete, path = "/repos/{owner}/{name}/actions/retention/expired", tag = "CI/CD", responses((status = 200, body = CleanupResponse)))]
 pub async fn cleanup(
     State(state): State<AppState>,
-    Path((_, _)): Path<(String, String)>,
-    RepoAdmin { repo, .. }: RepoAdmin,
+    Path((owner, _)): Path<(String, String)>,
+    RepoAdmin { repo, actor_id }: RepoAdmin,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    match cleanup_expired_storage(&state, Some(repo.id)).await {
+    let audit_actor = match grant_actor(&state, actor_id).await {
+        Ok(actor) => actor,
+        Err(error) => return error.into_response(),
+    };
+    let result = cleanup_expired_storage(&state, Some(repo.id)).await;
+    // A pass that failed may have deleted something before it did.
+    let details = match &result {
+        Ok(summary) => serde_json::json!(summary),
+        Err(_) => serde_json::json!({ "failed": true }),
+    };
+    record_grant(
+        &state,
+        &audit_actor,
+        "repo.clean_ci_storage",
+        &owner,
+        &repo,
+        &headers,
+        details,
+    )
+    .await;
+    match result {
         Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
 }
 
+/// Delete what is kept no longer: of one repository, or of all of them. A server that
+/// is told to stop ends the pass after what it is deleting then; the next pass goes on
+/// from there.
 pub async fn cleanup_expired_storage(
     state: &AppState,
     repo_filter: Option<i64>,
 ) -> anyhow::Result<CleanupResponse> {
     let mut summary = CleanupResponse::default();
     for artifact in rg_db::ops::artifact_ops::list_expired(&state.db).await? {
+        if state.stopping.is_cancelled() {
+            return Ok(summary);
+        }
         if let Some(repo_id) = repo_filter {
             if artifact_repo_id(state, artifact.job_id).await? != Some(repo_id) {
                 continue;
@@ -125,6 +201,9 @@ pub async fn cleanup_expired_storage(
             .await;
     }
     for cache in rg_db::ops::ci_retention_ops::list_expired_cache(&state.db).await? {
+        if state.stopping.is_cancelled() {
+            return Ok(summary);
+        }
         if repo_filter.is_some_and(|repo_id| repo_id != cache.repo_id) {
             continue;
         }
@@ -140,6 +219,9 @@ pub async fn cleanup_expired_storage(
     // second scheduler for one more TTL is how the first one stops being the
     // place anybody looks.
     for (upload, oci_repo) in rg_db::ops::oci_ops::list_expired_uploads(&state.db).await? {
+        if state.stopping.is_cancelled() {
+            return Ok(summary);
+        }
         // `oci_repository.repo_id` is the Plombir Git repository id, so the routed
         // per-repository cleanup filters on it directly — no second lookup that
         // could resolve differently from the one the row was written with.
@@ -204,6 +286,9 @@ pub async fn cleanup_expired_storage(
     // collected only after a grace period. Repository metadata writers use the
     // same lease, and each object gets its publication lease before deletion.
     for oci_repo in rg_db::ops::oci_ops::list_repositories(&state.db, repo_filter).await? {
+        if state.stopping.is_cancelled() {
+            return Ok(summary);
+        }
         let Some((lock, oci_repo)) = keep_registry_in_place(state, &oci_repo, &mut summary).await
         else {
             continue;
@@ -228,7 +313,93 @@ pub async fn cleanup_expired_storage(
         }
     }
 
+    // Last, because there can be many of them the first time.
+    if let Err(error) = delete_old_logs(state, repo_filter, &mut summary).await {
+        summary.failures += 1;
+        tracing::error!(error = %format!("{error:#}"), "could not go through the old job logs");
+    }
+
     Ok(summary)
+}
+
+/// Delete the logs of the jobs that finished longer ago than their repository, or
+/// else the server, keeps logs. Nothing where neither says for how long.
+async fn delete_old_logs(
+    state: &AppState,
+    repo_filter: Option<i64>,
+    summary: &mut CleanupResponse,
+) -> anyhow::Result<()> {
+    use rg_db::ops::ci_log_retention_ops as logs;
+
+    let of_the_server = state.storage_limits.ci_log_retention_days;
+    let chosen = logs::chosen_days(&state.db).await?;
+    if of_the_server.is_none() && chosen.is_empty() {
+        return Ok(());
+    }
+    let stopped = || state.stopping.is_cancelled();
+    // Without a word of the server there is no need to look at the others.
+    let these: Option<Vec<i64>> = match (repo_filter, of_the_server) {
+        (Some(repo_id), _) => Some(vec![repo_id]),
+        (None, None) => Some(chosen.keys().copied().collect()),
+        (None, Some(_)) => None,
+    };
+    if let Some(these) = these {
+        for repo_id in these {
+            if let Some(days) = chosen.get(&repo_id).copied().or(of_the_server) {
+                logs::name_repositories(&state.db, Some(repo_id), stopped).await?;
+                delete_logs_older_than(state, repo_id, days, summary).await?;
+            }
+        }
+        return Ok(());
+    }
+    logs::name_repositories(&state.db, None, stopped).await?;
+    let mut last = 0;
+    while let Some(repo_id) = logs::next_repository(&state.db, last).await? {
+        last = repo_id;
+        if let Some(days) = chosen.get(&repo_id).copied().or(of_the_server) {
+            delete_logs_older_than(state, repo_id, days, summary).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn delete_logs_older_than(
+    state: &AppState,
+    repo_id: i64,
+    days: i32,
+    summary: &mut CleanupResponse,
+) -> anyhow::Result<()> {
+    use rg_db::ops::ci_log_retention_ops as logs;
+    const JOBS_AT_ONCE: u64 = 100;
+
+    let before = chrono::Utc::now().naive_utc() - chrono::Duration::days(i64::from(days));
+    let stopped = || state.stopping.is_cancelled();
+    let mut last = None;
+    while !stopped() {
+        let due = logs::due_logs(&state.db, repo_id, before, last, JOBS_AT_ONCE).await?;
+        let Some(end) = due.last().copied() else {
+            return Ok(());
+        };
+        for job in due {
+            if stopped() {
+                return Ok(());
+            }
+            match logs::remove_log(&state.db, job.id, before, stopped).await {
+                Ok(removed) => summary.logs_deleted += u64::from(removed),
+                Err(error) => {
+                    summary.failures += 1;
+                    tracing::error!(
+                        job_id = job.id,
+                        repo_id,
+                        error = %format!("{error:#}"),
+                        "an old job log was kept: it could not be deleted"
+                    );
+                }
+            }
+        }
+        last = Some(end);
+    }
+    Ok(())
 }
 
 async fn delete_expired_artifact(
@@ -955,6 +1126,7 @@ fn log_cleanup_summary(summary: &CleanupResponse) {
     let &CleanupResponse {
         artifacts_deleted,
         caches_deleted,
+        logs_deleted,
         oci_uploads_deleted,
         oci_blobs_deleted,
         oci_orphan_objects_deleted,
@@ -963,6 +1135,7 @@ fn log_cleanup_summary(summary: &CleanupResponse) {
     let changed = [
         artifacts_deleted,
         caches_deleted,
+        logs_deleted,
         oci_uploads_deleted,
         oci_blobs_deleted,
         oci_orphan_objects_deleted,
@@ -974,6 +1147,7 @@ fn log_cleanup_summary(summary: &CleanupResponse) {
         tracing::info!(
             artifacts = artifacts_deleted,
             caches = caches_deleted,
+            logs = logs_deleted,
             oci_uploads = oci_uploads_deleted,
             oci_blobs = oci_blobs_deleted,
             oci_orphan_objects = oci_orphan_objects_deleted,
@@ -993,6 +1167,10 @@ pub async fn run_cleanup_loop(
             Err(error) => {
                 tracing::error!(error = %format!("{error:#}"), "CI retention cleanup failed")
             }
+        }
+        if *shutdown_rx.borrow() {
+            tracing::info!("CI retention cleanup received shutdown, stopping");
+            break;
         }
         let most = state.storage_limits.ci_tool_caches_max_bytes;
         match rg_core::ci::tool_caches::sweep(&state.db, &state.repo_root, most).await {
@@ -1069,6 +1247,12 @@ mod tests {
             orphans_only.contains("oci_orphan_objects=1"),
             "{orphans_only}"
         );
+
+        let logs_only = logged(&CleanupResponse {
+            logs_deleted: 4,
+            ..CleanupResponse::default()
+        });
+        assert!(logs_only.contains("logs=4"), "{logs_only}");
     }
 
     #[test]

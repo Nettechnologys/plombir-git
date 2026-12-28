@@ -19,8 +19,8 @@ use sea_orm::{
 
 use crate::entities::user;
 use crate::ops::{
-    agent_run_ops, issue_ops, notification_ops, pipeline_ops, pull_request_ops, release_ops,
-    repo_ops, repo_star_ops, user_ops, webhook_ops,
+    agent_run_ops, ci_log_retention_ops, issue_ops, notification_ops, pipeline_ops,
+    pull_request_ops, release_ops, repo_ops, repo_star_ops, user_ops, webhook_ops,
 };
 
 async fn migrated() -> DatabaseConnection {
@@ -225,6 +225,28 @@ async fn runner_poll_starts_from_the_pending_jobs() {
             plan.iter()
                 .any(|step| step.contains("idx_pipeline_job_turns_group")),
             "the poll reads every job that ever joined a group — {plan:#?}"
+        );
+    }
+}
+
+/// The pass over old logs reads the jobs of one repository that are due, in the
+/// order they ended, and none of those it has dealt with before.
+#[tokio::test]
+async fn old_logs_are_found_by_an_index() {
+    let db = migrated().await;
+    let now = chrono::Utc::now().naive_utc();
+    let after = ci_log_retention_ops::DueLog {
+        id: 7,
+        finished_at: now,
+    };
+    for after in [None, Some(after)] {
+        let query = ci_log_retention_ops::due_logs_query(1, now, after, 100);
+        let plan = plan(&db, query).await;
+        assert_ordered_by_index("old logs", &plan, "idx_pipeline_jobs_repo_log_end");
+        let first = plan.first().expect("a plan has at least one step");
+        assert!(
+            first.contains("repo_id=? AND log_removed_at=? AND finished_at"),
+            "{plan:#?}"
         );
     }
 }

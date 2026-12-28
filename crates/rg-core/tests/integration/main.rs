@@ -44,6 +44,7 @@ mod merge_closes_issues_tests;
 mod merge_lock_tests;
 mod mirror_create_race_tests;
 mod named_author_tests;
+mod old_job_logs_tests;
 mod pull_request_backfill_tests;
 mod pull_request_base_race_tests;
 mod read_then_write_snapshot_tests;

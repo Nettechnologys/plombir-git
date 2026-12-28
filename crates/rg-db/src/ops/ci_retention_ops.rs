@@ -7,6 +7,8 @@ use sea_orm::*;
 
 pub const DEFAULT_ARTIFACT_RETENTION_DAYS: i32 = 30;
 pub const DEFAULT_CACHE_RETENTION_DAYS: i32 = 7;
+/// The longest any of them can be set to.
+pub const MAX_RETENTION_DAYS: i32 = 3650;
 
 pub async fn get_policy(
     db: &DatabaseConnection,
@@ -16,37 +18,58 @@ pub async fn get_policy(
         .one(db)
         .await
         .context("db: get CI retention policy")?
-        .unwrap_or(ci_retention_policy::Model {
-            repo_id,
-            artifact_retention_days: DEFAULT_ARTIFACT_RETENTION_DAYS,
-            cache_retention_days: DEFAULT_CACHE_RETENTION_DAYS,
-            updated_at: Utc::now(),
-        }))
+        .unwrap_or_else(|| default_policy(repo_id)))
 }
 
-/// Save how long `repo_id` keeps its artifacts and caches, for `by`, an administrator
-/// of it. Whoever saves last wins, with both numbers of one submission: the writers
-/// take turns at the repository's row.
+/// What holds for a repository that has chosen nothing.
+fn default_policy(repo_id: i64) -> ci_retention_policy::Model {
+    ci_retention_policy::Model {
+        repo_id,
+        artifact_retention_days: DEFAULT_ARTIFACT_RETENTION_DAYS,
+        cache_retention_days: DEFAULT_CACHE_RETENTION_DAYS,
+        log_retention_days: None,
+        updated_at: Utc::now(),
+    }
+}
+
+/// What a repository's retention policy was before it was saved, and what it is.
+#[derive(Debug)]
+pub struct SavedPolicy {
+    pub was: ci_retention_policy::Model,
+    pub is: ci_retention_policy::Model,
+}
+
+/// Save how long `repo_id` keeps its artifacts, caches and logs, for `by`, an
+/// administrator of it. Whoever saves last wins, with all numbers of one submission:
+/// the writers take turns at the repository's row.
+///
+/// `log_days` is `None` from a client that says nothing of logs, and what the
+/// policy has stays; `Some(None)` takes the repository's own limit off.
 pub async fn upsert_policy(
     db: &DatabaseConnection,
     by: Option<i64>,
     repo_id: i64,
     artifact_days: i32,
     cache_days: i32,
-) -> Result<Option<ci_retention_policy::Model>> {
+    log_days: Option<Option<i32>>,
+) -> Result<Option<SavedPolicy>> {
     crate::contention::retry_transaction("save a CI retention policy", || async {
         let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
         super::administration_ops::lock_repository(&transaction, repo_id).await?;
         let policy = ci_retention_policy::Entity::find_by_id(repo_id)
             .one(&transaction)
             .await?;
-        let saved = match policy {
-            Some(policy) => apply_policy(&transaction, policy, artifact_days, cache_days).await?,
+        let was = policy.clone().unwrap_or_else(|| default_policy(repo_id));
+        let is = match policy {
+            Some(policy) => {
+                apply_policy(&transaction, policy, artifact_days, cache_days, log_days).await?
+            }
             None => Some(
                 ci_retention_policy::ActiveModel {
                     repo_id: Set(repo_id),
                     artifact_retention_days: Set(artifact_days),
                     cache_retention_days: Set(cache_days),
+                    log_retention_days: Set(log_days.flatten()),
                     updated_at: Set(Utc::now()),
                 }
                 .insert(&transaction)
@@ -55,7 +78,7 @@ pub async fn upsert_policy(
             ),
         };
         transaction.commit().await?;
-        Ok(saved)
+        Ok(is.map(|is| SavedPolicy { was, is }))
     })
     .await
 }
@@ -70,9 +93,17 @@ pub async fn apply_policy(
     model: ci_retention_policy::Model,
     artifact_days: i32,
     cache_days: i32,
+    log_days: Option<Option<i32>>,
 ) -> Result<Option<ci_retention_policy::Model>> {
     let repo_id = model.repo_id;
-    let updated = ci_retention_policy::Entity::update_many()
+    let mut update = ci_retention_policy::Entity::update_many();
+    if let Some(log_days) = log_days {
+        update = update.col_expr(
+            ci_retention_policy::Column::LogRetentionDays,
+            Expr::value(log_days),
+        );
+    }
+    let updated = update
         .col_expr(
             ci_retention_policy::Column::ArtifactRetentionDays,
             Expr::value(artifact_days),

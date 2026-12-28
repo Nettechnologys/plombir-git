@@ -269,6 +269,16 @@ const FOREIGN: &[Occupied] = &[
         named: "closed_by_pull_id",
     },
     Occupied {
+        migration: "m20261228_000050_ci_log_retention",
+        by: &["ALTER TABLE pipeline_jobs ADD COLUMN log_removed_at BIGINT NULL"],
+        named: "log_removed_at",
+    },
+    Occupied {
+        migration: "m20261228_000050_ci_log_retention",
+        by: &["CREATE INDEX idx_pipeline_jobs_repo_log_end ON pipeline_jobs (id)"],
+        named: "idx_pipeline_jobs_repo_log_end",
+    },
+    Occupied {
         migration: "m20261228_000060_pipeline_job_turns",
         by: &[
             "CREATE TABLE pipeline_job_turns (job_id BIGINT NOT NULL PRIMARY KEY, \

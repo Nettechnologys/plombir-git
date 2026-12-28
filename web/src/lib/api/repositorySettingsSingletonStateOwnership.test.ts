@@ -54,9 +54,11 @@ const mirror = (id: number, url: string) => ({
 	updated_at: '2026-08-30T00:00:00Z',
 });
 
-const policy = (artifactDays: number, cacheDays: number) => ({
+const policy = (artifactDays: number, cacheDays: number, logDays: number | null = null, server: number | null = null) => ({
 	artifact_retention_days: artifactDays,
 	cache_retention_days: cacheDays,
+	log_retention_days: logDays,
+	default_log_retention_days: server,
 });
 
 let rendered: RenderedComponent | undefined;
@@ -254,6 +256,36 @@ describe('repository settings singleton state ownership', () => {
 		currentUpdate.resolve(policy(90, 7));
 		await settle();
 		expect(element<HTMLButtonElement>(rendered.container, '.btn-primary').disabled).toBe(false);
+	});
+
+	// card_d2d1294d9d26: an empty field is no zero, it is the setting of the server.
+	it('shows how long logs are kept, and takes the choice back when it is emptied', async () => {
+		ciRetention.get.mockResolvedValue(policy(30, 7, 90, 60));
+		ciRetention.update.mockResolvedValue(policy(30, 7, null, 60));
+		ciRetention.cleanup.mockResolvedValue({ artifacts_deleted: 1, caches_deleted: 2, logs_deleted: 3, failures: 0 });
+		rendered = await renderComponent(RetentionSettingsPage);
+		const days = () => element<HTMLInputElement>(rendered!.container, '#log-days');
+		expect(days().value).toBe('90');
+		expect(rendered.container.textContent).toContain('the setting of the server, 60 days');
+
+		await input(days(), '');
+		await submit(element(rendered.container, 'form'));
+		expect(ciRetention.update).toHaveBeenCalledWith('alice', 'demo', {
+			artifact_retention_days: 30,
+			cache_retention_days: 7,
+			log_retention_days: null,
+		});
+		expect(days().value).toBe('');
+
+		await click(button(rendered.container, 'Clean expired storage now'));
+		expect(rendered.container.textContent).toContain('the logs of 3 job(s)');
+	});
+
+	it('says that logs are kept when neither the repository nor the server limits them', async () => {
+		ciRetention.get.mockResolvedValue(policy(30, 7));
+		rendered = await renderComponent(RetentionSettingsPage);
+		expect(element<HTMLInputElement>(rendered.container, '#log-days').value).toBe('');
+		expect(rendered.container.textContent).toContain('logs are kept for good');
 	});
 
 	it('offers no form over a retention policy it could not read', async () => {

@@ -12,6 +12,8 @@ use sea_orm::{
 mod commit_in_flight;
 #[path = "integration/common/merge_closes_issues.rs"]
 mod merge_closes_issues;
+#[path = "integration/common/old_job_logs.rs"]
+mod old_job_logs;
 
 /// Assert a spawned probe is still parked behind the boundary under test — and
 /// say what it actually did when it is not.
@@ -1760,11 +1762,13 @@ async fn exercise_retention_watch_parent_delete_contract(
     surviving_repo_id: i64,
     watcher_id: i64,
 ) {
-    let policy = rg_db::ops::ci_retention_ops::upsert_policy(db, None, deleted_repo_id, 30, 7)
-        .await
-        .expect("create the portable retention policy")
-        .expect("the portable policy repository exists");
-    let policy = rg_db::ops::ci_retention_ops::apply_policy(db, policy, 30, 7)
+    let policy =
+        rg_db::ops::ci_retention_ops::upsert_policy(db, None, deleted_repo_id, 30, 7, None)
+            .await
+            .expect("create the portable retention policy")
+            .expect("the portable policy repository exists")
+            .is;
+    let policy = rg_db::ops::ci_retention_ops::apply_policy(db, policy, 30, 7, None)
         .await
         .expect("repeat an unchanged portable policy update")
         .expect("a MySQL zero-change policy result is not a missing row");
@@ -1807,7 +1811,7 @@ async fn exercise_retention_watch_parent_delete_contract(
         .await
         .expect("delete the portable policy/watch repository");
     assert!(
-        rg_db::ops::ci_retention_ops::apply_policy(db, policy, 90, 14)
+        rg_db::ops::ci_retention_ops::apply_policy(db, policy, 90, 14, None)
             .await
             .expect("repository deletion is a policy outcome, not a database error")
             .is_none(),
@@ -11271,6 +11275,17 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for Retried {
     fn make_writer(&self) -> Self {
         self.clone()
     }
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn old_job_logs_are_deleted() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+        .await
+        .unwrap();
+    rg_db::run_migrations(&db).await.unwrap();
+    old_job_logs::old_job_logs_are_deleted(&db).await;
 }
 
 /// card_8bd15249545e: one query, one answer, whichever database is underneath.

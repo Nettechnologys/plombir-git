@@ -8,6 +8,7 @@ pub mod audit_log_ops;
 pub mod board_ops;
 pub mod branch_push_ops;
 pub mod ci_environment_ops;
+pub mod ci_log_retention_ops;
 pub mod ci_retention_ops;
 pub mod ci_schedule_ops;
 pub mod ci_secret_ops;

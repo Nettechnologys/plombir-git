@@ -2868,7 +2868,7 @@ pub async fn job_status(
         (status = 200, description = "Log uploaded, or the last live piece taken, sent again (`status: duplicate`)", body = serde_json::Value),
         (status = 400, description = "`x-job-log-seq` is not a piece number", body = serde_json::Value),
         (status = 404, description = "Job not found", body = serde_json::Value),
-        (status = 409, description = "The live log takes no more of this attempt (its final log is there, it is at its limit of 8 MiB, or the piece does not follow the last one taken), or an attempt's log after the job ended", body = serde_json::Value),
+        (status = 409, description = "The live log takes no more of this attempt (its final log is there, it is at its limit of 8 MiB, or the piece does not follow the last one taken), or a log after the job ended", body = serde_json::Value),
         (status = 413, description = "Log above the 8 MiB per-request ceiling"),
         (status = 503, description = "Too many large logs at once, or the log write queue is full or unavailable; retry the upload"),
     ),
@@ -2910,8 +2910,10 @@ pub async fn upload_log(
         .is_some_and(|value| value == "replace");
     // A runner of protocol 9 sends the whole log before it finishes the job. One
     // that comes later is of a job the server ended meanwhile, and would replace
-    // the line that says why.
-    if replace && headers.contains_key(rg_core::ci::JOB_ATTEMPT_HEADER) {
+    // the line that says why. From any other runner, what comes after the end is not
+    // taken either once there is nothing left to mask it with.
+    let whole = replace && headers.contains_key(rg_core::ci::JOB_ATTEMPT_HEADER);
+    if whole || job.mask_secrets_encrypted.is_none() {
         if let Err(error) = refuse_settled_job(runner_id, &job) {
             return error.into_response();
         }
@@ -4208,7 +4210,10 @@ pub async fn finish_job(
             ),
         }
     }
-    name_what_was_done_otherwise(&state, &job, runner_protocol(&headers)).await;
+    // A runner that repeats its report gets the same answer and changes nothing.
+    if transition.job_completed_now {
+        name_what_was_done_otherwise(&state, &job, runner_protocol(&headers)).await;
+    }
     after_job_settled(&state, &job, reported.as_str(), transition).await;
 
     (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))).into_response()

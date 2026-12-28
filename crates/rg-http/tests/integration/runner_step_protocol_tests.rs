@@ -2689,6 +2689,88 @@ async fn a_variable_that_names_a_job_in_another_case_waits_for_a_newer_runner() 
     }
 }
 
+/// A job with a step that reads what only a runner of today tells it.
+async fn job_an_older_runner_does_otherwise(
+    db: &rg_db::DatabaseConnection,
+    stage_id: i64,
+    name: &str,
+) -> i64 {
+    let job_id = job(db, stage_id, name, &[]).await;
+    let steps = serde_json::json!([
+        { "name": "Build", "run": "echo ${{ steps.modules.outcome }}" }
+    ]);
+    let context = serde_json::json!({
+        "secrets": [],
+        "actions": [{
+            "after": 0,
+            "id": "modules",
+            "uses": "actions/cache@v4",
+            "condition": "",
+            "does": { "decided": { "taken": true, "cache": true } },
+            "answered_before": true,
+        }],
+    });
+    rg_db::ops::pipeline_step_ops::create_job_steps(
+        db,
+        job_id,
+        &steps.to_string(),
+        &["Build".to_string()],
+    )
+    .await
+    .unwrap();
+    rg_db::ops::pipeline_step_ops::set_job_context(db, job_id, &context.to_string())
+        .await
+        .unwrap();
+    job_id
+}
+
+/// Once the log of a job is deleted for its age, nothing its runner still sends brings
+/// one back: neither text nor none, nor a report that repeats itself.
+#[tokio::test]
+async fn a_late_runner_brings_no_deleted_log_back() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "late-log").await;
+    let job_id = job_an_older_runner_does_otherwise(&db, seeded.stage_id, "late").await;
+    let handed = poll(&base, &seeded, Some("8")).await;
+    assert_eq!(handed.status(), StatusCode::OK);
+    let report = |what: &str| {
+        reqwest::Client::new()
+            .post(format!(
+                "{base}/api/v1/runners/{}/jobs/{job_id}/{what}",
+                seeded.runner_id
+            ))
+            .bearer_auth(&seeded.runner_token)
+    };
+    let end = serde_json::json!({ "status": "success", "exit_code": 0 });
+    let finished = report("finish").json(&end).send().await.unwrap();
+    assert_eq!(finished.status(), StatusCode::OK);
+    let before = (chrono::Utc::now() + chrono::Duration::days(1)).naive_utc();
+    let log = rg_db::ops::ci_log_retention_ops::remove_log(&db, job_id, before, || false);
+    assert!(log.await.unwrap(), "the job had a log");
+
+    let row = || async {
+        let job = rg_db::ops::pipeline_ops::get_job(&db, job_id).await;
+        let job = job.unwrap().unwrap();
+        (job.log_removed_at, job.log_length, job.log)
+    };
+    let deleted = row().await;
+    assert!(deleted.0.is_some());
+    for (mode, text) in [
+        ("append", "late\n"),
+        ("append", ""),
+        ("replace", "late\n"),
+        ("replace", ""),
+    ] {
+        let late = report("log").header("x-job-log-mode", mode).body(text);
+        let refused = late.send().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT, "{mode} {text:?}");
+        assert_eq!(row().await, deleted, "{mode} {text:?}");
+    }
+    let repeated = report("finish").json(&end).send().await.unwrap();
+    assert_eq!(repeated.status(), StatusCode::OK);
+    assert_eq!(row().await, deleted);
+}
+
 /// An older runner gives up on a log the server does not take, and ends the job
 /// all the same. What it did otherwise is in the log then too, and once.
 #[tokio::test]
@@ -2702,32 +2784,7 @@ async fn the_difference_is_named_when_an_older_runner_lost_its_log() {
         ("now", "10", false, 0),
     ] {
         let seeded = seed(&base, &db, &format!("lost-log-{case}")).await;
-        let job_id = job(&db, seeded.stage_id, case, &[]).await;
-        let steps = serde_json::json!([
-            { "name": "Build", "run": "echo ${{ steps.modules.outcome }}" }
-        ]);
-        let context = serde_json::json!({
-            "secrets": [],
-            "actions": [{
-                "after": 0,
-                "id": "modules",
-                "uses": "actions/cache@v4",
-                "condition": "",
-                "does": { "decided": { "taken": true, "cache": true } },
-                "answered_before": true,
-            }],
-        });
-        rg_db::ops::pipeline_step_ops::create_job_steps(
-            &db,
-            job_id,
-            &steps.to_string(),
-            &["Build".to_string()],
-        )
-        .await
-        .unwrap();
-        rg_db::ops::pipeline_step_ops::set_job_context(&db, job_id, &context.to_string())
-            .await
-            .unwrap();
+        let job_id = job_an_older_runner_does_otherwise(&db, seeded.stage_id, case).await;
         let handed = poll(&base, &seeded, Some(protocol)).await;
         assert_eq!(handed.status(), StatusCode::OK, "{case}");
         let report = |what: &str| {
