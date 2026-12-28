@@ -54,8 +54,8 @@ impl WholeTree {
         };
         write("HEAD", b"ref: refs/heads/none\n")?;
         write("info/attributes", &attributes)?;
-        // Not as `alternates`: of those git finds the real path when it starts, and a
-        // directory that is held open would go by its name again.
+        // Not as `alternates`: of those git keeps the real path it finds at first, and
+        // a directory that is held open would go by its name again.
         std::os::unix::fs::symlink(&objects, made.path().join("objects"))
             .with_context(|| format!("failed to link {}", objects.display()))?;
         std::fs::create_dir(made.path().join("refs"))
@@ -126,7 +126,7 @@ mod tests {
     /// Made from a directory that is held open, it does not go by the name of that.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_tree_is_packed_from_a_repository_that_is_moved_meanwhile() {
+    fn the_objects_are_of_a_repository_that_is_moved_meanwhile() {
         let git = crate::cli_gateway::global_gateway().as_ref().unwrap();
         let root = tempfile::tempdir().unwrap();
         let bare = root.path().join("ours.git");
@@ -137,16 +137,19 @@ mod tests {
             String::from_utf8(output.stdout).unwrap()
         };
         run(&["init", "-q", "--bare"], &bare);
-        let file = root.path().join("file");
-        std::fs::write(&file, "ours\n").unwrap();
-        let blob = run(&["hash-object", "-w", file.to_str().unwrap()], &bare);
-        let entry = format!("100644,{},file", blob.trim());
-        run(&["update-index", "--add", "--cacheinfo", &entry], &bare);
-        let tree = run(&["write-tree"], &bare);
+        let mut blobs = Vec::new();
+        for content in ["the first\n", "the second\n"] {
+            let file = root.path().join("file");
+            std::fs::write(&file, content).unwrap();
+            blobs.push(run(&["hash-object", "-w", file.to_str().unwrap()], &bare));
+        }
+        let asked_for = format!("{} file\n{} file\n", blobs[0].trim(), blobs[1].trim());
 
         let held = rg_process::held_directory::HeldDirectory::open(&bare).unwrap();
         let whole = WholeTree::of(held.path()).unwrap();
-        // Git has found the objects by the time it asks for the attributes.
+        // Git has found the first object by the time it asks for the attributes, and
+        // looks for the second after that. `git archive` would not tell: it reads the
+        // `alternates` again when an object is not there.
         let attributes = whole.path().join("info/attributes");
         let written = std::fs::read(&attributes).unwrap();
         std::fs::remove_file(&attributes).unwrap();
@@ -156,8 +159,9 @@ mod tests {
         assert!(made.unwrap().success());
         let begun = std::thread::scope(|scope| {
             let begun = scope.spawn(|| {
-                let args = ["archive", "--format=tar", tree.trim()];
-                git.run(&args, Some(whole.path())).unwrap()
+                let args = ["cat-file", "--batch", "--filters"];
+                git.run_with_input(&args, Some(whole.path()), &[], asked_for.as_bytes())
+                    .unwrap()
             });
             let mut asked = std::fs::OpenOptions::new()
                 .write(true)
@@ -170,13 +174,12 @@ mod tests {
             drop(asked);
             begun.join().unwrap()
         });
-        assert!(
-            begun.stdout_str().contains("ours\n"),
-            "{}",
-            begun.stderr_str()
-        );
-
-        let tar = run(&["archive", "--format=tar", tree.trim()], whole.path());
-        assert!(tar.contains("ours\n"));
+        for content in ["the first\n", "the second\n"] {
+            assert!(
+                begun.stdout_str().contains(content),
+                "no {content:?} in {:?}",
+                begun.stdout_str()
+            );
+        }
     }
 }
