@@ -3073,6 +3073,8 @@ the issue to the bot again for a new run.";
 /// Fail `job`, in `tx`, with its pipeline, if it is an agent run's, instead of
 /// handing it back to the queue. `None` for any other job, and nothing is written
 /// of that one. The caller owes what the transition says as after any finish.
+/// It says that the job was not settled when the pipeline was over already: that
+/// end is somebody else's, and nothing was written here either.
 ///
 /// Every path that hands work back — a runner lost or stopped, a job stuck,
 /// an embedded runner shutting down — goes through here, because for an
@@ -3164,7 +3166,8 @@ pub enum HandBack {
     Queued,
     /// It is an agent run's, which has failed with it ([`fail_agent_run_job`]).
     Ended(Box<EndedJob>),
-    /// It was no longer what the caller had read, and nothing was written.
+    /// It was no longer what the caller had read, or an agent run's whose pipeline
+    /// was over already. Nothing was written.
     Left,
 }
 
@@ -3220,7 +3223,11 @@ async fn requeue_job<C: ConnectionTrait + TransactionTrait>(
     job.log_length -= 1;
     set_job_log_length(tx, job_id, job.log_length).await?;
     if let Some(transition) = fail_agent_run_job(tx, &job).await? {
-        return Ok(HandBack::Ended(Box::new(EndedJob { job, transition })));
+        return Ok(if transition.job_settled {
+            HandBack::Ended(Box::new(EndedJob { job, transition }))
+        } else {
+            HandBack::Left
+        });
     }
     if job.status == "running" {
         keep_attempt_log(tx, &job).await?;
@@ -4676,7 +4683,8 @@ pub async fn finish_runner_job(
 /// deploy must not run a second time on a guess; whoever knows starts it again.
 ///
 /// `None`, with nothing written, when anything was heard of the job since `job`
-/// was read. A job of an agent run ends as [`fail_agent_run_job`] ends it.
+/// was read. A job of an agent run ends as [`fail_agent_run_job`] ends it, and it
+/// is `None` too when that finds the pipeline over.
 pub async fn fail_lost_job(
     db: &DatabaseConnection,
     job: &pipeline_job::Model,
@@ -4723,6 +4731,7 @@ async fn fail_unheard_job(
                 }
             }
             let transition = match fail_agent_run_job(&tx, &current).await? {
+                Some(transition) if !transition.job_settled => return Ok(None),
                 Some(transition) => transition,
                 None => {
                     append_job_log_text(&tx, current.id, reason).await?;
