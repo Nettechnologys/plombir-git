@@ -12351,7 +12351,7 @@ mod clone_path_tests {
             let cloning = tokio::task::spawn_blocking(move || {
                 std::fs::File::options().write(true).open(&head)
             });
-            let cloning = tokio::time::timeout(Duration::from_secs(60), cloning)
+            let mut cloning = tokio::time::timeout(Duration::from_secs(60), cloning)
                 .await
                 .unwrap_or_else(|_| panic!("nobody clones {what}"))
                 .unwrap()
@@ -12359,18 +12359,21 @@ mod clone_path_tests {
             import.abort();
             assert!(import.await.unwrap_err().is_cancelled());
 
-            assert!(
-                take(&root, repository).await.is_err(),
-                "the repository was given away while {what} was still being cloned"
-            );
-            drop(cloning);
+            // Git is stopped once nobody waits for the clone, which may be any moment now.
+            // Whoever has the repository next finds it gone.
             tokio::time::timeout(Duration::from_secs(60), async {
                 while take(&root, repository).await.is_err() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
             .unwrap_or_else(|_| panic!("nobody clones {what} any more"));
+            let heard = std::io::Write::write_all(&mut cloning, b"\n").map_err(|e| e.kind());
+            assert_eq!(
+                heard,
+                Err(std::io::ErrorKind::BrokenPipe),
+                "the repository was given away while {what} was still being cloned"
+            );
         }
     }
 
