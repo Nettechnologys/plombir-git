@@ -24744,21 +24744,16 @@ mod composite_action_tests {
             runner.set_label_images(images);
             runner.run().await.unwrap();
 
-            let stages =
-                rg_db::ops::pipeline_ops::list_stages_by_pipeline(&fixture.db, pipeline_id)
-                    .await
-                    .unwrap();
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, pipeline_id)
+                .await
+                .unwrap();
+            assert!(!jobs.is_empty(), "{image}");
             let mut logs = String::new();
-            for stage in stages {
-                let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&fixture.db, stage.id)
-                    .await
-                    .unwrap();
-                for job in jobs {
-                    let log = job.log.unwrap_or_default();
-                    assert_eq!(job.status, "success", "{image}: {log}");
-                    assert!(log.contains(&format!("runs in `{image}`")), "{log}");
-                    logs.push_str(&log);
-                }
+            for job in jobs {
+                let log = job.log.unwrap_or_default();
+                assert_eq!(job.status, "success", "{image}: {log}");
+                assert!(log.contains(&format!("runs in `{image}`")), "{log}");
+                logs.push_str(&log);
             }
             for said in said {
                 assert!(logs.contains(said), "{said}: {logs}");
