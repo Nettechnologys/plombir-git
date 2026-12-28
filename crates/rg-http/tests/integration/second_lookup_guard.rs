@@ -183,9 +183,9 @@ const MAY_LOOK_UP: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "rg-core/src/import/service.rs",
-        "start_import",
+        "named",
         1,
-        "the target of an import, which may have no repository yet",
+        "the target of an import from the command line, which has no gate; a request takes it from the gate",
     ),
     (
         "rg-core/src/import/service.rs",
