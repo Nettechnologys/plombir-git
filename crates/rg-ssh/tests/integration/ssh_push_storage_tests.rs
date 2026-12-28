@@ -262,12 +262,32 @@ async fn a_push_waits_for_a_rename_under_way() {
 /// repository stays until they are written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_push_that_ran_out_of_time_keeps_the_repository_until_it_is_done() {
+    keeps_the_repository_until_its_refs_are_deleted("refs/heads").await;
+}
+
+/// The same where no other lock is on the way: a tag is the base of no pull request,
+/// and to delete one takes no objects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletion_of_tags_that_ran_out_of_time_keeps_the_repository_too() {
+    keeps_the_repository_until_its_refs_are_deleted("refs/tags").await;
+}
+
+async fn keeps_the_repository_until_its_refs_are_deleted(namespace: &str) {
     const BUDGET: u64 = 1;
     let names = names(BUDGET).await;
+    let refs = BRANCHES.map(|name| format!("{namespace}/{name}"));
+    for to_delete in &refs {
+        let made = git(
+            &names.bare("policy"),
+            &["update-ref", to_delete, "main"],
+            None,
+        );
+        assert!(made.success, "{}", made.output);
+    }
     // Git waits a second for this file, once for all branches and then for ever fewer.
     let in_the_way = names.bare("policy").join("packed-refs.lock");
     std::fs::write(&in_the_way, "").unwrap();
-    let push = delete(&names, &BRANCHES);
+    let push = delete(&names, &refs.each_ref().map(String::as_str));
     assert!(names.is_kept_soon().await, "the push does not keep it");
     let until = tokio::time::Instant::now() + Duration::from_secs(BUDGET * 3);
     while tokio::time::Instant::now() < until {
