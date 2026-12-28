@@ -1661,6 +1661,7 @@ impl PipelineRunner {
         let mut jobs = std::collections::VecDeque::from_iter(jobs.iter().map(|job| job.id));
         // How many of the last ones in a row had to wait for their turn.
         let mut put_off = 0;
+        let mut told_the_queue = false;
 
         while let Some(id) = jobs.pop_front() {
             // Re-read: a variant that failed under `strategy.fail-fast` has
@@ -1741,6 +1742,12 @@ impl PipelineRunner {
                     put_off += 1;
                     if put_off >= jobs.len() {
                         put_off = 0;
+                        // What is left may stand behind a job that nobody approves any
+                        // more. The merge queue then cancels the pipeline.
+                        let failed = after_failure || outcome == Outcome::Failed;
+                        if failed && gate == Some("waiting_approval") && !told_the_queue {
+                            told_the_queue = self.give_up_a_lost_group().await?;
+                        }
                         tokio::select! {
                             () = tokio::time::sleep(CONCURRENCY_GROUP_POLL) => {}
                             () = self.shutdown_requested() => {
@@ -2014,6 +2021,21 @@ impl PipelineRunner {
             .await;
 
         Ok(())
+    }
+
+    /// Let the merge queue look at the pipeline if it is of a
+    /// [lost group](pipeline_concurrency_ops::is_a_lost_group). Whether it is.
+    async fn give_up_a_lost_group(&self) -> Result<bool> {
+        let Some(pipeline) = pipeline_ops::get_pipeline(&self.db, self.pipeline_id).await? else {
+            return Ok(false);
+        };
+        if !pipeline_concurrency_ops::is_a_lost_group(&self.db, &pipeline).await? {
+            return Ok(false);
+        }
+        self.post_push_context(&self.storage_root)
+            .evaluate_merges_and_spawn_hooks(&self.db, pipeline.repo_id, &pipeline.commit_sha, None)
+            .await;
+        Ok(true)
     }
 
     /// The engine the merge commit's pipeline runs through.

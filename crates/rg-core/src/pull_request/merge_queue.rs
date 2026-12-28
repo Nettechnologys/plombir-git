@@ -2486,19 +2486,7 @@ async fn merge_group_state(
                 MergeGroupState::Failed
             }
         }
-        // It stands until somebody approves or starts a job, and whatever comes
-        // of that the group cannot pass any more. One still at work comes to
-        // its end by itself, but not when all that is left waits for a job to be
-        // approved.
-        status
-            if rg_db::ops::pipeline_ops::has_failed_work(db, pipeline.id).await?
-                && (matches!(status, "manual" | "waiting_approval")
-                    || rg_db::ops::pipeline_concurrency_ops::waits_only_for_an_approval(
-                        db,
-                        pipeline.id,
-                    )
-                    .await?) =>
-        {
+        status if rg_db::ops::pipeline_concurrency_ops::is_a_lost_group(db, pipeline).await? => {
             let reason = format!(
                 "a job of merge-group pipeline #{} has failed, and the rest of it is {status}",
                 pipeline.id

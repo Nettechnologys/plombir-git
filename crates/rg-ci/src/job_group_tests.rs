@@ -904,3 +904,19 @@ async fn a_pipeline_goes_on_when_the_job_it_waited_with_is_canceled_in_the_serve
 async fn a_pipeline_goes_on_when_the_job_it_waited_with_is_canceled_on_a_runner() {
     a_pipeline_goes_on_when_the_job_it_waited_with_is_canceled(true).await;
 }
+
+/// W24JG-N6: a job held before `by_hand` was written is read as one of a run nobody
+/// started by hand.
+#[test]
+fn a_group_written_without_by_hand_is_read() {
+    let mut written = serde_json::to_value(crate::config::JobGroup {
+        group: "deploy".into(),
+        cancel_in_progress: "true".into(),
+        workflow: "ci".into(),
+        by_hand: true,
+    })
+    .unwrap();
+    written.as_object_mut().unwrap().remove("by_hand").unwrap();
+    let read: crate::config::JobGroup = serde_json::from_value(written).unwrap();
+    assert_eq!((read.group.as_str(), read.by_hand), ("deploy", false));
+}

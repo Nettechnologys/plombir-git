@@ -664,13 +664,24 @@ pub async fn jobs_wait_for(
         .collect())
 }
 
+/// Whether the active pipeline of a merge group cannot pass any more and would stand
+/// until somebody approves or starts a job of it. One still at work comes to its end by
+/// itself.
+pub async fn is_a_lost_group(
+    db: &impl ConnectionTrait,
+    pipeline: &pipeline::Model,
+) -> Result<bool> {
+    Ok(pipeline.trigger_type == pipeline_ops::MERGE_GROUP_TRIGGER
+        && pipeline_ops::is_active_pipeline_work(&pipeline.status)
+        && pipeline_ops::has_failed_work(db, pipeline.id).await?
+        && (matches!(pipeline.status.as_str(), "manual" | "waiting_approval")
+            || waits_only_for_an_approval(db, pipeline.id).await?))
+}
+
 /// Whether nothing more happens to a pipeline that shows no gate unless somebody
 /// approves a job of it: of the stage it has come to, one job waits for an approval
 /// and every other that is left waits for the group this pipeline holds with it.
-pub async fn waits_only_for_an_approval(
-    db: &impl ConnectionTrait,
-    pipeline_id: i64,
-) -> Result<bool> {
+async fn waits_only_for_an_approval(db: &impl ConnectionTrait, pipeline_id: i64) -> Result<bool> {
     let stages = pipeline_ops::list_stages_by_pipeline(db, pipeline_id).await?;
     let Some(stage) = stages
         .iter()

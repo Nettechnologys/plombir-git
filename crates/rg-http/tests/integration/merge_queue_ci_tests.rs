@@ -2507,8 +2507,12 @@ async fn a_failed_merge_group_wakes_its_queue() {
     let alone = "on: merge_group\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 1\n";
     // `deploy` is a stage later, and is asked about only once `test` has failed.
     let later = "on: merge_group\njobs:\n  fine:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo fine\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 1\n  deploy:\n    needs: fine\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n      - run: echo deployed\n";
+    // The second variant, of no environment, waits for the group the first one holds, so
+    // the pipeline shows no gate. Variants join in their order, jobs of a file in any.
+    let behind = "on: merge_group\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 1\n  deploy:\n    strategy:\n      matrix:\n        to: [production, '']\n    runs-on: ubuntu-latest\n    concurrency: production\n    environment: ${{ matrix.to }}\n    steps:\n      - run: echo deployed\n";
     for (name, workflow) in [
         ("alone", alone),
+        ("behind", behind),
         ("beside", INDEPENDENT_DEPLOY),
         ("manual", INDEPENDENT_MANUAL),
         ("later", later),
