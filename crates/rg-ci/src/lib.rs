@@ -3591,7 +3591,8 @@ async fn evaluate_initial_success(
 
 /// Do what follows the end of the pipelines that `ended` because somebody joined
 /// a concurrency group. Detached: whoever joined waits for no merge, and may be
-/// in the middle of a pass of the merge queue.
+/// in the middle of a pass of the merge queue. One of them that is still active goes
+/// on, and is given a runner.
 pub(crate) fn follow_the_ended(
     context: rg_core::push_hooks::PostPushContext,
     db: &sea_orm::DatabaseConnection,
@@ -3607,6 +3608,12 @@ pub(crate) fn follow_the_ended(
             by_its_last_job,
         } in ended
         {
+            if rg_db::ops::pipeline_ops::is_active_pipeline_work(&pipeline.status) {
+                if let Err(error) = go_on(&context, &db, &pipeline).await {
+                    tracing::error!(pipeline_id = pipeline.id, error = %format!("{error:#}"), "a pipeline that waits for nobody any more was given no runner; recovery will retry");
+                }
+                continue;
+            }
             if by_its_last_job {
                 let write_pool = context.write_pool.clone().unwrap_or_else(|| db.clone());
                 let pools = rg_core::db::Db::new(db.clone(), write_pool)
@@ -3638,6 +3645,30 @@ pub(crate) fn follow_the_ended(
             }
         }
     });
+}
+
+/// Bring a runner to `pipeline`, which waited for a person and does no more.
+async fn go_on(
+    context: &rg_core::push_hooks::PostPushContext,
+    db: &sea_orm::DatabaseConnection,
+    pipeline: &rg_db::entities::pipeline::Model,
+) -> Result<()> {
+    let (owner, name) = rg_core::repo::service::repository_identity(db, pipeline.repo_id).await?;
+    let repo_path = context.repo_root.join(format!("{owner}/{name}.git"));
+    let resumed = context.ci_engine.resume_pipeline(ResumePipelineParams {
+        db,
+        repo_root: &context.repo_root,
+        repo_path: &repo_path,
+        repo_id: pipeline.repo_id,
+        pipeline_id: pipeline.id,
+        docker_enabled: context.docker_enabled,
+        external_runners: context.external_runners,
+        allow_host_runner: context.allow_host_runner,
+        jwt_secret: context.jwt_secret.as_deref(),
+        encryption_key: context.encryption_key.as_deref(),
+        external_url: context.external_url.as_deref(),
+    });
+    resumed.await
 }
 
 /// This crate's post-push wiring, for the merges a finished pipeline unblocks.

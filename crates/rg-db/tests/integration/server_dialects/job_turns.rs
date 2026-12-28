@@ -780,3 +780,63 @@ async fn a_job_is_approved_while_another_waits_for_its_group_on_every_backend() 
     repository.finish(jobs[1]).await;
     assert_eq!(repository.status(pipeline).await, "success");
 }
+
+/// W24JG-R2: a pipeline that waits for a person ends when its group cancels the job it
+/// waits with, or goes on with what is to run after that. It does so whoever rolls the
+/// others up.
+#[tokio::test]
+async fn a_parked_pipeline_that_loses_its_job_is_not_left_there_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let repository = Repository::of(&fixture);
+    for roll_up in [false, true] {
+        for stages in [1, 2] {
+            let (pipeline, jobs) = repository.pipeline(None, stages).await;
+            let after = jobs.get(1).copied();
+            if let Some(after) = after {
+                repository.release(after, None).await;
+                pipeline_job::Entity::update_many()
+                    .col_expr(
+                        pipeline_job::Column::WhenCondition,
+                        Expr::value(pipeline_ops::RUNS_AFTER_FAILURE_WHEN),
+                    )
+                    .filter(pipeline_job::Column::Id.eq(after))
+                    .exec(db)
+                    .await
+                    .expect("have the job run after a failure");
+            }
+            let case = format!("roll_up {roll_up}, {stages} stages");
+            repository.join_to_be_approved(jobs[0], &case).await;
+            assert_eq!(repository.status(pipeline).await, "waiting_approval");
+
+            let (newer, newer_jobs) = repository.pipeline(None, 1).await;
+            let joining = Joining {
+                group: &case,
+                cancel_in_progress: true,
+                roll_up,
+            };
+            let Release::Released(ended) = repository.release(newer_jobs[0], Some(joining)).await
+            else {
+                panic!("{case}: it did not join");
+            };
+            let ended: Vec<_> = ended
+                .iter()
+                .map(|ended| {
+                    let status = ended.pipeline.status.as_str();
+                    (ended.pipeline.id, status, ended.by_its_last_job)
+                })
+                .collect();
+            assert_eq!(repository.job(jobs[0]).await.status, "canceled", "{case}");
+            if let Some(after) = after {
+                assert_eq!(ended, [(pipeline, "pending", false)], "{case}");
+                assert!(repository.offered().await.contains(&after), "{case}");
+                repository.finish(after).await;
+            } else {
+                assert_eq!(ended, [(pipeline, "canceled", true)], "{case}");
+            }
+            assert_eq!(repository.status(pipeline).await, "canceled", "{case}");
+            repository.finish(newer_jobs[0]).await;
+            assert_eq!(repository.status(newer).await, "success");
+        }
+    }
+}

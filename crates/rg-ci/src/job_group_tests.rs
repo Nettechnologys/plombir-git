@@ -790,3 +790,52 @@ async fn an_approved_job_does_not_wait_for_the_approval_of_another_in_the_server
 async fn an_approved_job_does_not_wait_for_the_approval_of_another_on_a_runner() {
     an_approved_job_does_not_wait_for_the_approval_of_another(true).await;
 }
+
+/// W24JG-R2: nobody walks a pipeline that waits for a person. When its job loses its
+/// place in the group, to a job or to a pipeline, it comes to its end, and first runs
+/// what is to run then.
+async fn a_pipeline_goes_on_when_the_job_it_waited_with_is_canceled(registered: bool) {
+    let deploy = "on: push\njobs:\n  deploy:\n    environment: production\n    concurrency: { group: deploy, cancel-in-progress: true }\n    steps: [{ run: 'true' }]\n";
+    let report = "  report:\n    needs: deploy\n    if: always()\n    steps: [{ run: 'true' }]\n";
+    let whole = "on: workflow_dispatch\nconcurrency: { group: deploy, cancel-in-progress: true }\njobs:\n  other:\n    steps: [{ run: 'true' }]\n";
+    for reports in [false, true] {
+        for event in ["push", "workflow_dispatch"] {
+            let case = format!("registered {registered}, reports {reports}, {event}");
+            let first = format!("{deploy}{}", if reports { report } else { "" });
+            let files = [("build.yml", &*first), ("whole.yml", whole)];
+            let stand = Stand::guarded(&files, TestEvent::on("push", None)).await;
+            if registered {
+                stand.poll().await;
+            } else {
+                ended(stand.start(stand.first)).await;
+            }
+            let parked = stand.statuses(stand.first).await;
+            assert_eq!(parked[""], "waiting_approval", "{case}");
+
+            let next = stand.triggered(event, registered).await;
+            if registered {
+                stand.poll().await;
+            }
+            stand.until_it_is(stand.first, "canceled").await;
+            let mut left = vec![("", "canceled"), ("deploy", "canceled")];
+            left.extend(reports.then_some(("report", "success")));
+            assert_eq!(stand.statuses(stand.first).await, statuses(&left), "{case}");
+            let then = if event == "push" {
+                "waiting_approval"
+            } else {
+                "success"
+            };
+            stand.until_it_is(next, then).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pipeline_goes_on_when_the_job_it_waited_with_is_canceled_in_the_server() {
+    a_pipeline_goes_on_when_the_job_it_waited_with_is_canceled(false).await;
+}
+
+#[tokio::test]
+async fn a_pipeline_goes_on_when_the_job_it_waited_with_is_canceled_on_a_runner() {
+    a_pipeline_goes_on_when_the_job_it_waited_with_is_canceled(true).await;
+}

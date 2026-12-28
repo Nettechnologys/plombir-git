@@ -1814,6 +1814,23 @@ pub(crate) async fn pause_at_reached_gate(
     Ok(())
 }
 
+/// After the last gate of a stage has gone and nobody has opened it: send the
+/// pipeline on to what comes next, for which it waits for no person. `false` when it
+/// has ended, or waits at another gate.
+pub(crate) async fn go_on_past_a_gate(db: &impl ConnectionTrait, pipeline_id: i64) -> Result<bool> {
+    let is_parked = get_pipeline(db, pipeline_id)
+        .await?
+        .is_some_and(|pipeline| is_at_gate(&pipeline.status));
+    let waits_at_another = || async {
+        let stages = list_stages_by_pipeline(db, pipeline_id).await?;
+        Ok::<_, anyhow::Error>(stages.iter().any(|stage| is_at_gate(&stage.status)))
+    };
+    if !is_parked || waits_at_another().await? {
+        return Ok(false);
+    }
+    settle_pipeline_if_active(db, pipeline_id, "pending", None, None).await
+}
+
 /// After a job finishes, update stage status if all jobs in the stage are done.
 /// Returns the new stage status if updated, or None if not all done.
 ///

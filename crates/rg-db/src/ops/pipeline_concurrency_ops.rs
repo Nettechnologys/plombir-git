@@ -794,7 +794,8 @@ pub async fn begin_joining(db: &DatabaseConnection) -> Result<DatabaseTransactio
     super::runner_ops::begin_reading_committed(db).await
 }
 
-/// A pipeline that ended, or lost a job, because somebody joined a group.
+/// A pipeline that ended because somebody joined a group. Or that goes on by it, and
+/// is active: it waited for a person with the job it lost, and no runner has it.
 #[derive(Clone, Debug)]
 pub struct EndedPipeline {
     pub pipeline: pipeline::Model,
@@ -811,7 +812,8 @@ pub struct Joining<'a> {
     /// `cancel-in-progress`: also whoever holds the group is canceled.
     pub cancel_in_progress: bool,
     /// Whether to roll up the pipeline of a job canceled alone. The embedded
-    /// runner does it itself as it walks its pipeline, and tells about the end.
+    /// runner does it itself as it walks its pipeline, and tells about the end. One
+    /// that waits for a person has no such runner, and is rolled up in any case.
     pub roll_up: bool,
 }
 
@@ -965,16 +967,26 @@ async fn cancel_job(
     let now = Utc::now().naive_utc();
     pipeline_ops::update_job_result(tx, job.id, "canceled", None, None, None, Some(now)).await?;
     pipeline_ops::log_reason_of_end(tx, &job, reason).await?;
-    if !roll_up {
-        return Ok(None);
-    }
     let stage = pipeline_ops::get_stage_by_id(tx, job.stage_id)
         .await?
         .with_context(|| missing("stage"))?;
-    let ended = super::pipeline_matrix_ops::roll_up(tx, &stage).await?;
-    Ok(ended.map(|pipeline| EndedPipeline {
+    let is_parked = pipeline_ops::is_at_gate(&stage.status);
+    if !roll_up && !is_parked {
+        return Ok(None);
+    }
+    if let Some(pipeline) = super::pipeline_matrix_ops::roll_up(tx, &stage).await? {
+        return Ok(Some(EndedPipeline {
+            pipeline,
+            by_its_last_job: true,
+        }));
+    }
+    if !is_parked || !pipeline_ops::go_on_past_a_gate(tx, pipeline_id).await? {
+        return Ok(None);
+    }
+    let pipeline = pipeline_ops::get_pipeline(tx, pipeline_id).await?;
+    Ok(pipeline.map(|pipeline| EndedPipeline {
         pipeline,
-        by_its_last_job: true,
+        by_its_last_job: false,
     }))
 }
 
