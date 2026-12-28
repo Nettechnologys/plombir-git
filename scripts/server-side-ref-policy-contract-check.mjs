@@ -343,12 +343,13 @@ function discoverMovers(file) {
   };
 
   // The arguments of git come first, behind the gateway for an `Invocation`, and the
-  // repository it runs in after them.
+  // repository it runs in after them. The hooks of a push are run on a database and
+  // a repository, and are no git.
   const argumentsAt = (args) => (/^&?\s*(?:self\s*\.\s*)?(?:git|gateway)$/.test(args[0]) ? 1 : 0);
   const inAVariable = (args) => {
     const at = argumentsAt(args);
     return (
-      /^&?\s*[a-z_]\w*(?:\.as_slice\(\))?$/.test(args[at] ?? '') &&
+      /^&?\s*(?!\w*db$)[a-z_]\w*(?:\.as_slice\(\))?$/.test(args[at] ?? '') &&
       /^(?:None$|Some\s*\(|&?\s*(?:self\s*\.\s*)?\w*(?:repo|path|dir|bare)\w*$)/.test(args[at + 1] ?? '')
     );
   };

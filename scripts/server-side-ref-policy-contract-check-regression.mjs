@@ -131,6 +131,12 @@ try {
   );
   expectRed('another caller of change_refs mutation', 'moves_a_ref, server:change_refs');
 
+  writeFileSync(
+    repoService,
+    `${cleanRepoService}\nfn runs_the_hooks(repo_path: &Path) {\n    hooks.run(&hook_db, &repo_path, &owner);\n}\n`,
+  );
+  expectGreen('hooks that are run on a repository');
+
   // card_a91643041f41: a deletion through gix, alone or among updates, or an update
   // that expects something of the ref.
   for (const deletion of [
