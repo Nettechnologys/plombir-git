@@ -71,7 +71,8 @@ pub async fn create_pr(
         body.as_deref(),
         crate::text_limits::MAX_BODY_CHARS,
     )?;
-    if head_branch == base_branch {
+    // A fork has a branch of that name too, and it is another one.
+    if head_branch == base_branch && head_repo_id.is_none_or(|head| head == repo_id) {
         return Err(crate::error::invalid_request(
             "head and base branches cannot be the same",
         ));

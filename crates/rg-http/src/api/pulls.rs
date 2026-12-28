@@ -102,6 +102,11 @@ pub struct PullRequestResponse {
     /// When the author is a bot, the person it acts for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_bot_owner: Option<String>,
+    /// `owner/name` of the fork `head_branch` is in, for a caller who may read
+    /// it. A fork's branch may be called as the base is, and without this the
+    /// two cannot be told apart. Absent when `head_repo_id` is null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_repository: Option<String>,
     /// Who the pull request was assigned to on the platform it was imported
     /// from, and whose review it was still asking for there — bylines, not
     /// local accounts (card_f6c67a05c6b0). Answered on the pull request
@@ -127,11 +132,45 @@ pub struct PullRequestResponse {
     pub merge_undecided: bool,
 }
 
+/// Who asks for a pull request, which decides whether they are told what fork
+/// it comes from: whoever reads a repository need not read every fork of it.
+#[derive(Clone, Copy)]
+struct Reader<'a> {
+    id: Option<i64>,
+    grant: Option<&'a TokenGrant>,
+}
+
+impl Reader<'_> {
+    async fn names_of_forks(
+        self,
+        state: &AppState,
+        prs: &[rg_db::entities::pull_request::Model],
+    ) -> Result<std::collections::HashMap<i64, String>, AppError> {
+        let mut forks: Vec<i64> = prs
+            .iter()
+            .filter_map(|pr| pr.head_repo_id)
+            .filter(|fork| {
+                self.grant
+                    .is_none_or(|grant| grant.admits_repository(*fork))
+            })
+            .collect();
+        forks.sort_unstable();
+        forks.dedup();
+        if forks.is_empty() {
+            return Ok(Default::default());
+        }
+        Ok(super::bots::repository_full_names(state, self.id, &forks).await?)
+    }
+}
+
 async fn prs_with_authors(
-    db: &sea_orm::DatabaseConnection,
+    state: &AppState,
     links: &crate::html_url::Links<'_>,
+    reader: Reader<'_>,
     prs: Vec<rg_db::entities::pull_request::Model>,
 ) -> Result<Vec<PullRequestResponse>, AppError> {
+    let db = &state.db;
+    let forks = reader.names_of_forks(state, &prs).await?;
     let mut names = super::author_names::AuthorNames::default();
     names
         .prefetch(db, prs.iter().map(|pr| pr.author_id))
@@ -141,6 +180,7 @@ async fn prs_with_authors(
         let (author, author_bot_owner) = names.author(db, pr.author_id).await?;
         responses.push(PullRequestResponse {
             html_url: links.pull(pr.number),
+            head_repository: pr.head_repo_id.and_then(|fork| forks.get(&fork).cloned()),
             pr,
             author,
             author_bot_owner,
@@ -154,11 +194,12 @@ async fn prs_with_authors(
 }
 
 async fn pr_with_author(
-    db: &sea_orm::DatabaseConnection,
+    state: &AppState,
     links: &crate::html_url::Links<'_>,
+    reader: Reader<'_>,
     pr: rg_db::entities::pull_request::Model,
 ) -> Result<PullRequestResponse, AppError> {
-    let mut responses = prs_with_authors(db, links, vec![pr]).await?;
+    let mut responses = prs_with_authors(state, links, reader, vec![pr]).await?;
     Ok(responses.remove(0))
 }
 
@@ -276,8 +317,14 @@ pub async fn list_prs(
     State(state): State<AppState>,
     RepoRead { repo: repository }: RepoRead,
     Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    grant: Option<Extension<TokenGrant>>,
     Query(params): Query<ListQuery>,
 ) -> impl IntoResponse {
+    let reader = Reader {
+        id: super::auth::extract_user_id(&headers, &state.jwt_secret),
+        grant: grant.as_deref(),
+    };
     let state_filter = match rg_core::list_state::parse_or(
         params.state.as_deref(),
         rg_core::list_state::ALL,
@@ -297,8 +344,9 @@ pub async fn list_prs(
     .await
     {
         Ok((data, total)) => match prs_with_authors(
-            &state.db,
+            &state,
             &crate::html_url::Links::new(&state, &owner, &repo),
+            reader,
             data,
         )
         .await
@@ -324,7 +372,7 @@ pub async fn list_prs(
         ("number" = i64, Path, description = "number"),
     ),
     responses(
-        (status = 200, description = "The pull request. `state` is `merging` while a merge is under way; `merge_undecided` is `true` when one was interrupted and the server cannot tell whether it took place, so that somebody has to set the state", body = serde_json::Value),
+        (status = 200, description = "The pull request. `head_repository` is the `owner/name` of the fork `head_branch` is in, for a caller who may read it. `state` is `merging` while a merge is under way; `merge_undecided` is `true` when one was interrupted and the server cannot tell whether it took place, so that somebody has to set the state", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
@@ -332,7 +380,13 @@ pub async fn get_pr(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
     RepoRead { repo: repository }: RepoRead,
+    headers: HeaderMap,
+    grant: Option<Extension<TokenGrant>>,
 ) -> impl IntoResponse {
+    let reader = Reader {
+        id: super::auth::extract_user_id(&headers, &state.jwt_secret),
+        grant: grant.as_deref(),
+    };
     match rg_core::pull_request::get_pr(&state.db, repository.id, number).await {
         Ok(pr) => {
             // Asked of the row as stored: the masking below replaces a head
@@ -377,8 +431,9 @@ pub async fn get_pr(
             };
             let pr_id = pr.id;
             let mut pr = match pr_with_author(
-                &state.db,
+                &state,
                 &crate::html_url::Links::new(&state, &owner, &repo),
+                reader,
                 pr,
             )
             .await
@@ -436,6 +491,7 @@ pub async fn create_pr(
         repo: repo_model,
         actor_id: user_id,
     }: RepoAuthRead,
+    grant: Option<Extension<TokenGrant>>,
     // The head names its own repository when it is a fork, and that one is
     // gated by the extractor — read access to the base is not read access to a
     // fork of it (card_bb2ef2307588).
@@ -515,9 +571,14 @@ pub async fn create_pr(
                             "CODEOWNERS reviewer request failed"
                         ),
                     }
+                    let reader = Reader {
+                        id: Some(user_id),
+                        grant: grant.as_deref(),
+                    };
                     match pr_with_author(
-                        &state.db,
+                        &state,
                         &crate::html_url::Links::new(&state, &owner, &repo),
+                        reader,
                         pr,
                     )
                     .await
