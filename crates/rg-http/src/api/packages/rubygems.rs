@@ -751,8 +751,9 @@ pub async fn rubygems_push(
     headers: axum::http::HeaderMap,
     body: Body,
 ) -> axum::response::Response {
-    let body = match stage_request_artifact(&state, body, state.package_upload_max_bytes).await {
-        Ok(body) => body,
+    let max_bytes = state.package_upload_max_bytes;
+    let (body, _place) = match stage_request_artifact(&state, user_id, body, max_bytes).await {
+        Ok(staged) => staged,
         Err(response) => return response,
     };
     let Some(adapter) = rg_core::package_registry::get_adapter("rubygems") else {

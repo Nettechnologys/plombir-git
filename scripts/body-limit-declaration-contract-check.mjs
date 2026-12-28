@@ -109,6 +109,8 @@ const BUFFERING = [
   { kind: 'String', matches: (type) => type === 'String' },
   { kind: 'Bytes', matches: (type) => type === 'Bytes' || type === 'axum::body::Bytes' },
   { kind: 'Multipart', matches: (type) => type === 'Multipart' || type.endsWith('::Multipart') },
+  // The same extractor, run once the upload has a place (`rg-http/src/upload_room.rs`).
+  { kind: 'Multipart', matches: (type) => type === 'UnreadForm' },
 ];
 
 /**

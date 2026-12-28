@@ -284,12 +284,12 @@ pub async fn maven_download(
 /// this document arrive here too when the group is one word.
 pub async fn maven_upload_metadata(
     State(state): State<AppState>,
-    _write: RepoWrite,
+    RepoWrite { actor_id, .. }: RepoWrite,
     _params: axum::extract::RawPathParams,
     body: Body,
 ) -> axum::response::Response {
     if let Err(response) =
-        stage_request_artifact(&state, body, state.package_upload_max_bytes).await
+        stage_request_artifact(&state, actor_id, body, state.package_upload_max_bytes).await
     {
         return response;
     }
@@ -332,8 +332,9 @@ pub async fn maven_upload(
     headers: axum::http::HeaderMap,
     body: Body,
 ) -> axum::response::Response {
-    let body = match stage_request_artifact(&state, body, state.package_upload_max_bytes).await {
-        Ok(body) => body,
+    let max_bytes = state.package_upload_max_bytes;
+    let (body, _place) = match stage_request_artifact(&state, user_id, body, max_bytes).await {
+        Ok(staged) => staged,
         Err(response) => return response,
     };
     let request = MavenRequest::from_params(&params);

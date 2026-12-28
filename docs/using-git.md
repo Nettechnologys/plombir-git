@@ -116,6 +116,10 @@ locks.
 One batch names at most 1000 objects, over SSH and over HTTPS (`413` for more;
 git-lfs asks for 100 at a time).
 
+Over HTTPS an account may upload 128 objects at a time, sixteen times what one
+`git lfs push` sends at once. Those beyond it wait, and git-lfs comes back by itself for
+what it was refused ([API](api.md)).
+
 Older clients ask instead with `git-lfs-authenticate`, which sends them to the
 instance's public URL with a short-lived credential for that one repository. A
 clone that still has the address from before a rename is sent to the present one.

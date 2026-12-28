@@ -554,7 +554,9 @@ pub async fn batch(
     responses(
         (status = 200, description = "Updated", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 408, description = "The object arrives too slowly", body = serde_json::Value),
         (status = 413, description = "Object above the 10 GiB LFS request-body ceiling", body = serde_json::Value),
+        (status = 429, description = "As many objects are being uploaded as may be at a time; `Retry-After` says when to come back", body = serde_json::Value),
         (status = 503, description = "The repository is being moved, deleted or imported into; send the object again later", body = serde_json::Value),
     ),
 )]
@@ -587,12 +589,21 @@ pub async fn upload_object(
         Ok(signed) => signed,
         Err(error) => return error.into_response(),
     };
-    if !signed {
+    // An account the URL was issued to, or else the address: a deploy key is none.
+    let account = if signed {
+        query.actor
+    } else {
         let actor_id = actor_id(&headers, &state);
         if let Err(error) = repo_access::check_write_for(&state, &repo_model, actor_id).await {
             return repository_refusal(&state, &headers, error).into_response();
         }
-    }
+        actor_id
+    };
+    let source = crate::upload_room::source_of(account, &headers);
+    let (body, _place) = match state.upload_rooms.lfs.receive(&state, source, body).await {
+        Ok(received) => received,
+        Err(refused) => return refused.told_to_git_lfs(),
+    };
 
     let repo_id = repo_model.id;
 
@@ -884,6 +895,8 @@ fn lfs_body_error(error: anyhow::Error) -> AppError {
         || crate::body_limit::is_length_limit_error(error.as_ref())
     {
         AppError::payload_too_large("LFS upload exceeds the configured request-body limit")
+    } else if crate::body_limit::is_idle_error(error.as_ref()) {
+        AppError::TooSlow(format!("the LFS object was cut off: {error:#}"))
     } else {
         AppError::from(error)
     }
