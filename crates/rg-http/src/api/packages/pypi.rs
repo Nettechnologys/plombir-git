@@ -181,12 +181,12 @@ pub async fn pypi_simple_index(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((owner, name, pkg_name)): Path<(String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     // A miss is the fixed "… not found"; an outage has to stay a 5xx, because
     // "no such project" is an answer pip caches and never retries (H-05).
     let (project, versions) = match rg_core::package_registry::service::list_versions_with_name(
-        &state.db, &owner, &name, "pypi", &pkg_name,
+        &state.db, repo.id, "pypi", &pkg_name,
     )
     .await
     {
@@ -311,12 +311,10 @@ pub async fn pypi_simple_root_index(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((owner, name)): Path<(String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let packages =
-        match rg_core::package_registry::service::list_packages(&state.db, &owner, &name, "pypi")
-            .await
-        {
+        match rg_core::package_registry::service::list_packages(&state.db, repo.id, "pypi").await {
             Ok(packages) => packages,
             Err(error) if package_is_absent(&error) => Vec::new(),
             Err(error) => return package_error_response(error),

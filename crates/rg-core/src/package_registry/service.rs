@@ -1222,16 +1222,18 @@ async fn lock_for_files(
 }
 
 /// List all packages for a repository and package type.
+///
+/// Whoever asks was let in to one repository, and passes its id, here and to
+/// everything below: a name can be another repository's by the time it is looked
+/// up.
 pub async fn list_packages(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     package_type: &str,
 ) -> Result<Vec<PackageSummary>> {
     Ok(list_package_selections(
         db,
-        owner,
-        repo,
+        repo_id,
         package_type,
         crate::package_registry::adapters::nuget::NuGetVersionFilter::PACKAGE_SUMMARY,
         false,
@@ -1246,15 +1248,13 @@ pub async fn list_packages(
 /// SearchAutocompleteService capability filters.
 pub async fn list_nuget_search_packages(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     include_prerelease: bool,
     semver_level: Option<&str>,
 ) -> Result<Vec<NuGetSearchPackage>> {
     let packages = list_package_selections(
         db,
-        owner,
-        repo,
+        repo_id,
         package_types::NUGET,
         crate::package_registry::adapters::nuget::NuGetVersionFilter::search(
             include_prerelease,
@@ -1275,18 +1275,13 @@ pub async fn list_nuget_search_packages(
 
 async fn list_package_selections(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     package_type: &str,
     nuget_filter: crate::package_registry::adapters::nuget::NuGetVersionFilter,
     collect_nuget_versions: bool,
 ) -> Result<Vec<PackageSelection>> {
-    let repo_model = crate::repo::service::find_repo_by_owner_name(db, owner, repo)
-        .await?
-        .ok_or_else(|| not_found("repository"))?;
-
     let registry =
-        rg_db::ops::package_registry_ops::find_by_repo_and_type(db, repo_model.id, package_type)
+        rg_db::ops::package_registry_ops::find_by_repo_and_type(db, repo_id, package_type)
             .await?
             .ok_or_else(|| not_found("package registry"))?;
 
@@ -1423,18 +1418,6 @@ fn nuget_version_rows<'a>(
 /// [`find_every_spelling`](rg_db::ops::package_ops::find_every_spelling).
 pub(super) async fn packages_named(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
-    package_type: &str,
-    name: &str,
-) -> Result<Vec<rg_db::entities::package::Model>> {
-    let repo_id = repository_id(db, owner, repo).await?;
-    packages_of_repository(db, repo_id, package_type, name).await
-}
-
-/// [`packages_named`], for a repository that is found already.
-pub(super) async fn packages_of_repository(
-    db: &DatabaseConnection,
     repo_id: i64,
     package_type: &str,
     name: &str,
@@ -1521,12 +1504,11 @@ fn newest_first(packages: Vec<Published>) -> Vec<rg_db::entities::package_versio
 /// it, each of which can be deleted under this name.
 pub async fn get_package(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     package_type: &str,
     name: &str,
 ) -> Result<crate::package_registry::PackageDetail> {
-    let pkg = packages_named(db, owner, repo, package_type, name)
+    let pkg = packages_named(db, repo_id, package_type, name)
         .await?
         .swap_remove(0);
 
@@ -1547,12 +1529,11 @@ pub async fn get_package(
 /// The versions a client asking for `name` is offered.
 pub async fn list_versions(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     package_type: &str,
     name: &str,
 ) -> Result<Vec<VersionDetail>> {
-    Ok(list_versions_with_name(db, owner, repo, package_type, name)
+    Ok(list_versions_with_name(db, repo_id, package_type, name)
         .await?
         .1)
 }
@@ -1560,23 +1541,11 @@ pub async fn list_versions(
 /// [`list_versions`], and the name the package was published under.
 pub async fn list_versions_with_name(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
-    package_type: &str,
-    name: &str,
-) -> Result<(String, Vec<VersionDetail>)> {
-    let repo_id = repository_id(db, owner, repo).await?;
-    list_versions_of_repository(db, repo_id, package_type, name).await
-}
-
-/// [`list_versions_with_name`], for a repository that is found already.
-pub async fn list_versions_of_repository(
-    db: &DatabaseConnection,
     repo_id: i64,
     package_type: &str,
     name: &str,
 ) -> Result<(String, Vec<VersionDetail>)> {
-    let packages = packages_of_repository(db, repo_id, package_type, name).await?;
+    let packages = packages_named(db, repo_id, package_type, name).await?;
     let published_as = packages[0].name.clone();
     let versions = newest_first(versions_of_each(db, package_type, packages).await?);
     Ok((published_as, futures_for_versions(db, versions).await?))
@@ -1590,28 +1559,15 @@ pub async fn list_versions_of_repository(
 /// path; those from before share it still, each entry under its crate's name.
 pub async fn list_crate_versions(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     name: &str,
 ) -> Result<Vec<(String, Vec<VersionDetail>)>> {
-    let packages = packages_named(db, owner, repo, package_types::CARGO, name).await?;
+    let packages = packages_named(db, repo_id, package_types::CARGO, name).await?;
     let mut crates = Vec::new();
     for (package, versions) in versions_of_each(db, package_types::CARGO, packages).await? {
         crates.push((package.name, futures_for_versions(db, versions).await?));
     }
     Ok(crates)
-}
-
-/// The repository a request that only reads names, which is whichever has the
-/// name now. A request that changes something was let in to one repository, and
-/// passes its id: a name can be another repository's by the time it is looked up.
-async fn repository_id(db: &DatabaseConnection, owner: &str, repo: &str) -> Result<i64> {
-    Ok(
-        crate::repo::service::find_repo_by_owner_name(db, owner, repo)
-            .await?
-            .ok_or_else(|| not_found("repository"))?
-            .id,
-    )
 }
 
 async fn resolve_npm_package(
@@ -1633,11 +1589,9 @@ async fn resolve_npm_package(
 /// atomically materializes it.
 pub async fn list_npm_dist_tags(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     name: &str,
 ) -> Result<std::collections::BTreeMap<String, String>> {
-    let repo_id = repository_id(db, owner, repo).await?;
     let package = resolve_npm_package(db, repo_id, name).await?;
     npm_dist_tags(db, package.id).await
 }
@@ -1739,13 +1693,11 @@ pub async fn remove_npm_dist_tag(
 /// Get a specific version.
 pub async fn get_version(
     db: &DatabaseConnection,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     package_type: &str,
     name: &str,
     address: VersionAddress<'_>,
 ) -> Result<VersionDetail> {
-    let repo_id = repository_id(db, owner, repo).await?;
     let version = addressed_version(db, repo_id, package_type, name, address).await?;
     let files = rg_db::ops::package_file_ops::list_by_version(db, version.id).await?;
     let version_id = if package_type == package_types::RUBYGEMS {
@@ -1770,7 +1722,7 @@ async fn addressed_version(
     name: &str,
     address: VersionAddress<'_>,
 ) -> Result<rg_db::entities::package_version::Model> {
-    let packages = packages_of_repository(db, repo_id, package_type, name).await?;
+    let packages = packages_named(db, repo_id, package_type, name).await?;
     let mut rows = version_rows(db, package_type, &packages, address).await?;
     // Of two spellings of the package that both have the version, the first.
     if let Some(first) = rows.first().map(|row| row.package_id) {
@@ -1956,24 +1908,14 @@ async fn hash_package_file(path: &std::path::Path) -> std::io::Result<String> {
 pub async fn find_file(
     db: &DatabaseConnection,
     storage: &PackageStorage,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     package_type: &str,
     name: &str,
     address: VersionAddress<'_>,
     filename: &str,
 ) -> Result<DownloadedFile> {
-    let (file, version) = locate_file(
-        db,
-        storage,
-        owner,
-        repo,
-        package_type,
-        name,
-        address,
-        filename,
-    )
-    .await?;
+    let (file, version) =
+        locate_file(db, storage, repo_id, package_type, name, address, filename).await?;
     count_download(db, &version, name, address).await;
     Ok(file)
 }
@@ -1984,24 +1926,14 @@ pub async fn find_file(
 pub async fn download_file(
     db: &DatabaseConnection,
     storage: &PackageStorage,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     package_type: &str,
     name: &str,
     address: VersionAddress<'_>,
     filename: &str,
 ) -> Result<DownloadedFile> {
-    let (file, version) = locate_file(
-        db,
-        storage,
-        owner,
-        repo,
-        package_type,
-        name,
-        address,
-        filename,
-    )
-    .await?;
+    let (file, version) =
+        locate_file(db, storage, repo_id, package_type, name, address, filename).await?;
 
     // Integrity check: the stored bytes must still hash to the digest recorded
     // at publish. This is the same digest the server hands clients as the
@@ -2026,8 +1958,7 @@ pub async fn download_file(
             // but only the operator can act on "the bytes under this key are not
             // the bytes that were published".
             tracing::error!(
-                owner = %owner,
-                repo = %repo,
+                repo_id,
                 name = %name,
                 version = %address,
                 filename = %filename,
@@ -2050,8 +1981,7 @@ pub async fn download_file(
 async fn locate_file(
     db: &DatabaseConnection,
     storage: &PackageStorage,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     package_type: &str,
     name: &str,
     address: VersionAddress<'_>,
@@ -2060,7 +1990,7 @@ async fn locate_file(
     // The file name settles which build of a gem is meant where the version
     // cannot: links handed out before builds had addresses of their own say
     // `1.0.0/foo-1.0.0-x86_64-linux.gem`, and they are still right.
-    let packages = packages_named(db, owner, repo, package_type, name).await?;
+    let packages = packages_named(db, repo_id, package_type, name).await?;
     let rows = version_rows(db, package_type, &packages, address).await?;
     let (mut named, rest): (Vec<_>, Vec<_>) =
         rows.into_iter().partition(|row| is_addressed(row, address));
@@ -2149,7 +2079,7 @@ pub async fn delete_version(
     let place = keep_storage_in_place(db, repo_root, repo_id).await?;
     // Only the package a request for this name is about: once its version is
     // gone, a repeated request must not move on to another spelling's.
-    let packages = packages_of_repository(db, repo_id, package_type, name).await?;
+    let packages = packages_named(db, repo_id, package_type, name).await?;
     let rows = version_rows(db, package_type, &packages[..1], address).await?;
     // Reading may guess which build a bare number means; destroying may not. A
     // repeated `DELETE …/1.0.0` finds the pure-Ruby build gone, and must not

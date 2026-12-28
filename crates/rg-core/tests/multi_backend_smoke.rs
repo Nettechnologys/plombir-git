@@ -6558,7 +6558,7 @@ async fn npm_package_changes_are_serialized_and_whole() {
 
     let at = (owner_name.as_str(), repo_name.as_str(), "smoke");
     let read = || async {
-        let package = NpmPackage::load(&db, at.0, at.1, at.2)
+        let package = NpmPackage::load(&db, repo.id, at.2)
             .await
             .expect("read the package");
         let revision = package.revision(at.0, at.1, at.2).expect("name its state");

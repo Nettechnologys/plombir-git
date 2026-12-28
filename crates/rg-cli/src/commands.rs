@@ -1320,10 +1320,13 @@ pub(crate) async fn cmd_package(
             .await?;
             rg_db::run_migrations(db.connection()).await?;
 
+            let repository =
+                rg_core::repo::service::find_repo_by_owner_name(db.connection(), &owner, &repo)
+                    .await?
+                    .ok_or_else(|| rg_core::error::not_found("repository"))?;
             match rg_core::package_registry::service::list_packages(
                 db.connection(),
-                &owner,
-                &repo,
+                repository.id,
                 &pkg_type,
             )
             .await

@@ -9367,8 +9367,7 @@ mod repository_deletion_tests {
         let package = crate::package_registry::service::download_file(
             &db,
             &package_storage,
-            "transfer-destination",
-            "portable",
+            repository.id,
             "generic",
             "widget",
             "1.0.0".into(),

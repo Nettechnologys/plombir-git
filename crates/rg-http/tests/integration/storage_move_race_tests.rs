@@ -1445,7 +1445,8 @@ async fn package_state(fixture: &Fixture, repo: &str, registry: &str) -> Vec<Str
     use rg_core::package_registry::service;
 
     let db = &fixture.app.db;
-    let package = service::get_package(db, OWNER, repo, registry, "sample")
+    let repo_id = fixture.repo_id(repo).await;
+    let package = service::get_package(db, repo_id, registry, "sample")
         .await
         .unwrap();
     let mut state: Vec<String> = package
@@ -1459,7 +1460,7 @@ async fn package_state(fixture: &Fixture, repo: &str, registry: &str) -> Vec<Str
         })
         .collect();
     if registry == "npm" {
-        let tags = service::list_npm_dist_tags(db, OWNER, repo, "sample")
+        let tags = service::list_npm_dist_tags(db, repo_id, "sample")
             .await
             .unwrap();
         state.push(format!("{tags:?}"));
