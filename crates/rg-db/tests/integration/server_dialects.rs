@@ -3404,7 +3404,8 @@ async fn every_table_of_a_repository_has_a_foreign_key_or_is_purged() {
 }
 
 /// card_13acfa985d25: MySQL's `TIMESTAMP` refuses a date after January 2038, and
-/// MariaDB makes a `NULL` of one that is sent as such.
+/// MariaDB makes a `NULL` of one that is sent as such: from then on, or from 2106 on
+/// since 11.5.
 #[tokio::test]
 async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
     let Fixture {
@@ -3461,14 +3462,14 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
 
     // How a pass ended is written by statements of its own.
     let ended = mirror::ActiveModel {
-        next_sync_at: Set(Some(far(2040).into())),
+        next_sync_at: Set(Some(far(2140).into())),
         ..Default::default()
     };
     assert!(mirror_ops::finish_pass(&db, pulled.id, ended)
         .await
         .expect("record the pass of the pull mirror"));
-    assert_eq!(pull().await, Some(far(2040).into()));
-    for (year, fails) in [(2041, true), (2042, false)] {
+    assert_eq!(pull().await, Some(far(2140).into()));
+    for (year, fails) in [(2141, true), (2142, false)] {
         assert!(push_mirror_ops::acquire_lease(&db, pushed.id, "a-pass")
             .await
             .expect("take the lease"));
@@ -3492,7 +3493,7 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
     push_mirror_ops::mark_ref_moved(&db, repo_id)
         .await
         .expect("move a ref");
-    assert_eq!(push().await, Some(far(2042).into()));
+    assert_eq!(push().await, Some(far(2142).into()));
 
     let browser = known_browser::ActiveModel {
         id: NotSet,
