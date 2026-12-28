@@ -383,3 +383,35 @@ async fn the_wait_ends_with_the_client_and_with_the_server() {
     holds.abort();
     assert!(slow.ends().await.is_success());
 }
+
+/// The file of an upload is there until the package is, and so is its place: here the
+/// repository is busy when all of the file has arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_place_is_kept_until_the_package_is_published() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let server = server(2, 1, Duration::ZERO).await;
+    let one = server.someone("room_kept").await;
+    let repo = one.request(Method::GET, "", "").send().await.unwrap();
+    let repo: serde_json::Value = repo.json().await.unwrap();
+    let subject = Subject::Repository(repo["id"].as_i64().unwrap());
+    let busy = take(&server.root, subject).await.unwrap();
+
+    let first = tokio::spawn(one.package("1.0.0", some_bytes(1)).send());
+    let all_of_it = |it: &Server| {
+        let files = std::fs::read_dir(StagingArea::PackageUploads.path_in(&it.root));
+        let mut files = files.into_iter().flatten().flatten();
+        files.any(|file| file.metadata().is_ok_and(|it| it.len() == LARGE as u64))
+    };
+    server.until("all of it is there", all_of_it).await;
+    for i in 0..10 {
+        refusal(one.package(&format!("1.1.{i}"), some_bytes(2)), "packages").await;
+        assert_eq!(server.arriving(), 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    drop(busy);
+    assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::CREATED);
+    let next = one.package("1.2.0", some_bytes(3)).send().await.unwrap();
+    assert_eq!(next.status(), StatusCode::CREATED);
+}
