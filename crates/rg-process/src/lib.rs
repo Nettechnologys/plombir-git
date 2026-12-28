@@ -38,6 +38,7 @@ pub mod log_cut;
 pub mod log_mask;
 #[cfg(all(test, unix))]
 mod node_step_tests;
+pub mod packing;
 pub mod printed;
 mod retired_environment;
 mod shell_text;

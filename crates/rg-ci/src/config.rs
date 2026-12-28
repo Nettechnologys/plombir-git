@@ -122,6 +122,21 @@ impl std::fmt::Display for RefusedWorkflow {
 
 impl std::error::Error for RefusedWorkflow {}
 
+/// What a job of the pipeline says of an Actions workflow file that is no mistake
+/// and yet does not run for all it names.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkflowNote {
+    pub(crate) file: String,
+    pub(crate) reason: String,
+}
+
+/// The name of the job that speaks of a workflow file. A file may have a longer name
+/// than a job.
+fn job_about(file: &str) -> String {
+    let start: String = file.chars().take(200).collect();
+    format!("CI configuration: {start}")
+}
+
 /// The stage that the refused files stand in. That of a workflow has its file's
 /// name in front.
 const REFUSED_STAGE: &str = "configuration";
@@ -162,9 +177,6 @@ impl CiConfig {
         self.jobs.retain(|_, job| !is_of_it(job));
         let stages = self.stages.get_or_insert_default();
         stages.retain(|stage| !gone.contains(stage));
-        if !stages.iter().any(|stage| stage == REFUSED_STAGE) {
-            stages.insert(0, REFUSED_STAGE.to_owned());
-        }
         if self.workflows.iter().any(|run| run.file == file) {
             self.workflows.retain(|run| run.file != file);
             // They agreed with each other, that one included.
@@ -173,22 +185,57 @@ impl CiConfig {
             self.name_run();
         }
 
-        for job in self.jobs.values_mut() {
-            job.after_other_workflows = true;
-        }
-        // A file may have a longer name than a job.
-        let start: String = file.chars().take(200).collect();
-        let name = format!("CI configuration: {start}");
+        self.stand_before_all();
+        let name = job_about(&file);
         if let Some(other) = self.jobs.get_mut(&name) {
-            let told = other.refused.get_or_insert_default();
+            let noted = other.not_started.take();
+            let told = other.refused.get_or_insert(noted.unwrap_or_default());
             told.push('\n');
             told.push_str(&reason);
             return;
         }
         let before = self.jobs.values().filter(|job| job.refused.is_some());
         let before = before.count();
-        self.jobs
-            .shift_insert(before, name, JobConfig::refused(reason));
+        let job = JobConfig {
+            refused: Some(reason),
+            ..JobConfig::about_a_workflow()
+        };
+        self.jobs.shift_insert(before, name, job);
+    }
+
+    /// Have a job that is skipped tell of a workflow file. It decides nothing: the
+    /// pipeline is what the other jobs make it.
+    pub(crate) fn note_workflow(&mut self, note: WorkflowNote) {
+        let WorkflowNote { file, reason } = note;
+        self.stand_before_all();
+        let name = job_about(&file);
+        if let Some(other) = self.jobs.get_mut(&name) {
+            let told = other.not_started.get_or_insert_default();
+            told.push('\n');
+            told.push_str(&reason);
+            return;
+        }
+        let of_it = |job: &&JobConfig| job.stage.as_deref() == Some(REFUSED_STAGE);
+        let before = self.jobs.values().filter(of_it).count();
+        let job = JobConfig {
+            not_started: Some(reason),
+            // It goes when the file is refused after all.
+            workflow_file: Some(file),
+            ..JobConfig::about_a_workflow()
+        };
+        self.jobs.shift_insert(before, name, job);
+    }
+
+    /// Make room for a job that speaks of a workflow file: none of the others waits
+    /// for it.
+    fn stand_before_all(&mut self) {
+        let stages = self.stages.get_or_insert_default();
+        if !stages.iter().any(|stage| stage == REFUSED_STAGE) {
+            stages.insert(0, REFUSED_STAGE.to_owned());
+        }
+        for job in self.jobs.values_mut() {
+            job.after_other_workflows = true;
+        }
     }
 
     /// Why the workflow files that are refused are.
@@ -197,9 +244,10 @@ impl CiConfig {
         refused.collect()
     }
 
-    /// Whether no workflow file is left beside the refused ones.
+    /// Whether no job of a workflow file is left beside what is told of the others.
     pub(crate) fn is_all_refused(&self) -> bool {
-        self.jobs.values().all(|job| job.refused.is_some())
+        let mut jobs = self.jobs.values();
+        jobs.all(|job| job.refused.is_some() || job.not_started.is_some())
     }
 }
 
@@ -334,6 +382,11 @@ pub struct JobConfig {
     /// ([`CiConfig::refuse_workflow`]).
     #[serde(skip)]
     pub(crate) refused: Option<String>,
+
+    /// The job speaks of a workflow file, and is skipped with this
+    /// ([`CiConfig::note_workflow`]).
+    #[serde(skip)]
+    pub(crate) not_started: Option<String>,
 }
 
 /// `jobs.<id>.concurrency`, with its inputs and variables written in as literals:
@@ -386,7 +439,8 @@ pub(crate) struct CallGate {
 const FAIL_FAST: &str = "set -e";
 
 impl JobConfig {
-    fn refused(reason: String) -> Self {
+    /// A job that speaks of a workflow file, and has nothing to run.
+    fn about_a_workflow() -> Self {
         Self {
             stage: Some(REFUSED_STAGE.to_owned()),
             script: Vec::new(),
@@ -413,7 +467,8 @@ impl JobConfig {
             matrix_strategy: None,
             concurrency: None,
             workflow_file: None,
-            refused: Some(reason),
+            refused: None,
+            not_started: None,
         }
     }
 

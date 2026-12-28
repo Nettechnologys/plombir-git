@@ -15,7 +15,7 @@ containers are implemented by the runner itself; see [Steps](#steps),
 [Outputs](#outputs) and [Services](#services).
 
 **Refusals are loud and whole-file.** Every block below carries a closed schema.
-An unknown key, an unrunnable trigger, an action this engine does not implement
+An unknown key, a trigger that is no event, an action this engine does not implement
 — any one of them refuses the file with a message naming it, the job and
 the key. You never get a pipeline that ran a shortened version of your workflow.
 
@@ -32,6 +32,8 @@ files run as if it were not there, and the pipeline fails.
   [required check](branch-protection.md) with the name of one stays unmet.
 - When no other file has a job for the event, the whole pipeline is the refusal: one
   failed job called `CI configuration`. A manual run answers with the reasons instead.
+- A file for events that only GitHub has is not refused: see
+  [below](#events-github-has-and-plombir-git-does-not).
 - Files that contradict each other are still refused together: two different
   `concurrency:` blocks, or two declarations of one `workflow_dispatch` input.
 - Two files that differ in `.yml` and `.yaml` alone have the same job names, so the
@@ -280,28 +282,59 @@ jobs:
 | `schedule` | A tick of one of its `- cron:` entries. See [Scheduled runs](#scheduled-runs). |
 | `workflow_call` | Nothing — it declares the file *callable* by another workflow. See [Reusable workflows](#reusable-workflows). |
 
-Every other `on:` name is refused by the name you wrote, with that list in the
-message. That includes a name Actions defines and Plombir Git has no producer
-for — `pull_request_target` (it would run the workflow from the base branch,
-which nothing here does):
+A name that is no event at all is refused by the name you wrote, with that list in
+the message:
 
 <!-- example: refused -->
 ```yaml
-name: Review
-on:
-  pull_request_target:
-    branches:
-      - main
+name: Lint
+on: [pusj]
 jobs:
-  audit:
+  lint:
     runs-on: ubuntu-latest
     steps:
-      - run: cargo audit
+      - run: make lint
 ```
 
 Refusing beats accepting here. A workflow declaring an event nobody emits parses
 perfectly and then never runs, and "my CI is silent" is a much worse thing to
 debug than a named error at push time.
+
+### Events GitHub has and Plombir Git does not
+
+GitHub starts a workflow for many more events: `release`, `issues`, `deployment`,
+`workflow_run`, `pull_request_target`, `repository_dispatch` and the others of
+[its list](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows).
+Nothing here emits them, and a file that names one is no mistake:
+
+```yaml
+name: Publish
+on:
+  push:
+    tags:
+      - 'v*'
+  release:
+    types: [published]
+  pull_request_target:
+    branches:
+      - main
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make publish
+```
+
+- A file that names other events too runs for those. What it says of the ones without
+  a source — `types:`, `branches:` — is not read.
+- A file that names no other never runs, and the rest of it is not checked.
+- Either way the pipeline has a skipped job called `CI configuration: publish.yml`,
+  whose log names the events. It does not fail the pipeline. A file that names no other
+  event has it beside the jobs of the other files, whatever started them.
+- Such files alone make no pipeline. The form of a manual run on the pipelines page
+  says of each why it does not run.
+- A [required check](branch-protection.md) with the name of a job that did not run
+  stays unmet.
 
 ### Scheduled runs
 

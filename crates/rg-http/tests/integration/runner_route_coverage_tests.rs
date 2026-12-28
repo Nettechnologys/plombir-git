@@ -542,7 +542,7 @@ async fn every_runner_api_call_addresses_a_route_this_server_mounts() {
                 cache_key,
                 &cache_paths,
                 &workspace,
-                None,
+                rg_runner::api::PackingLimits::default(),
             )
             .await
         })

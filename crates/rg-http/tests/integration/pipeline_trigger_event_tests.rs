@@ -346,6 +346,10 @@ async fn the_manual_run_form_reads_the_selected_refs_dispatch_schema() {
             name: "Deploy".into(),
             inputs: vec![input],
         }],
+        notes: vec![rg_core::ci::WorkflowNote {
+            path: ".gitea/workflows/release.yml".into(),
+            reason: "nothing emits release".into(),
+        }],
     };
 
     let response = reqwest::Client::new()
@@ -367,6 +371,13 @@ async fn the_manual_run_form_reads_the_selected_refs_dispatch_schema() {
     assert_eq!(body["inputs"][0]["name"], "target");
     assert_eq!(body["inputs"][0]["type"], "choice");
     assert_eq!(body["workflows"][0]["path"], ".gitea/workflows/deploy.yml");
+    assert_eq!(
+        body["notes"],
+        serde_json::json!([{
+            "path": ".gitea/workflows/release.yml",
+            "reason": "nothing emits release",
+        }])
+    );
     assert_eq!(body["workflows"][0]["inputs"][0]["name"], "target");
     assert_eq!(body["workflows"][0]["inputs"][0]["type"], "choice");
     assert_eq!(body["workflows"][0]["inputs"][0]["required"], true);

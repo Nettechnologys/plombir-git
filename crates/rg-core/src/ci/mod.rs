@@ -815,6 +815,16 @@ pub struct WorkflowDispatchSchema {
     pub workflows: Vec<WorkflowDispatchWorkflow>,
     /// Deterministically name-sorted, compatible union used to render inputs.
     pub inputs: Vec<WorkflowDispatchInput>,
+    /// Of the workflow files that name an event this server never emits.
+    pub notes: Vec<WorkflowNote>,
+}
+
+/// Why a workflow file does not run for all it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowNote {
+    /// Repository-relative, as [`WorkflowDispatchWorkflow::path`].
+    pub path: String,
+    pub reason: String,
 }
 
 /// One workflow that declares `on: workflow_dispatch` at a committed revision.

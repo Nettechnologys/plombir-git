@@ -45,6 +45,7 @@ use crate::job_directory::unix as held;
 #[cfg(unix)]
 use crate::kept_paths::Place;
 use crate::kept_paths::Selection;
+use crate::packing::{Stop, Stoppable};
 
 /// What of the declared paths is in an archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +85,7 @@ impl Kept {
 
 /// A `tar` writer whose entries can only come from inside one workspace.
 pub struct WorkspaceArchive<W: Write> {
-    builder: tar::Builder<W>,
+    builder: tar::Builder<Stoppable<W>>,
     /// The workspace with every symlink resolved — the prefix a declared
     /// path's own resolution has to stay under.
     workspace: PathBuf,
@@ -97,6 +98,10 @@ pub struct WorkspaceArchive<W: Write> {
     /// The symlinks in the archive. No link is made to a file through one of them.
     #[cfg(unix)]
     symlinks: std::collections::HashSet<PathBuf>,
+    /// The paths that are declared as such, and whether each is in the archive. One in
+    /// another is added with it or by itself, whichever comes first.
+    #[cfg(unix)]
+    declared: std::collections::HashMap<PathBuf, bool>,
     has_files: bool,
 }
 
@@ -115,7 +120,8 @@ impl<W: Write> WorkspaceArchive<W> {
         let workspace = workspace.canonicalize().map_err(resolved)?;
         #[cfg(unix)]
         let root = held::Directory::open(&workspace).map_err(resolved)?;
-        let mut builder = tar::Builder::new(writer);
+        let stop = Stop::default();
+        let mut builder = tar::Builder::new(Stoppable { writer, stop });
         builder.follow_symlinks(false);
         Ok(Self {
             builder,
@@ -126,8 +132,16 @@ impl<W: Write> WorkspaceArchive<W> {
             linked: std::collections::HashMap::new(),
             #[cfg(unix)]
             symlinks: std::collections::HashSet::new(),
+            #[cfg(unix)]
+            declared: std::collections::HashMap::new(),
             has_files: false,
         })
+    }
+
+    /// Give up, with an error, once `stop` says so.
+    pub fn stopped_by(mut self, stop: &Stop) -> Self {
+        self.builder.get_mut().stop = stop.clone();
+        self
     }
 
     /// Add what the declared `paths` name ([`crate::kept_paths`]), each under its
@@ -142,6 +156,8 @@ impl<W: Write> WorkspaceArchive<W> {
         let selection = self.select(paths).map_err(refused)?;
         let mut found = false;
         if let Some(whole) = selection.whole() {
+            #[cfg(unix)]
+            self.declare(&whole);
             for path in whole {
                 found |= self.append_found(&path)?;
             }
@@ -174,7 +190,9 @@ impl<W: Write> WorkspaceArchive<W> {
     #[cfg(unix)]
     fn append_selected(&mut self, mut selection: Selection) -> io::Result<bool> {
         let mut found = false;
-        for (path, place) in selection.one_path_each().map_err(io::Error::other)? {
+        let each = selection.one_path_each().map_err(io::Error::other)?;
+        self.declare(each.iter().map(|(path, _)| path));
+        for (path, place) in each {
             let sifting = Sifting {
                 selection: &mut selection,
                 place: &place,
@@ -195,6 +213,19 @@ impl<W: Write> WorkspaceArchive<W> {
         Ok(found)
     }
 
+    #[cfg(unix)]
+    fn declare<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
+        let paths = paths.into_iter().map(|path| (plain(path), false));
+        self.declared = paths.collect();
+    }
+
+    /// Whether `path` is a declared one that is in the archive. It is from now on.
+    #[cfg(unix)]
+    fn is_added(&mut self, path: &Path) -> bool {
+        let added = self.declared.get_mut(&plain(path));
+        added.is_some_and(|added| std::mem::replace(added, true))
+    }
+
     /// Add what is at `relative`, and of a directory there what `sifting` keeps.
     #[cfg(unix)]
     fn append_one_path(
@@ -202,6 +233,9 @@ impl<W: Write> WorkspaceArchive<W> {
         relative: &Path,
         sifting: Option<Sifting<'_>>,
     ) -> io::Result<bool> {
+        if self.is_added(relative) {
+            return Ok(false);
+        }
         match self.root.find(relative, &names_of(&self.workspace)) {
             Ok(held::Found::Directory(directory)) => {
                 self.append_directory(relative, &directory, 0, sifting)
@@ -297,6 +331,7 @@ impl<W: Write> WorkspaceArchive<W> {
             self.builder.append_data(&mut header, path, io::empty())?;
         }
         for name in directory.names().map_err(|error| failed(path, error))? {
+            self.builder.get_ref().stop.check()?;
             let place = match &mut sifting {
                 None => None,
                 Some(sifting) => {
@@ -318,7 +353,13 @@ impl<W: Write> WorkspaceArchive<W> {
             let Ok(stat) = directory.stat(&name) else {
                 continue;
             };
-            match FileType::from_raw_mode(stat.st_mode) {
+            let kind = FileType::from_raw_mode(stat.st_mode);
+            // A link is one here, and what it leads to where it is declared.
+            let is_one = matches!(kind, FileType::Directory | FileType::RegularFile);
+            if is_one && self.declared.len() > 1 && self.is_added(&path) {
+                continue;
+            }
+            match kind {
                 FileType::Directory => match directory.directory(&name) {
                     Ok(inner) => {
                         let sifting = sifting.as_mut().zip(place.as_ref());
@@ -408,7 +449,7 @@ impl<W: Write> WorkspaceArchive<W> {
 
     /// Write the archive trailer and hand the writer back.
     pub fn finish(self) -> io::Result<W> {
-        self.builder.into_inner()
+        Ok(self.builder.into_inner()?.writer)
     }
 }
 
@@ -857,6 +898,50 @@ mod tests {
             let file = workspace.join(file);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, b"built").unwrap();
+        }
+    }
+
+    /// A path in another one is in the archive once, whichever of them is first and
+    /// though a `!` between them leaves its directory out.
+    #[test]
+    fn a_path_in_another_one_is_packed_once() {
+        let fixture = fixture();
+        let workspace = &fixture.workspace;
+        write_all(workspace, &["dist/a", "dist/tmp/keep", "dist/tmp/x"]);
+        let all = ["dist", "dist/a", "dist/tmp", "dist/tmp/keep", "dist/tmp/x"];
+        let kept = ["dist", "dist/a", "dist/tmp/keep"];
+        for (declared, names) in [
+            (&["dist", "!dist/tmp", "dist/tmp/keep"][..], &kept[..]),
+            (&["dist", "!dist/tmp", "./dist/tmp/keep"], &kept),
+            (&["dist", "dist/tmp"], &all),
+            (&["dist/tmp", "dist"], &all),
+            (&["dist/tmp/keep", "dist", "dist/"], &all),
+        ] {
+            let (packed, kept) = packed(workspace, declared).unwrap();
+            assert_eq!(packed, names, "{declared:?}");
+            assert_eq!(kept, Kept::Files, "{declared:?}");
+        }
+    }
+
+    /// Whoever packs may be where nothing is written, or where nothing but one file is.
+    #[test]
+    fn a_packing_that_is_to_stop_goes_on_with_no_name_and_no_byte() {
+        let fixture = fixture();
+        write_all(&fixture.workspace, &["dist/a"]);
+        let packing = crate::packing::StopOnDrop::default();
+        let archive = || {
+            let archive = WorkspaceArchive::new(&fixture.workspace, Vec::new()).unwrap();
+            archive.stopped_by(&packing.stop())
+        };
+        let declared = [lines(&["**/nothing"]), lines(&["dist/a"])];
+        for paths in &declared {
+            archive().append_declared(paths).unwrap();
+        }
+        let mut archives = declared.each_ref().map(|paths| (paths, archive()));
+        drop(packing);
+        for (paths, archive) in &mut archives {
+            let error = archive.append_declared(paths).unwrap_err().to_string();
+            assert!(error.contains("was stopped"), "{paths:?}: {error}");
         }
     }
 
