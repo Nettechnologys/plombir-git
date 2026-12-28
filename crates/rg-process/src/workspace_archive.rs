@@ -34,7 +34,9 @@
 //! archive has put there ([`unpacked_file`]), and the second half follows only the
 //! links that stay in the workspace.
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::BuildHasher as _;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -345,20 +347,23 @@ fn unpack_tar(reader: impl Read, destination: &Path, most_closed: usize) -> io::
     // By their paths, so that the inner ones come after the outer.
     let mut closed = BTreeMap::new();
     let mut held = 0;
+    let mut brought = Brought::default();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let said = headers.allow(&mut entry)?;
         let header = entry.header();
         if header.entry_type().is_hard_link() {
-            unpack_hard_link(&mut entry, destination)?;
+            unpack_hard_link(&mut entry, destination, &mut brought)?;
             continue;
         }
+        let path = plain(&entry.path()?);
         if !header.entry_type().is_dir() {
-            entry.unpack_in(destination)?;
+            if entry.unpack_in(destination)? {
+                brought.note(destination, &path);
+            }
             continue;
         }
         let waits = header.mode().is_ok_and(|mode| mode & OPEN != OPEN);
-        let path = plain(&entry.path()?);
         // Declared by a path through a symlink that is in the archive too: the directory
         // takes its place, as it does for `tar`.
         let there = place_of(destination, &path);
@@ -390,26 +395,89 @@ fn unpack_tar(reader: impl Read, destination: &Path, most_closed: usize) -> io::
     Ok(())
 }
 
+/// The files that an archive has put into its destination so far. There may be
+/// others: where the archive is unpacked right into a workspace, those of the job.
+///
+/// Kept by the hashes of their places, with a key of their own: an archive may have
+/// millions of files, whose paths would take as much memory as they are long.
+#[derive(Default)]
+struct Brought {
+    key: RandomState,
+    places: HashSet<u64>,
+}
+
+impl Brought {
+    /// The entry `name` was unpacked: see whether that is a file now.
+    fn note(&mut self, destination: &Path, name: &Path) {
+        let Some(place) = place_of(destination, name) else {
+            return;
+        };
+        let hash = self.key.hash_one(&place);
+        if std::fs::symlink_metadata(&place).is_ok_and(|metadata| metadata.is_file()) {
+            self.places.insert(hash);
+        } else {
+            self.places.remove(&hash);
+        }
+    }
+
+    fn has(&self, destination: &Path, name: &Path) -> bool {
+        place_of(destination, name)
+            .is_some_and(|place| self.places.contains(&self.key.hash_one(&place)))
+    }
+}
+
 /// Unpack a hard link. A file that is there under its name gives way, as it does to
-/// any other entry; it may also be the one the link is to, by a path with a symlink.
-fn unpack_hard_link(entry: &mut tar::Entry<'_, impl Read>, destination: &Path) -> io::Result<()> {
+/// any other entry, unless a symlink leads to it. It may also be the one the link is
+/// to: by a path with a symlink, or where names that differ in case are the same.
+fn unpack_hard_link(
+    entry: &mut tar::Entry<'_, impl Read>,
+    destination: &Path,
+    brought: &mut Brought,
+) -> io::Result<()> {
     let name = plain(&entry.path()?);
     let target = entry.link_name()?.unwrap_or_default().into_owned();
-    let file = unpacked_file(destination, &target).map_err(|error| {
+    let refused = |error: io::Error| {
         let (name, target) = (name.display(), target.display());
         let why = format!("`{name}` is a hard link to `{target}`: {error}");
         io::Error::new(error.kind(), why)
-    })?;
+    };
+    let file = unpacked_file(destination, &target, brought).map_err(refused)?;
     if let Some(there) = place_of(destination, &name) {
-        if there == file {
-            return Ok(());
-        }
         if std::fs::symlink_metadata(&there).is_ok_and(|metadata| !metadata.is_dir()) {
+            if !there.is_symlink() && is_the_same_file(&there, &file)? {
+                brought.note(destination, &name);
+                return Ok(());
+            }
+            let mut directories = name.ancestors().skip(1);
+            if directories.any(|directory| destination.join(directory).is_symlink()) {
+                return Err(refused(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "another file is there already, and a symlink leads to it",
+                )));
+            }
             std::fs::remove_file(&there)?;
         }
     }
-    entry.unpack_in(destination)?;
+    if entry.unpack_in(destination)? {
+        brought.note(destination, &name);
+    }
     Ok(())
+}
+
+/// Whether two paths, neither of them a symlink, are names of one file.
+#[cfg(unix)]
+fn is_the_same_file(one: &Path, other: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let identity = |path: &Path| {
+        std::fs::symlink_metadata(path).map(|metadata| (metadata.dev(), metadata.ino()))
+    };
+    Ok(identity(one)? == identity(other)?)
+}
+
+#[cfg(not(unix))]
+fn is_the_same_file(one: &Path, other: &Path) -> io::Result<bool> {
+    same_file::is_same_file(one, other)
 }
 
 /// Where in `destination` the entry `name` goes, whatever is there. `None` when the
@@ -427,9 +495,9 @@ fn place_of(destination: &Path, name: &Path) -> Option<PathBuf> {
         .then(|| directory.join(last))
 }
 
-/// The file of the archive that a hard link to `target` is to. It has to be in
-/// `destination` by now, by a path that no symlink is part of.
-fn unpacked_file(destination: &Path, target: &Path) -> io::Result<PathBuf> {
+/// The file of the archive that a hard link to `target` is to. The archive has to
+/// have put it into `destination` by now, by a path that no symlink is part of.
+fn unpacked_file(destination: &Path, target: &Path, brought: &Brought) -> io::Result<PathBuf> {
     let refused = |why: &str| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
     let mut file = destination.to_path_buf();
     let mut kind = None;
@@ -451,7 +519,8 @@ fn unpacked_file(destination: &Path, target: &Path) -> io::Result<PathBuf> {
         }
     }
     match kind {
-        Some(kind) if kind.is_file() => Ok(file),
+        Some(kind) if kind.is_file() && brought.has(destination, &plain(target)) => Ok(file),
+        Some(kind) if kind.is_file() => refused("the archive has no such file before it"),
         _ => refused("it is no file"),
     }
 }
@@ -902,6 +971,60 @@ mod tests {
         assert_eq!(private, SECRET);
     }
 
+    /// Where nothing can be laid over the workspace, the archive is unpacked right into
+    /// it. The files that are there are not the archive's: no hard link is made to them,
+    /// and none is replaced through a symlink.
+    #[test]
+    fn a_hard_link_leaves_the_files_of_the_destination_alone() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let fixture = fixture();
+        let destination = fixture.workspace.canonicalize().unwrap();
+        std::fs::create_dir(destination.join("real")).unwrap();
+        for name in ["own", "tool", "real/own"] {
+            std::fs::write(destination.join(name), "of the job").unwrap();
+        }
+        let link = |builder: &mut tar::Builder<Vec<u8>>, path: &str, target: &str| {
+            link_entry(builder, tar::EntryType::Link, path, Path::new(target));
+        };
+        let unpack = |bytes: Vec<u8>| unpack_tar(&bytes[..], &destination, MOST_CLOSED);
+
+        for target in ["own", "real/own"] {
+            let error = unpack(hostile(|builder| link(builder, "second", target)))
+                .expect_err(target)
+                .to_string();
+            assert!(error.contains("no such file before it"), "{error}");
+            let own = std::fs::metadata(destination.join(target)).unwrap();
+            assert_eq!(own.nlink(), 1, "{target}");
+        }
+
+        let error = unpack(hostile(|builder| {
+            file_entry(builder, "tool", b"tool");
+            link_entry(builder, tar::EntryType::Symlink, "way", Path::new("real"));
+            link(builder, "way/own", "tool");
+        }))
+        .expect_err("a name through a symlink")
+        .to_string();
+        assert!(error.contains("a symlink leads to it"), "{error}");
+        let own = std::fs::read(destination.join("real/own")).unwrap();
+        assert_eq!(own, b"of the job");
+
+        // One that the archive has replaced is its own, and so is a link to it.
+        unpack(hostile(|builder| {
+            file_entry(builder, "tool", b"tool");
+            link(builder, "second", "tool");
+            link(builder, "own", "second");
+        }))
+        .unwrap();
+        for name in ["tool", "second", "own"] {
+            let read = std::fs::read(destination.join(name)).unwrap();
+            assert_eq!(read, b"tool", "{name}");
+        }
+        let file = destination.join("tool");
+        assert!(is_the_same_file(&destination.join("own"), &file).unwrap());
+        assert!(!is_the_same_file(&destination.join("real/own"), &file).unwrap());
+    }
+
     /// Paths that a symlink is part of may be declared as well as the symlink. No link
     /// in the archive is to a file through it, and one whose own name leads to the file
     /// it is to is that file already.
@@ -924,6 +1047,7 @@ mod tests {
             &["app", "store/first", "app/way/tool", "other"][..],
             &["app", "store", "app/way/tool", "other"],
             &["store", "app", "app/way", "other"],
+            &["other", "app", "store", "app/way/tool"],
         ]
         .iter()
         .enumerate()
