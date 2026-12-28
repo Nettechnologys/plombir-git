@@ -3305,15 +3305,15 @@ fn named_group(
     let written = &concurrency.cancel_in_progress;
     let cancels = gitea_actions::expand_for_job(written, context)
         .map_err(|reason| format!("concurrency.cancel-in-progress {reason}"))?;
-    match cancels.trim() {
-        "true" => Ok((group, true)),
-        "false" => Ok((group, false)),
-        "" => Err(format!(
+    match gitea_actions::boolean(&cancels) {
+        Some(cancels) => Ok((group, cancels)),
+        None if cancels.trim().is_empty() => Err(format!(
             "concurrency.cancel-in-progress `{written}` is empty in this run, and must be true or \
              false"
         )),
-        other => Err(format!(
-            "concurrency.cancel-in-progress must be true or false, and `{written}` gives `{other}`"
+        None => Err(format!(
+            "concurrency.cancel-in-progress must be true or false, and `{written}` gives `{}`",
+            cancels.trim()
         )),
     }
 }

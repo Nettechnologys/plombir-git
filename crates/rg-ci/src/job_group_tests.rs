@@ -247,6 +247,14 @@ async fn the_group_of_a_job_is_refused_by_its_key() {
         ("a-${{ inputs.typo }}", "inputs.typo"),
         ("a-${{ needs.test.result }}", "needs.test.result"),
         ("a-${{ always() }}", "always"),
+        (
+            "a-${{ success() && 'b' }}",
+            "success() has a meaning only in an `if:`",
+        ),
+        (
+            "{ group: a, cancel-in-progress: \"${{ success() }}\" }",
+            "success() has a meaning only in an `if:`",
+        ),
         ("a-${{ 'open }}", "concurrency.group"),
         (
             "{ group: a, cancel-in-progress: \"${{ env.NAME == 'x' }}\" }",
@@ -312,6 +320,12 @@ jobs:
       group: a
       cancel-in-progress: ${{ needs.probe.result }}
     steps: [{ run: 'true' }]
+  shouted:
+    needs: probe
+    concurrency:
+      group: b
+      cancel-in-progress: ${{ ' TRUE ' }}
+    steps: [{ run: 'true' }]
   own:
     needs: probe
     concurrency: { group: WHOLE, cancel-in-progress: true }
@@ -334,6 +348,7 @@ jobs:
         ("empty", "failed", "is empty in this run"),
         ("long", "failed", "256 characters long"),
         ("sometimes", "failed", "gives `success`"),
+        ("shouted", "success", ""),
         ("own", "failed", "of its own pipeline"),
         ("skipped", "skipped", "is false"),
         ("beside", "success", ""),

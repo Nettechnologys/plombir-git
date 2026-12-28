@@ -1778,7 +1778,7 @@ impl<'de> Deserialize<'de> for CancelInProgress {
 /// The boolean a text is, whether the file has it or an expression gives it. The
 /// spellings are those YAML has for one, which are all that GitHub takes; there a text
 /// is no boolean, but `vars.*` and `github.event.inputs.*` hold nothing else.
-fn boolean(text: &str) -> Option<bool> {
+pub(crate) fn boolean(text: &str) -> Option<bool> {
     match text.trim() {
         "true" | "True" | "TRUE" => Some(true),
         "false" | "False" | "FALSE" => Some(false),
@@ -2615,6 +2615,12 @@ fn unsupported_job_groups(workflow: &GiteaWorkflow) -> Vec<String> {
             ("cancel-in-progress", cancel),
         ] {
             for expression in workflow_expressions(text) {
+                if let Err(reason) = refuse_status_functions(&expression) {
+                    problems.push(format!(
+                        "{job_name}: concurrency.{key} `{expression}`: {reason}"
+                    ));
+                    continue;
+                }
                 if let Err(error) = rg_process::ci_condition::validate_value(&expression, known) {
                     problems.push(format!(
                         "{job_name}: concurrency.{key} `{expression}`: {error:#}. It may read \
