@@ -152,6 +152,12 @@ This project records user-facing changes here. The format follows
   attachments of others, nor holds them up.
 - A runner is told of every job it was given, also of one claimed at the very end of its
   poll. A job claimed for a runner that has left goes back to the queue at once.
+- A runner is told the attempt of the job it was given, also when the job was handed out
+  and came back while the answer was prepared.
+- An artifact is not published if its job was canceled or handed out again while the
+  server read the archive.
+- A pipeline that ends while a runner asks for work, or because the runner of an agent
+  run is gone, sends its webhook and notifications, once.
 - The image registry, package downloads, Git over HTTP and SSH, and LFS downloads stay
   with the repository a request was let in to when that repository is renamed meanwhile.
 - A layer is mounted from another repository only if that repository has it on record;
