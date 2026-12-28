@@ -357,6 +357,7 @@ pub struct StateOverrides {
     /// on purpose needs one of its own: the process-wide one is shared with
     /// every other test of this binary that runs git over HTTP.
     pub git_sessions: Option<&'static rg_core::git_sessions::GitSessionLimiter>,
+    pub git_bodies: Option<&'static rg_core::git_sessions::GitBodyRoom>,
     /// `[server].external_url` for this state. The default leaves it unset,
     /// so client-facing URLs come from the request `Host`.
     pub external_url: Option<String>,
@@ -458,6 +459,9 @@ pub fn build_test_app_state_with(
         git_sessions: overrides
             .git_sessions
             .unwrap_or_else(rg_core::git_sessions::global),
+        git_bodies: overrides
+            .git_bodies
+            .unwrap_or_else(rg_core::git_sessions::GitBodyRoom::global),
         instance_keys: overrides.instance_keys.unwrap_or_else(|| {
             Arc::new(rg_core::auth::instance_key::InstanceKeys::fixed(
                 rg_core::auth::instance_key::KeyRing::single(
