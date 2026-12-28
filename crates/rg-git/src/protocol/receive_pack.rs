@@ -20,6 +20,10 @@ use crate::refname::{check_new_refname_length, validate_refname};
 use crate::sideband;
 use crate::signatures::CheckEnd;
 
+mod arrived;
+use arrived::{is_out_of_room, NO_ROOM};
+pub use arrived::{ArrivedPush, PublishedPush};
+
 pub use super::locked_paths::LockCheckTooLong;
 
 pub(super) const NULL_SHA1: &str = "0000000000000000000000000000000000000000";
@@ -119,11 +123,8 @@ pub struct PushPolicy {
     /// Keeps the objects of the repository from being deleted while a push that
     /// puts a ref on some of them is read, checked and published.
     pub keep_objects: Option<std::sync::Arc<dyn KeepObjects>>,
-    /// For a policy loaded long before the push arrives: asked once all of it
-    /// has been read, and what it answers is what the refs are held to.
-    pub reload: Option<std::sync::Arc<dyn ReloadPolicy>>,
-    /// Asked once the commands of the push are there, before anything is run for
-    /// it. A push it turns away moves no ref.
+    /// Asked once the commands of a push over SSH are there ([`ArrivedPush::receive`]),
+    /// before anything is run for it. A push it turns away moves no ref.
     pub admission: Option<std::sync::Arc<dyn AdmitPush>>,
 }
 
@@ -136,22 +137,6 @@ pub trait AdmitPush: Send + Sync + std::fmt::Debug {
     /// last ref write outlives a handler that is cancelled.
     fn admit(&self) -> std::result::Result<(), String>;
 }
-
-/// Decides again what a push may do ([`PushPolicy::reload`]).
-pub trait ReloadPolicy: Send + Sync + std::fmt::Debug {
-    /// The policy that stands now, or why this pusher may push nothing here any
-    /// more, in words for the pusher. An error is the server's failure.
-    fn reload(&self) -> ReloadedPolicy<'_>;
-}
-
-/// What [`ReloadPolicy::reload`] answers.
-pub type ReloadedPolicy<'a> = std::pin::Pin<
-    Box<
-        dyn std::future::Future<Output = Result<std::result::Result<PushPolicy, String>>>
-            + Send
-            + 'a,
-    >,
->;
 
 /// The caller's own step between the last check of a push and its first ref
 /// write ([`PushPolicy::before_publish`]).
@@ -331,23 +316,10 @@ pub struct ReceivePackOutcome {
     pub report_status: Result<()>,
 }
 
-/// Handle receive-pack with a single bidirectional stream (SSH mode), with a
-/// caller-provided pre-receive validator.
-///
-/// Takes a mutable reference so the caller can send exit-status before dropping
-/// the stream. Returns the [`ReceivePackOutcome`] of the push: the ref updates
-/// that were processed, plus whether the client got its report-status.
-///
-/// The validator receives the parsed ref update commands before pack indexing
-/// and before any ref is written. It can mark individual updates as `error`
-/// while leaving allowed updates as `ok`.
-///
-/// There is deliberately no validator-free twin. There used to be, and the SSH
-/// transport reached for it whenever it had no protection context — which is to
-/// say it ran the push with no branch and no tag protection at all. Passing
-/// `PushPolicy::default()` says the same thing at the call site, where it is
-/// visible (card_6cb7471a52b2).
-pub async fn handle_receive_pack_stream_with_rejections<S>(
+/// Both halves of a push over SSH at once, for a test to which it does not matter who
+/// keeps the repository between them.
+#[cfg(test)]
+async fn handle_receive_pack_stream_with_rejections<S>(
     repo_path: &Path,
     stream: &mut S,
     policy: PushPolicy,
@@ -356,7 +328,9 @@ pub async fn handle_receive_pack_stream_with_rejections<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    do_receive_pack_stream_with_rejections(repo_path, stream, policy, applied).await
+    let arrived = ArrivedPush::receive(repo_path, stream, &std::env::temp_dir(), &policy).await?;
+    let published = arrived.publish(repo_path, &policy, applied).await?;
+    Ok(published.report(stream).await)
 }
 
 /// Handle receive-pack for HTTP mode with a caller-provided pre-receive validator.
@@ -384,46 +358,6 @@ where
     // *beside* the applied updates rather than through `?` — see
     // [`ReceivePackOutcome`].
     let report_status = send_response(&mut writer, &ref_updates, report, refusal.as_deref()).await;
-    Ok(ReceivePackOutcome {
-        ref_updates,
-        report_status,
-    })
-}
-
-/// Internal: SSH mode implementation with single stream type.
-async fn do_receive_pack_stream_with_rejections<S>(
-    repo_path: &Path,
-    stream: &mut S,
-    policy: PushPolicy,
-    applied: &AppliedRefUpdates,
-) -> Result<ReceivePackOutcome>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let repo_path_for_refs = repo_path.to_path_buf();
-    let ref_list = crate::ref_advertisement::run_blocking_ref_read(move || {
-        build_ref_list(&repo_path_for_refs)
-    })
-    .await?;
-    let ad = build_ref_advertisement(&ref_list, "git-receive-pack");
-    for pkt in &ad {
-        write_pkt_line(stream, pkt).await?;
-    }
-    write_flush(stream).await?;
-
-    let ReceivedPush {
-        updates: ref_updates,
-        report,
-        refusal,
-    } = {
-        let mut reader = BufReader::new(&mut *stream);
-        process_push_with_rejections(repo_path, &mut reader, &policy, applied).await?
-    };
-
-    // Point of no return crossed above, exactly as on the HTTP twin: the
-    // report-status write is reported beside the applied updates instead of
-    // taking them down with it (see [`ReceivePackOutcome`]).
-    let report_status = send_response(stream, &ref_updates, report, refusal.as_deref()).await;
     Ok(ReceivePackOutcome {
         ref_updates,
         report_status,
@@ -1003,15 +937,24 @@ async fn process_push_with_rejections<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut commands = read_update_commands(reader).await?;
-    let pack_follows = commands.pack_follows;
+    let commands = read_update_commands(reader).await?;
+    carry_out(repo_path, reader, commands, policy, applied).await
+}
 
-    // A client that has nothing to push needs nothing.
-    let refusal = commands.refusal.take().or_else(|| match &policy.admission {
-        Some(admission) if !commands.updates.is_empty() => admission.admit().err(),
-        _ => None,
-    });
-    if let Some(reason) = refusal {
+/// The part of a push after its commands. The pack, if one follows them, is what
+/// `reader` has next.
+async fn carry_out<R>(
+    repo_path: &Path,
+    reader: &mut BufReader<R>,
+    mut commands: CommandList,
+    policy: &PushPolicy,
+    applied: &AppliedRefUpdates,
+) -> Result<ReceivedPush>
+where
+    R: AsyncRead + Unpin,
+{
+    let pack_follows = commands.pack_follows;
+    if let Some(reason) = commands.refusal.take() {
         tracing::warn!(refusal = %reason, "git receive-pack request refused");
         if pack_follows {
             // Best effort: the refusal is already decided, and a client that
@@ -1040,8 +983,15 @@ where
     // looked up in the repository.
     match keep_objects(repo_path, &commands.updates, policy).await {
         Ok(kept) => {
+            let (updates, report) = (commands.updates.clone(), commands.report);
             let receive = receive_and_publish(repo_path, reader, commands, policy, applied);
-            under(kept, receive).await
+            match under(kept, receive).await {
+                Err(error) if applied.lock().is_empty() && is_out_of_room(&error) => {
+                    tracing::error!(error = %format!("{error:#}"), "no room for a push");
+                    Ok(refused_push(updates, report, NO_ROOM.to_string()))
+                }
+                received => received,
+            }
         }
         Err(error) => {
             let Some(refusal) = super::client_refusal(&error) else {
@@ -1118,19 +1068,6 @@ where
         Some(incoming)
     };
 
-    // Everything of the client's has been read: from here on the push takes as
-    // long as the server does.
-    let reloaded = match &policy.reload {
-        Some(source) => match source.reload().await? {
-            Ok(current) => {
-                updates = enforce_ref_rules_off_worker(repo_path, updates, &current).await?;
-                Some(current)
-            }
-            Err(reason) => return Ok(refused_push(updates, report, reason)),
-        },
-        None => None,
-    };
-    let policy = reloaded.as_ref().unwrap_or(policy);
     updates = check_and_write_refs(repo_path, updates, policy, incoming, Some(applied)).await?;
     if shallow && writes_objects {
         name_shallow_updates(&mut updates);
@@ -1530,9 +1467,17 @@ where
 
     let stdin = index_pack.stdin.as_mut().context("no stdin")?;
 
-    copy_pack_with_limit(&mut OnePack::new(reader), stdin, MAX_PACK_INPUT_BYTES).await?;
-    // stdin is automatically closed when dropped (end of scope)
+    let copied = copy_pack_with_limit(&mut OnePack::new(reader), stdin, MAX_PACK_INPUT_BYTES).await;
+    // A git that gives up stops reading, and says why on its way out.
+    let gave_up = match copied {
+        Ok(_) => None,
+        Err(error) => match error.downcast_ref::<std::io::Error>() {
+            Some(cause) if cause.kind() == std::io::ErrorKind::BrokenPipe => Some(error),
+            _ => return Err(error),
+        },
+    };
 
+    // Closes its stdin first.
     let status = index_pack.wait().await?;
     if !status.success() {
         let stderr = index_pack.stderr.take();
@@ -1549,7 +1494,7 @@ where
         }
         bail!("git index-pack failed with status {}", status);
     }
-    Ok(())
+    gave_up.map_or(Ok(()), Err)
 }
 
 /// What the pusher hears at [`MAX_INDEXER_ALLOCATION_BYTES`].
@@ -5316,6 +5261,34 @@ mod push_policy_tests {
 
         let taken = push_real_pack(&served.bare, &served.base, &next, &pack, &policy).await;
         assert_eq!(outcome(&taken, "refs/heads/main").status, "ok");
+    }
+
+    /// Git ends without reading the rest of the pack when it cannot store it, on a full
+    /// disk for one. What it says is the reason, not that its stdin is closed.
+    #[tokio::test]
+    async fn a_git_that_gives_up_in_the_middle_of_a_pack_is_heard_out() {
+        let served = Served::new();
+        let mut state = 1_u64;
+        let noise: String = std::iter::repeat_with(|| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            format!("{state:016x}")
+        })
+        .take(1 << 16)
+        .collect();
+        commit(&served.work, "noise.txt", &noise);
+        let pack = pack_from(&served.work);
+        assert!(pack.len() > 1 << 18, "more than a pipe holds");
+
+        let incoming = IncomingObjects::new(&served.bare).unwrap();
+        let packs = Path::new(&incoming.objects).join("pack");
+        std::fs::remove_dir(&packs).ok();
+        std::fs::write(&packs, "").unwrap();
+        let mut reader = BufReader::new(Cursor::new(pack));
+        let failed = super::index_pack_via_git(&served.bare, &mut reader, &incoming).await;
+        let said = format!("{:#}", failed.unwrap_err());
+        assert!(said.contains("Not a directory"), "{said}");
     }
 
     #[tokio::test]

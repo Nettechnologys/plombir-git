@@ -296,6 +296,15 @@ It must be converted to a complete pack with `--fix-thin`:
 git -C <repo_path> index-pack --fix-thin --stdin
 ```
 
+Over both transports the push is first received whole, into a file under
+`<repo_root>/.tmp/git-requests`: a client may take hours, and the repository can be
+renamed meanwhile. Then the server takes the lock of the repository by its id, checks
+that the push still has its address and its right to write, and only then indexes the
+pack in a quarantine among the repository's objects, checks it and writes the refs
+(`ArrivedPush` for SSH, `handle_git_receive_pack` for HTTP). Nothing of a push is in a
+repository before that. A push that finds the disk full, in either place, is refused
+with that reason and moves no ref.
+
 **Experimental native path (opt-in, default off).** Setting
 `PLOMBIR_GIT_NATIVE_INDEX_PACK=true` makes receive-pack index the
 incoming pack in-process via `gix_pack::Bundle::write_to_directory` instead of
@@ -399,7 +408,7 @@ report-status report-status-v2 side-band-64k agent=plombir-git/0.1
 russh::server::Server::new_client()  -> create SshHandler
 SshHandler::channel_open_session()   -> store the Channel under its ChannelId
 SshHandler::exec_request()           -> parse the git command, take THAT channel, tokio::spawn
-  |-- handle_upload_pack_stream() or handle_receive_pack_stream()
+  |-- handle_upload_pack_stream() or receive_push()
     |-- exit_status_request()        -> send exit code
     |-- stream.shutdown()            -> send SSH EOF
     |-- stream drop                  -> channel close

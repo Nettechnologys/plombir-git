@@ -530,11 +530,13 @@ seconds for that to end, and then answers `503`: it can be repeated as it is. It
 is not a `409`, because `twine --skip-existing` and `nuget push --skip-duplicate`
 take that for a version that is already published.
 
-A `git push` over HTTP goes the same way. While its commits are arriving the
+A `git push` goes the same way. While its commits are arriving the
 repository can be renamed, and the push is refused then if its address is no longer
 the repository's. From when they are all there until the branches are written, a
 rename, transfer or deletion answers `409`. A push that meets one of these, or an
-import into the repository, waits up to ten seconds and is then refused with `503`.
+import into the repository, waits up to ten seconds and is then refused: over HTTP
+with `503`, over SSH with the reason in the answer git prints. Nothing of a refused
+push is written, and it can be repeated.
 
 ## Tech stack
 

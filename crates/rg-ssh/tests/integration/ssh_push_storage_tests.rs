@@ -92,6 +92,22 @@ impl Names {
         moved
     }
 
+    /// `git-receive-pack` over the system's ssh, for a push said by hand.
+    fn open_push(&self) -> tokio::process::Child {
+        let (host, port) = self.fixture.server.addr().rsplit_once(':').unwrap();
+        let mut ssh = self.fixture.owner.ssh_command.split(' ');
+        tokio::process::Command::new(ssh.next().unwrap())
+            .args(ssh)
+            .args(["-p", port, &format!("git@{host}")])
+            .arg("git-receive-pack '/owner/policy.git'")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
     fn branches(&self, name: &str) -> Vec<String> {
         let args = ["for-each-ref", "--format=%(refname:short)", "refs/heads"];
         let listed = git(&self.bare(name), &args, None);
@@ -188,17 +204,7 @@ async fn a_push_is_written_to_the_repository_whose_access_was_checked() {
 async fn a_push_that_arrives_leaves_nothing_in_a_repository_that_takes_the_name() {
     let names = names(300).await;
     let (request, _) = push_of_one_commit();
-    let (host, port) = names.fixture.server.addr().rsplit_once(':').unwrap();
-    let mut ssh = names.fixture.owner.ssh_command.split(' ');
-    let mut client = tokio::process::Command::new(ssh.next().unwrap())
-        .args(ssh)
-        .args(["-p", port, &format!("git@{host}")])
-        .arg("git-receive-pack '/owner/policy.git'")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut client = names.open_push();
     let mut say = client.stdin.take().unwrap();
     let (begun, rest) = request.split_at(request.len() - 10);
     say.write_all(begun).await.unwrap();
@@ -272,4 +278,82 @@ async fn a_push_that_ran_out_of_time_keeps_the_repository_until_it_is_done() {
     assert!(!pushed.success, "{}", pushed.output);
     std::fs::remove_file(in_the_way).unwrap();
     assert!(names.swap().await, "the push still has the repository");
+}
+
+/// The sizes of the files without a name in which pushes to the server of this test
+/// wait to be all there.
+#[cfg(target_os = "linux")]
+fn arriving(root: &Path) -> Vec<u64> {
+    let staging = rg_core::staging::StagingArea::GitRequests.path_in(root);
+    let open = std::fs::read_dir("/proc/self/fd").unwrap();
+    open.filter_map(|file| {
+        let file = file.unwrap().path();
+        let is_ours = std::fs::read_link(&file).is_ok_and(|to| to.starts_with(&staging));
+        is_ours.then(|| std::fs::metadata(&file).ok()).flatten()
+    })
+    .map(|file| file.len())
+    .collect()
+}
+
+/// What has arrived of a push goes with it at once. Nothing of it has a name, so a
+/// server that is killed leaves nothing either.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_that_does_not_end_leaves_nothing_on_the_disk() {
+    const BUDGET: u64 = 4;
+    let (request, _) = push_of_one_commit();
+    let names = names(BUDGET).await;
+    for end in ["the client goes", "the time is up"] {
+        let mut client = names.open_push();
+        let mut say = client.stdin.take().unwrap();
+        say.write_all(&request[..request.len() - 10]).await.unwrap();
+        say.flush().await.unwrap();
+        let until = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !arriving(&names.root).iter().any(|size| *size > 0) {
+            assert!(
+                tokio::time::Instant::now() < until,
+                "{end}: nothing arrives"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let staging = rg_core::staging::StagingArea::GitRequests.path_in(&names.root);
+        assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0, "{end}");
+
+        let mut most = Duration::from_secs(BUDGET + 3);
+        if end == "the client goes" {
+            client.kill().await.unwrap();
+            most = Duration::from_secs(BUDGET / 2);
+        }
+        let ended = tokio::time::Instant::now();
+        while !arriving(&names.root).is_empty() {
+            assert!(ended.elapsed() < most, "{end}: the file is still there");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// A push is kept on the disk only while it has a place among the git sessions of the
+/// server, so there are never more of them than of those, however slow the clients.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_that_finds_no_place_is_not_kept() {
+    let (request, _) = push_of_one_commit();
+    let names = names(300).await;
+    let sessions = rg_core::git_sessions::global();
+    let taken: Vec<_> = std::iter::from_fn(|| sessions.try_acquire(None).ok()).collect();
+    assert!(!taken.is_empty());
+
+    let mut client = names.open_push();
+    let mut say = client.stdin.take().unwrap();
+    say.write_all(&request[..request.len() - 10]).await.unwrap();
+    say.flush().await.unwrap();
+    for _ in 0..50 {
+        assert_eq!(arriving(&names.root), Vec::<u64>::new());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    say.write_all(&request[request.len() - 10..]).await.unwrap();
+    drop(say);
+    let answer = client.wait_with_output().await.unwrap();
+    let answer = String::from_utf8_lossy(&answer.stdout).into_owned();
+    assert!(answer.contains("as many git operations"), "{answer}");
 }
