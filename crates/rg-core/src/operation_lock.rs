@@ -311,6 +311,17 @@ impl OperationLock {
         async move { HELD.scope(self.clone(), operation).await }
     }
 
+    /// [`Self::scope`] for an `operation` of another crate that may be dropped before
+    /// it is done. A step that blocks goes on then, and keeps the lock until it ends
+    /// (`rg_process::run_blocking`).
+    pub fn scope_with_steps<F: Future>(
+        &self,
+        operation: F,
+    ) -> impl Future<Output = F::Output> + use<'_, F> {
+        let steps = rg_process::work_lock::WorkLock::new(self.file(), self.clone());
+        self.scope(steps.scope(operation))
+    }
+
     /// The locked file, for a child process that is to hold the lock too should
     /// this one be killed. Nothing where the file system has no locks.
     pub fn file(&self) -> Option<Arc<File>> {

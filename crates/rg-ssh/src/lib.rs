@@ -1412,7 +1412,7 @@ impl OpenPush {
 /// It arrives in its client's time, and nothing of it is in the repository meanwhile,
 /// which can be renamed. Then the repository is kept in place until the refs are
 /// written, not until the client has heard of it. If the time of the push is up before
-/// that, whatever still writes keeps it (`rg_process::run_blocking`).
+/// that, the step that still writes keeps it.
 async fn receive_push(
     opened: &std::path::Path,
     stream: &mut IdleTimeout<ChannelStream<Msg>>,
@@ -1430,7 +1430,7 @@ async fn receive_push(
     let published = match place {
         Ok(Some(place)) => {
             let publish = arrived.publish(&place.directory, &place.policy, applied);
-            place.lock.scope(publish).await?
+            place.lock.scope_with_steps(publish).await?
         }
         Ok(None) => arrived.publish(opened, &policy, applied).await?,
         Err(reason) => {
