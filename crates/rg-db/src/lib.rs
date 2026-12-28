@@ -909,6 +909,15 @@ where
     }
 }
 
+/// Roll back a transaction whose write failed with an error that is still to be
+/// told apart by the caller. A lost connection fails both, and the first error is
+/// the one that says so: this one is only logged.
+pub(crate) async fn roll_back_failed(transaction: sea_orm::DatabaseTransaction, what: &str) {
+    if let Err(error) = transaction.rollback().await {
+        tracing::error!(%error, "could not roll back {what} that was not written");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
