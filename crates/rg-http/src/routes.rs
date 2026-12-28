@@ -82,13 +82,20 @@ const LFS_PROTOCOL: Access = Foreign(Handler {
     ],
     note: "Git LFS batch protocol: per-operation gate, own envelope",
 });
-/// The LFS File Locking API gates in its handlers because the protocol
-/// spells its own refusals and the gate differs per operation: listing reads,
-/// locking, verifying and unlocking write, and a forced unlock administers.
-const LFS_LOCKS: Access = Foreign(Handler {
+/// The LFS File Locking API gates in its own module because the protocol
+/// spells its own refusals. Anybody who may read the repository may list its
+/// locks.
+const LFS_LOCKS_READ: Access = Foreign(Handler {
     module: "api/lfs_locks.rs",
-    gates: &["check_read_for", "check_write_for", "check_admin_for"],
-    note: "Git LFS locking protocol: per-operation gate, own envelope",
+    gates: &["check_read_for"],
+    note: "Git LFS locking protocol: read gate, own envelope",
+});
+/// Locking, verifying and unlocking write. That a forced unlock also asks for
+/// an administrator is no gate of the route: it is asked of that request alone.
+const LFS_LOCKS_WRITE: Access = Foreign(Handler {
+    module: "api/lfs_locks.rs",
+    gates: &["check_write_for"],
+    note: "Git LFS locking protocol: write gate, own envelope",
 });
 const RUNNER_TOKEN: Access = Foreign(Middleware {
     layer: RUNNER_AUTH_LAYER,
@@ -1998,24 +2005,24 @@ pub(crate) fn build_all_routes(
             &lfs_upload_limit,
         )
         .post_with(
-            LFS_LOCKS,
+            LFS_LOCKS_WRITE,
             "/repos/{owner}/{name}/lfs/locks",
             api::lfs_locks::create_lock,
             &lfs_message,
         )
         .get(
-            LFS_LOCKS,
+            LFS_LOCKS_READ,
             "/repos/{owner}/{name}/lfs/locks",
             api::lfs_locks::list_locks,
         )
         .post_with(
-            LFS_LOCKS,
+            LFS_LOCKS_WRITE,
             "/repos/{owner}/{name}/lfs/locks/verify",
             api::lfs_locks::verify_locks,
             &lfs_message,
         )
         .post_with(
-            LFS_LOCKS,
+            LFS_LOCKS_WRITE,
             "/repos/{owner}/{name}/lfs/locks/{id}/unlock",
             api::lfs_locks::unlock,
             &lfs_message,
