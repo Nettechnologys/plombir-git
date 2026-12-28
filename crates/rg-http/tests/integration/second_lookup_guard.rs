@@ -27,6 +27,8 @@ const LOOKUPS: &[&str] = &[
     "find_repo_and_namespace_by_owner_name",
     "find_repo_and_namespace_for_registry",
     "find_personal_by_owner_and_name",
+    "find_by_org_and_name",
+    "find_decided_in_namespace",
     "find_in_namespace_by_name_key",
     "find_in_namespace_in_any_case",
 ];
