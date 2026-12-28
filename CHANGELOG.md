@@ -39,13 +39,28 @@ This project records user-facing changes here. The format follows
 - A JavaScript action may name its inputs and what it saves as on GitHub, `foo.bar`
   for one. When a step does not start because a variable is too long, the log names
   the variable.
+- Every webhook body names who did what it tells of, in `sender`:
+  `{"id": 7, "login": "alice"}`, or `null` when nobody did, as with a deploy key or
+  a schedule. For auto-merge and the merge queue that is whoever asked for the merge.
+- Removing somebody from a team, deleting a team, lowering a role and leaving an
+  organization show the keys, webhooks, mirrors and bots that would go on working,
+  and offer to revoke them. Removing a member did so already.
+- The tool caches of all branches together have one limit of disk space:
+  `[ci].tool_cache_max_mb` for the server's own runner, and `tool_cache_max_mb` or
+  `--tool-cache-max-mb` for `plombir-git-runner`. It is 20 GiB by default, and `0` is
+  no limit. The cache unused for longest goes first, that of a default branch last,
+  and one that a job works with never.
+- `[timeouts].remote_transfer_secs` (18000) and
+  `[timeouts].remote_transfer_idle_secs` (300) limit how long a fetch from another
+  server or a push to one may take.
 
 ### Changed
 
-- Two migrations run on the first start: `m20261227_000001_comment_reactions`
-  creates the table `comment_reactions`, and
-  `m20261227_000010_runner_job_stops_heard_at` adds a column to `runner_job_stops`,
-  which is small.
+- Five migrations run on the first start. `m20261227_000001_comment_reactions` and
+  `m20261228_000001_repository_purges` create a table each. The others add a column:
+  `m20261227_000010_runner_job_stops_heard_at` to `runner_job_stops`,
+  `m20261228_000010_mirror_timed_out_passes` to `mirrors` and `push_mirrors`, and
+  `m20261228_000020_pipelines_name_their_sender` to `pipelines`.
 - Update `plombir-git-runner` with the server. The runner protocol is still 10, so
   a runner of 0.5.0 goes on taking jobs, but what a runner decides stays as it was
   until it is updated: an unusable cache or artifact in the middle of a job, an
@@ -54,6 +69,15 @@ This project records user-facing changes here. The format follows
   of a JavaScript action.
 - Tool caches follow the number of a repository and no longer its name. Each is
   filled anew once after the update.
+- `plombir-git-runner` starts, and runs a job, only where its directories under
+  `TMPDIR` belong to its own account and not everybody may write to them. It takes
+  the right to write from the group unless `state_permissions` is
+  `"group-writable"`. If it does not start, give it a `TMPDIR` of its own.
+- A mirror whose remote ran out of time is left alone for longer each time, up to
+  24 hours. "Sync now" still starts a pass at once.
+- Deleting an account deletes the issues, pull requests, comments and attachments of
+  its repositories with it. They used to stay in the database, where nobody could
+  reach them. Those of accounts deleted earlier are left as they are.
 - **Behaviour change (CI):** a job fails when `actions/upload-artifact` or
   `actions/cache` comes out without a usable name, key or path after an earlier
   step, or when its `if:` cannot be read there. It used to stay green with nothing
@@ -115,9 +139,16 @@ This project records user-facing changes here. The format follows
   again. One that is called off before its merge has begun does not take place.
 - Canceling the pipeline of a merge group moves the merge queue on at once. It
   waited for up to ten minutes.
+  So it does when a newer pipeline of the same `concurrency` group cancels it.
+- A pipeline of an older commit that starts late no longer cancels the pipeline of a
+  newer one in its `concurrency` group, nor takes its place in the queue. It is
+  listed as canceled, with the reason in the log of its jobs.
+- A pipeline that failed before its first job is written again after a deadlock of
+  the database.
 - The default branch that a clone gets and the one the pages show are the same
   again after a rename, a change of the default branch or a first push was
-  interrupted.
+  interrupted, also when the server was killed. It looks at every repository when it
+  starts, and once a day.
 - A file that is uploaded to a release while the release is deleted no longer stays
   on disk.
 - Time in which the server was stopped, or could not reach its database, no longer
@@ -134,8 +165,7 @@ This project records user-facing changes here. The format follows
   and not only at the next start.
 - A cache or an artifact stores a file that has several names once, and many deep
   trees at a time no longer use up the open files of a runner.
-- A runner that cannot work in its directory for jobs, because another account made
-  it, does not start and says what to do. It used to fail every job.
+- `plombir-git-runner` compiles for Windows again.
 - The notifications page sends a reader who is not signed in to the login page.
 - The message that something could not be read goes away once it has been read, on
   the pages of pipelines, logged time and agent tokens.
@@ -146,6 +176,10 @@ This project records user-facing changes here. The format follows
   and of a `docker` command that prints too much only the length is shown.
 - An open page is built anew when its account signs out or another tab signs in to
   a different one, so nothing it had read for the previous account stays on it.
+- A key, webhook, mirror, collaborator, member or team that is added, and a role that
+  is changed, while the right to do so is being taken away is refused.
+- The bots of a private organization are named in the list of what somebody leaves
+  behind in a repository only to those who may see its members.
 - A sign-in with a second factor is recorded only for the account as it was when the
   code was checked. When the account is locked or changed meanwhile, the sign-in is
   refused and leaves its failure counter and the time of its last sign-in alone.
