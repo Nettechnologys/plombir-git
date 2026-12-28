@@ -378,8 +378,7 @@ async fn a_refused_workflow_file_holds_a_protected_branch() {
         create_protection(
             &ran.db,
             None,
-            "step-owner",
-            "steps",
+            ran.repo_id,
             "main".to_owned(),
             true,
             true,
