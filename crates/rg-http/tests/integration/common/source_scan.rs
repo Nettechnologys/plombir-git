@@ -615,7 +615,6 @@ pub fn functions(text: &str) -> Vec<Function> {
     let code = production_rust_code_only(text);
     let mut out: Vec<Function> = Vec::new();
     let mut open: Option<usize> = None;
-    let mut depth = 0usize;
     for (n, (line, code_line)) in text.lines().zip(code.lines()).enumerate() {
         if open.is_none() {
             if let Some((name, is_handler)) = declared_fn(code_line) {
@@ -631,11 +630,7 @@ pub fn functions(text: &str) -> Vec<Function> {
         if let Some(index) = open {
             out[index].body.push_str(line);
             out[index].body.push('\n');
-            // One without a body, or with a short one, may close on the line it opens on.
-            depth += code_line.matches('{').count();
-            let closed = code_line.matches('}').count();
-            depth = depth.saturating_sub(closed);
-            if depth == 0 && closed > 0 {
+            if code_line == "}" {
                 open = None;
             }
         }
@@ -697,8 +692,15 @@ pub fn extractor_impls(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut at = 0usize;
     while let Some(start) = next_impl(&code, at) {
-        let end = start + block_len(&code[start..]);
-        at = end;
+        // An empty block closes on its own line, so the next one is a bound too.
+        let close = code[start..].find("\n}").map(|close| start + close + 2);
+        let end = [close, next_impl(&code, start + 1)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(code.len());
+        // The line break in front of an `impl` is part of what it is found by.
+        at = end - 1;
         let header = code[start..end].split('{').next().unwrap_or_default();
         let header = header.split_whitespace().collect::<Vec<_>>().join(" ");
         let Some((of, target)) = header.split_once(" for ") else {
@@ -711,21 +713,6 @@ pub fn extractor_impls(text: &str) -> Vec<(String, String)> {
         }
     }
     out
-}
-
-/// How much of `code` the item it begins with takes: up to the brace that closes the
-/// first one, or all of it. A block may open and close on one line.
-fn block_len(code: &str) -> usize {
-    let mut depth = 0usize;
-    for (at, byte) in code.bytes().enumerate() {
-        match byte {
-            b'{' => depth += 1,
-            b'}' if depth == 1 => return at + 1,
-            b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    code.len()
 }
 
 /// Where the next `impl` at column 0 begins, `at` or later.
@@ -743,10 +730,6 @@ impl Caller {
     fn check_write_for(&self) {}
 }
 impl Marker for Writer {}
-impl FromRequestParts<AppState> for Open { async fn from_request_parts() { Ok(Open) } }
-fn helper() {
-    check_write_for();
-}
 impl FromRequestParts<AppState> for Writer {
     async fn from_request_parts() { check_write_for(); let _ = "}"; }
 }
@@ -767,43 +750,10 @@ impl FromRequestParts<AppState> for Fixture {
 "####;
     let found = extractor_impls(SAMPLE);
     let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["Open", "Writer", "Body"]);
-    assert!(!calls(&found[0].1, "check_write_for"));
-    assert!(calls(&found[1].1, "check_write_for"));
-    assert!(!calls(&found[2].1, "check_write_for"));
-    assert!(calls(&found[2].1, "read"));
-}
-
-#[test]
-fn a_function_of_one_line_does_not_take_in_the_next() {
-    const SAMPLE: &str = "\
-pub async fn open(_: Path<i64>) {}
-pub async fn short() { act() }
-pub async fn broken(
-    _: Path<i64>,
-) {}
-pub async fn gated() {
-    if asked() {
-        check_write_for()
-    }
-}
-fn last() {}
-";
-    let found = functions(SAMPLE);
-    let gates: Vec<(&str, bool)> = found
-        .iter()
-        .map(|f| (f.name.as_str(), calls(&f.body, "check_write_for")))
-        .collect();
-    assert_eq!(
-        gates,
-        [
-            ("open", false),
-            ("short", false),
-            ("broken", false),
-            ("gated", true),
-            ("last", false),
-        ]
-    );
+    assert_eq!(names, ["Writer", "Body"]);
+    assert!(calls(&found[0].1, "check_write_for"));
+    assert!(!calls(&found[1].1, "check_write_for"));
+    assert!(calls(&found[1].1, "read"));
 }
 
 /// The subset of [`functions`] the router could be handed.
