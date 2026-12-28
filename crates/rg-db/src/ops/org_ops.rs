@@ -814,24 +814,23 @@ async fn lock_remaining(
     org_id: i64,
     user_id: i64,
 ) -> Result<Remaining> {
-    use crate::entities::user;
-
     let recorded = recorded_owner(transaction, org_id)
         .await?
         .unwrap_or(user_id);
     let owners = other_owners(transaction, org_id, user_id).await?;
-    let staying: Vec<i64> = user::Entity::find()
-        .select_only()
-        .column(user::Column::Id)
-        .filter(user::Column::Id.is_in(owners.iter().copied().chain([recorded])))
-        .filter(user::Column::Id.ne(user_id))
-        .filter(user::Column::DeletedAt.is_null())
-        .order_by_asc(user::Column::Id)
-        .lock_exclusive()
-        .into_tuple()
-        .all(transaction)
-        .await
-        .context("db: lock the accounts that stay")?;
+    let staying: std::collections::HashSet<i64> = crate::namespace_locks::lock_accounts(
+        transaction,
+        owners
+            .iter()
+            .copied()
+            .chain([recorded])
+            .filter(|account| *account != user_id),
+    )
+    .await?
+    .into_values()
+    .filter(|account| account.deleted_at.is_none())
+    .map(|account| account.id)
+    .collect();
     Ok(Remaining {
         recorded,
         recorded_stays: staying.contains(&recorded),
