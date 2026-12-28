@@ -2205,8 +2205,7 @@ pub(super) async fn say(pools: &crate::db::Db, speaker: &Speaker, place: Place<'
     let said = match place {
         Place::Issue(issue) => crate::issue::service::add_comment(
             pools,
-            &speaker.owner,
-            &speaker.name,
+            issue.repo_id,
             issue.number,
             speaker.bot.id,
             body,

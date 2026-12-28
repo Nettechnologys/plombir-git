@@ -521,20 +521,34 @@ const CANONICAL_DECOY: &str =
 fn rg_core_resolve_repo_helpers_delegate_to_the_namespace_canon() {
     let rg_core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rg-core/src");
     let mut offenders = Vec::new();
-    let mut helpers_checked = 0usize;
+    let mut helpers = Vec::new();
 
     for path in rust_sources(&rg_core) {
         let source = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        helpers_checked += resolve_repo_helpers(&source).len();
+        let service = path.strip_prefix(&rg_core).unwrap().to_str().unwrap();
+        helpers.extend(
+            resolve_repo_helpers(&source)
+                .iter()
+                .map(|_| service.to_owned()),
+        );
         for line in resolve_repo_offender_lines(&source) {
             offenders.push(format!("{}:{line}", path.display()));
         }
     }
 
-    assert!(
-        helpers_checked >= 6,
-        "only {helpers_checked} production resolve_repo helper(s) found — the source census is not running"
+    helpers.sort();
+    assert_eq!(
+        helpers,
+        [
+            "branch_protection/service.rs",
+            "collaborator/service.rs",
+            "label/service.rs",
+            "pull_request/service.rs",
+            "review/service.rs",
+        ],
+        "the services that look their repository up by name are not these: one that \
+         takes the repository from its caller leaves the list, and none joins it"
     );
     assert!(
         offenders.is_empty(),

@@ -10,13 +10,12 @@
 
 use std::path::Path;
 
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
-};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 
 use crate::common::{
-    build_test_app_state_with, register_full, register_user, setup_test_db, wait_for_listener,
-    StateOverrides,
+    build_test_app_state_with,
+    name_swap::{assert_never_theirs, OURS, THEIRS},
+    register_full, register_user, setup_test_db, wait_for_listener, StateOverrides,
 };
 
 fn git(args: &[&str], cwd: Option<&Path>) {
@@ -2346,33 +2345,11 @@ async fn a_token_cannot_be_created_already_expired() {
     }
 }
 
-/// The repositories `a` and `b` change names, over and over.
-async fn swap_names(db: rg_db::DatabaseConnection, mut a: i64, mut b: i64) {
-    let rename = |id: i64, name: &str| rg_db::entities::repository::ActiveModel {
-        id: Set(id),
-        name: Set(name.to_string()),
-        ..Default::default()
-    };
-    loop {
-        let swap = db.begin().await.unwrap();
-        for (id, name) in [(a, "between"), (b, "app"), (a, "other")] {
-            rename(id, name).update(&swap).await.unwrap();
-        }
-        swap.commit().await.unwrap();
-        std::mem::swap(&mut a, &mut b);
-        tokio::task::yield_now().await;
-    }
-}
-
 /// card_ac5403574079: the allow-list of a token and the gate behind it are about
 /// one repository. The name in the path passes from one to another all the time
 /// here, and the person may read both, but the token was issued for the first.
-///
-/// Every request here goes to a handler that takes the repository from its gate.
-/// One that hands the name on to a service is not covered (card_1e8e51a9cbe8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_confined_token_never_reaches_the_repository_that_took_the_name() {
-    const THEIRS: &str = "not-for-this-token";
     let f = fixture(StateOverrides::default()).await;
     let (status, own) = f
         .post(
@@ -2387,7 +2364,7 @@ async fn a_confined_token_never_reaches_the_repository_that_took_the_name() {
     let token = own["token"].as_str().unwrap();
 
     let mut ids = Vec::new();
-    for (repo, mark) in [("app", "for-this-token"), ("other", THEIRS)] {
+    for (repo, mark) in [("app", OURS), ("other", THEIRS)] {
         let at = format!("/repos/alice/{repo}");
         let described = f
             .http
@@ -2463,32 +2440,5 @@ async fn a_confined_token_never_reaches_the_repository_that_took_the_name() {
         ),
     ];
 
-    let swapping = tokio::spawn(swap_names(f.db.clone(), ids[0], ids[1]));
-    let mut wrong = Vec::new();
-    for (what, request) in requests {
-        let (mut ours, mut refused, mut theirs) = (0, 0, 0);
-        for _ in 0..40 {
-            let answer = request.try_clone().unwrap().send().await.unwrap();
-            let said = answer.text().await.unwrap();
-            if said.contains(THEIRS) {
-                theirs += 1;
-            } else if said.contains("for-this-token") {
-                ours += 1;
-            } else {
-                assert!(said.contains("not found"), "{what}: {said}");
-                refused += 1;
-            }
-        }
-        eprintln!("{what}: {ours} answered, {refused} refused, {theirs} wrong");
-        assert!(ours > 0 && refused > 0, "{what}: the name never moved");
-        if theirs > 0 {
-            wrong.push((what, theirs));
-        }
-    }
-    assert!(!swapping.is_finished(), "the names stopped moving");
-    swapping.abort();
-    assert!(
-        wrong.is_empty(),
-        "answered from the repository the token was not issued for: {wrong:?}"
-    );
+    assert_never_theirs(&f.db, [ids[0], ids[1]], requests.into(), Vec::new()).await;
 }

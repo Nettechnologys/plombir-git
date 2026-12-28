@@ -471,14 +471,12 @@ where
 /// that genuinely wants everything asks for it by passing the range it means.
 pub async fn list_issues_paginated(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     state: Option<&str>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<Issue>, i64)> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
-    issue_ops::list_by_repo_paginated(db, repo.id, state, offset, limit).await
+    issue_ops::list_by_repo_paginated(db, repo_id, state, offset, limit).await
 }
 
 /// Paginated list of issues filtered by labels. Returns issues that have ALL specified labels.
@@ -492,21 +490,18 @@ pub async fn list_issues_paginated(
 /// counted the same way — see `find_issues_with_all_labels`.
 pub async fn list_issues_filtered_by_labels(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     state: Option<&str>,
     label_names: &[String],
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<Issue>, i64)> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
-
     // Resolve label names to IDs. Repeats collapse — `?labels=bug,bug` is one
     // condition, not a `HAVING COUNT(DISTINCT label_id) = 2` that can never
     // match. Shared with the write paths so one name cannot be legal on the way
     // in and unknown on the way out.
     let required_label_ids =
-        crate::label::service::resolve_label_ids(db, repo.id, label_names).await?;
+        crate::label::service::resolve_label_ids(db, repo_id, label_names).await?;
 
     if required_label_ids.is_empty() {
         return Ok((Vec::new(), 0));
@@ -515,7 +510,7 @@ pub async fn list_issues_filtered_by_labels(
     // Find issue IDs that have ALL required labels
     let (matching_issue_ids, total) = issue_label_ops::find_issues_with_all_labels(
         db,
-        repo.id,
+        repo_id,
         &required_label_ids,
         state,
         offset,
@@ -545,15 +540,9 @@ pub async fn list_issues_filtered_by_labels(
     Ok((issues, total))
 }
 
-/// Get a single issue by repo owner/name and issue number.
-pub async fn get_issue(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-    number: i64,
-) -> Result<Issue> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
-    issue_ops::find_by_repo_and_number(db, repo.id, number)
+/// Get a single issue by the id of its repository and its number.
+pub async fn get_issue(db: &DatabaseConnection, repo_id: i64, number: i64) -> Result<Issue> {
+    issue_ops::find_by_repo_and_number(db, repo_id, number)
         .await?
         .ok_or_else(|| crate::error::not_found("issue"))
 }
@@ -566,8 +555,7 @@ pub async fn get_issue(
 #[allow(clippy::too_many_arguments)]
 pub async fn update_issue(
     db: &impl crate::db::DbPools,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     number: i64,
     title: Option<String>,
     body: Option<String>,
@@ -593,7 +581,7 @@ pub async fn update_issue(
     }
     let pools = db.owned();
     let db = pools.read();
-    let existing = get_issue(db, owner, repo_name, number).await?;
+    let existing = get_issue(db, repo_id, number).await?;
     let previous_assignee = existing.assignee_id;
     let new_assignee = assignee_id
         .flatten()
@@ -875,8 +863,7 @@ pub(crate) async fn announce_closed(pools: &crate::db::Db, issue: &Issue, actor:
 /// Add a comment to an issue.
 pub async fn add_comment(
     db: &impl crate::db::DbPools,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     issue_number: i64,
     author_id: i64,
     body: String,
@@ -890,7 +877,7 @@ pub async fn add_comment(
     }
     crate::text_limits::check("body", &body, crate::text_limits::MAX_BODY_CHARS)?;
 
-    let issue = get_issue(db, owner, repo_name, issue_number).await?;
+    let issue = get_issue(db, repo_id, issue_number).await?;
 
     // One instant for both stamps: two clock reads straddling a millisecond
     // made a brand-new comment read as edited (`updated_at > created_at`).
@@ -959,12 +946,11 @@ pub async fn add_comment(
 /// comment it may read, and only those. Every other reader sees all of them.
 pub async fn list_comments(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     issue_number: i64,
     page: Option<(u64, u64)>,
 ) -> Result<Vec<Comment>> {
-    let issue = get_issue(db, owner, repo_name, issue_number).await?;
+    let issue = get_issue(db, repo_id, issue_number).await?;
     if !crate::agent::trust::reading_for_a_run() {
         return issue_comment_ops::list_page_by_issue(db, issue.id, None, page).await;
     }
@@ -1077,16 +1063,6 @@ pub async fn notify_milestone_closed(
     );
 
     Ok(())
-}
-
-async fn resolve_repo(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-) -> Result<rg_db::entities::repository::Model> {
-    crate::repo::service::find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| crate::error::not_found("repository"))
 }
 
 #[cfg(test)]
@@ -1266,8 +1242,7 @@ mod number_allocation_tests {
         not_found(
             update_issue(
                 &db,
-                "gonemilestone",
-                "gonemilestone",
+                repo_id,
                 issue.number,
                 None,
                 None,
