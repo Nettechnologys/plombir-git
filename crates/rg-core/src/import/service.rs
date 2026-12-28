@@ -9921,6 +9921,92 @@ mod tests {
         }
     }
 
+    /// What the import writes names the repository, and that comes before the milestone,
+    /// as in every other write that takes both. SQLite locks no rows, but the order of
+    /// the writes is the same.
+    #[tokio::test]
+    async fn an_import_takes_the_repository_before_the_milestone() {
+        let db = test_db().await;
+        let mut stats = ImportStats::default();
+        let milestone = GitHubMilestone {
+            number: 1,
+            title: "planned".to_string(),
+            description: None,
+            state: "open".to_string(),
+            due_on: None,
+            created_at: "2024-02-01T02:03:04Z".to_string(),
+            updated_at: None,
+            closed_at: None,
+        };
+        let mut milestone_map = HashMap::new();
+        let milestones = [milestone.clone()];
+        import_github_milestones(&db, 1, &milestones, &mut milestone_map, &mut stats)
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "CREATE TABLE taken (id INTEGER PRIMARY KEY, what TEXT NOT NULL); \
+             CREATE TRIGGER takes_repository AFTER UPDATE ON repositories \
+             BEGIN INSERT INTO taken (what) VALUES ('repository'); END; \
+             CREATE TRIGGER takes_milestone AFTER UPDATE ON milestones \
+             BEGIN INSERT INTO taken (what) VALUES ('milestone'); END; \
+             CREATE TRIGGER takes_object AFTER INSERT ON imported_objects \
+             BEGIN INSERT INTO taken (what) VALUES ('object'); END;",
+        )
+        .await
+        .unwrap();
+        let taken = async || {
+            let rows = db
+                .query_all(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT what FROM taken ORDER BY id",
+                ))
+                .await
+                .unwrap();
+            db.execute_unprepared("DELETE FROM taken").await.unwrap();
+            rows.iter()
+                .map(|row| row.try_get::<String>("", "what").unwrap())
+                .collect::<Vec<_>>()
+        };
+        let source = SourceOrigin::github_com();
+
+        let mut issue = github_issue(issue_labels(&["bug"]).remove(0));
+        issue.labels.clear();
+        issue.milestone = Some(milestone.clone());
+        import_github_issue(
+            &db,
+            1,
+            "importer",
+            "imported",
+            &issue,
+            &[],
+            IMPORTER_ID,
+            &source,
+            &milestone_map,
+            None,
+            &mut stats,
+        )
+        .await
+        .unwrap();
+        assert_eq!(taken().await[..3], ["repository", "milestone", "object"]);
+
+        let mut pull = github_pr();
+        pull.milestone = Some(milestone);
+        import_github_pr(
+            &db,
+            1,
+            &pull,
+            &[],
+            &[],
+            IMPORTER_ID,
+            &source,
+            &milestone_map,
+            &mut stats,
+        )
+        .await
+        .unwrap();
+        assert_eq!(taken().await[..3], ["repository", "milestone", "object"]);
+    }
+
     fn issue_labels(names: &[&str]) -> Vec<GitHubLabel> {
         names
             .iter()

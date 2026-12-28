@@ -29,7 +29,9 @@ use rg_db::entities::{
 };
 use rg_db::ops::imported_assignment_ops::{self, AssignedObject, SourcePerson};
 use rg_db::ops::imported_object_ops::{self, ObjectKind, SourceRepository};
-use rg_db::ops::{issue_label_ops, milestone_ops, pr_review_ops, review_comment_ops};
+use rg_db::ops::{
+    administration_ops, issue_label_ops, milestone_ops, pr_review_ops, review_comment_ops,
+};
 
 use super::service::OriginalAuthor;
 use crate::db_retry::{classify_anyhow, Retry};
@@ -215,12 +217,16 @@ async fn go_again(error: anyhow::Error, budget: &ContentionBudget, attempt: usiz
 
 /// Leave out a milestone that is gone, and keep one that is here until `txn`
 /// ends: the import read the milestones when it began, and somebody may have
-/// deleted this one since. First in `txn`, as [`milestone_ops::hold`] asks.
+/// deleted this one since. First in `txn`, as [`milestone_ops::hold`] asks, and with
+/// the repository, which everything the import writes afterwards names and which comes
+/// before what hangs on it ([`rg_db::namespace_locks`]).
 async fn hold_milestone(
     txn: &DatabaseTransaction,
+    repo_id: i64,
     id: &mut ActiveValue<Option<i64>>,
 ) -> Result<()> {
     if let Some(milestone) = id.try_as_ref().copied().flatten() {
+        administration_ops::lock_repository(txn, repo_id).await?;
         if !milestone_ops::hold(txn, milestone).await? {
             *id = Set(None);
         }
@@ -234,7 +240,7 @@ async fn write_issue_rows(
     new: &NewIssue,
 ) -> Result<issue::Model> {
     let mut row = new.row.clone();
-    hold_milestone(txn, &mut row.milestone_id).await?;
+    hold_milestone(txn, source.repo_id, &mut row.milestone_id).await?;
     let record =
         imported_object_ops::begin(txn, source, ObjectKind::Issue, &new.number.to_string()).await?;
     let saved = crate::issue::service::insert_with_source_number(txn, new.number, row).await?;
@@ -259,7 +265,7 @@ async fn write_pull_request_rows(
     new: &NewPullRequest,
 ) -> Result<pull_request::Model> {
     let mut row = new.row.clone();
-    hold_milestone(txn, &mut row.milestone_id).await?;
+    hold_milestone(txn, source.repo_id, &mut row.milestone_id).await?;
     let number = new.number.to_string();
     let record = imported_object_ops::begin(txn, source, ObjectKind::PullRequest, &number).await?;
     let saved =
