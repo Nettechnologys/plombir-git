@@ -14,6 +14,8 @@
 //!   organization) is refused outright: its answer is drawn from everything the
 //!   account can see, which is exactly what the confinement is meant to cut.
 //!   Public routes, whose answer does not depend on who asks, stay open.
+//!   The repository that passed goes on with the request, and the access gate
+//!   takes it from there: a name looked up twice can be two repositories.
 //!   The layer sees only the repository in the path, so a handler that reaches
 //!   a second one — a fork pull request's head — confines that one itself
 //!   ([`confine_pull_request_head`]), and a route that would mint a new
@@ -444,10 +446,13 @@ pub(crate) async fn enforce(
         // rather than trusted with it.
         _ => None,
     };
-    if repository
-        .as_ref()
-        .is_some_and(|repository| grant.admits_repository(repository.id))
+    if let Some(repository) = repository.filter(|repository| grant.admits_repository(repository.id))
     {
+        // The gate decides about this very row. Were it to look the name up
+        // again, it could be given a repository the token was not issued for.
+        parts
+            .extensions
+            .insert(crate::api::repo_access::FoundRepository(repository));
         return next.run(Request::from_parts(parts, body)).await;
     }
 

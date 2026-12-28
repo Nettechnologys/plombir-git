@@ -97,7 +97,12 @@ async fn repository_page_status(state: &AppState, headers: &HeaderMap, path: &st
     {
         return StatusCode::NOT_FOUND;
     }
-    match crate::api::repo_access::require_read(state, headers, &owner, &name).await {
+    use crate::api::repo_access::{require_read, resolve_repo};
+    let readable = match resolve_repo(state, &owner, &name).await {
+        Ok(repo) => require_read(state, headers, repo).await,
+        Err(error) => Err(error),
+    };
+    match readable {
         Ok(_) => StatusCode::OK,
         Err(error) => error.status(),
     }

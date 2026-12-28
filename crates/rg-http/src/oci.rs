@@ -2635,13 +2635,18 @@ async fn handle_mount(
     // store. `head_blob` and `put_manifest` already keep the two apart.
     // The source's own spelling; a source repository without an OCI row is
     // still probed, so an unreachable store is not mistaken for a missing blob.
+    let source_blob = match find_blob_of(&state.db, &source, mount_digest).await {
+        Ok(blob) => blob,
+        Err(error) => return Some(oci_failure(error)),
+    };
     let source_namespace = source.storage();
     match state
         .oci_storage
-        .blob_exists(
+        .blob_exists_or_recorded(
             &source_namespace.owner,
             &source_namespace.repo,
             mount_digest,
+            source_blob.as_ref().map(|blob| blob.storage_path.as_str()),
         )
         .await
     {
@@ -2651,11 +2656,7 @@ async fn handle_mount(
     }
     // Its own row says that the blob is the source's. Bytes without one are served
     // to nobody, and those under the source's name can be of who has it now.
-    let source_blob = match find_blob_of(&state.db, &source, mount_digest).await {
-        Ok(Some(blob)) => blob,
-        Ok(None) => return None,
-        Err(error) => return Some(oci_failure(error)),
-    };
+    let source_blob = source_blob?;
 
     // The row that owns the mounted blob must exist before bytes are copied.
     // Otherwise a repository-row failure leaves an object behind that no OCI
@@ -2678,14 +2679,19 @@ async fn handle_mount(
     let mounted = async {
         let (lock, destination) = keep_for_publication(state, destination.repository.id).await?;
         let mounted = async {
-            let (lock, source) = match keep_for_upload(state, source.repository.id).await {
+            let (lock, place) = match keep_for_upload(state, source.repository.id).await {
                 Ok(kept) => kept,
                 Err(error) if is_gone(&error) => return Ok(None),
                 Err(error) => return Err(error),
             };
+            // Read again: a rename that came first has changed the key in the row.
+            let Some(blob) = find_blob_of(&state.db, &source, mount_digest).await? else {
+                return Ok(None);
+            };
             let from = BlobSource::Mount {
-                from_owner: &source.owner,
-                from_repo: &source.repo,
+                from_owner: &place.owner,
+                from_repo: &place.repo,
+                recorded: &blob.storage_path,
             };
             let mounted = publish_blob(
                 &state.db,
@@ -4085,11 +4091,19 @@ async fn find_or_create_oci_repo(
     if let Some(found) = find_oci_repo(db, admitted).await? {
         return Ok(found);
     }
-    let repository = &admitted.repository;
-    let (owner, name) = rg_core::repo::service::current_address(db, repository.id)
+    // The repository as it is now: it may have been given to somebody else since
+    // the request was let in, and its owner and its address change together.
+    let repository = rg_db::ops::repo_ops::find_by_id(db, admitted.repository.id)
         .await?
+        .filter(|repository| repository.deleted_at.is_none())
         .ok_or_else(|| rg_core::error::not_found("repository"))?;
-    let address = format!("{owner}/{name}");
+    let owner = rg_core::repo::service::repository_namespace_name(
+        db,
+        repository.owner_id,
+        repository.org_id,
+    )
+    .await?;
+    let address = format!("{owner}/{}", repository.name);
     let created =
         rg_db::ops::oci_ops::find_or_create_repo(db, repository.id, &address, repository.owner_id)
             .await?;

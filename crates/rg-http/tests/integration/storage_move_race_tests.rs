@@ -1521,6 +1521,117 @@ async fn a_mount_comes_from_the_repository_the_request_may_read() {
     assert_eq!(status, 202, "{said}");
 }
 
+impl Fixture {
+    /// The mount of `layer` of `source` in `target`.
+    fn mount(&self, target: &str, layer: &str, source: &str) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!(
+                "{}/v2/{OWNER}/{target}/blobs/uploads/?mount={layer}&from={OWNER}/{source}",
+                self.app.base
+            ))
+            .bearer_auth(&self.token)
+    }
+}
+
+/// The first layer of a repository that is given to somebody else meanwhile: the
+/// registry has it down under its new address, as the new owner's.
+#[tokio::test]
+async fn a_first_layer_is_recorded_for_the_owner_the_repository_has_by_then() {
+    let fixture = Fixture::new().await;
+    for repo in ["app", "source"] {
+        create_repo(&fixture.app.base, &fixture.token, repo).await;
+    }
+    let app = fixture.repo_id("app").await;
+    let layer = fixture.push_blob("source", PAYLOAD).await;
+    let (chief, chief_id) = register_full(&fixture.app.base, "chief", "chief@example.com").await;
+    for (path, body) in [
+        ("orgs", serde_json::json!({ "name": "guild" })),
+        (
+            "orgs/guild/members",
+            serde_json::json!({ "username": OWNER, "role": "admin" }),
+        ),
+    ] {
+        let made = fixture
+            .client
+            .post(format!("{}/api/v1/{path}", fixture.app.base))
+            .bearer_auth(&chief)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(made.status().is_success(), "{path}: {}", made.status());
+    }
+
+    let pause = fixture
+        .app
+        .blob_faults
+        .pause(StoreStep::Exists, &format!("oci/{OWNER}/source/"));
+    let mount = fixture.mount("app", &layer, "source");
+    let mount = tokio::spawn(async move { mount.send().await.unwrap() });
+    pause.reached().await;
+    let given = fixture
+        .api(reqwest::Method::POST, "app/transfer")
+        .json(&serde_json::json!({ "new_owner": "guild" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(given.status(), 200, "{}", given.text().await.unwrap());
+    pause.go_on();
+    let answer = mount.await.unwrap();
+    assert_eq!(answer.status(), 201, "{}", answer.text().await.unwrap());
+
+    let registry = rg_db::ops::oci_ops::find_repo_by_id(&fixture.app.db, app)
+        .await
+        .unwrap()
+        .expect("the registry has the repository");
+    assert_eq!(
+        (registry.namespace.as_str(), registry.owner_id),
+        ("guild/app", chief_id)
+    );
+}
+
+/// A layer stored under another spelling of its repository is where its row says,
+/// and is mounted from there as it is pulled from there.
+#[tokio::test]
+async fn a_layer_is_mounted_from_the_key_its_row_names() {
+    use rg_db::entities::oci_blob;
+
+    let fixture = Fixture::new().await;
+    for repo in ["app", "source"] {
+        create_repo(&fixture.app.base, &fixture.token, repo).await;
+    }
+    let layer = fixture.push_blob("source", PAYLOAD).await;
+    let stored = oci_blob::Entity::find()
+        .one(&fixture.app.db)
+        .await
+        .unwrap()
+        .expect("the layer has a row");
+    let elsewhere = stored.storage_path.replace("/source/", "/Source/");
+    let there = fixture.app.repo_root.join(&elsewhere);
+    std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+    std::fs::rename(fixture.app.repo_root.join(&stored.storage_path), &there).unwrap();
+    oci_blob::ActiveModel {
+        id: Set(stored.id),
+        storage_path: Set(elsewhere),
+        ..Default::default()
+    }
+    .update(&fixture.app.db)
+    .await
+    .unwrap();
+
+    let answer = fixture.mount("app", &layer, "source").send().await.unwrap();
+    assert_eq!(answer.status(), 201, "{}", answer.text().await.unwrap());
+    let pulled = fixture
+        .client
+        .get(format!("{}/v2/{OWNER}/app/blobs/{layer}", fixture.app.base))
+        .bearer_auth(&fixture.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pulled.status(), 200);
+    assert_eq!(pulled.bytes().await.unwrap(), PAYLOAD);
+}
+
 /// An LFS object is downloaded from the repository the request was let in to: the
 /// one that has its name when the store is asked is not a substitute.
 #[tokio::test]

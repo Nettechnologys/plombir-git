@@ -120,6 +120,8 @@ pub enum BlobSource<'a> {
     Mount {
         from_owner: &'a str,
         from_repo: &'a str,
+        /// The key its row there names.
+        recorded: &'a str,
     },
 }
 
@@ -180,9 +182,10 @@ async fn publish_blob_under_lease(
         BlobSource::Mount {
             from_owner,
             from_repo,
+            recorded,
         } => {
             storage
-                .copy_blob_file(from_owner, from_repo, owner, repo, digest)
+                .copy_blob_file(from_owner, from_repo, Some(recorded), owner, repo, digest)
                 .await?
         }
     };
@@ -1027,6 +1030,7 @@ mod tests {
             },
         );
 
+        let source_key = storage.blob_storage_key(OWNER, "source", &digest).unwrap();
         publish_blob(
             &db,
             &storage,
@@ -1037,6 +1041,7 @@ mod tests {
             BlobSource::Mount {
                 from_owner: OWNER,
                 from_repo: "source",
+                recorded: &source_key,
             },
         )
         .await
