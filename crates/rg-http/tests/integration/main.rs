@@ -305,6 +305,7 @@ mod runner_workspace_tests;
 mod same_origin_tests;
 mod search_pagination_tests;
 mod search_qualifier_quoting_tests;
+mod second_lookup_guard;
 mod security_headers_tests;
 mod server_dialect_tests;
 mod service_failure_status_sweep_tests;
