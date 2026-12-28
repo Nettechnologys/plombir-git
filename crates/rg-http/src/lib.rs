@@ -805,23 +805,6 @@ impl AppState {
         });
     }
 
-    /// Let the merge queue go on after somebody canceled `pipeline`, if it is one
-    /// of its own. Detached, for whoever canceled it waits for no merge.
-    ///
-    /// Only for a person's cancel. The queue cancels pipelines too, in the middle
-    /// of a pass that goes on by itself.
-    pub fn spawn_queue_after_cancel(&self, pipeline: &rg_db::entities::pipeline::Model) {
-        if pipeline.trigger_type != rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER {
-            return;
-        }
-        let (state, repo_id, sha) = (self.clone(), pipeline.repo_id, pipeline.commit_sha.clone());
-        self.delivery_tracker.spawn(async move {
-            state
-                .evaluate_merges_and_spawn_hooks(repo_id, &sha, None)
-                .await;
-        });
-    }
-
     /// Trigger the `pull_request` pipeline for a PR that just opened or was
     /// reopened, detached through the delivery tracker.
     ///

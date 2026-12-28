@@ -1,5 +1,7 @@
 //! Repository service — CRUD, access control, fork, transfer, star, watch, templates.
+mod default_branch;
 pub(crate) mod objects;
+pub use default_branch::settle_default_branches;
 pub use objects::discard_unfinished_objects;
 pub mod refs;
 pub mod service;

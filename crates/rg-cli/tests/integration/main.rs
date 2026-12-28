@@ -7,6 +7,8 @@
 //!
 //! A file added to this directory without a `mod` line here is silently not run.
 
+#[cfg(unix)]
+mod default_branch_killed;
 mod http_connections;
 #[cfg(unix)]
 mod install_guide_keys;

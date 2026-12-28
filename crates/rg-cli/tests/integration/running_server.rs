@@ -43,6 +43,7 @@ impl RunningServer {
     }
 }
 
+/// `SIGKILL`, if it still runs: no handler and no clean-up.
 impl Drop for RunningServer {
     fn drop(&mut self) {
         if matches!(self.0.try_wait(), Ok(None)) {
