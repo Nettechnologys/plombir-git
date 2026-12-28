@@ -16489,7 +16489,7 @@ jobs:
         for (written, event, named) in [
             ("sometimes", push, "got `sometimes`"),
             ("1", push, "got `1`"),
-            ("tRUE", push, "got `tRUE`"),
+            ("'tRUE'", push, "got `tRUE`"),
             ("${{ 'tRUE' }}", push, "gives `tRUE`"),
             (
                 "${{ success() }}",

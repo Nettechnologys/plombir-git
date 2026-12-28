@@ -1789,15 +1789,15 @@ fn refuse_status_functions(expression: &str) -> std::result::Result<(), String> 
 }
 
 impl GiteaConcurrency {
-    /// What `cancel-in-progress` says, or what one that is not there means. `Err` for
-    /// an expression before [`GiteaWorkflow::resolve_cancel_in_progress`].
-    fn cancels(&self) -> std::result::Result<bool, String> {
+    /// What `cancel-in-progress` says, where the file has it. `Err` for an expression
+    /// before [`GiteaWorkflow::resolve_cancel_in_progress`].
+    fn cancels(&self) -> std::result::Result<Option<bool>, String> {
         match &self.cancel_in_progress {
-            Some(CancelInProgress::Is(cancels)) => Ok(*cancels),
+            Some(CancelInProgress::Is(cancels)) => Ok(Some(*cancels)),
             Some(CancelInProgress::Reads { written, .. }) => Err(format!(
                 "concurrency.cancel-in-progress `{written}` has no value yet"
             )),
-            None => Ok(crate::config::DEFAULT_CANCEL_IN_PROGRESS),
+            None => Ok(None),
         }
     }
 
@@ -4395,10 +4395,14 @@ impl GiteaWorkflow {
         }
 
         let concurrency = match &self.concurrency {
-            Some(declared) => Some(ConcurrencyConfig {
-                group: declared.group.clone(),
-                cancel_in_progress: declared.cancels()?,
-            }),
+            Some(declared) => {
+                let cancel_in_progress = declared.cancels()?;
+                Some(ConcurrencyConfig {
+                    group: declared.group.clone(),
+                    cancel_in_progress: cancel_in_progress
+                        .unwrap_or(crate::config::DEFAULT_CANCEL_IN_PROGRESS),
+                })
+            }
             None => None,
         };
         Ok(CiConfig {
