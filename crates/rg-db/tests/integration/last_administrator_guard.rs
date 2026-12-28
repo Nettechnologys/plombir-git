@@ -234,8 +234,11 @@ async fn racing_removals_never_leave_a_server_instance_without_an_administrator(
         !url.starts_with("sqlite"),
         "the SQLite case runs by default"
     );
+    // One after the other and not as tests of their own: each makes administrators, and
+    // the first counts those of the whole database.
     racing_removals_leave_one_administrator(&url).await;
     administrators_who_demote_each_other(&url).await;
+    only_an_open_administrator_writes_as_one(&url).await;
 }
 
 /// Two of three administrators take the right from each other at once. One of them
@@ -416,12 +419,4 @@ async fn only_an_open_administrator_writes_as_one(url: &str) {
 async fn whoever_is_no_open_administrator_does_not_write_as_one() {
     let temp = TempDb::new();
     only_an_open_administrator_writes_as_one(&temp.url()).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a PostgreSQL or MySQL database"]
-async fn whoever_is_no_open_administrator_does_not_write_as_one_on_a_server() {
-    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
-        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
-    only_an_open_administrator_writes_as_one(&url).await;
 }
