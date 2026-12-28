@@ -1215,6 +1215,10 @@ pub async fn trigger_pipeline(
             {
                 return error.into_response();
             }
+            let status = match status_of_published(&state.db, pipeline_id).await {
+                Ok(status) => status,
+                Err(error) => return error.into_response(),
+            };
 
             let html_url = crate::html_url::Links::new(&state, &owner, &name).pipeline(pipeline_id);
             (
@@ -1222,7 +1226,7 @@ pub async fn trigger_pipeline(
                 Json(crate::html_url::with_html_url(
                     serde_json::json!({
                         "id": pipeline_id,
-                        "status": "pending",
+                        "status": status,
                         "commit_sha": commit_sha,
                         "ref_name": ref_name,
                     }),
@@ -1397,12 +1401,16 @@ pub async fn retry_pipeline(
             {
                 return error.into_response();
             }
+            let status = match status_of_published(&state.db, new_id).await {
+                Ok(status) => status,
+                Err(error) => return error.into_response(),
+            };
 
             (
                 StatusCode::CREATED,
                 Json(serde_json::json!({
                     "id": new_id,
-                    "status": "pending",
+                    "status": status,
                     "original_pipeline_id": id,
                 })),
             )
@@ -1755,6 +1763,17 @@ async fn reconcile_published_pipeline_ref(
         // destructive cancellation, matching the post-push producer contract.
         Err(error) => Err(AppError::from(error)),
     }
+}
+
+/// The status a pipeline that has just been published has by now: a runner may be at it
+/// already, and one with nothing to run is over. One that was deleted since was made all
+/// the same: it is answered as it was made, so that nobody starts another in its place.
+async fn status_of_published(
+    db: &rg_db::DatabaseConnection,
+    pipeline_id: i64,
+) -> Result<String, AppError> {
+    let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, pipeline_id).await?;
+    Ok(pipeline.map_or_else(|| "pending".to_string(), |pipeline| pipeline.status))
 }
 
 /// The commit of the ref a client names to have it built or to see its form. A

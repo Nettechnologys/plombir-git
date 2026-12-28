@@ -863,6 +863,13 @@ names a status function. A job in between that ran because its own condition is
 handed to a runner before it is decided, and its `environment` is attached only
 once it is to run, so a skipped deploy never asks anyone for an approval.
 
+When every job of a pipeline was skipped, the pipeline is `skipped`, where GitHub
+reports a skipped job as a success. A branch rule that asks for a green pipeline and
+names no checks does not accept it, nor does the merge queue; [what follows from
+it](ci.md#when-every-job-is-skipped).
+A pipeline is of all the workflow files the event starts, so one job that ran in any of
+them is enough.
+
 The `if:` of a job that calls a [reusable workflow](#reusable-workflows) decides
 every job the call brings, before their own conditions are read.
 

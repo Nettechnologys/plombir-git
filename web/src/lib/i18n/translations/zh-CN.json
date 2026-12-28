@@ -1230,6 +1230,7 @@
     "condition": "运行条件",
     "condition_skipped": "因条件不满足而跳过",
     "waits_for": "正在等待流水线 #{id}，它占用同一并发组",
+    "all_skipped": "未执行任何检查：此流水线的所有作业均被跳过。原因见作业的条件或日志。要求流水线通过但未指定检查名称的分支规则不会接受它。",
     "no_pipelines": "暂无流水线。",
     "hint": "推送包含 {file} 的提交以触发流水线。",
     "file": ".plombir-git-ci.yml",

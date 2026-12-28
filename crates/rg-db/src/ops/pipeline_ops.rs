@@ -2018,8 +2018,43 @@ pub async fn stage_runs_after_failure(db: &impl ConnectionTrait, stage_id: i64) 
         }))
 }
 
+/// Whether a pipeline has jobs and every one of them was skipped. One that failed and
+/// was allowed to did run.
+pub async fn every_job_was_skipped(db: &impl ConnectionTrait, pipeline_id: i64) -> Result<bool> {
+    let statuses: Vec<String> = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Status)
+        .distinct()
+        .join(
+            JoinType::InnerJoin,
+            pipeline_job::Relation::PipelineStage.def(),
+        )
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: look for a job of a pipeline that was not skipped")?;
+    Ok(statuses == ["skipped"])
+}
+
+/// What a pipeline comes to whose stages came to `outcome`: `skipped` instead of
+/// `success` when [`every_job_was_skipped`].
+///
+/// Said of the pipeline alone. A stage whose jobs were all skipped is stored as a
+/// `success`, because only after one does the next stage begin.
+pub async fn pipeline_outcome(
+    db: &impl ConnectionTrait,
+    pipeline_id: i64,
+    outcome: &'static str,
+) -> Result<&'static str> {
+    if outcome == "success" && every_job_was_skipped(db, pipeline_id).await? {
+        return Ok("skipped");
+    }
+    Ok(outcome)
+}
+
 /// After a stage finishes, update pipeline status if all stages are done
-/// ([`outcome_of`]).
+/// ([`outcome_of`], [`pipeline_outcome`]).
 ///
 /// A pipeline that was canceled as a whole stays as it is, and is not answered as
 /// one that ended: a late job of it finds every stage done too.
@@ -2028,9 +2063,10 @@ pub async fn try_update_pipeline(
     pipeline_id: i64,
 ) -> Result<Option<String>> {
     let stages = list_stages_by_pipeline(db, pipeline_id).await?;
-    let Some(new_status) = outcome_of(stages.iter().map(|stage| stage.status.as_str())) else {
+    let Some(outcome) = outcome_of(stages.iter().map(|stage| stage.status.as_str())) else {
         return Ok(None);
     };
+    let new_status = pipeline_outcome(db, pipeline_id, outcome).await?;
     // Writing `canceled` over `canceled` would answer that it ended just now.
     if new_status == "canceled" && !pipeline_is_active(db, pipeline_id).await? {
         return Ok(None);
@@ -5130,7 +5166,13 @@ pub async fn pause_embedded_stage_at_gate(
 /// reaches sideways into the stages downstream of a failure to skip them, so a
 /// lock taken as that walk arrives would be one this transaction had not
 /// declared.
-pub async fn settle_initial_graph(db: &DatabaseConnection, pipeline_id: i64) -> Result<()> {
+///
+/// `Some(pipeline)` when that finished it: no runner will, so whoever published it
+/// owes it what follows a finish.
+pub async fn settle_initial_graph(
+    db: &DatabaseConnection,
+    pipeline_id: i64,
+) -> Result<Option<pipeline::Model>> {
     const TRANSITION: &str = "initial graph roll-up";
 
     crate::contention::retry_transaction(TRANSITION, || async {
@@ -5140,7 +5182,7 @@ pub async fn settle_initial_graph(db: &DatabaseConnection, pipeline_id: i64) -> 
             .context("db: begin initial graph roll-up transaction")?;
 
         let outcome = async {
-            lock_pipeline_for_transition(&tx, pipeline_id, TRANSITION).await?;
+            let before = lock_pipeline_for_transition(&tx, pipeline_id, TRANSITION).await?;
             let mut stages = list_stages_by_pipeline(&tx, pipeline_id).await?;
             stages.sort_by_key(|stage| stage.id);
             for stage in &stages {
@@ -5156,17 +5198,21 @@ pub async fn settle_initial_graph(db: &DatabaseConnection, pipeline_id: i64) -> 
             for stage in &stages {
                 try_update_stage(&tx, stage.id).await?;
             }
-            try_update_pipeline(&tx, pipeline_id).await?;
-            Ok(())
+            let ended = try_update_pipeline(&tx, pipeline_id).await?.is_some()
+                && is_active_pipeline_work(&before.status);
+            if !ended {
+                return Ok(None);
+            }
+            get_pipeline(&tx, pipeline_id).await
         }
         .await;
 
         match outcome {
-            Ok(()) => {
+            Ok(ended) => {
                 tx.commit()
                     .await
                     .context("db: commit initial graph roll-up transaction")?;
-                Ok(())
+                Ok(ended)
             }
             Err(error) => {
                 if let Err(rollback_error) = tx.rollback().await {

@@ -14915,7 +14915,7 @@
         {
           "tag": "a",
           "label": "",
-          "line": 1096,
+          "line": 1099,
           "via": null,
           "href": "job.environment_url",
           "handler": "(event) => event.stopPropagation()",
@@ -14925,7 +14925,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.play_manual",
-          "line": 1111,
+          "line": 1114,
           "via": null,
           "href": null,
           "handler": "(event) => { event.stopPropagation(); handlePlay(job.id); }",
@@ -14978,7 +14978,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.approve_environment",
-          "line": 1114,
+          "line": 1117,
           "via": null,
           "href": null,
           "handler": "(event) => { event.stopPropagation(); handleApprove(job.id); }",
@@ -15031,7 +15031,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.artifact_downloading",
-          "line": 1155,
+          "line": 1158,
           "via": null,
           "href": null,
           "handler": "() => downloadArtifact(artifact)",
@@ -15056,7 +15056,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.artifact_deleting",
-          "line": 1161,
+          "line": 1164,
           "via": null,
           "href": null,
           "handler": "() => deleteArtifact(artifact)",
@@ -15081,7 +15081,7 @@
         {
           "tag": "button",
           "label": "✕",
-          "line": 1199,
+          "line": 1202,
           "via": null,
           "href": null,
           "handler": "closeLog",
@@ -15091,7 +15091,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.log.all_steps",
-          "line": 1209,
+          "line": 1212,
           "via": null,
           "href": null,
           "handler": "() => showStep(null)",
@@ -15116,7 +15116,7 @@
         {
           "tag": "button",
           "label": ".",
-          "line": 1217,
+          "line": 1220,
           "via": null,
           "href": null,
           "handler": "() => showStep(step.number)",

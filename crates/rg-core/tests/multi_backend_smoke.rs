@@ -1344,8 +1344,8 @@ async fn exercise_initial_ci_graph_roll_up(
             .expect("read the rolled-up pipeline")
             .expect("the rolled-up pipeline exists")
             .status,
-        "success",
-        "the pipeline must follow the stages it owns"
+        "skipped",
+        "the pipeline must end with the stages it owns, and nothing of it ran"
     );
 
     let gated = rg_db::ops::pipeline_ops::create_pipeline(

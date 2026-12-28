@@ -9,7 +9,7 @@ rule whose pattern matches applies; the strictest answer wins.
 | *any rule at all* | The branch cannot be deleted, nor force-pushed unless the rule allows it |
 | `require_pr` | Changes arrive through a pull request. Users in `allowed_push_users` may still push |
 | `require_approval`, `required_approvals` | A merge needs that many approvals that [count](#whose-approval-counts), 1 to 100, and no [standing request for changes](#requested-changes) |
-| `require_status_check`, `required_status_checks` | A merge needs a green pipeline on the head commit, and every check named here [passed](#which-status-checks-count). An agent run is never one of them |
+| `require_status_check`, `required_status_checks` | A merge needs a green pipeline on the head commit, [one that ran something](#a-pipeline-that-ran-nothing), and every check named here [passed](#which-status-checks-count). An agent run is never one of them |
 | `require_signed_commits` | Pushed commits carry a trusted signature. The server cannot sign, so its *Merge* button is refused too |
 
 Approvals and status checks belong to a pull request, so a rule that asks for
@@ -53,10 +53,10 @@ no difference. It is the name of
   a fork stays in the fork.
 
 When there is both a job and a status of one name, both must have passed. A
-pipeline that ran on the commit must be green whatever the names say. A commit
-that has no pipeline is judged by the statuses alone, if the rule names checks
-and at least one of them was reported; a rule that names none always needs a
-pipeline of this server.
+pipeline that ran on the commit must be green whatever the names say, unless it
+[ran nothing](#a-pipeline-that-ran-nothing). A commit that has no pipeline is judged
+by the statuses alone, if the rule names checks and at least one of them was
+reported; a rule that names none always needs a pipeline of this server.
 
 A token created with `deny_protected_merge` cannot report a check that a rule
 of the repository names: the answer is `403`, and the audit log records it.
@@ -66,6 +66,22 @@ begin or end with a space, or be in another form than Unicode's NFC: the answer 
 `400`. An emoji keeps what it is written with. A rule saved earlier with such a
 name keeps working: it waits for the check that reads the same, and only a name
 added to it is checked.
+
+### A pipeline that ran nothing
+
+A pipeline every job of which was skipped is `skipped`, not `success`: it has
+checked nothing. The usual cause is an `if:` that is false for the event, such as
+`github.event_name == 'push'` in a pipeline of a pull request.
+
+- A rule that names no checks refuses the merge with `403`, and auto-merge stays
+  pending. The message says that every job was skipped. Let at least one job run for
+  the pull request, or name the checks the rule requires.
+- A rule that names its checks is judged by them alone. A job that was skipped has
+  not passed, whatever the rest of the pipeline did.
+
+One job that ran is enough for a pipeline to be `success`, also one that failed and
+[was allowed to](ci.md#jobs). A pipeline that an earlier version stored as a `success`
+is judged by its jobs in the same way.
 
 ## Whose approval counts
 

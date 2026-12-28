@@ -380,6 +380,9 @@ It is who acted, not who the issue, the draft or the repository belongs to:
   set it going, with an approval for example, and the workload identity of its jobs
   names that account.
 
+The `status` of a `ci.status` is `success`, `failed`, `canceled` or `skipped`: the
+last one when [every job was skipped](ci.md#when-every-job-is-skipped).
+
 `sender` is `null` when nobody acted: a scheduled pipeline, a merge or a branch move
 the server finishes after a restart, a push with a deploy key, which is no account's. It
 is also `null` when the account has been deleted since. A pull mirror's pass sends no

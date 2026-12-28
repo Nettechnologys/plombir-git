@@ -2516,6 +2516,18 @@ async fn merge_group_state(
     pipeline: &pipeline::Model,
     head_sha: &str,
 ) -> Result<MergeGroupState> {
+    // A pipeline of an older server is a `success` with every job of it skipped.
+    let checked_nothing = pipeline.status == "skipped"
+        || pipeline.status == "success"
+            && rg_db::ops::pipeline_ops::every_job_was_skipped(db, pipeline.id).await?;
+    if checked_nothing {
+        let reason = format!(
+            "every job of merge-group pipeline #{} was skipped, so nothing has checked the merge; \
+             let a job run for the `merge_group` event, then enqueue the pull request again",
+            pipeline.id
+        );
+        return fail_entry(db, repo_root, entry, reason).await;
+    }
     Ok(match pipeline.status.as_str() {
         "success" => MergeGroupState::Ready {
             head_sha: head_sha.to_string(),
@@ -6220,8 +6232,7 @@ mod fork_merge_group_approval_tests {
                 &lock,
             )
             .await
-            .err()
-            .expect("it is not there to be merged");
+            .expect_err("it is not there to be merged");
             assert!(operation_lock::is_busy(&error), "{error:#}");
             assert!(crate::error::client_facing_message(&error).is_some());
             let step = after_busy_merge(&error);
