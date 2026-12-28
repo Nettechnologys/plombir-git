@@ -43,7 +43,7 @@ const MAY_LOOK_UP: &[(&str, &str, usize, &str)] = &[
         "rg-http/src/api/repo_access.rs",
         "resolve_repo",
         1,
-        "the lookup of the REST gates",
+        "the lookup of the REST and the LFS gates, for a request that has none yet",
     ),
     (
         "rg-http/src/api/repo_access.rs",
@@ -61,13 +61,7 @@ const MAY_LOOK_UP: &[(&str, &str, usize, &str)] = &[
         "rg-http/src/agent_scope.rs",
         "enforce",
         1,
-        "the allow-list of a token, before any gate",
-    ),
-    (
-        "rg-http/src/api/lfs.rs",
-        "resolve_repository",
-        1,
-        "the lookup of the LFS gates",
+        "the allow-list of a token, which hands the repository to the gate",
     ),
     (
         "rg-http/src/git_http.rs",

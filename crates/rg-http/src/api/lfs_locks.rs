@@ -136,11 +136,9 @@ fn core_refusal(error: anyhow::Error) -> Response {
 
 async fn repository(
     state: &AppState,
-    headers: &HeaderMap,
-    owner: &str,
-    name: &str,
+    parts: &mut Parts,
 ) -> Result<rg_db::entities::repository::Model, Response> {
-    crate::api::lfs::resolve_repository(state, headers, owner, name, false)
+    crate::api::lfs::resolve_repository(state, parts, false)
         .await
         .map_err(lfs_refusal)
 }
@@ -197,11 +195,8 @@ impl FromRequestParts<AppState> for LockWriter {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let (owner, name) = repo_access::route_repo(parts, state)
-            .await
-            .map_err(lfs_refusal)?;
+        let repo = repository(state, parts).await?;
         let headers = &parts.headers;
-        let repo = repository(state, headers, &owner, &name).await?;
         let holder = match ssh_granted(state, headers, &repo, true).await? {
             Some(LfsActor::User { user_id, .. }) => Some(user_id),
             Some(LfsActor::DeployKey { .. }) => None,
@@ -280,14 +275,14 @@ pub async fn create_lock(
 )]
 pub async fn list_locks(
     State(state): State<AppState>,
-    Path((owner, name)): Path<(String, String)>,
     Query(query): Query<ListLocksQuery>,
-    headers: HeaderMap,
+    mut parts: Parts,
 ) -> Response {
-    let repo = match repository(&state, &headers, &owner, &name).await {
+    let repo = match repository(&state, &mut parts).await {
         Ok(repo) => repo,
         Err(response) => return response,
     };
+    let headers = parts.headers;
     match ssh_granted(&state, &headers, &repo, false).await {
         Err(response) => return response,
         Ok(Some(_)) => {}

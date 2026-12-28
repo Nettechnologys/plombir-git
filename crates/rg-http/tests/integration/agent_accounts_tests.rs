@@ -10,7 +10,9 @@
 
 use std::path::Path;
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+};
 
 use crate::common::{
     build_test_app_state_with, register_full, register_user, setup_test_db, wait_for_listener,
@@ -2342,4 +2344,151 @@ async fn a_token_cannot_be_created_already_expired() {
             .await;
         assert_eq!(status, 201, "{path}: {body}");
     }
+}
+
+/// The repositories `a` and `b` change names, over and over.
+async fn swap_names(db: rg_db::DatabaseConnection, mut a: i64, mut b: i64) {
+    let rename = |id: i64, name: &str| rg_db::entities::repository::ActiveModel {
+        id: Set(id),
+        name: Set(name.to_string()),
+        ..Default::default()
+    };
+    loop {
+        let swap = db.begin().await.unwrap();
+        for (id, name) in [(a, "between"), (b, "app"), (a, "other")] {
+            rename(id, name).update(&swap).await.unwrap();
+        }
+        swap.commit().await.unwrap();
+        std::mem::swap(&mut a, &mut b);
+        tokio::task::yield_now().await;
+    }
+}
+
+/// card_ac5403574079: the allow-list of a token and the gate behind it are about
+/// one repository. The name in the path passes from one to another all the time
+/// here, and the person may read both, but the token was issued for the first.
+///
+/// Every request here goes to a handler that takes the repository from its gate.
+/// One that hands the name on to a service is not covered (card_1e8e51a9cbe8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confined_token_never_reaches_the_repository_that_took_the_name() {
+    const THEIRS: &str = "not-for-this-token";
+    let f = fixture(StateOverrides::default()).await;
+    let (status, own) = f
+        .post(
+            &f.alice,
+            "/users/tokens",
+            serde_json::json!({
+                "name": "confined", "scopes": "repo", "repositories": ["alice/app"],
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "{own}");
+    let token = own["token"].as_str().unwrap();
+
+    let mut ids = Vec::new();
+    for (repo, mark) in [("app", "for-this-token"), ("other", THEIRS)] {
+        let at = format!("/repos/alice/{repo}");
+        let described = f
+            .http
+            .patch(format!("{}/api/v1{at}", f.base))
+            .bearer_auth(&f.alice)
+            .json(&serde_json::json!({ "description": mark }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(described.status(), 200);
+        let (status, lock) = f
+            .post(
+                &f.alice,
+                &format!("{at}/lfs/locks"),
+                serde_json::json!({ "path": mark }),
+            )
+            .await;
+        assert_eq!(status, 201, "{lock}");
+        let published = f
+            .http
+            .post(format!(
+                "{}/api/v1{at}/packages/generic/publish?name={mark}&version=1.0.0",
+                f.base
+            ))
+            .bearer_auth(&f.alice)
+            .header("Content-Disposition", "attachment; filename=\"file.bin\"")
+            .body("the bytes")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(published.status(), 201);
+        let id = f.get_json(&f.alice, &at).await["id"].as_i64().unwrap();
+        rg_db::entities::pipeline::ActiveModel {
+            repo_id: Set(id),
+            commit_sha: Set("0".repeat(40)),
+            ref_name: Set(format!("refs/heads/{mark}")),
+            status: Set("success".to_string()),
+            trigger_type: Set("push".to_string()),
+            ..Default::default()
+        }
+        .insert(&f.db)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+
+    let api = |method, path: &str| {
+        f.http
+            .request(method, format!("{}/api/v1{path}", f.base))
+            .bearer_auth(token)
+    };
+    let (get, post) = (reqwest::Method::GET, reqwest::Method::POST);
+    let requests = [
+        ("REST", api(get.clone(), "/repos/alice/app")),
+        (
+            "packages",
+            api(get.clone(), "/repos/alice/app/packages/generic/list"),
+        ),
+        ("LFS locks", api(get, "/repos/alice/app/lfs/locks")),
+        (
+            "LFS lock check",
+            api(post.clone(), "/repos/alice/app/lfs/locks/verify").json(&serde_json::json!({})),
+        ),
+        (
+            "MCP",
+            api(post, "/mcp").json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "list_pipelines",
+                    "arguments": { "owner": "alice", "repo": "app" },
+                },
+            })),
+        ),
+    ];
+
+    let swapping = tokio::spawn(swap_names(f.db.clone(), ids[0], ids[1]));
+    let mut wrong = Vec::new();
+    for (what, request) in requests {
+        let (mut ours, mut refused, mut theirs) = (0, 0, 0);
+        for _ in 0..40 {
+            let answer = request.try_clone().unwrap().send().await.unwrap();
+            let said = answer.text().await.unwrap();
+            if said.contains(THEIRS) {
+                theirs += 1;
+            } else if said.contains("for-this-token") {
+                ours += 1;
+            } else {
+                assert!(said.contains("not found"), "{what}: {said}");
+                refused += 1;
+            }
+        }
+        eprintln!("{what}: {ours} answered, {refused} refused, {theirs} wrong");
+        assert!(ours > 0 && refused > 0, "{what}: the name never moved");
+        if theirs > 0 {
+            wrong.push((what, theirs));
+        }
+    }
+    assert!(!swapping.is_finished(), "the names stopped moving");
+    swapping.abort();
+    assert!(
+        wrong.is_empty(),
+        "answered from the repository the token was not issued for: {wrong:?}"
+    );
 }
