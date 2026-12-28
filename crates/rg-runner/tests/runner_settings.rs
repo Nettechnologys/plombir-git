@@ -327,3 +327,82 @@ fn a_runner_that_cannot_work_in_the_jobs_directory_takes_no_job() {
     assert!(said.contains("TMPDIR"), "{said}");
     assert!(host.asked.lock().unwrap().is_empty(), "{said}");
 }
+
+/// A configuration file with `images` in it, which only its owner may read.
+fn settings(host: &Host, images: &str) -> String {
+    let path = host.root.path().join("runner.toml");
+    let text = format!("runner_id = 7\ntoken = \"secret\"\nlabel_images = {images}\n");
+    std::fs::write(&path, text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// card_281ac9c66bdf: a job that names no image and asks for a label with one is a
+/// job in a container, whether or not this runner runs jobs on its machine. Its log
+/// says where the image is from, and nothing of it runs here.
+#[test]
+fn a_job_without_an_image_runs_in_that_of_its_label() {
+    for contained in [false, true] {
+        let more = serde_json::json!({ "tags": ["self-hosted", "UBUNTU-latest"] });
+        let host = Host::new(job_on_the_host(more));
+        let config = settings(&host, r#"{ "ubuntu-latest" = "node:22-bookworm" }"#);
+        let mut arguments = vec!["--config", config.as_str()];
+        arguments.extend(contained.then_some("--containers-only"));
+        let _runner = host.start_runner(&arguments);
+
+        let poll = host.asked_for("/jobs/poll", |asked| asked.head.to_ascii_lowercase());
+        let named = "x-plombir-git-runner-image-labels: [\"ubuntu-latest\"]";
+        assert_eq!(poll.contains(named), contained, "{poll}");
+        let log = host.asked_for("/log", |asked| asked.body.clone());
+        assert!(
+            log.contains("runs in `node:22-bookworm`, the image of its label `ubuntu-latest`"),
+            "{log}"
+        );
+        assert!(
+            !host.root.path().join("ran").exists(),
+            "{contained}: it ran"
+        );
+        let called = std::fs::read_to_string(host.root.path().join("called")).unwrap_or_default();
+        assert!(called.contains("node:22-bookworm"), "{called}");
+    }
+}
+
+/// Other jobs are what they were: one of another label runs on the machine or is
+/// refused, and one that names an image runs in that.
+#[test]
+fn an_image_of_a_label_is_only_for_the_jobs_that_ask_for_it() {
+    for (more, runs) in [
+        (serde_json::json!({ "tags": ["linux"] }), true),
+        (serde_json::json!({ "tags": [] }), true),
+        (
+            serde_json::json!({ "tags": ["ubuntu-latest"], "image": "alpine:3" }),
+            false,
+        ),
+    ] {
+        let host = Host::new(job_on_the_host(more.clone()));
+        let config = settings(&host, r#"{ "ubuntu-latest" = "node:22-bookworm" }"#);
+        let _runner = host.start_runner(&["--config", &config]);
+        host.asked_for("/finish", |_| ());
+        assert_eq!(host.root.path().join("ran").exists(), runs, "{more}");
+        let called = std::fs::read_to_string(host.root.path().join("called")).unwrap_or_default();
+        assert!(!called.contains("node:22-bookworm"), "{more}: {called}");
+    }
+}
+
+/// An older server does not say what a job asks for, so the runner cannot tell
+/// whether the job has an image: it runs nothing of it on this machine.
+#[test]
+fn a_job_whose_labels_are_not_said_does_not_run_where_labels_have_images() {
+    let host = Host::new(job_on_the_host(serde_json::json!({})));
+    let config = settings(&host, r#"{ "ubuntu-latest" = "node:22-bookworm" }"#);
+    let _runner = host.start_runner(&["--config", &config]);
+    let end = host.asked_for("/finish", |asked| asked.body.clone());
+    let end: serde_json::Value = serde_json::from_str(&end).unwrap();
+    assert_eq!(end["status"], "failed", "{end}");
+    let log = host.asked_for("/log", |asked| asked.body.clone());
+    assert!(
+        log.contains("label_images") && log.contains("Upgrade the server"),
+        "{log}"
+    );
+    assert!(!host.root.path().join("ran").exists(), "it ran");
+}

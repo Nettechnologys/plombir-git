@@ -804,6 +804,7 @@ mod tests {
             name: "cache".into(),
             script: vec![],
             image: None,
+            tags: None,
             variables: None,
             cache_key: Some("build-${CI_SHA}".into()),
             cache_paths: Some(vec!["target".into()]),

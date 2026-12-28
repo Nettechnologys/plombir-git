@@ -31,6 +31,9 @@ pub(crate) struct RunnerConfig {
     pub(crate) tool_cache_max_mb: Option<u64>,
     /// Run no job on this host: one without an `image:` is refused.
     pub(crate) containers_only: Option<bool>,
+    /// The image of a job that names none, by a label it asks for
+    /// ([`rg_process::label_images`]). A table, so only in this file.
+    pub(crate) label_images: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// Built-in default for `--server`.
@@ -105,6 +108,7 @@ pub(crate) struct ResolvedRunner {
     /// `None` is no limit.
     pub(crate) tool_caches_max_bytes: Option<u64>,
     pub(crate) containers_only: bool,
+    pub(crate) label_images: rg_process::label_images::LabelImages,
 }
 
 /// Split a legacy `--labels` value: comma-separated, trimmed, empty entries dropped so
@@ -213,6 +217,11 @@ pub(crate) fn resolve_runner(
             || cfg
                 .and_then(|config| config.containers_only)
                 .unwrap_or(false),
+        label_images: match cfg.and_then(|config| config.label_images.as_ref()) {
+            Some(table) => rg_process::label_images::LabelImages::read("label_images", table)
+                .map_err(anyhow::Error::msg)?,
+            None => Default::default(),
+        },
     })
 }
 
@@ -660,7 +669,12 @@ mod tests {
             job_pids: Some(2048),
             tool_cache_max_mb: Some(512),
             containers_only: Some(false),
+            label_images: Some(images()),
         }
+    }
+
+    fn images() -> std::collections::BTreeMap<String, String> {
+        [("ubuntu-latest".to_string(), "node:22-bookworm".to_string())].into()
     }
 
     fn limits(memory: &str, cpus: &str, pids: u64) -> rg_process::docker_job::JobLimits {
@@ -1163,6 +1177,7 @@ labels = ["linux", "docker"]
                 job_limits: limits("8g", "4", 2048),
                 tool_caches_max_bytes: Some(512 * 1024 * 1024),
                 containers_only: false,
+                label_images: rg_process::label_images::LabelImages::read("", &images()).unwrap(),
             }
         );
     }
@@ -1311,6 +1326,7 @@ labels = ["linux", "docker"]
                 job_limits: limits("12g", "8", 4096),
                 tool_caches_max_bytes: None,
                 containers_only: true,
+                label_images: rg_process::label_images::LabelImages::read("", &images()).unwrap(),
             }
         );
     }
@@ -1336,6 +1352,23 @@ labels = ["linux", "docker"]
                 .unwrap()
                 .allow_insecure_http
         );
+    }
+
+    /// An image no container could start from stops the start, and names its key.
+    #[test]
+    fn an_image_of_a_label_that_is_none_stops_the_start() {
+        let mut cfg = sample_config();
+        cfg.label_images = Some([("ubuntu-latest".to_string(), String::new())].into());
+        let error = resolve_runner(RunnerCliArgs::default(), Some(&cfg))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("label_images.\"ubuntu-latest\" = \"\""),
+            "{error}"
+        );
+        cfg.label_images = None;
+        let resolved = resolve_runner(RunnerCliArgs::default(), Some(&cfg)).unwrap();
+        assert!(resolved.label_images.is_empty());
     }
 
     /// Off unless somebody turns it on, and neither source turns off what the

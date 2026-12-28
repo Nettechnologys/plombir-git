@@ -69,6 +69,10 @@ export const NOT_RUN_BY_CI = new Map([
     'needs a Docker daemon shared by two runners and the ubuntu:24.04 image pulled'],
   ['rg-runner commands::shared_docker_daemon_tests::an_orphaned_grandchild_does_not_stay_a_zombie',
     'needs a Docker daemon and the ubuntu:24.04 image pulled; the argv tests check --init on every run'],
+  ['rg-ci composite_action_tests::the_starter_workflows_run_in_the_image_of_ubuntu_latest',
+    'needs github.com, nodejs.org and go.dev, and the full Debian images of Node and Rust, over a gigabyte each; '
+    + 'the image a label gives is checked on every run, and setup-node and setup-go in a step of their own; run by hand when '
+    + 'docs/ci.md names another image'],
 ]);
 
 const problems = [];

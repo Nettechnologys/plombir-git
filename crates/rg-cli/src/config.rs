@@ -230,6 +230,10 @@ pub(crate) struct CiConfig {
     /// carrying a label is refused.
     #[serde(default)]
     pub(crate) runner_labels: Option<Vec<String>>,
+    /// The image the in-process runner gives a job that names none, by a label of
+    /// its `runs-on:` / `tags:`. Absent gives none.
+    #[serde(default)]
+    pub(crate) label_images: Option<std::collections::BTreeMap<String, String>>,
     /// Memory ceiling of every job container the embedded runner starts, as
     /// `docker run --memory` takes it. Absent keeps
     /// [`rg_process::docker_job::MEMORY_LIMIT`].
@@ -314,6 +318,18 @@ pub(crate) fn resolve_actions_policy(
         policy = policy.with_cache_max_mb(max_mb);
     }
     Ok(policy)
+}
+
+/// Resolve `[ci]` `label_images`. A label or an image no job could use fails
+/// startup naming the key.
+pub(crate) fn resolve_label_images(
+    cfg: Option<&ConfigFile>,
+) -> anyhow::Result<rg_process::label_images::LabelImages> {
+    match cfg.and_then(|config| config.ci.label_images.as_ref()) {
+        Some(table) => rg_process::label_images::LabelImages::read("ci.label_images", table)
+            .map_err(anyhow::Error::msg),
+        None => Ok(Default::default()),
+    }
 }
 
 /// Resolve `[ci]` `job_memory` / `job_cpus` / `job_pids` into the ceiling the
@@ -2852,7 +2868,14 @@ mod tests {
     /// rows that happen to be right today — a new `key = 42` line is either
     /// paired with the code that produces the 42, or declared here with a
     /// reason.
-    const TEMPLATE_VALUES_NOT_DEFAULTS: [(&str, &str, &str, &str); 34] = [
+    const TEMPLATE_VALUES_NOT_DEFAULTS: [(&str, &str, &str, &str); 35] = [
+        (
+            "plombir-git.example.toml",
+            "ci",
+            "label_images",
+            "an example image; without the key no label has one, for an instance does not choose \
+             what the jobs of its users run in",
+        ),
         (
             "plombir-git.example.toml",
             "agents",

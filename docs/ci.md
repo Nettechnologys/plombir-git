@@ -295,8 +295,9 @@ runnable at all, and both refuse loudly rather than falling back:
 - `image` is **not** set and host execution is disabled (`ci.allow_host_runner`
   is `false`, which is the default) — the job fails immediately. Give the job an
   image, route it to a dedicated runner with `tags` (which needs
-  `ci.external_runners`, see [`tags`](#tags)), or have the operator enable host
-  execution on a trusted instance.
+  `ci.external_runners`, see [`tags`](#tags)), or have the operator name an
+  [image for one of its labels](#an-image-for-a-label) or enable host execution on a
+  trusted instance.
 
 **An external runner runs such a job unless it is told not to:** as a shell on its
 own host, as the user the runner runs as, so whoever may push a workflow may run
@@ -308,7 +309,7 @@ the authors of its jobs may not read.
 
 So a default instance — Docker execution off, host execution off, no external
 runners — runs no job at all. The operator turns one of the three on first; with
-Docker on, every job wants an `image`.
+Docker on, every job wants an `image`, its own or that of its label.
 
 The value must be an image reference, `[registry[:port]/]path[:tag][@digest]`
 (an IPv6 registry is written in brackets, digests are `sha256:`, `sha384:` or
@@ -328,6 +329,47 @@ capabilities stay dropped. That needs the runner to run as the user that runs
 the rootless daemon. The runner asks the daemon once per process; when
 `docker info` does not answer, the job runs as the runner's uid and its log
 says that writing to `/workspace` may fail on a rootless daemon.
+
+#### An image for a label
+
+Nearly every Actions workflow says `runs-on: ubuntu-latest` and names no container.
+The operator says once what such a label means, and the workflow runs as it is:
+
+```toml
+[ci]
+docker = true
+label_images = { "ubuntu-latest" = "node:22-bookworm" }
+```
+
+- A job **without** an `image` (`container:` in an Actions workflow) that asks for
+  the label, in `runs-on:` or in [`tags`](#tags), runs in that image. An image the
+  job names itself comes first.
+- Of several labels the first one in the job's own order that has an image decides.
+  Upper and lower case are the same, and two entries that differ in nothing else stop
+  the start, as an entry does that is no image.
+- It is a job in a container like any other: services, caches, artifacts and actions
+  work the same, `ci.allow_host_runner` does not matter for it, and with
+  `ci.docker = false` it is refused rather than run on the host.
+- The first line of its log names the image, the label and the setting.
+
+The setting is only for the server's own runner. An external runner has a
+[`label_images`](runner.md#an-image-for-a-label) of its own, in its `runner.toml`.
+Without the setting no label has an image.
+
+The image needs `bash` and `git`, and Node.js for JavaScript actions
+(`actions/setup-node` and most others). It is not the machine GitHub gives a job:
+that one has hundreds of programs installed, and a workflow that relies on one of
+them needs an image that has it, or a step that installs it. These run the starter
+workflows of GitHub unchanged:
+
+| Label | Image | For |
+|-------|-------|-----|
+| `ubuntu-latest` | `node:22-bookworm` | Node.js, and what an action such as `setup-node` or `setup-go` installs. Has Git, Python 3 and a C compiler |
+| `ubuntu-latest` | `rust:1-bookworm` | Rust, with `run:` steps only: it has no Node.js |
+
+Actions such as `actions/setup-node` also have to be
+allowed to load from where they are: `[ci]` `actions_sources`, see
+[Composite actions](gitea-actions.md#composite-actions).
 
 ### `only`
 

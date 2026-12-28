@@ -1495,7 +1495,7 @@ the workspace, with what a GitHub runner gives an action:
 | `RUNNER_TOOL_CACHE` | A directory that outlives the job, so a toolchain is downloaded once per branch: the jobs of a branch share one, and so do those of a pull request from a branch of the repository; no other job reads it. A new one begins with a copy of the tools the `setup-*` actions installed for the default branch, 2 GiB of them at most and none that a job changes just then; what a branch does to its copy stays with it. A job for a pull request from a fork, a tag or a merge group gets an empty one that is deleted with the job. One no job used for 14 days is deleted, and on the embedded runner also when its branch is. All that a runner keeps may take 20 GiB together (`[ci]` `tool_cache_max_mb` for the built-in one, [`tool_cache_max_mb` in `runner.toml`](runner.md#tool-caches) for an external one; `0` is no limit): past it those unused for longest go first, and those of default branches last. A separate runner is not told that a branch was deleted: one made again under its name within 14 days finds the old directory. Mounted at `/plombir-git/toolcache` in a job container. |
 | `::add-mask::<value>` | Any step may print it, a JavaScript action's or a `run:`; the value is `***` in that step's log and every later one, the command's own line included. `%0A`, `%0D` and `%25` in it stand for a line feed, a carriage return and `%`, as `core.setSecret` writes them, and each line of a value of several lines is masked on its own as well: [what is not](ci.md#the-job-log). Other workflow commands (`::group::`, `::error::`, …) stay in the log as text. |
 
-Node is the one on the runner's `PATH`, or in the job's `container:` image; a
+Node is the one on the runner's `PATH`, or in the image of the job; a
 step that finds none fails saying so. `plombir-git-runner` runs JavaScript
 actions from runner protocol 5; an older runner is not handed a job with one
 (`426`, naming the job). Secrets reach an action's steps as for a composite
@@ -1933,8 +1933,11 @@ Actions uses. `options` is refused. A `HEALTHCHECK` of the image is not run.
 
 Whether a job may run at all depends on the instance. Docker execution, host
 execution and external runners are all off by default, so a default instance
-runs no job until the operator enables one of them; with Docker on, every job
-wants either a `container.image` or a runner that supplies one.
+runs no job until the operator enables one of them. With Docker on, every job
+wants an image: its own `container.image`, or the one the operator gave a label of
+its `runs-on:` (`[ci]` `label_images`, see
+[An image for a label](ci.md#an-image-for-a-label)). A workflow with
+`runs-on: ubuntu-latest` and no `container:` runs unchanged then.
 
 ## Services
 

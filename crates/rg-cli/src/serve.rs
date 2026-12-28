@@ -52,6 +52,7 @@ fn configured_ci_engine(
     write_pool: rg_db::DatabaseConnection,
     storage_limits: rg_core::storage_quota::StorageLimits,
     job_limits: rg_process::docker_job::JobLimits,
+    label_images: rg_process::label_images::LabelImages,
     actions_policy: rg_ci::actions::ActionsPolicy,
     agents_enabled: bool,
 ) -> rg_ci::CiEngine {
@@ -61,6 +62,7 @@ fn configured_ci_engine(
         .with_write_pool(write_pool)
         .with_storage_limits(storage_limits)
         .with_job_limits(job_limits)
+        .with_label_images(label_images)
         .with_actions_policy(actions_policy)
         .with_agents_enabled(agents_enabled)
 }
@@ -1196,6 +1198,7 @@ struct ServeSettings {
     allow_host_runner: bool,
     runner_labels: Vec<String>,
     job_limits: rg_process::docker_job::JobLimits,
+    label_images: rg_process::label_images::LabelImages,
     actions_policy: rg_ci::actions::ActionsPolicy,
     registration: rg_core::user::registration::RegistrationMode,
     registration_source: RegistrationSource,
@@ -1385,6 +1388,7 @@ impl ServeSettings {
                 .and_then(|c| c.ci.runner_labels.clone())
                 .unwrap_or_else(rg_core::ci::default_runner_labels),
             job_limits: crate::config::resolve_job_limits(cfg.as_ref())?,
+            label_images: crate::config::resolve_label_images(cfg.as_ref())?,
             actions_policy: crate::config::resolve_actions_policy(cfg.as_ref())?,
             registration,
             registration_source,
@@ -2333,6 +2337,7 @@ fn build_transports(
         storage.db_write.clone(),
         settings.storage_limits,
         settings.job_limits.clone(),
+        settings.label_images.clone(),
         settings.actions_policy.clone(),
         settings.agents_enabled,
     );
@@ -2349,6 +2354,19 @@ fn build_transports(
                 host_cpus = host,
                 "ci.job_cpus is above the CPUs this machine has; a Docker daemon on this machine \
                  refuses every job with it — lower it unless DOCKER_HOST points at a bigger one"
+            );
+        }
+    }
+    if !ci_engine.label_images().is_empty() {
+        if settings.external_runners {
+            tracing::warn!(
+                "ci.label_images is of no use while ci.external_runners is on: every external \
+                 runner has its own label_images, in its runner.toml"
+            );
+        } else if !settings.docker {
+            tracing::warn!(
+                "ci.label_images gives jobs an image by their label, but this server runs no \
+                 containers (ci.docker = false), so its own runner refuses such a job"
             );
         }
     }
@@ -2983,6 +3001,19 @@ mod serve_tests {
             !limited.is_empty(),
             "the CI engine is built without ci.job_memory / job_cpus / job_pids, so every job \
              container starts under the default ceiling"
+        );
+
+        // And `[ci]` label images: an engine built without them has no image for a
+        // job that names none, whatever the operator wrote.
+        let with_images = rust_source::production_function_call_sites(
+            source,
+            "configured_ci_engine",
+            &["with_label_images"],
+        );
+        assert!(
+            !with_images.is_empty(),
+            "the CI engine is built without ci.label_images, so a job with a label of it has no \
+             image"
         );
 
         // And `[ci]` actions policy: an engine built without it loads actions
@@ -3888,6 +3919,7 @@ mod serve_tests {
             rg_db::DatabaseConnection::Disconnected,
             rg_core::storage_quota::StorageLimits::default(),
             rg_process::docker_job::JobLimits::default(),
+            Default::default(),
             rg_ci::actions::ActionsPolicy::default(),
             false,
         );
@@ -3913,6 +3945,7 @@ mod serve_tests {
             rg_db::DatabaseConnection::Disconnected,
             limits,
             rg_process::docker_job::JobLimits::default(),
+            Default::default(),
             rg_ci::actions::ActionsPolicy::default(),
             false,
         );
@@ -3943,6 +3976,7 @@ mod serve_tests {
             rg_db::DatabaseConnection::Disconnected,
             rg_core::storage_quota::StorageLimits::default(),
             limits.clone(),
+            Default::default(),
             rg_ci::actions::ActionsPolicy::default(),
             false,
         );
@@ -3958,6 +3992,47 @@ mod serve_tests {
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("ci.job_cpus = \"0\""), "{error}");
+    }
+
+    /// `[ci]` label images reach the engine the embedded runners are spawned from,
+    /// in either way TOML has to write a table; what no job could use stops the
+    /// start naming the key.
+    #[test]
+    fn configured_label_images_reach_the_ci_engine() {
+        for config in [
+            "[ci]\nlabel_images = { \"ubuntu-latest\" = \"node:22-bookworm\" }\n",
+            "[ci.label_images]\nubuntu-latest = \"node:22-bookworm\"\n",
+        ] {
+            let config: ConfigFile = toml::from_str(config).expect("label images config");
+            let images = crate::config::resolve_label_images(Some(&config)).unwrap();
+            let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let engine = super::configured_ci_engine(
+                rg_ci::CiNotifications::default(),
+                rg_core::ci::DEFAULT_JOB_TIMEOUT_SECS,
+                rg_core::ci::default_runner_labels(),
+                shutdown_rx,
+                rg_db::DatabaseConnection::Disconnected,
+                rg_core::storage_quota::StorageLimits::default(),
+                rg_process::docker_job::JobLimits::default(),
+                images,
+                rg_ci::actions::ActionsPolicy::default(),
+                false,
+            );
+            let found = engine.label_images().of(&["Ubuntu-Latest".to_string()]);
+            assert_eq!(found.unwrap().image, "node:22-bookworm");
+        }
+
+        let unset: ConfigFile = toml::from_str("[ci]\ndocker = true\n").unwrap();
+        assert!(crate::config::resolve_label_images(Some(&unset))
+            .unwrap()
+            .is_empty());
+        let twice = "[ci.label_images]\nubuntu = \"node:22\"\nUbuntu = \"node:20\"\n";
+        let twice: ConfigFile = toml::from_str(twice).unwrap();
+        let error = crate::config::resolve_label_images(Some(&twice))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("ci.label_images.\"ubuntu\""), "{error}");
+        assert!(error.contains("\"Ubuntu\" is the same label"), "{error}");
     }
 
     /// `[ci]` `actions_*` reach the engine every trigger reads workflows
@@ -3985,6 +4060,7 @@ mod serve_tests {
             rg_db::DatabaseConnection::Disconnected,
             rg_core::storage_quota::StorageLimits::default(),
             rg_process::docker_job::JobLimits::default(),
+            Default::default(),
             policy.clone(),
             false,
         );

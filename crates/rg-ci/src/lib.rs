@@ -136,6 +136,10 @@ pub struct CiEngine {
     /// container its embedded runners start. Process configuration, set by the
     /// operator; no pipeline can reach it.
     job_limits: rg_process::docker_job::JobLimits,
+    /// `[ci.label_images]` — the image its embedded runners give a job that names
+    /// none, by a label of its `runs-on:`. Process configuration, set by the
+    /// operator.
+    label_images: rg_process::label_images::LabelImages,
     /// `[ci]` `actions_*` — where a workflow's `uses:` may load an action from.
     /// Process configuration, set by the operator; see [`actions::ActionsPolicy`].
     actions_policy: actions::ActionsPolicy,
@@ -155,6 +159,7 @@ impl Default for CiEngine {
             write_pool: None,
             storage_limits: rg_core::storage_quota::StorageLimits::default(),
             job_limits: rg_process::docker_job::JobLimits::default(),
+            label_images: Default::default(),
             actions_policy: actions::ActionsPolicy::default(),
             agents_enabled: false,
         }
@@ -247,6 +252,13 @@ impl CiEngine {
         self
     }
 
+    /// Give the jobs of every embedded runner this engine spawns these images by
+    /// their labels — see [`crate::runner::PipelineRunner::set_label_images`].
+    pub fn with_label_images(mut self, images: rg_process::label_images::LabelImages) -> Self {
+        self.label_images = images;
+        self
+    }
+
     /// Load the actions a workflow `uses:` under `policy` — `[ci]`
     /// `actions_sources`, `actions_upstream_url`, `actions_require_full_sha`
     /// and `actions_cache_max_mb`.
@@ -284,6 +296,11 @@ impl CiEngine {
     /// under. Exposed for the same reason [`Self::job_timeout_secs`] is.
     pub fn job_limits(&self) -> &rg_process::docker_job::JobLimits {
         &self.job_limits
+    }
+
+    /// See [`Self::with_label_images`].
+    pub fn label_images(&self) -> &rg_process::label_images::LabelImages {
+        &self.label_images
     }
 
     /// The `[limits]` every embedded runner is held to. Exposed for the same
@@ -3997,6 +4014,7 @@ fn build_internal_runner(
     runner.set_shutdown(engine.shutdown.clone());
     runner.set_storage_limits(engine.storage_limits);
     runner.set_job_limits(engine.job_limits.clone());
+    runner.set_label_images(engine.label_images.clone());
     runner.set_actions_policy(engine.actions_policy.clone());
     runner.set_agents_enabled(engine.agents_enabled);
     if let Some(write_pool) = &engine.write_pool {
@@ -24556,9 +24574,13 @@ mod composite_action_tests {
     /// repositories of this instance holding the greet action: `tools/greet`
     /// (public) and `tools/secret` (private).
     async fn fixture(workflow: &str) -> Fixture {
+        fixture_with(&[(".gitea/workflows/build.yml", workflow)]).await
+    }
+
+    async fn fixture_with(files: &[(&str, &str)]) -> Fixture {
         let temp = tempfile::tempdir().unwrap();
         let repo_path = temp.path().join("step-owner/steps.git");
-        let sha = bare_with(&repo_path, &[(".gitea/workflows/build.yml", workflow)]);
+        let sha = bare_with(&repo_path, files);
         bare_with(
             &temp.path().join("tools/greet.git"),
             &[("action.yml", GREET)],
@@ -24654,6 +24676,94 @@ mod composite_action_tests {
             .unwrap()
             .remove(0);
         (job.status, job.log.unwrap_or_default())
+    }
+
+    /// `ci/node.js.yml`, `ci/go.yml` and `ci/rust.yml` of
+    /// `github.com/actions/starter-workflows`, with the default branch in place of
+    /// `$default-branch`, as GitHub writes them into a repository.
+    const STARTER_NODE: &str = "name: Node.js CI\n\non:\n  push:\n    branches: [ main ]\n  pull_request:\n    branches: [ main ]\n\njobs:\n  build:\n\n    runs-on: ubuntu-latest\n\n    strategy:\n      matrix:\n        node-version: [18.x, 20.x, 22.x]\n        # See supported Node.js release schedule at https://nodejs.org/en/about/releases/\n\n    steps:\n    - uses: actions/checkout@v4\n    - name: Use Node.js ${{ matrix.node-version }}\n      uses: actions/setup-node@v4\n      with:\n        node-version: ${{ matrix.node-version }}\n        cache: 'npm'\n    - run: npm ci\n    - run: npm run build --if-present\n    - run: npm test\n";
+    const STARTER_GO: &str = "name: Go\n\non:\n  push:\n    branches: [ main ]\n  pull_request:\n    branches: [ main ]\n\njobs:\n\n  build:\n    runs-on: ubuntu-latest\n    steps:\n    - uses: actions/checkout@v4\n\n    - name: Set up Go\n      uses: actions/setup-go@v4\n      with:\n        go-version: '1.20'\n\n    - name: Build\n      run: go build -v ./...\n\n    - name: Test\n      run: go test -v ./...\n";
+    const STARTER_RUST: &str = "name: Rust\n\non:\n  push:\n    branches: [ main ]\n  pull_request:\n    branches: [ main ]\n\nenv:\n  CARGO_TERM_COLOR: always\n\njobs:\n  build:\n\n    runs-on: ubuntu-latest\n\n    steps:\n    - uses: actions/checkout@v4\n    - name: Build\n      run: cargo build --verbose\n    - name: Run tests\n      run: cargo test --verbose\n";
+
+    /// card_281ac9c66bdf: the acceptance. The starter workflows name no container.
+    /// They run as they are where the operator gave `ubuntu-latest` an image, and
+    /// the host runs no job.
+    #[tokio::test]
+    #[ignore = "needs the network (github.com, nodejs.org, go.dev) and Docker with the node:22-bookworm and rust:1-bookworm images"]
+    async fn the_starter_workflows_run_in_the_image_of_ubuntu_latest() {
+        let node = [
+            (".github/workflows/ci.yml", STARTER_NODE),
+            (
+                "package.json",
+                r#"{"name":"app","version":"1.0.0","scripts":{"test":"node -e \"console.log('tested on ' + process.version)\""}}"#,
+            ),
+            (
+                "package-lock.json",
+                r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"app","version":"1.0.0"}}}"#,
+            ),
+        ];
+        let go = [
+            (".github/workflows/ci.yml", STARTER_GO),
+            ("go.mod", "module example.com/app\n\ngo 1.20\n"),
+            ("app_test.go", "package app\n\nimport \"testing\"\n\nfunc TestApp(t *testing.T) { t.Log(\"tested on go\") }\n"),
+        ];
+        let rust = [
+            (".github/workflows/ci.yml", STARTER_RUST),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", "#[test]\nfn tested_on_rust() {}\n"),
+        ];
+        type Files<'a> = &'a [(&'a str, &'a str)];
+        let cases: [(Files, &str, &[&str]); 3] = [
+            (
+                &node,
+                "node:22-bookworm",
+                &["tested on v18.", "tested on v20.", "tested on v22."],
+            ),
+            (&go, "node:22-bookworm", &["tested on go"]),
+            (&rust, "rust:1-bookworm", &["test tested_on_rust ... ok"]),
+        ];
+        for (files, image, said) in cases {
+            let fixture = fixture_with(files).await;
+            let policy = actions::ActionsPolicy::default()
+                .with_sources("ci.actions_sources", &["upstream".into()])
+                .unwrap();
+            let pipeline_id = trigger(&fixture, policy).await.unwrap();
+            let mut runner = runner::PipelineRunner::new(
+                fixture.db.clone(),
+                fixture.temp.path(),
+                &fixture.repo_path,
+                pipeline_id,
+            );
+            runner.set_repo_id(fixture.repo_id);
+            let images = [("ubuntu-latest".to_string(), image.to_string())].into();
+            let images =
+                rg_process::label_images::LabelImages::read("ci.label_images", &images).unwrap();
+            runner.set_label_images(images);
+            runner.run().await.unwrap();
+
+            let stages =
+                rg_db::ops::pipeline_ops::list_stages_by_pipeline(&fixture.db, pipeline_id)
+                    .await
+                    .unwrap();
+            let mut logs = String::new();
+            for stage in stages {
+                let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&fixture.db, stage.id)
+                    .await
+                    .unwrap();
+                for job in jobs {
+                    let log = job.log.unwrap_or_default();
+                    assert_eq!(job.status, "success", "{image}: {log}");
+                    assert!(log.contains(&format!("runs in `{image}`")), "{log}");
+                    logs.push_str(&log);
+                }
+            }
+            for said in said {
+                assert!(logs.contains(said), "{said}: {logs}");
+            }
+        }
     }
 
     /// The card's acceptance: a composite action from a repository of this
