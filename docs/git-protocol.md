@@ -173,7 +173,8 @@ nothing is read from another repository.
 A rename moves the directory first and the address last. A request that comes in between
 waits for up to two seconds, then follows the rename or finds nothing at the address. If the
 rename takes longer, the answer is `503` with `Retry-After`, and over SSH "this repository
-is being renamed or moved right now; try again in a moment".
+is being renamed or moved right now; try again in a moment". Up to 64 requests wait
+at once; one more has that answer without the wait.
 
 ### Ref advertisement format
 
