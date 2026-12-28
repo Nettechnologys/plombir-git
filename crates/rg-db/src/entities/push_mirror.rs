@@ -36,6 +36,9 @@ pub struct Model {
     pub last_sync_at: Option<DateTimeUtc>,
     pub last_success_at: Option<DateTimeUtc>,
     pub last_sync_error: Option<String>,
+    /// How many passes in a row ran into a time limit. While there is one, a ref
+    /// move does not bring the next pass forward.
+    pub timed_out_passes: i32,
     pub lease_token: Option<String>,
     pub lease_acquired_at: Option<DateTimeUtc>,
     /// Who configured it; `NULL` for a row older than the column and once that

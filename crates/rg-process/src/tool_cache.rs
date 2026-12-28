@@ -17,7 +17,11 @@
 //! <digest>/tools        what the jobs see
 //! <digest>/alone        when a job last began with no other of the ref at work
 //! <digest>/begun        a copy that is being made of the default branch's tools
+//! <digest>/ended        dated by the end of its last job
+//! <digest>/size         what it takes ([`crate::tool_cache_limit`])
 //! <digest>.<n>.removed  what is to be deleted
+//! <digest>.default      which entry is that of the default branch of a repository
+//! <digest>.<n>.noting   one of those that is being written
 //! <name>.seen           since when a directory of an earlier version is watched
 //! ```
 //!
@@ -25,6 +29,7 @@
 //! directly. So a root is never one of those: nothing in it is a job's but what is
 //! in `tools`.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read as _, Seek as _, Write as _};
@@ -36,22 +41,36 @@ use sha2::Digest as _;
 /// How long a ref keeps its directory after its last job.
 pub const KEPT_FOR: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
-const LOCK: &str = "lock";
+pub(crate) const LOCK: &str = "lock";
 const REMOVING: &str = "removing";
-const REF: &str = "ref";
-const TOOLS: &str = "tools";
+pub(crate) const REF: &str = "ref";
+pub(crate) const TOOLS: &str = "tools";
+pub(crate) const ENDED: &str = "ended";
 #[cfg(unix)]
 const ALONE: &str = "alone";
 #[cfg(unix)]
 const BEGUN: &str = "begun";
 const REMOVED: &str = ".removed";
 const SEEN: &str = ".seen";
+const DEFAULT: &str = ".default";
+const NOTING: &str = ".noting";
 
 /// The directory of a ref while a job works with it: it is not deleted before
 /// this is dropped.
 pub struct ToolCache {
     tools: PathBuf,
     _at_work: File,
+}
+
+impl Drop for ToolCache {
+    /// The job may have been at it for hours since it began.
+    fn drop(&mut self) {
+        let ended = open_lock(&self.tools.with_file_name(ENDED))
+            .and_then(|ended| ended.set_modified(SystemTime::now()));
+        if let Err(error) = ended {
+            tracing::debug!(%error, "the end of a job is not noted in its tool cache");
+        }
+    }
 }
 
 /// How often it is looked whether another job has made the directory of the ref
@@ -93,6 +112,9 @@ impl ToolCache {
                 at_work.write_all(reference.as_bytes())?;
             }
             at_work.set_modified(SystemTime::now())?;
+            if let Some(default) = default {
+                note_default(root, repository, default)?;
+            }
             if is_alone {
                 begin(
                     &making,
@@ -119,8 +141,58 @@ impl ToolCache {
     }
 }
 
+/// Note in `root` which entry is that of the default branch of `repository`: it is
+/// the last to go when there is no room for all. The caller holds the [`LOCK`], and
+/// so may others who note the same or, when the branch has just changed, another
+/// one: each finds a whole note.
+fn note_default(root: &Path, repository: &str, default: &str) -> io::Result<()> {
+    // No ref is called that.
+    let name = digest(repository, "");
+    let mark = root.join(format!("{name}{DEFAULT}"));
+    let entry = digest(repository, default);
+    if std::fs::read_to_string(&mark).is_ok_and(|noted| noted == entry) {
+        return Ok(());
+    }
+    let mut number = 0u64;
+    let (draft, mut file) = loop {
+        let draft = root.join(format!("{name}.{number}{NOTING}"));
+        match File::create_new(&draft) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
+            file => break (draft, file?),
+        }
+    };
+    let noted = file
+        .write_all(entry.as_bytes())
+        .and_then(|()| std::fs::rename(&draft, &mark));
+    if noted.is_err() {
+        drop(std::fs::remove_file(&draft));
+    }
+    noted
+}
+
+/// The entries of default branches in `root`, whose [`LOCK`] the caller holds.
+pub(crate) fn default_entries(root: &Path) -> io::Result<BTreeSet<OsString>> {
+    let mut entries = BTreeSet::new();
+    for name in names(root)? {
+        if ends_with(&name, DEFAULT) {
+            entries.insert(std::fs::read_to_string(root.join(name))?.into());
+        }
+    }
+    Ok(entries)
+}
+
+/// When a job last used the entry at `path`, whose [`REF`] is `reference`.
+pub(crate) fn last_used(path: &Path, reference: &File) -> io::Result<SystemTime> {
+    let begun = reference.metadata()?.modified()?;
+    match std::fs::metadata(path.join(ENDED)) {
+        Ok(ended) => Ok(begun.max(ended.modified()?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(begun),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether a lock was given, or somebody else holds it.
-fn is_locked(tried: Result<(), TryLockError>) -> io::Result<bool> {
+pub(crate) fn is_locked(tried: Result<(), TryLockError>) -> io::Result<bool> {
     match tried {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
@@ -259,7 +331,7 @@ fn digest(repository: &str, reference: &str) -> String {
         .collect()
 }
 
-fn open_lock(path: &Path) -> io::Result<File> {
+pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
     File::options()
         .read(true)
         .write(true)
@@ -276,6 +348,16 @@ pub fn sweep(root: &Path, gone: impl Fn(&str) -> bool) -> io::Result<usize> {
     if !root.is_dir() {
         return Ok(0);
     }
+    set_aside_unused(root, gone)?;
+    delete_set_aside(root)
+}
+
+/// Take away from the jobs what [`sweep`] deletes, and leave the deleting, which
+/// takes long, to [`delete_in_background`].
+pub fn set_aside_unused(root: &Path, gone: impl Fn(&str) -> bool) -> io::Result<()> {
+    if !root.is_dir() {
+        return Ok(());
+    }
     let making = open_lock(&root.join(LOCK))?;
     making.lock()?;
     for name in names(root)? {
@@ -291,9 +373,25 @@ pub fn sweep(root: &Path, gone: impl Fn(&str) -> bool) -> io::Result<usize> {
             tracing::warn!(path = %path.display(), %error, "a tool cache could not be taken away");
         }
     }
-    // Deleting takes long, and no job looks for these any more.
-    drop(making);
-    delete_set_aside(root)
+    forget_defaults(root)
+}
+
+/// Take away the notes of [`note_default`] whose entry is gone, and those whose
+/// writer was killed: the caller holds the [`LOCK`] alone, so nobody writes one.
+fn forget_defaults(root: &Path) -> io::Result<()> {
+    for name in names(root)? {
+        if ends_with(&name, NOTING) {
+            std::fs::remove_file(root.join(&name))?;
+        }
+        if !ends_with(&name, DEFAULT) {
+            continue;
+        }
+        let mark = root.join(name);
+        if !root.join(std::fs::read_to_string(&mark)?).is_dir() {
+            std::fs::remove_file(&mark)?;
+        }
+    }
+    Ok(())
 }
 
 /// [`sweep`] for a repository that is gone: `root` itself goes too, unless a job
@@ -323,6 +421,15 @@ pub fn sweep_all(root: &Path) -> io::Result<usize> {
 /// may be at work beside this one, and says nothing of it. Whether it went. This
 /// blocks.
 pub fn sweep_shared(directory: &Path, root: &Path) -> io::Result<bool> {
+    let is_gone = set_aside_shared(directory, root)?;
+    if is_gone {
+        delete_set_aside(root)?;
+    }
+    Ok(is_gone)
+}
+
+/// [`sweep_shared`], but for the deleting, as [`set_aside_unused`] is.
+pub fn set_aside_shared(directory: &Path, root: &Path) -> io::Result<bool> {
     let is_directory = std::fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir());
     let Some(name) = directory.file_name().filter(|_| is_directory) else {
         return Ok(false);
@@ -351,20 +458,22 @@ pub fn sweep_shared(directory: &Path, root: &Path) -> io::Result<bool> {
     }
     set_aside(directory, root)?;
     std::fs::remove_file(&seen)?;
-    drop(making);
-    delete_set_aside(root)?;
     Ok(true)
 }
 
-fn names(root: &Path) -> io::Result<Vec<OsString>> {
+pub(crate) fn names(root: &Path) -> io::Result<Vec<OsString>> {
     std::fs::read_dir(root)?
         .map(|entry| Ok(entry?.file_name()))
         .collect()
 }
 
 /// Whether `name` in a root is not the directory of a ref.
-fn is_own(name: &OsStr) -> bool {
-    name == LOCK || name == REMOVING || ends_with(name, SEEN) || ends_with(name, REMOVED)
+pub(crate) fn is_own(name: &OsStr) -> bool {
+    name == LOCK
+        || name == REMOVING
+        || [SEEN, REMOVED, DEFAULT, NOTING]
+            .iter()
+            .any(|suffix| ends_with(name, suffix))
 }
 
 fn ends_with(name: &OsStr, suffix: &str) -> bool {
@@ -373,7 +482,7 @@ fn ends_with(name: &OsStr, suffix: &str) -> bool {
 
 /// Take `path` away from the jobs, to a name of its own in `root`, whose
 /// [`LOCK`] the caller holds.
-fn set_aside(path: &Path, root: &Path) -> io::Result<()> {
+pub(crate) fn set_aside(path: &Path, root: &Path) -> io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let mut number = 0u64;
     let aside = loop {
@@ -387,9 +496,34 @@ fn set_aside(path: &Path, root: &Path) -> io::Result<()> {
     std::fs::rename(path, aside)
 }
 
-/// Delete what was set aside in `root`, by whomever. One at a time does; one that
-/// cannot be deleted does not keep the others, and is tried again by the next.
-fn delete_set_aside(root: &Path) -> io::Result<usize> {
+/// Delete what was set aside in each of `roots`, while the caller goes on. A process
+/// that ends does not wait for it: what is left then has its name still, and goes
+/// with the next job there or the next [`sweep`].
+pub fn delete_in_background(roots: Vec<PathBuf>) {
+    let delete = move || {
+        for root in roots.iter().filter(|root| root.is_dir()) {
+            match delete_set_aside(root) {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(removed, "deleted tool caches"),
+                Err(error) => {
+                    tracing::warn!(root = %root.display(), %error, "failed to delete tool caches")
+                }
+            }
+        }
+    };
+    // Not a task of the runtime, which waits for those that block before it ends.
+    let started = std::thread::Builder::new()
+        .name("tool-caches".to_string())
+        .spawn(delete);
+    if let Err(error) = started {
+        tracing::warn!(%error, "tool caches are deleted later: no thread for it");
+    }
+}
+
+/// Delete what was set aside in `root`, by whomever, and what is while this goes on.
+/// One at a time does; one that cannot be deleted does not keep the others, and is
+/// tried again by the next.
+pub(crate) fn delete_set_aside(root: &Path) -> io::Result<usize> {
     let removing = open_lock(&root.join(REMOVING))?;
     match removing.try_lock() {
         Ok(()) => {}
@@ -397,19 +531,24 @@ fn delete_set_aside(root: &Path) -> io::Result<usize> {
         Err(TryLockError::Error(error)) => return Err(error),
     }
     let mut count = 0;
-    for name in names(root)? {
-        if !ends_with(&name, REMOVED) {
-            continue;
+    let mut stay = BTreeSet::new();
+    loop {
+        let mut left = names(root)?;
+        left.retain(|name| ends_with(name, REMOVED) && !stay.contains(name));
+        if left.is_empty() {
+            return Ok(count);
         }
-        let path = root.join(name);
-        match crate::job_directory::remove(&path) {
-            Ok(()) => count += 1,
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "a tool cache could not be deleted")
+        for name in left {
+            let path = root.join(&name);
+            match crate::job_directory::remove(&path) {
+                Ok(()) => count += 1,
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "a tool cache could not be deleted");
+                    stay.insert(name);
+                }
             }
         }
     }
-    Ok(count)
 }
 
 fn is_kept(entry: &Path, gone: impl Fn(&str) -> bool) -> io::Result<bool> {
@@ -736,6 +875,42 @@ mod tests {
     }
 
     /// One that cannot be judged stays, and the others are not kept by it.
+    /// Jobs that begin at once may not agree which branch is the default one, when
+    /// that has just changed. Whoever reads the note meanwhile finds one of the two.
+    #[test]
+    fn a_note_of_the_default_branch_is_never_half_written() {
+        let root = tempfile::tempdir().unwrap();
+        let branches = ["refs/heads/main", "refs/heads/trunk"];
+        note_default(root.path(), "1", branches[0]).unwrap();
+        let mark = root.path().join(format!("{}{DEFAULT}", digest("1", "")));
+        let whole = branches.map(|branch| digest("1", branch));
+        std::thread::scope(|scope| {
+            let writers = branches.map(|branch| {
+                scope.spawn(|| {
+                    for _ in 0..2_000 {
+                        note_default(root.path(), "1", branch).unwrap();
+                    }
+                })
+            });
+            while !writers.iter().all(|writer| writer.is_finished()) {
+                let noted = std::fs::read_to_string(&mark).unwrap();
+                assert!(whole.contains(&noted), "half a note: {noted:?}");
+            }
+        });
+        // Nothing is left of the writing but what one that was killed leaves.
+        assert_eq!(names(root.path()).unwrap().len(), 1);
+        drop(ToolCache::of(root.path(), "1", branches[0], Some(branches[0])).unwrap());
+        std::fs::write(root.path().join(format!("1.0{NOTING}")), "").unwrap();
+        sweep(root.path(), |_| false).unwrap();
+        let left: Vec<_> = names(root.path())
+            .unwrap()
+            .into_iter()
+            .filter(|name| ends_with(name, NOTING))
+            .collect();
+        assert_eq!(left, Vec::<OsString>::new());
+        assert!(mark.is_file());
+    }
+
     #[test]
     fn one_that_fails_does_not_keep_the_others() {
         let root = tempfile::tempdir().unwrap();

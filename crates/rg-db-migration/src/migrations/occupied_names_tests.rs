@@ -252,6 +252,12 @@ const FOREIGN: &[Occupied] = &[
         ],
         named: "runner_job_stops",
     },
+    // In the second of its two tables: the first has to stay as it was.
+    Occupied {
+        migration: "m20261228_000010_mirror_timed_out_passes",
+        by: &["ALTER TABLE push_mirrors ADD COLUMN timed_out_passes VARCHAR(20) NULL"],
+        named: "timed_out_passes",
+    },
 ];
 
 /// What only MySQL has, or only there gets in the way of a migration.

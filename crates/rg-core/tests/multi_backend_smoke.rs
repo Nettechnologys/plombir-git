@@ -4670,7 +4670,8 @@ async fn push_mirror_state_transitions_are_portable() {
         mirror.id,
         "fourth",
         &"e".repeat(70_000),
-        chrono::Utc::now(),
+        2,
+        chrono::Utc::now() + chrono::Duration::hours(1),
     )
     .await
     .unwrap());
@@ -4684,6 +4685,15 @@ async fn push_mirror_state_transitions_are_portable() {
         ),
         "a long failure was not bounded"
     );
+    // The fourth pass ran into a time limit: a ref move leaves the pause as it is.
+    assert_eq!(failed.timed_out_passes, 2);
+    push_mirror_ops::mark_ref_moved(&db, repo.id).await.unwrap();
+    let paused = push_mirror_ops::find_for_repo(&db, repo.id, mirror.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused.next_sync_at, failed.next_sync_at);
+    assert_eq!(paused.pending_revision, failed.pending_revision + 1);
     let (failing, _) = push_mirror_ops::health(&db).await.unwrap();
     assert!(failing >= 1);
     assert!(push_mirror_ops::delete_for_repo(&db, repo.id, mirror.id)
@@ -8167,6 +8177,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             next_sync_at: Set(None),
             last_sync_at: Set(None),
             last_sync_error: Set(None),
+            timed_out_passes: Set(0),
             status: Set(rg_db::entities::mirror::STATUS_ACTIVE.to_string()),
             created_by_id: Set(None),
             created_at: Set(board_now),
@@ -8569,6 +8580,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             next_sync_at: Set(None),
             last_sync_at: Set(None),
             last_sync_error: Set(None),
+            timed_out_passes: Set(0),
             status: Set(rg_db::entities::mirror::STATUS_ACTIVE.to_string()),
             created_by_id: Set(None),
             created_at: Set(mirror_now),

@@ -25,8 +25,8 @@ use crate::executor::{
 };
 use crate::job_mark::{retire_job, stop_abandoned_jobs, JobMark};
 use crate::workspace::{
-    job_artifact_path, keep_sweeping_stale_job_entries, prepare_jobs_directory,
-    sweep_stale_job_entries, Unremoved, MAX_EXTERNAL_JOB_TIMEOUT_SECS, STALE_JOB_ENTRY_AGE,
+    job_artifact_path, keep_sweeping, prepare_directories, sweep_stale_job_entries, Unremoved,
+    MAX_EXTERNAL_JOB_TIMEOUT_SECS, STALE_JOB_ENTRY_AGE,
 };
 
 /// Connect timeout (TCP + TLS handshake only) for the runner's HTTP client.
@@ -496,6 +496,9 @@ pub struct RunCommand {
     pub job_memory: Option<String>,
     pub job_cpus: Option<String>,
     pub job_pids: Option<u64>,
+    /// `--tool-cache-max-mb`: what the tool caches may take together; `0` is no
+    /// limit.
+    pub tool_cache_max_mb: Option<u64>,
     /// `--containers-only`: run no job on this host.
     pub containers_only: bool,
     pub config: String,
@@ -509,13 +512,18 @@ pub struct JobRules {
     /// Run no job on this host: one without an `image:` fails, and nothing of it
     /// is run.
     pub containers_only: bool,
+    /// What the tool caches of all refs may take on this machine together; `None`
+    /// is no limit.
+    pub tool_caches_max_bytes: Option<u64>,
+    /// Whether the group may write to the directories of this runner.
+    pub state_permissions: rg_process::StateCreationPermissions,
 }
 
 impl From<rg_process::docker_job::JobLimits> for JobRules {
     fn from(limits: rg_process::docker_job::JobLimits) -> Self {
         Self {
             limits,
-            containers_only: false,
+            ..Self::default()
         }
     }
 }
@@ -534,6 +542,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
         job_memory,
         job_cpus,
         job_pids,
+        tool_cache_max_mb,
         containers_only,
         config,
     } = command;
@@ -554,6 +563,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
         name: resolved_name,
         labels: resolved_labels,
         job_limits,
+        tool_caches_max_bytes,
         containers_only,
     } = resolve_runner(
         RunnerCliArgs {
@@ -568,6 +578,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
             job_memory,
             job_cpus,
             job_pids,
+            tool_cache_max_mb,
             containers_only,
         },
         cfg.as_ref(),
@@ -588,7 +599,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
     // Install before the startup sweep: cache archives, workspaces, artifact
     // spools and every child job process inherit this process-wide policy.
     state_permissions.install();
-    prepare_jobs_directory()?;
+    prepare_directories(state_permissions)?;
     tracing::info!(
         state_permissions = %state_permissions,
         umask = %format!("{:04o}", state_permissions.umask()),
@@ -684,12 +695,14 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
         JobRules {
             limits: job_limits,
             containers_only,
+            tool_caches_max_bytes,
+            state_permissions,
         },
         shutdown_requested(),
     );
     tokio::select! {
         () = jobs => {}
-        () = keep_sweeping_stale_job_entries(unremoved) => {}
+        () = keep_sweeping(unremoved, state_permissions, tool_caches_max_bytes) => {}
     }
 
     Ok(())
@@ -1078,6 +1091,8 @@ pub async fn run_jobs_until_shutdown_checking_every(
     let JobRules {
         limits,
         containers_only,
+        tool_caches_max_bytes,
+        state_permissions,
     } = rules.into();
     let job_limits = &limits;
     let held = &*held;
@@ -1157,15 +1172,18 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         return;
                     }
 
-                    let workspace =
-                        match download_workspace(client, server, runner_id, claimed, token).await {
-                            Ok(workspace) => workspace,
-                            Err(error) => {
-                                let log = format!("Failed to prepare job workspace: {error}");
-                                end_job(&log, JobEnd::failed()).await;
-                                return;
-                            }
-                        };
+                    let workspace = async {
+                        crate::workspace::see_directories(state_permissions).await?;
+                        download_workspace(client, server, runner_id, claimed, token).await
+                    };
+                    let workspace = match workspace.await {
+                        Ok(workspace) => workspace,
+                        Err(error) => {
+                            let log = format!("Failed to prepare job workspace: {error}");
+                            end_job(&log, JobEnd::failed()).await;
+                            return;
+                        }
+                    };
 
                     // Execute in the exact commit snapshot assigned by the server.
                     let script_str = job.script.join("\n");
@@ -1284,6 +1302,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 job.tool_cache_ref.as_ref(),
                                 job.tool_cache_default_ref.as_deref(),
                                 &variables,
+                                tool_caches_max_bytes,
                             )
                             .await;
                             let run = Box::pin(rg_process::ci_steps::run_job_steps(
@@ -1898,6 +1917,7 @@ mod redirect_tests {
                 job_memory: None,
                 job_cpus: None,
                 job_pids: None,
+                tool_cache_max_mb: None,
                 containers_only: false,
                 config: config.to_string_lossy().into_owned(),
             }),

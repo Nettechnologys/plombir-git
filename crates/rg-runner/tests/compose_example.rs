@@ -59,13 +59,22 @@ fn example_arguments(compose: &str) -> Vec<String> {
 /// Start the runner with `arguments` and `environment`, until it says that it started or ends.
 fn start(arguments: &[String], environment: Vec<(String, String)>) -> (bool, String) {
     let dir = tempfile::tempdir().expect("a working directory");
+    start_in(dir.path(), arguments, environment)
+}
+
+/// [`start`] with `dir` for its home and its temporary files.
+fn start_in(
+    dir: &std::path::Path,
+    arguments: &[String],
+    environment: Vec<(String, String)>,
+) -> (bool, String) {
     // An empty `PATH`: the runner must not find the Docker of this machine.
     let mut child = Command::new(env!("CARGO_BIN_EXE_plombir-git-runner"))
         .args(arguments)
         .env_clear()
-        .env("PATH", dir.path())
-        .env("HOME", dir.path())
-        .env("TMPDIR", dir.path())
+        .env("PATH", dir)
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
         .envs(environment)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -109,18 +118,20 @@ fn start(arguments: &[String], environment: Vec<(String, String)>) -> (bool, Str
     (started, output)
 }
 
+const EXAMPLES: [(&str, &str); 2] = [
+    (
+        "deploy/docker-compose.hostdir.yml",
+        include_str!("../../../deploy/docker-compose.hostdir.yml"),
+    ),
+    (
+        "deploy/docker-compose.yml",
+        include_str!("../../../deploy/docker-compose.yml"),
+    ),
+];
+
 #[test]
 fn the_runner_of_the_compose_examples_starts_as_written() {
-    for (file, compose) in [
-        (
-            "deploy/docker-compose.hostdir.yml",
-            include_str!("../../../deploy/docker-compose.hostdir.yml"),
-        ),
-        (
-            "deploy/docker-compose.yml",
-            include_str!("../../../deploy/docker-compose.yml"),
-        ),
-    ] {
+    for (file, compose) in EXAMPLES {
         let arguments = example_arguments(compose);
         assert!(
             arguments
@@ -143,5 +154,47 @@ fn the_runner_of_the_compose_examples_starts_as_written() {
             started,
             "{file}: the runner did not start with {arguments:?}:\n{output}"
         );
+    }
+}
+
+/// card_1bb5154673ff: a container that is started again, and a service of the
+/// machine, find what an earlier version left in a `/tmp` that everybody may write
+/// to. They go on there. In a directory that everybody may write to, neither does.
+#[cfg(unix)]
+#[test]
+fn the_runner_starts_where_an_earlier_one_worked_but_not_where_all_may_write() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let allow = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (file, compose) in EXAMPLES {
+        let arguments = example_arguments(compose);
+        let temp = tempfile::tempdir().unwrap();
+        allow(temp.path(), 0o1777);
+        let start = || start_in(temp.path(), &arguments, example_environment(compose));
+        let (started, output) = start();
+        assert!(started, "{file}: {output}");
+        let own = temp.path().join("plombir-git-runner");
+        let (jobs, tools) = (own.join("jobs"), own.join("tool-caches"));
+        // By the umask of the service, of a container and of a login.
+        for mode in [0o700, 0o755, 0o775] {
+            for directory in [&own, &jobs, &tools] {
+                allow(directory, mode);
+            }
+            let (started, output) = start();
+            assert!(started, "{file}, {mode:o}: {output}");
+        }
+        for directory in [&own, &jobs, &tools] {
+            allow(directory, 0o777);
+            let (started, output) = start();
+            assert!(!started, "{file}: it works in {}", directory.display());
+            assert!(
+                output.contains(&directory.display().to_string()),
+                "{output}"
+            );
+            assert!(output.contains("TMPDIR"), "{output}");
+            allow(directory, 0o700);
+        }
     }
 }

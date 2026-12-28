@@ -209,6 +209,7 @@ pub async fn create_mirror(
         next_sync_at: Set(Some(next_sync)),
         last_sync_at: Set(None),
         last_sync_error: Set(None),
+        timed_out_passes: Set(0),
         status: Set(STATUS_ACTIVE.to_string()),
         created_by_id: Set(rg_db::notification::current_actor_id()),
         created_at: Set(now),
@@ -965,6 +966,10 @@ async fn finish_pass(
     if result.is_ok() && owner_is_disabled(db, mirror).await? {
         return Ok(SyncOutcome::OwnerDisabled);
     }
+    let pause = result
+        .as_ref()
+        .err()
+        .and_then(|error| super::pause::after(error, mirror.timed_out_passes));
     let mut published = None;
     let mut arrived = None;
     // `{e}` printed the outermost `.context(...)` only, both in the persisted
@@ -1056,11 +1061,13 @@ async fn finish_pass(
     }
 
     let now = Utc::now();
-    let next_sync = now + chrono::Duration::seconds(effective_sync_interval(mirror));
+    let interval = chrono::Duration::seconds(effective_sync_interval(mirror));
+    let next_sync = now + pause.map_or(interval, |pause| pause.lasts.max(interval));
 
     let mut model: ActiveModel = mirror.clone().into();
     model.last_sync_at = Set(Some(now));
     model.next_sync_at = Set(Some(next_sync));
+    model.timed_out_passes = Set(pause.map_or(0, |pause| pause.timed_out));
     model.updated_at = Set(now);
 
     match failure {
@@ -1745,6 +1752,7 @@ mod tests {
             last_sync_at: None,
             last_sync_error: None,
             status: "active".to_string(),
+            timed_out_passes: 0,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             created_by_id: None,
@@ -1803,6 +1811,7 @@ mod tests {
                 next_sync_at: Set(None),
                 last_sync_at: Set(None),
                 last_sync_error: Set(None),
+                timed_out_passes: Set(0),
                 status: Set(STATUS_ACTIVE.to_string()),
                 created_at: Set(now),
                 updated_at: Set(now),
@@ -1911,6 +1920,82 @@ mod tests {
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
         assert!(!mirror.exists(), "the partial clone was left");
+    }
+
+    /// card_bbd1165047c1: the pass of a silent upstream keeps a place of the
+    /// scheduler until its time is up, and an interval of a minute gave it back
+    /// that place at once.
+    #[tokio::test]
+    async fn a_mirror_that_runs_out_of_time_waits_longer_every_time() {
+        let (db, repo_id, mirror_id) = update_fixture().await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let failed_with = |error: anyhow::Error| {
+            let (db, root) = (db.clone(), directory.path().to_path_buf());
+            async move {
+                let mirror = rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                finish_pass(
+                    &db,
+                    &mirror,
+                    &root,
+                    &root.join("7.mirror"),
+                    None,
+                    Err(error),
+                    MirrorTransportPolicy::default(),
+                    &crate::storage_quota::StorageLimits::default(),
+                    None,
+                )
+                .await
+                .expect("record the pass");
+                let row = rg_db::ops::mirror_ops::find_by_repo_id(&db, repo_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let waits = row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
+                (row.timed_out_passes, waits.num_minutes())
+            }
+        };
+        let out_of_time = || {
+            anyhow::Error::from(rg_git::cli_gateway::GitCliError::Timeout {
+                command: "git fetch".to_string(),
+                timeout: Duration::from_secs(5 * 60 * 60),
+            })
+        };
+        let another = || anyhow::anyhow!("connection refused");
+
+        // The interval is an hour.
+        assert_eq!(failed_with(another()).await, (0, 60));
+        assert_eq!(failed_with(out_of_time()).await, (1, 300));
+        assert_eq!(failed_with(out_of_time()).await, (2, 600));
+        assert_eq!(failed_with(another()).await, (0, 60));
+        assert_eq!(failed_with(out_of_time()).await, (1, 300));
+
+        let changed = |url: Option<String>, interval: Option<i64>| {
+            let db = db.clone();
+            async move {
+                rg_db::ops::mirror_ops::update_settings(
+                    &db,
+                    mirror_id,
+                    url,
+                    None,
+                    None,
+                    interval,
+                    None,
+                    Utc::now(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            }
+        };
+        let kept = changed(None, Some(120)).await;
+        assert_eq!(kept.timed_out_passes, 1);
+        assert!(kept.next_sync_at.is_some_and(|due| due > Utc::now()));
+        let elsewhere = changed(Some("https://example.org/other.git".into()), None).await;
+        assert_eq!(elsewhere.timed_out_passes, 0);
+        assert!(elsewhere.next_sync_at.is_some_and(|due| due <= Utc::now()));
     }
 
     /// Every file below `objects` of the repository at `path`, links included.

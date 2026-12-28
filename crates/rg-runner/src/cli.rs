@@ -125,6 +125,12 @@ pub(crate) enum Commands {
         #[arg(long)]
         job_pids: Option<u64>,
 
+        /// What the tool caches (`RUNNER_TOOL_CACHE`) of all branches may take on
+        /// this machine together, in MiB; `0` is no limit. Those unused for longest
+        /// go first [config: tool_cache_max_mb] [default: 20480]
+        #[arg(long)]
+        tool_cache_max_mb: Option<u64>,
+
         /// Run jobs only in containers: a job without an image is not run on
         /// this host. Recommended wherever not everyone who may push a workflow
         /// may use this machine [config: containers_only]

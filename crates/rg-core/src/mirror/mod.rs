@@ -3,6 +3,8 @@
 pub(crate) mod lfs;
 /// What both schedulers have under way.
 mod passes;
+/// How long a remote that ran into a time limit is left alone.
+mod pause;
 /// Push mirrors: the repository sends its branches and tags to another forge.
 pub mod push;
 /// The loop that sends due push mirrors out.

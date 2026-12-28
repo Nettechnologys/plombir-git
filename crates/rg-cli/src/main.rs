@@ -318,6 +318,7 @@ async fn run() -> anyhow::Result<()> {
                 job_memory: None,
                 job_cpus: None,
                 job_pids: None,
+                tool_cache_max_mb: None,
                 containers_only: false,
                 config,
             })

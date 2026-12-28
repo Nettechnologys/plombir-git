@@ -195,6 +195,32 @@ const SERVER_SIDE_POLICY_PRODUCERS = [
   ['crates/rg-core/src/repo/service.rs', 'delete_file'],
 ].map(([file, symbol]) => ({ file, symbol }));
 
+// Production git calls that take their arguments from a variable, where the
+// census cannot read which command it is (card_bbd1165047c1), and the commands of
+// `GIT_REF_COMMANDS` the function around each may name: only those that move no
+// ref of a repository here.
+const ARGUMENTS_IN_A_VARIABLE = new Map([
+  ['crates/rg-core/src/branch_protection/authorship.rs:read_history', []], // rev-list
+  // Its refs are the remote's.
+  ['crates/rg-core/src/mirror/push.rs:run_git_push', ['push']],
+  ['crates/rg-core/src/pull_request/replay.rs:commits_to_pick', []], // rev-list
+  ['crates/rg-core/src/pull_request/service.rs:plombir_git_patch_text', []], // diff
+  ['crates/rg-git/src/archive_text.rs:marked', []], // read-tree, check-attr
+  ['crates/rg-git/src/kept_refs.rs:keep_if_blocking', []], // rev-list
+  ['crates/rg-git/src/kept_refs.rs:any_contains', []], // for-each-ref
+  ['crates/rg-git/src/maintenance.rs:run_gc', []], // gc
+  ['crates/rg-git/src/protocol/push_checks.rs:shared_ancestor', []], // merge-base
+  ['crates/rg-git/src/protocol/upload_pack.rs:send_packfile', []], // pack-objects
+  ['crates/rg-git/src/protocol/v2.rs:stream_packfile', []], // pack-objects
+  ['crates/rg-git/src/protocol/want_check.rs:first_beyond_public', []], // rev-list
+  ['crates/rg-git/src/ref_advertisement.rs:reachable_from_advertised_refs', []], // rev-list
+]);
+
+// What every call goes through hands on the arguments it was given.
+const GIT_PLUMBING = ['cli_gateway.rs', 'credentials.rs', 'invocation.rs'].map(
+  (file) => `crates/rg-git/src/${file}`,
+);
+
 function rustFiles(dir) {
   const out = [];
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
@@ -268,6 +294,8 @@ function callArguments(source, code, open) {
   return args;
 }
 
+const variableCalls = [];
+
 function discoverMovers(file) {
   const bytes = readFileSync(file, 'utf8');
   const code = productionRustCode(bytes);
@@ -287,6 +315,21 @@ function discoverMovers(file) {
     });
   };
 
+  // The arguments of git stand before the repository it runs in.
+  const recordVariable = (index, args) => {
+    const at = args.findIndex(
+      (arg, position) =>
+        /^&?\s*[a-z_]\w*(?:\.as_slice\(\))?$/.test(arg) && /^(?:None$|Some\s*\()/.test(args[position + 1] ?? ''),
+    );
+    if (at < 0 || GIT_PLUMBING.includes(relative(file)) || file.endsWith('_tests.rs')) return;
+    const owner = ownerAt(ranges, index);
+    variableCalls.push({
+      key: `${relative(file)}:${owner?.symbol ?? '<outside-function>'}`,
+      line: code.slice(0, index).split('\n').length,
+      body: owner ? source.slice(owner.start, owner.end) : '',
+    });
+  };
+
   // The argument list is the first `&[...]` / `&vec![...]` argument: a plain
   // gateway call takes it first, an `Invocation` takes the gateway first.
   const runCall = /\.(?:run\w*|transfer|spawn_async)\s*\(/g;
@@ -294,6 +337,7 @@ function discoverMovers(file) {
     const open = code.indexOf('(', match.index);
     const args = callArguments(source, code, open);
     const list = args?.find((arg) => /^&\s*(?:vec!\s*)?\[/s.test(arg));
+    if (!list && args) recordVariable(match.index, args);
     const command = list?.match(/^&\s*(?:vec!\s*)?\[\s*"([a-z-]+)"/s)?.[1];
     if (command && GIT_REF_COMMANDS.includes(command)) {
       record(match.index, `git:${command}`, list);
@@ -410,6 +454,31 @@ for (const mover of movers) {
         !mover.body.includes('restore unborn repository HEAD')) {
       failures.push(`${where} does not keep row publication and HEAD compensation inside the lock.`);
     }
+  }
+}
+
+const variableOwners = new Set();
+for (const { key, line, body } of variableCalls) {
+  variableOwners.add(key);
+  const may = ARGUMENTS_IN_A_VARIABLE.get(key);
+  if (!may) {
+    failures.push(
+      `${key} (line ${line}) gives git its arguments in a variable: write them at the call, or name the function in ARGUMENTS_IN_A_VARIABLE.`,
+    );
+    continue;
+  }
+  const named = GIT_REF_COMMANDS.filter(
+    (command) => body.includes(`"${command}"`) && !may.includes(command),
+  );
+  if (named.length > 0) {
+    failures.push(
+      `${key} (line ${line}) gives git its arguments in a variable and names ${named.join(', ')}: write them at the call.`,
+    );
+  }
+}
+for (const key of ARGUMENTS_IN_A_VARIABLE.keys()) {
+  if (!variableOwners.has(key)) {
+    failures.push(`${key} gives git no arguments in a variable any more: take it off ARGUMENTS_IN_A_VARIABLE.`);
   }
 }
 
