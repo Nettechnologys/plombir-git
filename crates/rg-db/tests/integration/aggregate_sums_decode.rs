@@ -430,10 +430,15 @@ async fn storage_budget_sums_decode_in_every_store_on_every_backend() {
         (2, BIG + 19)
     );
     for (index, size) in [BIG, 23].into_iter().enumerate() {
-        let session =
-            rg_db::ops::oci_ops::create_upload(&db, oci_repo.id, &format!("{tag}-{index}"), "")
-                .await
-                .expect("open an OCI upload session");
+        let session = rg_db::ops::oci_ops::create_upload(
+            &db,
+            oci_repo.id,
+            Some(repo_id),
+            &format!("{tag}-{index}"),
+            "",
+        )
+        .await
+        .expect("open an OCI upload session");
         rg_db::ops::oci_ops::update_upload_progress(&db, oci_repo.id, &session.uuid, size)
             .await
             .expect("record the session's progress");
@@ -442,6 +447,12 @@ async fn storage_budget_sums_decode_in_every_store_on_every_backend() {
         rg_db::ops::oci_ops::repo_upload_usage(&db, repo_id)
             .await
             .expect("OCI staging SUM must decode"),
+        (2, BIG + 23)
+    );
+    // Any number does for the account: the column has no foreign key.
+    let of_account = rg_db::ops::oci_ops::account_upload_usage(&db, repo_id).await;
+    assert_eq!(
+        of_account.expect("the SUM of an account must decode"),
         (2, BIG + 23)
     );
     assert_eq!(

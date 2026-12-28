@@ -10,6 +10,7 @@ pub mod namespace;
 pub mod publication;
 pub mod storage;
 pub mod types;
+pub mod unfinished;
 
 pub use manifest::{Manifest, ManifestDescriptor, ManifestLayer, ParsedManifest};
 pub use publication::{

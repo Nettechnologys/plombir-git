@@ -74,6 +74,7 @@ Paths below are relative to `crates/` unless stated otherwise.
 |---|---|---|
 | Atomic local blob storage | ✅ | `rg-core/src/blob_storage.rs` |
 | OCI content-addressed packages | ✅ 🔒 | `rg-core/src/package_registry/oci/` |
+| Limits to concurrent uploads | ✅ 🔒 | `rg-http/src/upload_room.rs` (LFS, packages, release files, attachments), `rg-http/src/layer_room.rs` (image layers: number, share of the disk, space that stays free; on Windows only the number) |
 | Release asset SHA-256 | ✅ 🔒 | `rg-core/src/release/service.rs`; legacy assets without a digest are separate |
 | Release attestations | ✅ 🔒 | Optional DSSE envelope, Ed25519 signing, and verification API |
 

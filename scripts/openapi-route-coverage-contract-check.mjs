@@ -366,6 +366,7 @@ function handlerInput(annotation) {
     'NamespaceWrite',
     'Request',
     'String',
+    'UnreadForm',
   ]);
   return {
     body: types.some((type) => bodyTypes.has(type)),

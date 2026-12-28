@@ -83,6 +83,11 @@ async fn stage_release_upload(
                         "release asset exceeds the configured {max_bytes}-byte request limit"
                     )));
                 }
+                if crate::body_limit::is_idle_error(&*inner) {
+                    return Err(AppError::TooSlow(format!(
+                        "the release asset was cut off: {inner}"
+                    )));
+                }
                 return Err(AppError::bad_request(format!(
                     "failed to read release asset body: {inner}"
                 )));
@@ -750,8 +755,10 @@ pub async fn list_assets(
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 409, description = "The repository is being moved, deleted or imported into", body = serde_json::Value),
+        (status = 408, description = "The asset arrives too slowly", body = serde_json::Value),
         (status = 413, description = "Release asset exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
+        (status = 503, description = "As many packages and assets are being uploaded as may be at a time; try again later", body = serde_json::Value),
     ),
 )]
 pub async fn upload_asset(
@@ -832,6 +839,12 @@ pub async fn upload_asset(
         }
     }
 
+    let room = &state.upload_rooms.packages;
+    let source = rg_core::git_sessions::SessionSource::Account(user_id);
+    let (body, _place) = match room.receive(&state, Some(source), &headers, body).await {
+        Ok(received) => received,
+        Err(refused) => return refused.told("packages and release files").into_response(),
+    };
     let staged =
         match stage_release_upload(body, &state.repo_root, RELEASE_ASSET_UPLOAD_MAX_BYTES).await {
             Ok(staged) => staged,

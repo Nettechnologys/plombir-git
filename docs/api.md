@@ -266,6 +266,25 @@ counted. One that does not arrive within a minute, and a second more for each
 128 KiB of it, is refused with `408`. Manifests pushed to the container registry and
 messages to `/mcp` share these limits.
 
+Files wait on the disk until all of them is there, so each upload has a place for that
+time: 512 for LFS objects over HTTPS, 256 for packages and the files of releases
+together, 64 for attachments. One account may hold 128, 128 and 16 of them; uploads
+without an account are counted by address. An upload that finds no place waits up to 20
+seconds for one, and is refused then: an LFS object with `429`, the others with `503`,
+always with `Retry-After`. Nothing of it was stored. Uploads of up to 64 KiB need no
+place. An upload that has its place may take a minute, a second more for each 16 KiB
+that has arrived and one pause of `[timeouts].http_idle_secs`; a slower one is ended with
+`408`.
+
+A layer that `docker push` has begun to send stays for a day, so that the push can go on.
+One account may have 256 of those that are not finished, and they may take a quarter of
+the disk that `[server].repo_root` is on, or 20 GiB if that is more. Those to which
+nothing has come for an hour make room for others of the same account. One more is
+refused with `503`, and what would take more space with `429 TOOMANYREQUESTS`, whose
+message `docker push` prints. Whoever pushes, no layers are received when less than 5 % of
+the disk or 1 GiB would stay free, unless what the same account has given up makes enough
+room. Layers have to arrive at the rate of other uploads.
+
 What runners report of their jobs has 32 MiB of its own. A report waits up to 30
 seconds for room before it is answered `503`, and the runner sends it again.
 

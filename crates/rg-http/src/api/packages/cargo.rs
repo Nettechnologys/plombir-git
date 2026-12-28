@@ -248,14 +248,17 @@ pub async fn cargo_publish_new(
     headers: axum::http::HeaderMap,
     body: Body,
 ) -> axum::response::Response {
-    let body = match stage_request_artifact(
+    // One place, for the envelope and what is unpacked from it.
+    let (body, _place) = match stage_request_artifact(
         &state,
+        user_id,
+        &headers,
         body,
         package_upload_envelope_limit(state.package_upload_max_bytes),
     )
     .await
     {
-        Ok(body) => body,
+        Ok(staged) => staged,
         Err(response) => return response,
     };
     let (metadata, archive) =

@@ -338,6 +338,11 @@ impl OciStorage {
         Ok(self.backend.list(Some(&prefix)).await?)
     }
 
+    /// Where layers are until all of them is here.
+    pub fn upload_root(&self) -> &std::path::Path {
+        &self.upload_root
+    }
+
     fn manifest_key(&self, owner: &str, repo: &str, digest: &str) -> anyhow::Result<BlobKey> {
         let (algorithm, hash) = digest_parts(digest)?;
         BlobKey::from_segments(["oci", owner, repo, "manifests", algorithm, hash])
