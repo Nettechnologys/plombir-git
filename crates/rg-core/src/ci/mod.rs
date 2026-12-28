@@ -304,6 +304,16 @@ pub struct AttemptNotWaiting {
     pub attempt_id: i64,
 }
 
+/// The merge group a run was to be started for is not the one its queue entry stands at
+/// any more, and the pipeline of the one that is shares its `concurrency.group`. Nothing
+/// was written.
+#[derive(Debug, thiserror::Error)]
+#[error("no pipeline for {commit_sha}: {reason}")]
+pub struct MergeGroupOutdated {
+    pub commit_sha: String,
+    pub reason: String,
+}
+
 /// Another request has let this withheld push run
 /// ([`CiTrigger::trigger_withheld_push`]). Nothing was written; what that one
 /// started is in [`rg_db::ops::withheld_push_ops`].
@@ -635,6 +645,10 @@ pub struct TriggerPipelineParams<'a> {
     /// `None` for every other producer. A schedule run without it selects no
     /// workflow at all — there is no "every scheduled workflow" event.
     pub schedule: Option<ScheduledRun<'a>>,
+    /// Whether a person asked for a run of this very commit, as with a retry. Such a run
+    /// takes its place in a `concurrency.group` whatever is there. One that follows an
+    /// event leaves the pipeline of a newer commit alone: it has come late.
+    pub by_hand: bool,
     pub triggered_by: Option<i64>,
     pub docker_enabled: bool,
     pub external_runners: bool,

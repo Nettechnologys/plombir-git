@@ -1606,7 +1606,7 @@ pub async fn find_latest_by_repo_and_commit(
 /// `trigger_type` is part of the filter because nothing but the queue may be
 /// adopted this way.
 pub async fn find_merge_group_pipeline(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     repo_id: i64,
     commit_sha: &str,
 ) -> Result<Option<pipeline::Model>> {

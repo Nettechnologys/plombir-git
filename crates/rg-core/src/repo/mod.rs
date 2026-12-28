@@ -3,6 +3,7 @@ mod default_branch;
 pub(crate) mod objects;
 pub use default_branch::settle_default_branches;
 pub use objects::discard_unfinished_objects;
+pub(crate) mod purge;
 pub mod refs;
 pub mod service;
 pub mod templates;

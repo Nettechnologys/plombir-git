@@ -69,6 +69,7 @@ pub mod repo_ops;
 pub mod repo_redirect_ops;
 pub mod repo_star_ops;
 pub mod repo_watch_ops;
+pub mod repository_purge_ops;
 pub mod review_comment_ops;
 pub mod runner_ops;
 pub mod security_notification_ops;

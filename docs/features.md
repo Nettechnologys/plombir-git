@@ -441,6 +441,14 @@ their settings. Revoking repository access cannot retract copies already made,
 including private forks and local clones. A private fork creates a security notice
 for the source owner; it grants no continuing access to new source changes.
 
+Nobody can open a deleted repository any more, but its issues, pull requests and
+their comments stay in the database for as long as the account that owned it. When
+that account is deleted they go too, with their attachments, also those of
+repositories deleted long before. This is done in portions right after the account
+is gone, and goes on within a minute or so of the next start if the server stops
+meanwhile. A deletion of an account that is refused or fails takes nothing of this
+away. What earlier versions left behind for accounts already deleted is not touched.
+
 A repository is not renamed, transferred or deleted while a release, a release
 file, a package version or unused LFS objects of it are being removed, while an
 uploaded release file is being stored, or while the hourly clean-up goes through

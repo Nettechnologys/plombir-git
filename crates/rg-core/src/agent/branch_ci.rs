@@ -79,6 +79,7 @@ pub async fn start_withheld_push(
     let started = ci
         .trigger
         .trigger_withheld_push(crate::ci::TriggerPipelineParams {
+            by_hand: false,
             db,
             repo_root,
             repo_path,

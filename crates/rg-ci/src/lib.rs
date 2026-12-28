@@ -36,6 +36,7 @@ pub mod condition;
 pub mod config;
 pub mod gitea_actions;
 mod job_row;
+mod late_run;
 mod matrix;
 mod permissions;
 pub mod runner;
@@ -954,7 +955,9 @@ async fn trigger_pipeline_with_barrier_and_engine(
     before_concurrency_lock: Option<&tokio::sync::Barrier>,
     withheld_push: bool,
 ) -> Result<i64> {
+    let started_for = &params;
     let TriggerPipelineParams {
+        by_hand: _,
         db,
         repo_root,
         repo_path,
@@ -1089,137 +1092,199 @@ async fn trigger_pipeline_with_barrier_and_engine(
     // manual run has them: every other event reaches this function with
     // `inputs: None`, and an empty map is the documented spelling of "none".
     let dispatch_inputs = persisted_dispatch_inputs(trigger_type, inputs)?;
-    let tx = db
-        .begin()
-        .await
-        .context("db: begin pipeline concurrency/publication transaction")?;
-    // Whose place in the group the new one takes.
-    let mut canceled = Vec::new();
-    let pipeline_id = match async {
-        // Before the group's lock, like every claim: two requests for one push
-        // meet here and nowhere else.
-        if withheld_push {
-            rg_core::ci::WithheldPushTaken::unless_claimed(&tx, repo_id, ref_name, commit_sha)
-                .await?;
-        }
-        if let (Some(concurrency), Some(group)) = (config.concurrency.as_ref(), &concurrency_group)
-        {
-            if let Some(barrier) = before_concurrency_lock {
-                barrier.wait().await;
+    let mut before_concurrency_lock = before_concurrency_lock;
+    let mut looks = 0;
+    // `canceled` are those whose place in the group the new one takes.
+    let (published, canceled) = loop {
+        looks += 1;
+        let seen = match &concurrency_group {
+            Some(group) => late_run::look(db, started_for, group).await?,
+            None => late_run::Seen::default(),
+        };
+        let tx = db
+            .begin()
+            .await
+            .context("db: begin pipeline concurrency/publication transaction")?;
+        let mut canceled = Vec::new();
+        let published = match async {
+            let mut late = None;
+            // Before the group's lock, like every claim: two requests for one push
+            // meet here and nowhere else.
+            if withheld_push {
+                rg_core::ci::WithheldPushTaken::unless_claimed(&tx, repo_id, ref_name, commit_sha)
+                    .await?;
             }
-            // An absent pipeline row cannot lock an empty group. The stable
-            // `(repo_id, group)` row can: its UPSERT comes before every read of
-            // this transaction, so another process targeting the same group
-            // cannot perform the active read until this transaction commits.
-            // Different groups use different rows on server databases; SQLite
-            // retains its normal single-writer behavior without an additional
-            // process-global mutex.
-            rg_db::ops::pipeline_ops::acquire_pipeline_concurrency_lock(&tx, repo_id, group)
-                .await?;
-            if concurrency.cancel_in_progress {
-                let active =
-                    rg_db::ops::pipeline_ops::find_active_pipelines_by_group(&tx, repo_id, group)
-                        .await?;
-                if !active.is_empty() {
-                    tracing::info!(
-                        concurrency_group = %group,
-                        "Cancelling {} in-progress pipeline(s) for concurrency group",
-                        active.len()
-                    );
-                    // Cancellation and replacement share this transaction. A
-                    // refused child update rolls the old graph back to active;
-                    // a failed replacement cannot commit a canceled predecessor
-                    // without the graph that was supposed to take its place.
-                    for pipeline in active {
-                        if rg_db::ops::pipeline_ops::cancel_pipeline_chain_in_transaction(
-                            &tx,
-                            pipeline.id,
-                        )
-                        .await
-                        .with_context(|| {
-                            format!(
+            if let (Some(concurrency), Some(group)) =
+                (config.concurrency.as_ref(), &concurrency_group)
+            {
+                if let Some(barrier) = before_concurrency_lock.take() {
+                    barrier.wait().await;
+                }
+                // An absent pipeline row cannot lock an empty group. The stable
+                // `(repo_id, group)` row can: its UPSERT comes before every read of
+                // this transaction, so another process targeting the same group
+                // cannot perform the active read until this transaction commits.
+                // Different groups use different rows on server databases; SQLite
+                // retains its normal single-writer behavior without an additional
+                // process-global mutex.
+                rg_db::ops::pipeline_ops::acquire_pipeline_concurrency_lock(&tx, repo_id, group)
+                    .await?;
+                match late_run::arrival(&tx, started_for, group, &seen).await? {
+                    late_run::Arrival::InTime => {}
+                    late_run::Arrival::Unseen if looks < late_run::LOOKS => {
+                        return Ok(None);
+                    }
+                    late_run::Arrival::Unseen => {}
+                    late_run::Arrival::Started(pipeline_id) => {
+                        return Ok(Some(Published::ByAnother(pipeline_id)));
+                    }
+                    // The queue would take a canceled pipeline for the verdict on its
+                    // entry.
+                    late_run::Arrival::Late(reason)
+                        if trigger_type == rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER =>
+                    {
+                        return Err(anyhow::Error::new(rg_core::ci::MergeGroupOutdated {
+                            commit_sha: commit_sha.to_string(),
+                            reason,
+                        }));
+                    }
+                    late_run::Arrival::Late(reason) => late = Some((group, reason)),
+                }
+                if late.is_some() {
+                    // It is written down for people to see, and leaves the others alone.
+                } else if concurrency.cancel_in_progress {
+                    let active = rg_db::ops::pipeline_ops::find_active_pipelines_by_group(
+                        &tx, repo_id, group,
+                    )
+                    .await?;
+                    if !active.is_empty() {
+                        tracing::info!(
+                            concurrency_group = %group,
+                            "Cancelling {} in-progress pipeline(s) for concurrency group",
+                            active.len()
+                        );
+                        // Cancellation and replacement share this transaction. A
+                        // refused child update rolls the old graph back to active;
+                        // a failed replacement cannot commit a canceled predecessor
+                        // without the graph that was supposed to take its place.
+                        for pipeline in active {
+                            if rg_db::ops::pipeline_ops::cancel_pipeline_chain_in_transaction(
+                                &tx,
+                                pipeline.id,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!(
                                 "ci: cancel in-progress pipeline {} of concurrency group '{}' — \
                                  the replacement pipeline was not started",
                                 pipeline.id, group
                             )
-                        })? {
-                            canceled.push(pipeline);
+                            })? {
+                                canceled.push(pipeline);
+                            }
                         }
                     }
+                } else {
+                    // The new pipeline waits behind the one that holds the group,
+                    // in the place of any that waited before it.
+                    canceled = rg_db::ops::pipeline_concurrency_ops::take_place_in_queue(
+                        &tx, repo_id, group,
+                    )
+                    .await?;
+                    if !canceled.is_empty() {
+                        tracing::info!(
+                            concurrency_group = %group,
+                            replaced = ?canceled.iter().map(|pipeline| pipeline.id).collect::<Vec<_>>(),
+                            "a newer pipeline took the place of those waiting for the group"
+                        );
+                    }
                 }
-            } else {
-                // The new pipeline waits behind the one that holds the group,
-                // in the place of any that waited before it.
-                canceled =
-                    rg_db::ops::pipeline_concurrency_ops::take_place_in_queue(&tx, repo_id, group)
-                        .await?;
-                if !canceled.is_empty() {
-                    tracing::info!(
-                        concurrency_group = %group,
-                        replaced = ?canceled.iter().map(|pipeline| pipeline.id).collect::<Vec<_>>(),
-                        "a newer pipeline took the place of those waiting for the group"
+            }
+
+            // Every job row here is schedulable work, at once or when the group's
+            // turn comes. Keeping the entire graph under this transaction makes it
+            // visible all at once; for grouped workflows the same commit also
+            // publishes the concurrency decision that admitted it.
+            let pipeline_id = PipelineGraph {
+                repo_id,
+                repository: RepositoryName {
+                    owner: &repo_owner,
+                    name: &repo_name,
+                },
+                commit_sha,
+                ref_name,
+                trigger_type,
+                triggered_by,
+                concurrency_group: concurrency_group.as_deref(),
+                dispatch_inputs: dispatch_inputs.as_deref(),
+                base_branch: persisted_replay_value(base_branch),
+                head_branch: persisted_replay_value(head_branch),
+                previous_sha: persisted_replay_value(previous_sha),
+                schedule,
+                config: &config,
+            }
+            .create(&tx)
+            .await?;
+            if withheld_push {
+                rg_db::ops::withheld_push_ops::record_pipeline(
+                    &tx,
+                    repo_id,
+                    ref_name,
+                    commit_sha,
+                    pipeline_id,
+                )
+                .await?;
+            }
+            let Some((group, reason)) = late else {
+                return Ok(Some(Published::ToRun(pipeline_id)));
+            };
+            rg_db::ops::pipeline_concurrency_ops::give_way(&tx, pipeline_id, group, &reason)
+                .await?;
+            tracing::info!(
+                repo_id,
+                pipeline_id,
+                commit_sha,
+                ref_name,
+                concurrency_group = %group,
+                %reason,
+                "a pipeline that came late gave way to the others of its concurrency group"
+            );
+            Ok::<_, anyhow::Error>(Some(Published::Late(pipeline_id)))
+        }
+        .await
+        {
+            // The group has changed since it was looked at.
+            Ok(None) => {
+                tx.rollback()
+                    .await
+                    .context("db: look at a concurrency group once more")?;
+                continue;
+            }
+            Ok(Some(published)) => published,
+            Err(error) => {
+                // The caller only ever sees the error that triggered the rollback,
+                // so a rollback that fails can only be reported here.
+                if let Err(rollback_error) = tx.rollback().await {
+                    tracing::error!(
+                        repo_id,
+                        commit_sha,
+                        error = %format!("{rollback_error:#}"),
+                        "pipeline concurrency/publication failed and its transaction could not be rolled back — \
+                         the group may contain a partially updated graph"
                     );
                 }
+                return Err(error);
             }
-        }
-
-        // Every job row here is schedulable work, at once or when the group's
-        // turn comes. Keeping the entire graph under this transaction makes it
-        // visible all at once; for grouped workflows the same commit also
-        // publishes the concurrency decision that admitted it.
-        let pipeline_id = PipelineGraph {
-            repo_id,
-            repository: RepositoryName {
-                owner: &repo_owner,
-                name: &repo_name,
-            },
-            commit_sha,
-            ref_name,
-            trigger_type,
-            triggered_by,
-            concurrency_group: concurrency_group.as_deref(),
-            dispatch_inputs: dispatch_inputs.as_deref(),
-            base_branch: persisted_replay_value(base_branch),
-            head_branch: persisted_replay_value(head_branch),
-            previous_sha: persisted_replay_value(previous_sha),
-            schedule,
-            config: &config,
-        }
-        .create(&tx)
-        .await?;
-        if withheld_push {
-            rg_db::ops::withheld_push_ops::record_pipeline(
-                &tx,
-                repo_id,
-                ref_name,
-                commit_sha,
-                pipeline_id,
-            )
-            .await?;
-        }
-        Ok::<i64, anyhow::Error>(pipeline_id)
-    }
-    .await
-    {
-        Ok(pipeline_id) => pipeline_id,
-        Err(error) => {
-            // The caller only ever sees the error that triggered the rollback,
-            // so a rollback that fails can only be reported here.
-            if let Err(rollback_error) = tx.rollback().await {
-                tracing::error!(
-                    repo_id,
-                    commit_sha,
-                    error = %format!("{rollback_error:#}"),
-                    "pipeline concurrency/publication failed and its transaction could not be rolled back — \
-                     the group may contain a partially updated graph"
-                );
-            }
-            return Err(error);
-        }
+        };
+        tx.commit()
+            .await
+            .context("db: commit pipeline creation transaction")?;
+        break (published, canceled);
     };
-    tx.commit()
-        .await
-        .context("db: commit pipeline creation transaction")?;
+    let pipeline_id = match published {
+        Published::ToRun(pipeline_id) => pipeline_id,
+        Published::Late(pipeline_id) | Published::ByAnother(pipeline_id) => return Ok(pipeline_id),
+    };
 
     if !canceled.is_empty() {
         let context = post_push_context(
@@ -1253,6 +1318,16 @@ async fn trigger_pipeline_with_barrier_and_engine(
         engine,
     })
     .await
+}
+
+/// What became of a trigger once its transaction is through.
+enum Published {
+    /// Its pipeline is there and is to be started.
+    ToRun(i64),
+    /// Its pipeline is there, canceled: see [`late_run`].
+    Late(i64),
+    /// Another request had started this one before.
+    ByAnother(i64),
 }
 
 /// A pipeline whose graph has just been committed, and what starting it needs.
@@ -6921,6 +6996,7 @@ mod matrix_tests {
         .unwrap();
         let pipeline_id = trigger_pipeline(
             TriggerPipelineParams {
+                by_hand: false,
                 db: &db,
                 repo_root: temp.path(),
                 repo_path: temp.path(),
@@ -7039,6 +7115,7 @@ mod matrix_tests {
 
         let all_skipped_pipeline_id = trigger_pipeline(
             TriggerPipelineParams {
+                by_hand: false,
                 db: &db,
                 repo_root: temp.path(),
                 repo_path: temp.path(),
@@ -7184,6 +7261,7 @@ mod matrix_tests {
             .unwrap();
         let error = trigger_pipeline(
             TriggerPipelineParams {
+                by_hand: false,
                 db: &db,
                 repo_root: temp.path(),
                 repo_path: temp.path(),
@@ -7311,7 +7389,7 @@ mod matrix_tests {
     }
 
     /// [`concurrency_fixture`] for any set of committed files.
-    async fn trigger_fixture(
+    pub(super) async fn trigger_fixture(
         files: &[(&str, &[u8])],
         database_name: &str,
     ) -> (
@@ -7368,7 +7446,7 @@ mod matrix_tests {
         (temp, sha, db, user, repo)
     }
 
-    fn concurrency_trigger<'a>(
+    pub(super) fn concurrency_trigger<'a>(
         db: &'a rg_db::DatabaseConnection,
         repo_path: &'a std::path::Path,
         repo_id: i64,
@@ -7377,6 +7455,7 @@ mod matrix_tests {
         trigger_type: &'a str,
     ) -> TriggerPipelineParams<'a> {
         TriggerPipelineParams {
+            by_hand: false,
             db,
             repo_root: repo_path,
             repo_path,
@@ -8777,6 +8856,7 @@ mod matrix_tests {
 
         let error = trigger_pipeline(
             TriggerPipelineParams {
+                by_hand: false,
                 db: &db,
                 repo_root: temp.path(),
                 repo_path: temp.path(),
@@ -8919,6 +8999,7 @@ mod matrix_tests {
 
         let waiting = trigger_pipeline(
             TriggerPipelineParams {
+                by_hand: false,
                 db: &db,
                 repo_root: temp.path(),
                 repo_path: temp.path(),
@@ -8966,6 +9047,7 @@ mod matrix_tests {
 
         let storage_error = trigger_pipeline(
             TriggerPipelineParams {
+                by_hand: false,
                 db: &db,
                 repo_root: temp.path(),
                 repo_path: temp.path(),
@@ -9080,6 +9162,7 @@ mod matrix_tests {
             async move {
                 trigger_pipeline(
                     TriggerPipelineParams {
+                        by_hand: false,
                         db: &db,
                         repo_root: &path,
                         repo_path: &path,
@@ -9414,6 +9497,7 @@ mod matrix_tests {
 
         let pipeline_id = trigger_pipeline(
             TriggerPipelineParams {
+                by_hand: false,
                 db: &db,
                 repo_root: repo_dir.path(),
                 repo_path: repo_dir.path(),
@@ -10499,6 +10583,7 @@ mod matrix_tests {
             .unwrap();
             trigger_pipeline(
                 TriggerPipelineParams {
+                    by_hand: false,
                     db: &db,
                     repo_root: repo_path,
                     repo_path,
@@ -10582,6 +10667,7 @@ mod matrix_tests {
             .unwrap();
             trigger_pipeline(
                 TriggerPipelineParams {
+                    by_hand: false,
                     db: &db,
                     repo_root: repo_path,
                     repo_path,
@@ -10743,6 +10829,7 @@ mod matrix_tests {
             .unwrap();
             trigger_pipeline(
                 TriggerPipelineParams {
+                    by_hand: false,
                     db: &db,
                     repo_root: repo.path(),
                     repo_path: repo.path(),
@@ -10893,6 +10980,7 @@ mod matrix_tests {
         .unwrap();
         let error = trigger_pipeline(
             TriggerPipelineParams {
+                by_hand: false,
                 db: &db,
                 repo_root: temp.path(),
                 repo_path: temp.path(),
@@ -12167,6 +12255,7 @@ mod matrix_tests {
         }
         let pipeline_id = trigger_pipeline(
             TriggerPipelineParams {
+                by_hand: false,
                 db: &db,
                 repo_root: temp.path(),
                 repo_path: temp.path(),
@@ -13138,6 +13227,7 @@ jobs:
         inputs: Option<&'a std::collections::HashMap<String, String>>,
     ) -> TriggerPipelineParams<'a> {
         TriggerPipelineParams {
+            by_hand: false,
             db,
             repo_root: repo_path,
             repo_path,
@@ -14355,6 +14445,7 @@ mod artifact_publication_tests {
     ) -> i64 {
         trigger_pipeline(
             TriggerPipelineParams {
+                by_hand: false,
                 db,
                 repo_root,
                 repo_path,
@@ -15578,6 +15669,7 @@ mod step_model_tests {
         }
         let pipeline_id = trigger_pipeline(
             TriggerPipelineParams {
+                by_hand: false,
                 db: &db,
                 repo_root: temp.path(),
                 repo_path: &repo_path,
@@ -23021,6 +23113,7 @@ mod composite_action_tests {
         let engine = CiEngine::new().with_actions_policy(policy);
         trigger_pipeline_with_barrier_and_engine(
             TriggerPipelineParams {
+                by_hand: false,
                 db: &fixture.db,
                 repo_root: fixture.temp.path(),
                 repo_path: &fixture.repo_path,

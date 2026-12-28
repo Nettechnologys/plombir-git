@@ -2178,6 +2178,7 @@ async fn trigger_ci_for_push(
     let pipeline_id = match params
         .ci_engine
         .trigger_pipeline(crate::ci::TriggerPipelineParams {
+            by_hand: false,
             db: params.db,
             repo_root: params.repo_root,
             repo_path: &target.path,

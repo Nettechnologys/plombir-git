@@ -7126,6 +7126,55 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     tx.commit().await.expect("take the place");
     assert!(finishing.await.expect("the finishing task panicked"));
 
+    // card_3b276cf69985: what comes late is added and canceled in one transaction,
+    // which asks its questions under the lock of the group.
+    let tx = db.begin().await.expect("begin a late trigger");
+    rg_db::ops::pipeline_ops::acquire_pipeline_concurrency_lock(&tx, other_repo.id, "queue")
+        .await
+        .expect("lock the queue");
+    assert!(
+        rg_db::ops::pull_request_ops::find_by_repo_and_number(&tx, other_repo.id, i64::MAX)
+            .await
+            .expect("look for the head of a pull request")
+            .is_none()
+    );
+    assert!(rg_db::ops::pipeline_ops::find_merge_group_pipeline(
+        &tx,
+        other_repo.id,
+        &"c".repeat(40)
+    )
+    .await
+    .expect("look for the pipeline of a merge group")
+    .is_none());
+    let late = rg_db::ops::pipeline_ops::create_pipeline_row(
+        &tx,
+        rg_db::ops::pipeline_ops::NewPipeline {
+            repo_id: other_repo.id,
+            commit_sha: &"c".repeat(40),
+            ref_name: "refs/heads/main",
+            trigger_type: "push",
+            triggered_by: None,
+            concurrency_group: Some("queue"),
+            dispatch_inputs: None,
+            base_branch: None,
+            head_branch: None,
+            previous_sha: None,
+            schedule: None,
+            run_name: None,
+        },
+    )
+    .await
+    .expect("add a late pipeline");
+    rg_db::ops::pipeline_concurrency_ops::give_way(&tx, late.id, "queue", "it is a test")
+        .await
+        .expect("give way");
+    tx.commit().await.expect("write the late pipeline down");
+    let late = rg_db::ops::pipeline_ops::get_pipeline(&db, late.id)
+        .await
+        .expect("read the late pipeline")
+        .expect("the late pipeline is there");
+    assert_eq!(late.status, "canceled");
+
     // card_04db226ae9b3: the same normalized grant writer and lock sequence must
     // behave identically on PostgreSQL and MySQL. CI invokes this ignored smoke
     // once per disposable server database; SQLite has a dedicated deterministic

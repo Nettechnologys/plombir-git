@@ -1859,6 +1859,7 @@ fn report_recovery(recovered: rg_core::deletion_recovery::RecoveryReport) {
             released_leases = recovered.released_leases,
             finished_retirements = recovered.finished_retirements,
             reopened_retirements = recovered.reopened_retirements,
+            purged_repositories = recovered.purged_repositories,
             retained = recovered.retained,
             failed = recovered.failed,
             "finished storage mutations a previous run did not survive"
