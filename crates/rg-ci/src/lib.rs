@@ -15123,6 +15123,7 @@ jobs:
                 next_sync_at: Set(None),
                 last_sync_at: Set(None),
                 last_sync_error: Set(None),
+                timed_out_passes: Set(0),
                 status: Set("active".into()),
                 created_by_id: Set(None),
                 created_at: Set(now),

@@ -484,8 +484,8 @@ batch_size = 10
 # job_secs = 3600
 # Metadata `git` commands (rev-parse, cat-file, log, ...). Short on purpose:
 # these are expected to answer immediately. An import and a mirror pass are not
-# held to it while they clone, fetch or push: that may take up to 5 hours as long
-# as it moves, and is stopped once it has not moved for 5 minutes.
+# held to it while they clone, fetch or push: that has remote_transfer_secs and
+# remote_transfer_idle_secs.
 # git_cmd_secs = 120
 # The streaming git transport — upload-pack (clone/fetch) and receive-pack
 # (push). More generous than git_cmd_secs because generating a pack for a large
@@ -505,6 +505,15 @@ batch_size = 10
 # session waiting for its next request (up to 12 hours). It covers SSH, and
 # clone, fetch and push over HTTP, whatever http_idle_secs says. 0 disables it.
 # git_idle_secs = 30
+# How long one clone, fetch or push between this server and a remote may take: an
+# import, a pass of a pull or push mirror. Has to be below 21600 (6 hours), or the
+# server does not start: after that another pass may take over the mirror.
+# remote_transfer_secs = 18000
+# How long such a transfer may go without moving anything. A mirror that runs into
+# either limit is left alone before it is tried again: for as long as the limit
+# was, 10 minutes at least, and twice as long after every further time in a row,
+# up to a day.
+# remote_transfer_idle_secs = 300
 # How long the HTTP server waits for a client that has gone quiet; neither
 # bounds a request that is moving, however slowly, and 0 disables either.
 # http_header_secs: for the head of a request, which is also how long an unused

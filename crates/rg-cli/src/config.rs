@@ -634,6 +634,14 @@ pub(crate) struct TimeoutConfig {
     /// the idle watchdog (default: 30).
     #[serde(default = "default_git_idle_timeout")]
     pub(crate) git_idle_secs: u64,
+    /// Seconds one clone, fetch or push between this server and a remote may
+    /// take: an import, a mirror pass (default: 18000 = 5 hours). Below the time
+    /// after which a mirror's lease counts as abandoned.
+    #[serde(default = "default_remote_transfer_timeout")]
+    pub(crate) remote_transfer_secs: u64,
+    /// Seconds such a transfer may go without moving anything (default: 300).
+    #[serde(default = "default_remote_transfer_idle_timeout")]
+    pub(crate) remote_transfer_idle_secs: u64,
     /// Seconds a client has to send the head of an HTTP request, and an unused
     /// keep-alive connection is kept. 0 disables the bound (default: 75).
     #[serde(default = "default_http_header_timeout")]
@@ -665,6 +673,8 @@ impl Default for TimeoutConfig {
             git_cmd_secs: default_git_timeout(),
             git_stream_secs: default_git_stream_timeout(),
             git_idle_secs: default_git_idle_timeout(),
+            remote_transfer_secs: default_remote_transfer_timeout(),
+            remote_transfer_idle_secs: default_remote_transfer_idle_timeout(),
             http_header_secs: default_http_header_timeout(),
             http_idle_secs: default_http_idle_timeout(),
             db_connect_secs: default_db_connect_timeout(),
@@ -703,6 +713,16 @@ pub(crate) fn default_git_stream_timeout() -> u64 {
 }
 pub(crate) fn default_git_idle_timeout() -> u64 {
     30
+}
+pub(crate) fn default_remote_transfer_timeout() -> u64 {
+    rg_git::cli_gateway::GitTimeouts::default()
+        .transfer_total
+        .as_secs()
+}
+pub(crate) fn default_remote_transfer_idle_timeout() -> u64 {
+    rg_git::cli_gateway::GitTimeouts::default()
+        .transfer_idle
+        .as_secs()
 }
 /// Longer than the 60 seconds nginx keeps an idle connection to its upstream:
 /// the side that sends the next request is the one to close first, or it may
@@ -2704,6 +2724,18 @@ mod tests {
                 "git_idle_secs",
                 "default_git_idle_timeout",
                 super::default_git_idle_timeout().to_string(),
+            ),
+            row(
+                "timeouts",
+                "remote_transfer_secs",
+                "default_remote_transfer_timeout",
+                super::default_remote_transfer_timeout().to_string(),
+            ),
+            row(
+                "timeouts",
+                "remote_transfer_idle_secs",
+                "default_remote_transfer_idle_timeout",
+                super::default_remote_transfer_idle_timeout().to_string(),
             ),
             row(
                 "timeouts",

@@ -155,6 +155,15 @@ async fn update_settings_once(
         .exec(&transaction)
         .await?;
     let previous = find_by_id(&transaction, id).await?;
+    // Another remote, or the same one put right, owes nothing for the time the
+    // earlier passes took.
+    let begins_anew = previous.as_ref().is_some_and(|old| {
+        old.timed_out_passes > 0
+            && (password_encrypted.is_some()
+                || url.as_ref().is_some_and(|url| *url != old.url)
+                || username.as_ref().is_some_and(|name| *name != old.username)
+                || status.as_ref().is_some_and(|status| *status != old.status))
+    });
     let mut update =
         MirrorEntity::update_many().col_expr(mirror::Column::UpdatedAt, Expr::value(updated_at));
     if let Some(url) = url {
@@ -177,6 +186,14 @@ async fn update_settings_once(
     }
     if let Some(status) = status {
         update = update.col_expr(mirror::Column::Status, Expr::value(status));
+    }
+    if begins_anew {
+        update = update
+            .col_expr(mirror::Column::TimedOutPasses, Expr::value(0))
+            .col_expr(
+                mirror::Column::NextSyncAt,
+                Expr::value(super::push_mirror_ops::due_now()),
+            );
     }
 
     let result = update

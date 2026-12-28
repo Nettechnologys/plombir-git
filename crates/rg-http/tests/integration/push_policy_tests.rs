@@ -231,6 +231,7 @@ async fn a_pull_mirror_refuses_pushes_edits_and_merges_until_it_is_switched_off(
             next_sync_at: sea_orm::Set(None),
             last_sync_at: sea_orm::Set(None),
             last_sync_error: sea_orm::Set(None),
+            timed_out_passes: sea_orm::Set(0),
             status: sea_orm::Set(rg_db::entities::mirror::STATUS_ACTIVE.to_string()),
             created_by_id: sea_orm::Set(None),
             created_at: sea_orm::Set(now),

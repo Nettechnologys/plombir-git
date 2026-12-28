@@ -47,6 +47,14 @@ commit, auto-merge and the merge queue — but runs no CI pipeline and sends no
 `push` webhook: nobody pushed, and an upstream's workflows do not run on this
 instance's runners unasked.
 
+A mirror of either direction whose remote ran into one of the time limits of a
+transfer (`[timeouts].remote_transfer_secs`, `remote_transfer_idle_secs`) is left
+alone for as long as that limit was, 10 minutes at least, before it is tried
+again, and twice as long after every further time in a row, up to a day: a few
+remotes that send a drop at a time would otherwise keep the other mirrors
+waiting. `next_sync_at` says until when. A change to the repository does not end
+the wait; **Sync now** and **Push now** do, and so does another URL or credential.
+
 ### Push mirrors
 
 The other direction: work here and keep a copy on another forge. A

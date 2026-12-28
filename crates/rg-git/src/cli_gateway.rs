@@ -570,7 +570,8 @@ pub struct GitTimeouts {
     /// remote may think for a while before it sends the first object.
     pub transfer_idle: Duration,
     /// How long a transfer may take that keeps moving. Below the time after
-    /// which the lease of a mirror is taken for abandoned.
+    /// which the lease of a mirror is taken for abandoned; the server refuses a
+    /// configured one that is not.
     pub transfer_total: Duration,
 }
 

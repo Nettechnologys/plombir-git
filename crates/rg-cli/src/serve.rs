@@ -16,7 +16,8 @@ use crate::config::{
     default_db_connect_timeout, default_db_idle_timeout, default_git_idle_timeout,
     default_git_stream_timeout, default_git_timeout, default_http_header_timeout,
     default_http_idle_timeout, default_job_timeout, default_max_http_connections,
-    default_shutdown_grace, ensure_regular_file, load_config_file, resolve_encryption_key_file,
+    default_remote_transfer_idle_timeout, default_remote_transfer_timeout, default_shutdown_grace,
+    ensure_regular_file, load_config_file, resolve_encryption_key_file,
     resolve_import_transport_policy, resolve_ldap_transport_policy,
     resolve_mirror_transport_policy, resolve_oidc_transport_policy,
     resolve_package_upload_max_bytes, resolve_settings, resolve_trusted_import_origins,
@@ -498,6 +499,28 @@ fn validate_numeric_ranges(
     require_positive("timeouts.db_idle_secs", db_idle_secs)?;
     require_positive("rate_limit.window_secs", rate_limit_window_secs)?;
     require_positive("rate_limit.auth_window_secs", rate_limit_auth_window_secs)?;
+    Ok(())
+}
+
+/// A transfer that outlasts the lease of its mirror would meet a second pass in
+/// the same clone, or at the same remote.
+fn validate_remote_transfer(total_secs: u64, idle_secs: u64) -> anyhow::Result<()> {
+    require_positive("timeouts.remote_transfer_secs", total_secs)?;
+    require_positive("timeouts.remote_transfer_idle_secs", idle_secs)?;
+    let lease = rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER
+        .min(rg_db::ops::push_mirror_ops::SYNC_LEASE_STALE_AFTER)
+        .num_seconds()
+        .unsigned_abs();
+    anyhow::ensure!(
+        total_secs < lease,
+        "timeouts.remote_transfer_secs is {total_secs}, and has to be below {lease}: after that \
+         many seconds another pass may take over the mirror"
+    );
+    anyhow::ensure!(
+        idle_secs <= total_secs,
+        "timeouts.remote_transfer_idle_secs is {idle_secs}, and may not be above \
+         timeouts.remote_transfer_secs, which is {total_secs}"
+    );
     Ok(())
 }
 
@@ -1149,6 +1172,8 @@ struct ServeTimeouts {
     git: u64,
     git_stream: u64,
     git_idle: u64,
+    remote_transfer: u64,
+    remote_transfer_idle: u64,
     db_connect: u64,
     db_idle: u64,
     db_max_connections: u32,
@@ -1320,6 +1345,7 @@ impl ServeSettings {
             base.rate_limit_window,
             rate_limits.auth_window,
         )?;
+        validate_remote_transfer(timeouts.remote_transfer, timeouts.remote_transfer_idle)?;
         require_positive("rate_limit.agent_window_secs", rate_limits.agent_window)?;
         // `search_max = 0` disables that limiter; a zero window would not.
         require_positive("rate_limit.search_window_secs", rate_limits.search_window)?;
@@ -1579,6 +1605,14 @@ fn resolve_serve_timeouts(
         git: timeout(|c| c.timeouts.git_cmd_secs, default_git_timeout),
         git_stream: timeout(|c| c.timeouts.git_stream_secs, default_git_stream_timeout),
         git_idle: timeout(|c| c.timeouts.git_idle_secs, default_git_idle_timeout),
+        remote_transfer: timeout(
+            |c| c.timeouts.remote_transfer_secs,
+            default_remote_transfer_timeout,
+        ),
+        remote_transfer_idle: timeout(
+            |c| c.timeouts.remote_transfer_idle_secs,
+            default_remote_transfer_idle_timeout,
+        ),
         db_connect: timeout(|c| c.timeouts.db_connect_secs, default_db_connect_timeout),
         db_idle: timeout(|c| c.timeouts.db_idle_secs, default_db_idle_timeout),
         db_max_connections: match cfg.and_then(|c| c.database.max_connections) {
@@ -1713,7 +1747,8 @@ async fn init_storage(settings: &mut ServeSettings) -> anyhow::Result<ServeStora
     let git_timeout = settings.timeouts.git;
     rg_git::cli_gateway::init_global_gateway(rg_git::cli_gateway::GitTimeouts {
         command: std::time::Duration::from_secs(git_timeout),
-        ..Default::default()
+        transfer_idle: std::time::Duration::from_secs(settings.timeouts.remote_transfer_idle),
+        transfer_total: std::time::Duration::from_secs(settings.timeouts.remote_transfer),
     })
     .context("git is required to serve: install git 2.38 or newer and put it on PATH")?;
     tracing::info!(git_cmd_secs = git_timeout, "Git CLI gateway ready");
@@ -3744,6 +3779,48 @@ mod serve_tests {
         assert!(super::validate_numeric_ranges(120, 10, 0, 60, 60).is_err()); // db_idle_secs
         assert!(super::validate_numeric_ranges(120, 10, 600, 0, 60).is_err()); // rate_limit.window_secs
         assert!(super::validate_numeric_ranges(120, 10, 600, 60, 0).is_err()); // rate_limit.auth_window_secs
+    }
+
+    /// card_bbd1165047c1: another pass may take a mirror over once its lease is
+    /// six hours old, and would write to the clone this transfer writes to.
+    #[test]
+    fn a_remote_transfer_has_to_end_before_the_lease_of_its_mirror() {
+        let refusal = |total, idle| {
+            super::validate_remote_transfer(total, idle)
+                .unwrap_err()
+                .to_string()
+        };
+        super::validate_remote_transfer(18_000, 300).expect("the defaults");
+        super::validate_remote_transfer(21_599, 21_599).expect("just below the lease");
+        super::validate_remote_transfer(1, 1).expect("the least there is");
+        let at_the_lease = refusal(21_600, 300);
+        assert!(
+            at_the_lease.contains("timeouts.remote_transfer_secs is 21600"),
+            "{at_the_lease}"
+        );
+        refusal(u64::MAX, 300);
+        assert!(refusal(0, 0).contains("timeouts.remote_transfer_secs"));
+        assert!(refusal(60, 0).contains("timeouts.remote_transfer_idle_secs"));
+        assert!(refusal(60, 61).contains("may not be above"));
+    }
+
+    /// The same as a start does it, from the file.
+    #[test]
+    fn the_time_of_a_remote_transfer_comes_from_the_file() {
+        let config: ConfigFile = toml::from_str(
+            "[timeouts]\nremote_transfer_secs = 7200\nremote_transfer_idle_secs = 90\n",
+        )
+        .unwrap();
+        let timeouts = super::resolve_serve_timeouts(Some(&config), "sqlite::memory:").unwrap();
+        assert_eq!(
+            (timeouts.remote_transfer, timeouts.remote_transfer_idle),
+            (7200, 90)
+        );
+        let timeouts = super::resolve_serve_timeouts(None, "sqlite::memory:").unwrap();
+        assert_eq!(
+            (timeouts.remote_transfer, timeouts.remote_transfer_idle),
+            (18_000, 300)
+        );
     }
 
     #[test]

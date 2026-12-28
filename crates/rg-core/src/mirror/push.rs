@@ -87,7 +87,8 @@ pub const DEFAULT_SYNC_INTERVAL_SECONDS: i64 = 8 * 60 * 60;
 pub const MAX_PUSH_MIRRORS_PER_REPO: u64 = 10;
 
 /// When a failed pass is tried again, whatever the interval says: a mirror
-/// that syncs on commit must not wait for the next push to be retried.
+/// that syncs on commit must not wait for the next push to be retried. One whose
+/// remote ran into a time limit waits longer ([`super::pause`]).
 pub const RETRY_AFTER_FAILURE: chrono::Duration = chrono::Duration::minutes(10);
 
 /// A new push mirror, as the owner asked for it.
@@ -206,6 +207,7 @@ pub async fn create_push_mirror(
             last_sync_at: Set(None),
             last_success_at: Set(None),
             last_sync_error: Set(None),
+            timed_out_passes: Set(0),
             lease_token: Set(None),
             lease_acquired_at: Set(None),
             created_by_id: Set(rg_db::notification::current_actor_id()),
@@ -239,6 +241,11 @@ pub async fn update_push_mirror(
         .await?
         .ok_or_else(not_found)?;
     let mut model: ActiveModel = current.clone().into();
+    let mut begins_anew = changes.password.is_some()
+        || changes
+            .username
+            .as_ref()
+            .is_some_and(|name| name != current.username.as_deref().unwrap_or_default());
 
     if let Some(url) = changes.url {
         let remote = accept_remote(&url, None, None, transport_policy)?;
@@ -257,6 +264,7 @@ pub async fn update_push_mirror(
                  empty `password` to push without one",
             ));
         }
+        begins_anew |= remote.url != current.url || remote.password.is_some();
         model.url = Set(remote.url);
         if let Some(username) = remote.username {
             model.username = Set(Some(username));
@@ -296,10 +304,17 @@ pub async fn update_push_mirror(
         model.enabled = Set(enabled);
         if enabled && !current.enabled {
             // Whatever moved while it was off has not reached the remote.
+            begins_anew = true;
             let now = Utc::now();
             model.pending_since = Set(Some(current.pending_since.unwrap_or(now)));
             model.next_sync_at = Set(Some(rg_db::ops::push_mirror_ops::due_now()));
         }
+    }
+    // Another remote, or the same one put right, owes nothing for the time the
+    // earlier passes took.
+    if begins_anew && current.timed_out_passes > 0 {
+        model.timed_out_passes = Set(0);
+        model.next_sync_at = Set(Some(rg_db::ops::push_mirror_ops::due_now()));
     }
     model.updated_at = Set(Utc::now());
     let updated = rg_db::ops::push_mirror_ops::update(db, model).await?;
@@ -524,12 +539,14 @@ async fn push_one(
                 error = %message,
                 "push mirror pass failed"
             );
+            let pause = super::pause::after(&error, mirror.timed_out_passes);
             rg_db::ops::push_mirror_ops::record_failure(
                 db,
                 mirror.id,
                 &token,
                 &message,
-                Utc::now() + RETRY_AFTER_FAILURE,
+                pause.map_or(0, |pause| pause.timed_out),
+                Utc::now() + pause.map_or(RETRY_AFTER_FAILURE, |pause| pause.lasts),
             )
             .await
         }
@@ -1707,6 +1724,106 @@ mod tests {
         assert_eq!(row.last_sync_error, None, "the remote did nothing");
         let due = push_mirror_ops::list_due(&db, 10).await.unwrap();
         assert_eq!(due.len(), 1, "the next start goes on with it");
+    }
+
+    /// card_bbd1165047c1: a remote that says nothing keeps a place of the
+    /// scheduler until its time is up, so the next pass waits longer every time,
+    /// whatever is pushed here meanwhile.
+    #[tokio::test]
+    async fn a_push_mirror_that_runs_out_of_time_waits_longer_every_time() {
+        use rg_db::ops::push_mirror_ops;
+        use std::os::unix::fs::PermissionsExt;
+
+        hurry_git();
+        let directory = tempfile::tempdir().unwrap();
+        let db = migrated_file_database(directory.path()).await;
+        let repo_id = seeded_repo(&db).await;
+        let repo_root = directory.path().join("repos");
+        let (served, _work) = served_repository(directory.path());
+        let owned = repo_root.join("push-mirror-owner");
+        std::fs::create_dir_all(&owned).unwrap();
+        std::fs::rename(served, owned.join("pushed.git")).unwrap();
+        git(directory.path(), &["init", "-q", "--bare", "target.git"]);
+        let target = directory.path().join("target.git");
+        let hook = target.join("hooks").join("pre-receive");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let the_remote = |script: &str| {
+            std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let now = Utc::now();
+        let mirror = push_mirror_ops::create(
+            &db,
+            ActiveModel {
+                repo_id: Set(repo_id),
+                url: Set(spawn_unhurried_git_remote(&target, None)),
+                sync_on_commit: Set(true),
+                sync_interval_seconds: Set(DEFAULT_SYNC_INTERVAL_SECONDS),
+                force: Set(false),
+                enabled: Set(true),
+                next_sync_at: Set(Some(push_mirror_ops::due_now())),
+                pending_revision: Set(0),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let row = || async {
+            push_mirror_ops::find_for_repo(&db, repo_id, mirror.id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let pass = || async {
+            request_push_mirror_sync(&db, repo_id, mirror.id)
+                .await
+                .unwrap();
+            let policy = MirrorTransportPolicy::new(true);
+            let ran = push_due_mirrors(&db, &repo_root, 10, policy, KEY)
+                .await
+                .unwrap();
+            assert_eq!(ran, 1);
+            row().await
+        };
+        let waits = |row: &PushMirror| {
+            // The two are written a moment apart.
+            let waits = row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
+            (waits + chrono::Duration::seconds(30)).num_minutes()
+        };
+
+        the_remote("sleep 40");
+        let first = pass().await;
+        let error = first.last_sync_error.as_deref().unwrap();
+        assert!(error.contains("sent and took nothing for 3s"), "{error}");
+        assert_eq!((first.timed_out_passes, waits(&first)), (1, 10));
+        after_ref_move(&db, repo_id).await;
+        let moved = row().await;
+        assert_eq!(moved.pending_revision, first.pending_revision + 1);
+        assert_eq!(moved.next_sync_at, first.next_sync_at, "a push ended it");
+        let second = pass().await;
+        assert_eq!((second.timed_out_passes, waits(&second)), (2, 20));
+
+        // Another failure is not one of time, and a new credential is a reason
+        // to look at once.
+        let new_credential = PushMirrorChanges {
+            password: Some("another".to_string()),
+            ..Default::default()
+        };
+        let policy = MirrorTransportPolicy::new(true);
+        let changed = update_push_mirror(&db, repo_id, mirror.id, new_credential, policy, KEY)
+            .await
+            .unwrap();
+        assert_eq!(changed.timed_out_passes, 0);
+        assert!(changed.next_sync_at.is_some_and(|due| due <= Utc::now()));
+        the_remote("exit 1");
+        let refused = pass().await;
+        assert!(refused.last_sync_error.is_some());
+        assert_eq!((refused.timed_out_passes, waits(&refused)), (0, 10));
+        after_ref_move(&db, repo_id).await;
+        let due = row().await.next_sync_at;
+        assert!(due.is_some_and(|due| due <= Utc::now()));
     }
 
     /// A mirror that is due, of a repository with an LFS object to send, at a remote
