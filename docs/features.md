@@ -684,6 +684,13 @@ then close the pull request, or open it again to merge it. In the API that is
 with `{"state": "closed"}` or `{"state": "open"}`. While a merge is under way that
 request is refused with HTTP 409 too.
 
+A repository is not renamed, transferred or deleted while one of its pull requests is
+being merged, and neither is the fork the pull request comes from while its commits
+are fetched: the request answers `409` and can be repeated once the merge is made.
+The other way round, a merge answers `409` while the repository is being moved,
+deleted or imported into. Auto-merge and the merge queue come back to it by
+themselves.
+
 Of two merges into one branch at the same moment, whatever their strategy, one may
 find that the branch has moved. It returns HTTP 409, nothing is merged, and the
 pull request stays open: send the request again. Auto-merge does that by itself.

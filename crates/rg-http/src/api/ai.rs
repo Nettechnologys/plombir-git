@@ -241,7 +241,7 @@ pub async fn ai_list_issues(
 pub async fn ai_list_prs(
     State(state): State<AppState>,
     RepoRead { repo }: RepoRead,
-    Path((owner, name)): Path<(String, String)>,
+    Path((_, _)): Path<(String, String)>,
     Query(params): Query<PrListQuery>,
 ) -> Result<(StatusCode, Json<Vec<PrSummary>>), AppError> {
     let limit = ai_limit(params.limit)?;
@@ -259,8 +259,7 @@ pub async fn ai_list_prs(
     // whole open set.
     let (prs, _total) = rg_core::pull_request::service::list_prs_paginated(
         &state.db,
-        &owner,
-        &name,
+        repo.id,
         state_filter,
         0,
         limit,

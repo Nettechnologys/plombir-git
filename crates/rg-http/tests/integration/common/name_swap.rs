@@ -17,7 +17,7 @@ pub const THEIRS: &str = "not-for-this-token";
 const TIMES: usize = 40;
 
 /// The repositories `a` and `b` change names, over and over.
-async fn swap_names(db: rg_db::DatabaseConnection, mut a: i64, mut b: i64) {
+pub async fn swap_names(db: rg_db::DatabaseConnection, mut a: i64, mut b: i64) {
     let rename = |id: i64, name: &str| repository::ActiveModel {
         id: Set(id),
         name: Set(name.to_string()),

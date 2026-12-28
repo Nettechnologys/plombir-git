@@ -41,6 +41,7 @@ const SCANNED: &[&str] = &[
     "rg-core/src/label",
     "rg-core/src/lfs",
     "rg-core/src/package_registry",
+    "rg-core/src/pull_request",
     "rg-core/src/push_hooks.rs",
     "rg-core/src/review",
 ];
@@ -124,6 +125,12 @@ const MAY_LOOK_UP: &[(&str, &str, usize, &str)] = &[
         "authorize_git_service",
         1,
         "the gate of git over SSH",
+    ),
+    (
+        "rg-core/src/pull_request/service.rs",
+        "resolve_head_ref",
+        1,
+        "the fork a head is named by, which has to be a fork of the repository it already has",
     ),
     (
         "rg-core/src/package_registry/oci/namespace.rs",

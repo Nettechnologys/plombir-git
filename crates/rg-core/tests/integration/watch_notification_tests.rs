@@ -276,8 +276,7 @@ async fn pull_request_transitions_notify_watchers_but_not_the_actor() {
     rg_core::pull_request::update_pr(
         &db,
         &repo_root,
-        "prowner",
-        "prrepo",
+        repo.id,
         pr.number,
         None,
         None,

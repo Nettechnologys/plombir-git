@@ -185,8 +185,7 @@ async fn enable_auto_merge(fixture: &Fixture) {
 async fn enable_auto_merge_of(fixture: &Fixture, head: &str) {
     rg_core::pull_request::enable_auto_merge(
         &fixture.db,
-        &fixture.owner.username,
-        &fixture.repo.name,
+        fixture.repo.id,
         1,
         rg_core::pull_request::MergeStrategy::Merge,
         fixture.owner.id,
@@ -243,8 +242,7 @@ async fn try_auto_merge(
     rg_core::pull_request::try_auto_merge(
         &fixture.db,
         &fixture.repo_root,
-        &fixture.owner.username,
-        &fixture.repo.name,
+        fixture.repo.id,
         1,
         &Default::default(),
     )
@@ -256,8 +254,7 @@ async fn merge_over_rest(fixture: &Fixture) -> anyhow::Result<rg_core::pull_requ
     rg_core::pull_request::merge_pr(
         &fixture.db,
         &fixture.repo_root,
-        &fixture.owner.username,
-        &fixture.repo.name,
+        fixture.repo.id,
         1,
         fixture.owner.id,
         rg_core::pull_request::MergeStrategy::Merge,
@@ -370,8 +367,7 @@ async fn an_auto_merge_that_lost_the_base_branch_goes_onto_the_new_tip() {
     let other = lose_the_base(&fixture, 1);
     rg_core::pull_request::enable_auto_merge(
         &fixture.db,
-        &fixture.owner.username,
-        &fixture.repo.name,
+        fixture.repo.id,
         1,
         rg_core::pull_request::MergeStrategy::Rebase,
         fixture.owner.id,
@@ -427,8 +423,7 @@ async fn an_auto_merge_does_not_come_back_with_a_reopened_pull_request() {
         rg_core::pull_request::update_pr(
             &fixture.db,
             &fixture.repo_root,
-            &fixture.owner.username,
-            &fixture.repo.name,
+            fixture.repo.id,
             1,
             None,
             None,
@@ -628,8 +623,7 @@ async fn a_merged_pull_request_names_the_head_that_was_merged() {
         rg_core::pull_request::merge_pr(
             &fixture.db,
             &fixture.repo_root,
-            &fixture.owner.username,
-            &fixture.repo.name,
+            fixture.repo.id,
             1,
             fixture.owner.id,
             strategy,
@@ -639,14 +633,9 @@ async fn a_merged_pull_request_names_the_head_that_was_merged() {
         )
         .await
         .expect("merge the tip of the branch");
-        let pr = rg_core::pull_request::get_pr(
-            &fixture.db,
-            &fixture.owner.username,
-            &fixture.repo.name,
-            1,
-        )
-        .await
-        .expect("read the pull request");
+        let pr = rg_core::pull_request::get_pr(&fixture.db, fixture.repo.id, 1)
+            .await
+            .expect("read the pull request");
         assert_eq!(pr.state, "merged");
         assert_eq!(pr.head_sha, Some(moved), "{:?}", pr.merge_strategy);
     }
@@ -694,8 +683,7 @@ async fn a_request_that_names_no_commit_stays_with_the_head_it_began_with() {
     let auto_merge = || {
         enable_auto_merge(
             db,
-            &fixture.owner.username,
-            &fixture.repo.name,
+            fixture.repo.id,
             1,
             MergeStrategy::Merge,
             fixture.owner.id,
@@ -744,15 +732,10 @@ async fn the_diff_shows_the_commit_the_review_will_be_recorded_against() {
     let fixture = fixture("pindiff").await;
     let moved = move_the_head_branch(&fixture);
 
-    let diff = rg_core::pull_request::compute_diff(
-        &fixture.db,
-        &fixture.repo_root,
-        &fixture.owner.username,
-        &fixture.repo.name,
-        1,
-    )
-    .await
-    .expect("compute the pull request diff");
+    let diff =
+        rg_core::pull_request::compute_diff(&fixture.db, &fixture.repo_root, fixture.repo.id, 1)
+            .await
+            .expect("compute the pull request diff");
 
     let patch = diff
         .files_changed
@@ -976,15 +959,9 @@ pub(crate) mod fork_auto_merge_approval_tests {
         assert!(pull_request_ops::auto_merge_stands(&f.db, &old)
             .await
             .unwrap());
-        rg_core::pull_request::disable_auto_merge(
-            &f.db,
-            &f.owner.username,
-            &f.repo.name,
-            1,
-            f.owner.id,
-        )
-        .await
-        .unwrap();
+        rg_core::pull_request::disable_auto_merge(&f.db, f.repo.id, 1, f.owner.id)
+            .await
+            .unwrap();
         assert!(!pull_request_ops::auto_merge_stands(&f.db, &old)
             .await
             .unwrap());
@@ -996,8 +973,7 @@ pub(crate) mod fork_auto_merge_approval_tests {
 
         rg_core::pull_request::enable_auto_merge(
             &f.db,
-            &f.owner.username,
-            &f.repo.name,
+            f.repo.id,
             1,
             rg_core::pull_request::MergeStrategy::Squash,
             f.owner.id,
@@ -1097,15 +1073,9 @@ pub(crate) mod fork_auto_merge_approval_tests {
         assert!(pull_request_ops::auto_merge_stands(&f.db, &old)
             .await
             .unwrap());
-        rg_core::pull_request::disable_auto_merge(
-            &f.db,
-            &f.owner.username,
-            &f.repo.name,
-            1,
-            f.owner.id,
-        )
-        .await
-        .unwrap();
+        rg_core::pull_request::disable_auto_merge(&f.db, f.repo.id, 1, f.owner.id)
+            .await
+            .unwrap();
         enable_auto_merge(&f).await;
         // Force the whole-second timestamp equivalence MySQL may produce.
         let mut twin: pull_request::ActiveModel = pr(&f).await.into();

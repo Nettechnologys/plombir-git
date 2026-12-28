@@ -589,7 +589,7 @@ impl Fixture {
     }
 
     async fn pull_request(&self) -> rg_db::entities::pull_request::Model {
-        rg_core::pull_request::get_pr(&self.db, "cutter", "work", 1)
+        rg_core::pull_request::get_pr(&self.db, self.repo_id().await, 1)
             .await
             .expect("load the pull request")
     }

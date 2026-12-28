@@ -2133,8 +2133,7 @@ async fn exercise_auto_merge_attempt_contract(
     let pr = portable_merge_queue_pr(db, repo.id, owner.id, 9).await;
     let enabled = rg_core::pull_request::enable_auto_merge(
         db,
-        &owner.username,
-        &repo.name,
+        repo.id,
         pr.number,
         rg_core::pull_request::MergeStrategy::Merge,
         owner.id,

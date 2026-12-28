@@ -2037,8 +2037,7 @@ async fn waiting_auto_merge(owner: &str) -> (QueueFixture, rg_http::AppState) {
     let head = fixture.pull_request().await.head_sha;
     rg_core::pull_request::enable_auto_merge(
         &fixture.db,
-        owner,
-        "auto",
+        fixture.repo_id,
         1,
         rg_core::pull_request::MergeStrategy::Merge,
         account.id,
@@ -2774,8 +2773,7 @@ async fn a_pipeline_with_a_job_its_group_canceled_is_no_success() {
     let head = fixture.pull_request().await.head_sha;
     rg_core::pull_request::enable_auto_merge(
         &fixture.db,
-        owner,
-        "group",
+        fixture.repo_id,
         1,
         rg_core::pull_request::MergeStrategy::Merge,
         account.id,

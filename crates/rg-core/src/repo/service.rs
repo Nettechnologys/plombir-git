@@ -1007,24 +1007,6 @@ pub async fn can_own_repo(
         .is_some_and(|member| member.role == "owner"))
 }
 
-/// Check whether `actor_id` can write to `owner/repo`.
-/// Owner always has write. Collaborators with "write" or "admin" can write.
-/// Org admins/members with write team permission can write.
-///
-/// Typed [`crate::error::NotFound`] for the absent repository: the caller has to
-/// tell it apart from a lookup that failed.
-pub async fn can_write(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-    actor_id: Option<i64>,
-) -> Result<bool> {
-    let repo = find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| crate::error::not_found("repository"))?;
-    can_write_repo(db, &repo, actor_id).await
-}
-
 /// Create a new repository (bare git init + DB record).
 /// If org_id is Some, the repo belongs to the organization.
 ///

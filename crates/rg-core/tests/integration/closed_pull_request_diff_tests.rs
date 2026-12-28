@@ -130,8 +130,7 @@ async fn merge(fixture: &Fixture, strategy: rg_core::pull_request::MergeStrategy
     rg_core::pull_request::merge_pr(
         &fixture.db,
         &fixture.repo_root,
-        &fixture.owner.username,
-        &fixture.repo.name,
+        fixture.repo.id,
         1,
         fixture.owner.id,
         strategy,
@@ -144,14 +143,9 @@ async fn merge(fixture: &Fixture, strategy: rg_core::pull_request::MergeStrategy
 }
 
 async fn changed_paths(fixture: &Fixture) -> anyhow::Result<Vec<String>> {
-    let diff = rg_core::pull_request::compute_diff(
-        &fixture.db,
-        &fixture.repo_root,
-        &fixture.owner.username,
-        &fixture.repo.name,
-        1,
-    )
-    .await?;
+    let diff =
+        rg_core::pull_request::compute_diff(&fixture.db, &fixture.repo_root, fixture.repo.id, 1)
+            .await?;
     let mut paths: Vec<String> = diff
         .files_changed
         .into_iter()

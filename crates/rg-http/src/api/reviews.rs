@@ -129,8 +129,6 @@ async fn require_pr_manager(
     state: &AppState,
     repo_model: rg_db::entities::repository::Model,
     actor_id: i64,
-    owner: &str,
-    repo: &str,
     number: i64,
 ) -> Result<
     (
@@ -140,7 +138,7 @@ async fn require_pr_manager(
     ),
     AppError,
 > {
-    let pr = rg_core::pull_request::get_pr(&state.db, owner, repo, number)
+    let pr = rg_core::pull_request::get_pr(&state.db, repo_model.id, number)
         .await
         .map_err(AppError::from)?;
     // A permission check that failed is not a permission check that said "no":
@@ -344,8 +342,7 @@ async fn review_comment_in_pr(
 async fn require_suggestion_source(
     state: &AppState,
     actor_id: i64,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     number: i64,
     headers: &HeaderMap,
     grant: Option<&TokenGrant>,
@@ -359,7 +356,7 @@ async fn require_suggestion_source(
     ),
     AppError,
 > {
-    let pr = rg_core::pull_request::get_pr(&state.db, owner, repo, number)
+    let pr = rg_core::pull_request::get_pr(&state.db, repo_id, number)
         .await
         .map_err(AppError::from)?;
     if pr.state != "open" {
@@ -540,14 +537,14 @@ async fn commit_of_pull_request(
 )]
 pub async fn submit_review(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
+    Path((_, _, number)): Path<(String, String, i64)>,
     RepoAuthRead {
         repo: repo_model,
         actor_id: user_id,
     }: RepoAuthRead,
     Json(req): Json<SubmitReviewRequest>,
 ) -> impl IntoResponse {
-    let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let pr = match rg_core::pull_request::get_pr(&state.db, repo_model.id, number).await {
         Ok(pr) => pr,
         Err(e) => return AppError::from(e).into_response(),
     };
@@ -588,8 +585,7 @@ pub async fn submit_review(
             )
             .await?;
             if should_attempt_auto_merge {
-                merge_what_the_approval_allowed(&state, &owner, &repo, &repo_model, &pr, user_id)
-                    .await;
+                merge_what_the_approval_allowed(&state, &repo_model, &pr, user_id).await;
             }
             if let Some(body) = review.body.as_deref() {
                 start_iteration_on_mention(
@@ -619,8 +615,6 @@ pub async fn submit_review(
 /// not returned.
 async fn merge_what_the_approval_allowed(
     state: &AppState,
-    owner: &str,
-    repo: &str,
     repo_model: &rg_db::entities::repository::Model,
     pr: &rg_db::entities::pull_request::Model,
     user_id: i64,
@@ -629,8 +623,7 @@ async fn merge_what_the_approval_allowed(
     match rg_core::pull_request::try_auto_merge(
         &state.db_pools(),
         &state.repo_root,
-        owner,
-        repo,
+        repo_model.id,
         pr.number,
         &state.storage_limits,
     )
@@ -712,10 +705,10 @@ async fn start_iteration_on_mention(
 )]
 pub async fn get_review(
     State(state): State<AppState>,
-    Path((owner, repo, number, id)): Path<(String, String, i64, i64)>,
+    Path((_, _, number, id)): Path<(String, String, i64, i64)>,
     RepoRead { repo: repo_model }: RepoRead,
 ) -> impl IntoResponse {
-    let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let pr = match rg_core::pull_request::get_pr(&state.db, repo_model.id, number).await {
         Ok(pr) => pr,
         Err(e) => return AppError::from(e).into_response(),
     };
@@ -746,14 +739,14 @@ pub async fn get_review(
 )]
 pub async fn dismiss_review(
     State(state): State<AppState>,
-    Path((owner, repo, number, id)): Path<(String, String, i64, i64)>,
+    Path((_, _, number, id)): Path<(String, String, i64, i64)>,
     RepoWrite {
         repo: repo_model,
         actor_id: user_id,
     }: RepoWrite,
     Json(req): Json<DismissReviewRequest>,
 ) -> impl IntoResponse {
-    let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let pr = match rg_core::pull_request::get_pr(&state.db, repo_model.id, number).await {
         Ok(pr) => pr,
         Err(e) => return AppError::from(e).into_response(),
     };
@@ -828,10 +821,10 @@ pub async fn list_review_comments(
 )]
 pub async fn get_review_timeline(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
-    RepoRead { .. }: RepoRead,
+    Path((_, _, number)): Path<(String, String, i64)>,
+    RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
-    let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let pr = match rg_core::pull_request::get_pr(&state.db, repository.id, number).await {
         Ok(pr) => pr,
         Err(error) => return AppError::from(error).into_response(),
     };
@@ -1324,7 +1317,7 @@ pub async fn create_review_comment(
         None => None,
         commit_id => {
             let checked = async {
-                let pr = rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await?;
+                let pr = rg_core::pull_request::get_pr(&state.db, repo_model.id, number).await?;
                 commit_of_pull_request(&state, &pr, commit_id).await
             };
             match checked.await {
@@ -1404,8 +1397,7 @@ pub async fn apply_review_suggestion(
     let (actor_id, actor, pr, source_repo, source_namespace) = match require_suggestion_source(
         &state,
         actor_gate,
-        &owner,
-        &repo,
+        repo_model.id,
         number,
         &headers,
         grant.as_ref().map(|Extension(grant)| grant),
@@ -1499,8 +1491,7 @@ pub async fn apply_review_suggestions(
     let (actor_id, actor, pr, source_repo, source_namespace) = match require_suggestion_source(
         &state,
         actor_gate,
-        &owner,
-        &repo,
+        repo_model.id,
         number,
         &headers,
         grant.as_ref().map(|Extension(grant)| grant),
@@ -1566,10 +1557,10 @@ pub async fn apply_review_suggestions(
 )]
 pub async fn list_requested_reviewers(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
-    RepoRead { .. }: RepoRead,
+    Path((_, _, number)): Path<(String, String, i64)>,
+    RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
-    let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let pr = match rg_core::pull_request::get_pr(&state.db, repository.id, number).await {
         Ok(pr) => pr,
         Err(e) => return AppError::from(e).into_response(),
     };
@@ -1621,7 +1612,7 @@ pub async fn list_requested_reviewers(
 )]
 pub async fn request_reviewer(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
+    Path((_, _, number)): Path<(String, String, i64)>,
     RepoAuthRead {
         repo: repo_gate,
         actor_id: actor_gate,
@@ -1629,7 +1620,7 @@ pub async fn request_reviewer(
     Json(body): Json<RequestReviewerRequest>,
 ) -> impl IntoResponse {
     let (repo_model, actor_id, pr) =
-        match require_pr_manager(&state, repo_gate, actor_gate, &owner, &repo, number).await {
+        match require_pr_manager(&state, repo_gate, actor_gate, number).await {
             Ok(result) => result,
             Err(error) => return error.into_response(),
         };
@@ -1709,17 +1700,16 @@ pub async fn request_reviewer(
 )]
 pub async fn remove_requested_reviewer(
     State(state): State<AppState>,
-    Path((owner, repo, number, username)): Path<(String, String, i64, String)>,
+    Path((_, _, number, username)): Path<(String, String, i64, String)>,
     RepoAuthRead {
         repo: repo_gate,
         actor_id: actor_gate,
     }: RepoAuthRead,
 ) -> impl IntoResponse {
-    let (_, actor_id, pr) =
-        match require_pr_manager(&state, repo_gate, actor_gate, &owner, &repo, number).await {
-            Ok(result) => result,
-            Err(error) => return error.into_response(),
-        };
+    let (_, actor_id, pr) = match require_pr_manager(&state, repo_gate, actor_gate, number).await {
+        Ok(result) => result,
+        Err(error) => return error.into_response(),
+    };
     let reviewer = match rg_db::ops::user_ops::find_by_username(&state.db, &username).await {
         Ok(Some(user)) => user,
         Ok(None) => return AppError::not_found("requested reviewer not found").into_response(),
@@ -1758,7 +1748,7 @@ pub async fn set_thread_resolution(
     }: RepoAuthRead,
     Json(body): Json<SetThreadResolutionRequest>,
 ) -> impl IntoResponse {
-    let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let pr = match rg_core::pull_request::get_pr(&state.db, repo_model.id, number).await {
         Ok(pr) => pr,
         Err(e) => return AppError::from(e).into_response(),
     };

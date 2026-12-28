@@ -280,7 +280,7 @@ async fn an_unprotected_branch_is_still_allowed() {
 #[tokio::test]
 async fn merge_service_requires_current_repository_write_access() {
     let directory = tempfile::tempdir().expect("temp dir");
-    let (db, _, _, _) = setup(directory.path()).await;
+    let (db, repo_id, _, _) = setup(directory.path()).await;
     let outsider = rg_db::ops::user_ops::create_user(
         &db,
         "merge-outsider",
@@ -294,8 +294,7 @@ async fn merge_service_requires_current_repository_write_access() {
     let error = rg_core::pull_request::merge_pr(
         &db,
         directory.path(),
-        "gatekeeper",
-        "gated",
+        repo_id,
         1,
         outsider.id,
         rg_core::pull_request::MergeStrategy::Merge,
@@ -322,7 +321,7 @@ async fn merge_service_requires_current_repository_write_access() {
 #[tokio::test]
 async fn merge_service_requires_an_active_actor() {
     let directory = tempfile::tempdir().expect("temp dir");
-    let (db, _, _, owner_id) = setup(directory.path()).await;
+    let (db, repo_id, _, owner_id) = setup(directory.path()).await;
     db.execute_unprepared(&format!(
         "UPDATE users SET is_active = 0 WHERE id = {owner_id};"
     ))
@@ -332,8 +331,7 @@ async fn merge_service_requires_an_active_actor() {
     let error = rg_core::pull_request::merge_pr(
         &db,
         directory.path(),
-        "gatekeeper",
-        "gated",
+        repo_id,
         1,
         owner_id,
         rg_core::pull_request::MergeStrategy::Merge,
@@ -360,13 +358,12 @@ async fn merge_service_requires_an_active_actor() {
 #[tokio::test]
 async fn merge_service_rechecks_branch_protection_before_git() {
     let directory = tempfile::tempdir().expect("temp dir");
-    let (db, _, _, owner_id) = setup(directory.path()).await;
+    let (db, repo_id, _, owner_id) = setup(directory.path()).await;
 
     let error = rg_core::pull_request::merge_pr(
         &db,
         directory.path(),
-        "gatekeeper",
-        "gated",
+        repo_id,
         1,
         owner_id,
         rg_core::pull_request::MergeStrategy::Merge,
