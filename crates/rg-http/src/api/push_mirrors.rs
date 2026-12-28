@@ -77,7 +77,7 @@ impl PushMirrorResponse {
             enabled: m.enabled,
             syncing: activity.syncing,
             queued: activity.queued,
-            next_sync_at: m.next_sync_at,
+            next_sync_at: m.next_sync_at.map(Into::into),
             pending_since: m.pending_since,
             last_sync_at: m.last_sync_at,
             last_success_at: m.last_success_at,

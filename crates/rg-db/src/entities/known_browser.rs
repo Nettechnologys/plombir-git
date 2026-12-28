@@ -8,7 +8,7 @@ pub struct Model {
     pub user_id: i64,
     pub witness_hash: String,
     pub created_at: DateTimeUtc,
-    pub expires_at: DateTimeUtc,
+    pub expires_at: crate::far_date::FarDate,
 }
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {

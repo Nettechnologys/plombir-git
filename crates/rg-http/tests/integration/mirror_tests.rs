@@ -632,8 +632,9 @@ async fn a_due_mirror_is_synced_by_the_scheduler_with_no_manual_trigger() {
         .expect("query")
         .expect("the mirror row");
     let mut model: rg_db::entities::mirror::ActiveModel = due.into();
-    model.next_sync_at =
-        sea_orm::ActiveValue::Set(Some(chrono::Utc::now() - chrono::Duration::seconds(60)));
+    model.next_sync_at = sea_orm::ActiveValue::Set(Some(
+        (chrono::Utc::now() - chrono::Duration::seconds(60)).into(),
+    ));
     model.password_encrypted = sea_orm::ActiveValue::Set(Some("hunter2".to_string()));
     sea_orm::ActiveModelTrait::update(model, &db)
         .await
@@ -915,8 +916,9 @@ async fn make_due(db: &sea_orm::DatabaseConnection, repo_id: i64, break_credenti
         .expect("query")
         .expect("the mirror row");
     let mut model: rg_db::entities::mirror::ActiveModel = mirror.into();
-    model.next_sync_at =
-        sea_orm::ActiveValue::Set(Some(chrono::Utc::now() - chrono::Duration::seconds(60)));
+    model.next_sync_at = sea_orm::ActiveValue::Set(Some(
+        (chrono::Utc::now() - chrono::Duration::seconds(60)).into(),
+    ));
     if break_credential {
         model.password_encrypted = sea_orm::ActiveValue::Set(Some("hunter2".to_string()));
     }

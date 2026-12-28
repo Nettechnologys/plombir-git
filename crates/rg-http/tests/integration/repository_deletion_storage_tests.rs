@@ -257,8 +257,9 @@ async fn delete_repository_retires_the_mirror_clone_and_the_scheduler_leaves_it_
         .expect("read the mirror row")
         .expect("the mirror row");
     let mut model: rg_db::entities::mirror::ActiveModel = mirror.into();
-    model.next_sync_at =
-        sea_orm::ActiveValue::Set(Some(chrono::Utc::now() - chrono::Duration::seconds(60)));
+    model.next_sync_at = sea_orm::ActiveValue::Set(Some(
+        (chrono::Utc::now() - chrono::Duration::seconds(60)).into(),
+    ));
     model.password_encrypted = sea_orm::ActiveValue::Set(Some("hunter2".to_string()));
     sea_orm::ActiveModelTrait::update(model, &db)
         .await

@@ -4748,7 +4748,7 @@ async fn a_pull_mirror_records_a_failure_longer_than_a_text_column() {
             username: Set(None),
             password_encrypted: Set(None),
             sync_interval_seconds: Set(3600),
-            next_sync_at: Set(Some(now - chrono::Duration::seconds(5))),
+            next_sync_at: Set(Some((now - chrono::Duration::seconds(5)).into())),
             last_sync_at: Set(None),
             last_sync_error: Set(None),
             status: Set(rg_db::entities::mirror::STATUS_ACTIVE.to_string()),
@@ -4773,7 +4773,7 @@ async fn a_pull_mirror_records_a_failure_longer_than_a_text_column() {
     let next_sync = chrono::Utc::now() + chrono::Duration::seconds(3600);
     let mut model: rg_db::entities::mirror::ActiveModel = mirror.clone().into();
     model.last_sync_at = Set(Some(chrono::Utc::now()));
-    model.next_sync_at = Set(Some(next_sync));
+    model.next_sync_at = Set(Some(next_sync.into()));
     model.last_sync_error = Set(Some(format!("remote: {}", "ё".repeat(50 * 1024))));
     model.status = Set(rg_db::entities::mirror::STATUS_ERROR.to_string());
     assert!(mirror_ops::finish_pass(&db, mirror.id, model)

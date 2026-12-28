@@ -89,7 +89,7 @@ impl MirrorResponse {
             username: m.username,
             has_credentials: m.password_encrypted.is_some(),
             sync_interval_seconds: m.sync_interval_seconds,
-            next_sync_at: m.next_sync_at,
+            next_sync_at: m.next_sync_at.map(Into::into),
             last_sync_at: m.last_sync_at,
             last_sync_error: m.last_sync_error,
             status: m.status,
