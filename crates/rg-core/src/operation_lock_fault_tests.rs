@@ -94,6 +94,7 @@ impl Instance {
     async fn rename(&self, new_name: &str) -> anyhow::Result<()> {
         crate::repo::service::rename_repo(
             &self.db,
+            self.repo_id,
             "alice",
             "site",
             new_name,
@@ -249,6 +250,33 @@ async fn a_second_operation_is_refused_where_there_are_no_file_locks() {
         .await
         .expect("the repository is free");
     assert!(instance.is_whole_at("moved").await);
+}
+
+/// The repository was renamed after the request was let in, and another one has the
+/// name the request came with.
+#[tokio::test]
+async fn a_rename_is_of_the_repository_it_was_asked_for() {
+    let instance = Instance::new().await;
+    instance.rename("elsewhere").await.expect("it is free");
+    let next = crate::repo::service::create_repo(
+        &instance.db,
+        instance.owner_id,
+        "site",
+        None,
+        false,
+        &instance.root,
+        None,
+    )
+    .await
+    .expect("the name is free");
+
+    let refused = instance.rename("moved").await.expect_err("it is not there");
+    assert!(refused.is::<crate::error::NotFound>(), "{refused:#}");
+    for (id, name) in [(instance.repo_id, "elsewhere"), (next.id, "site")] {
+        let row = rg_db::ops::repo_ops::find_by_id(&instance.db, id).await;
+        assert_eq!(row.unwrap().expect("it is live").name, name);
+        assert!(instance.git_dir(name).is_dir(), "{name}");
+    }
 }
 
 /// Not having managed to lock this time does not say that nobody ever can.

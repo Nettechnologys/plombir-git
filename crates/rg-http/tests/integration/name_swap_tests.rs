@@ -344,6 +344,33 @@ async fn a_pull_request_is_one_of_the_repository_the_request_was_let_in_to() {
     assert_eq!(answers.into_keys().collect::<Vec<_>>(), [400, 404]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_status_is_one_of_the_repository_the_request_was_let_in_to() {
+    let f = Fixture::new().await;
+    let sha = "a".repeat(40);
+    let now = chrono::Utc::now();
+    for (repo_id, (_, mark)) in f.ids.into_iter().zip(Fixture::marked()) {
+        rg_db::entities::commit_status::ActiveModel {
+            repo_id: Set(repo_id),
+            sha: Set(sha.clone()),
+            state: Set("success".to_string()),
+            context: Set(mark.to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&f.db)
+        .await
+        .unwrap();
+    }
+
+    let own = vec![
+        ("the statuses", f.get(&format!("commits/{sha}/statuses"))),
+        ("their sum", f.get(&format!("commits/{sha}/status"))),
+    ];
+    assert_never_theirs(&f.db, f.ids, own, Vec::new()).await;
+}
+
 /// The repository is renamed when the pull request is written, and another one
 /// takes its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
