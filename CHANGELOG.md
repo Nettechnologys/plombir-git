@@ -67,6 +67,8 @@ This project records user-facing changes here. The format follows
   one with an index.
 - Jobs of a workflow are started and shown in the order of its file, and the variants
   of a matrix in the order GitHub gives them.
+- The server gives memory it no longer needs back to the system when it has little to
+  do. After a burst of large job logs it settles at about half of what it kept before.
 - The list of people a branch rule, a tag rule or a CI environment names has at most 200
   entries. A longer list saved earlier stays in force and can only get shorter.
 - A job that waits for an approval can be approved as soon as its stage is reached,
