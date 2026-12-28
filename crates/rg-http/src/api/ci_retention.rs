@@ -897,7 +897,8 @@ pub async fn run_cleanup_loop(
                 tracing::error!(error = %format!("{error:#}"), "CI retention cleanup failed")
             }
         }
-        match rg_core::ci::tool_caches::sweep(&state.db, &state.repo_root).await {
+        let most = state.storage_limits.ci_tool_caches_max_bytes;
+        match rg_core::ci::tool_caches::sweep(&state.db, &state.repo_root, most).await {
             Ok(0) => {}
             Ok(removed) => tracing::info!(removed, "deleted unused CI tool caches"),
             Err(error) => {

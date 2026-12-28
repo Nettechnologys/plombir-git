@@ -234,6 +234,11 @@ pub struct AuditEvent {
 }
 
 impl AuditEvent {
+    /// The account whose doing it is.
+    pub(crate) fn actor_id(&self) -> Option<i64> {
+        self.user_id
+    }
+
     pub fn new(
         actor: &AuditActor,
         action: &str,

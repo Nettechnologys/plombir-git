@@ -15,7 +15,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 #[cfg(not(unix))]
-use fallback as system;
+pub(crate) use fallback as system;
 #[cfg(unix)]
 pub(crate) use unix as system;
 
@@ -882,6 +882,45 @@ pub(crate) mod unix {
         Ok(false)
     }
 
+    /// The bytes on the disk that are under `path`, a file of several names by
+    /// share; `None` when not all of it may be looked into, or it is deeper than
+    /// [`MOST_LEVELS`]. What goes meanwhile is not there.
+    pub(crate) fn measure(path: &Path) -> io::Result<Option<u64>> {
+        let mut bytes = 0;
+        let is_whole = add_level(&Directory::open(path)?, &mut bytes, 1)?;
+        Ok(is_whole.then_some(bytes))
+    }
+
+    fn add_level(directory: &Directory, bytes: &mut u64, level: usize) -> io::Result<bool> {
+        let _deep = wait_to_go_deep(level);
+        for name in directory.names()? {
+            let stat = match directory.stat(&name) {
+                Err(Errno::NOENT) => continue,
+                Err(Errno::ACCESS) => return Ok(false),
+                stat => stat?,
+            };
+            let is_directory = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
+            // How wide these are depends on the system.
+            #[allow(clippy::unnecessary_cast)]
+            let (blocks, names) = (stat.st_blocks as u64, stat.st_nlink as u64);
+            let share = if is_directory { 1 } else { names.max(1) };
+            *bytes = bytes.saturating_add(blocks.saturating_mul(512) / share);
+            if !is_directory {
+                continue;
+            }
+            if level == MOST_LEVELS {
+                return Ok(false);
+            }
+            match directory.directory(&name) {
+                Ok(below) if add_level(&below, bytes, level + 1)? => {}
+                Ok(_) | Err(Errno::ACCESS) => return Ok(false),
+                Err(error) if is_no_directory(error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether the system notes when a file there is read.
     #[cfg(target_os = "linux")]
     fn keeps_when_read(directory: &Directory) -> io::Result<bool> {
@@ -934,7 +973,7 @@ pub(crate) mod unix {
 /// Where a directory cannot be held open to look names up in it. There is no
 /// container on such a system whose job writes beside its runner.
 #[cfg(not(unix))]
-mod fallback {
+pub(crate) mod fallback {
     use std::fs::File;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -983,5 +1022,33 @@ mod fallback {
 
     pub(crate) fn is_used(_path: &Path, _lately: std::time::Duration) -> io::Result<bool> {
         Ok(true)
+    }
+
+    /// The bytes of the files under `path`; `None` when not all may be looked into.
+    pub(crate) fn measure(path: &Path) -> io::Result<Option<u64>> {
+        let mut bytes = 0u64;
+        let mut left = vec![path.to_path_buf()];
+        while let Some(directory) = left.pop() {
+            let entries = match std::fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let metadata = match std::fs::symlink_metadata(entry.path()) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                if metadata.is_dir() {
+                    left.push(entry.path());
+                } else {
+                    bytes = bytes.saturating_add(metadata.len());
+                }
+            }
+        }
+        Ok(Some(bytes))
     }
 }

@@ -614,7 +614,7 @@ async fn revoked_repository_and_instance_grants_cancel_pending_delivery() {
     admin.repo_id = Some(repo.id);
     admin.admin_only = true;
     queue::enqueue(&db, &admin).await.unwrap();
-    repo_collaborator_ops::update_permission(&db, grant.id, "read".into())
+    repo_collaborator_ops::update_permission(&db, None, grant.id, "read".into())
         .await
         .unwrap()
         .unwrap();
@@ -628,7 +628,7 @@ async fn revoked_repository_and_instance_grants_cancel_pending_delivery() {
         queue::QueueEvent::security(user.id, Event::Mention, Some("private title".into()));
     reader.repo_id = Some(repo.id);
     queue::enqueue(&db, &reader).await.unwrap();
-    repo_collaborator_ops::delete_by_repo_and_user(&db, repo.id, user.id)
+    repo_collaborator_ops::delete_by_repo_and_user(&db, None, repo.id, user.id)
         .await
         .unwrap();
     pass(&db, &config(true), &out).await.unwrap();

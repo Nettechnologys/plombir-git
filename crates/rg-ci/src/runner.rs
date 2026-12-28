@@ -2378,6 +2378,7 @@ impl PipelineRunner {
             &self.db,
             self.storage_root(),
             self.pipeline_id,
+            self.storage_limits.ci_tool_caches_max_bytes,
         )
         .await
         .unwrap_or_else(|error| {
@@ -4948,13 +4949,15 @@ mod tests {
         ref_name: &str,
         scripts: &[String],
     ) -> (i32, String) {
-        let runner = cache_runner_on(
+        let limits = runner.storage_limits;
+        let mut runner = cache_runner_on(
             runner.db.clone(),
             runner.storage_root().parent().unwrap(),
             runner.repo_id,
             ref_name,
         )
         .await;
+        runner.set_storage_limits(limits);
         let workspace = runner.workspace_path();
         std::fs::create_dir_all(&workspace).unwrap();
         let steps: Vec<rg_process::ci_steps::StepSpec> = scripts
@@ -5085,6 +5088,41 @@ mod tests {
                 log.contains(&format!("found=[{expected}]")),
                 "job {number} of {ref_name}: {log}"
             );
+        }
+    }
+
+    /// card_5e618eeab68f: what the tool caches take together has a limit, and the
+    /// default branch, unused for longest, is not the one that pays for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_tool_caches_together_take_no_more_than_the_operator_allows() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut runner = cache_runner(temp.path()).await;
+        runner.set_storage_limits(rg_core::storage_quota::StorageLimits {
+            ci_tool_caches_max_bytes: Some(5_632 * 1024),
+            ..Default::default()
+        });
+        // A tool of one MiB. Each branch begins with a copy of that of `main`.
+        let install = |tool: &str| {
+            format!(
+                "cd \"$RUNNER_TOOL_CACHE\"; mkdir -p {tool}/1/x64; \
+                 head -c 1048576 /dev/urandom > {tool}/1/x64/tool; touch {tool}/1/x64.complete"
+            )
+        };
+        let look = || "echo \"found=[$(ls \"$RUNNER_TOOL_CACHE\" | xargs)]\"".to_string();
+        for (ref_name, script, found) in [
+            ("refs/heads/main", install("main"), ""),
+            ("refs/heads/first", install("first"), ""),
+            ("refs/heads/second", install("second"), ""),
+            // Six MiB with the copy this one begins with.
+            ("refs/heads/third", look(), "found=[main]"),
+            ("refs/heads/first", look(), "found=[main]"),
+            ("refs/heads/second", look(), "found=[main second]"),
+            ("refs/heads/main", look(), "found=[main]"),
+        ] {
+            let (code, log) = run_scripts(&runner, ref_name, &[script]).await;
+            assert_eq!(code, 0, "{ref_name}: {log}");
+            assert!(log.contains(found), "{ref_name}, {found}: {log}");
         }
     }
 

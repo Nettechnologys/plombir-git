@@ -68,7 +68,8 @@ pub fn may_reuse_addresses(role: &str) -> bool {
     matches!(role, "owner" | "admin")
 }
 
-fn check_org_role(role: &str) -> Result<()> {
+/// Refuse a role there is not, as the caller's fault.
+pub fn check_org_role(role: &str) -> Result<()> {
     if matches!(role, "owner" | "admin" | "member") {
         Ok(())
     } else {
@@ -157,9 +158,10 @@ pub async fn list_user_orgs_with_roles(
     org_ops::list_user_orgs_with_roles(db, user_id).await
 }
 
-/// Update an organization.
+/// Update an organization for `by`, see [`org_ops::update_org`].
 pub async fn update_org(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     display_name: Option<&str>,
     description: Option<&str>,
@@ -172,13 +174,15 @@ pub async fn update_org(
     }
     org_ops::update_org(
         db,
+        by,
         id,
         display_name,
         description,
         visibility,
         members_can_create_repos,
     )
-    .await?
+    .await
+    .map_err(role_refusal)?
     .ok_or_else(|| crate::error::not_found("organization"))
 }
 
@@ -192,8 +196,8 @@ pub async fn update_org(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrgDeleteActor {
     /// A member the route's `OrgOwner` gate admitted: one holding the `owner`
-    /// role. The gate is the authorization — this module may not read
-    /// membership, and `organizations.owner_id` is not a grant.
+    /// role. `organizations.owner_id` is not a grant. The role is asked for once more
+    /// by the write that closes the organization.
     Owner(i64),
     /// An instance administrator. The route-level `InstanceAdmin` gate *is* the
     /// authorization here; owning the organization is deliberately not required,
@@ -230,11 +234,11 @@ pub async fn delete_org(
         .ok_or_else(|| crate::error::not_found("organization"))?;
 
     // Both variants are decided by a route gate before this runs: `OrgOwner`
-    // or `InstanceAdmin`. The actor is still taken so the two stay spelled as
-    // different rules at every call site.
-    match actor {
-        OrgDeleteActor::Owner(_) | OrgDeleteActor::InstanceAdmin => {}
-    }
+    // or `InstanceAdmin`. An owner's role can go in between.
+    let by = match actor {
+        OrgDeleteActor::Owner(owner_id) => Some(owner_id),
+        OrgDeleteActor::InstanceAdmin => None,
+    };
 
     // Held until the organization is gone or open again, whatever happens to the
     // request, so that recovery can tell a deletion under way from a dead one.
@@ -254,6 +258,7 @@ pub async fn delete_org(
             oci_storage,
             id,
             &org.name,
+            by,
             audit,
         )
         .await
@@ -261,6 +266,7 @@ pub async fn delete_org(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn claim_and_delete_org(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -268,6 +274,7 @@ async fn claim_and_delete_org(
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     id: i64,
     org_name: &str,
+    by: Option<i64>,
     audit: &AuditEvent,
 ) -> Result<()> {
     // Close the namespace before inventorying it. Two concurrent deletes both
@@ -280,7 +287,10 @@ async fn claim_and_delete_org(
     // commit its repository row after the inventory had already been taken, and
     // the organization row would then disappear from underneath a live
     // repository whose bytes nothing would ever collect (card_b6dd1fb60659).
-    if !org_ops::begin_org_retirement(db, id).await? {
+    let claimed = org_ops::begin_org_retirement(db, id, by)
+        .await
+        .map_err(role_refusal)?;
+    if !claimed {
         return Err(crate::error::not_found("organization"));
     }
     finish_claimed_org_deletion(
@@ -567,7 +577,43 @@ pub(crate) fn role_needed_refusal(needed: org_ops::RoleNeeded) -> anyhow::Error 
     })
 }
 
-/// Add a member to an organization.
+/// `error`, with a [`org_ops::RoleNeeded`] as the refusal it is.
+pub(crate) fn role_refusal(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<org_ops::RoleNeeded>() {
+        Some(needed) => role_needed_refusal(*needed),
+        None => error,
+    }
+}
+
+/// Whether `role` is one there is, and one `user_id` can be given.
+pub(crate) async fn check_new_role(
+    db: &DatabaseConnection,
+    user_id: i64,
+    role: &str,
+) -> Result<()> {
+    check_org_role(role)?;
+    if role == "owner" && is_bot(db, user_id).await? {
+        return Err(bot_owner_refusal());
+    }
+    Ok(())
+}
+
+/// Why a role was not changed.
+pub(crate) fn role_change_refusal(outcome: org_ops::ChangeOrgMemberRoleOutcome) -> anyhow::Error {
+    use org_ops::ChangeOrgMemberRoleOutcome as Outcome;
+    match outcome {
+        Outcome::NotMember => crate::error::not_found("organization member"),
+        Outcome::LastOwner => last_owner_refusal(),
+        Outcome::NotAllowed(needed) => role_needed_refusal(needed),
+        Outcome::Stale => crate::error::conflict(
+            "the member's role has just been changed by someone else; look again",
+        ),
+        Outcome::Changed(_) => anyhow::anyhow!("the role was changed, which is no refusal"),
+    }
+}
+
+/// Add a member to an organization, on behalf of `by`, whose role has to allow it
+/// when the member is added.
 ///
 /// Somebody already in it is a conflict that changes nothing: a role is
 /// changed by [`change_org_member_role`], not by adding the member again.
@@ -576,18 +622,16 @@ pub async fn add_org_member(
     org_id: i64,
     user_id: i64,
     role: &str,
+    by: i64,
 ) -> Result<rg_db::entities::organization_member::Model> {
-    check_org_role(role)?;
-    if role == "owner" && is_bot(db, user_id).await? {
-        return Err(bot_owner_refusal());
-    }
-    let member = org_ops::add_org_member(db, org_id, user_id, role)
+    check_new_role(db, user_id, role).await?;
+    let member = org_ops::add_org_member_for(db, org_id, user_id, role, Some(by))
         .await
         .map_err(|error| {
             if rg_db::is_unique_violation_anyhow(&error) {
                 crate::error::conflict("this user is already a member of the organization")
             } else {
-                error
+                role_refusal(error)
             }
         })?;
     // Org membership grants access across all org repos — flush perm cache.
@@ -609,24 +653,10 @@ pub async fn change_org_member_role(
     to: &str,
     by: i64,
 ) -> Result<rg_db::entities::organization_member::Model> {
-    check_org_role(to)?;
-    if to == "owner" && is_bot(db, user_id).await? {
-        return Err(bot_owner_refusal());
-    }
+    check_new_role(db, user_id, to).await?;
     let member = match org_ops::change_org_member_role(db, org_id, user_id, from, to, by).await? {
         org_ops::ChangeOrgMemberRoleOutcome::Changed(member) => member,
-        org_ops::ChangeOrgMemberRoleOutcome::NotMember => {
-            return Err(crate::error::not_found("organization member"));
-        }
-        org_ops::ChangeOrgMemberRoleOutcome::LastOwner => return Err(last_owner_refusal()),
-        org_ops::ChangeOrgMemberRoleOutcome::NotAllowed(needed) => {
-            return Err(role_needed_refusal(needed));
-        }
-        org_ops::ChangeOrgMemberRoleOutcome::Stale => {
-            return Err(crate::error::conflict(
-                "the member's role has just been changed by someone else; look again",
-            ));
-        }
+        refused => return Err(role_change_refusal(refused)),
     };
     crate::repo::service::invalidate_perm_cache_all(db);
     Ok(member)
@@ -684,9 +714,10 @@ pub async fn find_org_member(
 
 // ── Team service ─────────────────────────────────────────────
 
-/// Create a team.
+/// Create a team for `by`, whose role has to allow it when the team is written.
 pub async fn create_team(
     db: &DatabaseConnection,
+    by: i64,
     org_id: i64,
     name: &str,
     description: Option<&str>,
@@ -702,7 +733,7 @@ pub async fn create_team(
         check("name", name, MAX_LINE_CHARS)?;
         check_optional("description", description, MAX_LINE_CHARS)?;
     }
-    org_ops::create_team(db, org_id, name, description, permission)
+    org_ops::create_team_for(db, Some(by), org_id, name, description, permission)
         .await
         .map_err(|error| {
             if rg_db::is_unique_violation_anyhow(&error) {
@@ -710,7 +741,7 @@ pub async fn create_team(
                     "the organization already has a team named '{name}'"
                 ))
             } else {
-                error
+                role_refusal(error)
             }
         })
 }
@@ -731,14 +762,17 @@ pub async fn get_team(
     org_ops::get_team(db, id).await
 }
 
-/// Delete a team.
+/// Delete a team for `by`, see [`create_team`].
 ///
 /// Mirrors [`delete_org`]: the "no such team" outcome carries
 /// [`crate::error::NotFound`] so the HTTP layer can answer `404` to *that* and
 /// nothing else — a failed delete stays a 5xx the client retries instead of
 /// reading as "the team was already gone".
-pub async fn delete_team(db: &DatabaseConnection, id: i64) -> Result<()> {
-    if !org_ops::delete_team(db, id).await? {
+pub async fn delete_team(db: &DatabaseConnection, by: i64, id: i64) -> Result<()> {
+    let deleted = org_ops::delete_team(db, Some(by), id)
+        .await
+        .map_err(role_refusal)?;
+    if !deleted {
         return Err(crate::error::not_found("team"));
     }
     crate::repo::service::invalidate_perm_cache_all(db);
@@ -751,13 +785,14 @@ pub async fn add_team_member(
     team_id: i64,
     user_id: i64,
     role: &str,
+    by: i64,
 ) -> Result<rg_db::entities::team_member::Model> {
     if role != "member" && role != "maintainer" {
         return Err(crate::error::invalid_request(
             "role must be 'member' or 'maintainer'",
         ));
     }
-    let member = org_ops::add_team_member(db, team_id, user_id, role)
+    let member = org_ops::add_team_member(db, team_id, user_id, role, Some(by))
         .await
         .map_err(
             |error| match error.downcast_ref::<org_ops::TeamAdmissionError>() {
@@ -770,7 +805,7 @@ pub async fn add_team_member(
                 None if rg_db::is_unique_violation_anyhow(&error) => {
                     crate::error::conflict("this user is already a member of the team")
                 }
-                None => error,
+                None => role_refusal(error),
             },
         )?;
     // Team membership can grant repo access — flush perm cache.
@@ -778,9 +813,17 @@ pub async fn add_team_member(
     Ok(member)
 }
 
-/// Remove a member from a team.
-pub async fn remove_team_member(db: &DatabaseConnection, team_id: i64, user_id: i64) -> Result<()> {
-    if !org_ops::remove_team_member(db, team_id, user_id).await? {
+/// Remove a member from a team for `by`, see [`create_team`].
+pub async fn remove_team_member(
+    db: &DatabaseConnection,
+    by: i64,
+    team_id: i64,
+    user_id: i64,
+) -> Result<()> {
+    let removed = org_ops::remove_team_member(db, Some(by), team_id, user_id)
+        .await
+        .map_err(role_refusal)?;
+    if !removed {
         return Err(crate::error::not_found("team member"));
     }
     crate::repo::service::invalidate_perm_cache_all(db);
@@ -999,7 +1042,7 @@ mod org_retirement_race_tests {
         // Exactly what `delete_org` does first, and the only state a create that
         // resolved a moment earlier can still discover.
         assert!(
-            org_ops::begin_org_retirement(&db, org_id)
+            org_ops::begin_org_retirement(&db, org_id, None)
                 .await
                 .expect("claim the organization"),
             "the first claim on an untouched organization must win"
@@ -1042,16 +1085,22 @@ mod org_retirement_race_tests {
         let (_owner_id, org_id, _sandbox, _repo_root) =
             seed_org(&db, "claim-owner", "claim-org").await;
 
-        assert!(org_ops::begin_org_retirement(&db, org_id).await.unwrap());
+        assert!(org_ops::begin_org_retirement(&db, org_id, None)
+            .await
+            .unwrap());
         assert!(
-            !org_ops::begin_org_retirement(&db, org_id).await.unwrap(),
+            !org_ops::begin_org_retirement(&db, org_id, None)
+                .await
+                .unwrap(),
             "a second deletion claimed an organization already being retired"
         );
 
         // And the namespace reopens exactly once the claim is released.
         org_ops::abort_org_retirement(&db, org_id).await.unwrap();
         assert!(
-            org_ops::begin_org_retirement(&db, org_id).await.unwrap(),
+            org_ops::begin_org_retirement(&db, org_id, None)
+                .await
+                .unwrap(),
             "a released claim did not reopen the organization"
         );
     }
@@ -1077,7 +1126,9 @@ mod org_retirement_race_tests {
         .await
         .expect("create organization repository");
 
-        assert!(org_ops::begin_org_retirement(&db, org_id).await.unwrap());
+        assert!(org_ops::begin_org_retirement(&db, org_id, None)
+            .await
+            .unwrap());
 
         let blob_storage = LocalBlobStorage::new(&repo_root);
         let refused = delete_org(

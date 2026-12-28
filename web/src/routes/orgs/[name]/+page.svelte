@@ -24,7 +24,7 @@
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
   import { leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
-  import { askingAboutLeftAccess, stillStopping } from '#lib/leftAccess';
+  import { askingAboutLeftAccess, askingOnlyAboutLeftAccess, stillStopping } from '#lib/leftAccess';
   import { pathSegment } from '#lib/api/repoPath';
 
   const t = createT();
@@ -393,6 +393,9 @@
     }
   }
 
+  /** From the least to the most. */
+  const roles: OrganizationMemberRole[] = ['member', 'admin', 'owner'];
+
   async function changeMemberRole(member: OrganizationMember, control: HTMLSelectElement) {
     const role = control.value as OrganizationMemberRole;
     if (busyAction !== null || role === member.role) {
@@ -401,12 +404,33 @@
     }
     const expectedName = name;
     const expectedRoute = routeGeneration;
+    let withLeftAccess = false;
+    // A higher role leaves nothing behind.
+    if (roles.indexOf(role) < roles.indexOf(member.role)) {
+      const question = await askingOnlyAboutLeftAccess(
+        t,
+        {
+          title: t('orgs.change_role_confirm_title'),
+          message: t('orgs.change_role_confirm', { user: memberName(member), role: t(`orgs.role_${role}`, undefined, formatTranslationFallback(role)) }),
+          confirmLabel: t('orgs.change_role_confirm_title'),
+        },
+        () => orgs.memberLeftAccess(expectedName, member.user_id, role),
+      );
+      if (!isCurrentRoute(expectedName, expectedRoute)) return;
+      if ((question && !(await confirmer.ask(question))) || busyAction !== null) {
+        control.value = member.role;
+        return;
+      }
+      withLeftAccess = question !== null && confirmer.optionChecked;
+    }
     memberRequests.begin(expectedName);
     busyAction = `change-org-member-role-${member.user_id}`;
     error = '';
     runsStopping = '';
     try {
-      const answer = await orgs.changeMemberRole(expectedName, member.user_id, role);
+      const answer = withLeftAccess
+        ? await orgs.changeMemberRoleWithLeftAccess(expectedName, member.user_id, role)
+        : await orgs.changeMemberRole(expectedName, member.user_id, role);
       if (!isCurrentRoute(expectedName, expectedRoute)) return;
       const stopping = stillStopping(t, answer);
       // The organization's own answer depends on who asks, too.
@@ -423,20 +447,28 @@
   }
 
   async function leaveOrganization() {
-    if (busyAction !== null || !(await confirmer.ask({
-      title: t('orgs.leave'),
-      message: t('orgs.leave_confirm', { name }),
-      confirmLabel: t('orgs.leave'),
-    }))) {
-      return;
-    }
+    if (busyAction !== null) return;
     const expectedName = name;
     const expectedRoute = routeGeneration;
+    const question = await askingAboutLeftAccess(
+      t,
+      {
+        title: t('orgs.leave'),
+        message: t('orgs.leave_confirm', { name }),
+        confirmLabel: t('orgs.leave'),
+      },
+      () => orgs.ownLeftAccess(expectedName),
+      'self',
+    );
+    if (!isCurrentRoute(expectedName, expectedRoute)) return;
+    if (!(await confirmer.ask(question)) || busyAction !== null) return;
+    const withLeftAccess = confirmer.optionChecked;
     busyAction = 'leave-org';
     error = '';
     runsStopping = '';
     try {
-      await orgs.leave(expectedName);
+      if (withLeftAccess) await orgs.leaveWithLeftAccess(expectedName);
+      else await orgs.leave(expectedName);
       if (isCurrentRoute(expectedName, expectedRoute)) await goto('/orgs');
     } catch (cause: unknown) {
       actionError(cause, t('orgs.leave_failed'), expectedName, expectedRoute);
@@ -500,21 +532,30 @@
   }
 
   async function deleteTeam(team: OrganizationTeam) {
-    if (busyAction !== null || !(await confirmer.ask({
-      title: t('orgs.delete_team_confirm_title'),
-      message: t('orgs.delete_team_confirm', { name: team.name }),
-      confirmLabel: t('common.delete'),
-    }))) {
-      return;
-    }
+    if (busyAction !== null) return;
     const expectedName = name;
     const expectedRoute = routeGeneration;
+    const question = await askingAboutLeftAccess(
+      t,
+      {
+        title: t('orgs.delete_team_confirm_title'),
+        message: t('orgs.delete_team_confirm', { name: team.name }),
+        confirmLabel: t('common.delete'),
+      },
+      () => orgs.teamLeftAccess(expectedName, team.id),
+      'team',
+    );
+    if (!isCurrentRoute(expectedName, expectedRoute)) return;
+    if (!(await confirmer.ask(question)) || busyAction !== null) return;
+    const withLeftAccess = confirmer.optionChecked;
     teamRequests.begin(expectedName);
     busyAction = `delete-team-${team.id}`;
     error = '';
     runsStopping = '';
     try {
-      const answer = await orgs.deleteTeam(expectedName, team.id);
+      const answer = withLeftAccess
+        ? await orgs.deleteTeamWithLeftAccess(expectedName, team.id)
+        : await orgs.deleteTeam(expectedName, team.id);
       if (!isCurrentRoute(expectedName, expectedRoute)) return;
       runsStopping = stillStopping(t, answer);
       if (expandedTeamId === team.id) {
@@ -586,24 +627,29 @@
   }
 
   async function removeTeamMember(teamId: number, member: TeamMember) {
-    if (
-      busyAction !== null ||
-      !(await confirmer.ask({
+    if (busyAction !== null) return;
+    const expectedName = name;
+    const expectedRoute = routeGeneration;
+    const question = await askingAboutLeftAccess(
+      t,
+      {
         title: t('orgs.remove_team_member_confirm_title'),
         message: t('orgs.remove_team_member_confirm', { user: memberName(member) }),
         confirmLabel: t('common.remove'),
-      }))
-    ) {
-      return;
-    }
-    const expectedName = name;
-    const expectedRoute = routeGeneration;
+      },
+      () => orgs.teamMemberLeftAccess(expectedName, teamId, member.user_id),
+    );
+    if (!isCurrentRoute(expectedName, expectedRoute)) return;
+    if (!(await confirmer.ask(question)) || busyAction !== null) return;
+    const withLeftAccess = confirmer.optionChecked;
     teamMemberRequests.begin(`${expectedName}:${teamId}`);
     busyAction = `remove-team-member-${teamId}-${member.user_id}`;
     error = '';
     runsStopping = '';
     try {
-      const answer = await orgs.removeTeamMember(expectedName, teamId, member.user_id);
+      const answer = withLeftAccess
+        ? await orgs.removeTeamMemberWithLeftAccess(expectedName, teamId, member.user_id)
+        : await orgs.removeTeamMember(expectedName, teamId, member.user_id);
       if (!isCurrentRoute(expectedName, expectedRoute)) return;
       runsStopping = stillStopping(t, answer);
       await refreshTeamMembers(teamId, expectedName, expectedRoute);

@@ -1763,7 +1763,7 @@ impl Fixture {
 
     /// Take `user_id`'s access to `alice/app` away.
     async fn remove_collaborator(&self, user_id: i64) {
-        rg_core::collaborator::service::remove_collaborator(&self.db, self.repo_id, user_id)
+        rg_core::collaborator::service::remove_collaborator(&self.db, None, self.repo_id, user_id)
             .await
             .expect("remove the collaborator");
     }

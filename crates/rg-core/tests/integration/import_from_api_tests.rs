@@ -1670,7 +1670,7 @@ async fn the_right_to_create_a_repository_opens_none_that_is_there() {
     rg_db::ops::org_ops::add_org_member(&target.db, crew.id, target.importer, "member")
         .await
         .expect("its member");
-    rg_db::ops::org_ops::update_org(&target.db, crew.id, None, None, None, Some(true))
+    rg_db::ops::org_ops::update_org(&target.db, None, crew.id, None, None, None, Some(true))
         .await
         .expect("members may create repositories");
     let made = rg_core::repo::service::create_repo(

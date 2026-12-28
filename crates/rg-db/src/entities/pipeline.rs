@@ -13,7 +13,13 @@ pub struct Model {
     pub ref_name: String,
     pub status: String,       // pending, running, success, failed, canceled
     pub trigger_type: String, // push, manual, webhook
+    /// Who the pipeline is started for. Its jobs get their workload identity in this
+    /// name.
     pub triggered_by: Option<i64>,
+    /// Whom `ci.status` names as its sender: `triggered_by`, except for what a merge of
+    /// the server's started, which is whoever's had asked for the merge.
+    #[serde(skip)]
+    pub sender_id: Option<i64>,
     /// The resolved `concurrency.group` this pipeline belongs to, or `None` when
     /// its workflow declared no `concurrency:` block.
     ///

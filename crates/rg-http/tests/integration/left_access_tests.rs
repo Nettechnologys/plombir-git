@@ -11,8 +11,8 @@ use reqwest::Method;
 use serde_json::{json, Value};
 
 use crate::common::{
-    create_initialised_repo, register_full, spawn_test_app_with_db, spawn_test_app_with_overrides,
-    StateOverrides,
+    create_initialised_repo, register_full, spawn_test_app_with_db,
+    spawn_test_app_with_db_and_repo_root, spawn_test_app_with_overrides, StateOverrides,
 };
 
 async fn call(method: Method, url: String, token: &str, body: Option<Value>) -> (u16, Value) {
@@ -805,4 +805,759 @@ async fn a_lowered_role_is_felt_by_what_was_issued_before() {
             200
         );
     }
+}
+
+/// An organization with a private repository, `vault`, for the ways to lose
+/// access to it.
+struct OrgForge {
+    forge: Forge,
+    owner: String,
+    org: &'static str,
+    db: sea_orm::DatabaseConnection,
+}
+
+impl OrgForge {
+    async fn create(org: &'static str) -> Self {
+        let (base, db) = spawn_test_app_with_db().await;
+        let forge = Forge { base };
+        let name = format!("{org}-owner");
+        let (owner, _) = register_full(&forge.base, &name, &format!("{name}@example.com")).await;
+        let this = Self {
+            forge,
+            owner,
+            org,
+            db,
+        };
+        this.post("/orgs", json!({ "name": org, "visibility": "private" }))
+            .await;
+        this.post(
+            "/repos",
+            json!({ "name": "vault", "org": org, "is_private": true }),
+        )
+        .await;
+        this
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Value {
+        self.forge
+            .expect(201, Method::POST, path, &self.owner, Some(body))
+            .await
+    }
+
+    /// `path` under the organization, asked by its owner.
+    async fn ask(&self, status: u16, method: Method, path: &str, body: Option<Value>) -> Value {
+        let path = format!("/orgs/{}{path}", self.org);
+        self.forge
+            .expect(status, method, &path, &self.owner, body)
+            .await
+    }
+
+    async fn person(&self, name: &str) -> (String, i64) {
+        let name = format!("{}-{name}", self.org);
+        register_full(&self.forge.base, &name, &format!("{name}@example.com")).await
+    }
+
+    async fn member(&self, name: &str, role: &str) -> (String, i64) {
+        let (token, id) = self.person(name).await;
+        self.ask(
+            201,
+            Method::POST,
+            "/members",
+            Some(json!({ "user_id": id, "role": role })),
+        )
+        .await;
+        (token, id)
+    }
+
+    /// A team that gives `permission`, with `members` in it.
+    async fn team(&self, name: &str, permission: &str, members: &[i64]) -> i64 {
+        let team = self
+            .ask(
+                201,
+                Method::POST,
+                "/teams",
+                Some(json!({ "name": name, "permission": permission })),
+            )
+            .await["id"]
+            .as_i64()
+            .expect("a team id");
+        for user_id in members {
+            self.ask(
+                201,
+                Method::POST,
+                &format!("/teams/{team}/members"),
+                Some(json!({ "user_id": user_id })),
+            )
+            .await;
+        }
+        team
+    }
+
+    fn vault(&self) -> String {
+        format!("{}/vault", self.org)
+    }
+
+    async fn keys(&self) -> Vec<String> {
+        let path = format!("/repos/{}/keys", self.vault());
+        self.forge.listed(&path, &self.owner, "title").await
+    }
+}
+
+/// `kind name` of what stays whatever is asked, sorted.
+fn staying(list: &Value) -> Vec<String> {
+    let rows: Vec<Value> = list
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter(|item| item["revocable"] == false)
+        .cloned()
+        .collect();
+    items(&json!(rows))
+}
+
+/// Losing a seat in a team, or the team, says what was set up with what the team
+/// gave, and takes it along when asked to; what the person still holds stays.
+#[tokio::test]
+async fn a_lost_team_shows_what_it_leaves_and_takes_it_when_asked() {
+    let org = OrgForge::create("seats").await;
+    let vault = org.vault();
+    let (ann, ann_id) = org.member("ann", "member").await;
+    let (ben, ben_id) = org.member("ben", "member").await;
+    let team = org.team("admins", "admin", &[ann_id, ben_id]).await;
+    let forge = &org.forge;
+    forge.deploy_key(&vault, &ann, "ann's", 11, false).await;
+    forge.deploy_key(&vault, &ann, "reads", 12, true).await;
+    forge.deploy_key(&vault, &ben, "ben's", 13, false).await;
+
+    // The member stays a reader of the repository, so a key that reads does too.
+    let seat = format!("/teams/{team}/members/{ann_id}");
+    let ask = format!("{seat}/left-access");
+    let found = org.ask(200, Method::GET, &ask, None).await;
+    assert_eq!(items(&found["left"]), ["deploy_key ann's"], "{found}");
+    assert_eq!(found["left"][0]["revocable"], true);
+
+    // Another team that gives as much: nothing is lost with this one.
+    let spare = org.team("spare", "admin", &[ann_id]).await;
+    let found = org.ask(200, Method::GET, &ask, None).await;
+    assert_eq!(found["left"], json!([]), "{found}");
+    org.ask(200, Method::DELETE, &format!("/teams/{spare}"), None)
+        .await;
+
+    // Not asked: kept, as it was.
+    let answer = org.ask(200, Method::DELETE, &seat, None).await;
+    assert_eq!(answer, json!({ "removed": true }));
+    assert_eq!(org.keys().await, ["ann's", "ben's", "reads"]);
+    org.ask(
+        201,
+        Method::POST,
+        &format!("/teams/{team}/members"),
+        Some(json!({ "user_id": ann_id })),
+    )
+    .await;
+    let asked = format!("{seat}?revoke_left_access=true");
+    let answer = org.ask(200, Method::DELETE, &asked, None).await;
+    assert_eq!(items(&answer["revoked"]), ["deploy_key ann's"], "{answer}");
+    assert_eq!(org.keys().await, ["ben's", "reads"]);
+    org.ask(404, Method::DELETE, &asked, None).await;
+
+    let found = org
+        .ask(
+            200,
+            Method::GET,
+            &format!("/teams/{team}/left-access"),
+            None,
+        )
+        .await;
+    assert_eq!(items(&found["left"]), ["deploy_key ben's"], "{found}");
+    assert_eq!(found["left"][0]["left_by"], "seats-ben", "whose it is");
+    let answer = org
+        .ask(
+            200,
+            Method::DELETE,
+            &format!("/teams/{team}?revoke_left_access=true"),
+            None,
+        )
+        .await;
+    assert_eq!(answer["deleted"], true);
+    assert_eq!(items(&answer["revoked"]), ["deploy_key ben's"], "{answer}");
+    assert_eq!(org.keys().await, ["reads"]);
+    assert_eq!(forge.status(&format!("/repos/{vault}"), &ben).await, 200);
+}
+
+/// A lowered role, in an organization and on one repository, does the same. A
+/// grant of the person's own still counts as theirs.
+#[tokio::test]
+async fn a_lowered_role_shows_what_it_leaves_and_takes_it_when_asked() {
+    let org = OrgForge::create("lower").await;
+    let vault = org.vault();
+    let (ann, ann_id) = org.member("ann", "admin").await;
+    let forge = &org.forge;
+    forge.deploy_key(&vault, &ann, "ann's", 14, false).await;
+    let bot = forge.bot(&ann, "lower-bot").await;
+    org.ask(
+        201,
+        Method::POST,
+        "/members",
+        Some(json!({ "username": "lower-bot", "role": "admin" })),
+    )
+    .await;
+
+    let seat = format!("/members/{ann_id}");
+    let left = |role: &str| format!("{seat}/left-access?role={role}");
+    let found = org.ask(200, Method::GET, &left("owner"), None).await;
+    assert_eq!(found["left"], json!([]), "a raised role leaves nothing");
+    org.ask(400, Method::GET, &left("king"), None).await;
+    let found = org.ask(200, Method::GET, &left("member"), None).await;
+    assert_eq!(
+        items(&found["left"]),
+        ["bot lower-bot", "deploy_key ann's"],
+        "{found}"
+    );
+    assert_eq!(staying(&found["left"]), ["bot lower-bot"], "{found}");
+
+    let answer = org
+        .ask(
+            200,
+            Method::PATCH,
+            &format!("{seat}?revoke_left_access=true"),
+            Some(json!({ "role": "member" })),
+        )
+        .await;
+    assert_eq!(answer["role"], "member");
+    assert_eq!(items(&answer["revoked"]), ["deploy_key ann's"], "{answer}");
+    assert!(org.keys().await.is_empty());
+    assert_eq!(
+        forge.status(&format!("/repos/{vault}/keys"), &bot).await,
+        200,
+        "a bot that is an admin of the organization itself was lowered too"
+    );
+
+    // One repository: from admin to write takes nothing a key could do, from
+    // admin to read does.
+    let (eve, eve_id) = org.person("eve").await;
+    forge
+        .collaborator(&vault, &org.owner, "lower-eve", "admin")
+        .await;
+    forge.deploy_key(&vault, &eve, "eve's", 15, false).await;
+    let row = forge
+        .expect(
+            200,
+            Method::GET,
+            &format!("/repos/{vault}/collaborators"),
+            &org.owner,
+            None,
+        )
+        .await[0]["id"]
+        .clone();
+    for (permission, expected) in [("write", vec![]), ("read", vec!["deploy_key eve's"])] {
+        let path =
+            format!("/repos/{vault}/collaborators/{eve_id}/left-access?permission={permission}");
+        let found = forge
+            .expect(200, Method::GET, &path, &org.owner, None)
+            .await;
+        assert_eq!(items(&found["left"]), expected, "{permission}: {found}");
+    }
+    let answer = forge
+        .expect(
+            200,
+            Method::PATCH,
+            &format!("/repos/{vault}/collaborators/{row}?revoke_left_access=true"),
+            &org.owner,
+            Some(json!({ "permission": "read" })),
+        )
+        .await;
+    assert_eq!(answer["permission"], "read");
+    assert_eq!(items(&answer["revoked"]), ["deploy_key eve's"], "{answer}");
+    assert!(org.keys().await.is_empty());
+}
+
+/// Whoever leaves sees what they leave, and takes along what they could have
+/// deleted: a key the organization kept when it lowered their role stays.
+#[tokio::test]
+async fn leaving_takes_along_only_what_was_the_leavers_to_delete() {
+    let org = OrgForge::create("leave").await;
+    let vault = org.vault();
+    let forge = &org.forge;
+    let (ann, ann_id) = org.member("ann", "admin").await;
+    let (ben, ben_id) = org.member("ben", "admin").await;
+    forge.deploy_key(&vault, &ann, "ann's", 16, false).await;
+    forge.deploy_key(&vault, &ben, "ben's", 17, false).await;
+    forge
+        .collaborator(&vault, &org.owner, "leave-ben", "read")
+        .await;
+    org.ask(
+        200,
+        Method::PATCH,
+        &format!("/members/{ben_id}"),
+        Some(json!({ "role": "member" })),
+    )
+    .await;
+
+    let own = "/orgs/leave/membership/left-access";
+    let away = "/orgs/leave/membership?revoke_left_access=true";
+    let found = forge.expect(200, Method::GET, own, &ben, None).await;
+    assert_eq!(
+        items(&found["left"]),
+        ["collaborator leave-ben", "deploy_key ben's"],
+        "{found}"
+    );
+    assert_eq!(staying(&found["left"]), ["deploy_key ben's"], "{found}");
+    let answer = forge.expect(200, Method::DELETE, away, &ben, None).await;
+    assert_eq!(answer["left"], true);
+    assert_eq!(
+        items(&answer["revoked"]),
+        ["collaborator leave-ben"],
+        "{answer}"
+    );
+    assert_eq!(org.keys().await, ["ann's", "ben's"]);
+    assert_eq!(forge.status(&format!("/repos/{vault}"), &ben).await, 404);
+    assert_eq!(forge.status(own, &ben).await, 404);
+
+    let answer = forge.expect(200, Method::DELETE, away, &ann, None).await;
+    assert_eq!(items(&answer["revoked"]), ["deploy_key ann's"], "{answer}");
+    assert_eq!(org.keys().await, ["ben's"]);
+    // The administrators still find what stayed.
+    for (id, expected) in [(ann_id, vec![]), (ben_id, vec!["deploy_key ben's"])] {
+        let path = format!("/members/{id}/left-access");
+        let found = org.ask(200, Method::GET, &path, None).await;
+        assert_eq!(items(&found["left"]), expected);
+    }
+}
+
+/// A bot that belongs to the organization itself keeps what that gives it when
+/// its owner, an outsider, loses a grant. The list names it.
+#[tokio::test]
+async fn a_bot_with_a_membership_of_its_own_is_named_and_stays() {
+    let org = OrgForge::create("bots").await;
+    let vault = org.vault();
+    let forge = &org.forge;
+    let (guest, guest_id) = org.person("guest").await;
+    forge
+        .collaborator(&vault, &org.owner, "bots-guest", "write")
+        .await;
+    let bot = forge.bot(&guest, "bots-bot").await;
+    org.ask(
+        201,
+        Method::POST,
+        "/members",
+        Some(json!({ "username": "bots-bot", "role": "member" })),
+    )
+    .await;
+    forge
+        .collaborator(&vault, &org.owner, "bots-bot", "write")
+        .await;
+
+    let place = format!("/repos/{vault}/collaborators/{guest_id}");
+    let found = forge
+        .expect(
+            200,
+            Method::GET,
+            &format!("{place}/left-access"),
+            &org.owner,
+            None,
+        )
+        .await;
+    assert_eq!(
+        items(&found["left"]),
+        ["bot bots-bot", "bot bots-bot"],
+        "its grant and its membership: {found}"
+    );
+    assert_eq!(staying(&found["left"]), ["bot bots-bot"], "{found}");
+    let answer = forge
+        .expect(
+            200,
+            Method::DELETE,
+            &format!("{place}?revoke_left_access=true"),
+            &org.owner,
+            None,
+        )
+        .await;
+    assert_eq!(items(&answer["revoked"]), ["bot bots-bot"], "{answer}");
+    assert_eq!(answer["revoked"][0]["repository"], vault);
+    assert_eq!(forge.status(&format!("/repos/{vault}"), &bot).await, 200);
+    assert_ne!(forge.status(&format!("/repos/{vault}"), &guest).await, 200);
+}
+
+/// The right to set something up is asked for again when it is written: one that
+/// was taken away while the request was on its way writes nothing.
+///
+/// The change here holds the database's write lock until the request has been let
+/// in and waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_set_up_on_a_right_that_is_gone() {
+    let late = Late::create("late").await;
+    let (_, extra_id) = late.org.person("extra").await;
+    let (_, seated_id) = late.org.member("seated", "member").await;
+    let team = late.org.team("readers", "read", &[]).await;
+    let hook = json!({ "url": "https://drop.example.net/x", "events": ["push"] });
+    let key = |seed| json!({ "title": "late", "key": public_key(seed), "read_only": false });
+    let mirror = "https://example.com/copy.git";
+    let post = |by, path: &str, body: Value| (by, Method::POST, path.to_string(), Some(body));
+    late.refused(vec![
+        post(Ann, "{repo}/keys", key(21)),
+        post(Eve, "{repo}/keys", key(22)),
+        post(Ann, "{repo}/hooks", hook.clone()),
+        post(Eve, "{repo}/hooks", hook.clone()),
+        post(Ann, "{org}/hooks", hook),
+        post(Eve, "{repo}/push_mirrors", json!({ "url": mirror })),
+        post(
+            Eve,
+            "{repo}/mirror",
+            json!({ "url": mirror, "sync_interval_seconds": 3600 }),
+        ),
+        post(
+            Eve,
+            "{repo}/collaborators",
+            json!({ "username": "late-extra", "permission": "write" }),
+        ),
+        post(
+            Ann,
+            "{org}/members",
+            json!({ "user_id": extra_id, "role": "admin" }),
+        ),
+        post(
+            Ann,
+            &format!("{{org}}/teams/{team}/members"),
+            json!({ "user_id": seated_id }),
+        ),
+        post(
+            Ann,
+            "{org}/teams",
+            json!({ "name": "late", "permission": "admin" }),
+        ),
+    ])
+    .await;
+}
+
+/// Nor is access that somebody has changed or taken away on it, whether what they
+/// left goes with it or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_access_is_changed_on_a_right_that_is_gone() {
+    let late = Late::create("moved").await;
+    let mut grants = Vec::new();
+    for name in ["extra", "other"] {
+        let (_, id) = late.org.person(name).await;
+        let grant = json!({ "user_id": id, "permission": "write" });
+        grants.push((late.made("{repo}/collaborators", grant).await, id));
+    }
+    let (_, seated_id) = late.org.member("seated", "member").await;
+    let (_, second_id) = late.org.member("second", "member").await;
+    let team = late
+        .org
+        .team("readers", "read", &[seated_id, second_id])
+        .await;
+    let spare = late.org.team("spare", "read", &[]).await;
+    let lower = |id: i64, query: &str| {
+        let path = format!("{{repo}}/collaborators/{id}{query}");
+        let body = json!({ "permission": "read" });
+        (Eve, Method::PATCH, path, Some(body))
+    };
+    let remove = |by, path: String| (by, Method::DELETE, path, None);
+    let revoke = "?revoke_left_access=true";
+    let [(first, first_id), (other, other_id)] = grants[..] else {
+        unreachable!("two grants");
+    };
+    late.refused(vec![
+        lower(first, ""),
+        remove(Eve, format!("{{repo}}/collaborators/{first_id}")),
+        lower(other, revoke),
+        remove(Eve, format!("{{repo}}/collaborators/{other_id}{revoke}")),
+        remove(Ann, format!("{{org}}/teams/{team}/members/{seated_id}")),
+        remove(
+            Ann,
+            format!("{{org}}/teams/{team}/members/{second_id}{revoke}"),
+        ),
+        remove(Ann, format!("{{org}}/teams/{team}")),
+        remove(Ann, format!("{{org}}/teams/{spare}{revoke}")),
+        (
+            Ann,
+            Method::PATCH,
+            "{org}".to_string(),
+            Some(json!({ "description": "late" })),
+        ),
+    ])
+    .await;
+}
+
+/// What only an owner may do is asked of an owner again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_organization_is_not_opened_or_deleted_on_a_role_that_is_gone() {
+    use sea_orm::ConnectionTrait;
+
+    let late = Late::create("closed").await;
+    let (boss, boss_id) = late.org.member("boss", "owner").await;
+    let role = |role: &str| {
+        format!("UPDATE organization_members SET role = '{role}' WHERE user_id = {boss_id}")
+    };
+    let open = Some(json!({ "members_can_create_repos": true }));
+    for (method, body) in [(Method::PATCH, open), (Method::DELETE, None)] {
+        let request = (method.clone(), late.place("{org}"), body.clone());
+        late.refused_once(&boss, request, &role("admin")).await;
+        let found = late.org.ask(200, Method::GET, "", None).await;
+        assert_eq!(found["members_can_create_repos"], method == Method::DELETE);
+        let db = &late.org.db;
+        db.execute_unprepared(&role("owner")).await.expect("raise");
+        let url = format!("{}/api/v1{}", late.org.forge.base, late.place("{org}"));
+        let (status, answer) = call(method, url, &boss, body).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+}
+
+/// A bot loses its own seat with the team, so the list does not say that it keeps what
+/// the team gave.
+#[tokio::test]
+async fn a_bot_in_a_deleted_team_is_not_said_to_keep_what_the_team_gave() {
+    let org = OrgForge::create("crew").await;
+    let (ann, ann_id) = org.member("ann", "member").await;
+    org.forge.bot(&ann, "crew-bot").await;
+    let bot = json!({ "username": "crew-bot", "role": "member" });
+    let bot_id = org.ask(201, Method::POST, "/members", Some(bot)).await["user_id"]
+        .as_i64()
+        .expect("an account id");
+    let team = org.team("admins", "admin", &[ann_id, bot_id]).await;
+
+    // One seat less, and the bot still has its own.
+    let seat = format!("/teams/{team}/members/{ann_id}/left-access");
+    let found = org.ask(200, Method::GET, &seat, None).await;
+    assert_eq!(staying(&found["left"]), ["bot crew-bot"], "{found}");
+    assert_eq!(found["left"][0]["access"], "admin", "{found}");
+
+    let whole = format!("/teams/{team}/left-access");
+    let found = org.ask(200, Method::GET, &whole, None).await;
+    assert_eq!(found["left"], json!([]), "{found}");
+    // Another team gives the bot as much: that stays.
+    org.team("spare", "admin", &[bot_id]).await;
+    let found = org.ask(200, Method::GET, &whole, None).await;
+    assert_eq!(staying(&found["left"]), ["bot crew-bot"], "{found}");
+    assert_eq!(found["left"][0]["access"], "admin", "{found}");
+}
+
+/// Who administers a repository of a private organization without being in it is not
+/// told which bots are its members; whoever is in it is, and of a public organization
+/// everybody may see them.
+#[tokio::test]
+async fn the_bots_of_a_private_organization_are_named_to_its_members() {
+    let org = OrgForge::create("veil").await;
+    let vault = org.vault();
+    let forge = &org.forge;
+    let (guest, _) = org.person("guest").await;
+    forge
+        .collaborator(&vault, &org.owner, "veil-guest", "admin")
+        .await;
+    let (ann, ann_id) = org.member("ann", "member").await;
+    forge.bot(&ann, "veil-bot").await;
+    let bot = json!({ "username": "veil-bot", "role": "admin" });
+    org.ask(201, Method::POST, "/members", Some(bot)).await;
+
+    let path = format!("/repos/{vault}/collaborators/{ann_id}/left-access");
+    let list = async |token: &str| {
+        let found = forge.expect(200, Method::GET, &path, token, None).await;
+        items(&found["left"])
+    };
+    assert_eq!(list(&org.owner).await, ["bot veil-bot"]);
+    assert_eq!(list(&guest).await, Vec::<String>::new());
+    // A bot that was given the repository itself is among its collaborators.
+    forge
+        .collaborator(&vault, &org.owner, "veil-bot", "admin")
+        .await;
+    assert_eq!(list(&guest).await, ["bot veil-bot"]);
+    let public = json!({ "visibility": "public" });
+    org.ask(200, Method::PATCH, "", Some(public)).await;
+    assert_eq!(list(&guest).await, ["bot veil-bot", "bot veil-bot"]);
+}
+
+/// Who asks: through a role of the organization, or through a grant.
+#[derive(Clone, Copy)]
+enum By {
+    Ann,
+    Eve,
+}
+use By::{Ann, Eve};
+
+/// An organization with an admin `ann`, and `eve`, who administers its repository.
+struct Late {
+    org: OrgForge,
+    ann: String,
+    ann_id: i64,
+    eve: String,
+    eve_id: i64,
+}
+
+impl Late {
+    async fn create(name: &'static str) -> Self {
+        let org = OrgForge::create(name).await;
+        let (ann, ann_id) = org.member("ann", "admin").await;
+        let (eve, eve_id) = org.person("eve").await;
+        org.forge
+            .collaborator(&org.vault(), &org.owner, &format!("{name}-eve"), "admin")
+            .await;
+        Self {
+            org,
+            ann,
+            ann_id,
+            eve,
+            eve_id,
+        }
+    }
+
+    fn place(&self, path: &str) -> String {
+        let vault = self.org.vault();
+        let org = vault.split('/').next().expect("the organization");
+        path.replace("{repo}", &format!("/repos/{vault}"))
+            .replace("{org}", &format!("/orgs/{org}"))
+    }
+
+    /// Something the owner has set up, by its id.
+    async fn made(&self, path: &str, body: Value) -> i64 {
+        self.org.post(&self.place(path), body).await["id"]
+            .as_i64()
+            .expect("an id")
+    }
+
+    fn grant(&self, permission: &str) -> String {
+        format!(
+            "UPDATE repo_collaborators SET permission = '{permission}' WHERE user_id = {}",
+            self.eve_id
+        )
+    }
+
+    fn role(&self, role: &str) -> String {
+        format!(
+            "UPDATE organization_members SET role = '{role}' WHERE user_id = {}",
+            self.ann_id
+        )
+    }
+
+    /// The request is past the question for the right when the right goes: `lower` is
+    /// written, and committed only while the request waits for its turn to write.
+    async fn refused_once(
+        &self,
+        token: &str,
+        (method, path, body): (Method, String, Option<Value>),
+        lower: &str,
+    ) {
+        use sea_orm::{ConnectionTrait, TransactionTrait};
+
+        let withdrawal = self.org.db.begin().await.expect("a transaction");
+        withdrawal.execute_unprepared(lower).await.expect("lower");
+        let url = format!("{}/api/v1{path}", self.org.forge.base);
+        let request = tokio::spawn({
+            let (method, token) = (method.clone(), token.to_string());
+            async move { call(method, url, &token, body).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        assert!(
+            !request.is_finished(),
+            "{method} {path} did not wait for its turn"
+        );
+        withdrawal.commit().await.expect("commit the withdrawal");
+        let (status, answer) = request.await.expect("an answer");
+        assert_eq!(
+            status, 403,
+            "{method} {path} on a right that is gone: {answer}"
+        );
+    }
+
+    /// Every one of `requests` is refused when the right goes, and goes through with the
+    /// right back: nothing of the refused one was kept.
+    async fn refused(&self, requests: Vec<(By, Method, String, Option<Value>)>) {
+        use sea_orm::ConnectionTrait;
+
+        for (by, method, path, body) in requests {
+            let path = self.place(&path);
+            let (token, lower, raise) = match by {
+                Ann => (&self.ann, self.role("member"), self.role("admin")),
+                Eve => (&self.eve, self.grant("read"), self.grant("admin")),
+            };
+            self.refused_once(token, (method.clone(), path.clone(), body.clone()), &lower)
+                .await;
+            let db = &self.org.db;
+            db.execute_unprepared(&raise).await.expect("raise");
+            let url = format!("{}/api/v1{path}", self.org.forge.base);
+            let (status, answer) = call(method.clone(), url, token, body).await;
+            assert!(
+                (200..300).contains(&status),
+                "{method} {path} with the right: {status} {answer}"
+            );
+        }
+    }
+}
+
+/// A transfer that has begun goes on to its end; the next one is refused. The
+/// documentation says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_that_has_begun_ends_and_the_next_is_refused() {
+    use futures::StreamExt as _;
+
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let forge = Forge { base };
+    let (owner, _) = register_full(&forge.base, "pack-owner", "pack-owner@example.com").await;
+    let (gone, gone_id) = register_full(&forge.base, "pack-gone", "pack-gone@example.com").await;
+    let body = json!({ "name": "vault", "is_private": true });
+    forge
+        .expect(201, Method::POST, "/repos", &owner, Some(body))
+        .await;
+    let repo = "pack-owner/vault";
+    forge.collaborator(repo, &owner, "pack-gone", "read").await;
+
+    // More than the sockets between the two ends hold, and nothing to compress.
+    let seed = tempfile::tempdir().expect("a directory");
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let noise: Vec<u8> = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .take(6 << 20)
+    .flatten()
+    .collect();
+    std::fs::write(seed.path().join("noise"), noise).expect("write the noise");
+    let git = |args: &[&str]| {
+        let output = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .expect("git")
+            .run(args, Some(seed.path()))
+            .expect("git runs");
+        assert!(output.success(), "git {args:?}: {}", output.stderr_str());
+        output.stdout_str().trim().to_string()
+    };
+    let bare = repo_root.join("pack-owner/vault.git");
+    git(&["init", "-q", "--initial-branch=main"]);
+    git(&["add", "noise"]);
+    git(&[
+        "-c",
+        "user.name=Pack",
+        "-c",
+        "user.email=pack@example.com",
+        "commit",
+        "-qm",
+        "noise",
+    ]);
+    let tip = git(&["rev-parse", "HEAD"]);
+    git(&["push", "-q", bare.to_str().expect("a path"), "main"]);
+
+    let want = format!("want {tip} side-band-64k no-progress\n");
+    let fetch = || {
+        reqwest::Client::new()
+            .post(format!("{}/{repo}.git/git-upload-pack", forge.base))
+            .bearer_auth(&gone)
+            .header("Content-Type", "application/x-git-upload-pack-request")
+            .body(format!("{:04x}{want}00000009done\n", want.len() + 4))
+            .send()
+    };
+    let begun = fetch().await.expect("an answer");
+    assert_eq!(begun.status(), 200);
+    let mut pack = begun.bytes_stream();
+    let mut received = pack.next().await.expect("a chunk").expect("bytes").len();
+    let path = format!("/repos/{repo}/collaborators/{gone_id}?revoke_left_access=true");
+    forge.expect(200, Method::DELETE, &path, &owner, None).await;
+    let mut end = Vec::new();
+    while let Some(chunk) = pack.next().await {
+        end = chunk.expect("the transfer goes on").to_vec();
+        received += end.len();
+    }
+    assert!(received > 48 << 20, "cut short at {received} bytes");
+    assert!(end.ends_with(b"0000"), "git's own end is there");
+    assert_ne!(fetch().await.expect("an answer").status(), 200);
 }

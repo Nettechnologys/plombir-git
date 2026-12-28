@@ -1,5 +1,6 @@
-// The question a page asks before it removes somebody: who, and what of theirs
-// would go on working without them (card_1a06eda8bb7e).
+// The question a page asks before it takes access away from somebody: who, and
+// what of theirs would go on working without it (card_1a06eda8bb7e,
+// card_ac4c407823df).
 
 import type { LeftAccess, LeftItem, RunsStopping } from '#lib/api/leftAccess';
 import type { ConfirmRequest } from '#lib/confirm.svelte';
@@ -22,8 +23,18 @@ function describe(t: Translate, item: LeftItem): string {
 		bot: () => t('left_access.bot', { name }),
 		collaborator: () => t('left_access.collaborator', { name }),
 	}[item.kind]();
-	return item.repository === null ? what : `${what} — ${item.repository}`;
+	const stays = () => (item.kind === 'bot' ? t('left_access.stays_bot') : t('left_access.stays'));
+	return [
+		item.repository === null ? what : `${what} — ${item.repository}`,
+		item.left_by ? t('left_access.left_by', { user: item.left_by }) : '',
+		item.revocable ? '' : stays(),
+	]
+		.filter(Boolean)
+		.join(' · ');
 }
+
+/** Whose things a list shows: one other person's, the viewer's, or a team's. */
+export type LeftBy = 'person' | 'self' | 'team';
 
 /**
  * `request` with what `load` finds, and the offer to take it away. When that
@@ -33,6 +44,7 @@ export async function askingAboutLeftAccess(
 	t: Translate,
 	request: ConfirmRequest,
 	load: () => Promise<LeftAccess>,
+	by: LeftBy = 'person',
 ): Promise<ConfirmRequest> {
 	const option = { label: t('left_access.revoke'), checked: true };
 	let found: LeftAccess | undefined;
@@ -49,7 +61,28 @@ export async function askingAboutLeftAccess(
 	return {
 		...request,
 		message,
-		details: { title: t('left_access.title'), lines: left.map((item) => describe(t, item)) },
-		option,
+		details: {
+			title: {
+				person: () => t('left_access.title'),
+				self: () => t('left_access.title_self'),
+				team: () => t('left_access.title_team'),
+			}[by](),
+			lines: left.map((item) => describe(t, item)),
+		},
+		...(left.some((item) => item.revocable) ? { option } : {}),
 	};
+}
+
+/**
+ * The same for a change that needs no question of its own, such as a lower role:
+ * `null` when there is nothing to say.
+ */
+export async function askingOnlyAboutLeftAccess(
+	t: Translate,
+	request: ConfirmRequest,
+	load: () => Promise<LeftAccess>,
+): Promise<ConfirmRequest | null> {
+	const question = await askingAboutLeftAccess(t, request, load);
+	const says = question.details || question.option || question.message !== request.message;
+	return says ? question : null;
 }

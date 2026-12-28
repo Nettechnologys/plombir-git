@@ -6183,7 +6183,8 @@ async fn write_release(
     };
     match written {
         Ok((record, created)) => {
-            crate::release::service::announce_created(&db.owned(), &created).await;
+            crate::release::service::announce_created(&db.owned(), &created, created.author_id)
+                .await;
             Some((record, created.id))
         }
         Err(error) => {

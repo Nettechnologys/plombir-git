@@ -1365,7 +1365,7 @@ the workspace, with what a GitHub runner gives an action:
 | `$GITHUB_STATE` | What `pre` or `main` writes there, `post` and the later steps of the same use read as `STATE_<name>`, also when the step that wrote it failed. Any name will do that has no `=`. |
 | `GITHUB_ACTION_PATH`, `GITHUB_ACTION_REPOSITORY`, `GITHUB_ACTION_REF`, `GITHUB_ACTION` | The action's directory, `owner/repo`, the ref the workflow named, the step's id. |
 | `GITHUB_REPOSITORY`, `GITHUB_REPOSITORY_OWNER`, `GITHUB_SHA`, `GITHUB_REF`, `GITHUB_REF_NAME`, `GITHUB_EVENT_NAME`, `GITHUB_RUN_ID`, `GITHUB_WORKSPACE`, `GITHUB_EVENT_PATH`, `RUNNER_OS`, `RUNNER_ARCH`, `RUNNER_TEMP` | Every step gets these, from the run's own `CI_*`. `$GITHUB_EVENT_PATH` is `{}`: no webhook payload is kept for a run. |
-| `RUNNER_TOOL_CACHE` | A directory that outlives the job, so a toolchain is downloaded once per branch: the jobs of a branch share one, and so do those of a pull request from a branch of the repository; no other job reads it. A new one begins with a copy of the tools the `setup-*` actions installed for the default branch, 2 GiB of them at most and none that a job changes just then; what a branch does to its copy stays with it. A job for a pull request from a fork, a tag or a merge group gets an empty one that is deleted with the job. One no job used for 14 days is deleted, and on the embedded runner also when its branch is. A separate runner is not told that a branch was deleted: one made again under its name within 14 days finds the old directory. Mounted at `/plombir-git/toolcache` in a job container. |
+| `RUNNER_TOOL_CACHE` | A directory that outlives the job, so a toolchain is downloaded once per branch: the jobs of a branch share one, and so do those of a pull request from a branch of the repository; no other job reads it. A new one begins with a copy of the tools the `setup-*` actions installed for the default branch, 2 GiB of them at most and none that a job changes just then; what a branch does to its copy stays with it. A job for a pull request from a fork, a tag or a merge group gets an empty one that is deleted with the job. One no job used for 14 days is deleted, and on the embedded runner also when its branch is. All that a runner keeps may take 20 GiB together (`[ci]` `tool_cache_max_mb` for the built-in one, [`tool_cache_max_mb` in `runner.toml`](runner.md#tool-caches) for an external one; `0` is no limit): past it those unused for longest go first, and those of default branches last. A separate runner is not told that a branch was deleted: one made again under its name within 14 days finds the old directory. Mounted at `/plombir-git/toolcache` in a job container. |
 | `::add-mask::<value>` | Any step may print it, a JavaScript action's or a `run:`; the value is `***` in that step's log and every later one, the command's own line included. `%0A`, `%0D` and `%25` in it stand for a line feed, a carriage return and `%`, as `core.setSecret` writes them, and each line of a value of several lines is masked on its own as well: [what is not](ci.md#the-job-log). Other workflow commands (`::group::`, `::error::`, …) stay in the log as text. |
 
 Node is the one on the runner's `PATH`, or in the job's `container:` image; a
@@ -2143,8 +2143,10 @@ is `''`, is grouped by its ref.
 Without `cancel-in-progress: true` a run whose group is busy waits, `pending`,
 until the one before it has finished, and its page names the pipeline it waits
 for. As on GitHub, one run waits at most: a newer one takes the place of the one
-that waited, which is `canceled` with the reason in the log of its jobs. The name
-of a group is compared without regard to case. A run that stopped at an approval
+that waited, which is `canceled` with the reason in the log of its jobs. A run of an
+older commit that starts late does not take the place of a newer one of the same event,
+nor cancel it.
+The name of a group is compared without regard to case. A run that stopped at an approval
 still holds its group. A run also waits until the jobs of a canceled one have
 really stopped, on a registered runner for five minutes at most
 ([details](ci.md#concurrency)). GitHub's `queue:` is not supported and is refused by name,

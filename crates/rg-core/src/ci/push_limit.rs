@@ -138,7 +138,7 @@ pub async fn publish_left_out(
     write_pool: Option<&DatabaseConnection>,
     notifier: Option<&std::sync::Arc<dyn crate::push_hooks::PushNotifier>>,
     repo_id: i64,
-    triggered_by: Option<i64>,
+    by: super::StartedBy,
     pipelines: &PushPipelines,
 ) -> Result<Option<i64>> {
     if pipelines.is_complete() {
@@ -157,7 +157,7 @@ pub async fn publish_left_out(
         commit_sha: NO_COMMIT,
         ref_name: pipelines.names.first().map_or("", String::as_str),
         trigger_type: "push",
-        triggered_by,
+        by,
         base_branch: None,
         head_branch: None,
         previous_sha: None,

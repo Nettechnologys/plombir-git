@@ -79,6 +79,7 @@ pub async fn start_withheld_push(
     let started = ci
         .trigger
         .trigger_withheld_push(crate::ci::TriggerPipelineParams {
+            by_hand: false,
             db,
             repo_root,
             repo_path,
@@ -132,7 +133,7 @@ pub async fn start_withheld_push(
             commit_sha: head_sha,
             ref_name: &ref_name,
             trigger_type: "push",
-            triggered_by: actor_id,
+            by: actor_id.into(),
             base_branch: None,
             head_branch: None,
             previous_sha: branched_at.as_deref(),

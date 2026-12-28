@@ -1815,6 +1815,85 @@ async fn a_canceled_merge_group_pipeline_wakes_its_queue() {
     assert_eq!(fixture.pipeline_status(pipeline_id).await, "canceled");
 }
 
+/// card_9c6e2b68b82e: a newer pipeline of the same concurrency group cancels the
+/// one of a merge group, at work or waiting for its turn, and the queue hears of
+/// it as it does when a person cancels it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_group_pipeline_that_loses_its_place_wakes_its_queue() {
+    for (case, cancel_in_progress) in [("at-work", true), ("waiting", false)] {
+        let owner = format!("queue-place-{case}");
+        let workflow = format!(
+            "on: [merge_group, workflow_dispatch]\n\
+             concurrency:\n  group: shared\n  cancel-in-progress: {cancel_in_progress}\n\
+             jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo tested\n"
+        );
+        // Nothing runs unless the test does it, so no pipeline ends by itself.
+        let fixture = QueueFixture::build_on(
+            &owner,
+            "place",
+            &[(".gitea/workflows/ci.yml", &workflow)],
+            |state| {
+                state.ci_engine = Arc::new(rg_ci::CiEngine::new());
+                state.external_runners = true;
+            },
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let start = async || {
+            let started = client
+                .post(format!(
+                    "{}/api/v1/repos/{owner}/place/pipelines",
+                    fixture.base
+                ))
+                .bearer_auth(&fixture.token)
+                .json(&serde_json::json!({ "ref": "main" }))
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                started.status().is_success(),
+                "{case}: {}",
+                started.text().await.unwrap()
+            );
+        };
+        if !cancel_in_progress {
+            // The one that holds the group.
+            start().await;
+        }
+        let url = fixture.queue_url(&owner, "place");
+        let queued = client
+            .put(&url)
+            .bearer_auth(&fixture.token)
+            .json(&merge_of(&url, &fixture.token).await)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(queued.status(), 200, "{}", queued.text().await.unwrap());
+        let entry = fixture.entry().await;
+        assert_eq!(entry.status, "queued", "{case}");
+        let pipeline_id = entry
+            .merge_group_pipeline_id
+            .expect("the entry waits for its pipeline");
+        assert_eq!(fixture.pipeline_status(pipeline_id).await, "pending");
+
+        start().await;
+
+        assert_eq!(fixture.pipeline_status(pipeline_id).await, "canceled");
+        let entry = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let entry = fixture.entry().await;
+                if entry.status != "queued" {
+                    break entry;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: nobody looked at the queue"));
+        assert_eq!(entry.status, "failed", "{case}");
+    }
+}
+
 /// Not everything an entry waits for says when it is over, so the server goes
 /// over the queues by itself too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

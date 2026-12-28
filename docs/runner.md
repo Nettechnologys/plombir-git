@@ -210,9 +210,16 @@ question for a job. If the container is gone for good, delete the job's
 - anything on a file system without file locks. The runner warns about it when
   the job starts.
 
-Runners of several accounts on one machine need a `TMPDIR` of their own each. One
-that cannot write to the `plombir-git-runner/jobs` of another does not start and
-names the directory.
+Runners of several accounts on one machine need a `TMPDIR` of their own each. A
+runner starts only where `plombir-git-runner` in it, and `jobs` and `tool-caches`
+in that, belong to its own account and not everybody may write to them: whoever
+writes there decides what its jobs run. Otherwise it names the directory and ends.
+It looks again before each job, because something may clear `/tmp` meanwhile: a job
+for which they are not its own fails, and its log says which one is not.
+Where the group may write, as an account with the umask `002` leaves it, the group
+loses that right and the runner starts, unless
+[`state_permissions`](#runnertoml) is `"group-writable"`: then it keeps it. A runner in a container
+works in a directory from outside only as the account that directory belongs to.
 
 Files of a job that were left behind and are two days old are deleted when a runner starts and every six hours while it runs. What
 it cannot delete, such as files a container wrote as root, it says once in its log.
@@ -261,6 +268,25 @@ such a server without a word. The server still puts the job back in the queue
 about two minutes later, when it misses the runner. Upgrade the server before its
 runners.
 
+### Tool caches
+
+What `RUNNER_TOOL_CACHE` keeps for each branch
+([what a job sees](gitea-actions.md#javascript-actions)) is in
+`plombir-git-runner/tool-caches` under `TMPDIR`, for all repositories and servers
+the runners there work for. One that no job used for 14 days is deleted. All of
+them together may take 20 GiB on the disk, or what `tool_cache_max_mb` says. When
+they take more, the runner deletes those no job used for longest, when the next
+job begins and every six hours. The job does not wait for that, and what a stopped
+runner did not get to is deleted when the next job begins. The one of a default branch goes only when no
+other is left, because new branches begin with a copy of it. One that a job works
+with is never deleted, so for as long as jobs run it may be more.
+
+The size of a cache is counted when a tool came to it or went, and otherwise once
+an hour at most: a job does not wait until every tree is looked through. A cache
+that cannot be counted, because a job closed a directory in it, is deleted. Several
+runners that share a `TMPDIR` share the caches, so give them the same limit: the
+smallest is the one that holds.
+
 ### Agent runs
 
 An agent run's job (see [`docs/agents.md`](agents.md)) runs only in Docker,
@@ -295,6 +321,7 @@ labels = ["docker", "linux", "amd64"]
 job_memory = "2g"
 job_cpus = "2"
 job_pids = 512
+tool_cache_max_mb = 20480
 containers_only = false
 ```
 
@@ -311,6 +338,7 @@ containers_only = false
 | `job_memory` | `--job-memory` (`run`) | Memory ceiling of every job container, as `docker run --memory` takes it (default `2g`) |
 | `job_cpus` | `--job-cpus` (`run`) | CPU quota of every job container, as `docker run --cpus` takes it (default `2`) |
 | `job_pids` | `--job-pids` (`run`) | Process limit of every job container — the fork-bomb guard, never unlimited (default `512`) |
+| `tool_cache_max_mb` | `--tool-cache-max-mb` (`run`) | What the [tool caches](#tool-caches) of all branches may take on this machine together, in MiB; `0` is no limit (default `20480`) |
 | `containers_only` | `--containers-only` (`run`) | Refuse a job without an image instead of running it on this machine; `true` from either turns it on (default `false`, `true` recommended with Docker, see [above](#jobs-only-in-containers)) |
 
 Use `--label 'gpu,a100'` when a label contains a comma; repeated `--label`

@@ -1795,6 +1795,7 @@ pub(crate) async fn handle_git_receive_pack(
             .as_ref()
             .and_then(|credential| credential.grant.as_ref())
             .and_then(|grant| grant.agent_run_attempt_id()),
+        merge: None,
     };
     let push_policy =
         match current_git_push_policy(&state, repo_model.id, credential.as_ref()).await {

@@ -677,7 +677,7 @@ async fn whoever_comes_second_is_told_it_is_taken() {
         .await;
         let members = (0..3).map(|_| {
             attempt(&db, move |db| async move {
-                org_ops::add_team_member(&db, team, other, "member")
+                org_ops::add_team_member(&db, team, other, "member", None)
                     .await
                     .map(drop)
             })
