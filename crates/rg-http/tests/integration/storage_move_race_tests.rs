@@ -2296,3 +2296,54 @@ async fn a_push_waits_for_a_rename_that_has_moved_the_directory() {
     let (begun, sent, ()) = tokio::join!(begin(), send(), done);
     assert_eq!((begun, sent), (404, 404));
 }
+
+/// Whoever begins a push is asked for their access again once the wait is over: the
+/// answer lists the branches of the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_that_waited_begins_only_with_the_access_it_still_has() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let fixture = Fixture::new().await;
+    let base = &fixture.app.base;
+    create_initialised_repo(base, &fixture.token, "app").await;
+    let (guest, _) = register_full(base, "guest", "guest@example.com").await;
+    let made_private = fixture
+        .api(reqwest::Method::PATCH, "app")
+        .json(&serde_json::json!({ "is_private": true }));
+    assert_eq!(made_private.send().await.unwrap().status(), 200);
+    let invited = fixture
+        .api(reqwest::Method::POST, "app/collaborators")
+        .json(&serde_json::json!({ "username": "guest", "permission": "write" }));
+    assert_eq!(invited.send().await.unwrap().status(), 201);
+    let begin = || {
+        let request = fixture
+            .client
+            .get(format!(
+                "{base}/{OWNER}/app.git/info/refs?service=git-receive-pack"
+            ))
+            .basic_auth("guest", Some(&guest));
+        tokio::spawn(async move {
+            let answer = request.send().await.unwrap();
+            (answer.status().as_u16(), answer.text().await.unwrap())
+        })
+    };
+    let (status, said) = begin().await.unwrap();
+    assert!(status == 200 && said.contains("refs/heads/main"), "{said}");
+
+    let app = fixture.repo_id("app").await;
+    let renaming = take(&fixture.app.repo_root, Subject::Repository(app))
+        .await
+        .unwrap();
+    let begun = begin();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(!begun.is_finished(), "it did not wait");
+    let gone = rg_db::entities::repo_collaborator::Entity::delete_many()
+        .filter(rg_db::entities::repo_collaborator::Column::RepoId.eq(app))
+        .exec(&fixture.app.db)
+        .await
+        .unwrap();
+    assert_eq!(gone.rows_affected, 1);
+    drop(renaming);
+    let (status, said) = begun.await.unwrap();
+    assert_eq!(status, 404, "{said}");
+}

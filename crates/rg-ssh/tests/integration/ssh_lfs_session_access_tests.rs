@@ -271,6 +271,7 @@ async fn rename_the_repository(h: &Harness) {
     let nobody = rg_core::audit::AuditActor::none();
     rg_core::repo::service::rename_repo(
         &h.db,
+        h.repo_id,
         OWNER,
         REPO,
         "renamed",

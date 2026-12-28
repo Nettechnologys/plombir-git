@@ -1,5 +1,6 @@
 //! REST API handlers for Pull Requests.
 
+use anyhow::Context as _;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -36,6 +37,40 @@ async fn changed_paths_of(
             .collect(),
         complete: true,
     })
+}
+
+/// Ask whom CODEOWNERS names for what `pr` changes to review it. The repository
+/// stays where it is meanwhile, and a rename under way is waited for: nobody asks
+/// them later.
+async fn ask_code_owners(
+    state: &AppState,
+    repository: &rg_db::entities::repository::Model,
+    pr: &rg_db::entities::pull_request::Model,
+    asked_by: i64,
+) -> anyhow::Result<rg_core::review::codeowners::CodeownerRequestOutcome> {
+    let place =
+        rg_core::repo::service::keep_storage_for_upload(&state.db, &state.repo_root, repository.id)
+            .await?;
+    let repo_path = state
+        .repo_root
+        .join(format!("{}/{}.git", place.owner, place.name));
+    let asking = async {
+        let paths = changed_paths_of(state, &repo_path, repository.id, pr.number)
+            .await
+            .context("list what the pull request changes")?;
+        rg_core::review::codeowners::request_codeowners(
+            &state.db_pools(),
+            &repo_path,
+            &pr.base_branch,
+            &paths,
+            repository,
+            pr.id,
+            pr.author_id,
+            asked_by,
+        )
+        .await
+    };
+    place.lock.scope(asking).await
 }
 
 /// Run the post-push hooks for the base-branch move a merge just made.
@@ -444,34 +479,15 @@ pub async fn create_pr(
                     state.spawn_pull_request_ci(pr.clone(), Some(user_id));
                     // CODEOWNERS is advisory: a malformed/missing file or an
                     // unavailable diff must not prevent PR creation.
-                    let repo_path = state.repo_root.join(format!("{owner}/{repo}.git"));
-                    match changed_paths_of(&state, &repo_path, repo_model.id, pr.number).await {
-                        Ok(paths) => {
-                            match rg_core::review::codeowners::request_codeowners(
-                                &state.db_pools(),
-                                &repo_path,
-                                &pr.base_branch,
-                                &paths,
-                                &repo_model,
-                                pr.id,
-                                pr.author_id,
-                                user_id,
-                            )
-                            .await
-                            {
-                                Ok(outcome) => {
-                                    log_codeowners_diagnostics(pr.id, &outcome.diagnostics);
-                                }
-                                Err(error) => tracing::warn!(
-                                    pr_id = pr.id,
-                                    error = %format!("{error:#}"),
-                                    "CODEOWNERS reviewer request failed"
-                                ),
-                            }
+                    match ask_code_owners(&state, &repo_model, &pr, user_id).await {
+                        Ok(outcome) => {
+                            log_codeowners_diagnostics(pr.id, &outcome.diagnostics);
                         }
-                        Err(error) => {
-                            tracing::warn!(pr_id = pr.id, error = %format!("{error:#}"), "CODEOWNERS diff unavailable");
-                        }
+                        Err(error) => tracing::warn!(
+                            pr_id = pr.id,
+                            error = %format!("{error:#}"),
+                            "CODEOWNERS reviewer request failed"
+                        ),
                     }
                     match pr_with_author(
                         &state.db,
@@ -1489,14 +1505,8 @@ pub async fn cancel_merge_queue(
         Ok(pr) => pr,
         Err(error) => return AppError::from(error).into_response(),
     };
-    match rg_core::pull_request::merge_queue::cancel(
-        &state.db,
-        &state.repo_root,
-        &repository,
-        &pr,
-        actor_id,
-    )
-    .await
+    match rg_core::pull_request::merge_queue::cancel(&state.db, &state.repo_root, &pr, actor_id)
+        .await
     {
         Ok(CancelOutcome::Canceled) => {
             state.wake_merge_queue(repository).await;

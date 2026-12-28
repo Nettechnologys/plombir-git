@@ -12,8 +12,8 @@
 //! times it does. A new one is either such a function, and goes on the list, or
 //! runs after a gate and takes the repository from it.
 //!
-//! What it does not see: a service of `rg-core` outside [`SCANNED`] that is
-//! handed `owner` and `name` and looks them up itself.
+//! What it does not see: a path of a repository that is put together from the
+//! `owner` and `name` of the request, or of a row read before.
 
 use std::collections::BTreeMap;
 
@@ -33,20 +33,7 @@ const LOOKUPS: &[&str] = &[
     "find_in_namespace_in_any_case",
 ];
 
-/// Directories, and files of their own.
-const SCANNED: &[&str] = &[
-    "rg-http/src",
-    "rg-ssh/src",
-    "rg-core/src/branch_protection",
-    "rg-core/src/collaborator",
-    "rg-core/src/issue",
-    "rg-core/src/label",
-    "rg-core/src/lfs",
-    "rg-core/src/package_registry",
-    "rg-core/src/pull_request",
-    "rg-core/src/push_hooks.rs",
-    "rg-core/src/review",
-];
+const SCANNED: &[&str] = &["rg-http/src", "rg-ssh/src", "rg-core/src"];
 
 /// The file, the function, how many lookups it has, and why.
 const MAY_LOOK_UP: &[(&str, &str, usize, &str)] = &[
@@ -140,6 +127,78 @@ const MAY_LOOK_UP: &[(&str, &str, usize, &str)] = &[
         2,
         "looks for a twin of the repository it already has",
     ),
+    (
+        "rg-core/src/repo/service.rs",
+        "find_repo_by_owner_name",
+        1,
+        "a lookup itself",
+    ),
+    (
+        "rg-core/src/repo/service.rs",
+        "find_repo_and_namespace_by_owner_name",
+        2,
+        "a lookup itself",
+    ),
+    (
+        "rg-core/src/repo/service.rs",
+        "find_repo_and_namespace_for_registry",
+        2,
+        "a lookup itself",
+    ),
+    (
+        "rg-core/src/repo/service.rs",
+        "find_renamed_repo",
+        1,
+        "whether somebody has the old address, which is not redirected then",
+    ),
+    (
+        "rg-core/src/repo/service.rs",
+        "ensure_repo_name_free",
+        1,
+        "whether a name is free",
+    ),
+    (
+        "rg-core/src/repo/service.rs",
+        "rebind_locked_repository",
+        1,
+        "whether the repository it already has is still where it was asked for",
+    ),
+    (
+        "rg-core/src/repo/objects.rs",
+        "discard_unfinished_in",
+        1,
+        "whose directory this is, which was found on the disk",
+    ),
+    (
+        "rg-core/src/deletion_recovery.rs",
+        "repository_creation_exists",
+        1,
+        "whether a creation that was cut short has its row",
+    ),
+    (
+        "rg-core/src/deletion_recovery.rs",
+        "live_repository_at",
+        1,
+        "whose directory this is, before it is deleted as nobody's",
+    ),
+    (
+        "rg-core/src/import/service.rs",
+        "start_import",
+        1,
+        "the target of an import, which may have no repository yet",
+    ),
+    (
+        "rg-core/src/import/service.rs",
+        "resolve_or_create_target_repo",
+        1,
+        "the target of an import that had no repository when it was asked for",
+    ),
+    (
+        "rg-core/src/import/service.rs",
+        "take_turn",
+        1,
+        "whether the repository it already has is still the target",
+    ),
 ];
 
 /// How many lookups each function of `text` has.
@@ -170,13 +229,8 @@ fn a_repository_is_looked_up_by_name_only_where_access_is_decided() {
     let crates = workspace_crates();
     let mut found = BTreeMap::new();
     for scanned in SCANNED {
-        let path = crates.join(scanned);
         let mut files = Vec::new();
-        if path.is_file() {
-            files.push(path);
-        } else {
-            rust_files(&path, &mut files);
-        }
+        rust_files(&crates.join(scanned), &mut files);
         assert!(!files.is_empty(), "nothing to read under {scanned}");
         for file in files {
             let text = std::fs::read_to_string(&file).expect("read source file");

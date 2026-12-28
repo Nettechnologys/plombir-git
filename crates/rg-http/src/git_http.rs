@@ -574,6 +574,7 @@ fn missing_git_repository(actor_id: Option<i64>) -> GitRefusal {
 /// Re-read authority after untrusted bytes finish arriving, before Git starts.
 /// This is deliberately independent of the initial middleware check: staging
 /// has an idle timeout, but a slow sender can keep it open across revocation.
+/// The same after a rename was waited for.
 async fn authorize_staged_git_request(
     state: &AppState,
     headers: &axum::http::HeaderMap,
@@ -1431,7 +1432,22 @@ pub(crate) async fn handle_info_refs(
         )
         .await
         {
-            Ok(place) if (&place.owner, &place.name) == (&owner, &repo) => Some(place),
+            Ok(place) if (&place.owner, &place.name) == (&owner, &repo) => {
+                // Whoever pushes may have lost their access while this waited.
+                let allowed = authorize_staged_git_request(
+                    &state,
+                    &headers,
+                    &owner,
+                    &repo,
+                    repository.id,
+                    credential.as_ref(),
+                    require_write,
+                );
+                if let Err(refusal) = allowed.await {
+                    return refusal;
+                }
+                Some(place)
+            }
             // It has another name now.
             Ok(_) => return missing_git_repository(actor_id).into_response(),
             Err(error) => return refused_storage(&error, actor_id),

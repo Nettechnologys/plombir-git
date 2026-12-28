@@ -5284,29 +5284,7 @@ pub(super) async fn after_consent_withdrawn(
         );
     }
     if let Some(entry) = withdrawn.queue_entry {
-        let repository = match rg_db::ops::repo_ops::find_by_id(db, pr.repo_id).await {
-            Ok(repository) => repository,
-            Err(error) => {
-                tracing::warn!(
-                    entry_id = entry.id,
-                    pr_id = pr.id,
-                    repo_id = pr.repo_id,
-                    error = %format!("{error:#}"),
-                    "the ref of a canceled merge group stays: its repository could not be read"
-                );
-                None
-            }
-        };
-        super::merge_queue::after_cancel(
-            db,
-            repo_root,
-            repository.as_ref(),
-            pr,
-            &entry,
-            None,
-            cause.details(),
-        )
-        .await;
+        super::merge_queue::after_cancel(db, repo_root, pr, &entry, None, cause.details()).await;
     }
 }
 
