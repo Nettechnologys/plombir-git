@@ -204,13 +204,11 @@ const PREDICATES: &[&str] = &[
 /// would bar the one implementation everything else is meant to route through.
 ///
 /// `git_http.rs` is the exception the fourth dialect exists for, and it is
-/// signed off rather than migrated: `check_git_access` holds `owner` / `repo` as
-/// strings from the URL, not a resolved model, and it needs to tell "no such
-/// repository" apart from "the lookup failed" — `can_read` / `can_write` mark
-/// the first with a typed `rg_core::error::NotFound`, and answering `404` to a
-/// database outage is what that distinction was added to stop (a clone gives up
-/// on a 404, and CI / mirrors do not retry one). `check_read_for` flattens both
-/// into a single refusal, so routing through it would put the bug back.
+/// signed off rather than migrated: `check_git_access` answers a client that
+/// knows only statuses. It has to tell "no such repository" apart from "the
+/// question could not be asked", because a clone gives up on a 404, and CI /
+/// mirrors do not retry one, and it challenges an anonymous caller for
+/// credentials where `check_read_for` refuses.
 ///
 /// Note this list is *not* [`SIGNED_OFF`]: being a protocol with its own
 /// credentials buys you the right to resolve your own caller, not the right to
@@ -223,8 +221,8 @@ const PREDICATE_SIGNED_OFF: &[(&str, &str)] = &[
     ),
     (
         "git_http.rs",
-        "git-over-HTTP: has owner/name strings rather than a model, and needs the typed \
-         `NotFound` that `can_read` / `can_write` carry to answer 404 instead of 5xx",
+        "git-over-HTTP: its refusals are statuses a git client acts on — a challenge for \
+         credentials, a 404, a 403 and a 5xx, each told apart",
     ),
 ];
 
@@ -1207,10 +1205,10 @@ fn the_permission_predicates_are_not_decided_in_the_other_crates_either() {
     let mut offenders = home_offenders(
         PREDICATE_HOME,
         PREDICATES,
-        // `can_read` / `can_write` resolve a name and hand off to the
-        // model-taking predicate: the family asking itself.
+        // `can_write` resolves a name and hands off to the model-taking
+        // predicate: the family asking itself.
         |enclosing, _| enclosing.starts_with("can_"),
-        2,
+        1,
     );
     let (mut elsewhere, scanned) = other_crate_offenders(
         PREDICATES,

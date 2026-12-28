@@ -111,7 +111,7 @@ pub struct BlobFaults {
     pauses: Arc<std::sync::Mutex<Vec<Pause>>>,
 }
 
-/// A change to the store that a [`Pause`] stops.
+/// What is asked of the store that a [`Pause`] stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreStep {
     Delete,
@@ -119,9 +119,11 @@ pub enum StoreStep {
     MovePrefix,
     /// From a file or from memory.
     PutFile,
+    /// Whether an object is there.
+    Exists,
 }
 
-/// One change to the store that has begun and waits for the test.
+/// One request to the store that has begun and waits for the test.
 #[derive(Clone)]
 pub struct Pause {
     step: StoreStep,
@@ -132,7 +134,7 @@ pub struct Pause {
 
 #[allow(dead_code)]
 impl Pause {
-    /// Wait until the change is about to be made.
+    /// Wait until the store is asked.
     pub async fn reached(&self) {
         tokio::time::timeout(std::time::Duration::from_secs(60), self.reached.acquire())
             .await
@@ -334,7 +336,10 @@ impl BlobStorage for FaultyBlobStorage {
         &'a self,
         key: &'a BlobKey,
     ) -> BoxFuture<'a, rg_core::blob_storage::Result<bool>> {
-        self.inner.exists(key)
+        Box::pin(async move {
+            self.faults.wait_at(StoreStep::Exists, key).await;
+            self.inner.exists(key).await
+        })
     }
 
     fn delete<'a>(

@@ -224,15 +224,13 @@ fn module_source(module: &str) -> String {
 /// eventually lands.
 ///
 /// `check_read_for` / `check_write_for` are `api::repo_access`'s answer for a
-/// caller the transport resolved itself; `can_read` / `can_write` and the
-/// `*_repo` pair are `rg-core`'s implementation underneath them, which
-/// `git_http::check_git_access` calls directly because it has owner/name strings
-/// and needs the `NotFound` distinction. A gate that reaches none of these is
-/// not a gate.
+/// caller the transport resolved itself; `can_write` and the `*_repo` pair are
+/// `rg-core`'s implementation underneath them, which
+/// `git_http::check_git_access` calls directly because it answers a git client
+/// in statuses of its own. A gate that reaches none of these is not a gate.
 const TERMINAL_GATES: &[&str] = &[
     "check_read_for",
     "check_write_for",
-    "can_read",
     "can_write",
     "can_read_repo",
     "can_write_repo",

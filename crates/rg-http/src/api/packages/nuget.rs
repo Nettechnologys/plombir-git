@@ -114,15 +114,14 @@ pub async fn nuget_unlist(
     Path((owner, name, pkg_name, version)): Path<(String, String, String, String)>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    let (pkg_name, versions) =
-        match rg_core::package_registry::service::list_versions_of_repository(
-            &state.db, repo.id, "nuget", &pkg_name,
-        )
-        .await
-        {
-            Ok(found) => found,
-            Err(error) => return package_error_response(error),
-        };
+    let (pkg_name, versions) = match rg_core::package_registry::service::list_versions_with_name(
+        &state.db, repo.id, "nuget", &pkg_name,
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(error) => return package_error_response(error),
+    };
     let Some(found) = versions
         .iter()
         .find(|stored| rg_core::package_registry::nuget_versions_match(&stored.version, &version))
@@ -181,15 +180,15 @@ pub async fn nuget_registration_index(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((owner, name, pkg_name)): Path<(String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    let pkg_name = match resolve_nuget_id(&state, &owner, &name, &pkg_name).await {
+    let pkg_name = match resolve_nuget_id(&state, repo.id, &pkg_name).await {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
 
     let versions = match rg_core::package_registry::service::list_versions(
-        &state.db, &owner, &name, "nuget", &pkg_name,
+        &state.db, repo.id, "nuget", &pkg_name,
     )
     .await
     {
@@ -231,15 +230,15 @@ pub async fn nuget_registration_leaf(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((owner, name, pkg_name, version)): Path<(String, String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    let pkg_name = match resolve_nuget_id(&state, &owner, &name, &pkg_name).await {
+    let pkg_name = match resolve_nuget_id(&state, repo.id, &pkg_name).await {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
 
     let versions = match rg_core::package_registry::service::list_versions(
-        &state.db, &owner, &name, "nuget", &pkg_name,
+        &state.db, repo.id, "nuget", &pkg_name,
     )
     .await
     {
@@ -336,7 +335,7 @@ pub(crate) fn nuget_registration_entry(
 /// NuGet Search Query API (3.5.0) — search packages by name.
 pub async fn nuget_search(
     State(state): State<AppState>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
     headers: axum::http::HeaderMap,
     Path((owner, name)): Path<(String, String)>,
     Query(params): Query<NuGetSearchParams>,
@@ -352,8 +351,7 @@ pub async fn nuget_search(
     // advertises this endpoint for any repository, so it owes a readable answer.
     let packages = match nuget_search_packages(
         &state,
-        &owner,
-        &name,
+        repo.id,
         params.prerelease,
         params.semver_level.as_deref(),
     )
@@ -418,18 +416,18 @@ pub async fn nuget_search(
 /// unchanged: producing the 404 is the caller's job, not this helper's.
 pub(crate) async fn resolve_nuget_id(
     state: &AppState,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     requested: &str,
 ) -> Result<String, axum::response::Response> {
-    let packages =
-        match rg_core::package_registry::service::list_packages(&state.db, owner, repo, "nuget")
-            .await
-        {
-            Ok(packages) => packages,
-            Err(error) if package_is_absent(&error) => return Ok(requested.to_string()),
-            Err(error) => return Err(package_error_response(error)),
-        };
+    let packages = match rg_core::package_registry::service::list_packages(
+        &state.db, repo_id, "nuget",
+    )
+    .await
+    {
+        Ok(packages) => packages,
+        Err(error) if package_is_absent(&error) => return Ok(requested.to_string()),
+        Err(error) => return Err(package_error_response(error)),
+    };
 
     if packages.iter().any(|pkg| pkg.name == requested) {
         return Ok(requested.to_string());
@@ -444,15 +442,13 @@ pub(crate) async fn resolve_nuget_id(
 
 pub(crate) async fn nuget_search_packages(
     state: &AppState,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     include_prerelease: bool,
     semver_level: Option<&str>,
 ) -> Result<Vec<rg_core::package_registry::NuGetSearchPackage>, axum::response::Response> {
     match rg_core::package_registry::service::list_nuget_search_packages(
         &state.db,
-        owner,
-        repo,
+        repo_id,
         include_prerelease,
         semver_level,
     )
@@ -472,16 +468,16 @@ pub(crate) async fn nuget_search_packages(
 /// download anything (card_dba77cceec56).
 pub async fn nuget_flat_container_index(
     State(state): State<AppState>,
-    Path((owner, name, pkg_name)): Path<(String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    Path((_, _, pkg_name)): Path<(String, String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    let pkg_name = match resolve_nuget_id(&state, &owner, &name, &pkg_name).await {
+    let pkg_name = match resolve_nuget_id(&state, repo.id, &pkg_name).await {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
 
     let versions = match rg_core::package_registry::service::list_versions(
-        &state.db, &owner, &name, "nuget", &pkg_name,
+        &state.db, repo.id, "nuget", &pkg_name,
     )
     .await
     {
@@ -510,23 +506,17 @@ pub async fn nuget_flat_container_index(
 /// then by extension rather than by the client's spelling.
 pub async fn nuget_flat_container_download(
     State(state): State<AppState>,
-    Path((owner, name, pkg_name, version, filename)): Path<(
-        String,
-        String,
-        String,
-        String,
-        String,
-    )>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    Path((_, _, pkg_name, version, filename)): Path<(String, String, String, String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
     asked: Asked,
 ) -> axum::response::Response {
-    let pkg_name = match resolve_nuget_id(&state, &owner, &name, &pkg_name).await {
+    let pkg_name = match resolve_nuget_id(&state, repo.id, &pkg_name).await {
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
 
     let versions = match rg_core::package_registry::service::list_versions(
-        &state.db, &owner, &name, "nuget", &pkg_name,
+        &state.db, repo.id, "nuget", &pkg_name,
     )
     .await
     {
@@ -565,8 +555,7 @@ pub async fn nuget_flat_container_download(
     serve_package_file(
         &state,
         &asked,
-        &owner,
-        &name,
+        repo.id,
         "nuget",
         &pkg_name,
         found.address(),
@@ -583,16 +572,14 @@ pub async fn nuget_flat_container_download(
 /// normal state of the request, not a diagnosis.
 pub(crate) async fn nuget_autocomplete_versions(
     state: &AppState,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     requested: &str,
     params: &NuGetSearchParams,
 ) -> Result<Vec<String>, axum::response::Response> {
     let wanted = rg_core::package_registry::normalize_package_id(requested);
     let packages = nuget_search_packages(
         state,
-        owner,
-        repo,
+        repo_id,
         params.prerelease,
         params.semver_level.as_deref(),
     )
@@ -623,14 +610,14 @@ pub(crate) async fn nuget_autocomplete_versions(
 /// (card_11227138d44e).
 pub async fn nuget_autocomplete(
     State(state): State<AppState>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
-    Path((owner, name)): Path<(String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
+    Path((_, _)): Path<(String, String)>,
     Query(params): Query<NuGetSearchParams>,
 ) -> axum::response::Response {
     // `id` wins over `q` when a client sends both: the version enumeration is
     // the more specific request, and the two answers are not interchangeable.
     let data = match params.id.as_deref().filter(|id| !id.is_empty()) {
-        Some(id) => match nuget_autocomplete_versions(&state, &owner, &name, id, &params).await {
+        Some(id) => match nuget_autocomplete_versions(&state, repo.id, id, &params).await {
             Ok(versions) => versions,
             Err(response) => return response,
         },
@@ -638,8 +625,7 @@ pub async fn nuget_autocomplete(
             let query = params.q.as_deref().unwrap_or("").to_lowercase();
             let packages = match nuget_search_packages(
                 &state,
-                &owner,
-                &name,
+                repo.id,
                 params.prerelease,
                 params.semver_level.as_deref(),
             )

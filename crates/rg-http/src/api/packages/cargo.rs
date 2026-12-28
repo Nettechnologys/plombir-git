@@ -63,7 +63,7 @@ pub async fn cargo_sparse_index(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     params: axum::extract::RawPathParams,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let (owner, name, segments) = layout_segments(&params);
 
@@ -87,14 +87,13 @@ pub async fn cargo_sparse_index(
     };
     let index_url = rg_core::package_registry::cargo_index_url(&base_url, &owner, &name);
 
-    let crates = match rg_core::package_registry::service::list_crate_versions(
-        &state.db, &owner, &name, pkg_name,
-    )
-    .await
-    {
-        Ok(found) => found,
-        Err(e) => return package_error_response(e),
-    };
+    let crates =
+        match rg_core::package_registry::service::list_crate_versions(&state.db, repo.id, pkg_name)
+            .await
+        {
+            Ok(found) => found,
+            Err(e) => return package_error_response(e),
+        };
 
     // A row this registry cannot read is this registry's failure. Serving the
     // entry anyway would tell cargo the crate has no dependencies — resolution
