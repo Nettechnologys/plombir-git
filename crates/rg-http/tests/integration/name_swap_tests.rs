@@ -264,3 +264,19 @@ async fn a_protection_rule_is_one_of_the_repository_the_request_was_let_in_to() 
     let foreign = vec![("their rule", rule(rules[1]))];
     assert_never_theirs(&f.db, f.ids, own, foreign).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_collaborator_is_one_of_the_repository_the_request_was_let_in_to() {
+    let f = Fixture::new().await;
+    for (repo, mark) in Fixture::marked() {
+        register_full(&f.base, mark, &format!("{mark}@example.com")).await;
+        f.make(
+            &format!("repos/alice/{repo}/collaborators"),
+            serde_json::json!({ "username": mark, "permission": "read" }),
+        )
+        .await;
+    }
+
+    let own = vec![("the collaborators", f.get("collaborators"))];
+    assert_never_theirs(&f.db, f.ids, own, Vec::new()).await;
+}

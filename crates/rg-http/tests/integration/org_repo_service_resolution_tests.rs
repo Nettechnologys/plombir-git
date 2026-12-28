@@ -483,7 +483,7 @@ async fn resolve_repo() {
 
 #[test]
 fn raw_source_mutation_cannot_be_rescued_by_a_literal_canonical_call() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rg-core/src/collaborator/service.rs");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rg-core/src/pull_request/service.rs");
     let source = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let helper_lines = resolve_repo_helpers(&source)
@@ -540,7 +540,7 @@ fn rg_core_resolve_repo_helpers_delegate_to_the_namespace_canon() {
     helpers.sort();
     assert_eq!(
         helpers,
-        ["collaborator/service.rs", "pull_request/service.rs",],
+        ["pull_request/service.rs"],
         "the services that look their repository up by name are not these: one that \
          takes the repository from its caller leaves the list, and none joins it"
     );

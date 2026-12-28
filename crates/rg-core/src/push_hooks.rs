@@ -5047,8 +5047,7 @@ mod tests {
                     .expect("open the pull requests from a fork");
                 crate::collaborator::service::add_collaborator(
                     &lag.db,
-                    "base-owner",
-                    "base",
+                    base.id,
                     pusher,
                     "write".to_string(),
                     None,
