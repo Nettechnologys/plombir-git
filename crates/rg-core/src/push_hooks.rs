@@ -920,10 +920,13 @@ async fn run_ref_move_hooks(
 
     let repo_id = seed.repo_id;
     let began = chrono::Utc::now();
-    let ref_updates = match in_order_of_pipelines(params, &seed, ref_updates).await {
-        Some(ordered) => std::borrow::Cow::Owned(ordered),
-        None => std::borrow::Cow::Borrowed(ref_updates),
-    };
+    // As the refs were written: a branch that was deleted and created anew in one push
+    // is there, and its deletion must not come last and cancel its pipelines.
+    let mut ref_updates = ref_updates.to_vec();
+    ref_updates.sort_by_key(|update| !update.new_sha.bytes().all(|digit| digit == b'0'));
+    if let Some(ordered) = in_order_of_pipelines(params, &seed, &ref_updates).await {
+        ref_updates = ordered;
+    }
     let mut pipelines = crate::ci::PushPipelines::default();
 
     let sender_id = match params.origin.merge {
@@ -3373,6 +3376,17 @@ mod tests {
                 .unwrap();
             }
         }
+        follow_push(db, target, ci, &updates).await;
+        commit
+    }
+
+    /// Run the hooks of a push that moved `updates` of `target`.
+    async fn follow_push(
+        db: &DatabaseConnection,
+        target: &HookTarget,
+        ci: &EveryRefCi,
+        updates: &[RefUpdate],
+    ) {
         let smtp = None;
         let tracker = crate::task_tracker::TaskTracker::new();
         let params = PostPushParams {
@@ -3396,8 +3410,30 @@ mod tests {
             write_pool: None,
             storage_limits: Default::default(),
         };
-        post_push_hooks(&params, &updates).await;
-        commit
+        post_push_hooks(&params, updates).await;
+    }
+
+    /// Whichever of the two the client named first, the branch is there in the end:
+    /// what ran for the old one is canceled, and what the new one started is not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_branch_created_anew_in_one_push_keeps_its_pipeline() {
+        let (db, _sandbox, target) = deletion_target("anew").await;
+        let ci = EveryRefCi::default();
+        let commit = push_branches(&db, &target, &ci, &["topic".to_string()]).await;
+
+        let none = "0".repeat(40);
+        let mut created = moved("refs/heads/topic", &commit);
+        created.old_sha = none.clone();
+        let mut deleted = moved("refs/heads/topic", &none);
+        deleted.old_sha = commit;
+        follow_push(&db, &target, &ci, &[created, deleted]).await;
+
+        let statuses: Vec<_> = pipelines_of(&db, &target)
+            .await
+            .into_iter()
+            .map(|pipeline| pipeline.status)
+            .collect();
+        assert_eq!(statuses, ["canceled", "pending"]);
     }
 
     fn wiring_of(ci: &EveryRefCi) -> crate::pull_request::ci::PipelineCi<'_> {
