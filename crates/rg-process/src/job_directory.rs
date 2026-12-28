@@ -15,7 +15,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 #[cfg(not(unix))]
-use fallback as system;
+pub(crate) use fallback as system;
 #[cfg(unix)]
 pub(crate) use unix as system;
 
@@ -973,7 +973,7 @@ pub(crate) mod unix {
 /// Where a directory cannot be held open to look names up in it. There is no
 /// container on such a system whose job writes beside its runner.
 #[cfg(not(unix))]
-mod fallback {
+pub(crate) mod fallback {
     use std::fs::File;
     use std::io;
     use std::path::{Path, PathBuf};
