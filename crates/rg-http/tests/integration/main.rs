@@ -253,6 +253,7 @@ mod public_base_url_tests;
 mod pull_request_ci_tests;
 mod pull_request_head_namespace_tests;
 mod pull_request_held_commit_tests;
+mod pull_request_milestone_tests;
 mod push_hook_drain_tests;
 mod push_hook_rename_tests;
 mod push_policy_tests;

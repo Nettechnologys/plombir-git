@@ -172,6 +172,10 @@ pub struct CreatePrRequest {
     pub base: String,
     #[serde(default)]
     pub draft: bool,
+    /// The milestone it is opened in. Naming the key at all, `null` included,
+    /// takes write access to the repository.
+    #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
+    pub milestone_id: Option<Option<i64>>,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +188,9 @@ pub struct UpdatePrRequest {
     pub state: Option<String>,
     #[serde(default)]
     pub draft: Option<bool>,
+    // `null` takes it out of its milestone; an absent key leaves it alone.
+    #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
+    pub milestone_id: Option<Option<i64>>,
 }
 
 /// The body of `POST …/pulls/{number}/ci-approval`.
@@ -413,11 +420,13 @@ pub async fn get_pr(
         ("owner" = String, Path, description = "owner"),
         ("name" = String, Path, description = "name"),
     ),
-    request_body(content = serde_json::Value),
+    request_body(content = serde_json::Value, description = "`{title, body, head, base, draft, milestone_id}`; `head` is a branch or `owner:branch` of a fork. `milestone_id` takes write access to the repository"),
     responses(
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "`milestone_id` without write access to the repository, or a private head repository the caller may not write to", body = serde_json::Value),
+        (status = 404, description = "No such repository, or no such milestone in it", body = serde_json::Value),
     ),
 )]
 pub async fn create_pr(
@@ -443,6 +452,22 @@ pub async fn create_pr(
         return AppError::bad_request("head and base branches are required").into_response();
     };
 
+    // Opening a pull request takes read access; planning what goes into a
+    // milestone does not come with it, as for an issue.
+    if req.milestone_id.is_some() {
+        match repo_access::may_write(&state, &repo_model, Some(user_id)).await {
+            Ok(true) => {}
+            Ok(false) => return milestone_takes_write_access().into_response(),
+            Err(e) => return e.into_response(),
+        }
+    }
+    let milestone_id = req.milestone_id.flatten();
+    if let Some(milestone_id) = milestone_id {
+        if let Err(e) = super::issues::milestone_in_repo(&state, repo_id, milestone_id).await {
+            return e.into_response();
+        }
+    }
+
     {
         {
             // Tracked: it holds the head on a ref of its own until the row is
@@ -461,6 +486,7 @@ pub async fn create_pr(
                         req.base,
                         head_repo_id,
                         req.draft,
+                        milestone_id,
                         Some(&owned_state.delivery_tracker),
                     )
                     .await
@@ -606,10 +632,12 @@ pub async fn delete_pr(
         ("name" = String, Path, description = "name"),
         ("number" = i64, Path, description = "number"),
     ),
-    request_body(content = serde_json::Value),
+    request_body(content = serde_json::Value, description = "`{title, body, state, draft, milestone_id}`, each of them optional. `milestone_id` takes write access to the repository, and `null` takes the pull request out of its milestone"),
     responses(
         (status = 200, description = "Updated", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "Neither the author nor a writer of the repository, or `milestone_id` without write access", body = serde_json::Value),
+        (status = 404, description = "No such pull request, or no such milestone in the repository", body = serde_json::Value),
         (status = 409, description = "The draft status of a pull request that is not open, or the state of one that is being merged or was merged already", body = serde_json::Value),
     ),
 )]
@@ -636,6 +664,16 @@ pub async fn update_pr(
     if existing.author_id != actor_id && !can_write {
         return AppError::forbidden("only the PR author or a repository writer may update this PR")
             .into_response();
+    }
+    // The author may edit their own pull request, but not plan with it.
+    if req.milestone_id.is_some() && !can_write {
+        return milestone_takes_write_access().into_response();
+    }
+    if let Some(milestone_id) = req.milestone_id.flatten() {
+        if let Err(e) = super::issues::milestone_in_repo(&state, repo_model.id, milestone_id).await
+        {
+            return e.into_response();
+        }
     }
     if req.state.as_deref() == Some("merged") {
         return AppError::bad_request("use the merge endpoint to merge a pull request")
@@ -674,6 +712,7 @@ pub async fn update_pr(
         req.body,
         req.state,
         req.draft,
+        req.milestone_id,
         actor_id,
         Some(&state.delivery_tracker),
     )
@@ -751,6 +790,12 @@ impl repo_access::HeadRefSource for repo_access::InQuery<CompareQuery> {
     fn head_ref(&self) -> &str {
         &self.0.head
     }
+}
+
+/// The answer to `milestone_id` from somebody who may not write to the
+/// repository: the same for any value of it, before a milestone is looked up.
+fn milestone_takes_write_access() -> AppError {
+    AppError::forbidden("write access is required to choose the milestone of a pull request")
 }
 
 impl repo_access::HeadRefSource for Json<CreatePrRequest> {

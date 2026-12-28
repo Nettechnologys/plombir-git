@@ -6474,6 +6474,7 @@ mod fork_merge_group_approval_tests {
             Some(source_id),
             false,
             None,
+            None,
         )
         .await
         .unwrap_err();

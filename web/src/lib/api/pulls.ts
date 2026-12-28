@@ -113,7 +113,7 @@ export const pulls = {
   create: (
     owner: string,
     repo: string,
-    data: { title: string; body?: string; head_branch: string; head_owner?: string | null; base_branch: string; draft?: boolean },
+    data: { title: string; body?: string; head_branch: string; head_owner?: string | null; base_branch: string; draft?: boolean; milestone_id?: number },
   ) =>
     request<any>(`${repoPath(owner, repo)}/pulls`, {
       method: 'POST',
@@ -123,6 +123,7 @@ export const pulls = {
         head: formatHeadRef({ owner: data.head_owner ?? null, branch: data.head_branch }, owner),
         base: data.base_branch,
         draft: data.draft ?? false,
+        milestone_id: data.milestone_id,
       }),
     }),
   /**
@@ -136,7 +137,7 @@ export const pulls = {
     request<CompareResult>(
       `${repoPath(owner, repo)}/compare${qs({ base, head })}`,
     ),
-  update: (owner: string, repo: string, number: number, data: { title?: string; body?: string; state?: string; draft?: boolean }) =>
+  update: (owner: string, repo: string, number: number, data: { title?: string; body?: string; state?: string; draft?: boolean; milestone_id?: number | null }) =>
     request<any>(`${repoPath(owner, repo)}/pulls/${number}`, {
       method: 'PATCH',
       body: JSON.stringify(data),

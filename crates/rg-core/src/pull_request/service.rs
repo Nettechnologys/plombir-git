@@ -3,7 +3,8 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, Set, TransactionTrait,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, EntityTrait, Set,
+    TransactionTrait,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
@@ -12,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::db::DbPools;
 use crate::error::NotFound;
+use crate::issue::service::hold_milestone;
 use crate::lfs::service::LfsRepository;
 use crate::operation_lock::{self, OperationLock, Subject};
 use crate::repo::service::{keep_storage_in_place, StorageInPlace};
@@ -52,6 +54,7 @@ pub async fn create_pr(
     base_branch: String,
     head_repo_id: Option<i64>,
     is_draft: bool,
+    milestone_id: Option<i64>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<PullRequest> {
     let pools = db.owned();
@@ -214,7 +217,7 @@ pub async fn create_pr(
         ci_approved_sha: Set(None),
         ci_approved_by: Set(None),
         ci_approved_at: Set(None),
-        milestone_id: Set(None),
+        milestone_id: Set(milestone_id),
         labels: Set(None),
         created_at: Set(Utc::now()),
         updated_at: Set(Utc::now()),
@@ -465,15 +468,18 @@ where
         // The read is classified with the write: a backend that refuses the
         // lookup because someone else is mid-write has said "ask again", not
         // "this create is impossible".
-        let numbered: Result<PullRequest> = async {
-            let number = pull_request_ops::next_number(db, repo_id).await?;
-            after_allocate(attempt).await;
-
-            let mut candidate = model.clone();
-            candidate.number = Set(number);
-            pull_request_ops::create(db, candidate).await
-        }
-        .await;
+        let numbered = match model.milestone_id.try_as_ref().copied().flatten() {
+            None => {
+                insert_with_next_number(db, repo_id, model.clone(), || after_allocate(attempt))
+                    .await
+            }
+            Some(milestone) => {
+                insert_into_milestone(db, repo_id, milestone, model.clone(), || {
+                    after_allocate(attempt)
+                })
+                .await
+            }
+        };
 
         match numbered {
             Ok(pr) => return Ok(pr),
@@ -488,6 +494,67 @@ where
                 }
                 return Err(error);
             }
+        }
+    }
+}
+
+/// One attempt of [`insert_with_repo_number_gated`]: read the next number, and
+/// write the row under it.
+async fn insert_with_next_number<Fut>(
+    db: &impl ConnectionTrait,
+    repo_id: i64,
+    mut model: pull_request::ActiveModel,
+    after_allocate: impl FnOnce() -> Fut,
+) -> Result<PullRequest>
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    let number = pull_request_ops::next_number(db, repo_id).await?;
+    after_allocate().await;
+    model.number = Set(number);
+    pull_request_ops::create(db, model).await
+}
+
+/// The same attempt for a pull request that is created in a milestone, which
+/// is there until the row that names it is committed.
+async fn insert_into_milestone<Fut>(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    milestone: i64,
+    model: pull_request::ActiveModel,
+    after_allocate: impl FnOnce() -> Fut,
+) -> Result<PullRequest>
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    let txn = db
+        .begin()
+        .await
+        .context("db: begin pull request create transaction")?;
+    let written = async {
+        hold_milestone(&txn, Some(milestone)).await?;
+        insert_with_next_number(&txn, repo_id, model, after_allocate).await
+    }
+    .await;
+    end_transaction(txn, written, "pull request create").await
+}
+
+/// Commit `txn` when what was done in it succeeded, and roll it back when not.
+async fn end_transaction<T>(txn: DatabaseTransaction, done: Result<T>, what: &str) -> Result<T> {
+    match done {
+        Ok(value) => {
+            txn.commit()
+                .await
+                .with_context(|| format!("db: commit {what} transaction"))?;
+            Ok(value)
+        }
+        Err(error) => {
+            if let Err(rollback_error) = txn.rollback().await {
+                return Err(error).context(format!(
+                    "{what} failed and its transaction could not be rolled back: {rollback_error}"
+                ));
+            }
+            Err(error)
         }
     }
 }
@@ -535,10 +602,14 @@ struct UnlinkedPullRequest {
     row_is_gone: bool,
 }
 
-/// Whether a failed insert certainly left no row: a constraint refused it. Any
-/// other failure may be of the answer, or of the read that follows an insert on
-/// a backend without `RETURNING`.
+/// Whether a failed insert certainly left no row: a constraint refused it, or
+/// its milestone is gone, which is found out before the insert. Any other
+/// failure may be of the answer, or of the read that follows an insert on a
+/// backend without `RETURNING`.
 fn insert_was_refused(error: &anyhow::Error) -> bool {
+    if error.is::<NotFound>() {
+        return true;
+    }
     error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<sea_orm::DbErr>())
@@ -806,7 +877,11 @@ async fn hold_base(
     Ok(lock)
 }
 
-/// Update PR metadata (title, body, state).
+/// Update PR metadata (title, body, state, milestone).
+///
+/// `milestone_id` is `None` to leave the milestone as it is and `Some(None)` to
+/// take the pull request out of it. That a milestone is one of this repository
+/// is for the caller to have checked.
 ///
 /// `delivery_tracker` carries the watch fan-out off this call's critical path —
 /// see [`announce_pr_to_watchers`] for what `None` means.
@@ -820,6 +895,7 @@ pub async fn update_pr(
     body: Option<String>,
     state: Option<String>,
     is_draft: Option<bool>,
+    milestone_id: Option<Option<i64>>,
     actor_id: i64,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<PullRequest> {
@@ -849,6 +925,9 @@ pub async fn update_pr(
     }
     if let Some(body) = body {
         changes.body = Set(Some(body));
+    }
+    if let Some(milestone_id) = milestone_id {
+        changes.milestone_id = Set(milestone_id);
     }
     if let Some(draft) = is_draft {
         // The PR's state, not the request's shape: reopen it and this same
@@ -903,7 +982,24 @@ pub async fn update_pr(
     // What is allowed was judged by the state read above, so it is written only
     // while that is still the state.
     let judged_by = (state.is_some() || is_draft.is_some()).then_some(pr.state.as_str());
-    let written = pull_request_ops::change(db, pr.id, judged_by, changes).await?;
+    let written = match milestone_id.flatten() {
+        None => pull_request_ops::change(db, pr.id, judged_by, changes).await?,
+        Some(milestone) => {
+            rg_db::contention::retry_transaction("put a pull request into a milestone", || {
+                let changes = changes.clone();
+                async move {
+                    let txn = db.begin().await.context("db: begin transaction")?;
+                    let written = async {
+                        hold_milestone(&txn, Some(milestone)).await?;
+                        pull_request_ops::change(&txn, pr.id, judged_by, changes).await
+                    }
+                    .await;
+                    end_transaction(txn, written, "pull request update").await
+                }
+            })
+            .await?
+        }
+    };
     drop(base);
     let mut updated = pull_request_ops::find_by_id(db, pr.id)
         .await?

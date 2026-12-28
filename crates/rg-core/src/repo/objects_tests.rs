@@ -293,6 +293,7 @@ async fn every_writer_waits_for_a_deletion() {
                     None,
                     false,
                     None,
+                    None,
                 )
                 .await
                 .map(drop),
@@ -402,6 +403,7 @@ async fn a_fork_and_a_comparison_with_one_wait_for_a_deletion() {
         "main".into(),
         Some(fork_id),
         false,
+        None,
         None,
     )
     .await
