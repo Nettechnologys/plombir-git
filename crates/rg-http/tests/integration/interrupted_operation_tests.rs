@@ -318,6 +318,22 @@ impl Fixture {
             .is_some()
     }
 
+    /// Wait for the server to have purged the repositories of a deleted account.
+    async fn purged_in_background(&self) {
+        let purged = async {
+            while !rg_db::ops::repository_purge_ops::pending(&self.state.db)
+                .await
+                .expect("list the repositories to purge")
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), purged)
+            .await
+            .expect("the repositories of a deleted account are still to be purged");
+    }
+
     async fn package_is_at(&self, owner: &str, name: &str) -> bool {
         self.state
             .blob_storage
@@ -1708,6 +1724,8 @@ async fn who_asked_for_a_deletion_is_kept_no_longer_than_it_takes() {
     let status = fixture.answer(fixture.retirement_request(&doomed)).await;
     assert_eq!(status, 200);
     assert_eq!(fixture.requests_kept(), Vec::<String>::new());
+    // Or the pass below finds it at work, and counts what it has not done yet.
+    fixture.purged_in_background().await;
 
     // The only administrator, whose account cannot be claimed.
     let administrator = Doomed {
