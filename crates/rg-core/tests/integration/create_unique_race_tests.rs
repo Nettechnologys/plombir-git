@@ -464,8 +464,7 @@ async fn concurrent_collaborator_additions_leave_one_row_and_one_caller_conflict
             tokio::spawn(async move {
                 rg_core::collaborator::service::add_collaborator(
                     &db,
-                    "collabowner",
-                    "collabraced",
+                    repo_id,
                     friend_id,
                     "write".to_string(),
                     None,
@@ -546,8 +545,7 @@ async fn a_collaborator_insert_that_loses_the_membership_race_is_the_caller_s_co
 
     let error = rg_core::collaborator::service::add_collaborator(
         &db,
-        "collabracer",
-        "collabplanted",
+        repo_id,
         friend_id,
         "write".to_string(),
         None,
@@ -576,7 +574,7 @@ async fn a_collaborator_insert_that_fails_for_another_reason_is_not_reported_as_
     let db = fresh_db(directory.path()).await;
     let owner_id = create_user(&db, "collabouroutage").await;
     let friend_id = create_user(&db, "collabfrienddown").await;
-    bare_repo_row(&db, owner_id, "collabdown").await;
+    let repo_id = bare_repo_row(&db, owner_id, "collabdown").await;
 
     // Fails the INSERT only, so the pre-read still answers "not a collaborator"
     // and the failure is reached where the classification lives.
@@ -589,8 +587,7 @@ async fn a_collaborator_insert_that_fails_for_another_reason_is_not_reported_as_
 
     let error = rg_core::collaborator::service::add_collaborator(
         &db,
-        "collabouroutage",
-        "collabdown",
+        repo_id,
         friend_id,
         "write".to_string(),
         None,

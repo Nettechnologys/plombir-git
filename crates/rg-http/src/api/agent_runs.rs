@@ -190,10 +190,10 @@ async fn describe(
 pub async fn list_issue_agent_runs(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((owner, name, number)): Path<(String, String, i64)>,
+    Path((_, _, number)): Path<(String, String, i64)>,
     RepoRead { repo }: RepoRead,
 ) -> Response {
-    let issue = match rg_core::issue::get_issue(&state.db, &owner, &name, number).await {
+    let issue = match rg_core::issue::get_issue(&state.db, repo.id, number).await {
         Ok(issue) => issue,
         Err(error) => return AppError::from(error).into_response(),
     };

@@ -113,8 +113,7 @@ async fn a_first_push_to_another_branch_becomes_the_repository_default() {
     run_post_push_hooks(
         &db,
         &repo_root,
-        "unbornowner",
-        "unbornrepo",
+        repo.id,
         Some(owner.id),
         &[accepted_push("refs/heads/master", &new_sha)],
     )
@@ -154,8 +153,7 @@ async fn a_push_to_a_side_branch_never_moves_a_live_default() {
     run_post_push_hooks(
         &db,
         &repo_root,
-        "liveowner",
-        "liverepo",
+        repo.id,
         Some(owner.id),
         &[accepted_push("refs/heads/main", &main_sha)],
     )
@@ -178,8 +176,7 @@ async fn a_push_to_a_side_branch_never_moves_a_live_default() {
     run_post_push_hooks(
         &db,
         &repo_root,
-        "liveowner",
-        "liverepo",
+        repo.id,
         Some(owner.id),
         &[accepted_push("refs/heads/feature", &feature_sha)],
     )

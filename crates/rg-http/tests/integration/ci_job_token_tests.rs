@@ -382,3 +382,19 @@ async fn ci_job_token_can_read_scoped_private_repo_content() {
         .unwrap();
     assert_eq!(wrong_repo_resp.status(), 404);
 }
+
+/// The gate is asked for every request a job makes, and a job that runs again has the
+/// log of its earlier attempt.
+#[tokio::test]
+async fn a_job_token_is_checked_without_reading_the_log_of_its_job() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let client = reqwest::Client::new();
+    let (owner_token, _) = register_full(&base, "ci_log_owner", "ci_log_owner@example.com").await;
+    let repo_id = create_private_repo(&base, &owner_token, "ci-logs").await;
+    let (token, _) = running_job_token(&db, repo_id, "repo:read").await;
+    crate::common::make_job_logs_unreadable(&db).await;
+
+    let consumer = JobTokenConsumer::Repository;
+    let status = redeem_job_token(&client, &base, "ci_log_owner", "ci-logs", &token, consumer);
+    assert_eq!(status.await, 200);
+}

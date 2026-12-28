@@ -66,13 +66,12 @@ pub struct UpdateLabelRequest {
 )]
 pub async fn list_labels(
     State(state): State<AppState>,
-    Path((owner, name)): Path<(String, String)>,
     // The three mutating handlers below already resolve the repository and check
     // the caller; the read pair did not even take `HeaderMap`, which made the
     // label set of a private repository readable by anyone.
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo }: RepoRead,
 ) -> impl IntoResponse {
-    match rg_core::label::service::list_labels(&state.db, &owner, &name).await {
+    match rg_core::label::service::list_labels(&state.db, repo.id).await {
         Ok(labels) => (StatusCode::OK, Json(serde_json::json!(labels))).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
@@ -97,15 +96,15 @@ pub async fn list_labels(
 )]
 pub async fn get_label(
     State(state): State<AppState>,
-    Path((owner, name, id)): Path<(String, String, i64)>,
-    RepoRead { .. }: RepoRead,
+    Path((_, _, id)): Path<(String, String, i64)>,
+    RepoRead { repo }: RepoRead,
 ) -> impl IntoResponse {
     // `Err(_) => not_found(…)` used to swallow the error whole: a failed query
     // was answered as an absent label, and because the value was dropped rather
     // than converted, nothing reached the operator log either. The service now
     // carries `rg_core::error::NotFound` on the two branches that really mean
     // "no such label", so `From` can keep them apart from an outage.
-    match rg_core::label::service::get_label(&state.db, &owner, &name, id).await {
+    match rg_core::label::service::get_label(&state.db, repo.id, id).await {
         Ok(label) => (StatusCode::OK, Json(serde_json::json!(label))).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
@@ -130,14 +129,12 @@ pub async fn get_label(
 )]
 pub async fn create_label(
     State(state): State<AppState>,
-    Path((owner, name)): Path<(String, String)>,
-    RepoWrite { .. }: RepoWrite,
+    RepoWrite { repo, .. }: RepoWrite,
     Json(body): Json<CreateLabelRequest>,
 ) -> impl IntoResponse {
     match rg_core::label::service::create_label(
         &state.db,
-        &owner,
-        &name,
+        repo.id,
         body.name,
         body.color,
         body.description,
@@ -171,8 +168,8 @@ pub async fn create_label(
 )]
 pub async fn update_label(
     State(state): State<AppState>,
-    Path((owner, name, id)): Path<(String, String, i64)>,
-    RepoWrite { .. }: RepoWrite,
+    Path((_, _, id)): Path<(String, String, i64)>,
+    RepoWrite { repo, .. }: RepoWrite,
     Json(body): Json<UpdateLabelRequest>,
 ) -> impl IntoResponse {
     // The label is looked up *within* `owner/name`, the same repository the
@@ -182,8 +179,7 @@ pub async fn update_label(
     // the 404 it is instead of a 400 that claims the request was malformed.
     match rg_core::label::service::update_label(
         &state.db,
-        &owner,
-        &name,
+        repo.id,
         id,
         body.name,
         body.color,
@@ -214,11 +210,11 @@ pub async fn update_label(
 )]
 pub async fn delete_label(
     State(state): State<AppState>,
-    Path((owner, name, id)): Path<(String, String, i64)>,
-    RepoWrite { .. }: RepoWrite,
+    Path((_, _, id)): Path<(String, String, i64)>,
+    RepoWrite { repo, .. }: RepoWrite,
 ) -> impl IntoResponse {
     // Repository-scoped for the same reason as `update_label` above.
-    match rg_core::label::service::delete_label(&state.db, &owner, &name, id).await {
+    match rg_core::label::service::delete_label(&state.db, repo.id, id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => AppError::from(e).into_response(),
     }

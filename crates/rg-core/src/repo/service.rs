@@ -1007,24 +1007,6 @@ pub async fn can_own_repo(
         .is_some_and(|member| member.role == "owner"))
 }
 
-/// Check whether `actor_id` can write to `owner/repo`.
-/// Owner always has write. Collaborators with "write" or "admin" can write.
-/// Org admins/members with write team permission can write.
-///
-/// Typed [`crate::error::NotFound`] for the absent repository: the caller has to
-/// tell it apart from a lookup that failed.
-pub async fn can_write(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-    actor_id: Option<i64>,
-) -> Result<bool> {
-    let repo = find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| crate::error::not_found("repository"))?;
-    can_write_repo(db, &repo, actor_id).await
-}
-
 /// Create a new repository (bare git init + DB record).
 /// If org_id is Some, the repo belongs to the organization.
 ///
@@ -3958,17 +3940,13 @@ pub struct ForkSummary {
 /// read. Forks the viewer cannot read are neither listed nor counted.
 pub async fn list_forks(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     viewer_id: Option<i64>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<ForkSummary>, i64)> {
-    let repo = find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("repository not found"))?;
     let (forks, total) =
-        repo_ops::list_forks_visible_to(db, repo.id, viewer_id, offset, limit).await?;
+        repo_ops::list_forks_visible_to(db, repo_id, viewer_id, offset, limit).await?;
     let owner_names = futures::future::join_all(
         forks
             .iter()
@@ -4006,6 +3984,7 @@ pub async fn list_forks(
 )]
 pub async fn transfer_repo(
     db: &DatabaseConnection,
+    repo_id: i64,
     user_id: i64,
     owner: &str,
     repo_name: &str,
@@ -4017,6 +3996,7 @@ pub async fn transfer_repo(
 ) -> Result<rg_db::entities::repository::Model> {
     transfer_repo_with_after_commit(
         db,
+        repo_id,
         user_id,
         owner,
         repo_name,
@@ -4038,6 +4018,7 @@ pub async fn transfer_repo(
 #[allow(clippy::too_many_arguments, reason = "what transfer_repo takes")]
 pub async fn transfer_repo_with_left_access(
     db: &DatabaseConnection,
+    repo_id: i64,
     user_id: i64,
     owner: &str,
     repo_name: &str,
@@ -4053,6 +4034,7 @@ pub async fn transfer_repo_with_left_access(
     let taken = Taken::default();
     let moved = rebind_repository_with_after_commit(
         db,
+        repo_id,
         Some(user_id),
         owner,
         repo_name,
@@ -4086,6 +4068,7 @@ pub async fn transfer_repo_with_left_access(
 )]
 async fn transfer_repo_with_after_commit<F, Fut>(
     db: &DatabaseConnection,
+    repo_id: i64,
     user_id: i64,
     owner: &str,
     repo_name: &str,
@@ -4102,6 +4085,7 @@ where
 {
     rebind_repository_with_after_commit(
         db,
+        repo_id,
         Some(user_id),
         owner,
         repo_name,
@@ -5430,6 +5414,7 @@ pub const MAX_REPO_DESCRIPTION_CHARS: usize = 2000;
 /// requests, stars and every id-keyed row stay attached. Who may rename is the
 /// route's question (repository administrators); this function does not ask
 /// it again. `audit` is its line in the audit log, as for [`transfer_repo`].
+/// It is about repository `repo_id`, as long as that is at `owner/repo_name`.
 ///
 /// `settings` are what the same request changes besides the name: they are
 /// changed with it, or nothing is.
@@ -5439,6 +5424,7 @@ pub const MAX_REPO_DESCRIPTION_CHARS: usize = 2000;
 )]
 pub async fn rename_repo(
     db: &DatabaseConnection,
+    repo_id: i64,
     owner: &str,
     repo_name: &str,
     new_name: &str,
@@ -5453,14 +5439,18 @@ pub async fn rename_repo(
     // Compared with the row's spelling, not the request's: on MySQL's default
     // collation `alice/myrepo` reaches `Alice/MyRepo`, and a request to call it
     // `myrepo` is a rename, not a no-op (card_3f1936e7d4a7).
-    let repo = find_repo_by_owner_name(db, owner, repo_name)
+    let repo = repo_ops::find_by_id(db, repo_id)
         .await?
+        .filter(|repo| repo.deleted_at.is_none())
         .ok_or_else(|| crate::error::not_found("repository"))?;
     if new_name == repo.name {
+        // Called that already, by this request or by another. What is left are the
+        // settings, and those are the repository's wherever it is.
         return update_repo_settings(db, repo_root, &repo, settings).await;
     }
     rebind_repository_with_after_commit(
         db,
+        repo_id,
         None,
         owner,
         repo_name,
@@ -5486,13 +5476,15 @@ type Taken = std::sync::Mutex<Vec<crate::left_access::Left>>;
 /// caller has not already decided that (a transfer: only the owner gives a
 /// repository away). `new_repo_name` is `None` when the name stays.
 ///
-/// `owner` and `repo_name` only find the repository. Every path, key and
-/// journal entry below is built from the names its rows spell: on MySQL's
+/// `repo_id` is not found any more when it is not at `owner/repo_name`, whoever
+/// is there now: it was asked for where it was. Every path, key and journal entry
+/// below is built from the names its rows spell: on MySQL's
 /// default collation `alice/myrepo` finds `Alice/MyRepo`, and storage sits
 /// under the second spelling only (card_3f1936e7d4a7).
 #[allow(clippy::too_many_arguments)]
 async fn rebind_repository_with_after_commit<F, Fut>(
     db: &DatabaseConnection,
+    repo_id: i64,
     required_owner: Option<i64>,
     owner: &str,
     repo_name: &str,
@@ -5510,8 +5502,9 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let repo = find_repo_by_owner_name(db, owner, repo_name)
+    let repo = repo_ops::find_by_id(db, repo_id)
         .await?
+        .filter(|repo| repo.deleted_at.is_none())
         .ok_or_else(|| crate::error::not_found("repository"))?;
     let lock = match operation_lock::take(repo_root, Subject::Repository(repo.id)).await {
         Ok(lock) => lock,
@@ -6168,30 +6161,21 @@ fn commit_status_target_url(target_url: Option<&str>) -> Result<Option<&str>> {
 /// List all statuses for a commit SHA in a repository.
 pub async fn list_commit_statuses(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     sha: &str,
 ) -> Result<Vec<rg_db::entities::commit_status::Model>> {
-    let repo = find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("repository not found"))?;
-    rg_db::ops::commit_status_ops::list_by_sha(db, repo.id, &sha.to_ascii_lowercase()).await
+    rg_db::ops::commit_status_ops::list_by_sha(db, repo_id, &sha.to_ascii_lowercase()).await
 }
 
 /// Get the combined status for a commit SHA.
 /// Returns "failure" if any failure, "pending" if any pending, "success" otherwise.
 pub async fn get_combined_status(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     sha: &str,
 ) -> Result<serde_json::Value> {
-    let repo = find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("repository not found"))?;
-
     let sha = &sha.to_ascii_lowercase();
-    let counts = rg_db::ops::commit_status_ops::get_combined_status(db, repo.id, sha).await?;
+    let counts = rg_db::ops::commit_status_ops::get_combined_status(db, repo_id, sha).await?;
     let total: i64 = counts.iter().map(|(_, c)| c).sum();
 
     if total == 0 {
@@ -6215,7 +6199,7 @@ pub async fn get_combined_status(
         "success"
     };
 
-    let statuses = rg_db::ops::commit_status_ops::list_by_sha(db, repo.id, sha).await?;
+    let statuses = rg_db::ops::commit_status_ops::list_by_sha(db, repo_id, sha).await?;
 
     Ok(serde_json::json!({
         "state": combined,
@@ -9306,6 +9290,7 @@ mod repository_deletion_tests {
 
         transfer_repo(
             &db,
+            repository.id,
             source_owner.id,
             "transfer-source",
             "portable",
@@ -9472,7 +9457,7 @@ mod repository_deletion_tests {
             repo_root.join("_oci_uploads"),
             Some(repo_root.clone()),
         );
-        create_repo(
+        let repository = create_repo(
             &db,
             source_owner.id,
             "must-stay",
@@ -9488,6 +9473,7 @@ mod repository_deletion_tests {
 
         let error = transfer_repo(
             &db,
+            repository.id,
             source_owner.id,
             "transfer-failure-source",
             "must-stay",
@@ -9867,6 +9853,7 @@ mod repository_deletion_tests {
 
             let error = transfer_repo(
                 &db,
+                repo.id,
                 source.id,
                 "transfer-claim-source",
                 "contested",
@@ -10307,6 +10294,7 @@ mod repository_deletion_tests {
 
             let refused = transfer_repo(
                 &db,
+                repo.id,
                 source_owner.id,
                 &source_namespace,
                 "held",
@@ -10466,6 +10454,7 @@ mod repository_deletion_tests {
 
             let error = transfer_repo(
                 &db,
+                repo.id,
                 source_owner.id,
                 &source_namespace,
                 "contested",
@@ -10639,6 +10628,7 @@ mod repository_deletion_tests {
         let destination_owner_id = destination_owner.id;
         let moved = transfer_repo_with_after_commit(
             &db,
+            repo.id,
             source.id,
             &source.username,
             &repo.name,

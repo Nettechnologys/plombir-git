@@ -7,6 +7,7 @@ use rg_core::package_registry::oci::OciStorage;
 
 pub mod answer;
 pub mod fault;
+pub mod name_swap;
 pub mod parked;
 pub mod route_path;
 pub mod source_scan;
@@ -356,6 +357,7 @@ pub struct StateOverrides {
     /// on purpose needs one of its own: the process-wide one is shared with
     /// every other test of this binary that runs git over HTTP.
     pub git_sessions: Option<&'static rg_core::git_sessions::GitSessionLimiter>,
+    pub git_bodies: Option<&'static rg_core::git_sessions::GitBodyRoom>,
     /// `[server].external_url` for this state. The default leaves it unset,
     /// so client-facing URLs come from the request `Host`.
     pub external_url: Option<String>,
@@ -457,6 +459,9 @@ pub fn build_test_app_state_with(
         git_sessions: overrides
             .git_sessions
             .unwrap_or_else(rg_core::git_sessions::global),
+        git_bodies: overrides
+            .git_bodies
+            .unwrap_or_else(rg_core::git_sessions::GitBodyRoom::global),
         instance_keys: overrides.instance_keys.unwrap_or_else(|| {
             Arc::new(rg_core::auth::instance_key::InstanceKeys::fixed(
                 rg_core::auth::instance_key::KeyRing::single(
@@ -1042,6 +1047,27 @@ pub async fn create_issue(
         body["id"].as_i64().unwrap(),
         body["number"].as_i64().unwrap(),
     )
+}
+
+/// Give every job a log that cannot be read as text. Logs are megabytes: a request that
+/// has no use for one is not to read it, and one that does so now fails.
+pub async fn make_job_logs_unreadable(db: &rg_db::DatabaseConnection) {
+    set_job_logs(db, "X'FF'").await;
+}
+
+/// Undo [`make_job_logs_unreadable`], for a test that reads whole jobs itself.
+pub async fn empty_job_logs(db: &rg_db::DatabaseConnection) {
+    set_job_logs(db, "NULL").await;
+}
+
+async fn set_job_logs(db: &rg_db::DatabaseConnection, log: &str) {
+    use sea_orm::ConnectionTrait as _;
+
+    let written = db
+        .execute_unprepared(&format!("UPDATE pipeline_jobs SET log = {log}"))
+        .await
+        .expect("write the logs of the jobs");
+    assert!(written.rows_affected() > 0, "there is no job");
 }
 
 /// One artifact in `repo`, uploaded through the runner route so its bytes are on

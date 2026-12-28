@@ -5,17 +5,11 @@ use chrono::Utc;
 use sea_orm::{ActiveValue::Set, DatabaseConnection};
 
 use rg_db::entities::label::{ActiveModel as LabelActiveModel, Model as Label};
-use rg_db::entities::repository;
 use rg_db::ops::{issue_label_ops, label_ops};
 
 /// List all labels for a repository.
-pub async fn list_labels(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-) -> Result<Vec<Label>> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
-    label_ops::list_by_repo(db, repo.id).await
+pub async fn list_labels(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<Label>> {
+    label_ops::list_by_repo(db, repo_id).await
 }
 
 /// Get a single label by ID.
@@ -25,17 +19,11 @@ pub async fn list_labels(
 /// query as well. The mismatched-repo branch stays a plain "label not found" on
 /// purpose: telling the caller that label #7 exists but belongs to someone
 /// else's repository is a leak.
-pub async fn get_label(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-    label_id: i64,
-) -> Result<Label> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
+pub async fn get_label(db: &DatabaseConnection, repo_id: i64, label_id: i64) -> Result<Label> {
     let label = label_ops::find_by_id(db, label_id)
         .await?
         .ok_or_else(|| crate::error::not_found("label"))?;
-    if label.repo_id != repo.id {
+    if label.repo_id != repo_id {
         return Err(crate::error::not_found("label"));
     }
     Ok(label)
@@ -51,14 +39,11 @@ fn check_label_lengths(name: Option<&str>, description: Option<&str>) -> Result<
 /// Create a new label.
 pub async fn create_label(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     name: String,
     color: String,
     description: Option<String>,
 ) -> Result<Label> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
-
     if name.trim().is_empty() {
         return Err(crate::error::invalid_request("label name cannot be empty"));
     }
@@ -71,7 +56,7 @@ pub async fn create_label(
 
     let now = Utc::now();
     let model = LabelActiveModel {
-        repo_id: Set(repo.id),
+        repo_id: Set(repo_id),
         name: Set(name.clone()),
         color: Set(color),
         description: Set(description),
@@ -122,8 +107,7 @@ fn label_already_exists(name: &str) -> anyhow::Error {
 /// there is no way left to call this without naming the repository.
 pub async fn update_label(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     label_id: i64,
     name: Option<String>,
     color: Option<String>,
@@ -133,25 +117,16 @@ pub async fn update_label(
         name.as_deref(),
         description.as_ref().and_then(Option::as_deref),
     )?;
-    update_label_after_read(
-        db,
-        owner,
-        repo_name,
-        label_id,
-        name,
-        color,
-        description,
-        || std::future::ready(Ok(())),
-    )
+    update_label_after_read(db, repo_id, label_id, name, color, description, || {
+        std::future::ready(Ok(()))
+    })
     .await
 }
 
 /// Testable boundary between the scoped read and the conditional write.
-#[allow(clippy::too_many_arguments)]
 async fn update_label_after_read<F, Fut>(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     label_id: i64,
     mut name: Option<String>,
     color: Option<String>,
@@ -162,14 +137,13 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let repo = resolve_repo(db, owner, repo_name).await?;
     let label = label_ops::find_by_id(db, label_id)
         .await?
         .ok_or_else(|| crate::error::not_found("label"))?;
     // Same reasoning as `get_label`: a label belonging to another repository is
     // reported as absent, not forbidden, so the route cannot be used to probe
     // which label ids exist.
-    if label.repo_id != repo.id {
+    if label.repo_id != repo_id {
         return Err(crate::error::not_found("label"));
     }
 
@@ -213,17 +187,11 @@ where
 /// Repository-scoped for the same reason as [`update_label`] — and here the
 /// unscoped version was strictly worse: it never read the label at all, so a
 /// `DELETE` through any writable repository removed the row outright.
-pub async fn delete_label(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-    label_id: i64,
-) -> Result<()> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
+pub async fn delete_label(db: &DatabaseConnection, repo_id: i64, label_id: i64) -> Result<()> {
     let label = label_ops::find_by_id(db, label_id)
         .await?
         .ok_or_else(|| crate::error::not_found("label"))?;
-    if label.repo_id != repo.id {
+    if label.repo_id != repo_id {
         return Err(crate::error::not_found("label"));
     }
 
@@ -309,28 +277,13 @@ pub async fn known_label_names(
     Ok(known)
 }
 
-/// Resolve owner/repo_name to a repository model.
-///
-/// The two "no such row" outcomes are typed rather than `.context(…)`-tagged:
-/// every caller of this helper flattens its `anyhow::Error` at the HTTP layer,
-/// and a context string is indistinguishable there from the `db: …` chain
-/// `rg_db::ops` wraps a failed query in.
-async fn resolve_repo(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-) -> Result<repository::Model> {
-    crate::repo::service::find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| crate::error::not_found("repository"))
-}
-
 #[cfg(test)]
 mod update_delete_tests {
     use super::*;
+    use rg_db::entities::repository;
     use sea_orm::{NotSet, Set};
 
-    async fn fixture() -> (tempfile::TempDir, DatabaseConnection, i64) {
+    async fn fixture() -> (tempfile::TempDir, DatabaseConnection, i64, i64) {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = rg_db::connect_with_pool(
             &format!("sqlite://{}?mode=rwc", dir.path().join("t.db").display()),
@@ -388,17 +341,16 @@ mod update_delete_tests {
         .await
         .expect("create label");
 
-        (dir, db, label.id)
+        (dir, db, repo.id, label.id)
     }
 
     #[tokio::test]
     async fn delete_after_the_scoped_read_is_typed_not_found() {
-        let (_dir, db, label_id) = fixture().await;
+        let (_dir, db, repo_id, label_id) = fixture().await;
 
         let error = update_label_after_read(
             &db,
-            "label-race-owner",
-            "label-race-repo",
+            repo_id,
             label_id,
             Some("fixed".to_string()),
             Some("#00ff00".to_string()),

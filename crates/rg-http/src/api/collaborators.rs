@@ -254,12 +254,13 @@ pub async fn list_my_collaborations(
 )]
 pub async fn list_collaborators(
     State(state): State<AppState>,
-    Path((owner, repo)): Path<(String, String)>,
     // Who holds `admin` and `write` is not a public repository's to publish
     // (audit finding F14).
-    RepoWrite { .. }: RepoWrite,
+    RepoWrite {
+        repo: repository, ..
+    }: RepoWrite,
 ) -> impl IntoResponse {
-    match rg_core::collaborator::service::list_collaborators(&state.db, &owner, &repo).await {
+    match rg_core::collaborator::service::list_collaborators(&state.db, repository.id).await {
         Ok(collaborators) => {
             let ids: Vec<i64> = collaborators.iter().map(|row| row.user_id).collect();
             let named = match accounts_by_id(&state.db, &ids).await {
@@ -306,7 +307,7 @@ pub async fn list_collaborators(
 )]
 pub async fn add_collaborator(
     State(state): State<AppState>,
-    Path((owner, repo)): Path<(String, String)>,
+    Path((owner, _)): Path<(String, String)>,
     // Granting access to a repository is an admin operation on *that*
     // repository. Checking only that a token parses authorizes nothing: it lets
     // any account hand itself `admin` on any repo, private ones included.
@@ -338,8 +339,7 @@ pub async fn add_collaborator(
 
     match rg_core::collaborator::service::add_collaborator(
         &state.db,
-        &owner,
-        &repo,
+        repository.id,
         user.id,
         req.permission,
         Some(actor_id),

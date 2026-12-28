@@ -296,6 +296,15 @@ It must be converted to a complete pack with `--fix-thin`:
 git -C <repo_path> index-pack --fix-thin --stdin
 ```
 
+Over both transports the push is first received whole, in memory if it is small and
+in a file under `<repo_root>/.tmp/git-requests` otherwise: a client may take hours, and the repository can be
+renamed meanwhile. Then the server takes the lock of the repository by its id, checks
+that the push still has its address and its right to write, and only then indexes the
+pack in a quarantine among the repository's objects, checks it and writes the refs
+(`ArrivedPush` for SSH, `handle_git_receive_pack` for HTTP). Nothing of a push is in a
+repository before that. A push that finds the disk full, in either place, is refused
+with that reason and moves no ref.
+
 **Experimental native path (opt-in, default off).** Setting
 `PLOMBIR_GIT_NATIVE_INDEX_PACK=true` makes receive-pack index the
 incoming pack in-process via `gix_pack::Bundle::write_to_directory` instead of
@@ -305,6 +314,37 @@ interrupt-driven (a tripped wall-clock/idle watchdog aborts it). It is a PoC:
 parity-tested against `git index-pack --fix-thin` on real thin packs, but it does
 **not** remove the git dependency (pack generation, verify-commit, archive, etc.
 still shell out), so it stays off by default.
+
+### Requests that are still arriving
+
+A git request up to 64 KiB is kept in memory. A larger one waits in a file, for which it
+needs a place first (`rg_core::git_sessions::GitBodyRoom`):
+
+| Limit | Value |
+|---|---|
+| Pushes on the disk at once, HTTP and SSH together | two for each core, at least 8 |
+| Fetch requests on the disk at once | as many again |
+| Of these for one account, or one address without an account | half |
+| Time to arrive | 60 s, 1 s for each 16 KiB received, and for a push `[timeouts].git_idle_secs` once more, an hour at most |
+
+Without a place nothing is written. Over HTTP the answer is `503` with `Retry-After`,
+before the body is read if it says how long it is; over SSH it is in the report of the
+push. A request over HTTP that arrives too slowly is answered `504`; a push over SSH is
+closed. The time of a push runs from when it has its place, so git may pack its objects
+before; that of a fetch, which is all there before it is sent, runs from the beginning,
+for small ones too. With `git_idle_secs = 0` a push is allowed an hour of silence.
+
+`[timeouts].git_idle_secs` applies besides, to small requests too. A push of more than
+`http.postBuffer` (1 MiB) is sent while git still packs it. If that takes git longer than
+`git_idle_secs` without sending anything, the push is cut off: raise the setting, or
+`http.postBuffer` on the client, which then packs everything first.
+
+These places are not those of the git sessions: a request takes one of those when all of
+it is there, so slow uploads keep nobody from a clone or a fetch.
+
+A push over HTTP that finds the disk full is answered `200` with a report that refuses
+each of its refs, since git shows its user nothing of an answer with an error status. A
+fetch gets `507`.
 
 ### Limits on a pushed pack
 
@@ -399,7 +439,7 @@ report-status report-status-v2 side-band-64k agent=plombir-git/0.1
 russh::server::Server::new_client()  -> create SshHandler
 SshHandler::channel_open_session()   -> store the Channel under its ChannelId
 SshHandler::exec_request()           -> parse the git command, take THAT channel, tokio::spawn
-  |-- handle_upload_pack_stream() or handle_receive_pack_stream()
+  |-- handle_upload_pack_stream() or receive_push()
     |-- exit_status_request()        -> send exit code
     |-- stream.shutdown()            -> send SSH EOF
     |-- stream drop                  -> channel close
@@ -506,8 +546,10 @@ GET /health
 the response, and neither side may be materialised whole: a push is as large as the client sends,
 a clone as large as the repository.
 
-**Request** — spooled to a temporary file by `stage_git_body` under a byte ceiling and a per-frame
-idle timeout, then handed over as an open `tokio::fs::File`. Never a `Bytes`.
+**Request** — read whole by `stage_git_body` under a byte ceiling and a per-frame idle timeout:
+up to 64 KiB in memory, and past that in a temporary file (see
+[Requests that are still arriving](#requests-that-are-still-arriving)). The handler gets it as an
+`AsyncRead`.
 
 **Response** — a `tokio::io::duplex(64 KiB)` window between the handler and the socket. The
 handler runs in its own task and writes into it; the response body reads out of it. That window,
@@ -517,7 +559,7 @@ server-side cost of a clone's body:
 ```rust
 let (mut buf_reader, mut buf_writer) = tokio::io::duplex(64 * 1024);
 let handler = tokio::spawn(async move {
-    let outcome = with_git_timeout(secs, handle_upload_pack_http(&repo_path, file, &mut buf_writer)).await;
+    let outcome = with_git_timeout(secs, handle_upload_pack_http(&repo_path, bytes, &mut buf_writer)).await;
     buf_writer.flush().await?;
     drop(buf_writer); // <- end-of-stream for the reader; without it the body never ends
     outcome

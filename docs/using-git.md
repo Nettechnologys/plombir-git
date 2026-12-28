@@ -159,6 +159,11 @@ A push over SSH is held to the rules that stand once all of it has arrived, not
 to those of the moment it was opened: branch and tag protection, LFS locks,
 maintenance mode, and whether the key and the account may still write.
 
+The server keeps only so many pushes on its disk while they arrive, over SSH and
+HTTPS together, and half of them for one account. One more is told to try again.
+A push of more than 64 KiB has a minute to arrive, and a second more for each
+16 KiB that did: on a line slower than some 130 kbit/s push in smaller parts.
+
 Where every connection needs a person — a key with a passphrase and no agent,
 an agent that asks for confirmation, a FIDO key that wants a touch — make it
 one authentication for all of them, client side:

@@ -200,7 +200,7 @@ async fn a_gitea_repository_imports_with_its_history() {
 
     // The merged pull request's branch is gone; its head is kept and its
     // diff reads from the recorded commits.
-    let diff = rg_core::pull_request::compute_diff(&db, &repo_root, &importer.username, "moved", 2)
+    let diff = rg_core::pull_request::compute_diff(&db, &repo_root, repo.id, 2)
         .await
         .expect("the merged pull request's diff");
     assert_eq!(

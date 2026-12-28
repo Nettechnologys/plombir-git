@@ -8,12 +8,13 @@ use rg_process::client_policy::{
     credential_server_transport, same_origin_redirect_policy, CredentialServerRefusal as Refusal,
     CredentialTransport,
 };
+use rg_process::packing::{Deadline, OutOfTime};
 
 use crate::api::{
     append_log_before_exit, confirm_start, deregister_runner, download_workspace, finish_job,
     job_liveness, poll_job, publish_artifact, register_runner, report_end, report_end_before_exit,
     report_step, restore_cache, save_cache, send_heartbeat, stage_artifact, upload_log,
-    AnsweredTooLarge, ClaimedJob, JobEnd, JobLiveness,
+    AnsweredTooLarge, Canceled, ClaimedJob, JobEnd, JobLiveness, PackingLimits,
 };
 use crate::config::{
     config_not_persisted_warning, identity_of_start, load_config, resolve_auth_token,
@@ -70,6 +71,7 @@ mod shared_docker_daemon_tests {
                 &rg_process::docker_job::JobLimits::default(),
                 rg_process::live_log::LiveOutput::channel().0,
                 None,
+                Default::default(),
             )
             .await
         });
@@ -85,6 +87,7 @@ mod shared_docker_daemon_tests {
                 &rg_process::docker_job::JobLimits::default(),
                 rg_process::live_log::LiveOutput::channel().0,
                 None,
+                Default::default(),
             )
             .await
         });
@@ -140,6 +143,7 @@ mod shared_docker_daemon_tests {
             &rg_process::docker_job::JobLimits::default(),
             rg_process::live_log::LiveOutput::channel().0,
             None,
+            Default::default(),
         )
         .await;
         remove_job_container(&name, CONTAINER_REMOVAL_TIMEOUT).await;
@@ -389,6 +393,7 @@ pub async fn cmd_register(command: RegisterCommand) -> Result<()> {
 ///
 /// Returns the line to append to the job log when something went wrong, and
 /// `None` when there was nothing to publish or the publication succeeded.
+#[allow(clippy::too_many_arguments)]
 async fn publish_job_artifact(
     client: &reqwest::Client,
     server: &str,
@@ -397,6 +402,7 @@ async fn publish_job_artifact(
     job: &crate::api::PollJobResponse,
     taken: Option<(String, Vec<String>)>,
     workspace: &std::path::Path,
+    limits: PackingLimits,
 ) -> Option<Unpublished> {
     let artifact = match &taken {
         Some((name, paths)) => artifact_of(name, paths).map(Some),
@@ -422,15 +428,13 @@ async fn publish_job_artifact(
     // into the very tree it is packing races the walk that is reading it.
     let archive = job_artifact_path(workspace);
     let pack_workspace = workspace.to_path_buf();
-    let pack_archive = archive.clone();
-    let most = job.archive_most();
-    let packed = tokio::task::spawn_blocking(move || {
-        pack_artifact(&pack_workspace, &paths, &pack_archive, most)
-    })
-    .await;
+    let about = (client, server, runner_id, job.claimed(), token);
+    let packed = limits.pack(about, &archive, move |archive, most, stop| {
+        pack_artifact(&pack_workspace, &paths, archive, most, stop)
+    });
 
-    let outcome = match packed {
-        Ok(Ok(())) => {
+    let outcome = match packed.await {
+        Ok(()) => {
             match stage_artifact(client, server, runner_id, job.claimed(), token, &archive).await {
                 Ok(staged) => {
                     publish_artifact(
@@ -447,8 +451,7 @@ async fn publish_job_artifact(
                 Err(error) => Err(error),
             }
         }
-        Ok(Err(error)) => Err(error),
-        Err(error) => Err(anyhow::anyhow!("packing the artifact panicked: {error}")),
+        Err(error) => Err(error),
     };
     if let Err(error) = tokio::fs::remove_file(&archive).await {
         if error.kind() != std::io::ErrorKind::NotFound {
@@ -464,19 +467,21 @@ async fn publish_job_artifact(
     match outcome {
         Ok(()) => None,
         Err(error) => {
-            let too_large = match rg_process::archive_limit::refusal(&error) {
+            let fails_the_job = match rg_process::archive_limit::refusal(&error) {
                 Some(refusal) => Some(format!("the archive of its artifact '{name}' {refusal}")),
                 None if error.is::<AnsweredTooLarge>() => Some(format!(
                     "its artifact '{name}' was not published: {error:#}"
                 )),
+                None if error.is::<OutOfTime>() => Some(format!("its artifact '{name}' {error}")),
+                None if error.is::<Canceled>() => Some(error.to_string()),
                 None => None,
             };
-            if let Some(why) = too_large {
+            if let Some(why) = fails_the_job {
                 tracing::info!(
                     job_id = job.job_id,
                     artifact = %name,
                     error = %format!("{error:#}"),
-                    "the artifact is too large; the job failed"
+                    "the artifact was given up; the job failed"
                 );
                 return Some(Unpublished {
                     said: format!("The job failed: {why}"),
@@ -504,7 +509,8 @@ struct Unpublished {
     /// The line for the log of the job.
     said: String,
     /// One that is too large, for the server's limit or for whoever answered `413`,
-    /// fails its job, as `actions/upload-artifact` does. Any other failure leaves
+    /// fails its job, as `actions/upload-artifact` does, and so does one that the job
+    /// has no time left to pack or that it was canceled over. Any other failure leaves
     /// the exit code of the script the answer.
     fails_the_job: bool,
 }
@@ -976,7 +982,7 @@ async fn shutdown_requested() {
 /// How often a running job asks the server whether it is still this runner's
 /// to run. Half the runner heartbeat: a canceled job stops within this period,
 /// and the question is one indexed read.
-const JOB_LIVENESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const JOB_LIVENESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How long the end of a job waits for the last of its live view to be sent. The
 /// whole log follows it.
@@ -1011,7 +1017,7 @@ async fn beside_its_view<T>(
 /// Before this the runner never asked: a cancellation was a write on the
 /// server that the work it was meant to stop could not see, so a canceled
 /// deploy ran to its timeout and then published its cache (card_a0377b61860e).
-async fn while_job_is_owned<T, Ask, AskFuture>(
+pub(crate) async fn while_job_is_owned<T, Ask, AskFuture>(
     execution: impl std::future::Future<Output = T>,
     interval: std::time::Duration,
     mut ask: Ask,
@@ -1232,6 +1238,10 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             return;
                         }
                     };
+                    let kept = [&job.cache_paths, &job.artifact_paths];
+                    let home = rg_process::docker_job::ContainerHome::of_a_job_that_keeps(
+                        kept.into_iter().flatten().flatten(),
+                    );
                     let mut cache_was_there = false;
                     if let Some((key, _)) = &cache {
                         match restore_cache(
@@ -1376,6 +1386,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     // The server masks with the secrets among
                                     // the variables; which they are is not said.
                                     uncut: None,
+                                    home,
                                 },
                                 &mut reporter,
                             ))
@@ -1397,6 +1408,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     job_limits,
                                     live,
                                     job.egress.as_ref(),
+                                    home,
                                 ))
                                 .await
                             } else {
@@ -1415,6 +1427,12 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             Box::pin(run),
                         ));
                     let timeout_seconds = resolve_polled_timeout(job.job_id, job.timeout);
+                    // What the job keeps is packed in the same time.
+                    let packing = PackingLimits {
+                        most: job.archive_most(),
+                        deadline: Deadline::of_a_job(timeout_seconds),
+                        liveness_interval,
+                    };
                     let bounded = async {
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(timeout_seconds),
@@ -1556,6 +1574,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             &job,
                             taken.artifact,
                             &workspace,
+                            packing,
                         )
                         .await;
                         if let Some(unpublished) = unpublished {
@@ -1571,15 +1590,8 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         // A failed job saves no cache.
                         if let Some((key, paths)) = cache.as_ref().filter(|_| end.exit_code == 0) {
                             if let Err(error) = save_cache(
-                                client,
-                                server,
-                                runner_id,
-                                claimed,
-                                token,
-                                key,
-                                paths,
-                                &workspace,
-                                job.archive_most(),
+                                client, server, runner_id, claimed, token, key, paths, &workspace,
+                                packing,
                             )
                             .await
                             {
@@ -1598,6 +1610,9 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                 // stderr.
                                 let why = match rg_process::archive_limit::refusal(&error) {
                                     Some(refusal) => format!("its archive {refusal}"),
+                                    None if error.is::<OutOfTime>() => {
+                                        format!("its archive {error}")
+                                    }
                                     None => format!("{error:#}"),
                                 };
                                 if !log.is_empty() {

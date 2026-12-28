@@ -346,6 +346,10 @@ async fn the_manual_run_form_reads_the_selected_refs_dispatch_schema() {
             name: "Deploy".into(),
             inputs: vec![input],
         }],
+        notes: vec![rg_core::ci::WorkflowNote {
+            path: ".gitea/workflows/release.yml".into(),
+            reason: "nothing emits release".into(),
+        }],
     };
 
     let response = reqwest::Client::new()
@@ -367,6 +371,13 @@ async fn the_manual_run_form_reads_the_selected_refs_dispatch_schema() {
     assert_eq!(body["inputs"][0]["name"], "target");
     assert_eq!(body["inputs"][0]["type"], "choice");
     assert_eq!(body["workflows"][0]["path"], ".gitea/workflows/deploy.yml");
+    assert_eq!(
+        body["notes"],
+        serde_json::json!([{
+            "path": ".gitea/workflows/release.yml",
+            "reason": "nothing emits release",
+        }])
+    );
     assert_eq!(body["workflows"][0]["inputs"][0]["name"], "target");
     assert_eq!(body["workflows"][0]["inputs"][0]["type"], "choice");
     assert_eq!(body["workflows"][0]["inputs"][0]["required"], true);
@@ -833,7 +844,7 @@ async fn a_manual_run_published_after_ref_deletion_cancels_its_exact_graph() {
         .expect("read compensated stages");
     assert_eq!(stages.len(), 1);
     assert_eq!(stages[0].status, "canceled");
-    let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&h.db, stages[0].id)
+    let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&h.db, stages[0].id)
         .await
         .expect("read compensated jobs");
     assert_eq!(jobs.len(), 1);

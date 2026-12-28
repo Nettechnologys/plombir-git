@@ -1205,10 +1205,11 @@ fn the_permission_predicates_are_not_decided_in_the_other_crates_either() {
     let mut offenders = home_offenders(
         PREDICATE_HOME,
         PREDICATES,
-        // `can_write` resolves a name and hands off to the model-taking
-        // predicate: the family asking itself.
-        |enclosing, _| enclosing.starts_with("can_"),
-        1,
+        // None of the family asks another one, so in its home a call is as much
+        // of an offence as anywhere. That the functions there are told apart is
+        // what the count of the membership guard below is about.
+        |_, _| false,
+        0,
     );
     let (mut elsewhere, scanned) = other_crate_offenders(
         PREDICATES,

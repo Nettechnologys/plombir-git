@@ -381,10 +381,7 @@ async fn synchronising_a_pr_with_a_refused_ci_config_records_a_failed_pipeline()
     );
     assert_eq!(refused[0].status, "failed");
     assert_eq!(refused[0].commit_sha, new_sha);
-    let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(&fixture.db, refused[0].id)
-        .await
-        .expect("list diagnostic stages");
-    let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&fixture.db, stages[0].id)
+    let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, refused[0].id)
         .await
         .expect("list diagnostic jobs");
     let log = jobs[0].log.as_deref().expect("diagnostic log");

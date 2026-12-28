@@ -21,13 +21,11 @@ pub fn check_permission(permission: &str) -> Result<()> {
 /// the grant is written. `None` is the server's own word.
 pub async fn add_collaborator(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     user_id: i64,
     permission: String,
     by: Option<i64>,
 ) -> Result<RepoCollaborator> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
     check_permission(&permission)?;
 
     // Check if already a collaborator.
@@ -36,14 +34,14 @@ pub async fn add_collaborator(
     // here and the insert below, which is why that insert classifies its own
     // failure instead of trusting this answer.
     if let Some(existing) =
-        repo_collaborator_ops::find_by_repo_and_user(db, repo.id, user_id).await?
+        repo_collaborator_ops::find_by_repo_and_user(db, repo_id, user_id).await?
     {
         return Err(already_a_collaborator(user_id, Some(&existing.permission)));
     }
 
     let model = repo_collaborator::ActiveModel {
         id: sea_orm::NotSet,
-        repo_id: Set(repo.id),
+        repo_id: Set(repo_id),
         user_id: Set(user_id),
         permission: Set(permission),
         created_at: Set(Utc::now()),
@@ -67,7 +65,7 @@ pub async fn add_collaborator(
         // meantime, or a read that fails too, drops that clause rather than
         // turning a settled 409 back into a 500.
         Err(error) if rg_db::is_unique_violation_anyhow(&error) => {
-            let winner = repo_collaborator_ops::find_by_repo_and_user(db, repo.id, user_id).await;
+            let winner = repo_collaborator_ops::find_by_repo_and_user(db, repo_id, user_id).await;
             let permission = match &winner {
                 Ok(Some(existing)) => Some(existing.permission.as_str()),
                 Ok(None) | Err(_) => None,
@@ -76,7 +74,7 @@ pub async fn add_collaborator(
         }
         Err(error) => return Err(error),
     };
-    crate::repo::service::invalidate_perm_cache_user(db, repo.id, user_id);
+    crate::repo::service::invalidate_perm_cache_user(db, repo_id, user_id);
     Ok(created)
 }
 
@@ -101,11 +99,9 @@ fn already_a_collaborator(user_id: i64, permission: Option<&str>) -> anyhow::Err
 /// List all collaborators for a repo.
 pub async fn list_collaborators(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
 ) -> Result<Vec<RepoCollaborator>> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
-    repo_collaborator_ops::list_by_repo(db, repo.id).await
+    repo_collaborator_ops::list_by_repo(db, repo_id).await
 }
 
 /// One repository someone else owns that a user was given access to.
@@ -294,18 +290,6 @@ pub async fn remove_collaborator(
 // live answer is `rg_http::api::repo_access`, which is a layer rather than a
 // string — deleted rather than kept for a future caller to find and adopt
 // (card_ab36709fa0c7).
-
-// ── Helpers ───────────────────────────────────────────────────────────
-
-async fn resolve_repo(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-) -> Result<rg_db::entities::repository::Model> {
-    crate::repo::service::find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| crate::error::not_found("repository"))
-}
 
 #[cfg(test)]
 mod update_delete_tests {

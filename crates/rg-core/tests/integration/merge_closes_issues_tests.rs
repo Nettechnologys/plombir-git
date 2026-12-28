@@ -56,12 +56,10 @@ async fn issue_row(f: &Fixture, id: i64) -> issue::Model {
 }
 
 async fn merge(f: &Fixture) {
-    let (owner, repo) = (&f.owner.username, &f.repo.name);
     let merged = merge_pr(
         &f.db,
         &f.repo_root,
-        owner,
-        repo,
+        f.repo.id,
         1,
         f.owner.id,
         MergeStrategy::Merge,
@@ -125,9 +123,8 @@ async fn an_issue_that_cannot_be_closed_fails_no_merge() {
 
     // Opened again, it stays open: the merge has closed it once.
     let state = Some("open".to_string());
-    let (owner, repo) = (&f.owner.username, &f.repo.name);
     rg_core::issue::update_issue(
-        &f.db, owner, repo, row.number, None, None, state, None, None, None, None, None,
+        &f.db, f.repo.id, row.number, None, None, state, None, None, None, None, None,
     )
     .await
     .expect("open the issue again");
@@ -232,13 +229,11 @@ async fn a_pull_request_closed_by_hand_forgets_its_issues() {
         .await
         .unwrap());
 
-    let (owner, repo) = (&f.owner.username, &f.repo.name);
     let state = Some("closed".to_string());
     rg_core::pull_request::update_pr(
         &f.db,
         &f.repo_root,
-        owner,
-        repo,
+        f.repo.id,
         1,
         None,
         None,

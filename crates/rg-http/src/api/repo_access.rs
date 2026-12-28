@@ -45,7 +45,29 @@ use crate::error::AppError;
 use crate::log_redaction::redact_path;
 use crate::AppState;
 
-/// Resolve a repository from its route owner/name pair.
+/// The repository the path of a request names, once somebody has looked it up. It
+/// is kept in the extensions of the request, and whoever asks for that repository
+/// later is given this one: the allow-list of the token and the gate are about one
+/// row, whoever has the name by then, and the handler gets it from the gate.
+#[derive(Clone)]
+pub(crate) struct FoundRepository(pub(crate) rg_db::entities::repository::Model);
+
+/// The repository the path of the request names, looked up at most once.
+pub(crate) async fn path_repository(
+    parts: &mut Parts,
+    state: &AppState,
+) -> Result<rg_db::entities::repository::Model, AppError> {
+    if let Some(FoundRepository(repo)) = parts.extensions.get() {
+        return Ok(repo.clone());
+    }
+    let (owner, name) = route_repo(parts).await?;
+    let repo = resolve_repo(state, &owner, &name).await?;
+    parts.extensions.insert(FoundRepository(repo.clone()));
+    Ok(repo)
+}
+
+/// Resolve a repository from its route owner/name pair. A request that has its
+/// parts at hand asks [`path_repository`].
 pub(crate) async fn resolve_repo(
     state: &AppState,
     owner: &str,
@@ -332,10 +354,8 @@ async fn ci_job_grants(
 pub(crate) async fn require_read(
     state: &AppState,
     headers: &HeaderMap,
-    owner: &str,
-    name: &str,
+    repo: rg_db::entities::repository::Model,
 ) -> Result<rg_db::entities::repository::Model, AppError> {
-    let repo = resolve_repo(state, owner, name).await?;
     check_read(state, headers, &repo).await?;
     Ok(repo)
 }
@@ -344,11 +364,9 @@ pub(crate) async fn require_read(
 pub(crate) async fn require_read_with_ci(
     state: &AppState,
     headers: &HeaderMap,
-    owner: &str,
-    name: &str,
+    repo: rg_db::entities::repository::Model,
     ci_scope: &str,
 ) -> Result<rg_db::entities::repository::Model, AppError> {
-    let repo = resolve_repo(state, owner, name).await?;
     check_read_with_ci(state, headers, &repo, ci_scope).await?;
     Ok(repo)
 }
@@ -357,10 +375,9 @@ pub(crate) async fn require_read_with_ci(
 pub(crate) async fn require_authenticated_read(
     state: &AppState,
     headers: &HeaderMap,
-    owner: &str,
-    name: &str,
+    repo: rg_db::entities::repository::Model,
 ) -> Result<(rg_db::entities::repository::Model, i64), AppError> {
-    let repo = require_read(state, headers, owner, name).await?;
+    let repo = require_read(state, headers, repo).await?;
     let actor_id = super::auth::extract_user_id(headers, &state.jwt_secret)
         .ok_or_else(|| AppError::unauthorized("authentication required"))?;
     Ok((repo, actor_id))
@@ -370,10 +387,9 @@ pub(crate) async fn require_authenticated_read(
 pub(crate) async fn require_write(
     state: &AppState,
     headers: &HeaderMap,
-    owner: &str,
-    name: &str,
+    repo: rg_db::entities::repository::Model,
 ) -> Result<(rg_db::entities::repository::Model, i64), AppError> {
-    let repo = require_read(state, headers, owner, name).await?;
+    let repo = require_read(state, headers, repo).await?;
     let actor_id = super::auth::extract_user_id(headers, &state.jwt_secret)
         .ok_or_else(|| AppError::unauthorized("authentication required"))?;
 
@@ -385,10 +401,9 @@ pub(crate) async fn require_write(
 pub(crate) async fn require_admin(
     state: &AppState,
     headers: &HeaderMap,
-    owner: &str,
-    name: &str,
+    repo: rg_db::entities::repository::Model,
 ) -> Result<(rg_db::entities::repository::Model, i64), AppError> {
-    let repo = require_read(state, headers, owner, name).await?;
+    let repo = require_read(state, headers, repo).await?;
     let actor_id = super::auth::extract_user_id(headers, &state.jwt_secret)
         .ok_or_else(|| AppError::unauthorized("authentication required"))?;
     check_admin_for(state, &repo, Some(actor_id)).await?;
@@ -437,10 +452,9 @@ pub(crate) async fn administers(
 pub(crate) async fn require_owner(
     state: &AppState,
     headers: &HeaderMap,
-    owner: &str,
-    name: &str,
+    repo: rg_db::entities::repository::Model,
 ) -> Result<(rg_db::entities::repository::Model, i64), AppError> {
-    let repo = require_read(state, headers, owner, name).await?;
+    let repo = require_read(state, headers, repo).await?;
     let actor_id = super::auth::extract_user_id(headers, &state.jwt_secret)
         .ok_or_else(|| AppError::unauthorized("authentication required"))?;
 
@@ -754,26 +768,23 @@ fn address_still_followed() -> AppError {
 /// Extracting `Path` here does not consume it: axum reads the captures out of
 /// the request extensions, so the handler can still take its own `Path<...>`
 /// for the segments it actually needs.
-pub(crate) async fn route_repo(
-    parts: &mut Parts,
-    state: &AppState,
-) -> Result<(String, String), AppError> {
-    let Path(params) = Path::<HashMap<String, String>>::from_request_parts(parts, state)
-        .await
-        .map_err(|_| AppError::internal("route carries no path parameters to authorize against"))?;
+pub(crate) async fn route_repo(parts: &mut Parts) -> Result<(String, String), AppError> {
+    route_names(parts).await.ok_or_else(|| {
+        AppError::internal("route is not repository-scoped: no {owner}/{name} captures")
+    })
+}
 
-    let owner = params.get("owner");
+/// [`route_repo`], for a layer that also sees routes without a repository.
+pub(crate) async fn route_names(parts: &mut Parts) -> Option<(String, String)> {
+    let Path(mut params) = Path::<HashMap<String, String>>::from_request_parts(parts, &())
+        .await
+        .ok()?;
+    let owner = params.remove("owner")?;
     // REST names the second segment `{name}`; git-over-HTTP and the OCI
     // registry name it `{repo}`. Accept both so a route cannot silently fall
     // through the gate over a naming choice.
-    let name = params.get("name").or_else(|| params.get("repo"));
-
-    match (owner, name) {
-        (Some(owner), Some(name)) => Ok((owner.clone(), name.clone())),
-        _ => Err(AppError::internal(
-            "route is not repository-scoped: no {owner}/{name} captures",
-        )),
-    }
+    let name = params.remove("name").or_else(|| params.remove("repo"))?;
+    Some((owner, name))
 }
 
 /// The refusal a gate in front of the package registries sends.
@@ -809,8 +820,8 @@ impl FromRequestParts<AppState> for RepoRead {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let (owner, name) = route_repo(parts, state).await?;
-        let repo = require_read(state, &parts.headers, &owner, &name).await?;
+        let repo = path_repository(parts, state).await?;
+        let repo = require_read(state, &parts.headers, repo).await?;
         Ok(Self { repo })
     }
 }
@@ -851,8 +862,10 @@ impl<S: CiScope> FromRequestParts<AppState> for CiRead<S> {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let (owner, name) = route_repo(parts, state).await?;
-        let repo = require_read_with_ci(state, &parts.headers, &owner, &name, S::SCOPE)
+        let repo = path_repository(parts, state)
+            .await
+            .map_err(|error| registry_refusal(parts, state, error))?;
+        let repo = require_read_with_ci(state, &parts.headers, repo, S::SCOPE)
             .await
             .map_err(|error| registry_refusal(parts, state, error))?;
         Ok(Self {
@@ -879,9 +892,8 @@ impl FromRequestParts<AppState> for RepoAuthRead {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let (owner, name) = route_repo(parts, state).await?;
-        let (repo, actor_id) =
-            require_authenticated_read(state, &parts.headers, &owner, &name).await?;
+        let repo = path_repository(parts, state).await?;
+        let (repo, actor_id) = require_authenticated_read(state, &parts.headers, repo).await?;
         Ok(Self { repo, actor_id })
     }
 }
@@ -901,8 +913,10 @@ impl FromRequestParts<AppState> for RepoWrite {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let (owner, name) = route_repo(parts, state).await?;
-        let (repo, actor_id) = require_write(state, &parts.headers, &owner, &name)
+        let repo = path_repository(parts, state)
+            .await
+            .map_err(|error| registry_refusal(parts, state, error))?;
+        let (repo, actor_id) = require_write(state, &parts.headers, repo)
             .await
             .map_err(|error| registry_refusal(parts, state, error))?;
         Ok(Self { repo, actor_id })
@@ -925,8 +939,8 @@ impl FromRequestParts<AppState> for RepoOwner {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let (owner, name) = route_repo(parts, state).await?;
-        let (repo, actor_id) = require_owner(state, &parts.headers, &owner, &name).await?;
+        let repo = path_repository(parts, state).await?;
+        let (repo, actor_id) = require_owner(state, &parts.headers, repo).await?;
         Ok(Self { repo, actor_id })
     }
 }
@@ -1034,7 +1048,7 @@ where
             });
 
         let (mut parts, request_body) = req.into_parts();
-        let route_name = route_repo(&mut parts, state).await.map(|(_, name)| name);
+        let route_name = route_repo(&mut parts).await.map(|(_, name)| name);
         let req = Request::from_parts(parts, request_body);
 
         let body = if let Some(empty_body) = B::from_empty_body() {
@@ -1150,7 +1164,7 @@ where
             return Err(refuse_confined(grant, &parts.headers, refused, Some(namespace)).await);
         }
         let namespace = namespace.to_owned();
-        let (_, name) = route_repo(parts, state).await?;
+        let (_, name) = route_repo(parts).await?;
         let NamespaceCreateGrant { org_id, .. } =
             require_namespace_create(state, actor_id, Some(&namespace), &name).await?;
         Ok(Self {
@@ -1176,8 +1190,8 @@ impl FromRequestParts<AppState> for RepoAdmin {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let (owner, name) = route_repo(parts, state).await?;
-        let (repo, actor_id) = require_admin(state, &parts.headers, &owner, &name).await?;
+        let repo = path_repository(parts, state).await?;
+        let (repo, actor_id) = require_admin(state, &parts.headers, repo).await?;
         Ok(Self { repo, actor_id })
     }
 }
@@ -1435,8 +1449,7 @@ where
 
     async fn from_request(req: Request, state: &AppState) -> Result<Self, Self::Rejection> {
         let (mut parts, body) = req.into_parts();
-        let (owner, name) = route_repo(&mut parts, state).await?;
-        let base = resolve_repo(state, &owner, &name).await?;
+        let base = path_repository(&mut parts, state).await?;
         let headers = parts.headers.clone();
         let parts_path = redact_path(parts.uri.path()).into_owned();
         let grant = parts

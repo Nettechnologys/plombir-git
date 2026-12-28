@@ -15,9 +15,11 @@
 //! once (HTTP `503` with `Retry-After`, SSH a failed command with the reason on
 //! stderr) instead of holding a connection open while it waits.
 //!
-//! An SSH push is let in when its client sends its commands: until then it waits
-//! for the `pre-push` hook, for hours if that uploads LFS objects, and runs no
-//! `git`. What bounds the waiting ones is a [`GitSessionLimiter`] of their own.
+//! A push has its place from when all of it is there. Until then it runs no `git`
+//! and comes in its client's time: over SSH it waits for the `pre-push` hook first,
+//! for hours if that uploads LFS objects. What bounds the waiting ones is a
+//! [`GitSessionLimiter`] of their own, and what bounds those on the disk is
+//! [`GitBodyRoom`], over either transport.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -209,11 +211,36 @@ const MIN_SESSIONS: usize = 8;
 /// other half to everybody else.
 pub fn global() -> &'static GitSessionLimiter {
     static LIMITER: OnceLock<GitSessionLimiter> = OnceLock::new();
-    LIMITER.get_or_init(|| {
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        let capacity = (cores * SESSIONS_PER_CORE).max(MIN_SESSIONS);
-        GitSessionLimiter::new(capacity, capacity / 2)
-    })
+    LIMITER.get_or_init(of_this_machine)
+}
+
+fn of_this_machine() -> GitSessionLimiter {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let capacity = (cores * SESSIONS_PER_CORE).max(MIN_SESSIONS);
+    GitSessionLimiter::new(capacity, capacity / 2)
+}
+
+/// Places for the bodies of git requests that are on the disk, each up to the size of a
+/// whole pack.
+///
+/// They arrive as slowly as their clients like, so they do not wait for that in the
+/// places of [`global`], which clones need; nor do pushes in those of fetches. A body
+/// keeps its place for as long as its file is there. There are as many of either as of
+/// sessions: more could not be worked on anyway.
+pub struct GitBodyRoom {
+    pub pushes: GitSessionLimiter,
+    pub fetches: GitSessionLimiter,
+}
+
+impl GitBodyRoom {
+    /// The room of the whole process.
+    pub fn global() -> &'static Self {
+        static ROOM: OnceLock<GitBodyRoom> = OnceLock::new();
+        ROOM.get_or_init(|| Self {
+            pushes: of_this_machine(),
+            fetches: of_this_machine(),
+        })
+    }
 }
 
 #[cfg(test)]

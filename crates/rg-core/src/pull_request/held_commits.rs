@@ -1014,8 +1014,7 @@ async fn file_missing(repo_path: &Path, missing: &[(NamedCommit, String)], settl
 pub(crate) struct LaggingHead {
     pub(crate) pr_id: i64,
     /// The repository and the branch the pull request is opened from.
-    pub(crate) owner: String,
-    pub(crate) repo_name: String,
+    pub(crate) source_id: i64,
     pub(crate) branch: String,
     pub(crate) recorded: Option<String>,
     pub(crate) tip: String,
@@ -1051,8 +1050,7 @@ pub(crate) async fn lagging_heads(
         };
         lagging.push(LaggingHead {
             pr_id: pr.id,
-            owner: source.owner,
-            repo_name: source.repo_name,
+            source_id: source.repo_id,
             branch: pr.head_branch,
             recorded: pr.head_sha,
             tip,
@@ -1064,8 +1062,6 @@ pub(crate) async fn lagging_heads(
 /// The repository a pull request is opened from.
 struct HeadSource {
     repo_id: i64,
-    owner: String,
-    repo_name: String,
     path: PathBuf,
 }
 
@@ -1086,8 +1082,6 @@ async fn readable_source(
     Ok(Some(HeadSource {
         repo_id: source.id,
         path: repo_root.join(format!("{owner}/{}.git", source.name)),
-        owner,
-        repo_name: source.name.clone(),
     }))
 }
 

@@ -5390,6 +5390,7 @@ dependencies = [
  "rg-http",
  "rg-mcp",
  "rg-runner",
+ "same-file",
  "sea-orm",
  "sea-orm-migration",
  "serde",

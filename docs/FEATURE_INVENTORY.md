@@ -14,6 +14,7 @@ Paths below are relative to `crates/` unless stated otherwise.
 | Smart Protocol V1 and V2 | ✅ | `rg-git/src/protocol/`: pkt-line, sideband, pack handling |
 | HTTPS and SSH | ✅ 🔒 | `rg-http/src/lib.rs`, `rg-ssh/`; SSH public-key authentication |
 | Git request body limits | ✅ 🔒 | `rg-http/src/routes.rs` |
+| Limit on git requests that wait on the disk | ✅ 🔒 | `rg-core/src/git_sessions.rs` (`GitBodyRoom`): two pushes and two fetches for each core, at least 8 of each, half for one account; pushes over HTTP and SSH share it; `rg-git/src/protocol/pace.rs`: 60 s and 1 s for each 16 KiB |
 | Git subprocess timeout and termination | ✅ 🔒 | `rg-git/src/cli_gateway.rs`; default 120 seconds; the clone, fetch or push of an import or a mirror is stopped after 5 minutes without progress (`[timeouts].remote_transfer_idle_secs`) or 5 hours in all (`remote_transfer_secs`), and at once when the server stops |
 | Stream wall-clock limit | ✅ 🔒 | `rg-http/src/git_http.rs`, `rg-ssh/src/lib.rs`; `[timeouts].git_stream_secs`, default 300, 0 disables |
 | Idle stream limit | ✅ 🔒 | `rg-git/src/io_timeout.rs`, HTTP and SSH call sites; `[timeouts].git_idle_secs`, default 30, 0 disables; over HTTP it covers clone, fetch and push |

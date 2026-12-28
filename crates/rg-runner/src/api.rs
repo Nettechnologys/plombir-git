@@ -9,6 +9,7 @@ pub use rg_process::claimed_job::ClaimedJob;
 use rg_process::claimed_job::{
     format_held_jobs, CONTAINERS_ONLY_HEADER, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER,
 };
+use rg_process::packing::{Deadline, Stop, StopOnDrop};
 
 use crate::workspace::{
     cache_archive_path, cache_download_spool_path, job_workspace_path,
@@ -1309,15 +1310,18 @@ fn pack_cache_archive(
     paths: &[String],
     archive: &std::path::Path,
     most: Option<u64>,
+    stop: &rg_process::packing::Stop,
 ) -> Result<u64> {
     let file = std::fs::File::create(archive)
         .with_context(|| format!("failed to create the cache archive `{}`", archive.display()))?;
     let file = rg_process::archive_limit::Limited::new(file, most);
-    let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?;
-    for path in paths {
-        builder
-            .append_declared(path)
-            .with_context(|| format!("failed to add `{path}` to the cache archive"))?;
+    let mut builder =
+        rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
+    let kept = builder
+        .append_declared(paths)
+        .context("failed to add to the cache archive")?;
+    if let Some(why) = kept.is_no_cache(paths) {
+        anyhow::bail!(why);
     }
     let mut file = builder.finish()?;
     use std::io::Write;
@@ -1333,9 +1337,76 @@ fn pack_cache_archive(
     Ok(len)
 }
 
+/// A job that the server does not count as this runner's any more.
+#[derive(Debug)]
+pub(crate) struct Canceled;
+
+impl std::fmt::Display for Canceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the job was canceled on the server")
+    }
+}
+
+impl std::error::Error for Canceled {}
+
+/// What a cache or an artifact of a job may take to be packed.
+#[derive(Debug, Clone, Copy)]
+pub struct PackingLimits {
+    /// Of the bytes of its archive.
+    pub most: Option<u64>,
+    /// The end of the time of its job.
+    pub deadline: Deadline,
+    /// How often the server is asked meanwhile whether the job is this runner's.
+    pub liveness_interval: std::time::Duration,
+}
+
+impl Default for PackingLimits {
+    /// None but that the job is still this runner's.
+    fn default() -> Self {
+        Self {
+            most: None,
+            deadline: Deadline::of_a_job(0),
+            liveness_interval: crate::commands::JOB_LIVENESS_INTERVAL,
+        }
+    }
+}
+
+impl PackingLimits {
+    /// What `work` makes of `archive`, on a thread of its own. The time of the job and
+    /// its cancellation stop it, and it leaves no archive behind that is not whole.
+    pub(crate) async fn pack<T: Send + 'static>(
+        self,
+        (client, server, runner_id, job, token): (&reqwest::Client, &str, i64, ClaimedJob, &str),
+        archive: &std::path::Path,
+        work: impl FnOnce(&std::path::Path, Option<u64>, &Stop) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let packing = StopOnDrop::default();
+        let stop = packing.stop();
+        let archive = archive.to_path_buf();
+        let packed = tokio::task::spawn_blocking(move || {
+            let packed = work(&archive, self.most, &stop);
+            if packed.is_err() {
+                // Nobody may be waiting for this any more. It is not there when it could
+                // not be made.
+                std::fs::remove_file(&archive).ok();
+            }
+            packed
+        });
+        let in_time = self.deadline.within(packed);
+        let owned = crate::commands::while_job_is_owned(in_time, self.liveness_interval, || {
+            job_liveness(client, server, runner_id, job, token)
+        });
+        match owned.await {
+            None => Err(Canceled.into()),
+            Some(Err(late)) => Err(late.into()),
+            Some(Ok(packed)) => packed.context("the packing panicked")?,
+        }
+    }
+}
+
 /// Pack `paths` and hand them to the server as the cache `key`, unless they are
-/// more than `most` bytes: then nothing is sent and the error is a
-/// [`rg_process::archive_limit::TooLarge`].
+/// more than `limits` allow: then nothing is sent and the error is a
+/// [`rg_process::archive_limit::TooLarge`] or a [`rg_process::packing::OutOfTime`].
 #[allow(clippy::too_many_arguments)]
 pub async fn save_cache(
     client: &reqwest::Client,
@@ -1346,26 +1417,22 @@ pub async fn save_cache(
     key: &str,
     paths: &[String],
     workspace: &std::path::Path,
-    most: Option<u64>,
+    limits: PackingLimits,
 ) -> Result<()> {
     let job = job.into();
     let job_id = job.id;
     let archive = cache_archive_path(workspace);
     let paths = paths.to_vec();
     let pack_workspace = workspace.to_path_buf();
-    let pack_archive = archive.clone();
-    let packed = tokio::task::spawn_blocking(move || {
-        pack_cache_archive(&pack_workspace, &paths, &pack_archive, most)
-    })
-    .await;
-    let outcome = match packed {
-        Ok(Ok(len)) => {
+    let about = (client, server, runner_id, job, token);
+    let packed = limits.pack(about, &archive, move |archive, most, stop| {
+        pack_cache_archive(&pack_workspace, &paths, archive, most, stop)
+    });
+    let outcome = match packed.await {
+        Ok(len) => {
             upload_cache_archive(client, server, runner_id, job, token, key, &archive, len).await
         }
-        Ok(Err(error)) => Err(error),
-        Err(error) => Err(anyhow::anyhow!(
-            "packing the cache archive panicked: {error}"
-        )),
+        Err(error) => Err(error),
     };
     // The packed archive is this save's alone and nothing else ever reads it,
     // so it goes whether the upload succeeded or not.
@@ -1729,8 +1796,14 @@ mod tests {
         };
 
         let archive = output.path().join("target.tar");
-        pack_cache_archive(&workspace, &["target".to_string()], &archive, None)
-            .expect("target must pack");
+        pack_cache_archive(
+            &workspace,
+            &["target".to_string()],
+            &archive,
+            None,
+            &Default::default(),
+        )
+        .expect("target must pack");
         assert!(
             !carries_secret(&archive),
             "the cache carries a file a symlink inside `target` points at"
@@ -1740,8 +1813,14 @@ mod tests {
             let archive = output
                 .path()
                 .join(format!("{}.tar", declared.replace('/', "-")));
-            let error = pack_cache_archive(&workspace, &[declared.to_string()], &archive, None)
-                .expect_err("a declared path resolving out of the workspace must be refused");
+            let error = pack_cache_archive(
+                &workspace,
+                &[declared.to_string()],
+                &archive,
+                None,
+                &Default::default(),
+            )
+            .expect_err("a declared path resolving out of the workspace must be refused");
             assert!(
                 format!("{error:#}").contains("leaves the CI workspace"),
                 "{declared}: {error:#}"
@@ -2358,6 +2437,13 @@ mod archive_upload_tests {
         RecordingServer { url, seen }
     }
 
+    fn of_size(most: Option<u64>) -> super::PackingLimits {
+        super::PackingLimits {
+            most,
+            ..Default::default()
+        }
+    }
+
     /// The archive travels as a length-declared stream off the disk.
     ///
     /// Two things are asserted together on purpose. The body must arrive whole —
@@ -2383,7 +2469,7 @@ mod archive_upload_tests {
             "deps-v1",
             &["target".to_string()],
             &workspace,
-            None,
+            of_size(None),
         )
         .await
         .expect("the cache upload must succeed");
@@ -2439,7 +2525,7 @@ mod archive_upload_tests {
             "deps-v1",
             &["target".to_string()],
             &workspace,
-            Some(64 * 1024),
+            of_size(Some(64 * 1024)),
         )
         .await
         .expect_err("an archive past the limit must not be uploaded");
@@ -2466,16 +2552,29 @@ mod archive_upload_tests {
         let paths = ["out".to_string()];
         let most = 64 * 1024;
 
-        let of_a_cache = super::pack_cache_archive(&workspace, &paths, &archive, Some(most));
+        let of_a_cache = super::pack_cache_archive(
+            &workspace,
+            &paths,
+            &archive,
+            Some(most),
+            &Default::default(),
+        );
         assert!(rg_process::archive_limit::refusal(&of_a_cache.unwrap_err()).is_some());
         assert!(std::fs::metadata(&archive).unwrap().len() <= most);
 
-        let of_an_artifact =
-            crate::executor::pack_artifact(&workspace, &paths, &archive, Some(most));
+        let of_an_artifact = crate::executor::pack_artifact(
+            &workspace,
+            &paths,
+            &archive,
+            Some(most),
+            &Default::default(),
+        );
         assert!(rg_process::archive_limit::refusal(&of_an_artifact.unwrap_err()).is_some());
         assert!(std::fs::metadata(&archive).unwrap().len() <= most);
 
-        let len = super::pack_cache_archive(&workspace, &paths, &archive, None).unwrap();
+        let len =
+            super::pack_cache_archive(&workspace, &paths, &archive, None, &Default::default())
+                .unwrap();
         assert!(len > 4 * 1024 * 1024);
         assert_eq!(std::fs::metadata(&archive).unwrap().len(), len);
     }

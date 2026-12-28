@@ -18,8 +18,7 @@ use tokio::io::AsyncWriteExt;
 use rg_core::lfs::activity::UploadActivity;
 use rg_git::io_timeout::{is_idle_timeout, IdleTimeout, PeerRest};
 use rg_git::protocol::receive_pack::{
-    handle_receive_pack_stream_with_rejections, AdmitPush, AppliedRefUpdates, PushPolicy,
-    ReceivePackOutcome, RefUpdate, ReloadPolicy, ReloadedPolicy,
+    AppliedRefUpdates, ArrivedPush, PushPolicy, ReceivePackOutcome, RefUpdate,
 };
 use rg_git::protocol::upload_pack::handle_upload_pack_stream;
 use rg_git::protocol::v2::handle_v2_stream;
@@ -27,7 +26,7 @@ use rg_git::protocol::v2::handle_v2_stream;
 /// Wall-clock guard around a streaming git protocol handler.
 ///
 /// The SSH stream handlers (`handle_upload_pack_stream`, `handle_v2_stream`,
-/// `handle_receive_pack_stream_with_rejections`) each spawn a `git`
+/// [`ArrivedPush`]) each spawn a `git`
 /// subprocess via [`rg_git::cli_gateway::GitCommandGateway::spawn_async`],
 /// which only sets `kill_on_drop(true)` and asks the caller to bound the I/O
 /// loop. Without a bound a hung or pathologically slow git process holds the
@@ -732,6 +731,22 @@ const ACCEPT_PAUSE_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 /// for a client without failing.
 const ACCEPT_RECOVERED: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// A connection that sends what is written to it at once: an answer over SSH is
+/// many small writes, and TCP would hold each back until the one before it is
+/// acknowledged.
+///
+/// russh does this for the sockets it accepts itself, if its `nodelay` is set. These
+/// are accepted here.
+async fn accept(
+    listener: &tokio::net::TcpListener,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    let (socket, peer) = listener.accept().await?;
+    if let Err(error) = socket.set_nodelay(true) {
+        tracing::debug!(%peer, %error, "cannot turn off the delay of small writes");
+    }
+    Ok((socket, peer))
+}
+
 /// The next connection from `accept`, through the failures that pass.
 ///
 /// `accept()` fails for reasons that are not the listener's: the client hung up
@@ -1070,7 +1085,7 @@ impl SshServer {
         loop {
             let (socket, peer) = tokio::select! {
                 _ = stop.recv() => return Ok(()),
-                accepted = next_connection(|| listener.accept()) => accepted?,
+                accepted = next_connection(|| accept(listener)) => accepted?,
             };
             let Some(slot) = self.connections.try_open(peer.ip(), self.limits.per_source) else {
                 tracing::warn!(
@@ -1292,6 +1307,18 @@ impl Drop for SshHandler {
 const PUSH_UNDER_MAINTENANCE: &str =
     "Instance is in maintenance mode. SSH push is disabled; read-only access only.";
 
+const PUSH_TO_A_FORMER_ADDRESS: &str =
+    "The repository was renamed or moved while the push was under way. Nothing was written; \
+     push to its present address.";
+
+/// Where the refs of a push are written, and what it may do there.
+struct PlaceOfPush {
+    directory: PathBuf,
+    /// The repository stays there for as long as this is held.
+    lock: rg_core::operation_lock::OperationLock,
+    policy: PushPolicy,
+}
+
 /// A push whose channel is open: the questions its `exec` was admitted by, asked
 /// again when all of it has been read (card_d0cf6b7ec459).
 ///
@@ -1318,13 +1345,75 @@ impl std::fmt::Debug for OpenPush {
 }
 
 impl OpenPush {
-    async fn policy(&self) -> std::result::Result<PushPolicy, GitServiceError> {
+    /// Keep the repository of the push where it is, and answer what the push may do
+    /// there now, or why nothing any more, in words for the pusher. An error is the
+    /// server's failure.
+    ///
+    /// Nobody renames, moves or deletes the repository while the lock is held, so its
+    /// directory stays its own.
+    async fn kept_in_place(&self) -> Result<std::result::Result<PlaceOfPush, String>> {
+        let kept = rg_core::repo::service::keep_storage_for_upload(
+            &self.shared.db,
+            &self.shared.repo_root,
+            self.repo_id,
+        );
+        let place = match kept.await {
+            Ok(place) => place,
+            Err(error) => {
+                let told = rg_core::error::client_facing_message(&error);
+                let Some(told) = told else {
+                    return Err(error.context("the repository could not be kept in place"));
+                };
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    repo_path = %self.repo_path,
+                    "SSH push refused: its repository could not be kept in place"
+                );
+                return Ok(Err(told));
+            }
+        };
+        match self.policy(&place.owner, &place.name).await {
+            Ok(policy) => Ok(Ok(PlaceOfPush {
+                directory: self
+                    .shared
+                    .repo_root
+                    .join(&place.owner)
+                    .join(format!("{}.git", place.name)),
+                lock: place.lock,
+                policy,
+            })),
+            Err(GitServiceError::ServerUnavailable(error)) => {
+                Err(error.context("the push could not be authorized again"))
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error.log_detail(),
+                    class = %error.class(),
+                    identity = ?self.identity,
+                    repo_path = %self.repo_path,
+                    "SSH push refused: what let it in is gone since it began"
+                );
+                Ok(Err(error.client_message().to_string()))
+            }
+        }
+    }
+
+    /// What the push may do in its repository, which is `owner`/`name` now.
+    async fn policy(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> std::result::Result<PushPolicy, GitServiceError> {
         let db = &*self.shared.db;
         let service = "git-receive-pack";
-        let repo =
-            authorize_git_service(db, service, &self.repo_path, Some(&self.identity)).await?;
+        let address = format!("{owner}/{name}.git");
+        let repo = authorize_git_service(db, service, &address, Some(&self.identity)).await?;
         if repo.id != self.repo_id {
             return Err(GitServiceError::RepositoryNotFound);
+        }
+        let opened = parse_repo_owner_name(&self.repo_path).ok();
+        if opened != Some((owner.to_owned(), name.to_owned())) {
+            return Err(GitServiceError::NotOffered(PUSH_TO_A_FORMER_ADDRESS));
         }
         if self.shared.instance_settings.get(db).await.maintenance_mode {
             return Err(GitServiceError::NotOffered(PUSH_UNDER_MAINTENANCE));
@@ -1333,33 +1422,57 @@ impl OpenPush {
     }
 }
 
-impl ReloadPolicy for OpenPush {
-    fn reload(&self) -> ReloadedPolicy<'_> {
-        Box::pin(async move {
-            match self.policy().await {
-                Ok(policy) => Ok(Ok(policy)),
-                Err(GitServiceError::ServerUnavailable(error)) => {
-                    Err(error.context("the push could not be authorized again"))
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error.log_detail(),
-                        class = %error.class(),
-                        identity = ?self.identity,
-                        repo_path = %self.repo_path,
-                        "SSH push refused: what let it in is gone since it began"
-                    );
-                    Ok(Err(error.client_message().to_string()))
-                }
-            }
-        })
+/// Receive a push and write it to its repository, whose directory was `opened` when it
+/// was let in.
+///
+/// It arrives in its client's time, and nothing of it is in the repository meanwhile,
+/// which can be renamed. Then the repository is kept in place until the refs are
+/// written, not until the client has heard of it. If the time of the push is up before
+/// that, the step that still writes keeps it.
+async fn receive_push(
+    opened: &std::path::Path,
+    stream: &mut IdleTimeout<ChannelStream<Msg>>,
+    policy: PushPolicy,
+    push: &OpenPush,
+    applied: &AppliedRefUpdates,
+    session: &PlaceForPush,
+) -> Result<ReceivePackOutcome> {
+    let staging = rg_core::staging::StagingArea::GitRequests.path_in(&push.shared.repo_root);
+    let find_room = || {
+        let room = &rg_core::git_sessions::GitBodyRoom::global().pushes;
+        let place = room.try_acquire(session.source);
+        place.map_err(|saturated| saturated.client_message().to_string())
+    };
+    let idle_secs = push.shared.git_idle_timeout_secs;
+    let mut arrived =
+        ArrivedPush::receive(opened, stream, &staging, &policy, idle_secs, find_room).await?;
+    if arrived.is_pending() {
+        if let Err(saturated) = session.take() {
+            arrived.refuse(saturated.client_message().to_string());
+        }
     }
+    let place = if arrived.is_pending() {
+        push.kept_in_place().await?.map(Some)
+    } else {
+        Ok(None)
+    };
+    let published = match place {
+        Ok(Some(place)) => {
+            let publish = arrived.publish(&place.directory, &place.policy, applied);
+            place.lock.scope_with_steps(publish).await?
+        }
+        Ok(None) => arrived.publish(opened, &policy, applied).await?,
+        Err(reason) => {
+            arrived.refuse(reason);
+            arrived.publish(opened, &policy, applied).await?
+        }
+    };
+    Ok(published.report(stream).await)
 }
 
-/// The place of a push among the git sessions, taken when its client has sent
-/// its commands: before that no `git` runs for it. The session holds it to its
-/// end, past a handler that ran out of time, for its refs may still be moving.
-#[derive(Debug)]
+/// The place of a push among the git sessions, taken when all of it is there: before
+/// that no `git` runs for it, and it arrives in its client's time. The session holds it
+/// to its end, past a handler that ran out of time, for its refs may still be moving.
 struct PlaceForPush {
     source: Option<rg_core::git_sessions::SessionSource>,
     taken: std::sync::Mutex<Option<rg_core::git_sessions::GitSessionPermit>>,
@@ -1372,13 +1485,9 @@ impl PlaceForPush {
             taken: std::sync::Mutex::default(),
         }
     }
-}
 
-impl AdmitPush for PlaceForPush {
-    fn admit(&self) -> std::result::Result<(), String> {
-        let permit = rg_core::git_sessions::global()
-            .try_acquire(self.source)
-            .map_err(|saturated| saturated.client_message().to_string())?;
+    fn take(&self) -> std::result::Result<(), rg_core::git_sessions::GitSessionsSaturated> {
+        let permit = rg_core::git_sessions::global().try_acquire(self.source)?;
         *self
             .taken
             .lock()
@@ -1388,20 +1497,21 @@ impl AdmitPush for PlaceForPush {
 }
 
 /// Per-push state the `git-receive-pack` branch needs beyond the byte stream:
-/// the policy enforced before the refs move, and the `owner`/`repo` the
-/// post-push hooks are keyed on.
+/// the policy enforced before the refs move, and the repository the post-push
+/// hooks are for.
 struct ReceivePackContext {
     /// Loaded by the same function the HTTP transport calls — mirror, branch
-    /// and tag protection, other people's LFS locks.
+    /// and tag protection, other people's LFS locks. The one that counts is loaded
+    /// again when the push is all there.
     policy: PushPolicy,
+    open: OpenPush,
     /// Pusher's user id, or `None` for a deploy key (protection rules treat an
     /// unidentified actor as "not on any allow-list").
     actor_id: Option<i64>,
     /// The LFS uploads into the repository: the push's own `pre-push` hook
     /// makes them, and the push is waited for as long as they go on.
     uploads: Arc<UploadActivity>,
-    owner: String,
-    repo_name: String,
+    repo_id: i64,
 }
 
 /// What spoke for an account on this connection — and therefore what can take
@@ -1934,7 +2044,7 @@ impl Handler for SshHandler {
             }
         }
 
-        let mut receive_pack_context = if service == "git-receive-pack" {
+        let receive_pack_context = if service == "git-receive-pack" {
             match load_receive_pack_context(
                 &self.shared,
                 repo.id,
@@ -1992,19 +2102,14 @@ impl Handler for SshHandler {
         // charged to the account (or, for a deploy key, to the address):
         // without it one connection multiplexing channels ran a git process
         // per channel, with no ceiling (card_b14a241b1e18). A push takes it when
-        // its client has spoken, and until then only a place among the open ones.
+        // all of it is there, and until then only a place among the open ones.
         let source = rg_core::git_sessions::SessionSource::of(
             self.authenticated_identity
                 .as_ref()
                 .and_then(AuthenticatedIdentity::user_id),
             self.peer.map(|peer| peer.ip()),
         );
-        let place_for_push = receive_pack_context.as_mut().map(|context| {
-            let place = Arc::new(PlaceForPush::of(source));
-            context.policy.admission = Some(place.clone());
-            place
-        });
-        let limiter = if place_for_push.is_some() {
+        let limiter = if receive_pack_context.is_some() {
             &self.shared.open_pushes
         } else {
             rg_core::git_sessions::global()
@@ -2051,10 +2156,7 @@ impl Handler for SshHandler {
         // into the streaming future below.
         let post_push = self.shared.post_push.clone();
         let hook_db = self.shared.db.clone();
-        let hook_repo_path = repo_full_path.clone();
-        let hook_target = receive_pack_context
-            .as_ref()
-            .map(|context| (context.owner.clone(), context.repo_name.clone()));
+        let hook_repo_id = receive_pack_context.as_ref().map(|context| context.repo_id);
         // The pushing account, for the watch fan-out inside the hooks. `None`
         // for a deploy key, which speaks for a repository rather than a person.
         let hook_pusher_id = receive_pack_context
@@ -2071,7 +2173,7 @@ impl Handler for SshHandler {
         self.shared.git_sessions.spawn(async move {
             // All live exactly as long as the git session.
             let _place = place;
-            let _place_for_push = place_for_push;
+            let session_of_push = PlaceForPush::of(source);
             let _live_exec = live_exec;
             tracing::info!(%service_name, path = %repo_full_path.display(), "Starting git SSH session");
 
@@ -2132,11 +2234,13 @@ impl Handler for SshHandler {
                         // arm either (card_6cb7471a52b2).
                         let context = receive_pack_context
                             .context("receive-pack accepted without its protection context")?;
-                        let outcome = handle_receive_pack_stream_with_rejections(
+                        let outcome = receive_push(
                             &repo_full_path,
                             &mut stream,
                             context.policy,
+                            &context.open,
                             &applied,
+                            &session_of_push,
                         )
                         .await?;
                         Ok(Some(outcome))
@@ -2210,17 +2314,15 @@ impl Handler for SshHandler {
             // Outside the `result` branch by design — see `split_git_session`:
             // a push that landed owes these hooks even when the client is about
             // to get exit 1 for a report-status that never reached it.
-            if let (Some(ref_updates), Some(hooks), Some((owner, repo_name))) =
-                (applied_ref_updates, post_push, hook_target)
+            if let (Some(ref_updates), Some(hooks), Some(repo_id)) =
+                (applied_ref_updates, post_push, hook_repo_id)
             {
                 let delivery_tracker = hooks.delivery_tracker.clone();
                 delivery_tracker.spawn(async move {
                     hooks
                         .run(
                             &hook_db,
-                            &hook_repo_path,
-                            &owner,
-                            &repo_name,
+                            repo_id,
                             hook_pusher_id,
                             &ref_updates,
                         )
@@ -3063,22 +3165,18 @@ async fn load_receive_pack_context(
 ) -> std::result::Result<ReceivePackContext, GitServiceError> {
     let identity = identity.ok_or(GitServiceError::AuthenticationRequired)?;
     let actor_id = identity.user_id();
-    let (owner, repo_name) =
-        parse_repo_owner_name(repo_path).map_err(|_| GitServiceError::RepositoryNotFound)?;
-    let mut policy = load_push_policy(shared, repo_id, actor_id).await?;
-    policy.reload = Some(Arc::new(OpenPush {
-        shared: shared.clone(),
-        identity: identity.clone(),
-        repo_path: repo_path.to_string(),
-        repo_id,
-    }));
 
     Ok(ReceivePackContext {
-        policy,
+        policy: load_push_policy(shared, repo_id, actor_id).await?,
+        open: OpenPush {
+            shared: shared.clone(),
+            identity: identity.clone(),
+            repo_path: repo_path.to_string(),
+            repo_id,
+        },
         actor_id,
         uploads: UploadActivity::of(repo_id),
-        owner,
-        repo_name,
+        repo_id,
     })
 }
 
@@ -4107,6 +4205,16 @@ mod tests {
         ] {
             assert!(!error.is_the_clients_doing(), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_connection_sends_what_is_written_to_it_at_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _peer) = super::accept(&listener).await.unwrap();
+        assert!(socket.nodelay().unwrap());
     }
 
     /// card_fe9146a4f067: which failures of `accept()` pass, how long they are

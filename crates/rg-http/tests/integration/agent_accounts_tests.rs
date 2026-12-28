@@ -10,11 +10,12 @@
 
 use std::path::Path;
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 
 use crate::common::{
-    build_test_app_state_with, register_full, register_user, setup_test_db, wait_for_listener,
-    StateOverrides,
+    build_test_app_state_with,
+    name_swap::{assert_never_theirs, OURS, THEIRS},
+    register_full, register_user, setup_test_db, wait_for_listener, StateOverrides,
 };
 
 fn git(args: &[&str], cwd: Option<&Path>) {
@@ -2341,5 +2342,132 @@ async fn a_token_cannot_be_created_already_expired() {
             )
             .await;
         assert_eq!(status, 201, "{path}: {body}");
+    }
+}
+
+/// card_ac5403574079: the allow-list of a token and the gate behind it are about
+/// one repository. The name in the path passes from one to another all the time
+/// here, and the person may read both, but the token was issued for the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confined_token_never_reaches_the_repository_that_took_the_name() {
+    let f = fixture(StateOverrides::default()).await;
+    let (status, own) = f
+        .post(
+            &f.alice,
+            "/users/tokens",
+            serde_json::json!({
+                "name": "confined", "scopes": "repo", "repositories": ["alice/app"],
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "{own}");
+    let token = own["token"].as_str().unwrap();
+
+    let mut ids = Vec::new();
+    for (repo, mark) in [("app", OURS), ("other", THEIRS)] {
+        let at = format!("/repos/alice/{repo}");
+        let described = f
+            .http
+            .patch(format!("{}/api/v1{at}", f.base))
+            .bearer_auth(&f.alice)
+            .json(&serde_json::json!({ "description": mark }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(described.status(), 200);
+        let (status, lock) = f
+            .post(
+                &f.alice,
+                &format!("{at}/lfs/locks"),
+                serde_json::json!({ "path": mark }),
+            )
+            .await;
+        assert_eq!(status, 201, "{lock}");
+        let published = f
+            .http
+            .post(format!(
+                "{}/api/v1{at}/packages/generic/publish?name={mark}&version=1.0.0",
+                f.base
+            ))
+            .bearer_auth(&f.alice)
+            .header("Content-Disposition", "attachment; filename=\"file.bin\"")
+            .body("the bytes")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(published.status(), 201);
+        let id = f.get_json(&f.alice, &at).await["id"].as_i64().unwrap();
+        rg_db::entities::pipeline::ActiveModel {
+            repo_id: Set(id),
+            commit_sha: Set("0".repeat(40)),
+            ref_name: Set(format!("refs/heads/{mark}")),
+            status: Set("success".to_string()),
+            trigger_type: Set("push".to_string()),
+            ..Default::default()
+        }
+        .insert(&f.db)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+
+    let api = |method, path: &str| {
+        f.http
+            .request(method, format!("{}/api/v1{path}", f.base))
+            .bearer_auth(token)
+    };
+    let (get, post) = (reqwest::Method::GET, reqwest::Method::POST);
+    let requests = [
+        ("REST", api(get.clone(), "/repos/alice/app")),
+        (
+            "packages",
+            api(get.clone(), "/repos/alice/app/packages/generic/list"),
+        ),
+        ("LFS locks", api(get, "/repos/alice/app/lfs/locks")),
+        (
+            "LFS lock check",
+            api(post.clone(), "/repos/alice/app/lfs/locks/verify").json(&serde_json::json!({})),
+        ),
+        (
+            "MCP",
+            api(post, "/mcp").json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "list_pipelines",
+                    "arguments": { "owner": "alice", "repo": "app" },
+                },
+            })),
+        ),
+    ];
+
+    assert_never_theirs(&f.db, [ids[0], ids[1]], requests.into(), Vec::new()).await;
+}
+
+/// A confined token may use every spelling of the address that the gate reads as
+/// its repository.
+#[tokio::test]
+async fn a_confined_token_reads_an_address_as_the_gate_does() {
+    let f = fixture(StateOverrides::default()).await;
+    let (status, own) = f
+        .post(
+            &f.alice,
+            "/users/tokens",
+            serde_json::json!({
+                "name": "confined", "scopes": "repo", "repositories": ["alice/app"],
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "{own}");
+    for token in [f.alice.as_str(), own["token"].as_str().unwrap()] {
+        for (address, status) in [("alice/%61pp", 200), ("alice/%62pp", 404)] {
+            let answer = f
+                .http
+                .get(format!("{}/api/v1/repos/{address}", f.base))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), status, "{address}");
+        }
     }
 }

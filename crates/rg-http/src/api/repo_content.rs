@@ -2410,7 +2410,12 @@ pub async fn create_or_update_file(
             let new_sha = outcome.commit_sha;
 
             spawn_post_push_hooks_for_edit(
-                &state, repo_path, &owner, &repo, &branch, &old_sha, &new_sha, user.id,
+                &state,
+                repo_model.id,
+                &branch,
+                &old_sha,
+                &new_sha,
+                user.id,
             );
 
             (
@@ -2477,7 +2482,6 @@ pub async fn delete_file(
     };
 
     let branch = params.branch.unwrap_or(repo_model.default_branch.clone());
-    let repo_path = state.repo_root.join(format!("{}/{}.git", owner, repo));
 
     // Call business logic
     match rg_core::repo::service::delete_file(
@@ -2503,7 +2507,12 @@ pub async fn delete_file(
             let new_sha = outcome.commit_sha;
 
             spawn_post_push_hooks_for_edit(
-                &state, repo_path, &owner, &repo, &branch, &old_sha, &new_sha, user.id,
+                &state,
+                repo_model.id,
+                &branch,
+                &old_sha,
+                &new_sha,
+                user.id,
             );
 
             (
@@ -2582,7 +2591,6 @@ pub async fn create_branch(
         .from
         .unwrap_or_else(|| repo_model.default_branch.clone());
     let db = state.db.clone();
-    let path_for_task = repo_path.clone();
     let repo_id = repo_model.id;
     let branch = req.name;
     let (path_to_check, name) = (repo_path.clone(), branch.clone());
@@ -2594,10 +2602,10 @@ pub async fn create_branch(
         return AppError::from(e).into_response();
     }
     match state
-        .run_ref_change(repo_path, owner, repo, actor_id, async move {
+        .run_ref_change(repo_id, actor_id, async move {
             rg_core::repo::refs::create_branch(
                 &db,
-                &path_for_task,
+                &repo_path,
                 repo_id,
                 Some(actor_id),
                 &branch,
@@ -2655,18 +2663,11 @@ pub async fn delete_branch(
         Err(e) => return e.into_response(),
     };
     let db = state.db.clone();
-    let path_for_task = repo_path.clone();
     let repo_id = repo_model.id;
     let deleted = state
-        .run_ref_change(repo_path, owner, repo, actor_id, async move {
-            rg_core::repo::refs::delete_branch(
-                &db,
-                &path_for_task,
-                repo_id,
-                Some(actor_id),
-                &branch,
-            )
-            .await
+        .run_ref_change(repo_id, actor_id, async move {
+            rg_core::repo::refs::delete_branch(&db, &repo_path, repo_id, Some(actor_id), &branch)
+                .await
         })
         .await;
     finish_ref_deletion(deleted)
@@ -2706,12 +2707,10 @@ pub async fn delete_tag(
         Err(e) => return e.into_response(),
     };
     let db = state.db.clone();
-    let path_for_task = repo_path.clone();
     let repo_id = repo_model.id;
     let deleted = state
-        .run_ref_change(repo_path, owner, repo, actor_id, async move {
-            rg_core::repo::refs::delete_tag(&db, &path_for_task, repo_id, Some(actor_id), &tag)
-                .await
+        .run_ref_change(repo_id, actor_id, async move {
+            rg_core::repo::refs::delete_tag(&db, &repo_path, repo_id, Some(actor_id), &tag).await
         })
         .await;
     finish_ref_deletion(deleted)
@@ -2799,9 +2798,7 @@ const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 #[allow(clippy::too_many_arguments)]
 fn spawn_post_push_hooks_for_edit(
     state: &AppState,
-    repo_path: std::path::PathBuf,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     branch: &str,
     old_sha: &str,
     new_sha: &str,
@@ -2809,7 +2806,7 @@ fn spawn_post_push_hooks_for_edit(
 ) {
     if new_sha.is_empty() || new_sha == ZERO_SHA || new_sha == old_sha {
         tracing::warn!(
-            repo = %format!("{owner}/{repo}"),
+            repo_id,
             branch = %branch,
             old_sha = %old_sha,
             new_sha = %new_sha,
@@ -2820,9 +2817,7 @@ fn spawn_post_push_hooks_for_edit(
     }
 
     state.spawn_post_push_hooks(
-        repo_path,
-        owner.to_string(),
-        repo.to_string(),
+        repo_id,
         Some(pusher_id),
         // Inside the request that made the commit: an agent run's editor commit
         // starts no pipeline by itself (ADR-0001 D4).

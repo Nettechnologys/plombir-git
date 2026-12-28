@@ -816,6 +816,30 @@ pub async fn get_job(db: &impl ConnectionTrait, id: i64) -> Result<Option<pipeli
         .context("db: get job")
 }
 
+/// [`get_job`] without what the job logged: `log` is `None`, whatever the row has.
+///
+/// The log of a finished attempt may have eight megabytes, and most of who asks for a
+/// job wants its status, its runner or its stage. This is what they ask for.
+pub async fn get_job_without_log(
+    db: &impl ConnectionTrait,
+    id: i64,
+) -> Result<Option<pipeline_job::Model>> {
+    without_log(pipeline_job::Entity::find_by_id(id))
+        .one(db)
+        .await
+        .context("db: get job without its log")
+}
+
+/// The rows `jobs` selects, each with `None` for its log.
+pub(crate) fn without_log(jobs: Select<pipeline_job::Entity>) -> Select<pipeline_job::Entity> {
+    jobs.select_only()
+        .columns(
+            pipeline_job::Column::iter()
+                .filter(|column| !matches!(column, pipeline_job::Column::Log)),
+        )
+        .expr_as(Expr::cust("NULL"), pipeline_job::Column::Log.as_str())
+}
+
 /// Finalize a CI job-token proof while the job can still speak for its run.
 ///
 /// The caller has already checked the job's stage, pipeline and repository
@@ -828,6 +852,9 @@ pub async fn get_job(db: &impl ConnectionTrait, id: i64) -> Result<Option<pipeli
 /// claiming that token use edited the job. MySQL may report zero affected rows
 /// for it, so the scoped re-read — not `rows_affected` alone — is the portable
 /// success test.
+///
+/// The job comes without its log: `log` is `None`, whatever the row has
+/// ([`get_job_without_log`]).
 pub async fn finalize_ci_job_token_job(
     db: &DatabaseConnection,
     id: i64,
@@ -852,7 +879,7 @@ pub async fn finalize_ci_job_token_job(
                 .context("db: finalize CI job-token lifecycle")?;
 
             match update.rows_affected {
-                0 | 1 => pipeline_job::Entity::find_by_id(id)
+                0 | 1 => without_log(pipeline_job::Entity::find_by_id(id))
                     .filter(pipeline_job::Column::Status.is_in(TOKEN_BEARING_STATUSES))
                     .one(&transaction)
                     .await
@@ -1294,16 +1321,16 @@ async fn append_job_log_in_transaction(
     Ok(())
 }
 
-/// List jobs for a stage.
-pub async fn list_jobs_by_stage(
+/// List jobs for a stage without what they logged ([`get_job_without_log`]).
+pub async fn list_jobs_by_stage_without_logs(
     db: &impl ConnectionTrait,
     stage_id: i64,
 ) -> Result<Vec<pipeline_job::Model>> {
-    let mut jobs = pipeline_job::Entity::find()
+    let mut jobs = without_log(pipeline_job::Entity::find())
         .filter(pipeline_job::Column::StageId.eq(stage_id))
         .all(db)
         .await
-        .context("db: list jobs by stage")?;
+        .context("db: list jobs by stage without their logs")?;
     jobs.sort_by_key(pipeline_job::Model::place);
     Ok(jobs)
 }
@@ -1505,16 +1532,12 @@ pub async fn update_job_result(
     started_at: Option<chrono::NaiveDateTime>,
     finished_at: Option<chrono::NaiveDateTime>,
 ) -> Result<()> {
-    let model = pipeline_job::Entity::find_by_id(id)
-        .one(db)
-        .await
-        .context("db: find job for result update")?
-        .ok_or_else(|| anyhow::anyhow!("job {} not found", id))?;
-
-    let mut active: pipeline_job::ActiveModel = model.into();
-    active.status = Set(status.to_string());
-    active.exit_code = Set(exit_code);
-    active.updated_at = Set(Some(chrono::Utc::now().naive_utc()));
+    let mut active = pipeline_job::ActiveModel {
+        status: Set(status.to_string()),
+        exit_code: Set(exit_code),
+        updated_at: Set(Some(chrono::Utc::now().naive_utc())),
+        ..Default::default()
+    };
     if started_at.is_some() {
         active.started_at = Set(started_at);
     }
@@ -1524,7 +1547,14 @@ pub async fn update_job_result(
     if is_finished_pipeline_work(status) {
         active.live_log_next = Set(LIVE_LOG_IS_OVER);
     }
-    active.update(db).await.context("db: update job result")?;
+    // Not `active.update`, which answers with the row, its log included.
+    let updated = pipeline_job::Entity::update_many()
+        .set(active)
+        .filter(pipeline_job::Column::Id.eq(id))
+        .exec(db)
+        .await
+        .context("db: update job result")?;
+    anyhow::ensure!(updated.rows_affected == 1, "job {id} not found");
     if is_finished_pipeline_work(status) {
         let at = finished_at.unwrap_or_else(|| chrono::Utc::now().naive_utc());
         super::pipeline_step_ops::end_open_steps(db, &[id], at).await?;
@@ -1568,6 +1598,25 @@ pub async fn list_jobs_by_pipeline(
         .all(db)
         .await
         .context("db: list jobs by pipeline")?;
+    jobs.sort_by_key(pipeline_job::Model::place);
+    Ok(jobs)
+}
+
+/// [`list_jobs_by_pipeline`] without what the jobs logged ([`get_job_without_log`]).
+pub async fn list_jobs_by_pipeline_without_logs(
+    db: &DatabaseConnection,
+    pipeline_id: i64,
+) -> Result<Vec<pipeline_job::Model>> {
+    let stages = pipeline_stage::Entity::find()
+        .select_only()
+        .column(pipeline_stage::Column::Id)
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .into_query();
+    let mut jobs = without_log(pipeline_job::Entity::find())
+        .filter(pipeline_job::Column::StageId.in_subquery(stages))
+        .all(db)
+        .await
+        .context("db: list jobs by pipeline without their logs")?;
     jobs.sort_by_key(pipeline_job::Model::place);
     Ok(jobs)
 }
@@ -1933,7 +1982,7 @@ async fn skip_downstream_stages(db: &impl ConnectionTrait, failed_stage_id: i64)
         .into_iter()
         .filter(|stage| stage.stage_order > failed_stage.stage_order)
     {
-        let jobs = list_jobs_by_stage(db, stage.id).await?;
+        let jobs = list_jobs_by_stage_without_logs(db, stage.id).await?;
         if jobs
             .iter()
             .any(|job| matches!(job.status.as_str(), "assigned" | "running"))
@@ -1961,9 +2010,12 @@ async fn skip_downstream_stages(db: &impl ConnectionTrait, failed_stage_id: i64)
 /// Whether a stage after a failed one still holds a job that runs after a
 /// failure — what the in-process runner walks rather than skips.
 pub async fn stage_runs_after_failure(db: &impl ConnectionTrait, stage_id: i64) -> Result<bool> {
-    Ok(list_jobs_by_stage(db, stage_id).await?.iter().any(|job| {
-        job.when_condition == RUNS_AFTER_FAILURE_WHEN && !is_finished_pipeline_work(&job.status)
-    }))
+    Ok(list_jobs_by_stage_without_logs(db, stage_id)
+        .await?
+        .iter()
+        .any(|job| {
+            job.when_condition == RUNS_AFTER_FAILURE_WHEN && !is_finished_pipeline_work(&job.status)
+        }))
 }
 
 /// After a stage finishes, update pipeline status if all stages are done
@@ -2030,6 +2082,9 @@ pub fn decode_job_tags(raw: Option<&str>) -> std::result::Result<Vec<String>, se
 /// A job matches if:
 /// - It has no tags (any runner can pick it up)
 /// - OR every one of its tags matches one of the runner's labels
+///
+/// This and every other pick of a pending job comes without the log of its earlier
+/// attempts: `log` is `None`, whatever the row has ([`get_job_without_log`]).
 pub async fn find_pending_job_matching_labels(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -2091,7 +2146,8 @@ async fn first_pending_job(
 /// that `runner_labels` cover and `accept` takes, in the order of the queue.
 /// `accept` is asked only about jobs that could run now.
 ///
-/// Like every pick this is a candidate: the claim decides who gets it.
+/// Like every pick this is a candidate: the claim decides who gets it. It comes
+/// without its log ([`find_pending_job_matching_labels`]).
 pub async fn next_pending_job(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -2288,7 +2344,8 @@ fn labels_cover(job: &QueuedJob, runner_labels: &[String]) -> bool {
 
 /// The first of the jobs `ids` that `accept` takes; the first one it does not
 /// goes to `declined`, unless there is one already. A job somebody took since
-/// the page was read is passed over.
+/// the page was read is passed over. They come without their logs
+/// ([`get_job_without_log`]).
 async fn first_accepted(
     db: &DatabaseConnection,
     ids: Vec<i64>,
@@ -2298,7 +2355,7 @@ async fn first_accepted(
     if ids.is_empty() {
         return Ok(None);
     }
-    let jobs = pipeline_job::Entity::find()
+    let jobs = without_log(pipeline_job::Entity::find())
         .filter(pipeline_job::Column::Id.is_in(ids))
         .filter(pipeline_job::Column::Status.eq("pending"))
         .order_by_asc(pipeline_job::Column::Id)
@@ -2981,13 +3038,14 @@ pub async fn touch_held_jobs(
 }
 
 /// The unfinished jobs a runner was given, `silent_since` narrowing them to
-/// those nothing has been heard of since then.
+/// those nothing has been heard of since then. They come without their logs: `log`
+/// is `None`, whatever the row has ([`get_job_without_log`]).
 pub async fn open_jobs_of_runner(
     db: &impl ConnectionTrait,
     runner_id: i64,
     silent_since: Option<chrono::NaiveDateTime>,
 ) -> Result<Vec<pipeline_job::Model>> {
-    let mut open = pipeline_job::Entity::find()
+    let mut open = without_log(pipeline_job::Entity::find())
         .filter(pipeline_job::Column::RunnerId.eq(Some(runner_id)))
         .filter(pipeline_job::Column::Status.is_in(["assigned", "running"]))
         .order_by_asc(pipeline_job::Column::Id);
@@ -3010,6 +3068,8 @@ the issue to the bot again for a new run.";
 /// Fail `job`, in `tx`, with its pipeline, if it is an agent run's, instead of
 /// handing it back to the queue. `None` for any other job, and nothing is written
 /// of that one. The caller owes what the transition says as after any finish.
+/// It says that the job was not settled when the pipeline was over already: that
+/// end is somebody else's, and nothing was written here either.
 ///
 /// Every path that hands work back — a runner lost or stopped, a job stuck,
 /// an embedded runner shutting down — goes through here, because for an
@@ -3101,7 +3161,8 @@ pub enum HandBack {
     Queued,
     /// It is an agent run's, which has failed with it ([`fail_agent_run_job`]).
     Ended(Box<EndedJob>),
-    /// It was no longer what the caller had read, and nothing was written.
+    /// It was no longer what the caller had read, or an agent run's whose pipeline
+    /// was over already. Nothing was written.
     Left,
 }
 
@@ -3157,7 +3218,11 @@ async fn requeue_job<C: ConnectionTrait + TransactionTrait>(
     job.log_length -= 1;
     set_job_log_length(tx, job_id, job.log_length).await?;
     if let Some(transition) = fail_agent_run_job(tx, &job).await? {
-        return Ok(HandBack::Ended(Box::new(EndedJob { job, transition })));
+        return Ok(if transition.job_settled {
+            HandBack::Ended(Box::new(EndedJob { job, transition }))
+        } else {
+            HandBack::Left
+        });
     }
     if job.status == "running" {
         keep_attempt_log(tx, &job).await?;
@@ -3197,6 +3262,9 @@ async fn set_job_log_length(db: &impl ConnectionTrait, job_id: i64, length: i64)
 /// Close the log of the attempt `job` was on; see [`requeue_job`]. An attempt
 /// that printed nothing leaves nothing, and neither does one whose job has a
 /// kept log at its limit.
+///
+/// `job` is the whole row, as [`get_job`] reads it: of one read without its log, what
+/// the first attempt printed would be lost.
 async fn keep_attempt_log(db: &impl ConnectionTrait, job: &pipeline_job::Model) -> Result<()> {
     let steps = pipeline_job_step::Entity::find()
         .filter(pipeline_job_step::Column::JobId.eq(job.id))
@@ -3295,7 +3363,7 @@ fn may_have_an_open_log(job: &pipeline_job::Model) -> bool {
 /// job that has not started yet has only notes on why it waits, and those are to
 /// be replaced.
 pub async fn keep_log_of_a_lost_attempt(db: &DatabaseConnection, job_id: i64) -> Result<()> {
-    match get_job(db, job_id).await? {
+    match get_job_without_log(db, job_id).await? {
         Some(job) if may_have_an_open_log(&job) => {}
         _ => return Ok(()),
     }
@@ -3379,7 +3447,7 @@ impl<'a> ShownLines<'a> {
 }
 
 /// What the attempt `job` is on has put into the job's log so far: all of it, or
-/// more than `enough` bytes of it.
+/// more than `enough` bytes of it. `job` is the whole row, as for [`keep_attempt_log`].
 async fn own_log_of_attempt(
     db: &impl ConnectionTrait,
     job: &pipeline_job::Model,
@@ -3753,7 +3821,7 @@ async fn settle_runner_work(
 /// makes it.
 pub async fn assign_job(db: &DatabaseConnection, job_id: i64, runner_id: i64) -> Result<bool> {
     crate::ops::runner_ops::mark_polling_runner_online(db, runner_id).await?;
-    let Some(job) = get_job(db, job_id).await? else {
+    let Some(job) = get_job_without_log(db, job_id).await? else {
         return Ok(false);
     };
     assign_job_with_snapshot(db, &job, runner_id, None).await
@@ -4537,11 +4605,13 @@ pub async fn start_runner_job(
 /// applies it. In between the job may have been handed back and claimed again,
 /// by the same runner after a restart too, and what the report says about the
 /// first attempt must not settle the second.
+///
+/// It comes without its log ([`get_job_without_log`]).
 async fn lock_same_attempt(
     tx: &DatabaseTransaction,
     job: &pipeline_job::Model,
 ) -> Result<Option<pipeline_job::Model>> {
-    pipeline_job::Entity::find_by_id(job.id)
+    without_log(pipeline_job::Entity::find_by_id(job.id))
         .filter(same_attempt(job))
         .lock_exclusive()
         .one(tx)
@@ -4613,7 +4683,8 @@ pub async fn finish_runner_job(
 /// deploy must not run a second time on a guess; whoever knows starts it again.
 ///
 /// `None`, with nothing written, when anything was heard of the job since `job`
-/// was read. A job of an agent run ends as [`fail_agent_run_job`] ends it.
+/// was read. A job of an agent run ends as [`fail_agent_run_job`] ends it, and it
+/// is `None` too when that finds the pipeline over.
 pub async fn fail_lost_job(
     db: &DatabaseConnection,
     job: &pipeline_job::Model,
@@ -4660,6 +4731,7 @@ async fn fail_unheard_job(
                 }
             }
             let transition = match fail_agent_run_job(&tx, &current).await? {
+                Some(transition) if !transition.job_settled => return Ok(None),
                 Some(transition) => transition,
                 None => {
                     append_job_log_text(&tx, current.id, reason).await?;
@@ -4891,7 +4963,7 @@ pub async fn finish_embedded_job(
         "embedded job finish",
         |tx| async move {
             let step = async {
-                let job = get_job(&tx, job_id).await?;
+                let job = get_job_without_log(&tx, job_id).await?;
                 if job.as_ref().is_some_and(|job| job.stage_id != stage_id) {
                     anyhow::bail!("pipeline job {job_id} does not belong to stage {stage_id}");
                 }
@@ -4974,7 +5046,7 @@ pub async fn skip_embedded_stage(
         "embedded stage skip",
         |tx| async move {
             let step = async {
-                for job in list_jobs_by_stage(&tx, stage_id).await? {
+                for job in list_jobs_by_stage_without_logs(&tx, stage_id).await? {
                     settle_job_if_active(&tx, job.id, "skipped", None, None, None).await?;
                 }
                 if !settle_stage_if_active(&tx, stage_id, "skipped", None, None).await? {

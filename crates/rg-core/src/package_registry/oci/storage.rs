@@ -922,7 +922,9 @@ impl OciStorage {
     /// storage keys followed the repository row (card_7e82c1b1f642).
     ///
     /// Only a key of the same shape, for the same digest, is ever tried — the
-    /// row narrows which namespace spelling, never which object.
+    /// row narrows which namespace spelling, never which object. A path of the
+    /// layout before there were keys is none: [`Self::legacy_blob_path`] is where
+    /// such a blob is, if it is there.
     fn recorded_blob_key(
         &self,
         owner: &str,
@@ -934,7 +936,9 @@ impl OciStorage {
             return Ok(None);
         };
         let canonical = self.blob_key(owner, repo, digest)?;
-        let recorded = BlobKey::new(recorded)?;
+        let Ok(recorded) = BlobKey::new(recorded) else {
+            return Ok(None);
+        };
         let tail = |key: &BlobKey| -> Option<(String, String)> {
             let segments: Vec<&str> = key.as_str().split('/').collect();
             (segments.len() == 7 && segments[0] == "oci")
@@ -1106,10 +1110,13 @@ impl OciStorage {
         }
     }
 
+    /// Give `dst_owner/dst_repo` the blob `digest` of `src_owner/src_repo`, which
+    /// may be under the key its row `recorded` there.
     pub async fn copy_blob_file(
         &self,
         src_owner: &str,
         src_repo: &str,
+        recorded: Option<&str>,
         dst_owner: &str,
         dst_repo: &str,
         digest: &str,
@@ -1126,17 +1133,23 @@ impl OciStorage {
             });
         }
 
-        let metadata = if self.backend.exists(&source).await? {
+        let mut stored = self.backend.exists(&source).await?.then_some(source);
+        let legacy = self
+            .legacy_blob_path(src_owner, src_repo, digest)
+            .filter(|path| path.is_file());
+        if stored.is_none() && legacy.is_none() {
+            if let Some(key) = self.recorded_blob_key(src_owner, src_repo, digest, recorded)? {
+                stored = self.backend.exists(&key).await?.then_some(key);
+            }
+        }
+        let metadata = if let Some(source) = stored {
             if let Some(path) = self.backend.local_path(&source) {
                 self.backend.put_file(&destination, &path).await?
             } else {
                 let data = self.backend.get(&source).await?;
                 self.backend.put(&destination, &data).await?
             }
-        } else if let Some(path) = self
-            .legacy_blob_path(src_owner, src_repo, digest)
-            .filter(|path| path.is_file())
-        {
+        } else if let Some(path) = legacy {
             self.backend.put_file(&destination, &path).await?
         } else {
             anyhow::bail!("source blob not found: {digest}");

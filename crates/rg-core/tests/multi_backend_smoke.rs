@@ -2137,8 +2137,7 @@ async fn exercise_auto_merge_attempt_contract(
     let pr = portable_merge_queue_pr(db, repo.id, owner.id, 9).await;
     let enabled = rg_core::pull_request::enable_auto_merge(
         db,
-        &owner.username,
-        &repo.name,
+        repo.id,
         pr.number,
         rg_core::pull_request::MergeStrategy::Merge,
         owner.id,
@@ -5139,16 +5138,10 @@ async fn free_text_at_the_ceiling_round_trips() {
         "an issue body",
     );
 
-    let comment = rg_core::issue::service::add_comment(
-        &db,
-        &username,
-        &repo_name,
-        issue.number,
-        owner.id,
-        body.clone(),
-    )
-    .await
-    .expect("a comment at the ceiling is created");
+    let comment =
+        rg_core::issue::service::add_comment(&db, repo.id, issue.number, owner.id, body.clone())
+            .await
+            .expect("a comment at the ceiling is created");
     let stored = rg_db::entities::issue_comment::Entity::find_by_id(comment.id)
         .one(&db)
         .await
@@ -5158,8 +5151,7 @@ async fn free_text_at_the_ceiling_round_trips() {
     refused(
         rg_core::issue::service::add_comment(
             &db,
-            &username,
-            &repo_name,
+            repo.id,
             issue.number,
             owner.id,
             over_body.clone(),
@@ -8939,8 +8931,7 @@ async fn neighbouring_issue_relabels_all_land() {
     for label in ["red", "green", "blue"] {
         rg_core::label::service::create_label(
             &db,
-            &username,
-            &repo_name,
+            repo.id,
             label.to_string(),
             "#000000".to_string(),
             None,
@@ -8967,8 +8958,7 @@ async fn neighbouring_issue_relabels_all_land() {
     let palettes: [&[&str]; 3] = [&["red"], &["green", "blue"], &["blue", "red", "green"]];
     let edits = numbers.iter().map(|&number| {
         let db = db.clone();
-        let username = username.clone();
-        let repo_name = repo_name.clone();
+        let repo_id = repo.id;
         tokio::spawn(async move {
             for round in 0..ROUNDS {
                 let labels = palettes[(round + number as usize) % palettes.len()]
@@ -8977,8 +8967,7 @@ async fn neighbouring_issue_relabels_all_land() {
                     .collect();
                 rg_core::issue::service::update_issue(
                     &db,
-                    &username,
-                    &repo_name,
+                    repo_id,
                     number,
                     None,
                     None,
@@ -9002,7 +8991,7 @@ async fn neighbouring_issue_relabels_all_land() {
 
     for result in finished {
         let number = result.unwrap_or_else(|error| panic!("a relabel failed: {error}"));
-        let issue = rg_core::issue::service::get_issue(&db, &username, &repo_name, number)
+        let issue = rg_core::issue::service::get_issue(&db, repo.id, number)
             .await
             .expect("reload issue");
         let mut held: Vec<String> =
@@ -10712,7 +10701,7 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
 
     // Nobody is in the way: whoever hands the job back is told how its pipeline
     // ended, and only the first of them.
-    let (_, _, pipeline, job) = queue_run("handed back alone").await;
+    let (run, _, pipeline, job) = queue_run("handed back alone").await;
     assert!(pipeline_ops::assign_job(&db, job.id, runner.id)
         .await
         .unwrap());
@@ -10732,6 +10721,55 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
     assert!(
         matches!(again, pipeline_ops::HandBack::Left),
         "it ended twice: {again:?}"
+    );
+    // Whoever is told that the pipeline ended ends the run, and a bot has one run
+    // at a time.
+    assert!(end_run_in(&db, run.id, "failed", "its job was lost")
+        .await
+        .unwrap()
+        .is_some());
+
+    // A pipeline that somebody else ended was not ended by whoever finds a job of
+    // it, and nothing is written about it.
+    let (_, _, pipeline, job) = queue_run("over before its job").await;
+    assert!(pipeline_ops::assign_job(&db, job.id, runner.id)
+        .await
+        .unwrap());
+    rg_db::entities::pipeline::Entity::update_many()
+        .col_expr(
+            rg_db::entities::pipeline::Column::Status,
+            sea_orm::sea_query::Expr::value("canceled"),
+        )
+        .filter(rg_db::entities::pipeline::Column::Id.eq(pipeline.id))
+        .exec(&db)
+        .await
+        .unwrap();
+    let assigned = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+    let left = pipeline_ops::hand_back_unstarted_job(&db, &assigned)
+        .await
+        .unwrap();
+    assert!(
+        matches!(left, pipeline_ops::HandBack::Left),
+        "the end of somebody else's: {left:?}"
+    );
+    rg_db::entities::pipeline_job::Entity::update_many()
+        .col_expr(
+            rg_db::entities::pipeline_job::Column::Status,
+            sea_orm::sea_query::Expr::value("running"),
+        )
+        .filter(rg_db::entities::pipeline_job::Column::Id.eq(job.id))
+        .exec(&db)
+        .await
+        .unwrap();
+    let running = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+    assert_eq!(running.log_length, assigned.log_length);
+    assert!(pipeline_ops::fail_lost_job(&db, &running, "nobody answers")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        pipeline_ops::get_job(&db, job.id).await.unwrap(),
+        Some(running)
     );
 
     a_runner_is_locked_after_its_jobs(&db, repo.id).await;

@@ -1872,7 +1872,8 @@ const FAILURE_LOG_CHARS: i64 = 8 * 1024;
 /// the end of each.
 async fn log_tail(db: &DatabaseConnection, pipeline_id: i64) -> Result<String> {
     let mut log = String::new();
-    for job in rg_db::ops::pipeline_ops::list_jobs_by_pipeline(db, pipeline_id).await? {
+    for job in rg_db::ops::pipeline_ops::list_jobs_by_pipeline_without_logs(db, pipeline_id).await?
+    {
         let total = rg_db::ops::pipeline_ops::get_job_log_slice(db, job.id, 0, 0)
             .await?
             .and_then(|slice| slice.total_length)
@@ -2204,8 +2205,7 @@ pub(super) async fn say(pools: &crate::db::Db, speaker: &Speaker, place: Place<'
     let said = match place {
         Place::Issue(issue) => crate::issue::service::add_comment(
             pools,
-            &speaker.owner,
-            &speaker.name,
+            issue.repo_id,
             issue.number,
             speaker.bot.id,
             body,

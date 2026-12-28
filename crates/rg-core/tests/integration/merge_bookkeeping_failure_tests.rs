@@ -193,8 +193,7 @@ async fn a_broken_timeline_write_still_hands_back_the_merge() {
     let merge = rg_core::pull_request::merge_pr(
         db,
         repo_root,
-        "merger",
-        "merged",
+        *repo_id,
         1,
         *actor_id,
         rg_core::pull_request::MergeStrategy::Merge,
@@ -242,8 +241,7 @@ async fn a_refused_state_write_still_hands_back_the_merge() {
     let merge = rg_core::pull_request::merge_pr(
         db,
         repo_root,
-        "merger",
-        "merged",
+        *repo_id,
         1,
         *actor_id,
         rg_core::pull_request::MergeStrategy::Merge,

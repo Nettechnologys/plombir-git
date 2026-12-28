@@ -356,6 +356,7 @@ impl Instance {
     async fn rename(&self) {
         rg_core::repo::service::rename_repo(
             &self.db,
+            self.repo_id,
             OWNER,
             REPO,
             "renamed",

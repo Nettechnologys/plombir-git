@@ -306,6 +306,7 @@ async fn a_clone_from_before_a_rename_is_sent_to_the_present_address() {
     );
     rg_core::repo::service::rename_repo(
         &db,
+        h.repo_id,
         OWNER,
         REPO,
         "renamed",

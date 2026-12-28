@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use rg_process::workspace_archive::{unpack_into, WorkspaceArchive};
+use rg_process::workspace_archive::{unpack_into, Kept, WorkspaceArchive};
 
 const DEPTH: usize = 200;
 const JOBS: usize = 12;
@@ -36,7 +36,10 @@ fn many_deep_trees_are_packed_and_restored_at_once() {
                 start.wait();
                 for _ in 0..20 {
                     let mut archive = WorkspaceArchive::new(&workspace, Vec::new()).unwrap();
-                    assert!(archive.append_declared("out").unwrap());
+                    assert_eq!(
+                        archive.append_declared(&["out".to_owned()]).unwrap(),
+                        Kept::Files
+                    );
                     let packed = archive.finish().unwrap();
                     // Over what is there, so that it goes down level by level.
                     unpack_into(&packed[..], &workspace).unwrap();

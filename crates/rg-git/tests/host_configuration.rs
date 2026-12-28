@@ -44,6 +44,9 @@ const HOST_PROBE_VALUE: &str = "the-host-decided-this";
 /// The file whose archived mode `tar.umask` moves.
 const FIXTURE_FILE: &str = "file.txt";
 
+/// The message, the author and the only file of the last commit.
+const OTHER_LETTERS: &str = "правка Ø 日本 файл.txt";
+
 /// What an operator might have set for their own convenience, and what it costs
 /// somebody else: object names that differ between two instances, and release
 /// tarballs whose permission bits — and checksum — depend on the machine that
@@ -73,6 +76,8 @@ fn the_host_git_configuration_never_reaches_a_gateway_child() {
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", HOST_PROBE_KEY)
         .env("GIT_CONFIG_VALUE_0", HOST_PROBE_VALUE)
+        .env("LC_ALL", "de_DE.UTF-8")
+        .env("LANGUAGE", "de")
         .args([
             "--exact",
             "host_configuration_child",
@@ -126,6 +131,11 @@ fn the_host_git_configuration_never_reaches_a_gateway_child() {
         "configuration injected through the server process's own `GIT_*` still reaches a \
          gateway child:\nstdout:\n{stdout}"
     );
+
+    // What git says is read, so it is said in one language.
+    assert_eq!(reported("gateway-language="), "C none", "{stdout}");
+    // Which changes nothing of what others wrote in theirs.
+    assert_eq!(reported("gateway-text="), OTHER_LETTERS, "{stdout}");
 
     // ── The streaming path ──────────────────────────────────────
     assert_ne!(
@@ -197,6 +207,35 @@ fn host_configuration_child() {
             .trim()
     );
 
+    let language = "alias.language=!echo $LC_ALL ${LANGUAGE:-none}";
+    println!(
+        "gateway-language={}",
+        git.run(&["-c", language, "language"], Some(&repository))
+            .expect("git must run")
+            .stdout_str()
+            .trim()
+    );
+
+    let texts = [
+        "log",
+        "-1",
+        "-z",
+        "--name-only",
+        "--format=%s %an",
+        "--",
+        ":(icase)*",
+    ];
+    println!(
+        "gateway-text={}",
+        git.run(&texts, Some(&repository))
+            .expect("git must run")
+            .stdout_str()
+            .replace(['\0', '\n'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+
     let archive = ["archive", "--format=tar", "HEAD"];
     println!(
         "hosted-archive-mode={}",
@@ -264,6 +303,15 @@ fn fixture(root: &Path) -> PathBuf {
     std::fs::write(repository.join(FIXTURE_FILE), "one\ntwo\nthree\n").expect("fixture blob");
     run(&["add", "-A"]);
     run(&["commit", "-q", "-m", "the fixture commit"]);
+    std::fs::write(repository.join("файл.txt"), "четыре\n").expect("another blob");
+    run(&["add", "-A"]);
+    run(&[
+        "commit",
+        "-q",
+        "-m",
+        "правка",
+        "--author=Ø 日本 <other@example.test>",
+    ]);
     repository
 }
 
