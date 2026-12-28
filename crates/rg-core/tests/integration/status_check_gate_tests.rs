@@ -656,6 +656,45 @@ async fn a_required_check_only_the_branch_run_has_is_judged_there() {
     .expect("`build` passed on the branch; `test` is the pull request's own check, and it passed");
 }
 
+/// The checks are asked for each time a merge is considered, and every log of the run
+/// may be megabytes. One that cannot be read as text shows whether it was.
+#[tokio::test]
+async fn the_checks_are_judged_without_reading_the_logs() {
+    use sea_orm::ConnectionTrait as _;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (db, repo_id, pr_id, _) = setup(directory.path()).await;
+    for (ref_name, trigger, job) in [
+        (PULL_REQUEST_REF, "pull_request", "test"),
+        (BRANCH_REF, "push", "build"),
+    ] {
+        finished_pipeline(
+            &db,
+            repo_id,
+            ref_name,
+            trigger,
+            "success",
+            &[(job, "success")],
+        )
+        .await;
+    }
+    let spoiled = db
+        .execute_unprepared("UPDATE pipeline_jobs SET log = X'FF'")
+        .await
+        .expect("spoil the logs");
+    assert_eq!(spoiled.rows_affected(), 2);
+
+    rg_core::branch_protection::service::check_merge_allowed(
+        &db,
+        directory.path(),
+        repo_id,
+        "main",
+        pr_id,
+    )
+    .await
+    .expect("both checks passed, whatever they logged");
+}
+
 /// F39 (card_569b140e762a): an agent run's pipeline carries the exit status of
 /// whatever an agent did about an issue, on a commit it did not even have to
 /// touch. A green one is not a check of the commit: the red CI below it stays

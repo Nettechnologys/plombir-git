@@ -769,8 +769,8 @@ async fn check_matching_merge_rule(
         // passed is enough.
         let mut jobs: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         if let Some(p) = run {
-            for job in pipeline_ops::list_jobs_by_pipeline(db, p.id).await? {
-                *jobs.entry(canonical(&job.name)).or_default() |= job.status == "success";
+            for (name, status) in pipeline_ops::job_names_and_statuses(db, p.id).await? {
+                *jobs.entry(canonical(&name)).or_default() |= status == "success";
             }
         }
         // A required check the pull request's run does not *have* at all — not
@@ -785,9 +785,10 @@ async fn check_matching_merge_rule(
                 .any(|name| !jobs.contains_key(&canonical(name)))
             {
                 let mut branch_jobs = std::collections::HashMap::<String, bool>::new();
-                for job in pipeline_ops::list_jobs_by_pipeline(db, branch_run.id).await? {
-                    *branch_jobs.entry(canonical(&job.name)).or_default() |=
-                        job.status == "success";
+                for (name, status) in
+                    pipeline_ops::job_names_and_statuses(db, branch_run.id).await?
+                {
+                    *branch_jobs.entry(canonical(&name)).or_default() |= status == "success";
                 }
                 for (name, passed) in branch_jobs {
                     jobs.entry(name).or_insert(passed);

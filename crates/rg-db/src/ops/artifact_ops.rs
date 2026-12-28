@@ -65,24 +65,23 @@ pub async fn list_file_paths(db: &DatabaseConnection, job_id: i64) -> Result<Vec
         .context("db: list the files of a job's artifacts")
 }
 
-/// List artifacts by pipeline ID.
-/// Fetches all jobs belonging to the pipeline's stages, then queries artifacts.
+/// List artifacts by pipeline ID. The rows of its jobs stay where they are: with
+/// their logs they can be megabytes each.
 pub async fn list_by_pipeline(db: &DatabaseConnection, pipeline_id: i64) -> Result<Vec<Artifact>> {
-    let stages = crate::ops::pipeline_ops::list_stages_by_pipeline(db, pipeline_id).await?;
-    let mut job_ids = Vec::new();
-    for stage in &stages {
-        let jobs = crate::ops::pipeline_ops::list_jobs_by_stage(db, stage.id).await?;
-        for job in &jobs {
-            job_ids.push(job.id);
-        }
-    }
+    use crate::entities::{pipeline_job, pipeline_stage};
 
-    if job_ids.is_empty() {
-        return Ok(vec![]);
-    }
-
+    let stages = pipeline_stage::Entity::find()
+        .select_only()
+        .column(pipeline_stage::Column::Id)
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .into_query();
+    let jobs = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .filter(pipeline_job::Column::StageId.in_subquery(stages))
+        .into_query();
     ArtifactEntity::find()
-        .filter(Column::JobId.is_in(job_ids))
+        .filter(Column::JobId.in_subquery(jobs))
         .filter(
             Condition::any()
                 .add(Column::ExpiresAt.is_null())

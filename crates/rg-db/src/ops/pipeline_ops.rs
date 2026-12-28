@@ -1561,6 +1561,27 @@ pub async fn list_jobs_by_pipeline(
         .context("db: list jobs by pipeline")
 }
 
+/// The name and the status of every job of a pipeline, without the rest of their
+/// rows: with their logs those can be megabytes each.
+pub async fn job_names_and_statuses(
+    db: &impl ConnectionTrait,
+    pipeline_id: i64,
+) -> Result<Vec<(String, String)>> {
+    pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Name)
+        .column(pipeline_job::Column::Status)
+        .join(
+            JoinType::InnerJoin,
+            pipeline_job::Relation::PipelineStage.def(),
+        )
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: read the names and statuses of the jobs of a pipeline")
+}
+
 /// How many jobs a pipeline has, and how many bytes their rows hold of what
 /// its workflows said: neither what the jobs logged nor what they left.
 pub async fn size_of_graph(db: &impl ConnectionTrait, pipeline_id: i64) -> Result<(u64, u64)> {
