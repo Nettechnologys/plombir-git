@@ -326,6 +326,7 @@ async fn a_skipped_stage_never_outruns_the_jobs_underneath_it() {
         pipeline_ops::skip_embedded_stage(&db, graph.pipeline_id, graph.stage_id)
             .await
             .expect("the same call goes through once the database recovers")
+            .stage_settled
     );
     for job_id in [first, second] {
         assert_eq!(job_status(&db, job_id).await, "skipped");
@@ -412,15 +413,18 @@ async fn a_stage_verdict_that_cannot_finish_its_pipeline_publishes_nothing() {
     );
     assert_eq!(pipeline_status(&db, graph.pipeline_id).await, "running");
 
-    assert!(pipeline_ops::settle_embedded_stage(
-        &db,
-        graph.pipeline_id,
-        graph.stage_id,
-        "success",
-        Some(chrono::Utc::now().naive_utc()),
-    )
-    .await
-    .expect("the same call goes through once the database recovers"));
+    assert!(
+        pipeline_ops::settle_embedded_stage(
+            &db,
+            graph.pipeline_id,
+            graph.stage_id,
+            "success",
+            Some(chrono::Utc::now().naive_utc()),
+        )
+        .await
+        .expect("the same call goes through once the database recovers")
+        .stage_settled
+    );
     assert_eq!(stage_status(&db, graph.stage_id).await, "success");
     assert_eq!(pipeline_status(&db, graph.pipeline_id).await, "success");
 }

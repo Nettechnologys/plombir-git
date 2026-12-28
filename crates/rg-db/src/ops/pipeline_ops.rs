@@ -4728,6 +4728,15 @@ pub struct EmbeddedJobTransition {
     pub pipeline_status: Option<String>,
 }
 
+/// What the in-process runner did to a stage as a whole.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmbeddedStageTransition {
+    /// The stage had not settled as something else before.
+    pub stage_settled: bool,
+    /// What the pipeline came to, when this was the end of it.
+    pub pipeline_status: Option<String>,
+}
+
 /// Settle an in-process job and roll its graph up in one transaction.
 ///
 /// The roll-up is the same one the external-runner path uses
@@ -4786,8 +4795,8 @@ pub async fn finish_embedded_job(
 /// Settle a stage the in-process runner has finished walking, and roll the
 /// pipeline up when that stage was the last one.
 ///
-/// Returns `false` when the stage had already settled as something else — a
-/// cancellation that landed mid-stage — which the runner reads as "this
+/// `stage_settled` is `false` when the stage had already settled as something else —
+/// a cancellation that landed mid-stage — which the runner reads as "this
 /// pipeline is no longer mine".
 pub async fn settle_embedded_stage(
     db: &DatabaseConnection,
@@ -4795,7 +4804,7 @@ pub async fn settle_embedded_stage(
     stage_id: i64,
     status: &str,
     finished_at: Option<chrono::NaiveDateTime>,
-) -> Result<bool> {
+) -> Result<EmbeddedStageTransition> {
     run_embedded_graph_transaction(
         db,
         pipeline_id,
@@ -4804,10 +4813,13 @@ pub async fn settle_embedded_stage(
         |tx| async move {
             let step = async {
                 if !settle_stage_if_active(&tx, stage_id, status, None, finished_at).await? {
-                    return Ok(false);
+                    return Ok(EmbeddedStageTransition::default());
                 }
-                try_update_pipeline(&tx, pipeline_id).await?;
-                Ok(true)
+                let pipeline_status = try_update_pipeline(&tx, pipeline_id).await?;
+                Ok(EmbeddedStageTransition {
+                    stage_settled: true,
+                    pipeline_status,
+                })
             }
             .await;
             (tx, step)
@@ -4826,7 +4838,7 @@ pub async fn skip_embedded_stage(
     db: &DatabaseConnection,
     pipeline_id: i64,
     stage_id: i64,
-) -> Result<bool> {
+) -> Result<EmbeddedStageTransition> {
     run_embedded_graph_transaction(
         db,
         pipeline_id,
@@ -4838,10 +4850,13 @@ pub async fn skip_embedded_stage(
                     settle_job_if_active(&tx, job.id, "skipped", None, None, None).await?;
                 }
                 if !settle_stage_if_active(&tx, stage_id, "skipped", None, None).await? {
-                    return Ok(false);
+                    return Ok(EmbeddedStageTransition::default());
                 }
-                try_update_pipeline(&tx, pipeline_id).await?;
-                Ok(true)
+                let pipeline_status = try_update_pipeline(&tx, pipeline_id).await?;
+                Ok(EmbeddedStageTransition {
+                    stage_settled: true,
+                    pipeline_status,
+                })
             }
             .await;
             (tx, step)

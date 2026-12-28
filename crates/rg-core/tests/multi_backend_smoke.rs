@@ -1525,6 +1525,7 @@ async fn exercise_embedded_ci_graph_transitions(
         rg_db::ops::pipeline_ops::skip_embedded_stage(db, pipeline.id, second_stage.id)
             .await
             .expect("skip the embedded deploy stage")
+            .stage_settled
     );
     assert_eq!(
         rg_db::ops::pipeline_ops::get_job(db, deploy_job.id)
@@ -1554,7 +1555,8 @@ async fn exercise_embedded_ci_graph_transitions(
             Some(chrono::Utc::now().naive_utc()),
         )
         .await
-        .expect("a refused stage verdict is an answer, not an error"),
+        .expect("a refused stage verdict is an answer, not an error")
+        .stage_settled,
         "a settled stage must not be rewritten by a late runner verdict"
     );
 }
