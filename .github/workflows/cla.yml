@@ -41,6 +41,7 @@ jobs:
           && (github.event.comment.body == 'recheck'
               || github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA'))
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       # Re-runs the failed check of the pull request once its authors sign.
       actions: write

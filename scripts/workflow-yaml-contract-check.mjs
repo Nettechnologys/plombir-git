@@ -31,7 +31,7 @@ import {
 } from './lib/workflow.mjs';
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
-const root = resolve(scriptsDir, '..');
+const root = resolve(process.env.PLOMBIR_GIT_WORKFLOW_YAML_ROOT ?? join(scriptsDir, '..'));
 const workflowsDir = resolve(root, '.github/workflows');
 
 // Commands that must still be in the parsed job graph, byte for byte.
@@ -175,6 +175,15 @@ for (const [workflow, parsedWorkflow] of parsed) {
   }
 
   for (const [job, definition] of Object.entries(jobs)) {
+    // Without a limit of its own a job that hangs holds its runner for the six
+    // hours GitHub gives it. One that calls a workflow has its limits there.
+    const limit = definition?.['timeout-minutes'];
+    if (definition?.uses === undefined && !(Number.isInteger(limit) && limit > 0)) {
+      problems.push(
+        `${workflow}: job \`${job}\` has no \`timeout-minutes\` — give it a number of minutes well above what it takes.`,
+      );
+    }
+
     // A service or job container named by tag alone is whatever the registry
     // serves under that tag on the day of the run, so two runs of one commit
     // could migrate against different PostgreSQL or MySQL builds and disagree
