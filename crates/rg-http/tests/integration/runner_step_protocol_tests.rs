@@ -112,10 +112,20 @@ async fn job(db: &rg_db::DatabaseConnection, stage_id: i64, name: &str, steps: &
     job.id
 }
 
+/// Ask for work that is there, or is refused: the answer comes at once.
 async fn poll(base: &str, seeded: &Seeded, protocol: Option<&str>) -> reqwest::Response {
+    poll_for(base, seeded, protocol, 30).await
+}
+
+async fn poll_for(
+    base: &str,
+    seeded: &Seeded,
+    protocol: Option<&str>,
+    seconds: u8,
+) -> reqwest::Response {
     let mut request = reqwest::Client::new()
         .get(format!(
-            "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+            "{base}/api/v1/runners/{}/jobs/poll?timeout={seconds}",
             seeded.runner_id
         ))
         .bearer_auth(&seeded.runner_token);
@@ -1862,12 +1872,12 @@ async fn a_job_with_services_goes_only_to_a_runner_that_starts_them() {
 async fn a_containers_only_runner_is_handed_only_jobs_with_an_image() {
     let (base, db) = spawn_test_app_with_db().await;
     let seeded = seed(&base, &db, "contained").await;
-    let ask = |protocol: &'static str| {
+    let ask = |protocol: &'static str, seconds: u8| {
         let (base, seeded) = (&base, &seeded);
         async move {
             reqwest::Client::new()
                 .get(format!(
-                    "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+                    "{base}/api/v1/runners/{}/jobs/poll?timeout={seconds}",
                     seeded.runner_id
                 ))
                 .bearer_auth(&seeded.runner_token)
@@ -1900,7 +1910,7 @@ async fn a_containers_only_runner_is_handed_only_jobs_with_an_image() {
         .unwrap();
 
     for _ in 0..2 {
-        assert_eq!(ask("10").await.status(), StatusCode::NO_CONTENT);
+        assert_eq!(ask("10", 5).await.status(), StatusCode::NO_CONTENT);
     }
     let log = |id: i64| {
         let db = &db;
@@ -1954,7 +1964,7 @@ async fn a_containers_only_runner_is_handed_only_jobs_with_an_image() {
     // without an image again.
     let newer = in_a_container("newer", true).await;
     let behind = job(&db, seeded.stage_id, "behind", &[]).await;
-    let response = ask("1").await;
+    let response = ask("1", 30).await;
     assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
     db.execute_unprepared(&format!(
         "UPDATE pipeline_jobs SET status = 'canceled' WHERE id IN ({newer}, {behind})"
@@ -1963,7 +1973,7 @@ async fn a_containers_only_runner_is_handed_only_jobs_with_an_image() {
     .unwrap();
 
     let contained = in_a_container("contained", false).await;
-    let response = ask("10").await;
+    let response = ask("10", 30).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.json::<serde_json::Value>().await.unwrap();
     assert_eq!(body["job_id"].as_i64(), Some(contained), "{body}");
@@ -4167,7 +4177,9 @@ async fn an_older_runner_is_not_handed_a_job_that_reads_too_much_of_others() {
             ));
         })
         .await;
-        let polled = poll(&base, &seeded, Some(protocol)).await;
+        // Nothing is left once the job is refused, which is done by then.
+        let seconds = if handed { 30 } else { 5 };
+        let polled = poll_for(&base, &seeded, Some(protocol), seconds).await;
         let status = polled.status();
         let stored = rg_db::ops::pipeline_ops::get_job(&db, id)
             .await
@@ -4241,7 +4253,9 @@ async fn an_external_runner_is_handed_what_a_call_left() {
                 ));
             })
             .await;
-            let polled = poll(&base, &seeded, Some(protocol)).await;
+            // Nothing is left once the job is refused, which is done by then.
+            let seconds = if handed { 30 } else { 5 };
+            let polled = poll_for(&base, &seeded, Some(protocol), seconds).await;
             let status = polled.status();
             if handed {
                 assert_eq!(status, StatusCode::OK, "{protocol}: {name}");

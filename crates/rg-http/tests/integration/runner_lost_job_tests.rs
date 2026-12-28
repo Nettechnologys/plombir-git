@@ -204,10 +204,25 @@ impl Seeded {
             .unwrap()
     }
 
+    /// Ask for work that is there. The answer comes as soon as the job is found,
+    /// however long a busy machine takes to find it.
     pub(crate) async fn poll(&self, base: &str, held: &str) -> Option<serde_json::Value> {
-        let response = self
-            .call(reqwest::Method::GET, base, "jobs/poll?timeout=1", held)
-            .await;
+        self.poll_for(base, held, 30).await
+    }
+
+    /// Ask for work where there is none: the answer takes all of the time.
+    pub(crate) async fn poll_briefly(&self, base: &str, held: &str) -> Option<serde_json::Value> {
+        self.poll_for(base, held, 1).await
+    }
+
+    pub(crate) async fn poll_for(
+        &self,
+        base: &str,
+        held: &str,
+        seconds: u8,
+    ) -> Option<serde_json::Value> {
+        let path = format!("jobs/poll?timeout={seconds}");
+        let response = self.call(reqwest::Method::GET, base, &path, held).await;
         match response.status() {
             StatusCode::NO_CONTENT => None,
             status => {
@@ -377,12 +392,12 @@ async fn a_running_job_its_runner_does_not_name_ends_with_the_reason_and_never_r
     );
 
     // Neither asking for work nor an ordinary stop brings it back.
-    assert!(seeded.poll(&base, "none").await.is_none());
+    assert!(seeded.poll_briefly(&base, "none").await.is_none());
     let stopped = seeded
         .call(reqwest::Method::POST, &base, "deregister", "none")
         .await;
     assert_eq!(stopped.status(), StatusCode::OK);
-    assert!(seeded.poll(&base, "none").await.is_none());
+    assert!(seeded.poll_briefly(&base, "none").await.is_none());
     assert_eq!(seeded.job(&db).await.status, "failed");
 
     // And the killed process, if its report was only late, changes nothing.
@@ -408,7 +423,7 @@ async fn a_job_whose_hand_out_was_lost_is_handed_out_again() {
     let seeded = seed(&base, &db, "lost-answer", "echo once").await;
     let lost = seeded.poll(&base, "none").await.expect("the job");
     assert!(
-        seeded.poll(&base, "none").await.is_none(),
+        seeded.poll_briefly(&base, "none").await.is_none(),
         "a job handed out a moment ago was handed out twice"
     );
 
@@ -538,7 +553,7 @@ async fn a_runner_that_names_no_jobs_keeps_its_job_alive_by_its_heartbeat() {
     let seeded = seed(&base, &db, "old-runner", "echo deploy").await;
     let client = reqwest::Client::new();
     let polled = client
-        .get(seeded.url(&base, "jobs/poll?timeout=1"))
+        .get(seeded.url(&base, "jobs/poll?timeout=30"))
         .bearer_auth(&seeded.token)
         .header(PROTOCOL, "8")
         .send()
@@ -584,9 +599,9 @@ async fn a_runner_that_names_no_jobs_and_asks_for_work_has_let_go_of_its_job() {
             .header(PROTOCOL, "8")
             .send()
     };
-    let poll = || ask(Method::GET, "jobs/poll?timeout=1".to_string());
+    let poll = |seconds: u8| ask(Method::GET, format!("jobs/poll?timeout={seconds}"));
     let about = |job: &Seeded, what: &str| format!("jobs/{}/{what}", job.job_id);
-    assert_eq!(poll().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(poll(30).await.unwrap().status(), StatusCode::OK);
     let started = ask(Method::POST, about(&lost, "start")).await.unwrap();
     assert_eq!(started.status(), StatusCode::OK);
 
@@ -601,14 +616,14 @@ async fn a_runner_that_names_no_jobs_and_asks_for_work_has_let_go_of_its_job() {
 
     // It asks for work, and is alive, and says nothing about the job.
     lost.silent_for(&db, 11).await;
-    assert_eq!(poll().await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(poll(5).await.unwrap().status(), StatusCode::NO_CONTENT);
     assert_eq!(lost.runner_status(&db).await, "online");
     let beat = || ask(Method::POST, "heartbeat".to_string());
     assert_eq!(beat().await.unwrap().status(), StatusCode::OK);
 
     // Nor does it while it runs another one.
     let next = lost.next_job(&db).await;
-    assert_eq!(poll().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(poll(30).await.unwrap().status(), StatusCode::OK);
     let started = ask(Method::POST, about(&next, "start")).await.unwrap();
     assert_eq!(started.status(), StatusCode::OK);
     next.job_unheard_of(&db).await;
@@ -644,8 +659,8 @@ async fn what_a_runner_says_about_a_job_keeps_it_alive_whatever_else_the_runner_
             .header(PROTOCOL, "8")
     };
     let job = format!("jobs/{}", held.job_id);
-    let poll = || ask(Method::GET, "jobs/poll?timeout=1".to_string()).send();
-    assert_eq!(poll().await.unwrap().status(), StatusCode::OK);
+    let poll = |seconds: u8| ask(Method::GET, format!("jobs/poll?timeout={seconds}")).send();
+    assert_eq!(poll(30).await.unwrap().status(), StatusCode::OK);
     let started = ask(Method::POST, format!("{job}/start")).send().await;
     assert_eq!(started.unwrap().status(), StatusCode::OK);
 
@@ -659,7 +674,7 @@ async fn what_a_runner_says_about_a_job_keeps_it_alive_whatever_else_the_runner_
         ),
     ] {
         // The other process: the runner has just been heard of.
-        assert_eq!(poll().await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(poll(1).await.unwrap().status(), StatusCode::NO_CONTENT);
         let beat = ask(Method::POST, "heartbeat".to_string()).send().await;
         assert_eq!(beat.unwrap().status(), StatusCode::OK);
         held.job_unheard_of_for(&db, 11).await;
@@ -846,7 +861,7 @@ async fn a_runner_killed_mid_job_comes_back_and_the_job_ends_without_running_aga
 
     agent.stopped().await;
     assert!(
-        seeded.poll(&base, "none").await.is_none(),
+        seeded.poll_briefly(&base, "none").await.is_none(),
         "an ordinary stop put the lost job back in the queue"
     );
     assert_eq!(runs(&ran), 1, "the job ran more than once");
@@ -918,7 +933,7 @@ async fn a_job_that_has_run_is_not_handed_back_by_a_stop() {
     agent.stopped().await;
 
     assert_eq!(seeded.job(&db).await.status, "running");
-    assert!(seeded.poll(&base, "none").await.is_none());
+    assert!(seeded.poll_briefly(&base, "none").await.is_none());
     assert_eq!(runs(&ran), 1);
 }
 
@@ -1039,7 +1054,7 @@ async fn a_job_a_stop_interrupted_ends_with_the_reason_and_does_not_run_again() 
         assert_eq!(seeded.runner_status(&db).await, "offline", "{name}");
         let log = job_log(&db, seeded.job_id).await;
         assert!(log.contains("its runner was stopped"), "{name}: {log:?}");
-        assert!(seeded.poll(&base, "none").await.is_none(), "{name}");
+        assert!(seeded.poll_briefly(&base, "none").await.is_none(), "{name}");
         assert_eq!(runs(&ran), 1, "{name}");
     }
 }

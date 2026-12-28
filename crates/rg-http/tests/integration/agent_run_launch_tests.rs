@@ -3495,7 +3495,7 @@ async fn an_external_runner_gets_the_key_and_token_and_no_secret() {
     let poll = |protocol: u32| {
         f.http
             .get(format!(
-                "{}/api/v1/runners/{}/jobs/poll?timeout=2",
+                "{}/api/v1/runners/{}/jobs/poll?timeout=30",
                 f.base, runner.id
             ))
             .bearer_auth(&runner_token)
@@ -3702,7 +3702,7 @@ async fn an_older_runner_is_handed_the_jobs_behind_an_agent_runs() {
         let response = f
             .http
             .get(format!(
-                "{}/api/v1/runners/{}/jobs/poll?timeout=2",
+                "{}/api/v1/runners/{}/jobs/poll?timeout=30",
                 f.base, runner.id
             ))
             .bearer_auth(&token)
@@ -3783,7 +3783,7 @@ async fn an_ended_attempt_is_handed_to_no_runner() {
     let response = f
         .http
         .get(format!(
-            "{}/api/v1/runners/{}/jobs/poll?timeout=2",
+            "{}/api/v1/runners/{}/jobs/poll?timeout=30",
             f.base, runner.id
         ))
         .bearer_auth(&runner_token)
@@ -3963,7 +3963,7 @@ impl Fixture {
         let response = self
             .http
             .get(format!(
-                "{}/api/v1/runners/{}/jobs/poll?timeout=2",
+                "{}/api/v1/runners/{}/jobs/poll?timeout=30",
                 self.base, runner.id
             ))
             .bearer_auth(&runner_token)
@@ -6635,7 +6635,7 @@ async fn an_external_runner_gets_no_agent_job_where_agents_are_switched_off() {
     let poll = || {
         f.http
             .get(format!(
-                "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+                "{base}/api/v1/runners/{}/jobs/poll?timeout=30",
                 runner.id
             ))
             .bearer_auth(&runner_token)
