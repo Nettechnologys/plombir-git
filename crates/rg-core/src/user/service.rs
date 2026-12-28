@@ -3364,6 +3364,7 @@ mod account_retirement_race_tests {
 
         delete_user(
             &db,
+            None,
             &repo_root,
             &blobs,
             &oci_storage_for(&repo_root),
