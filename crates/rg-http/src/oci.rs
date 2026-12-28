@@ -5,7 +5,7 @@
 
 use anyhow::Context as _;
 use axum::{
-    body::Body,
+    body::{Body, HttpBody as _},
     extract::{rejection::StringRejection, Path, Query, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -30,6 +30,7 @@ use crate::api::body_room;
 use crate::api::repo_access;
 use crate::error::AppError;
 use crate::failure_words::{failure_in_words, refusal_in_words};
+use crate::layer_room::{Meter, NoRoom};
 use crate::rate_limit::PasswordBudget;
 use crate::stored_file::{self, Asked, Packing, StoredFile};
 use crate::AppState;
@@ -167,8 +168,27 @@ pub(crate) async fn oci_transport_refusal_envelope(response: Response) -> Respon
     )
 }
 
+/// The answer to an upload there is no room for: see [`crate::layer_room`].
+fn no_room_for_layer(error: &anyhow::Error) -> Option<Response> {
+    let no_room = error.downcast_ref::<NoRoom>()?;
+    let status = match no_room {
+        NoRoom::Open(_) => StatusCode::SERVICE_UNAVAILABLE,
+        NoRoom::Share(_) | NoRoom::Volume => StatusCode::TOO_MANY_REQUESTS,
+    };
+    let said = no_room.to_string();
+    Some(oci_err(status, error_codes::TOO_MANY_REQUESTS, &said))
+}
+
 fn oci_body_error(error: anyhow::Error) -> Response {
-    if let Some(too_large) = error.downcast_ref::<UploadSessionTooLarge>() {
+    if let Some(refusal) = no_room_for_layer(&error) {
+        refusal
+    } else if crate::body_limit::is_idle_error(error.as_ref()) {
+        oci_err(
+            StatusCode::REQUEST_TIMEOUT,
+            error_codes::BLOB_UPLOAD_INVALID,
+            &format!("the upload was cut off: {error:#}"),
+        )
+    } else if let Some(too_large) = error.downcast_ref::<UploadSessionTooLarge>() {
         oci_err(
             StatusCode::PAYLOAD_TOO_LARGE,
             error_codes::SIZE_INVALID,
@@ -2563,7 +2583,11 @@ pub async fn start_upload(
         }
     }
 
+    let account = admitted.user_id;
     let started = async {
+        if let Some(account) = account {
+            state.layer_room.tidy(&state, account).await?;
+        }
         let (lock, namespace) = keep_for_upload(&state, admitted.repository.id).await?;
         let started = async {
             let oci_repo = find_or_create_oci_repo(&state.db, &admitted).await?;
@@ -2572,9 +2596,11 @@ pub async fn start_upload(
                 .create_upload(&namespace.owner, &namespace.repo)
                 .await?;
             // Record upload in DB
-            rg_db::ops::oci_ops::create_upload(&state.db, oci_repo.id, &uuid, &upload_path).await?;
+            let (db, image) = (&state.db, oci_repo.id);
+            rg_db::ops::oci_ops::create_upload(db, image, account, &uuid, &upload_path).await?;
             anyhow::Ok(uuid)
         };
+        let started = state.layer_room.begin(&state, account, started);
         lock.scope(started).await
     };
     match started.await {
@@ -2591,7 +2617,7 @@ pub async fn start_upload(
             )
                 .into_response()
         }
-        Err(error) => oci_not_kept(error),
+        Err(error) => no_room_for_layer(&error).unwrap_or_else(|| oci_not_kept(error)),
     }
 }
 
@@ -2887,6 +2913,7 @@ pub async fn chunk_upload(
         Ok(staging) => staging,
         Err(error) => return staging_not_had(&state, &upload, error).await,
     };
+    let body = crate::upload_room::paced(body, state.http_idle_timeout_secs);
     // A retry may have waited behind the request whose response it lost. The
     // model fetched before the lock is then stale, so refresh the acknowledged
     // offset while the staging file is exclusively ours.
@@ -2984,7 +3011,9 @@ pub async fn chunk_upload(
 
     // The request is the next chunk. Stream only after every offset check, so
     // a refusal cannot change the staging file.
-    match stream_body_to_file(body, &staging, state.storage_limits.oci_blob_max_bytes).await {
+    let mut meter = Meter::new(&state, upload.account_id, body.size_hint().exact());
+    let limit = state.storage_limits.oci_blob_max_bytes;
+    match stream_body_to_file(body, &staging, limit, Some(&mut meter)).await {
         Ok(staged) => {
             let total_size = staged.total;
             // Every refusal from here on is answered after the append, so each
@@ -3373,6 +3402,7 @@ pub async fn complete_upload(
             return staging_not_had(&state, &upload, error).await;
         }
     };
+    let body = crate::upload_room::paced(body, state.http_idle_timeout_secs);
     // A PATCH may have completed while this PUT waited for the staging file.
     // Refresh the row under the same lock before using its acknowledged offset.
     let upload = match upload_as_it_is_now(&state, &upload).await {
@@ -3413,6 +3443,8 @@ pub async fn complete_upload(
         return staging_out_of_step(&staging.path, recorded, staged_size);
     }
 
+    let mut meter = Meter::new(&state, upload.account_id, body.size_hint().exact());
+    let limit = state.storage_limits.oci_blob_max_bytes;
     let staged = match requested_range {
         // A final PUT may repeat bytes that PATCH already acknowledged. Only a
         // byte-identical replay is safe; finalize those bytes without appending
@@ -3474,34 +3506,26 @@ pub async fn complete_upload(
                 total: staged_size,
             }
         }
-        Some(range) => {
-            match stream_body_to_file(body, &staging, state.storage_limits.oci_blob_max_bytes).await
-            {
-                Ok(staged) if staged.written == range.len() && staged.total == range.end + 1 => {
-                    staged
-                }
-                Ok(staged) => {
-                    let refusal = oci_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "UNKNOWN",
-                        &format!(
-                            "the accepted OCI final chunk did not land at its declared range: \
+        Some(range) => match stream_body_to_file(body, &staging, limit, Some(&mut meter)).await {
+            Ok(staged) if staged.written == range.len() && staged.total == range.end + 1 => staged,
+            Ok(staged) => {
+                let refusal = oci_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "UNKNOWN",
+                    &format!(
+                        "the accepted OCI final chunk did not land at its declared range: \
                          Content-Range {}-{}, appended {} byte(s), staging now holds {} byte(s)",
-                            range.start, range.end, staged.written, staged.total
-                        ),
-                    );
-                    return refuse_after_append(&staging, recorded, refusal).await;
-                }
-                Err(error) => return oci_body_error(error),
+                        range.start, range.end, staged.written, staged.total
+                    ),
+                );
+                return refuse_after_append(&staging, recorded, refusal).await;
             }
-        }
-        None => {
-            match stream_body_to_file(body, &staging, state.storage_limits.oci_blob_max_bytes).await
-            {
-                Ok(staged) => staged,
-                Err(error) => return oci_body_error(error),
-            }
-        }
+            Err(error) => return oci_body_error(error),
+        },
+        None => match stream_body_to_file(body, &staging, limit, Some(&mut meter)).await {
+            Ok(staged) => staged,
+            Err(error) => return oci_body_error(error),
+        },
     };
 
     // The repository can have another name since the body began to arrive. The
@@ -3755,11 +3779,13 @@ async fn rollback_staged_append(
 /// `max_total` is the session's cumulative ceiling: what the *file* may hold
 /// once the append finishes, checked before each write, so a sequence of
 /// PATCHes each within the HTTP body limit cannot add up past it. An append
-/// that would cross it is rolled back like any other failed append.
+/// that would cross it is rolled back like any other failed append. `meter` does the
+/// same for all the uploads of an account and the space on the volume.
 async fn stream_body_to_file(
     body: Body,
     staging: &UploadFileLock,
     max_total: Option<u64>,
+    mut meter: Option<&mut Meter<'_>>,
 ) -> anyhow::Result<StagedWrite> {
     let staged = |error: &std::io::Error| staging.error(error);
 
@@ -3789,6 +3815,11 @@ async fn stream_body_to_file(
                     limit,
                     staged: after,
                 });
+                return Err(rollback_staged_append(file, staging, original_len, error).await);
+            }
+        }
+        if let Some(meter) = &mut meter {
+            if let Err(error) = meter.admit(data.len() as u64).await {
                 return Err(rollback_staged_append(file, staging, original_len, error).await);
             }
         }
@@ -4151,7 +4182,7 @@ mod upload_body_error_tests {
         tokio::fs::write(&path, b"acknowledged").await.unwrap();
 
         let staging = staging_at(&path).await;
-        let error = stream_body_to_file(limited_body(&[b"12", b"34"], 3), &staging, None)
+        let error = stream_body_to_file(limited_body(&[b"12", b"34"], 3), &staging, None, None)
             .await
             .unwrap_err();
         let response = oci_body_error(error);
@@ -4175,11 +4206,11 @@ mod upload_body_error_tests {
         let range = UploadContentRange { start: 2, end: 4 };
         let same = body_matches_staged_range(Body::from("kno"), &staging, range).await;
         assert!(same.unwrap());
-        let more = stream_body_to_file(Body::from("+more"), &staging, None).await;
+        let more = stream_body_to_file(Body::from("+more"), &staging, None, None).await;
         let more = more.unwrap();
         assert_eq!((more.written, more.total), (5, 17));
         let overflow = limited_body(&[b"12", b"34"], 3);
-        let refused = stream_body_to_file(overflow, &staging, None).await;
+        let refused = stream_body_to_file(overflow, &staging, None, None).await;
         assert_eq!(
             oci_body_error(refused.unwrap_err()).status(),
             StatusCode::PAYLOAD_TOO_LARGE
@@ -4202,7 +4233,7 @@ mod upload_body_error_tests {
             Bytes::from_static(b"more"),
         )]));
         let staging = staging_at(&path).await;
-        let error = stream_body_to_file(body, &staging, Some(14))
+        let error = stream_body_to_file(body, &staging, Some(14), None)
             .await
             .unwrap_err();
         let response = oci_body_error(error);
@@ -4214,7 +4245,9 @@ mod upload_body_error_tests {
         let body = Body::from_stream(futures::stream::iter([Ok::<_, std::convert::Infallible>(
             Bytes::from_static(b"!!"),
         )]));
-        let staged = stream_body_to_file(body, &staging, Some(14)).await.unwrap();
+        let staged = stream_body_to_file(body, &staging, Some(14), None)
+            .await
+            .unwrap();
         assert_eq!(staged.total, 14);
     }
 
@@ -4263,7 +4296,9 @@ mod upload_body_error_tests {
         ]));
 
         let staging = staging_at(&path).await;
-        let error = stream_body_to_file(body, &staging, None).await.unwrap_err();
+        let error = stream_body_to_file(body, &staging, None, None)
+            .await
+            .unwrap_err();
         let response = oci_body_error(error);
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);

@@ -276,6 +276,14 @@ place. An upload that has its place may take a minute, a second more for each 16
 that has arrived and one pause of `[timeouts].http_idle_secs`; a slower one is ended with
 `408`.
 
+A layer that `docker push` has begun to send stays for a day, so that the push can go on.
+One account may have 256 of those that are not finished, and they may take a quarter of
+the disk that `[server].repo_root` is on, or 20 GiB if that is more. Those to which
+nothing has come for an hour make room for others of the same account. One more is
+refused with `503`, and what would take more space with `429 TOOMANYREQUESTS`, whose
+message `docker push` prints. Whoever pushes, no layers are received when less than 5 % of
+the disk or 1 GiB would stay free. Layers have to arrive at the rate of other uploads.
+
 What runners report of their jobs has 32 MiB of its own. A report waits up to 30
 seconds for room before it is answered `503`, and the runner sends it again.
 

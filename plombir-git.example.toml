@@ -551,7 +551,9 @@ batch_size = 10
 # 413, an LFS batch object 507.
 repo_quota_mb = 0
 # Cumulative size of one OCI blob upload (a `docker push` layer) across every
-# chunk and the final PUT; the HTTP body limit bounds one request only.
+# chunk and the final PUT; the HTTP body limit bounds one request only. Whatever
+# this says, the unfinished uploads of one account take no more than a quarter of
+# the disk (at least 20 GiB), and none arrive when less than 5 % of it is free.
 oci_blob_max_mb = 0
 # CI cache keys one repository may keep. Entries still expire on their
 # retention window; a refused upload says the limit was reached.

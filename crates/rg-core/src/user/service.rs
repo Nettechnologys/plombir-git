@@ -14,6 +14,7 @@ use crate::auth::{jwt, password};
 use crate::deletion_recovery::{RecoveryPass, WhenBusy};
 use crate::deletion_request;
 use crate::operation_lock::{self, Subject};
+use crate::package_registry::oci::unfinished;
 use crate::user::provisioning::ProvisioningRefusal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1336,6 +1337,8 @@ async fn finish_claimed_user_deletion(
         release_user_retirement_claim(db, repo_root, user_id).await;
         return Err(error);
     }
+    // Those in the repositories of others: its own are gone with them.
+    unfinished::discard_of_account(db, repo_root, oci_storage, user_id).await;
 
     // The claim outlives every failure until the row it marks is gone, this one
     // included: a deletion that retired the storage and then could not remove

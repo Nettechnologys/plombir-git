@@ -47,6 +47,7 @@ pub mod tool_cache;
 pub mod tool_cache_limit;
 #[cfg(unix)]
 mod tool_cache_seed;
+pub mod volume;
 pub mod work_lock;
 pub mod workspace_archive;
 

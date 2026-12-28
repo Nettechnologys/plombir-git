@@ -11,6 +11,8 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
     pub oci_repository_id: i64,
+    /// Whose upload it is. `NULL` for those from before that was recorded.
+    pub account_id: Option<i64>,
     /// Upload session UUID
     pub uuid: String,
     /// Expected digest (known after final chunk)
