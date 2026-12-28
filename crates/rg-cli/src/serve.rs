@@ -2692,6 +2692,8 @@ pub(crate) async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     // Reads files and creates none.
     let (mut settings, deferred) = ServeSettings::resolve(args, cfg)?;
     settings.announce();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    crate::free_memory::give_back_when_idle()?;
 
     // A half-written `[smtp]` or `[tls]` stops the start here, before the
     // first directory or database is created, rather than quietly disabling

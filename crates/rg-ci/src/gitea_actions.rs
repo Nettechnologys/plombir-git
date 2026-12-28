@@ -30,6 +30,8 @@ use rg_process::step_text::{EnvReads, TextPiece};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use indexmap::IndexMap;
+
 use crate::config::{
     ActionExpression, ActionJobTemplates, ActionPlace, ActionTemplate, ActionTemplatePart,
     ArtifactsConfig, AtRunTime, CacheConfig, CiConfig, ConcurrencyConfig, DecidedAction, JobConfig,
@@ -53,8 +55,8 @@ pub struct GiteaWorkflow {
     /// Event triggers.
     pub on: WorkflowTriggers,
 
-    /// Job definitions.
-    pub jobs: HashMap<String, GiteaJob>,
+    /// Job definitions, in the order of the file.
+    pub jobs: IndexMap<String, GiteaJob>,
 
     /// Concurrency control (optional): a mapping, or its group alone.
     #[serde(default, deserialize_with = "deserialize_concurrency")]
@@ -136,7 +138,7 @@ pub struct WorkflowTriggerSingle {
     /// Not deserialized into a typed list: [`WorkflowTriggers`] is untagged, so
     /// a wrongly shaped entry would collapse into serde's context-free "did not
     /// match any variant", and an empty `schedule:` would read as absent.
-    /// [`schedule_crons`] judges the value instead, naming the entry and the
+    /// [`schedule_entries`] judges the value instead, naming the entry and the
     /// field it cannot honour.
     #[serde(default, deserialize_with = "deserialize_present_value")]
     pub schedule: Option<serde_json::Value>,
@@ -412,10 +414,12 @@ const MAX_CRON_BYTES: usize = 255;
 /// The `- cron:` entries of an `on: schedule` declaration, or the reason it
 /// cannot be run, naming the entry.
 ///
-/// GitHub gives an entry one key, `cron`. Anything else under it — and any
-/// value that is not a cron expression GitHub would accept — is refused here,
-/// where the file is read, rather than parsed and never fired.
-fn schedule_crons(value: &serde_json::Value) -> std::result::Result<Vec<String>, String> {
+/// GitHub gives an entry two keys, `cron` and `timezone`. Anything else under it —
+/// and any value GitHub would not accept there — is refused here, where the file is
+/// read, rather than parsed and never fired, or fired at another hour.
+fn schedule_entries(
+    value: &serde_json::Value,
+) -> std::result::Result<Vec<rg_core::ci::ScheduleEntry>, String> {
     // `schedule:` with nothing under it is an empty list, not an absent key.
     let entries = match value {
         serde_json::Value::Null => &[][..],
@@ -428,7 +432,7 @@ fn schedule_crons(value: &serde_json::Value) -> std::result::Result<Vec<String>,
             "schedule declares no `- cron:` entry, so nothing would ever run the workflow".into(),
         );
     }
-    let mut crons = Vec::with_capacity(entries.len());
+    let mut read = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let Some(entry) = entry.as_object() else {
             return Err(format!(
@@ -437,13 +441,13 @@ fn schedule_crons(value: &serde_json::Value) -> std::result::Result<Vec<String>,
         };
         let mut unknown = entry
             .keys()
-            .filter(|key| *key != "cron")
+            .filter(|key| !["cron", "timezone"].contains(&key.as_str()))
             .cloned()
             .collect::<Vec<_>>();
         unknown.sort();
         if !unknown.is_empty() {
             return Err(format!(
-                "schedule[{index}] has unsupported key(s) {}; an entry has only `cron`",
+                "schedule[{index}] has unsupported key(s) {}; an entry has only `cron` and `timezone`",
                 unknown.join(", ")
             ));
         }
@@ -460,9 +464,30 @@ fn schedule_crons(value: &serde_json::Value) -> std::result::Result<Vec<String>,
         }
         rg_core::ci::cron::CronSchedule::parse(cron)
             .map_err(|reason| format!("schedule[{index}].cron `{cron}`: {reason}"))?;
-        crons.push(cron.to_string());
+        let timezone = match entry.get("timezone") {
+            None => None,
+            Some(value) => {
+                let name = value
+                    .as_str()
+                    .ok_or_else(|| format!("schedule[{index}].timezone must be a string"))?;
+                let zone = rg_core::ci::cron::TimeZone::named(name)
+                    .map_err(|reason| format!("schedule[{index}].timezone `{name}`: {reason}"))?;
+                Some(zone.name().to_string())
+            }
+        };
+        let entry = rg_core::ci::ScheduleEntry {
+            cron: cron.to_string(),
+            timezone,
+        };
+        if entry.key().len() > MAX_CRON_BYTES {
+            return Err(format!(
+                "schedule[{index}]: `cron` and `timezone` may be at most {MAX_CRON_BYTES} bytes \
+                 long together"
+            ));
+        }
+        read.push(entry);
     }
-    Ok(crons)
+    Ok(read)
 }
 
 /// `on:` names that are not events a producer emits.
@@ -765,6 +790,7 @@ fn evaluate_run_expression(
         None => read,
     };
     Ok(rg_process::ci_condition::evaluate_value(&read, &run.github)
+        .map(|(value, _)| value)
         .map_err(|error| format!("{error:#}")))
 }
 
@@ -1273,12 +1299,9 @@ impl<'de> Deserialize<'de> for GiteaRunsOn {
     }
 }
 
-/// The two environment forms Plombir Git can honour end to end.
-///
-/// The mapping intentionally contains only `name`: Actions also defines `url`,
-/// but Plombir Git has no model or UI consumer for it. [`GiteaWorkflow::parse`]
-/// validates the raw mapping first so a refusal can name the job and qualified
-/// key instead of serde's context-free "untagged enum" error.
+/// The two forms of `jobs.<id>.environment`. [`GiteaWorkflow::parse`] validates
+/// the raw mapping first so a refusal can name the job and qualified key instead
+/// of serde's context-free "untagged enum" error.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum GiteaEnvironment {
@@ -1290,6 +1313,24 @@ pub enum GiteaEnvironment {
 #[serde(deny_unknown_fields)]
 pub struct GiteaEnvironmentDetails {
     pub name: String,
+    /// Where the job deployed to, read once its last step has ended
+    /// ([`rg_process::ci_steps::ENVIRONMENT_URL`]).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// `true`, `false` or an expression that has to come out one of them: whether
+    /// the job is a deployment at all. `true` when absent.
+    #[serde(default, deserialize_with = "deserialize_deployment")]
+    pub deployment: Option<String>,
+}
+
+/// `environment.deployment` as [`validate_job_environments`] let it through.
+fn deserialize_deployment<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Ok(Some(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) => text,
+        other => other.to_string(),
+    }))
 }
 
 impl GiteaEnvironment {
@@ -1299,6 +1340,55 @@ impl GiteaEnvironment {
             Self::Details(details) => &details.name,
         }
     }
+
+    fn url(&self) -> Option<&String> {
+        match self {
+            Self::Name(_) => None,
+            Self::Details(details) => details.url.as_ref(),
+        }
+    }
+
+    fn deployment(&self) -> Option<&str> {
+        match self {
+            Self::Name(_) => None,
+            Self::Details(details) => details.deployment.as_deref(),
+        }
+    }
+}
+
+impl GiteaJob {
+    /// `environment.url`, if the job has one.
+    fn environment_url(&self) -> Option<&String> {
+        self.environment.as_ref().and_then(GiteaEnvironment::url)
+    }
+
+    /// Hand each expression that is evaluated whole when the job's turn comes to
+    /// `rewrite`: those of its `concurrency:` and of `environment.deployment`.
+    fn rewrite_for_its_turn(
+        &mut self,
+        mut rewrite: impl FnMut(&str) -> std::result::Result<String, String>,
+    ) -> std::result::Result<(), String> {
+        if let Some(concurrency) = &mut self.concurrency {
+            concurrency.rewrite(&mut rewrite)?;
+        }
+        if let Some(GiteaEnvironment::Details(details)) = &mut self.environment {
+            if let Some(deployment) = &mut details.deployment {
+                *deployment = rewrite_expressions(deployment, &mut rewrite)
+                    .map_err(|error| format!("environment.deployment: {error}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `text` with each of its expressions handed to `rewrite`. It stays an
+/// expression, and a value in it a literal: a job evaluates the whole once
+/// ([`expand_for_job`]), and no value is read for an expression.
+fn rewrite_expressions(
+    text: &str,
+    mut rewrite: impl FnMut(&str) -> std::result::Result<String, String>,
+) -> std::result::Result<String, String> {
+    map_expression_groups(text, |body| Ok(format!("${{{{ {} }}}}", rewrite(body)?)))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1335,8 +1425,8 @@ fn deserialize_matrix<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let raw = serde_json::Value::deserialize(deserializer)?;
-    crate::matrix::MatrixSpec::parse(&raw)
+    crate::matrix::Written::deserialize(deserializer)?
+        .spec()
         .map(Some)
         .map_err(|(at, reason)| serde::de::Error::custom(format!("strategy.matrix{at} {reason}")))
 }
@@ -1808,16 +1898,13 @@ impl GiteaConcurrency {
         }
     }
 
-    /// Hand each expression of the group and of `cancel-in-progress` to `rewrite`.
-    /// It stays an expression, and a value in it a literal: a job evaluates the
-    /// whole once ([`expand_for_job`]), and no value is read for an expression.
+    /// Hand each expression of the group and of `cancel-in-progress` to `rewrite`
+    /// ([`rewrite_expressions`]).
     fn rewrite(
         &mut self,
         mut rewrite: impl FnMut(&str) -> std::result::Result<String, String>,
     ) -> std::result::Result<(), String> {
-        let mut each = |text: &str| {
-            map_expression_groups(text, |body| Ok(format!("${{{{ {} }}}}", rewrite(body)?)))
-        };
+        let mut each = |text: &str| rewrite_expressions(text, &mut rewrite);
         self.group = each(&self.group).map_err(|error| format!("concurrency.group: {error}"))?;
         if let Some(expression) = self.cancel_expression() {
             *expression = each(expression)
@@ -2413,6 +2500,9 @@ fn uses_of_a_reserved_mark(workflow: &GiteaWorkflow) -> Vec<String> {
         for (name, value) in &job.outputs {
             text(format!("{job_name}: outputs.{name}"), value);
         }
+        if let Some(url) = job.environment_url() {
+            text(format!("{job_name}: environment.url"), url);
+        }
         for (key, service) in &job.services {
             let site = format!("{job_name}: services.{key}");
             text(format!("{site}.image"), &service.image);
@@ -2577,15 +2667,32 @@ pub(crate) const STRATEGY_KEYS: [&str; 4] = [
     "strategy.max-parallel",
 ];
 
-/// What is wrong with the `concurrency:` of the jobs, whose inputs and variables
-/// are literals by now. On GitHub it reads no `env.*` either.
-fn unsupported_job_groups(workflow: &GiteaWorkflow) -> Vec<String> {
+/// What is wrong with the expressions a job is evaluated once its turn comes: those
+/// of its `concurrency:` and of `environment.deployment`, whose inputs and variables
+/// are literals by now. On GitHub neither reads `env.*` either.
+fn unsupported_expressions_of_a_turn(workflow: &GiteaWorkflow) -> Vec<String> {
     use rg_process::ci_steps::RuntimeKey;
     let mut problems = Vec::new();
     for (job_name, job) in &workflow.jobs {
-        let Some(concurrency) = &job.concurrency else {
+        let mut fields = Vec::new();
+        if let Some(concurrency) = &job.concurrency {
+            if concurrency.group.trim().is_empty() {
+                problems.push(format!("{job_name}: concurrency.group is empty"));
+            }
+            fields.push(("concurrency.group", concurrency.group.as_str()));
+            if let Some(CancelInProgress::Reads { expression, .. }) =
+                &concurrency.cancel_in_progress
+            {
+                fields.push(("concurrency.cancel-in-progress", expression));
+            }
+        }
+        let environment = job.environment.as_ref();
+        if let Some(deployment) = environment.and_then(GiteaEnvironment::deployment) {
+            fields.push(("environment.deployment", deployment));
+        }
+        if fields.is_empty() {
             continue;
-        };
+        }
         // A root of a called workflow needs nothing in the file it is written in.
         let needs = if job.needs_of_caller {
             BTreeMap::new()
@@ -2594,7 +2701,6 @@ fn unsupported_job_groups(workflow: &GiteaWorkflow) -> Vec<String> {
         };
         let known = |name: &str| {
             crate::condition::GITHUB_CONTEXT_KEYS.contains(&name)
-                || name == "github.workflow"
                 || STRATEGY_KEYS.contains(&name)
                 || context_member(name, "matrix").is_some()
                 || match RuntimeKey::parse(name) {
@@ -2605,29 +2711,20 @@ fn unsupported_job_groups(workflow: &GiteaWorkflow) -> Vec<String> {
                     None => name.starts_with("needs.") && crate::condition::is_filter(name),
                 }
         };
-        if concurrency.group.trim().is_empty() {
-            problems.push(format!("{job_name}: concurrency.group is empty"));
-        }
-        let cancel = match &concurrency.cancel_in_progress {
-            Some(CancelInProgress::Reads { expression, .. }) => expression.as_str(),
-            Some(CancelInProgress::Is(_)) | None => "",
-        };
-        for (key, text) in [
-            ("group", &*concurrency.group),
-            ("cancel-in-progress", cancel),
-        ] {
+        for (key, text) in fields {
             for expression in workflow_expressions(text) {
                 if let Err(reason) = refuse_status_functions(&expression) {
-                    problems.push(format!(
-                        "{job_name}: concurrency.{key} `{expression}`: {reason}"
-                    ));
+                    problems.push(format!("{job_name}: {key} `{expression}`: {reason}"));
                     continue;
                 }
+                let known = |name: &str| {
+                    known(name) || (name == "github.workflow" && key.starts_with("concurrency."))
+                };
                 if let Err(error) = rg_process::ci_condition::validate_value(&expression, known) {
                     problems.push(format!(
-                        "{job_name}: concurrency.{key} `{expression}`: {error:#}. It may read \
-                         `github.*`, `inputs.NAME`, `vars.NAME`, `matrix.*`, `strategy.*` and the \
-                         `needs.*` of the jobs this job needs"
+                        "{job_name}: {key} `{expression}`: {error:#}. It may read `github.*`, \
+                         `inputs.NAME`, `vars.NAME`, `matrix.*`, `strategy.*` and the `needs.*` \
+                         of the jobs this job needs"
                     ));
                 }
             }
@@ -2913,6 +3010,28 @@ fn unresolvable_runtime_references(workflow: &GiteaWorkflow) -> Vec<String> {
             }
         }
 
+        // Read where the outputs are, by the same names and by those of the run.
+        if let Some(url) = job.environment_url() {
+            let site = format!("{job_name}: environment.url");
+            for key in workflow_expressions(url) {
+                let problem = match RuntimeKey::parse(&key) {
+                    Some(parsed) => match step_ref(&parsed) {
+                        Some(id) if !has(&declared_ids, &id) => Some(format!(
+                            "{site} expression `{key}`: no step of this job has the id `{id}`"
+                        )),
+                        Some(_) => None,
+                        None => needed(&site, &key, &parsed),
+                    },
+                    None if read_in_a_url(&key) => None,
+                    None => Some(format!(
+                        "{site} expression `{key}`: it reads one name of `steps.*`, `needs.*`, \
+                         `env.*`, `vars.*`, `inputs.*`, `matrix.*` or `github.*`, and no secret"
+                    )),
+                };
+                problems.extend(problem);
+            }
+        }
+
         let mut names = job.outputs.keys().collect::<Vec<_>>();
         names.sort();
         for name in names {
@@ -2947,6 +3066,17 @@ fn unresolvable_runtime_references(workflow: &GiteaWorkflow) -> Vec<String> {
     }
     problems.sort();
     problems
+}
+
+/// Whether an expression of `environment.url` is known here: what the run and the
+/// variant have, and `env.*`. What a step or a needed job left is judged by itself.
+fn read_in_a_url(key: &str) -> bool {
+    GITHUB_RUN_EXPRESSIONS
+        .iter()
+        .any(|(supported, _)| key == *supported)
+        || ["env", "matrix", "inputs", "github.event.inputs"]
+            .iter()
+            .any(|context| context_member(key, context).is_some())
 }
 
 /// Expressions in job fields resolved before a runner starts.
@@ -3086,6 +3216,8 @@ impl WorkflowContext {
 /// reports only that no enum variant matched. That loses the job and author key
 /// which a committed workflow must name in its client-facing refusal.
 fn validate_job_environments(raw: &serde_json::Value) -> Result<()> {
+    const SUPPORTED: &str =
+        "Supported fields: environment.name, environment.url, environment.deployment";
     let Some(jobs) = raw
         .as_object()
         .and_then(|root| root.get("jobs"))
@@ -3104,24 +3236,42 @@ fn validate_job_environments(raw: &serde_json::Value) -> Result<()> {
             serde_json::Value::Object(mapping) => {
                 let mut unsupported = mapping
                     .keys()
-                    .filter(|key| *key != "name")
+                    .filter(|key| !["name", "url", "deployment"].contains(&key.as_str()))
                     .map(|key| format!("environment.{key}"))
                     .collect::<Vec<_>>();
                 unsupported.sort();
                 if !unsupported.is_empty() {
                     anyhow::bail!(
-                        "job '{job_name}' uses unsupported environment key(s): {}. Supported field: environment.name",
+                        "job '{job_name}' uses unsupported environment key(s): {}. {SUPPORTED}",
                         unsupported.join(", ")
                     );
                 }
                 let Some(name) = mapping.get("name") else {
                     anyhow::bail!(
-                        "job '{job_name}' is missing required environment.name. Supported field: environment.name"
+                        "job '{job_name}' is missing required environment.name. {SUPPORTED}"
                     );
                 };
                 if name.as_str().is_none() {
                     anyhow::bail!(
-                        "job '{job_name}' environment.name must be a string. Supported field: environment.name"
+                        "job '{job_name}' environment.name must be a string. {SUPPORTED}"
+                    );
+                }
+                if mapping.get("url").is_some_and(|url| !url.is_string()) {
+                    anyhow::bail!("job '{job_name}' environment.url must be a string");
+                }
+                let is_a_choice = |value: &serde_json::Value| match value {
+                    serde_json::Value::Bool(_) => true,
+                    serde_json::Value::String(text) => {
+                        boolean(text).is_some()
+                            || crate::condition::whole_expression(text).is_some()
+                    }
+                    _ => false,
+                };
+                if let Some(value) = mapping.get("deployment").filter(|value| !is_a_choice(value))
+                {
+                    anyhow::bail!(
+                        "job '{job_name}' environment.deployment must be true, false or an \
+                         expression, got `{value}`"
                     );
                 }
             }
@@ -3803,14 +3953,14 @@ impl GiteaWorkflow {
     ///
     /// The bare spellings — `on: schedule`, `on: [push, schedule]` — name the
     /// event and carry no `- cron:` entry, so nothing could ever say when to
-    /// run them. The mapped one is judged entry by entry by [`schedule_crons`].
+    /// run them. The mapped one is judged entry by entry by [`schedule_entries`].
     fn validate_schedule(&self) -> Result<()> {
         let bare = match &self.on {
             WorkflowTriggers::Simple(name) => name == SCHEDULE_TRIGGER,
             WorkflowTriggers::Array(names) => names.iter().any(|name| name == SCHEDULE_TRIGGER),
             WorkflowTriggers::Single(trigger) => {
                 if let Some(value) = &trigger.schedule {
-                    schedule_crons(value)
+                    schedule_entries(value)
                         .map_err(|reason| anyhow::anyhow!("invalid `on: schedule`: {reason}"))?;
                 }
                 false
@@ -3825,15 +3975,15 @@ impl GiteaWorkflow {
         Ok(())
     }
 
-    /// The `- cron:` entries this workflow declares, as written. Empty for a
+    /// The entries of `on: schedule` this workflow declares, as written. Empty for a
     /// workflow without `on: schedule`, and for one whose declaration
     /// [`Self::validate_supported_triggers`] refuses.
-    pub fn schedules(&self) -> Vec<String> {
+    pub fn schedules(&self) -> Vec<rg_core::ci::ScheduleEntry> {
         match &self.on {
             WorkflowTriggers::Single(trigger) => trigger
                 .schedule
                 .as_ref()
-                .and_then(|value| schedule_crons(value).ok())
+                .and_then(|value| schedule_entries(value).ok())
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
@@ -3847,7 +3997,7 @@ impl GiteaWorkflow {
     /// exactly as it declares it — two files that both say `0 3 * * *` each get
     /// their own tick, and their own run.
     pub fn matches_schedule(&self, cron: &str) -> bool {
-        self.schedules().iter().any(|declared| declared == cron)
+        self.schedules().iter().any(|entry| entry.cron == cron)
     }
 
     /// Reject workflows that would otherwise appear successful after silently
@@ -4061,7 +4211,7 @@ impl GiteaWorkflow {
         unsupported.extend(unsupported_job_field_expression_sites(self));
         unsupported.extend(unresolvable_runtime_references(self));
         unsupported.extend(unsupported_call_conditions(self));
-        unsupported.extend(unsupported_job_groups(self));
+        unsupported.extend(unsupported_expressions_of_a_turn(self));
 
         if unsupported.is_empty() {
             Ok(())
@@ -4268,7 +4418,7 @@ impl GiteaWorkflow {
         let stages: Vec<String> = (0..=max_stage).map(|i| format!("stage-{}", i)).collect();
 
         // Convert each job
-        let mut job_configs: HashMap<String, JobConfig> = HashMap::new();
+        let mut job_configs: IndexMap<String, JobConfig> = IndexMap::new();
         for (name, job) in &self.jobs {
             // The caller refuses the workflow for it.
             if self.budget.check().is_err() {
@@ -4292,7 +4442,7 @@ impl GiteaWorkflow {
                     .iter()
                     .any(|key| context_member(key, "env").is_some())
             };
-            let job_context = rg_process::ci_steps::JobContext {
+            let mut job_context = rg_process::ci_steps::JobContext {
                 needs: needs_aliases(name, job),
                 needed_calls: aliased_calls(name, &job.needed_calls),
                 outputs: job
@@ -4372,6 +4522,10 @@ impl GiteaWorkflow {
                 actions: Vec::new(),
                 settled_actions: None,
             };
+            // Both forms are filled in for each variant (`fill_outputs`).
+            if let Some(url) = job.environment_url() {
+                job_context.set_environment_url(env.substitute_in_text(url), url.clone());
+            }
             let (image, image_template) = split_action_template(
                 job.container
                     .as_ref()
@@ -4420,6 +4574,11 @@ impl GiteaWorkflow {
                 empty_vars: job.empty_vars.clone(),
                 variant_actions,
                 decided_actions,
+                deployment: job
+                    .environment
+                    .as_ref()
+                    .and_then(GiteaEnvironment::deployment)
+                    .map(str::to_owned),
             };
             let action_templates = (!action_templates.is_empty()).then_some(action_templates);
 
@@ -5188,7 +5347,7 @@ struct UngivenInputs {
 const CALL_COST: usize = 4096;
 
 /// The jobs of `workflow` with those of every call in the place of the calling
-/// job, and what each of its calls leaves.
+/// job, in the order of the called file, and what each of its calls leaves.
 fn expand_reusable_jobs(
     workflow: &GiteaWorkflow,
     root: &GiteaWorkflow,
@@ -5197,11 +5356,11 @@ fn expand_reusable_jobs(
     run: &RunValues<'_>,
     depth: usize,
     stack: &mut Vec<String>,
-) -> Result<(HashMap<String, GiteaJob>, NeededCalls)> {
+) -> Result<(IndexMap<String, GiteaJob>, NeededCalls)> {
     if depth > 4 {
         anyhow::bail!("reusable workflow nesting exceeds the maximum depth of 4");
     }
-    let mut jobs = HashMap::new();
+    let mut jobs = IndexMap::new();
     let mut expansion: HashMap<String, Vec<String>> = HashMap::new();
     let mut left_by_calls = NeededCalls::new();
     let budget = &workflow.budget;
@@ -6526,6 +6685,34 @@ pub(crate) fn expand_for_job(
     })
 }
 
+/// The value of a `key` of a job that is `true` or `false`, or an expression that has
+/// to come out one of them ([`expand_for_job`]).
+pub(crate) fn choice_of_job(
+    key: &str,
+    written: &str,
+    context: &HashMap<String, String>,
+) -> std::result::Result<bool, String> {
+    let value = expand_for_job(written, context).map_err(|reason| format!("{key} {reason}"))?;
+    boolean(&value).ok_or_else(|| {
+        if value.trim().is_empty() {
+            format!("{key} `{written}` is empty in this run, and must be true or false")
+        } else {
+            format!(
+                "{key} must be true or false, and `{written}` gives `{}`",
+                value.trim()
+            )
+        }
+    })
+}
+
+/// Whether an expression of `text` reads what a needed job left.
+pub(crate) fn reads_needs(text: &str) -> bool {
+    workflow_expressions(text)
+        .iter()
+        .flat_map(|expression| names_in_condition(expression))
+        .any(|name| name.starts_with("needs."))
+}
+
 /// Replace every `${{ key }}` the lookup answers for, leaving the rest as-is.
 ///
 /// Written as a scan rather than a list of `replace("${{ github.ref }}", …)`
@@ -6745,11 +6932,8 @@ impl GiteaWorkflow {
             if let Some(name) = &mut job.name {
                 text(name).map_err(at)?;
             }
-            if let Some(concurrency) = &mut job.concurrency {
-                concurrency
-                    .rewrite(|body| vars_in_expression(body, vars, budget))
-                    .map_err(at)?;
-            }
+            job.rewrite_for_its_turn(|body| vars_in_expression(body, vars, budget))
+                .map_err(at)?;
             for expression in matrix_expressions(job) {
                 *expression = vars_in_expression(expression, vars, budget).map_err(at)?;
             }
@@ -6816,7 +7000,13 @@ impl GiteaWorkflow {
             }
             match &mut job.environment {
                 Some(GiteaEnvironment::Name(name)) => text(name).map_err(at)?,
-                Some(GiteaEnvironment::Details(details)) => text(&mut details.name).map_err(at)?,
+                Some(GiteaEnvironment::Details(details)) => {
+                    text(&mut details.name).map_err(at)?;
+                    // Its own expressions are read once more, by the runner.
+                    if let Some(url) = &mut details.url {
+                        *url = vars_in_text(url, vars, crate::url_text, budget).map_err(at)?;
+                    }
+                }
                 None => {}
             }
             if let Some(container) = &mut job.container {
@@ -7002,8 +7192,8 @@ fn context_references(text: &str, context: &str) -> Vec<String> {
 }
 
 /// The text fields of a job that [`JobEnv::substitute`] expands: its `env:`,
-/// `outputs:`, `container.env`, `services:` and `defaults.run`, and each step's
-/// `name:`, `run:`, `working-directory:`, `env:` and `with:`. And the strings of
+/// `outputs:`, `environment.url`, `container.env`, `services:` and `defaults.run`,
+/// and each step's `name:`, `run:`, `working-directory:`, `env:` and `with:`. And the strings of
 /// its `strategy.matrix`, which read an input the same way.
 fn job_texts(job: &GiteaJob) -> Vec<&String> {
     let matrix = job
@@ -7015,6 +7205,7 @@ fn job_texts(job: &GiteaJob) -> Vec<&String> {
         .env
         .values()
         .chain(job.outputs.values())
+        .chain(job.environment_url())
         .chain(
             job.container
                 .iter()
@@ -7343,11 +7534,10 @@ impl GiteaWorkflow {
             if let Some(condition) = &mut job.condition {
                 *condition = context_in_condition(condition, "inputs.", literal).map_err(at)?;
             }
-            if let Some(concurrency) = &mut job.concurrency {
-                concurrency
-                    .rewrite(|body| context_in_expression(body, "inputs.", &mut { literal }))
-                    .map_err(at)?;
-            }
+            job.rewrite_for_its_turn(|body| {
+                context_in_expression(body, "inputs.", &mut { literal })
+            })
+            .map_err(at)?;
             // A number or a boolean of the call is one in the matrix too, where a
             // variable of the job would make it a text.
             for matrix in job
@@ -7468,13 +7658,10 @@ impl GiteaWorkflow {
                 *condition =
                     context_in_condition(condition, "github.event.inputs.", literal).map_err(at)?;
             }
-            if let Some(concurrency) = &mut job.concurrency {
-                concurrency
-                    .rewrite(|body| {
-                        context_in_expression(body, "github.event.inputs.", &mut { literal })
-                    })
-                    .map_err(at)?;
-            }
+            job.rewrite_for_its_turn(|body| {
+                context_in_expression(body, "github.event.inputs.", &mut { literal })
+            })
+            .map_err(at)?;
             for expression in matrix_expressions(job) {
                 *expression =
                     context_in_expression(expression, "github.event.inputs.", &mut { literal })
@@ -9302,7 +9489,7 @@ pub struct GiteaStep {
         // A model that stops being reachable takes its keys out of `checked`
         // along with itself, so the key floor alone cannot tell "documented"
         // from "no longer looked at". Thirteen since `on: schedule` stopped
-        // being a struct: its one key, `cron`, is judged by `schedule_crons`
+        // being a struct: its keys, `cron` and `timezone`, are judged by `schedule_entries`
         // and pinned by `a_schedule_that_cannot_fire_as_written_is_refused_by_name`.
         assert!(
             models >= 13,
@@ -10106,7 +10293,11 @@ jobs:
             head_ref: String::new(),
             base_ref: String::new(),
         };
-        let job = workflow.to_ci_config(&ctx).jobs.remove("build").unwrap();
+        let job = workflow
+            .to_ci_config(&ctx)
+            .jobs
+            .swap_remove("build")
+            .unwrap();
         let variables = job.variables.expect("container env must become variables");
         assert_eq!(
             variables.get("RUSTFLAGS").map(String::as_str),
@@ -10597,6 +10788,84 @@ jobs:
             native.jobs["build"].steps.is_none(),
             "a native job runs its script as one program"
         );
+    }
+
+    /// card_1896cfed00da: what `environment:` cannot mean is refused by its key.
+    #[test]
+    fn an_environment_is_refused_by_its_key() {
+        let refusal = |environment: &str| {
+            let yaml = format!(
+                "on: push\njobs:\n  lint:\n    steps:\n      - run: echo ok\n  build:\n    environment:\n{environment}    steps:\n      - id: ship\n        run: echo ok\n"
+            );
+            GiteaWorkflow::parse(&yaml)
+                .and_then(|workflow| workflow.validate_supported_actions())
+                .err()
+                .map(|error| format!("{error:#}"))
+        };
+        for (environment, named) in [
+            ("      url: https://a.example\n", "environment.name"),
+            (
+                "      name: a\n      reviewers: b\n",
+                "environment.reviewers. Supported fields",
+            ),
+            ("      name: a\n      url: 1\n", "environment.url must be a string"),
+            ("      name: a\n      url:\n", "environment.url must be a string"),
+            (
+                "      name: a\n      deployment: maybe\n",
+                "environment.deployment must be true, false or an expression, got `\"maybe\"`",
+            ),
+            (
+                "      name: a\n      deployment: 0\n",
+                "environment.deployment must be true, false or an expression, got `0`",
+            ),
+            (
+                "      name: a\n      url: https://${{ secrets.HOST }}\n",
+                "build: environment.url expression `secrets.HOST`",
+            ),
+            (
+                "      name: a\n      url: https://${{ job.status }}\n",
+                "build: environment.url expression `job.status`",
+            ),
+            (
+                "      name: a\n      url: https://${{ github.ref_name || 'x' }}\n",
+                "it reads one name of",
+            ),
+            (
+                "      name: a\n      url: https://${{ steps.nope.outputs.x }}\n",
+                "build: environment.url expression `steps.nope.outputs.x`: no step of this job has the id `nope`",
+            ),
+            (
+                "      name: a\n      url: https://${{ needs.lint.outputs.x }}\n",
+                "`lint` is not a job this job needs",
+            ),
+            (
+                "      name: a\n      deployment: ${{ steps.ship.outcome == 'success' }}\n",
+                "build: environment.deployment `steps.ship.outcome == 'success'`",
+            ),
+            (
+                "      name: a\n      deployment: ${{ env.RECORD }}\n",
+                "build: environment.deployment `env.RECORD`",
+            ),
+            (
+                "      name: a\n      deployment: ${{ success() }}\n",
+                "success() has a meaning only in an `if:`",
+            ),
+            (
+                "      name: a\n      deployment: ${{ needs.lint.result == 'success' }}\n",
+                "build: environment.deployment `needs.lint.result",
+            ),
+        ] {
+            let error = refusal(environment).unwrap_or_else(|| panic!("{environment} was taken"));
+            assert!(error.contains(named), "{environment}: {error}");
+        }
+        for environment in [
+            "      name: a\n      deployment: false\n",
+            "      name: a\n      deployment: 'False'\n",
+            "      name: a\n      url: ''\n",
+            "      name: a\n      url: https://${{ steps.ship.outputs.x }}/${{ env.X }}/${{ matrix.y }}/${{ github.sha }}\n      deployment: ${{ github.ref_name == 'main' && strategy.job-index == 0 }}\n",
+        ] {
+            assert_eq!(refusal(environment), None, "{environment}");
+        }
     }
 
     /// card_5013aa8fca9e: a `steps.*` / `needs.*` reference names a step or a
@@ -12060,6 +12329,27 @@ mod schedule_tests {
         )
     }
 
+    /// The ledger of ticks knows an entry by its zone: spelled in other letters it is
+    /// the same one, and has fired already.
+    #[test]
+    fn a_time_zone_is_known_by_one_name() {
+        let entries = |zones: [&str; 2]| {
+            let each =
+                zones.map(|zone| format!("    - cron: '0 3 * * *'\n      timezone: {zone}\n"));
+            let yaml = format!("on:\n  schedule:\n{}{BODY}", each.concat());
+            let entries = GiteaWorkflow::parse(&yaml).unwrap().schedules();
+            entries.iter().map(|entry| entry.key()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            entries(["europe/prague", "Europe/Prague"]),
+            ["0 3 * * * Europe/Prague"; 2]
+        );
+        assert_eq!(
+            entries(["utc", "EST5EDT"]),
+            ["0 3 * * * UTC", "0 3 * * * EST5EDT"]
+        );
+    }
+
     /// Every shape that parses and could never fire is refused where the file
     /// is read, naming the entry and what is wrong with it — the silence of a
     /// nightly that never runs is what `on:` validation is for.
@@ -12080,8 +12370,24 @@ mod schedule_tests {
                 "schedule[0].cron is required",
             ),
             (
-                "on:\n  schedule:\n    - cron: '0 3 * * *'\n      timezone: Europe/Prague\n",
-                "schedule[0] has unsupported key(s) timezone",
+                "on:\n  schedule:\n    - cron: '0 3 * * *'\n      branch: main\n",
+                "schedule[0] has unsupported key(s) branch",
+            ),
+            (
+                "on:\n  schedule:\n    - cron: '0 3 * * *'\n    - cron: '0 3 * * *'\n      timezone: Europe/Prag\n",
+                "schedule[1].timezone `Europe/Prag`: it is no name of the IANA",
+            ),
+            (
+                "on:\n  schedule:\n    - cron: '0 3 * * *'\n      timezone: ''\n",
+                "schedule[0].timezone ``",
+            ),
+            (
+                "on:\n  schedule:\n    - cron: '0 3 * * *'\n      timezone:\n",
+                "schedule[0].timezone must be a string",
+            ),
+            (
+                "on:\n  schedule:\n    - cron: '0 3 * * *'\n      timezone: 2\n",
+                "schedule[0].timezone must be a string",
             ),
             (
                 "on:\n  schedule:\n    - cron: '0 3 * * *'\n    - cron: '@daily'\n",
@@ -12122,8 +12428,9 @@ mod schedule_tests {
         ))
         .unwrap();
         workflow.validate_supported_triggers().unwrap();
+        let crons = workflow.schedules().into_iter().map(|entry| entry.cron);
         assert_eq!(
-            workflow.schedules(),
+            crons.collect::<Vec<_>>(),
             ["0 3 * * *", "*/30 * * * MON-FRI"],
             "the entries are listed as written, in order"
         );

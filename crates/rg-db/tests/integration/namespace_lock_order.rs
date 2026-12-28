@@ -9,18 +9,20 @@
 use std::time::Duration;
 
 use rg_db::entities::{
-    ci_environment, deploy_key, notification, notification_delivery, organization,
-    protected_branch, protected_tag, repo_collaborator, repository, user,
+    attachment, ci_environment, deploy_key, issue, issue_comment, notification,
+    notification_delivery, organization, protected_branch, protected_tag, repo_collaborator,
+    repository, user,
 };
 use rg_db::ops::administration_ops::Asker;
-use rg_db::ops::notification_ops;
 use rg_db::ops::org_ops::{self, RemoveOrgMemberOutcome};
 use rg_db::ops::repo_ops::{self, MovedKeyPrefix, TransferLeaseBid, TransferOwnerOutcome};
 use rg_db::ops::user_ops;
+use rg_db::ops::{attachment_ops, issue_ops, notification_ops};
 use rg_db::sea_orm::sea_query::Expr;
 use rg_db::sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, NotSet, PaginatorTrait,
-    QueryFilter, QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    EntityTrait, NotSet, PaginatorTrait, QueryFilter, QuerySelect, Set, Statement,
+    TransactionTrait,
 };
 
 /// Long enough for a statement that is not waiting to have finished.
@@ -1014,4 +1016,228 @@ async fn forgetting_one_subject_leaves_other_notifications_alone_on_a_server() {
             .rows_affected,
         1
     );
+}
+
+/// An administrator who works on an account holds both at once, the lower id first,
+/// as whoever takes the right from one of the two does: while they wait for the
+/// account, their own is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn an_administrator_waits_for_an_older_account_without_their_own_on_a_server() {
+    let (db, _temp, suffix) = setup().await;
+    let target = account(&db, &format!("nlw{suffix}")).await;
+    let by = account(&db, &format!("nlx{suffix}")).await;
+    // A password is set for an account that has one here.
+    user::Entity::update_many()
+        .col_expr(user::Column::AuthProvider, Expr::value("local"))
+        .filter(user::Column::Id.eq(target))
+        .exec(&db)
+        .await
+        .unwrap();
+    set_administrator(&db, by, true).await;
+    let mut held = Vec::new();
+    for what in ["profile", "unlock", "password", "factors"] {
+        let holder = db.begin().await.unwrap();
+        user::Entity::find_by_id(target)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap();
+        let working_db = db.clone();
+        let working = tokio::spawn(async move {
+            let db = &working_db;
+            match what {
+                "profile" => {
+                    let name = Some(Some("Somebody".to_string()));
+                    user_ops::update_by_administrator(db, by, target, name, None, None, None)
+                        .await
+                        .map(drop)
+                }
+                "unlock" => user_ops::admin_unlock(db, Some(by), target).await.map(drop),
+                "password" => user_ops::set_password_by_administrator(db, Some(by), target, "hash")
+                    .await
+                    .map(|written| assert!(written.is_some(), "no password was set")),
+                _ => user_ops::reset_factors_by_administrator(db, Some(by), target)
+                    .await
+                    .map(drop),
+            }
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(!working.is_finished(), "baseline: {what} waits");
+        if !account_is_free(&db, by).await {
+            held.push(what);
+        }
+        holder.rollback().await.unwrap();
+        working.await.unwrap().unwrap_or_else(|error| {
+            panic!("{what}: {error:#}");
+        });
+    }
+    set_administrator(&db, by, false).await;
+    assert!(
+        held.is_empty(),
+        "held their own account while waiting: {held:?}"
+    );
+}
+
+/// Whoever asks is looked at once the accounts are held, also when they became an
+/// administrator after it was read who is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn an_administrator_since_a_moment_ago_may_take_a_right_on_a_server() {
+    let (db, _temp, suffix) = setup().await;
+    let target = account(&db, &format!("nly{suffix}")).await;
+    let by = account(&db, &format!("nlz{suffix}")).await;
+    let holder = db.begin().await.unwrap();
+    user::Entity::find_by_id(target)
+        .lock_exclusive()
+        .one(&holder)
+        .await
+        .unwrap();
+    let changing_db = db.clone();
+    let changing = tokio::spawn(async move {
+        user_ops::update_by_administrator(&changing_db, by, target, None, None, None, Some(false))
+            .await
+    });
+    tokio::time::sleep(SETTLED).await;
+    assert!(!changing.is_finished(), "baseline: the change waits");
+    set_administrator(&db, by, true).await;
+    holder.rollback().await.unwrap();
+    let changed = changing.await.unwrap();
+    set_administrator(&db, by, false).await;
+    let changed = changed.expect("an administrator changes an account");
+    assert!(changed.is_some_and(|account| !account.is_active));
+}
+
+async fn set_administrator(db: &DatabaseConnection, id: i64, is_admin: bool) {
+    user::Entity::update_many()
+        .col_expr(user::Column::IsAdmin, Expr::value(is_admin))
+        .filter(user::Column::Id.eq(id))
+        .exec(db)
+        .await
+        .expect("set the right");
+}
+
+/// Whoever deletes an issue removes its attachments and those of its comments, and
+/// holds no others while it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn deleting_an_issue_leaves_the_attachments_of_others_alone_on_a_server() {
+    let (db, _temp, suffix) = setup().await;
+    let writer = account(&db, &format!("nma{suffix}")).await;
+    let repo_id = repo(&db, writer, None, &format!("nma{suffix}")).await;
+    let now = chrono::Utc::now();
+    let mut issues = Vec::new();
+    for number in [1, 2] {
+        let opened = issue::ActiveModel {
+            repo_id: Set(repo_id),
+            number: Set(number),
+            title: Set("Something".to_string()),
+            state: Set("open".to_string()),
+            author_id: Set(writer),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("open an issue");
+        issues.push(opened.id);
+    }
+    let comment = issue_comment::ActiveModel {
+        issue_id: Set(issues[0]),
+        author_id: Set(writer),
+        body: Set("Look".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await
+    .expect("comment")
+    .id;
+    // Enough of them that nobody reads them all to find two.
+    let mut kept = 0;
+    for index in 0..60 {
+        let (issue_id, issue_comment_id) = match index {
+            0 => (Some(issues[0]), None),
+            1 => (None, Some(comment)),
+            _ => (Some(issues[1]), None),
+        };
+        kept = attachment::ActiveModel {
+            uuid: Set(format!("nma{suffix}-{index}")),
+            repo_id: Set(repo_id),
+            uploader_id: Set(Some(writer)),
+            issue_id: Set(issue_id),
+            issue_comment_id: Set(issue_comment_id),
+            filename: Set("note.txt".to_string()),
+            blob_key: Set(format!("nma{suffix}/{index}")),
+            content_type: Set("text/plain".to_string()),
+            size: Set(1),
+            download_count: Set(0),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .expect("attach")
+        .id;
+    }
+    let whole = vec![format!("nma{suffix}/0"), format!("nma{suffix}/1")];
+    // One connection, as the server counts what each of them has read.
+    let reader = db.begin().await.unwrap();
+    let before = rows_read(&reader).await;
+    let counting = rows_read(&reader).await - before;
+    let before = rows_read(&reader).await;
+    let listed = attachment_ops::blob_keys(&reader, attachment_ops::in_issue(issues[0]))
+        .await
+        .expect("list the files");
+    let read = rows_read(&reader).await - before - counting;
+    reader.rollback().await.unwrap();
+    assert_eq!(listed, whole);
+    assert!(read < 30, "{read} rows were read to find two attachments");
+
+    let holder = db.begin().await.unwrap();
+    attachment::Entity::find_by_id(kept)
+        .lock_exclusive()
+        .one(&holder)
+        .await
+        .unwrap();
+    let deleted = tokio::time::timeout(
+        PROMPT,
+        issue_ops::delete_with_attachments(&db, None, repo_id, issues[0]),
+    )
+    .await;
+    holder.rollback().await.unwrap();
+    let keys = deleted
+        .expect("the deletion waited for an attachment of another issue")
+        .expect("delete the issue");
+    assert_eq!(keys, Some(whole));
+    let left = attachment::Entity::find()
+        .filter(attachment::Column::RepoId.eq(repo_id))
+        .count(&db)
+        .await
+        .unwrap();
+    assert_eq!(left, 58);
+}
+
+/// How many rows this connection has read so far. MySQL and MariaDB only: it stays
+/// at none elsewhere.
+async fn rows_read(connection: &impl ConnectionTrait) -> i64 {
+    if connection.get_database_backend() != DatabaseBackend::MySql {
+        return 0;
+    }
+    let status = connection
+        .query_all(Statement::from_string(
+            DatabaseBackend::MySql,
+            "SHOW SESSION STATUS LIKE 'Handler_read%'",
+        ))
+        .await
+        .expect("ask the server what it has read");
+    status
+        .iter()
+        .map(|row| {
+            let value: String = row.try_get_by_index(1).expect("a counter");
+            value.parse::<i64>().expect("a number")
+        })
+        .sum()
 }

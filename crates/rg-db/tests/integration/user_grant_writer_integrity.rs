@@ -165,7 +165,10 @@ async fn seed_targets(db: &DatabaseConnection, repo_id: i64, user_id: i64) -> [T
 async fn assert_rejected(db: &DatabaseConnection, targets: &[Target], ids: &[i64], expected: &str) {
     for &target in targets {
         let transaction = db.begin().await.expect("begin rejected write");
-        let error = user_grants::replace(&transaction, target, Some(ids))
+        let held = user_grants::lock_principals(&transaction, ids)
+            .await
+            .expect("hold the accounts");
+        let error = user_grants::replace(&transaction, &held, target, Some(ids))
             .await
             .expect_err("invalid principal must reject the write");
         assert_eq!(
@@ -183,7 +186,10 @@ async fn assert_rejected(db: &DatabaseConnection, targets: &[Target], ids: &[i64
 async fn replace_all(db: &DatabaseConnection, targets: &[Target], ids: &[i64]) {
     for &target in targets {
         let transaction = db.begin().await.expect("begin grant replacement");
-        user_grants::replace(&transaction, target, Some(ids))
+        let held = user_grants::lock_principals(&transaction, ids)
+            .await
+            .expect("hold the accounts");
+        user_grants::replace(&transaction, &held, target, Some(ids))
             .await
             .expect("replace grants");
         transaction

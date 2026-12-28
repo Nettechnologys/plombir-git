@@ -15,7 +15,10 @@ use anyhow::{Context, Result};
 use sea_orm::DatabaseConnection;
 
 use rg_core::ci::workspaces;
-use rg_db::ops::{pipeline_concurrency_ops, pipeline_ops};
+use rg_db::ops::{
+    pipeline_concurrency_ops,
+    pipeline_ops::{self, HandBack},
+};
 use rg_process::archive_limit::{self, Limited};
 use rg_process::job_environment::valid_environment_name;
 use rg_process::work_lock::{current_file as pipeline_lock_file, run_blocking};
@@ -850,12 +853,20 @@ impl PipelineRunner {
             return;
         }
         match pipeline_ops::hand_back_active_job(&self.db_write, job.id).await {
-            Ok(true) => tracing::info!(
+            Ok(HandBack::Queued) => tracing::info!(
                 job_id = job.id,
                 pipeline_id = self.pipeline_id,
                 "server is stopping — interrupted CI job handed back as pending"
             ),
-            Ok(false) => tracing::info!(
+            Ok(HandBack::Ended(_)) => {
+                tracing::info!(
+                    job_id = job.id,
+                    pipeline_id = self.pipeline_id,
+                    "server is stopping — the interrupted agent run ended with it"
+                );
+                self.announce_failed_pipeline().await;
+            }
+            Ok(HandBack::Left) => tracing::info!(
                 job_id = job.id,
                 pipeline_id = self.pipeline_id,
                 "interrupted CI job had already settled — leaving its recorded status"
@@ -1177,31 +1188,35 @@ impl PipelineRunner {
     /// hear about it.
     async fn fail_before_the_first_job(&self, log: &str) {
         match pipeline_ops::fail_pipeline_chain(&self.db_write, self.pipeline_id, log).await {
-            Ok(true) => {
-                rg_core::metrics_hook::record_ci_pipeline_finished("failed");
-                self.settle_agent_run().await;
-                if let Err(hook_error) = rg_core::webhook::service::trigger_ci_status(
-                    &rg_core::db::Db::new(self.db.clone(), self.db_write.clone()),
-                    self.repo_id,
-                    self.pipeline_id,
-                    "failed",
-                )
-                .await
-                {
-                    tracing::warn!(pipeline_id = self.pipeline_id, error = %hook_error, "failed to trigger CI webhook");
-                }
-                rg_core::notification::thread::notify_ci_failed(
-                    &self.notification_pools(),
-                    self.pipeline_id,
-                );
-                if let Err(error) = self.evaluate_waiting_merges().await {
-                    tracing::warn!(pipeline_id = self.pipeline_id, error = %format!("{error:#}"), "the merge queue was not told of a failed pipeline");
-                }
-            }
+            Ok(true) => self.announce_failed_pipeline().await,
             Ok(false) => {}
             Err(update_error) => {
                 tracing::error!(pipeline_id = self.pipeline_id, %update_error, "failed to mark pipeline failed after it could not be started");
             }
+        }
+    }
+
+    /// Tell who has to hear that the pipeline has failed. For whoever failed it,
+    /// so that it is said once.
+    async fn announce_failed_pipeline(&self) {
+        rg_core::metrics_hook::record_ci_pipeline_finished("failed");
+        self.settle_agent_run().await;
+        if let Err(hook_error) = rg_core::webhook::service::trigger_ci_status(
+            &rg_core::db::Db::new(self.db.clone(), self.db_write.clone()),
+            self.repo_id,
+            self.pipeline_id,
+            "failed",
+        )
+        .await
+        {
+            tracing::warn!(pipeline_id = self.pipeline_id, error = %hook_error, "failed to trigger CI webhook");
+        }
+        rg_core::notification::thread::notify_ci_failed(
+            &self.notification_pools(),
+            self.pipeline_id,
+        );
+        if let Err(error) = self.evaluate_waiting_merges().await {
+            tracing::warn!(pipeline_id = self.pipeline_id, error = %format!("{error:#}"), "the merge queue was not told of a failed pipeline");
         }
     }
 
@@ -1231,9 +1246,13 @@ impl PipelineRunner {
                 let handed_back = pipeline_ops::hand_back_active_job(&self.db_write, job.id)
                     .await
                     .with_context(|| format!("hand back interrupted CI job {}", job.id))?;
-                if handed_back {
+                match handed_back {
                     // How this attempt ended. The job is to have another one.
-                    rg_core::metrics_hook::record_ci_job_finished("timeout", None);
+                    HandBack::Queued => {
+                        rg_core::metrics_hook::record_ci_job_finished("timeout", None);
+                    }
+                    HandBack::Ended(_) => self.announce_failed_pipeline().await,
+                    HandBack::Left => {}
                 }
             }
         }
@@ -2729,9 +2748,17 @@ impl PipelineRunner {
         // A job's outputs are what the jobs after it read, however it ended: one
         // that runs after a failure may ask what the failed job had found out.
         let (mut exit_code, mut log) = (run.exit_code, run.log);
-        if !run.outputs.is_empty() {
-            let outputs =
-                serde_json::to_string(&run.outputs).context("serialize the job's outputs")?;
+        let mut left = run.outputs;
+        let deployed_to = rg_core::ci::environment_url::take(&mut left);
+        if let Some(url) = &deployed_to.address {
+            rg_db::ops::pipeline_step_ops::record_job_environment_url(&self.db_write, job_id, url)
+                .await?;
+        }
+        if let Some(notice) = deployed_to.notice {
+            log.push_str(&format!("\n{notice}\n"));
+        }
+        if !left.is_empty() {
+            let outputs = serde_json::to_string(&left).context("serialize the job's outputs")?;
             let job = rg_db::ops::pipeline_ops::get_job(&self.db_write, job_id)
                 .await?
                 .with_context(|| format!("job {job_id} is gone"))?;
@@ -8034,6 +8061,75 @@ esac
                 .unwrap()
                 .unwrap();
             assert_eq!(job.status, status, "rm) {rm}");
+        }
+    }
+
+    /// card_86454d687dcf: an agent run is not started over, so its pipeline ends when
+    /// the server stops, or when the next one finds what a killed one left. Either
+    /// way whoever waits for the pipeline is told, once.
+    #[tokio::test]
+    async fn an_agent_run_that_ends_with_its_server_is_announced_once() {
+        use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
+
+        for (slug, killed) in [("agent-stopped", false), ("agent-killed", true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let (runner, db, job) =
+                runner_with_one_job(temp.path(), slug, "sleep 600", None, 60).await;
+            rg_db::entities::pipeline::Entity::update_many()
+                .col_expr(
+                    rg_db::entities::pipeline::Column::TriggerType,
+                    sea_orm::sea_query::Expr::value(rg_core::ci::AGENT_RUN_EVENT),
+                )
+                .filter(rg_db::entities::pipeline::Column::Id.eq(runner.pipeline_id))
+                .exec(&db)
+                .await
+                .unwrap();
+            let webhook = rg_core::webhook::service::create_webhook(
+                &db,
+                None,
+                runner.repo_id,
+                &rg_core::webhook::service::CreateWebhookRequest {
+                    url: "https://hooks.example.invalid/ci".to_string(),
+                    content_type: None,
+                    secret: None,
+                    active: Some(true),
+                    events: vec!["ci.status".to_string()],
+                },
+                "test-encryption-key",
+                rg_core::webhook::transport::WebhookTransportPolicy::default(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                rg_db::ops::pipeline_ops::start_job_if_active(&db, job.id, None)
+                    .await
+                    .unwrap()
+            );
+            if killed {
+                runner.take_back().await.unwrap();
+                runner.take_back().await.unwrap();
+            } else {
+                runner.hand_job_back(&job).await;
+                runner.hand_job_back(&job).await;
+            }
+
+            let tracker = rg_core::task_tracker::delivery_tracker();
+            tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                while !tracker.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the webhook was sent");
+            let told = rg_core::webhook::service::list_deliveries(&db, webhook.id)
+                .await
+                .unwrap();
+            assert_eq!(told.len(), 1, "{slug}");
+            let job = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.status, "failed", "{slug}");
         }
     }
 

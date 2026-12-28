@@ -2,6 +2,7 @@
 
 pub mod cron;
 pub mod embedded_runners;
+pub mod environment_url;
 pub mod log_write_queue;
 mod push_limit;
 pub mod schedule;
@@ -267,9 +268,29 @@ pub struct ScheduledRun<'a> {
 pub struct WorkflowSchedule {
     /// The file name under the commit's workflow directory.
     pub workflow: String,
-    /// Every `- cron:` value, as written, each already accepted by
-    /// [`cron::CronSchedule::parse`].
-    pub crons: Vec<String>,
+    pub entries: Vec<ScheduleEntry>,
+}
+
+/// One entry of `on: schedule`, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleEntry {
+    /// Already accepted by [`cron::CronSchedule::parse`].
+    pub cron: String,
+    /// The [`cron::TimeZone::name`] of the zone, however the file spells it: the same
+    /// entry in other letters is the same entry. UTC without one.
+    pub timezone: Option<String>,
+}
+
+impl ScheduleEntry {
+    /// What the entry is known by in the ledger of ticks: two entries with one `cron` in
+    /// two zones are two. No `cron` ends with the name of a zone, for it would have six
+    /// fields.
+    pub fn key(&self) -> String {
+        match &self.timezone {
+            Some(timezone) => format!("{} {timezone}", self.cron.trim_end()),
+            None => self.cron.clone(),
+        }
+    }
 }
 
 /// A valid CI definition selected no work for this ref.
@@ -402,8 +423,8 @@ pub async fn needed_jobs(
 pub use rg_process::ci_steps::{
     is_a_mark, reads_too_much_of_needs, takes_an_output, NeededCalls, NeededJob,
     BUILT_IN_CONDITIONS_PROTOCOL, COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER, EGRESS_PROTOCOL,
-    JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER, SCOPED_SECRETS_PROTOCOL,
-    SERVICES_PROTOCOL, STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
+    ENVIRONMENT_URL, JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER,
+    SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL, STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
 };
 
 /// How an external runner names its jobs and their attempts, for the HTTP layer

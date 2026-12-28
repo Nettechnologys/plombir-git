@@ -12,8 +12,7 @@ use axum::response::Response;
 /// that legacy Bundler will try to pass to `Marshal.load`.
 pub async fn rubygems_dependencies_json(
     State(state): State<AppState>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
-    Path((owner, name)): Path<(String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
     Query(params): Query<RubyGemsDepsParams>,
 ) -> axum::response::Response {
     let gem_list: Vec<&str> = params
@@ -28,7 +27,7 @@ pub async fn rubygems_dependencies_json(
 
     for gem_name in gem_list {
         let versions = match rg_core::package_registry::service::list_versions(
-            &state.db, &owner, &name, "rubygems", gem_name,
+            &state.db, repo.id, "rubygems", gem_name,
         )
         .await
         {
@@ -83,7 +82,7 @@ pub async fn rubygems_gem_info(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((owner, name, gem_name)): Path<(String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let gem_name = gem_name
         .strip_suffix(".json")
@@ -91,7 +90,7 @@ pub async fn rubygems_gem_info(
         .to_string();
 
     let versions = match rg_core::package_registry::service::list_versions(
-        &state.db, &owner, &name, "rubygems", &gem_name,
+        &state.db, repo.id, "rubygems", &gem_name,
     )
     .await
     {
@@ -105,7 +104,7 @@ pub async fn rubygems_gem_info(
     };
     let root = rubygems_root(&base_url, &owner, &name);
     // The gems whose files could be called what one of this gem's is.
-    let related = installable_gems(&state, &owner, &name, |other| {
+    let related = installable_gems(&state, repo.id, |other| {
         let starts = |long: &str, short: &str| {
             long.strip_prefix(short)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
@@ -343,20 +342,19 @@ pub(crate) fn gem_platform(filename: &str, gem_name: &str, version: &str) -> Opt
 /// client onto a protocol that then fails on its own missing files.
 pub async fn rubygems_compact_versions(
     State(state): State<AppState>,
-    Path((owner, name)): Path<(String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let mut gems = Vec::new();
     let mut created_at = String::new();
 
-    let packages = match rubygems_packages(&state, &owner, &name).await {
+    let packages = match rubygems_packages(&state, repo.id).await {
         Ok(packages) => packages,
         Err(error) => return package_error_response(error),
     };
 
     for pkg in packages {
         let versions = match rg_core::package_registry::service::list_versions(
-            &state.db, &owner, &name, "rubygems", &pkg.name,
+            &state.db, repo.id, "rubygems", &pkg.name,
         )
         .await
         {
@@ -403,11 +401,11 @@ pub async fn rubygems_compact_versions(
 /// against once `versions` has told it this registry speaks the compact index.
 pub async fn rubygems_compact_info(
     State(state): State<AppState>,
-    Path((owner, name, gem_name)): Path<(String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    Path((_, _, gem_name)): Path<(String, String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let versions = match rg_core::package_registry::service::list_versions(
-        &state.db, &owner, &name, "rubygems", &gem_name,
+        &state.db, repo.id, "rubygems", &gem_name,
     )
     .await
     {
@@ -438,10 +436,9 @@ pub async fn rubygems_compact_info(
 /// two, and it costs one query.
 pub async fn rubygems_compact_names(
     State(state): State<AppState>,
-    Path((owner, name)): Path<(String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    let packages = match rubygems_packages(&state, &owner, &name).await {
+    let packages = match rubygems_packages(&state, repo.id).await {
         Ok(packages) => packages,
         Err(error) => return package_error_response(error),
     };
@@ -464,11 +461,11 @@ pub async fn rubygems_compact_names(
 /// meant then; of two on offer neither is sent (card_0ab05e7331bd).
 pub async fn rubygems_gem_download(
     State(state): State<AppState>,
-    Path((owner, name, filename)): Path<(String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    Path((_, _, filename)): Path<(String, String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
     asked: Asked,
 ) -> axum::response::Response {
-    let packages = match rubygems_packages(&state, &owner, &name).await {
+    let packages = match rubygems_packages(&state, repo.id).await {
         Ok(packages) => packages,
         Err(error) => return package_error_response(error),
     };
@@ -482,7 +479,7 @@ pub async fn rubygems_gem_download(
         }
 
         let versions = match rg_core::package_registry::service::list_versions(
-            &state.db, &owner, &name, "rubygems", &pkg.name,
+            &state.db, repo.id, "rubygems", &pkg.name,
         )
         .await
         {
@@ -514,8 +511,7 @@ pub async fn rubygems_gem_download(
             serve_package_file(
                 &state,
                 &asked,
-                &owner,
-                &name,
+                repo.id,
                 "rubygems",
                 gem_name,
                 version.address(),
@@ -549,10 +545,10 @@ pub async fn rubygems_source_root(CiRead::<Packages> { .. }: CiRead<Packages>) -
 /// which `gem install` fetches for every gem it has chosen.
 pub async fn rubygems_quick_gemspec(
     State(state): State<AppState>,
-    Path((owner, name, file)): Path<(String, String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    Path((_, _, file)): Path<(String, String, String)>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> Response {
-    let gems = match installable_gems(&state, &owner, &name, |gem| {
+    let gems = match installable_gems(&state, repo.id, |gem| {
         file.strip_prefix(gem)
             .is_some_and(|rest| rest.starts_with('-'))
     })
@@ -620,37 +616,44 @@ fn quick_gemspec(
 
 /// GET /api/v1/repos/{owner}/{name}/packages/rubygems/specs.4.8.gz
 pub async fn rubygems_released_specs(
-    state: State<AppState>,
-    path: Path<(String, String)>,
-    _read: CiRead<Packages>,
+    State(state): State<AppState>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> Response {
-    gem_list(state, path, rg_core::package_registry::GemList::Released).await
+    gem_list(
+        &state,
+        repo.id,
+        rg_core::package_registry::GemList::Released,
+    )
+    .await
 }
 
 /// GET /api/v1/repos/{owner}/{name}/packages/rubygems/latest_specs.4.8.gz
 pub async fn rubygems_latest_specs(
-    state: State<AppState>,
-    path: Path<(String, String)>,
-    _read: CiRead<Packages>,
+    State(state): State<AppState>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> Response {
-    gem_list(state, path, rg_core::package_registry::GemList::Latest).await
+    gem_list(&state, repo.id, rg_core::package_registry::GemList::Latest).await
 }
 
 /// GET /api/v1/repos/{owner}/{name}/packages/rubygems/prerelease_specs.4.8.gz
 pub async fn rubygems_prerelease_specs(
-    state: State<AppState>,
-    path: Path<(String, String)>,
-    _read: CiRead<Packages>,
+    State(state): State<AppState>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> Response {
-    gem_list(state, path, rg_core::package_registry::GemList::Prerelease).await
+    gem_list(
+        &state,
+        repo.id,
+        rg_core::package_registry::GemList::Prerelease,
+    )
+    .await
 }
 
 async fn gem_list(
-    State(state): State<AppState>,
-    Path((owner, name)): Path<(String, String)>,
+    state: &AppState,
+    repo_id: i64,
     list: rg_core::package_registry::GemList,
 ) -> Response {
-    let gems = match installable_gems(&state, &owner, &name, |_| true).await {
+    let gems = match installable_gems(state, repo_id, |_| true).await {
         Ok(gems) => gems,
         Err(error) => return package_error_response(error),
     };
@@ -674,19 +677,17 @@ async fn gem_list(
 /// name and its platform.
 async fn installable_gems(
     state: &AppState,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     wanted: impl Fn(&str) -> bool,
 ) -> anyhow::Result<Vec<(String, rg_core::package_registry::VersionDetail, String)>> {
     let mut gems = Vec::new();
-    for package in rubygems_packages(state, owner, repo).await? {
+    for package in rubygems_packages(state, repo_id).await? {
         if !wanted(&package.name) {
             continue;
         }
         let versions = match rg_core::package_registry::service::list_versions(
             &state.db,
-            owner,
-            repo,
+            repo_id,
             "rubygems",
             &package.name,
         )
@@ -847,7 +848,7 @@ pub async fn rubygems_yank(
     headers: axum::http::HeaderMap,
     axum::Form(form): axum::Form<RubyGemsYankForm>,
 ) -> Response {
-    let versions = match rg_core::package_registry::service::list_versions_of_repository(
+    let versions = match rg_core::package_registry::service::list_versions_with_name(
         &state.db,
         repo.id,
         "rubygems",
@@ -906,12 +907,9 @@ pub async fn rubygems_yank(
 /// client onto the legacy protocol.
 pub(crate) async fn rubygems_packages(
     state: &AppState,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
 ) -> anyhow::Result<Vec<rg_core::package_registry::PackageSummary>> {
-    match rg_core::package_registry::service::list_packages(&state.db, owner, repo, "rubygems")
-        .await
-    {
+    match rg_core::package_registry::service::list_packages(&state.db, repo_id, "rubygems").await {
         Ok(packages) => Ok(packages),
         Err(error) if package_is_absent(&error) => Ok(Vec::new()),
         Err(error) => Err(error),

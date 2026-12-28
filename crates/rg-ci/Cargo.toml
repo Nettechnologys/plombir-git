@@ -11,6 +11,7 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+indexmap = { workspace = true }
 sea-orm = { workspace = true }
 chrono = { workspace = true }
 gix = { workspace = true }

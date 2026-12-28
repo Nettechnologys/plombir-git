@@ -44,10 +44,17 @@ This project records user-facing changes here. The format follows
   retention" of a repository, or `[ci].log_retention_days` for every repository that
   has not chosen for itself. Without either they are kept for good, as before. The job
   stays, and its page and the API (`log_removed_at`) say when its log was deleted.
+- `environment` of a workflow's job takes `url`: where the job deployed to, read after
+  its last step. The job and the list of environments link to it. Only an `http` or
+  `https` address of at most 2048 bytes is kept, and none with a control character in
+  it. With `deployment: false` the job uses the environment and leaves no address.
+- An entry of `on: schedule` takes `timezone`, a name of the IANA database in upper or
+  lower case. A time the clock skips fires when it is put forward. An hour that comes
+  twice fires the first time only, unless the entry's hour begins with `*`.
 
 ### Changed
 
-- Seven migrations run on the first start. `m20261228_000001_repository_purges`
+- Nine migrations run on the first start. `m20261228_000001_repository_purges`
   creates a table. `m20261228_000010_mirror_timed_out_passes` adds a column to
   `mirrors` and `push_mirrors`, and `m20261228_000020_pipelines_name_their_sender`
   one to `pipelines`. `m20261228_000030_later_dates_mysql` changes three date columns
@@ -55,7 +62,15 @@ This project records user-facing changes here. The format follows
   adds a column to `pull_requests` and one to `issues`, and
   `m20261228_000050_ci_log_retention` one to `ci_retention_policies` and one to
   `pipeline_jobs`, with an index. `m20261228_000060_pipeline_job_turns` creates a
-  table.
+  table. `m20261228_000070_job_environment_url` and
+  `m20261228_000071_job_in_place_of` add a column each to `pipeline_jobs`, the first
+  one with an index.
+- Jobs of a workflow are started and shown in the order of its file, and the variants
+  of a matrix in the order GitHub gives them.
+- The server gives memory it no longer needs back to the system when it has little to
+  do. After a burst of large job logs it settles at about half of what it kept before.
+- The list of people a branch rule, a tag rule or a CI environment names has at most 200
+  entries. A longer list saved earlier stays in force and can only get shorter.
 - A job that waits for an approval can be approved as soon as its stage is reached,
   and runs then, without waiting for the other jobs of the stage.
 - Large requests take a bounded amount of memory together: file edits, image manifests
@@ -133,6 +148,25 @@ This project records user-facing changes here. The format follows
   account, nor does deleting an issue or a pull request lock every notification.
 - A client that is refused while it is still sending gets the answer, instead of a
   connection that broke.
+- On MySQL and MariaDB, deleting an issue or a pull request no longer waits for the
+  attachments of others, nor holds them up.
+- A runner is told of every job it was given, also of one claimed at the very end of its
+  poll. A job claimed for a runner that has left goes back to the queue at once.
+- A runner is told the attempt of the job it was given, also when the job was handed out
+  and came back while the answer was prepared.
+- An artifact is not published if its job was canceled or handed out again while the
+  server read the archive.
+- A pipeline that ends while a runner asks for work, or because the runner of an agent
+  run is gone, sends its webhook and notifications, once.
+- The image registry, package downloads, Git over HTTP and SSH, and LFS downloads stay
+  with the repository a request was let in to when that repository is renamed meanwhile.
+- A layer is mounted from another repository only if that repository has it on record;
+  otherwise the client is asked to upload it. An LFS object is sent only by a repository
+  that has it on record, as the batch API answers already.
+- A cache that names both a directory and a path through a symlink in it is restored
+  again.
+- What a killed `git repack` left in a repository is removed after a day, where git does
+  not read it or has the same pack under its last name.
 
 ### Security
 
@@ -153,6 +187,8 @@ This project records user-facing changes here. The format follows
   read only once the sender is known to be allowed.
 - The audit log says who changed how long CI logs, artifacts and caches are kept, and
   who had expired ones deleted.
+- A hard link in a cache or an artifact is unpacked only as a link to a file that the same
+  archive has unpacked, and a file that a symlink leads to is left in place.
 
 ## [0.5.1] - 2026-12-28
 

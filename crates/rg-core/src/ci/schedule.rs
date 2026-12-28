@@ -42,7 +42,7 @@ use sea_orm::DatabaseConnection;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::cron::CronSchedule;
+use super::cron::{CronSchedule, TimeZone};
 use super::{ScheduledRun, TriggerPipelineParams, SCHEDULE_EVENT};
 use crate::pull_request::external_head;
 use crate::push_hooks::PostPushContext;
@@ -91,7 +91,19 @@ impl ScheduleConfig {
 struct Entry {
     workflow: String,
     cron: String,
+    /// [`super::ScheduleEntry::key`].
+    key: String,
     schedule: CronSchedule,
+    timezone: Option<TimeZone>,
+}
+
+impl Entry {
+    fn latest_tick(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match &self.timezone {
+            Some(zone) => self.schedule.latest_tick_in(zone, now),
+            None => self.schedule.latest_tick_at_or_before(now),
+        }
+    }
 }
 
 /// The entries of one repository's default branch, by the commit they were
@@ -205,7 +217,7 @@ async fn schedule_repository(
         let keys = declared
             .entries
             .iter()
-            .map(|entry| (entry.workflow.clone(), entry.cron.clone()))
+            .map(|entry| (entry.workflow.clone(), entry.key.clone()))
             .collect::<Vec<_>>();
         ci_schedule_ops::forget_undeclared(writes, repository.id, &keys).await?;
         cache.repositories.insert(repository.id, declared);
@@ -226,14 +238,14 @@ async fn schedule_repository(
     let min_interval = i64::try_from(config.min_interval_minutes).unwrap_or(i64::MAX);
     let mut started = Vec::new();
     for entry in &declared.entries {
-        let Some(tick) = entry.schedule.latest_tick_at_or_before(now) else {
+        let Some(tick) = entry.latest_tick(now) else {
             continue;
         };
         let claim = ci_schedule_ops::claim_tick(
             writes,
             repository.id,
             &entry.workflow,
-            &entry.cron,
+            &entry.key,
             tick.timestamp().div_euclid(60),
             min_interval,
         )
@@ -301,19 +313,22 @@ async fn read_declared(
             );
             continue;
         }
-        for cron in schedule.crons {
+        for entry in schedule.entries {
             // The engine hands over entries it already accepted; a refusal here
             // means the two readers of the dialect disagree, and the entry is
             // not run rather than run on a guess.
-            match CronSchedule::parse(&cron) {
-                Ok(parsed) => entries.push(Entry {
+            let zone = entry.timezone.as_deref().map(TimeZone::named).transpose();
+            match CronSchedule::parse(&entry.cron).and_then(|cron| Ok((cron, zone?))) {
+                Ok((parsed, timezone)) => entries.push(Entry {
                     workflow: schedule.workflow.clone(),
-                    cron,
+                    key: entry.key(),
+                    cron: entry.cron,
                     schedule: parsed,
+                    timezone,
                 }),
                 Err(reason) => tracing::warn!(
                     workflow = %schedule.workflow,
-                    cron = %cron,
+                    cron = %entry.cron,
                     "a schedule the engine accepted does not parse: {reason}"
                 ),
             }

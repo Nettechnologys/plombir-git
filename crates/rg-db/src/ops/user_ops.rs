@@ -5,7 +5,8 @@ use sea_orm::sea_query::{Expr, Query, SelectStatement};
 use sea_orm::*;
 
 use super::administration_ops::{
-    begin_on_instance, refused, require_instance_administrator, NotAdministrator,
+    begin_about_account, begin_on_instance, hold_account_and_administrator, refused,
+    NotAdministrator,
 };
 use crate::entities::user::{self, ActiveModel, Entity as UserEntity, Model as User};
 use crate::exact;
@@ -92,7 +93,7 @@ impl StillOwns {
 }
 
 /// Whether `account` is one of [`open_administrator`].
-fn is_open_administrator(account: &User) -> bool {
+pub(super) fn is_open_administrator(account: &User) -> bool {
     account.is_admin
         && account.is_active
         && account.deleted_at.is_none()
@@ -132,7 +133,7 @@ async fn administrators_to_lock(db: &DatabaseConnection) -> Result<Vec<i64>> {
 /// be out of date: who has been demoted since does not count, and who has been
 /// promoted since is not counted, so that at worst a change is refused that the
 /// next request may make. `target` is always looked at: it may be the one that
-/// was promoted, and the last.
+/// was promoted, and the last. So is `by`, who asks.
 ///
 /// They are not locked by the condition itself. MySQL locks every row it reads
 /// on the way, and with no index to go by that is every account there is and the
@@ -153,6 +154,7 @@ async fn administrators_to_lock(db: &DatabaseConnection) -> Result<Vec<i64>> {
 async fn lock_administrators_and_touch(
     transaction: &DatabaseTransaction,
     known: &[i64],
+    by: Option<i64>,
     target: i64,
 ) -> Result<Vec<i64>> {
     if transaction.get_database_backend() == DbBackend::Sqlite {
@@ -175,9 +177,11 @@ async fn lock_administrators_and_touch(
             .await
             .context("db: read administrators");
     }
-    let locked =
-        crate::namespace_locks::lock_accounts(transaction, known.iter().copied().chain([target]))
-            .await?;
+    let locked = crate::namespace_locks::lock_accounts(
+        transaction,
+        known.iter().copied().chain(by).chain([target]),
+    )
+    .await?;
     let mut administrators: Vec<i64> = locked
         .into_values()
         .filter(is_open_administrator)
@@ -315,7 +319,7 @@ pub async fn begin_user_retirement_by_administrator(
 async fn claim_user_retirement(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
     let known = administrators_to_lock(db).await?;
     let txn = db.begin().await?;
-    let administrators = lock_administrators_and_touch(&txn, &known, id).await?;
+    let administrators = lock_administrators_and_touch(&txn, &known, by, id).await?;
     if by.is_some_and(|by| !administrators.contains(&by)) {
         return refused(txn, NotAdministrator::Instance.into()).await;
     }
@@ -780,13 +784,14 @@ async fn update_for(
         };
         let transaction = db.begin().await.context("db: begin admin user update")?;
         let administrators = if changes_authority {
-            let administrators = lock_administrators_and_touch(&transaction, &known, id).await?;
+            let administrators =
+                lock_administrators_and_touch(&transaction, &known, by, id).await?;
             if by.is_some_and(|by| !administrators.contains(&by)) {
                 return refused(transaction, NotAdministrator::Instance.into()).await;
             }
             Some(administrators)
         } else {
-            if let Err(refusal) = require_instance_administrator(&transaction, by).await {
+            if let Err(refusal) = hold_account_and_administrator(&transaction, by, id).await {
                 return refused(transaction, refusal).await;
             }
             UserEntity::update_many()
@@ -1544,7 +1549,7 @@ pub async fn reset_factors_by_administrator(
 ) -> Result<OperatorFactorReset> {
     use crate::entities::passkey_credential;
     crate::contention::retry_transaction("operator factor reset", || async {
-        let txn = begin_on_instance(db, by).await?;
+        let txn = begin_about_account(db, by, user_id).await?;
         UserEntity::update_many()
             .col_expr(
                 user::Column::SessionVersion,
@@ -2405,7 +2410,7 @@ async fn write_password(
     what: &'static str,
 ) -> Result<Option<User>> {
     crate::contention::retry_transaction(what, || async move {
-        let transaction = begin_on_instance(db, by)
+        let transaction = begin_about_account(db, by, user_id)
             .await
             .with_context(|| format!("db: begin {what}"))?;
         let result: Result<Option<User>> = async {
@@ -2689,7 +2694,7 @@ async fn admin_unlock_once(
     by: Option<i64>,
     user_id: i64,
 ) -> Result<Option<User>> {
-    let transaction = begin_on_instance(db, by).await?;
+    let transaction = begin_about_account(db, by, user_id).await?;
     UserEntity::update_many()
         .col_expr(
             user::Column::SessionVersion,

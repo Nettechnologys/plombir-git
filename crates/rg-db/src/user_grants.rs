@@ -5,19 +5,19 @@
 //! relations with foreign keys.  [`replace`] is the only production writer of
 //! both representations and updates them in one transaction.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{bail, Context, Result};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use thiserror::Error;
 
 use crate::entities::{
     ci_environment, ci_environment_approver_grant, protected_branch, protected_branch_push_grant,
-    protected_tag, protected_tag_push_grant,
+    protected_tag, protected_tag_push_grant, user,
 };
 
 /// The relational allow-list being read or replaced.
@@ -116,8 +116,9 @@ async fn write_json_mirror(
     Ok(())
 }
 
-async fn validate_and_lock_users(
+async fn validate_users(
     transaction: &DatabaseTransaction,
+    held: &Principals,
     target: Target,
     ids: &[i64],
 ) -> Result<()> {
@@ -125,14 +126,21 @@ async fn validate_and_lock_users(
         return Ok(());
     }
 
-    // On PostgreSQL/MySQL this becomes SELECT ... FOR UPDATE, so retirement or
-    // deletion cannot pass the validation and commit before the grants are
-    // inserted. SeaQuery deliberately omits the clause on SQLite; the mirror
-    // UPDATE above has already made this transaction a writer there, which
-    // serializes every competing retirement/delete write until commit.
-    let by_id = crate::namespace_locks::lock_accounts(transaction, ids.iter().copied())
-        .await
-        .context("db: lock user grant principals")?;
+    // On PostgreSQL and MySQL the accounts are held since before the first write,
+    // so that a retirement or a deletion cannot pass the validation and commit
+    // before the grants are inserted. SQLite has none held; the mirror UPDATE
+    // above has already made this transaction a writer there, which serializes
+    // every competing retirement/delete write until commit.
+    let read;
+    let by_id = match &held.0 {
+        Some(held) => held,
+        None => {
+            read = crate::namespace_locks::lock_accounts(transaction, ids.iter().copied())
+                .await
+                .context("db: read user grant principals")?;
+            &read
+        }
+    };
 
     for id in ids {
         let Some(principal) = by_id.get(id) else {
@@ -217,6 +225,10 @@ async fn insert_relational(
     Ok(())
 }
 
+/// The accounts a transaction holds, as they were when it locked them. `None` on
+/// SQLite, see [`lock_principals`].
+pub struct Principals(Option<HashMap<i64, user::Model>>);
+
 /// Lock the accounts an allow-list is about to name, before `transaction` locks
 /// anything but organizations.
 ///
@@ -229,21 +241,24 @@ async fn insert_relational(
 ///
 /// SQLite locks no rows and has to be written to before it is read, so there
 /// is nothing to do there.
-pub(crate) async fn lock_principals(transaction: &DatabaseTransaction, ids: &[i64]) -> Result<()> {
-    if transaction.get_database_backend() != DatabaseBackend::Sqlite {
-        crate::namespace_locks::lock_accounts(transaction, ids.iter().copied()).await?;
+pub async fn lock_principals(transaction: &DatabaseTransaction, ids: &[i64]) -> Result<Principals> {
+    if transaction.get_database_backend() == DatabaseBackend::Sqlite {
+        return Ok(Principals(None));
     }
-    Ok(())
+    let held = crate::namespace_locks::lock_accounts(transaction, ids.iter().copied()).await?;
+    Ok(Principals(Some(held)))
 }
 
 /// Atomically replace one allow-list's JSON mirror and normalized FK rows.
 ///
-/// Callers must own the transaction through commit, and call
-/// [`lock_principals`] before they write anything in it. Writing the mirror before
+/// Callers must own the transaction through commit, and `held` is what
+/// [`lock_principals`] answered before they wrote anything in it: an account of `ids`
+/// that is not among them counts as missing. Writing the mirror before
 /// validation is intentional: it obtains SQLite's database writer lock. An
 /// invalid principal rolls the mirror back with the rest of the transaction.
 pub async fn replace(
     transaction: &DatabaseTransaction,
+    held: &Principals,
     target: Target,
     ids: Option<&[i64]>,
 ) -> Result<()> {
@@ -259,7 +274,7 @@ pub async fn replace(
     };
 
     write_json_mirror(transaction, target, serialized).await?;
-    validate_and_lock_users(transaction, target, &ids).await?;
+    validate_users(transaction, held, target, &ids).await?;
     delete_relational(transaction, target).await?;
     insert_relational(transaction, target, &ids).await
 }
@@ -295,6 +310,40 @@ async fn relational_ids(db: &impl sea_orm::ConnectionTrait, target: Target) -> R
             .context("db: load CI environment approver grants")?,
     };
     Ok(ids)
+}
+
+/// How many accounts the list of `target` names, a rule or an environment of
+/// repository `repo_id`. None if it is not of that repository.
+pub async fn stored_len(
+    db: &impl sea_orm::ConnectionTrait,
+    repo_id: i64,
+    target: Target,
+) -> Result<usize> {
+    let in_repository = match target {
+        Target::ProtectedBranch(id) => {
+            protected_branch::Entity::find_by_id(id)
+                .filter(protected_branch::Column::RepoId.eq(repo_id))
+                .count(db)
+                .await
+        }
+        Target::ProtectedTag(id) => {
+            protected_tag::Entity::find_by_id(id)
+                .filter(protected_tag::Column::RepoId.eq(repo_id))
+                .count(db)
+                .await
+        }
+        Target::CiEnvironment(id) => {
+            ci_environment::Entity::find_by_id(id)
+                .filter(ci_environment::Column::RepoId.eq(repo_id))
+                .count(db)
+                .await
+        }
+    }
+    .with_context(|| format!("db: find the repository of a {}", target.label()))?;
+    if in_repository == 0 {
+        return Ok(0);
+    }
+    Ok(relational_ids(db, target).await?.len())
 }
 
 /// Load the normalized list and fail if its compatibility mirror drifted.

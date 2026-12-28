@@ -219,6 +219,8 @@ pub mod m20261228_000030_later_dates_mysql;
 pub mod m20261228_000040_merges_close_issues;
 pub mod m20261228_000050_ci_log_retention;
 pub mod m20261228_000060_pipeline_job_turns;
+pub mod m20261228_000070_job_environment_url;
+pub mod m20261228_000071_job_in_place_of;
 #[cfg(test)]
 mod occupied_names_tests;
 mod resumable;
@@ -564,6 +566,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261228_000040_merges_close_issues::Migration),
             Box::new(m20261228_000050_ci_log_retention::Migration),
             Box::new(m20261228_000060_pipeline_job_turns::Migration),
+            Box::new(m20261228_000070_job_environment_url::Migration),
+            Box::new(m20261228_000071_job_in_place_of::Migration),
         ]
     }
 }

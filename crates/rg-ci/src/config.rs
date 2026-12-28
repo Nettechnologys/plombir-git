@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
+use indexmap::IndexMap;
+
 /// Concurrency control for CI/CD workflows.
 ///
 /// Prevents multiple pipelines from running simultaneously for the same group.
@@ -51,8 +53,11 @@ pub struct CiConfig {
 
     /// Map of job name → job config.
     /// Jobs not listed in `stages` will be placed in a "default" stage.
+    ///
+    /// In the order of the file, which the jobs are written, handed out and shown
+    /// in: who comes first into a `concurrency` group is not left to chance.
     #[serde(flatten)]
-    pub jobs: HashMap<String, JobConfig>,
+    pub jobs: IndexMap<String, JobConfig>,
 
     /// Whether this config was translated from a Gitea/GitHub Actions workflow
     /// instead of being written as a native `.plombir-git-ci.yml`.
@@ -136,7 +141,7 @@ pub struct JobConfig {
 
     /// Cartesian-product job matrix. At most 256 variants are allowed.
     #[serde(default)]
-    pub matrix: Option<BTreeMap<String, Vec<String>>>,
+    pub matrix: Option<IndexMap<String, Vec<String>>>,
 
     #[serde(default)]
     pub cache: Option<CacheConfig>,
@@ -314,6 +319,10 @@ pub(crate) struct ActionJobTemplates {
     /// The built-in actions decided for every variant alike.
     #[serde(default)]
     pub(crate) decided_actions: Vec<DecidedAction>,
+    /// `environment.deployment`, with its inputs and variables written in as
+    /// literals: `true`, `false` or an expression that has to come out one of them.
+    #[serde(default)]
+    pub(crate) deployment: Option<String>,
 }
 
 /// An `actions/cache` or `actions/upload-artifact` whose `if:` reads a
@@ -386,6 +395,7 @@ impl ActionJobTemplates {
             && self.empty_vars.is_empty()
             && self.variant_actions.is_empty()
             && self.decided_actions.is_empty()
+            && self.deployment.is_none()
     }
 }
 

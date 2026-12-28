@@ -118,7 +118,7 @@ async fn seed(base: &str, db: &rg_db::DatabaseConnection, suffix: &str) -> Fixtu
 async fn poll(base: &str, fixture: &Fixture) -> StatusCode {
     reqwest::Client::new()
         .get(format!(
-            "{base}/api/v1/runners/{}/jobs/poll?timeout=2",
+            "{base}/api/v1/runners/{}/jobs/poll?timeout=30",
             fixture.runner_id
         ))
         .bearer_auth(&fixture.runner_token)

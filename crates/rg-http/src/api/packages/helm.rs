@@ -23,7 +23,7 @@ pub async fn helm_index(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((owner, name)): Path<(String, String)>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
     let base_url = match package_base_url(&state, &headers) {
         Ok(url) => url,
@@ -33,9 +33,7 @@ pub async fn helm_index(
     // Before the first chart is published there is nothing to list, which is an
     // index too: `helm repo add` takes no 404 for one.
     let packages =
-        match rg_core::package_registry::service::list_packages(&state.db, &owner, &name, "helm")
-            .await
-        {
+        match rg_core::package_registry::service::list_packages(&state.db, repo.id, "helm").await {
             Ok(p) => p,
             Err(error) if package_is_absent(&error) => Vec::new(),
             Err(error) => return package_error_response(error),
@@ -46,7 +44,7 @@ pub async fn helm_index(
     for pkg in &packages {
         // Get all versions for this chart
         let versions = match rg_core::package_registry::service::list_versions(
-            &state.db, &owner, &name, "helm", &pkg.name,
+            &state.db, repo.id, "helm", &pkg.name,
         )
         .await
         {

@@ -43,7 +43,9 @@ async fn retire_as_read(db: &DatabaseConnection, runner_id: i64) -> anyhow::Resu
     let runner = rg_db::ops::runner_ops::find_by_id(db, runner_id)
         .await?
         .expect("the runner is there");
-    rg_db::ops::runner_ops::retire_unreachable_runner(db, runner_id, runner.last_seen_at).await
+    rg_db::ops::runner_ops::retire_unreachable_runner(db, runner_id, runner.last_seen_at)
+        .await
+        .map(|settled| settled.map(|settled| settled.handed_back))
 }
 
 /// Wait until this process has the file at `path` open `times` times: whoever is to
@@ -899,7 +901,8 @@ async fn exercise_lost_runner_job_contract(db: &DatabaseConnection, repo_id: i64
         if attempt == 1 {
             assert!(pipeline_ops::hand_back_unstarted_job(db, &assigned)
                 .await
-                .expect("hand the unread job back"));
+                .expect("hand the unread job back")
+                .is_queued());
         }
     }
     assert!(
@@ -924,7 +927,8 @@ async fn exercise_lost_runner_job_contract(db: &DatabaseConnection, repo_id: i64
     // A stop that does not name it leaves it.
     assert!(runner_ops::stop_runner_holding(db, runner_id, &[])
         .await
-        .expect("stop the runner"));
+        .expect("stop the runner")
+        .is_some());
     let later = chrono::Utc::now().naive_utc() + chrono::Duration::minutes(1);
     let open = pipeline_ops::open_jobs_of_runner(db, runner_id, Some(later))
         .await
@@ -6558,7 +6562,7 @@ async fn npm_package_changes_are_serialized_and_whole() {
 
     let at = (owner_name.as_str(), repo_name.as_str(), "smoke");
     let read = || async {
-        let package = NpmPackage::load(&db, at.0, at.1, at.2)
+        let package = NpmPackage::load(&db, repo.id, at.2)
             .await
             .expect("read the package");
         let revision = package.revision(at.0, at.1, at.2).expect("name its state");
@@ -7456,9 +7460,13 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     ] {
         for target in grant_targets {
             let transaction = db.begin().await.expect("begin invalid grant write");
-            let error = rg_db::user_grants::replace(&transaction, target, Some(&[invalid_id]))
+            let held = rg_db::user_grants::lock_principals(&transaction, &[invalid_id])
                 .await
-                .expect_err("cross-backend invalid principal must be rejected");
+                .expect("lock the invalid principal");
+            let error =
+                rg_db::user_grants::replace(&transaction, &held, target, Some(&[invalid_id]))
+                    .await
+                    .expect_err("cross-backend invalid principal must be rejected");
             assert_eq!(
                 rg_db::user_grants::invalid_principal_message(&error).as_deref(),
                 Some(expected.as_str()),
@@ -10576,7 +10584,7 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
         } else {
             assert!(pipeline_ops::assign_job_with_mask_snapshot(
                 &db,
-                job.id,
+                &job,
                 runner.id,
                 "mask",
                 Some(&*hand_out(token.clone())),
@@ -10597,20 +10605,22 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
                 .unwrap();
         }
         let mut wanted = {
-            let (db, job_id, runner_id) = (db.clone(), job.id, runner.id);
+            let (db, job, runner_id) = (db.clone(), job.clone(), runner.id);
             tokio::spawn(async move {
                 match crossing {
                     "handed out" => {
                         pipeline_ops::assign_job_with_mask_snapshot(
                             &db,
-                            job_id,
+                            &job,
                             runner_id,
                             "mask",
                             Some(&*hand_out(token)),
                         )
                         .await
                     }
-                    "handed back" => pipeline_ops::hand_back_active_job(&db, job_id).await,
+                    "handed back" => pipeline_ops::hand_back_active_job(&db, job.id)
+                        .await
+                        .map(|handed_back| handed_back.is_queued()),
                     _ => retire_as_read(&db, runner_id)
                         .await
                         .map(|handed_back| handed_back > Some(0)),
@@ -10667,11 +10677,11 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
         })
     };
     let handing_out = {
-        let (db, job_id, runner_id) = (db.clone(), job.id, runner.id);
+        let (db, job, runner_id) = (db.clone(), job.clone(), runner.id);
         tokio::spawn(async move {
             pipeline_ops::assign_job_with_mask_snapshot(
                 &db,
-                job_id,
+                &job,
                 runner_id,
                 "mask",
                 Some(&*paused),
@@ -10699,6 +10709,30 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
     );
     assert!(ending.await.unwrap().unwrap(), "the run was ended");
     ended_whole(crossing, run.id, attempt.id, job.id).await;
+
+    // Nobody is in the way: whoever hands the job back is told how its pipeline
+    // ended, and only the first of them.
+    let (_, _, pipeline, job) = queue_run("handed back alone").await;
+    assert!(pipeline_ops::assign_job(&db, job.id, runner.id)
+        .await
+        .unwrap());
+    let assigned = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+    let first = pipeline_ops::hand_back_unstarted_job(&db, &assigned)
+        .await
+        .unwrap();
+    let pipeline_ops::HandBack::Ended(ended) = first else {
+        panic!("an agent run's job was not ended: {first:?}");
+    };
+    assert!(ended.transition.pipeline_completed_now);
+    let told = ended.transition.completed_pipeline.expect("its pipeline");
+    assert_eq!((told.id, told.status.as_str()), (pipeline.id, "failed"));
+    let again = pipeline_ops::hand_back_unstarted_job(&db, &assigned)
+        .await
+        .unwrap();
+    assert!(
+        matches!(again, pipeline_ops::HandBack::Left),
+        "it ended twice: {again:?}"
+    );
 
     a_runner_is_locked_after_its_jobs(&db, repo.id).await;
 }
@@ -11245,7 +11279,6 @@ async fn a_review_and_the_deletion_of_its_pull_request_do_not_deadlock() {
         assert!(!reviewing.is_finished(), "the review was not held up");
         let deleted = delete_with_dependents(&db, Some(owner), repo, pull).await;
         let reviewed = reviewing.await.unwrap();
-        reviewed.unwrap_or_else(|error| panic!("the review: {error:#}"));
         let deleted = deleted.unwrap_or_else(|error| panic!("the deletion: {error:#}"));
         assert!(matches!(deleted, PrDeletion::Deleted { .. }), "{deleted:?}");
         let log = String::from_utf8(retried.0.lock().unwrap().clone()).unwrap();
@@ -11255,9 +11288,18 @@ async fn a_review_and_the_deletion_of_its_pull_request_do_not_deadlock() {
                     .iter()
                     .any(|what| line.contains(what))
         });
-        match again {
-            Some(line) => run_again.push(line.to_string()),
-            None => break,
+        match (reviewed, again) {
+            // Ended by the database, and then there was no pull request any more.
+            (Err(error), _)
+                if error
+                    .downcast_ref::<rg_core::error::NotFound>()
+                    .is_some_and(|missing| missing.resource == "pull request") =>
+            {
+                run_again.push(format!("{error:#}"));
+            }
+            (Err(error), _) => panic!("the review: {error:#}"),
+            (Ok(_), Some(line)) => run_again.push(line.to_string()),
+            (Ok(_), None) => break,
         }
     }
     db.execute_unprepared(&format!("DROP TRIGGER slow_{suffix}"))

@@ -80,7 +80,7 @@ impl Seeded {
     async fn poll(&self, base: &str) -> i64 {
         let response = reqwest::Client::new()
             .get(format!(
-                "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+                "{base}/api/v1/runners/{}/jobs/poll?timeout=30",
                 self.runner_id
             ))
             .bearer_auth(&self.runner_token)

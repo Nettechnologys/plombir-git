@@ -107,6 +107,10 @@ impl UserRef {
     }
 }
 
+/// How many entries an allow-list has at most. Every account on it is looked up, and
+/// held until the list is written.
+pub(crate) const ALLOW_LIST_MAX: usize = 200;
+
 /// The people an allow-list names, resolved to the ids it is stored as.
 ///
 /// An allow-list is the other shape access is handed out in: not one person per
@@ -140,6 +144,13 @@ pub(crate) async fn resolve_identifiers(
     Ok(ids)
 }
 
+/// The rule whose allow-list a request replaces, in the repository it was asked for in.
+pub(crate) struct StoredRule {
+    pub repo_id: i64,
+    pub kind: fn(i64) -> rg_db::user_grants::Target,
+    pub id: i64,
+}
+
 /// The allow-list a request carries, whichever of the two ways it named it.
 ///
 /// The named list wins when it is present, and the numeric one is what a client
@@ -150,11 +161,30 @@ pub(crate) async fn resolve_identifiers(
 ///
 /// `None` from both is `None`, which every caller reads as "leave the stored
 /// list alone" rather than as "admit nobody".
+///
+/// A list has [`ALLOW_LIST_MAX`] entries at most. One stored before there was a
+/// limit may be longer: `rule`, the one that is being changed, takes as many as it
+/// has, so that people can be taken off it one after another.
 pub(crate) async fn resolve_allow_list(
     db: &rg_db::DatabaseConnection,
+    rule: Option<StoredRule>,
     named: Option<&[String]>,
     ids: Option<Vec<i64>>,
 ) -> anyhow::Result<Option<Vec<i64>>> {
+    let entries = named.map_or(ids.as_ref().map_or(0, Vec::len), <[String]>::len);
+    if entries > ALLOW_LIST_MAX {
+        let stored = match rule {
+            Some(rule) => {
+                rg_db::user_grants::stored_len(db, rule.repo_id, (rule.kind)(rule.id)).await?
+            }
+            None => 0,
+        };
+        if entries > stored {
+            return Err(rg_core::error::invalid_request(format!(
+                "an allow-list has at most {ALLOW_LIST_MAX} entries"
+            )));
+        }
+    }
     match named {
         Some(named) => Ok(Some(resolve_identifiers(db, named).await?)),
         None => Ok(ids),

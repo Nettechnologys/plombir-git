@@ -390,6 +390,8 @@ pub async fn create_job(
         if_condition: Set(if_condition.map(str::to_string)),
         environment_id: Set(None),
         environment_name: Set(None),
+        environment_url: Set(None),
+        in_place_of: Set(None),
         image: Set(image.map(|s| s.to_string())),
         status: Set(if when_condition == "manual" {
             "manual".to_string()
@@ -619,7 +621,7 @@ pub async fn release_approved_job_and_resume_approval_chain(
 ///
 /// So a claim that hands a token out locks the run before the job it claims
 /// ([`assign_agent_job`]), and one that may end an agent run's pipeline locks
-/// that before the job ([`requeue_job`], [`fail_agent_run_jobs`]). Two that took
+/// that before the job ([`requeue_job`], [`fail_agent_run_job`]). Two that took
 /// a job and its run the opposite ways round waited for each other until the
 /// server killed one (card_056a2d510411). A claim of any other job locks the
 /// job, then the runner, and needs nothing before them.
@@ -1297,11 +1299,13 @@ pub async fn list_jobs_by_stage(
     db: &impl ConnectionTrait,
     stage_id: i64,
 ) -> Result<Vec<pipeline_job::Model>> {
-    pipeline_job::Entity::find()
+    let mut jobs = pipeline_job::Entity::find()
         .filter(pipeline_job::Column::StageId.eq(stage_id))
         .all(db)
         .await
-        .context("db: list jobs by stage")
+        .context("db: list jobs by stage")?;
+    jobs.sort_by_key(pipeline_job::Model::place);
+    Ok(jobs)
 }
 
 /// Fields used by the frequently polled pipeline detail. The log column is
@@ -1309,6 +1313,7 @@ pub async fn list_jobs_by_stage(
 #[derive(Debug, FromQueryResult)]
 pub struct PipelineJobSummary {
     pub id: i64,
+    pub in_place_of: Option<i64>,
     pub stage_id: i64,
     pub name: String,
     pub display_name: Option<String>,
@@ -1320,6 +1325,7 @@ pub struct PipelineJobSummary {
     pub timeout_seconds: Option<i64>,
     pub environment_id: Option<i64>,
     pub environment_name: Option<String>,
+    pub environment_url: Option<String>,
     pub status: String,
     pub exit_code: Option<i32>,
     pub has_log: bool,
@@ -1336,13 +1342,14 @@ pub async fn list_job_summaries_by_stage_ids(
     if stage_ids.is_empty() {
         return Ok(Vec::new());
     }
-    job_summaries_query()
+    let mut jobs = job_summaries_query()
         .filter(pipeline_job::Column::StageId.is_in(stage_ids.iter().copied()))
-        .order_by_asc(pipeline_job::Column::Id)
         .into_model::<PipelineJobSummary>()
         .all(db)
         .await
-        .context("db: list pipeline job summaries")
+        .context("db: list pipeline job summaries")?;
+    jobs.sort_by_key(|job| (job.in_place_of.unwrap_or(job.id), job.id));
+    Ok(jobs)
 }
 
 pub async fn get_job_summary(
@@ -1362,6 +1369,7 @@ fn job_summaries_query() -> Select<pipeline_job::Entity> {
         .select_only()
         .columns([
             pipeline_job::Column::Id,
+            pipeline_job::Column::InPlaceOf,
             pipeline_job::Column::StageId,
             pipeline_job::Column::Name,
             pipeline_job::Column::DisplayName,
@@ -1373,6 +1381,7 @@ fn job_summaries_query() -> Select<pipeline_job::Entity> {
             pipeline_job::Column::TimeoutSeconds,
             pipeline_job::Column::EnvironmentId,
             pipeline_job::Column::EnvironmentName,
+            pipeline_job::Column::EnvironmentUrl,
             pipeline_job::Column::Status,
             pipeline_job::Column::ExitCode,
             pipeline_job::Column::LogRemovedAt,
@@ -1554,11 +1563,34 @@ pub async fn list_jobs_by_pipeline(
         return Ok(Vec::new());
     }
 
-    pipeline_job::Entity::find()
+    let mut jobs = pipeline_job::Entity::find()
         .filter(pipeline_job::Column::StageId.is_in(stage_ids))
         .all(db)
         .await
-        .context("db: list jobs by pipeline")
+        .context("db: list jobs by pipeline")?;
+    jobs.sort_by_key(pipeline_job::Model::place);
+    Ok(jobs)
+}
+
+/// The name and the status of every job of a pipeline, without the rest of their
+/// rows: with their logs those can be megabytes each.
+pub async fn job_names_and_statuses(
+    db: &impl ConnectionTrait,
+    pipeline_id: i64,
+) -> Result<Vec<(String, String)>> {
+    pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Name)
+        .column(pipeline_job::Column::Status)
+        .join(
+            JoinType::InnerJoin,
+            pipeline_job::Relation::PipelineStage.def(),
+        )
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: read the names and statuses of the jobs of a pipeline")
 }
 
 /// How many jobs a pipeline has, and how many bytes their rows hold of what
@@ -2975,8 +3007,9 @@ pub const AGENT_JOB_LOST_NOTICE: &str = "[plombir-git] This agent run was stoppe
 executing it was lost or stopped. An agent is not restarted halfway through its work; assign \
 the issue to the bot again for a new run.";
 
-/// Fail, in `db`, every job among `jobs` that belongs to an agent run, with
-/// its pipeline, instead of handing it back to the queue; their ids.
+/// Fail `job`, in `tx`, with its pipeline, if it is an agent run's, instead of
+/// handing it back to the queue. `None` for any other job, and nothing is written
+/// of that one. The caller owes what the transition says as after any finish.
 ///
 /// Every path that hands work back — a runner lost or stopped, a job stuck,
 /// an embedded runner shutting down — goes through here, because for an
@@ -2986,31 +3019,33 @@ the issue to the bot again for a new run.";
 /// there (card_4e61d764c20c). The run ends instead, and the next agent run
 /// pass (`rg_core::agent::run`) ends it as `failed` and deletes its token.
 /// The live log is kept, with [`AGENT_JOB_LOST_NOTICE`] after it.
-pub async fn fail_agent_run_jobs<C: ConnectionTrait + TransactionTrait>(
-    db: &C,
-    jobs: &[pipeline_job::Model],
-) -> Result<Vec<i64>> {
-    let mut failed = Vec::new();
-    for job in jobs {
-        let Some(stage) = get_stage_by_id(db, job.stage_id).await? else {
-            continue;
-        };
-        let Some(pipeline) = get_pipeline(db, stage.pipeline_id).await? else {
-            continue;
-        };
-        if pipeline.trigger_type != AGENT_RUN_TRIGGER {
-            continue;
-        }
-        // The pipeline before the job whose log is written, and as it is now:
-        // one that ended in the meantime was not stopped here.
-        let pipeline = lock_pipeline_for_transition(db, pipeline.id, "a lost agent job").await?;
-        if is_active_pipeline_work(&pipeline.status) {
-            append_job_log_text(db, job.id, AGENT_JOB_LOST_NOTICE).await?;
-            settle_pipeline_chain_in_transaction(db, pipeline.id, "failed", None).await?;
-        }
-        failed.push(job.id);
+async fn fail_agent_run_job<C: ConnectionTrait + TransactionTrait>(
+    tx: &C,
+    job: &pipeline_job::Model,
+) -> Result<Option<FinishRunnerJobTransition>> {
+    let Some(stage) = get_stage_by_id(tx, job.stage_id).await? else {
+        return Ok(None);
+    };
+    let Some(pipeline) = get_pipeline(tx, stage.pipeline_id).await? else {
+        return Ok(None);
+    };
+    if pipeline.trigger_type != AGENT_RUN_TRIGGER {
+        return Ok(None);
     }
-    Ok(failed)
+    // The pipeline before the job whose log is written, and as it is now:
+    // one that ended in the meantime was not stopped here.
+    let pipeline = lock_pipeline_for_transition(tx, pipeline.id, "a lost agent job").await?;
+    if !is_active_pipeline_work(&pipeline.status) {
+        return Ok(Some(FinishRunnerJobTransition::default()));
+    }
+    append_job_log_text(tx, job.id, AGENT_JOB_LOST_NOTICE).await?;
+    settle_pipeline_chain_in_transaction(tx, pipeline.id, "failed", None).await?;
+    Ok(Some(FinishRunnerJobTransition {
+        job_settled: true,
+        job_completed_now: true,
+        completed_pipeline: get_pipeline(tx, pipeline.id).await?,
+        pipeline_completed_now: true,
+    }))
 }
 
 /// The pipeline of job `job_id`, to name in a condition.
@@ -3059,8 +3094,25 @@ const LOG_LIMIT_NOTICE: &str =
 /// never given to anything else. So a kept log longer than this ends with it.
 const LOG_KEPT_BEFORE_NOTICE: usize = LOG_KEPT_OF_ALL_ATTEMPTS - LOG_LIMIT_NOTICE.len();
 
+/// What became of a job that was to go back to the queue.
+#[derive(Debug)]
+#[must_use = "the end of an agent run's job has to be followed up"]
+pub enum HandBack {
+    Queued,
+    /// It is an agent run's, which has failed with it ([`fail_agent_run_job`]).
+    Ended(Box<EndedJob>),
+    /// It was no longer what the caller had read, and nothing was written.
+    Left,
+}
+
+impl HandBack {
+    pub fn is_queued(&self) -> bool {
+        matches!(self, Self::Queued)
+    }
+}
+
 /// Put an `assigned` or `running` job that is still what `held` says back in
-/// the queue, with no runner. Whether there was one to put back.
+/// the queue, with no runner.
 ///
 /// The next attempt runs on the same row, and it replaces the log and starts
 /// the steps over. So what this attempt left moves out of its way first, in
@@ -3070,8 +3122,8 @@ const LOG_KEPT_BEFORE_NOTICE: usize = LOG_KEPT_OF_ALL_ATTEMPTS - LOG_LIMIT_NOTIC
 /// and not above it, because a page that follows the log reads on from an
 /// offset, and nothing it has read may move.
 ///
-/// A job of an agent run is failed instead ([`fail_agent_run_jobs`]), and
-/// counts as not put back. That ends its pipeline, which `agent_pipeline`
+/// A job of an agent run is failed instead ([`fail_agent_run_job`]). That ends
+/// its pipeline, which `agent_pipeline`
 /// ([`agent_pipeline_of_job`]) names, so that it is locked before the job
 /// ([`lock_pipeline_for_transition`]).
 async fn requeue_job<C: ConnectionTrait + TransactionTrait>(
@@ -3079,7 +3131,7 @@ async fn requeue_job<C: ConnectionTrait + TransactionTrait>(
     job_id: i64,
     agent_pipeline: Option<i64>,
     held: Condition,
-) -> Result<bool> {
+) -> Result<HandBack> {
     if let Some(pipeline_id) = agent_pipeline {
         lock_pipeline_for_transition(tx, pipeline_id, "agent job hand-back").await?;
     }
@@ -3097,18 +3149,15 @@ async fn requeue_job<C: ConnectionTrait + TransactionTrait>(
         .await
         .context("db: lock the job to hand back")?;
     if locked.rows_affected != 1 {
-        return Ok(false);
+        return Ok(HandBack::Left);
     }
     let mut job = get_job(tx, job_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("job {job_id} disappeared while it was handed back"))?;
     job.log_length -= 1;
     set_job_log_length(tx, job_id, job.log_length).await?;
-    if !fail_agent_run_jobs(tx, std::slice::from_ref(&job))
-        .await?
-        .is_empty()
-    {
-        return Ok(false);
+    if let Some(transition) = fail_agent_run_job(tx, &job).await? {
+        return Ok(HandBack::Ended(Box::new(EndedJob { job, transition })));
     }
     if job.status == "running" {
         keep_attempt_log(tx, &job).await?;
@@ -3132,7 +3181,7 @@ async fn requeue_job<C: ConnectionTrait + TransactionTrait>(
         .exec(tx)
         .await
         .context("db: hand the job back to the queue")?;
-    Ok(true)
+    Ok(HandBack::Queued)
 }
 
 async fn set_job_log_length(db: &impl ConnectionTrait, job_id: i64, length: i64) -> Result<()> {
@@ -3358,7 +3407,11 @@ async fn own_log_of_attempt(
 }
 
 /// [`requeue_job`] in a transaction of its own.
-async fn requeue_job_alone(db: &DatabaseConnection, job_id: i64, held: Condition) -> Result<bool> {
+async fn requeue_job_alone(
+    db: &DatabaseConnection,
+    job_id: i64,
+    held: Condition,
+) -> Result<HandBack> {
     crate::contention::retry_transaction("hand a job back to the queue", || async {
         // Read ahead of the transaction, whose first statement writes.
         let agent_pipeline = agent_pipeline_of_job(db, job_id).await?;
@@ -3380,11 +3433,14 @@ async fn requeue_job_alone(db: &DatabaseConnection, job_id: i64, held: Condition
 }
 
 /// Reset a stuck job back to pending, unassigning the runner. A job of an
-/// agent run is failed instead ([`fail_agent_run_jobs`]).
+/// agent run is failed instead ([`fail_agent_run_job`]).
 ///
 /// `job` is the row the watchdog judged it by. One that has settled, was handed
-/// out anew or said something since is left as it is. Whether it was put back.
-pub async fn reset_stuck_job(db: &DatabaseConnection, job: &pipeline_job::Model) -> Result<bool> {
+/// out anew or said something since is left as it is.
+pub async fn reset_stuck_job(
+    db: &DatabaseConnection,
+    job: &pipeline_job::Model,
+) -> Result<HandBack> {
     let unheard_of = Condition::all()
         .add(pipeline_job::Column::Attempt.eq(job.attempt))
         .add(match job.updated_at {
@@ -3402,9 +3458,8 @@ pub async fn reset_stuck_job(db: &DatabaseConnection, job: &pipeline_job::Model)
 ///
 /// It races the job it is interrupting. A cancellation or a finish that landed a
 /// moment earlier already settled the row, and reviving it as `pending` would
-/// hand a finished job back to be run a second time. Returns whether the row was
-/// still active and therefore handed back.
-pub async fn hand_back_active_job(db: &DatabaseConnection, job_id: i64) -> Result<bool> {
+/// hand a finished job back to be run a second time.
+pub async fn hand_back_active_job(db: &DatabaseConnection, job_id: i64) -> Result<HandBack> {
     requeue_job_alone(db, job_id, Condition::all()).await
 }
 
@@ -3415,11 +3470,12 @@ pub fn is_of_the_embedded_runner(job: &pipeline_job::Model) -> bool {
 }
 
 /// Put `job`, handed out and never started, back in the queue. Nothing of it
-/// has run, so handing it out again runs it once. Whether it still was that.
+/// has run, so handing it out again runs it once. One that is no longer that is
+/// left as it is.
 pub async fn hand_back_unstarted_job(
     db: &DatabaseConnection,
     job: &pipeline_job::Model,
-) -> Result<bool> {
+) -> Result<HandBack> {
     requeue_job_alone(db, job.id, same_attempt(job).add(status_is("assigned"))).await
 }
 
@@ -3547,13 +3603,14 @@ pub(crate) async fn take_back_runner_jobs(
 /// `(id, attempt)`: those go back to the queue, for it names none whose script it
 /// began, and so does a job it never started. A `running` one it does not name
 /// was some earlier process's: it may have run to its end, so it stays, and ends
-/// as lost once nothing has been heard of it for long enough.
+/// as lost once nothing has been heard of it for long enough. Those of agent runs
+/// that ended instead of going back are returned.
 pub(crate) async fn hand_back_held_jobs(
     tx: &DatabaseTransaction,
     work: &[RunnerJob],
     held: &[(i64, Option<i64>)],
-) -> Result<()> {
-    settle_runner_work(tx, work, |job, _| {
+) -> Result<Vec<EndedJob>> {
+    let settled = settle_runner_work(tx, work, |job, _| {
         let named = held.iter().any(|(id, attempt)| {
             *id == job.id && attempt.is_none_or(|attempt| attempt == job.attempt)
         });
@@ -3564,26 +3621,24 @@ pub(crate) async fn hand_back_held_jobs(
         }
     })
     .await?;
-    Ok(())
+    Ok(settled.ended)
 }
 
-/// Hand back what a runner that stopped answering never started; how many jobs
-/// went back. One it did start may be running there still, so handing it out
+/// Hand back what a runner that stopped answering never started. One it did start may be running there still, so handing it out
 /// again could run it twice; [`fail_lost_job`] ends it. That of an agent run is
 /// failed here, as wherever an agent run's executor is lost.
 pub(crate) async fn release_unreachable_runner_jobs(
     tx: &DatabaseTransaction,
     work: &[RunnerJob],
-) -> Result<u64> {
-    let settled = settle_runner_work(tx, work, |job, of_an_agent_run| {
+) -> Result<SettledWork> {
+    settle_runner_work(tx, work, |job, of_an_agent_run| {
         if job.status == "assigned" || of_an_agent_run {
             JobGoes::Back
         } else {
             JobGoes::Nowhere
         }
     })
-    .await?;
-    Ok(settled.handed_back)
+    .await
 }
 
 /// What becomes of an unfinished job when its runner goes.
@@ -3594,10 +3649,12 @@ enum JobGoes {
     Nowhere,
 }
 
-#[derive(Default)]
-struct SettledWork {
-    handed_back: u64,
-    ended: Vec<EndedJob>,
+/// What became of the unfinished jobs of a runner.
+#[derive(Debug, Default)]
+pub struct SettledWork {
+    /// How many are in the queue again.
+    pub handed_back: u64,
+    pub ended: Vec<EndedJob>,
 }
 
 /// Do with every job of `work` that is still open what `goes` says of it, which
@@ -3643,8 +3700,10 @@ async fn settle_runner_work(
             JobGoes::Back | JobGoes::Ends(_) => {
                 let agent_pipeline = read.of_an_agent_run.then_some(read.pipeline_id);
                 let as_read = same_attempt(&job).add(status_is(&job.status));
-                if requeue_job(tx, job.id, agent_pipeline, as_read).await? {
-                    settled.handed_back += 1;
+                match requeue_job(tx, job.id, agent_pipeline, as_read).await? {
+                    HandBack::Queued => settled.handed_back += 1,
+                    HandBack::Ended(ended) => settled.ended.push(*ended),
+                    HandBack::Left => {}
                 }
                 continue;
             }
@@ -3694,27 +3753,32 @@ async fn settle_runner_work(
 /// makes it.
 pub async fn assign_job(db: &DatabaseConnection, job_id: i64, runner_id: i64) -> Result<bool> {
     crate::ops::runner_ops::mark_polling_runner_online(db, runner_id).await?;
-    assign_job_with_snapshot(db, job_id, runner_id, None).await
+    let Some(job) = get_job(db, job_id).await? else {
+        return Ok(false);
+    };
+    assign_job_with_snapshot(db, &job, runner_id, None).await
 }
 
 /// Claim a job and persist its sealed log mask in the same conditional write.
 /// The runner must never receive secret values without the matching durable
 /// snapshot; a refused claim stores neither ownership nor the snapshot.
 ///
+/// `job` is the row that the answer to the runner was prepared from. The answer
+/// names the attempt after that of `job`, so the claim is refused when the job was
+/// handed out and came back since.
+///
 /// `hand_out` is what an agent run's job writes when it is handed out — its
 /// token ([`assign_agent_job`]); `None` for every other job.
 pub async fn assign_job_with_mask_snapshot(
     db: &DatabaseConnection,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: &str,
     hand_out: Option<HandOut<'_>>,
 ) -> Result<bool> {
     match hand_out {
-        Some(hand_out) => {
-            assign_agent_job(db, job_id, runner_id, encrypted_snapshot, hand_out).await
-        }
-        None => assign_job_with_snapshot(db, job_id, runner_id, Some(encrypted_snapshot)).await,
+        Some(hand_out) => assign_agent_job(db, job, runner_id, encrypted_snapshot, hand_out).await,
+        None => assign_job_with_snapshot(db, job, runner_id, Some(encrypted_snapshot)).await,
     }
 }
 
@@ -3730,35 +3794,32 @@ pub type HandOut<'a> = &'a HandOutFn;
 
 async fn assign_job_with_snapshot(
     db: &DatabaseConnection,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: Option<&str>,
 ) -> Result<bool> {
-    keep_log_of_a_lost_attempt(db, job_id).await?;
+    keep_log_of_a_lost_attempt(db, job.id).await?;
     // A variant of a matrix with `max-parallel` is claimed under the graph
     // lock: two pollers that both saw one slot left must not both take it.
-    let limited = match get_job(db, job_id).await? {
-        Some(job) => match job.matrix_max_parallel {
-            Some(limit) => {
-                let stage = get_stage_by_id(db, job.stage_id)
-                    .await?
-                    .with_context(|| format!("stage {} of job {job_id} is gone", job.stage_id))?;
-                Some((limit, job.matrix_group, stage))
-            }
-            None => None,
-        },
+    let limited = match job.matrix_max_parallel {
+        Some(limit) => {
+            let stage = get_stage_by_id(db, job.stage_id)
+                .await?
+                .with_context(|| format!("stage {} of job {} is gone", job.stage_id, job.id))?;
+            Some((limit, stage))
+        }
         None => None,
     };
     crate::contention::retry_transaction("claim a job", || async {
         let tx = db.begin().await.context("db: begin job claim")?;
         let claimed = async {
-            if let Some((limit, group, stage)) = &limited {
+            if let Some((limit, stage)) = &limited {
                 lock_graph_for_stage_transition(&tx, stage.id, stage.pipeline_id, "matrix claim")
                     .await?;
                 let has_room = crate::ops::pipeline_matrix_ops::below_max_parallel(
                     &tx,
                     stage.id,
-                    group.as_deref(),
+                    job.matrix_group.as_deref(),
                     *limit,
                 )
                 .await?;
@@ -3766,7 +3827,7 @@ async fn assign_job_with_snapshot(
                     return Ok(false);
                 }
             }
-            claim_pending_job(&tx, job_id, runner_id, encrypted_snapshot).await
+            claim_pending_job(&tx, job, runner_id, encrypted_snapshot).await
         }
         .await;
         end_claim(tx, claimed).await
@@ -3774,7 +3835,7 @@ async fn assign_job_with_snapshot(
     .await
 }
 
-/// Claim agent run job `job_id` for `runner_id`, as
+/// Claim agent run job `job` for `runner_id`, as
 /// [`assign_job_with_mask_snapshot`] does, and — only when this claim is the
 /// one that wins — run `hand_out` in the same transaction: the run's token is
 /// written there, so a poller that lost the claim never wrote one, and the
@@ -3786,19 +3847,19 @@ async fn assign_job_with_snapshot(
 /// deletes the token the first one wrote.
 async fn assign_agent_job(
     db: &DatabaseConnection,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: &str,
     hand_out: HandOut<'_>,
 ) -> Result<bool> {
     crate::contention::retry_transaction("claim an agent run job", || async {
-        let run = super::agent_run_ops::run_id_of_job(db, job_id).await?;
+        let run = super::agent_run_ops::run_id_of_job(db, job.id).await?;
         let tx = db.begin().await.context("db: begin agent run job claim")?;
         let claimed = async {
             if let Some(run_id) = run {
                 super::agent_run_ops::lock_run(&tx, run_id).await?;
             }
-            if !claim_pending_job(&tx, job_id, runner_id, Some(encrypted_snapshot)).await? {
+            if !claim_pending_job(&tx, job, runner_id, Some(encrypted_snapshot)).await? {
                 return Ok(false);
             }
             hand_out(&tx).await?;
@@ -3821,7 +3882,8 @@ async fn end_claim(tx: DatabaseTransaction, claimed: Result<bool>) -> Result<boo
     claimed
 }
 
-/// Give `job_id` to the runner, in a transaction that [`end_claim`] ends.
+/// Give `job`, still at the attempt it was read at, to the runner, in a transaction
+/// that [`end_claim`] ends.
 ///
 /// The runner's row is locked after the job's and has to be there, not `offline`.
 /// The request that asks for work stays open for up to five minutes, and the
@@ -3830,13 +3892,14 @@ async fn end_claim(tx: DatabaseTransaction, claimed: Result<bool>) -> Result<boo
 /// looks at its jobs once more after that ([`took_no_more`]).
 async fn claim_pending_job(
     db: &DatabaseTransaction,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: Option<&str>,
 ) -> Result<bool> {
     let now = chrono::Utc::now().naive_utc();
     let result = pipeline_job::Entity::update_many()
-        .filter(pipeline_job::Column::Id.eq(job_id))
+        .filter(pipeline_job::Column::Id.eq(job.id))
+        .filter(pipeline_job::Column::Attempt.eq(job.attempt))
         .filter(pipeline_job::Column::Status.eq("pending"))
         .filter(pipeline_job::Column::RunnerId.is_null())
         // A held job or a matrix placeholder is never anyone's to run, even
@@ -4550,7 +4613,7 @@ pub async fn finish_runner_job(
 /// deploy must not run a second time on a guess; whoever knows starts it again.
 ///
 /// `None`, with nothing written, when anything was heard of the job since `job`
-/// was read. A job of an agent run ends as [`fail_agent_run_jobs`] ends it.
+/// was read. A job of an agent run ends as [`fail_agent_run_job`] ends it.
 pub async fn fail_lost_job(
     db: &DatabaseConnection,
     job: &pipeline_job::Model,
@@ -4596,19 +4659,13 @@ async fn fail_unheard_job(
                     return Ok(None);
                 }
             }
-            let of_an_agent_run = !fail_agent_run_jobs(&tx, std::slice::from_ref(&current))
-                .await?
-                .is_empty();
-            let transition = if of_an_agent_run {
-                FinishRunnerJobTransition {
-                    job_settled: true,
-                    job_completed_now: true,
-                    ..Default::default()
+            let transition = match fail_agent_run_job(&tx, &current).await? {
+                Some(transition) => transition,
+                None => {
+                    append_job_log_text(&tx, current.id, reason).await?;
+                    let now = chrono::Utc::now().naive_utc();
+                    settle_and_roll_up(&tx, &current, "failed", None, None, Some(now)).await?
                 }
-            } else {
-                append_job_log_text(&tx, current.id, reason).await?;
-                let now = chrono::Utc::now().naive_utc();
-                settle_and_roll_up(&tx, &current, "failed", None, None, Some(now)).await?
             };
             if let Some(runner_id) = current.runner_id {
                 free_runner_without_jobs(&tx, runner_id).await?;

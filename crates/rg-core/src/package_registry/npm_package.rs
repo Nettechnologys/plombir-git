@@ -22,14 +22,9 @@ pub struct NpmPackage {
 }
 
 impl NpmPackage {
-    pub async fn load(
-        db: &DatabaseConnection,
-        owner: &str,
-        repo: &str,
-        name: &str,
-    ) -> Result<Self> {
+    pub async fn load(db: &DatabaseConnection, repo_id: i64, name: &str) -> Result<Self> {
         let packages =
-            service::packages_named(db, owner, repo, service::package_types::NPM, name).await?;
+            service::packages_named(db, repo_id, service::package_types::NPM, name).await?;
         // npm has no two spellings of one name.
         Self::read(db, packages[0].id).await
     }
@@ -134,8 +129,7 @@ pub async fn change_npm_package(
     revision: Option<&str>,
     plan: impl Fn(&NpmPackage) -> Result<NpmPackageChanges> + Send + Sync,
 ) -> Result<NpmPackageChanges> {
-    let packages =
-        service::packages_of_repository(db, repo_id, service::package_types::NPM, name).await?;
+    let packages = service::packages_named(db, repo_id, service::package_types::NPM, name).await?;
     let package_id = packages[0].id;
     let plan = &plan;
     rg_db::contention::retry_transaction("change npm package", || async move {

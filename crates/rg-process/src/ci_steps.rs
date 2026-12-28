@@ -2102,6 +2102,9 @@ struct StepsEnd {
 
 /// Resolve the job's `outputs:` from what its steps left. Past the limit none
 /// are kept, and a job that was a success until then is not one.
+///
+/// [`ENVIRONMENT_URL`] is none of them: it takes no room from them, stays when they
+/// go, and no job fails for it.
 fn steps_end(
     run: &StepRun<'_>,
     states: &HashMap<String, StepState>,
@@ -2109,12 +2112,6 @@ fn steps_end(
     printed: &Printed,
     exit_code: i32,
 ) -> StepsEnd {
-    let room = Room::new();
-    let runtime = RuntimeContext {
-        steps: states,
-        needs: run.needs,
-        room: &room,
-    };
     // `env.*` is what a step after the last one would find.
     let step = StepSpec {
         name: String::new(),
@@ -2132,10 +2129,14 @@ fn steps_end(
     };
     let environment = step_environment(run, &step, carried_env, &[], run.steps.len() + 1, &[]);
     let env = environment.env.into_iter().collect::<BTreeMap<_, _>>();
-    let mut outputs = BTreeMap::new();
-    let mut total = 0usize;
     let mask = printed.mask();
-    for (name, template) in run.outputs {
+    // `None` when the text reads more than there is room for.
+    let resolve = |template: &str, room: &Room| {
+        let runtime = RuntimeContext {
+            steps: states,
+            needs: run.needs,
+            room,
+        };
         let resolved = replace_expressions(template, |key| {
             let value = match RuntimeKey::parse(key) {
                 Some(key) => runtime.value(&key),
@@ -2146,21 +2147,40 @@ fn steps_end(
             };
             Some(room.admit(key, value))
         });
-        let value = mask_value(mask.as_ref(), &resolved);
-        total += name.len() + value.len();
-        if total > MAX_JOB_OUTPUT_BYTES || room.refusal().or(environment.refused.clone()).is_some()
-        {
+        let refused = environment.refused.is_some() || room.refusal().is_some();
+        (!refused).then(|| mask_value(mask.as_ref(), &resolved))
+    };
+    let url = run.outputs.get(ENVIRONMENT_URL).map(|template| {
+        let url = resolve(template, &Room::new());
+        // The server says why it keeps none that is too long. It may be a megabyte,
+        // and nothing of it is of use.
+        let url = url.map(|url| url.trim().to_owned());
+        let url = url.filter(|url| url.len() <= MAX_ENVIRONMENT_URL_BYTES);
+        let url = url.unwrap_or_else(|| "-".repeat(MAX_ENVIRONMENT_URL_BYTES + 1));
+        (ENVIRONMENT_URL.to_owned(), url)
+    });
+    let room = Room::new();
+    let mut outputs = BTreeMap::new();
+    let mut total = 0usize;
+    for (name, template) in run.outputs {
+        if name == ENVIRONMENT_URL {
+            continue;
+        }
+        let value = resolve(template, &room);
+        total += name.len() + value.as_ref().map_or(0, String::len);
+        let Some(value) = value.filter(|_| total <= MAX_JOB_OUTPUT_BYTES) else {
             return StepsEnd {
                 exit_code: if exit_code == 0 { -1 } else { exit_code },
-                outputs: BTreeMap::new(),
+                outputs: url.into_iter().collect(),
                 notice: Some(format!(
                     "[plombir-git-runner] the job's outputs pass {MAX_JOB_OUTPUT_BYTES} bytes at \
                      `{name}`; none of them are kept"
                 )),
             };
-        }
+        };
         outputs.insert(name.clone(), value);
     }
+    outputs.extend(url);
     StepsEnd {
         exit_code,
         outputs,
@@ -3105,7 +3125,28 @@ pub struct JobContext {
     pub settled_actions: Option<SettledActions>,
 }
 
+/// The name the job's `environment.url` has among its outputs: a runner of any
+/// protocol resolves the one as it does the others, and none of them can be called
+/// this. The server takes it out again before it keeps them.
+pub const ENVIRONMENT_URL: &str = "environment.url";
+
+/// The most bytes such an address may have.
+pub const MAX_ENVIRONMENT_URL_BYTES: usize = 2048;
+
 impl JobContext {
+    /// Have the runner resolve the job's `environment.url` with its outputs.
+    /// `read` keeps its `env.*`, `declared` has them as the workflow does.
+    pub fn set_environment_url(&mut self, declared: String, read: String) {
+        self.outputs.insert(ENVIRONMENT_URL.to_owned(), declared);
+        self.env_outputs.insert(ENVIRONMENT_URL.to_owned(), read);
+    }
+
+    /// Forget it. Whether there was one.
+    pub fn drop_environment_url(&mut self) -> bool {
+        self.env_outputs.remove(ENVIRONMENT_URL);
+        self.outputs.remove(ENVIRONMENT_URL).is_some()
+    }
+
     /// The job's `outputs:` as a runner that reads `env.*` in them takes them.
     pub fn outputs_with_env(&self) -> BTreeMap<String, String> {
         let mut outputs = self.outputs.clone();
@@ -4851,6 +4892,71 @@ mod tests {
             Shell::parse(Some("python")).unwrap().argv("/t/s.py"),
             ["python", "/t/s.py"]
         );
+    }
+
+    /// The address of an environment takes no room from the outputs, and no job fails
+    /// for it. Past its own limit the server is told no more than that.
+    #[tokio::test]
+    async fn an_address_and_the_outputs_have_a_limit_each() {
+        let env = job_env();
+        let most = "x".repeat(MAX_JOB_OUTPUT_BYTES - "page".len());
+        let address = "https://example.org/a";
+        let longest = format!("https://example.org/{}", "a".repeat(2028));
+        let one_more = format!("{longest}a");
+        let too_long = "-".repeat(MAX_ENVIRONMENT_URL_BYTES + 1);
+        let huge = "x".repeat(MAX_JOB_OUTPUT_BYTES);
+        // Seventeen times over it is more than may be read.
+        let needs = BTreeMap::from([(
+            "build".to_string(),
+            NeededJob {
+                result: "success".into(),
+                outputs: BTreeMap::from([("big".to_string(), huge.clone())]),
+            },
+        )]);
+        let reads_too_much = "${{ needs.build.outputs.big }}".repeat(17);
+        for (page, url, exit_code, kept, left) in [
+            (most.as_str(), address, 0, true, address),
+            (&most[..], &longest[..], 0, true, &longest[..]),
+            (&most[..], &one_more[..], 0, true, &too_long[..]),
+            ("p", &huge[..], 0, true, &too_long[..]),
+            ("p", &reads_too_much[..], 0, true, &too_long[..]),
+            (&huge[..], address, -1, false, address),
+            (&reads_too_much[..], address, -1, false, address),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let steps = [step("Deploy", "true")];
+            let declared = BTreeMap::from([
+                (ENVIRONMENT_URL.to_string(), url.to_string()),
+                ("page".to_string(), page.to_string()),
+            ]);
+            let result = run_steps(
+                &StepRun {
+                    steps: &steps,
+                    job_env: &env,
+                    workspace: root.path(),
+                    temp: root.path(),
+                    actions: root.path(),
+                    fetched: root.path(),
+                    backend: StepBackend::Local,
+                    mask: &LogMask::new(&[]),
+                    minute: MINUTE,
+                    needs: &needs,
+                    outputs: &declared,
+                    secrets: None,
+                    support: JobSupport::default(),
+                },
+                &mut Recorder::default(),
+            )
+            .await;
+            let case = format!("{} and {}", page.len(), url.len());
+            assert_eq!(result.exit_code, exit_code, "{case}: {}", result.log);
+            assert!(
+                result.outputs.get(ENVIRONMENT_URL).map(String::as_str) == Some(left),
+                "{case}"
+            );
+            assert_eq!(result.outputs.contains_key("page"), kept, "{case}");
+            assert_eq!(result.log.contains("outputs pass"), !kept, "{case}");
+        }
     }
 
     /// W5B-L1: the end of the job is told before the last step is reported, and

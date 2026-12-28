@@ -48,6 +48,14 @@ const GIT_HTTP: Access = Foreign(Handler {
     gates: &["check_git_access"],
     note: "git-over-HTTP: PAT / HTTP-Basic, `check_git_access` gate",
 });
+/// The first request of an operation, which is answered at an address a rename
+/// left as well: that is checked against the repository the address leads to.
+const GIT_INFO_REFS: Access = Foreign(Handler {
+    module: "git_http.rs",
+    gates: &["check_git_access_to"],
+    note: "git-over-HTTP: PAT / HTTP-Basic, `check_git_access` gate, and the same one for \
+           the repository an old address leads to",
+});
 const OCI_TOKEN: Access = Foreign(Handler {
     module: "oci.rs",
     gates: &["require_access"],
@@ -1246,7 +1254,7 @@ pub(crate) fn build_all_routes(
     // ── Git Smart HTTP routes ──────────────────────────────────────────────
     let (git, git_facts) = RouteTable::new("/git")
         .get(
-            GIT_HTTP,
+            GIT_INFO_REFS,
             "/{owner}/{repo}/info/refs",
             git_http::handle_info_refs_following_renames,
         )
@@ -1267,7 +1275,7 @@ pub(crate) fn build_all_routes(
     // at root level (no `/git` prefix) for compatibility.
     let (root, root_facts) = RouteTable::new("")
         .get(
-            GIT_HTTP,
+            GIT_INFO_REFS,
             "/{owner}/{repo}/info/refs",
             git_http::handle_info_refs_following_renames,
         )

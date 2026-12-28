@@ -7,7 +7,6 @@ use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use sea_orm::DatabaseConnection;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -323,12 +322,16 @@ async fn append_staged(
     })
 }
 
-/// Check repository access for git protocol.
+/// What a git request is answered instead of being served.
+type GitRefusal = (StatusCode, [(header::HeaderName, &'static str); 1], String);
+
+/// The repository at `owner/repo`, if this request may use it: the one place
+/// where a git request looks a repository up by its name. What follows goes by
+/// the row handed out here, because by then the name can be another
+/// repository's.
 ///
-/// - upload-pack (clone/fetch): can_read
-/// - receive-pack (push): can_write
-///
-/// Returns Ok(()) if access is granted, or an error response.
+/// - upload-pack (clone/fetch): reading
+/// - receive-pack (push): writing
 ///
 /// When access is denied for an **anonymous** request (no valid credentials),
 /// responds `401 Unauthorized` with a `WWW-Authenticate: Basic` challenge so
@@ -336,24 +339,71 @@ async fn append_staged(
 /// gets that same challenge. With credentials, missing and unreadable repos
 /// both get 404; a reader without write permission still gets 403 on push.
 async fn check_git_access(
-    db: &DatabaseConnection,
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    credential: Option<&GitCredential>,
     owner: &str,
-    repo_name: &str,
-    actor_id: Option<i64>,
+    repo: &str,
     require_write: bool,
-) -> Result<(), (StatusCode, [(header::HeaderName, &'static str); 1], String)> {
+) -> Result<rg_db::entities::repository::Model, GitRefusal> {
+    git_transport_refusal(credential, owner, repo, headers).await?;
+    let found = crate::metrics::time_db(
+        "repo.find_by_name",
+        rg_core::repo::service::find_repo_by_owner_name(&state.db, owner, repo),
+    )
+    .await
+    // The question could not be asked, so the answer is not "no such
+    // repository". Saying 404 here tells git the repo is gone — a clone stops,
+    // and CI / mirrors / cron pushes do not retry a 404. Status from
+    // `git_db_status`, detail to the log only (H-05).
+    .map_err(|e| {
+        (
+            git_db_status(&e),
+            [(header::CONTENT_TYPE, "text/plain")],
+            git_failure_body("load repository", &e),
+        )
+    })?
+    .filter(|found| found.deleted_at.is_none());
+    check_git_access_to(
+        state,
+        headers,
+        credential,
+        owner,
+        repo,
+        found,
+        require_write,
+    )
+    .await
+}
+
+/// [`check_git_access`] about a repository that has been found already, or has
+/// not: `owner/repo` is what the denial is recorded under.
+async fn check_git_access_to(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    credential: Option<&GitCredential>,
+    owner: &str,
+    repo: &str,
+    found: Option<rg_db::entities::repository::Model>,
+    require_write: bool,
+) -> Result<rg_db::entities::repository::Model, GitRefusal> {
+    git_allow_list_refusal(credential, owner, repo, found.as_ref(), headers).await?;
+    let actor_id = credential.map(|credential| credential.user_id);
+    let Some(found) = found else {
+        return Err(missing_git_repository(actor_id));
+    };
     // Hot path: every git clone/fetch/push runs an access check. Metered into
     // the db-query series (see `metrics::time_db` for the sampling boundary).
     let readable = crate::metrics::time_db(
         "repo.can_read",
-        rg_core::repo::service::can_read(db, owner, repo_name, actor_id),
+        rg_core::repo::service::can_read_repo(&state.db, &found, actor_id),
     )
     .await;
     let can_read = matches!(&readable, Ok(true));
     let access = if can_read && require_write {
         crate::metrics::time_db(
             "repo.can_write",
-            rg_core::repo::service::can_write(db, owner, repo_name, actor_id),
+            rg_core::repo::service::can_write_repo(&state.db, &found, actor_id),
         )
         .await
     } else {
@@ -361,7 +411,7 @@ async fn check_git_access(
     };
 
     match access {
-        Ok(true) => Ok(()),
+        Ok(true) => Ok(found),
         // Anonymous + denied → 401 with a Basic challenge so git prompts for
         // credentials. The String body carries the default text/plain type.
         Ok(false) if actor_id.is_none() => Err((
@@ -375,34 +425,8 @@ async fn check_git_access(
             [(header::CONTENT_TYPE, "text/plain")],
             "access denied".to_string(),
         )),
-        Ok(false) => Err((
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "text/plain")],
-            "repository not found".to_string(),
-        )),
-        Err(e) if actor_id.is_none() && e.downcast_ref::<rg_core::error::NotFound>().is_some() => {
-            Err((
-                StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, "Basic realm=\"Plombir Git\"")],
-                "authentication required".to_string(),
-            ))
-        }
-        // The repository genuinely is not there — the only failure of this
-        // lookup that belongs to the caller. `can_read` / `can_write` mark it
-        // with `rg_core::error::NotFound`, which survives any `.context(…)` on
-        // the way up, so this arm cannot be reached by a lookup that merely
-        // *failed*.
-        Err(e) if e.downcast_ref::<rg_core::error::NotFound>().is_some() => Err((
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "text/plain")],
-            "repository not found".to_string(),
-        )),
-        // Everything else is ours: the question could not be asked, so the
-        // answer is not "no such repository". Saying 404 here tells git the
-        // repo is gone — a clone stops, and CI / mirrors / cron pushes do not
-        // retry a 404 — and it used to ship the `db: …` context of the failed
-        // operation in a body nothing sanitizes (H-05). Status from
-        // `git_db_status`, detail to the log only.
+        Ok(false) => Err(missing_git_repository(actor_id)),
+        // Ours, as a failed lookup of the repository is.
         Err(e) => Err((
             git_db_status(&e),
             [(header::CONTENT_TYPE, "text/plain")],
@@ -431,33 +455,19 @@ fn staged_credential_refusal() -> Response {
         .into_response()
 }
 
-fn missing_git_repository(actor_id: Option<i64>) -> Response {
+fn missing_git_repository(actor_id: Option<i64>) -> GitRefusal {
     if actor_id.is_none() {
         (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Basic realm=\"Plombir Git\"")],
-            "authentication required",
+            "authentication required".to_string(),
         )
-            .into_response()
     } else {
-        (StatusCode::NOT_FOUND, "repository not found").into_response()
-    }
-}
-
-async fn current_git_repository(
-    state: &AppState,
-    owner: &str,
-    repo: &str,
-    actor_id: Option<i64>,
-) -> Result<rg_db::entities::repository::Model, Response> {
-    match find_repo_by_name(&state.db, owner, repo).await {
-        Ok(Some(model)) if model.deleted_at.is_none() => Ok(model),
-        Ok(_) => Err(missing_git_repository(actor_id)),
-        Err(error) => Err((
-            git_db_status(&error),
-            git_failure_body("load repository", &error),
+        (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain")],
+            "repository not found".to_string(),
         )
-            .into_response()),
     }
 }
 
@@ -498,18 +508,21 @@ async fn authorize_staged_git_request(
             }
         }
     }
-    let actor_id = credential.as_ref().map(|credential| credential.user_id);
-    git_grant_refusal(state, credential.as_ref(), owner, repo, headers)
-        .await
-        .map_err(|(status, headers, body)| (status, headers, Body::from(body)).into_response())?;
-    check_git_access(&state.db, owner, repo, actor_id, require_write)
-        .await
-        .map_err(|(status, headers, body)| (status, headers, Body::from(body)).into_response())?;
-    let repository = current_git_repository(state, owner, repo, actor_id).await?;
+    let repository = check_git_access(
+        state,
+        headers,
+        credential.as_ref(),
+        owner,
+        repo,
+        require_write,
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
     if repository.id != initial_repository_id {
         // Renaming/transferring/deleting and reusing the URL cannot redirect an
         // already admitted request into a different repository.
-        return Err(missing_git_repository(actor_id));
+        let actor_id = credential.as_ref().map(|credential| credential.user_id);
+        return Err(missing_git_repository(actor_id).into_response());
     }
     Ok((credential, repository))
 }
@@ -544,60 +557,57 @@ async fn current_git_push_policy(
     })
 }
 
-/// Apply a Personal Access Token's narrowing to a git request.
+/// Refuse a token that has no business on the git transport.
 ///
 /// Git is not behind the REST PAT middleware or the per-route layer, so the two
-/// confinements a token can carry are applied here: a token confined to MCP
-/// tools has no business on the git transport unless it was issued with
-/// `allow_git` (a token for an agent run, which clones and pushes its branch —
-/// ADR-0001 D3), and a token confined to repositories reaches only those. An unknown repository and one outside the
-/// allow-list answer alike, so the confinement is not an existence oracle.
-async fn git_grant_refusal(
-    state: &AppState,
+/// confinements a token can carry are applied here and in
+/// [`git_allow_list_refusal`]. This is the first: a token confined to MCP tools
+/// is refused unless it was issued with `allow_git` (a token for an agent run,
+/// which clones and pushes its branch — ADR-0001 D3).
+async fn git_transport_refusal(
     credential: Option<&GitCredential>,
     owner: &str,
     repo: &str,
     headers: &axum::http::HeaderMap,
-) -> Result<(), (StatusCode, [(header::HeaderName, &'static str); 1], String)> {
+) -> Result<(), GitRefusal> {
     let Some(grant) = credential.and_then(|credential| credential.grant.as_ref()) else {
         return Ok(());
     };
-    let refusal = |message: String| {
-        (
-            StatusCode::FORBIDDEN,
-            [(header::CONTENT_TYPE, "text/plain")],
-            message,
-        )
-    };
-    if grant.is_mcp_only() && !grant.allows_git() {
-        grant
-            .record_denial(
-                headers,
-                serde_json::json!({
-                    "reason": "mcp_only",
-                    "transport": "git",
-                    "repository": format!("{owner}/{repo}"),
-                }),
-            )
-            .await;
-        return Err(refusal(
-            "this token may be used only through the MCP endpoint".to_string(),
-        ));
-    }
-    if !grant.is_repo_restricted() {
+    if !grant.is_mcp_only() || grant.allows_git() {
         return Ok(());
     }
-    let admitted = match find_repo_by_name(&state.db, owner, repo).await {
-        Ok(found) => found.is_some_and(|found| grant.admits_repository(found.id)),
-        Err(e) => {
-            return Err((
-                git_db_status(&e),
-                [(header::CONTENT_TYPE, "text/plain")],
-                git_failure_body("load repository", &e),
-            ));
-        }
+    grant
+        .record_denial(
+            headers,
+            serde_json::json!({
+                "reason": "mcp_only",
+                "transport": "git",
+                "repository": format!("{owner}/{repo}"),
+            }),
+        )
+        .await;
+    Err((
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "text/plain")],
+        "this token may be used only through the MCP endpoint".to_string(),
+    ))
+}
+
+/// Refuse a token confined to repositories the one it was not issued for.
+///
+/// An unknown repository and one outside the allow-list answer alike, so the
+/// confinement is not an existence oracle.
+async fn git_allow_list_refusal(
+    credential: Option<&GitCredential>,
+    owner: &str,
+    repo: &str,
+    found: Option<&rg_db::entities::repository::Model>,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), GitRefusal> {
+    let Some(grant) = credential.and_then(|credential| credential.grant.as_ref()) else {
+        return Ok(());
     };
-    if admitted {
+    if !grant.is_repo_restricted() || found.is_some_and(|found| grant.admits_repository(found.id)) {
         return Ok(());
     }
     grant
@@ -1223,23 +1233,19 @@ pub(crate) async fn handle_info_refs_following_renames(
         Ok(credential) => credential,
         Err(_) => return response,
     };
-    let actor_id = credential.as_ref().map(|credential| credential.user_id);
-    if let Err(refusal) = git_grant_refusal(
-        &state,
-        credential.as_ref(),
-        &new_owner,
-        &target.name,
-        &headers,
-    )
-    .await
+    if let Err(refusal) =
+        git_transport_refusal(credential.as_ref(), &new_owner, &target.name, &headers).await
     {
         return refusal.into_response();
     }
-    if let Err(refusal) = check_git_access(
-        &state.db,
+    let target_name = target.name.clone();
+    if let Err(refusal) = check_git_access_to(
+        &state,
+        &headers,
+        credential.as_ref(),
         &new_owner,
-        &target.name,
-        actor_id,
+        &target_name,
+        Some(target),
         service == "git-receive-pack",
     )
     .await
@@ -1254,8 +1260,7 @@ pub(crate) async fn handle_info_refs_following_renames(
     };
     let suffix = if repo.ends_with(".git") { ".git" } else { "" };
     let location = format!(
-        "{prefix}/{new_owner}/{}{suffix}/info/refs{}",
-        target.name,
+        "{prefix}/{new_owner}/{target_name}{suffix}/info/refs{}",
         original
             .query()
             .map(|query| format!("?{query}"))
@@ -1307,15 +1312,17 @@ pub(crate) async fn handle_info_refs(
         return refusal;
     }
     let require_write = service == "git-receive-pack";
-    let actor_id = credential.as_ref().map(|credential| credential.user_id);
-    if let Err(resp) = git_grant_refusal(&state, credential.as_ref(), &owner, &repo, &headers).await
+    if let Err(refusal) = check_git_access(
+        &state,
+        &headers,
+        credential.as_ref(),
+        &owner,
+        &repo,
+        require_write,
+    )
+    .await
     {
-        return resp.into_response();
-    }
-
-    // Check access
-    if let Err(resp) = check_git_access(&state.db, &owner, &repo, actor_id, require_write).await {
-        return resp.into_response();
+        return refusal.into_response();
     }
 
     if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
@@ -1508,13 +1515,11 @@ pub(crate) async fn handle_git_upload_pack(
         return refusal;
     }
     let actor_id = credential.as_ref().map(|credential| credential.user_id);
-    if let Err(resp) = git_grant_refusal(&state, credential.as_ref(), &owner, &repo, &headers).await
-    {
-        return (resp.0, resp.1, Body::from(resp.2)).into_response();
-    }
-    if let Err(resp) = check_git_access(&state.db, &owner, &repo, actor_id, false).await {
-        return (resp.0, resp.1, Body::from(resp.2)).into_response();
-    }
+    let initial_repository =
+        match check_git_access(&state, &headers, credential.as_ref(), &owner, &repo, false).await {
+            Ok(repository) => repository,
+            Err(refusal) => return refusal.into_response(),
+        };
 
     if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
         return (
@@ -1524,11 +1529,6 @@ pub(crate) async fn handle_git_upload_pack(
         )
             .into_response();
     }
-
-    let initial_repository = match current_git_repository(&state, &owner, &repo, actor_id).await {
-        Ok(repository) => repository,
-        Err(response) => return response,
-    };
 
     // Record fetch/clone/pull duration + count across every return path below.
     let _op_timer = GitOpTimer::new("fetch");
@@ -1679,14 +1679,11 @@ pub(crate) async fn handle_git_receive_pack(
     if let Some(refusal) = agent_budget_refusal(&state, credential.as_ref()) {
         return refusal;
     }
-    let actor_id = credential.as_ref().map(|credential| credential.user_id);
-    if let Err(resp) = git_grant_refusal(&state, credential.as_ref(), &owner, &repo, &headers).await
-    {
-        return (resp.0, resp.1, Body::from(resp.2)).into_response();
-    }
-    if let Err(resp) = check_git_access(&state.db, &owner, &repo, actor_id, true).await {
-        return (resp.0, resp.1, Body::from(resp.2)).into_response();
-    }
+    let repo_model =
+        match check_git_access(&state, &headers, credential.as_ref(), &owner, &repo, true).await {
+            Ok(repository) => repository,
+            Err(refusal) => return refusal.into_response(),
+        };
 
     if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
         return (
@@ -1703,31 +1700,6 @@ pub(crate) async fn handle_git_receive_pack(
     // Record push duration + count across every return path below.
     let op_timer = GitOpTimer::new("push");
 
-    let repo_model = match find_repo_by_name(&state.db, &owner, &repo).await {
-        Ok(Some(repo_model)) => repo_model,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                [(
-                    header::CONTENT_TYPE,
-                    "application/x-git-receive-pack-result",
-                )],
-                Body::from("repository not found"),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                git_db_status(&e),
-                [(
-                    header::CONTENT_TYPE,
-                    "application/x-git-receive-pack-result",
-                )],
-                Body::from(git_failure_body("load repository", &e)),
-            )
-                .into_response();
-        }
-    };
     // Decided before anything is spawned, in the one loader SSH calls too: the
     // repository's pull mirror, branch and tag protection, the token's own
     // narrowing and the LFS locks other people hold. A rule whose stored
@@ -2041,15 +2013,6 @@ async fn record_token_push_denials(
             )
             .await;
     }
-}
-
-/// Find a repository by owner name (user or org) and repo name (DB lookup).
-async fn find_repo_by_name(
-    db: &DatabaseConnection,
-    owner: &str,
-    name: &str,
-) -> anyhow::Result<Option<rg_db::entities::repository::Model>> {
-    rg_core::repo::service::find_repo_by_owner_name(db, owner, name).await
 }
 
 #[cfg(test)]

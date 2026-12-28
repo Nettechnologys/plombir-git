@@ -63,6 +63,21 @@ pub async fn set_deferred_matrix(db: &impl ConnectionTrait, job_id: i64, spec: &
     Ok(())
 }
 
+/// Put a job where the placeholder it is made of stood.
+pub async fn put_in_place_of(
+    db: &impl ConnectionTrait,
+    job_id: i64,
+    placeholder: i64,
+) -> Result<()> {
+    pipeline_job::Entity::update_many()
+        .filter(pipeline_job::Column::Id.eq(job_id))
+        .col_expr(pipeline_job::Column::InPlaceOf, Expr::value(placeholder))
+        .exec(db)
+        .await
+        .context("db: write the place of a matrix variant")?;
+    Ok(())
+}
+
 /// The placeholders of one repository whose stage may run now: every stage
 /// before theirs succeeded, and their pipeline and stage would let a job of
 /// theirs be handed out.
@@ -86,6 +101,7 @@ pub async fn deferred_jobs_in_stage(
         .filter(pipeline_job::Column::StageId.eq(stage_id))
         .filter(pipeline_job::Column::Status.eq("pending"))
         .filter(pipeline_job::Column::DeferredMatrix.is_not_null())
+        .order_by_asc(pipeline_job::Column::Id)
         .all(db)
         .await
         .context("db: find the stage's deferred matrix jobs")

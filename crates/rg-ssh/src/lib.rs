@@ -1896,7 +1896,7 @@ impl Handler for SshHandler {
         // check below is asked about *that* repository (card_e83bf21a5e5b).
         let repo_path = follow_renamed_repo_path(db, repo_path).await;
 
-        if let Err(error) = authorize_git_service(
+        let repo = match authorize_git_service(
             db,
             &service,
             &repo_path,
@@ -1904,16 +1904,19 @@ impl Handler for SshHandler {
         )
         .await
         {
-            reject_git_exec(
-                session,
-                channel_id,
-                &error,
-                self.authenticated_identity.as_ref(),
-                &service,
-                &repo_path,
-            )?;
-            return Ok(());
-        }
+            Ok(repo) => repo,
+            Err(error) => {
+                reject_git_exec(
+                    session,
+                    channel_id,
+                    &error,
+                    self.authenticated_identity.as_ref(),
+                    &service,
+                    &repo_path,
+                )?;
+                return Ok(());
+            }
+        };
 
         if service == "git-receive-pack" {
             let settings = self.shared.instance_settings.get(db).await;
@@ -1934,6 +1937,7 @@ impl Handler for SshHandler {
         let mut receive_pack_context = if service == "git-receive-pack" {
             match load_receive_pack_context(
                 &self.shared,
+                repo.id,
                 &repo_path,
                 self.authenticated_identity.as_ref(),
             )
@@ -3048,8 +3052,12 @@ impl rg_core::lfs::transfer::TransferGate for OpenTransfer<'_> {
 
 /// Build the extra receive-pack policy context without letting a failed lookup
 /// tear down the SSH connection as an opaque handler error.
+///
+/// `repo_id` is the repository [`authorize_git_service`] let the push in to;
+/// `repo_path` is what it was asked for by.
 async fn load_receive_pack_context(
     shared: &Arc<SharedState>,
+    repo_id: i64,
     repo_path: &str,
     identity: Option<&AuthenticatedIdentity>,
 ) -> std::result::Result<ReceivePackContext, GitServiceError> {
@@ -3057,22 +3065,18 @@ async fn load_receive_pack_context(
     let actor_id = identity.user_id();
     let (owner, repo_name) =
         parse_repo_owner_name(repo_path).map_err(|_| GitServiceError::RepositoryNotFound)?;
-    let repo = rg_core::repo::service::find_repo_by_owner_name(&shared.db, &owner, &repo_name)
-        .await
-        .map_err(GitServiceError::ServerUnavailable)?
-        .ok_or(GitServiceError::RepositoryNotFound)?;
-    let mut policy = load_push_policy(shared, repo.id, actor_id).await?;
+    let mut policy = load_push_policy(shared, repo_id, actor_id).await?;
     policy.reload = Some(Arc::new(OpenPush {
         shared: shared.clone(),
         identity: identity.clone(),
         repo_path: repo_path.to_string(),
-        repo_id: repo.id,
+        repo_id,
     }));
 
     Ok(ReceivePackContext {
         policy,
         actor_id,
-        uploads: UploadActivity::of(repo.id),
+        uploads: UploadActivity::of(repo_id),
         owner,
         repo_name,
     })

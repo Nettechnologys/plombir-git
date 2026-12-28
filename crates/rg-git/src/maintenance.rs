@@ -1,6 +1,6 @@
 //! Bounded maintenance of server-owned bare repositories.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -244,7 +244,8 @@ fn sweep_stale_quarantine(repo_path: &Path) -> Result<()> {
 /// `repo_path` and nobody has touched for `older_than`: files `tmp_*` beside the
 /// loose objects and the packs, and directories `objects/tmp_objdir-*`. It is what
 /// `git prune` takes for its own, and that never runs here. A fetch or a push
-/// leaves its pack so if it is killed, and a big one has gigabytes of it.
+/// leaves its pack so if it is killed, and a big one has gigabytes of it. What a
+/// `git repack` leaves is among them where nobody needs it ([`left_by_a_repack`]).
 ///
 /// Links are not followed and not among them: git makes none of these. What cannot
 /// be read is logged and left out.
@@ -258,7 +259,11 @@ pub fn unfinished_objects(repo_path: &Path, older_than: Duration) -> Vec<PathBuf
     let mut unfinished = Vec::new();
     for (path, name, kind) in entries_of(&objects) {
         if kind.is_dir() && (name == "pack" || name.len() == 2) {
-            let inside = entries_of(&path).into_iter();
+            let inside = entries_of(&path);
+            if name == "pack" {
+                unfinished.extend(left_by_a_repack(&inside, older_than));
+            }
+            let inside = inside.into_iter();
             unfinished.extend(inside.filter_map(|(path, name, kind)| {
                 (kind.is_file() && name.starts_with("tmp_")).then_some(path)
             }));
@@ -270,6 +275,82 @@ pub fn unfinished_objects(repo_path: &Path, older_than: Duration) -> Vec<PathBuf
     }
     unfinished.retain(|path| untouched_for(path) >= Some(older_than));
     unfinished
+}
+
+/// The files `.tmp-<pid>-pack-<hash>.*` in `pack`, a directory of packs, that a
+/// `git repack` left there and nobody needs.
+///
+/// Such a pack is finished before it gets its last name, and git reads it by this one
+/// as soon as it has an index. A later repack may then leave out what is in it, and
+/// delete the loose objects it has: from then on it is the only one that has them. So
+/// two kinds are left behind for good, and the rest is git's to pack again:
+///
+/// - without its index or without its pack, which git does not read;
+/// - with a pack of the same hash under its last name, which has the same objects. Not
+///   beside a multi-pack index: that may have named this one for them.
+///
+/// A repack somebody runs by hand holds no lock of ours, and the packs it has finished
+/// lie still while it writes the next one. All of them have an index, so the first kind
+/// has none of them. And nothing is taken while a file of the same process, or a
+/// `tmp_*` that it might be writing, is younger than `older_than`. The number of the
+/// process says nothing: it may run in another container.
+fn left_by_a_repack(
+    pack: &[(PathBuf, String, std::fs::FileType)],
+    older_than: Duration,
+) -> Vec<PathBuf> {
+    let still = |path: &Path| untouched_for(path) >= Some(older_than);
+    let mut writing = pack.iter().filter(|(_, name, _)| name.starts_with("tmp_"));
+    if !writing.all(|(path, ..)| still(path)) {
+        return Vec::new();
+    }
+    let size_of = |wanted: &str| {
+        let mut files = pack.iter().filter(|(_, name, _)| name == wanted);
+        let found = files.next().filter(|(.., kind)| kind.is_file())?;
+        Some(std::fs::metadata(&found.0).ok()?.len())
+    };
+    // The files of each process, by the hash of the pack.
+    let mut left = BTreeMap::<&str, BTreeMap<&str, Vec<_>>>::new();
+    for entry in pack {
+        if let Some((process, hash)) = repack_of(&entry.1) {
+            let packs = left.entry(process).or_default();
+            packs.entry(hash).or_default().push(entry);
+        }
+    }
+    left.retain(|_, packs| packs.values().flatten().all(|(path, ..)| still(path)));
+    let has_common_index = pack
+        .iter()
+        .any(|(_, name, _)| name.starts_with("multi-pack-index"));
+    let mut unneeded = Vec::new();
+    for (process, packs) in left {
+        for (hash, files) in packs {
+            // By the name alone: git follows a link.
+            let has = |kind: &str| {
+                let wanted = format!(".tmp-{process}-pack-{hash}.{kind}");
+                files.iter().any(|(_, name, _)| *name == wanted)
+            };
+            let is_read = has("idx") && has("pack");
+            let last = |kind: &str| size_of(&format!("pack-{hash}.{kind}"));
+            let of_this = size_of(&format!(".tmp-{process}-pack-{hash}.pack"));
+            let is_there_again = !has_common_index && of_this.is_some() && last("pack") == of_this;
+            if is_read && !(is_there_again && last("idx").is_some()) {
+                continue;
+            }
+            if files.iter().all(|(.., kind)| kind.is_file()) {
+                unneeded.extend(files.iter().map(|(path, ..)| path.clone()));
+            }
+        }
+    }
+    unneeded
+}
+
+/// The process and the hash in `.tmp-<pid>-pack-<hash>.<kind>`.
+fn repack_of(name: &str) -> Option<(&str, &str)> {
+    let (process, pack) = name.strip_prefix(".tmp-")?.split_once("-pack-")?;
+    let (hash, _) = pack.split_once('.')?;
+    let is_process = !process.is_empty() && process.bytes().all(|byte| byte.is_ascii_digit());
+    let is_hash =
+        matches!(hash.len(), 40 | 64) && hash.bytes().all(|byte| byte.is_ascii_hexdigit());
+    (is_process && is_hash).then_some((process, hash))
 }
 
 /// Remove [`unfinished_objects`], and say how many there were. The caller makes
@@ -399,6 +480,107 @@ mod tests {
             .run(&["cat-file", "-e", object], Some(bare))
             .unwrap()
             .success()
+    }
+
+    /// What a `git repack` that was killed leaves is deleted where git does not read it
+    /// or has the same pack under its last name, and only when it has been still for
+    /// long. Anything else may be the only place an object is in.
+    #[test]
+    fn what_a_killed_repack_left_goes_when_nothing_needs_it() {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let temp = tempfile::tempdir().unwrap();
+        let (bare, unreachable) = repository_with_an_old_unreachable_commit(temp.path());
+        let git = crate::cli_gateway::global_gateway().as_ref().unwrap();
+        let run = |args: &[&str]| {
+            let output = git.run(args, Some(&bare)).unwrap();
+            output.ensure_success().unwrap();
+            output.stdout_str().trim().to_owned()
+        };
+        let pack = bare.join("objects/pack");
+        let main = run(&["rev-parse", "main"]);
+        let files = |start: &str| {
+            let names = std::fs::read_dir(&pack).unwrap();
+            let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            let mut names = names
+                .filter(|name| name.starts_with(start))
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let still_for = |name: &str, age: Duration| {
+            let file = std::fs::File::open(pack.join(name)).unwrap();
+            let times = std::fs::FileTimes::new().set_modified(SystemTime::now() - age);
+            file.set_times(times).unwrap();
+        };
+        let two_days = |start: &str| {
+            for name in files(start) {
+                still_for(&name, 2 * DAY);
+            }
+        };
+
+        // One pack that has got its last name, and copies of it under the first one.
+        run(&["repack", "-d", "-q"]);
+        let last = files("pack-");
+        let hash = last.iter().find_map(|name| name.strip_suffix(".idx"));
+        let hash = hash.unwrap().strip_prefix("pack-").unwrap().to_owned();
+        let copy = |process: &str, kinds: &[&str]| {
+            for kind in kinds {
+                let name = format!(".tmp-{process}-pack-{hash}.{kind}");
+                std::fs::copy(pack.join(format!("pack-{hash}.{kind}")), pack.join(name)).unwrap();
+            }
+            two_days(&format!(".tmp-{process}-"));
+        };
+        copy("11", &["pack", "idx"]);
+        copy("12", &["pack"]);
+        copy("13", &["idx"]);
+        // The first of two packs is done, and the second just begun or not yet named.
+        copy("14", &["pack"]);
+        let other = "0".repeat(hash.len());
+        let fresh = format!(".tmp-14-pack-{other}.pack");
+        std::fs::write(pack.join(&fresh), "half a pack").unwrap();
+        // The only pack that has the other commit: its loose object is gone.
+        run(&["update-ref", "refs/heads/other", &unreachable]);
+        let only = pack.join(".tmp-15-pack");
+        let only = only.to_str().unwrap();
+        run(&["pack-objects", "-q", "--all", "--incremental", only]);
+        run(&["update-ref", "-d", "refs/heads/other"]);
+        run(&["prune-packed"]);
+        two_days(".tmp-15-");
+        let of_the_only = files(".tmp-15-");
+        assert!(of_the_only.len() >= 2 && holds(&bare, &unreachable));
+
+        let writing = pack.join("tmp_pack_a1B2c3");
+        std::fs::write(&writing, "half a pack").unwrap();
+        assert_eq!(unfinished_objects(&bare, DAY), Vec::<PathBuf>::new());
+        std::fs::remove_file(&writing).unwrap();
+
+        let index = pack.join("multi-pack-index");
+        std::fs::write(&index, "").unwrap();
+        let mut found = unfinished_objects(&bare, DAY);
+        found.sort();
+        let unread = [("12", "pack"), ("13", "idx")]
+            .map(|(process, kind)| pack.join(format!(".tmp-{process}-pack-{hash}.{kind}")));
+        assert_eq!(found, unread);
+        std::fs::remove_file(&index).unwrap();
+
+        assert_eq!(discard_unfinished_objects(&bare, DAY), 4);
+        for process in ["11", "12", "13"] {
+            assert_eq!(files(&format!(".tmp-{process}-")), Vec::<String>::new());
+        }
+        assert_eq!(files(".tmp-14-").len(), 2);
+        assert_eq!(files(".tmp-15-"), of_the_only);
+        assert_eq!(files("pack-"), last);
+        assert!(holds(&bare, &main) && holds(&bare, &unreachable));
+
+        // Whoever has the repository alone need not wait. The one that is read stays all
+        // the same, until git has packed what is in it once more.
+        assert_eq!(discard_unfinished_objects(&bare, Duration::ZERO), 2);
+        assert_eq!(files(".tmp-"), of_the_only);
+        assert!(holds(&bare, &unreachable));
+        run_full(&bare).unwrap();
+        discard_unfinished_objects(&bare, DAY);
+        assert_eq!(files(".tmp-"), Vec::<String>::new());
+        assert!(holds(&bare, &main) && holds(&bare, &unreachable));
     }
 
     /// The daily pass used to delete the head commit of every pull request

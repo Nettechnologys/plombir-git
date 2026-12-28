@@ -106,7 +106,7 @@ deploy:
 
 | Key | Type | Meaning |
 |-----|------|---------|
-| `stages` | list of strings | Stage names, in execution order. Jobs of one stage run together; the next stage starts when the previous one finishes. Optional — see the note below. |
+| `stages` | list of strings | Stage names, in execution order. Jobs of one stage run together; the next stage starts when the previous one finishes. Jobs of a stage are started and shown in the order of the file. Optional — see the note below. |
 | `concurrency` | block | Serializes or cancels pipelines that share a group. See [Concurrency](#concurrency). |
 | *anything else* | block | A **job**. The key is the job's name and the value is a [job block](#jobs). |
 
@@ -382,6 +382,9 @@ name it asked for and the environments the repository does have — because the
 alternative is worse than a failed run: a mistyped `producton` would resolve to
 no environment, find no protection there, and send the deploy its author gated
 behind `production` straight to a runner.
+
+An Actions workflow can also say where the job deployed to, with
+[`environment.url`](gitea-actions.md#environment). This format has no key for it.
 
 ### `timeout_seconds`
 
@@ -681,6 +684,8 @@ test:
 
 - Each variant is named after the job plus its coordinates, e.g.
   `test [features=default, os=linux]`.
+- The variants run and are shown in the order of the file, the last dimension
+  changing fastest; the names list the coordinates by the alphabet.
 - Each dimension is exported to the script upper-cased and prefixed:
   `MATRIX_OS`, `MATRIX_FEATURES`; a `-` in the key becomes `_`, so
   `node-version` is `MATRIX_NODE_VERSION`. The job's own `variables` are present
@@ -767,6 +772,9 @@ build:
   published and the reason is appended to the job log. An empty archive is not
   published: it would show an artifact on the pipeline whose emptiness is only
   discovered by whoever unpacks it.
+- A file with several names (hard links) is in the archive once, and `tar` makes the
+  links again. To unpack a single one of the other names, unpack the file it is a link
+  to as well: `tar -tvf` shows which one that is.
 - An archive past the limit on [what a job leaves](#how-large-what-a-job-leaves-may-be)
   fails the job, and neither it nor the job's cache is kept.
 - Any other failed publication does **not** fail the job — the script has already run

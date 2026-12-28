@@ -615,6 +615,9 @@ pub fn functions(text: &str) -> Vec<Function> {
     let code = production_rust_code_only(text);
     let mut out: Vec<Function> = Vec::new();
     let mut open: Option<usize> = None;
+    // Where this line begins, and where the open function ends. The two views are
+    // of one length, byte for byte.
+    let (mut at, mut end) = (0usize, 0usize);
     for (n, (line, code_line)) in text.lines().zip(code.lines()).enumerate() {
         if open.is_none() {
             if let Some((name, is_handler)) = declared_fn(code_line) {
@@ -625,12 +628,14 @@ pub fn functions(text: &str) -> Vec<Function> {
                     is_handler,
                 });
                 open = Some(out.len() - 1);
+                end = at + block_len(&code[at..]);
             }
         }
+        at += code_line.len() + 1;
         if let Some(index) = open {
             out[index].body.push_str(line);
             out[index].body.push('\n');
-            if code_line == "}" {
+            if at >= end {
                 open = None;
             }
         }
@@ -692,15 +697,8 @@ pub fn extractor_impls(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut at = 0usize;
     while let Some(start) = next_impl(&code, at) {
-        // An empty block closes on its own line, so the next one is a bound too.
-        let close = code[start..].find("\n}").map(|close| start + close + 2);
-        let end = [close, next_impl(&code, start + 1)]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(code.len());
-        // The line break in front of an `impl` is part of what it is found by.
-        at = end - 1;
+        let end = start + block_len(&code[start..]);
+        at = end;
         let header = code[start..end].split('{').next().unwrap_or_default();
         let header = header.split_whitespace().collect::<Vec<_>>().join(" ");
         let Some((of, target)) = header.split_once(" for ") else {
@@ -713,6 +711,30 @@ pub fn extractor_impls(text: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// How much of `code` the item it begins with takes: up to the brace that closes its
+/// block, or all of it. A block may open and close on one line.
+///
+/// The block begins at the first brace outside the brackets of the header: a parameter
+/// may be a pattern with braces of its own, `RepoRead { repo, .. }: RepoRead`.
+fn block_len(code: &str) -> usize {
+    let (mut brackets, mut depth) = (0usize, 0usize);
+    let mut before = b' ';
+    for (at, byte) in code.bytes().enumerate() {
+        match byte {
+            b'(' | b'[' | b'<' if depth == 0 => brackets += 1,
+            // The arrow of a return type closes nothing.
+            b'>' if before == b'-' => {}
+            b')' | b']' | b'>' if depth == 0 => brackets = brackets.saturating_sub(1),
+            b'{' if brackets == 0 => depth += 1,
+            b'}' if brackets == 0 && depth == 1 => return at + 1,
+            b'}' if brackets == 0 => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        before = byte;
+    }
+    code.len()
 }
 
 /// Where the next `impl` at column 0 begins, `at` or later.
@@ -730,6 +752,10 @@ impl Caller {
     fn check_write_for(&self) {}
 }
 impl Marker for Writer {}
+impl FromRequestParts<AppState> for Open { async fn from_request_parts() { Ok(Open) } }
+fn helper() {
+    check_write_for();
+}
 impl FromRequestParts<AppState> for Writer {
     async fn from_request_parts() { check_write_for(); let _ = "}"; }
 }
@@ -750,10 +776,49 @@ impl FromRequestParts<AppState> for Fixture {
 "####;
     let found = extractor_impls(SAMPLE);
     let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["Writer", "Body"]);
-    assert!(calls(&found[0].1, "check_write_for"));
-    assert!(!calls(&found[1].1, "check_write_for"));
-    assert!(calls(&found[1].1, "read"));
+    assert_eq!(names, ["Open", "Writer", "Body"]);
+    assert!(!calls(&found[0].1, "check_write_for"));
+    assert!(calls(&found[1].1, "check_write_for"));
+    assert!(!calls(&found[2].1, "check_write_for"));
+    assert!(calls(&found[2].1, "read"));
+}
+
+#[test]
+fn a_function_of_one_line_does_not_take_in_the_next() {
+    const SAMPLE: &str = "\
+pub async fn open(_: Path<i64>) {}
+pub async fn short() { act() }
+pub async fn broken(
+    _: Path<i64>,
+) {}
+pub async fn gated(
+    RepoRead { repo, .. }: RepoRead,
+    size: Sized<{ LIMIT }>,
+) -> Result<impl Fn(i64) -> i64, Refusal>
+where
+    AppState: Send,
+{
+    if asked(1 < 2) {
+        check_write_for()
+    }
+}
+fn last() {}
+";
+    let found = functions(SAMPLE);
+    let gates: Vec<(&str, bool)> = found
+        .iter()
+        .map(|f| (f.name.as_str(), calls(&f.body, "check_write_for")))
+        .collect();
+    assert_eq!(
+        gates,
+        [
+            ("open", false),
+            ("short", false),
+            ("broken", false),
+            ("gated", true),
+            ("last", false),
+        ]
+    );
 }
 
 /// The subset of [`functions`] the router could be handed.

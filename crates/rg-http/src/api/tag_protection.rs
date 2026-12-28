@@ -1,6 +1,8 @@
 use super::repo_access::{may_write, RepoAdmin, RepoRead};
 use crate::api::access_audit::{grant_actor, named_grant_list, record_grant};
-use crate::api::user_ref::{name_allow_list, resolve_allow_list, shown_to, AllowedUser};
+use crate::api::user_ref::{
+    name_allow_list, resolve_allow_list, shown_to, AllowedUser, StoredRule,
+};
 use crate::{error::AppError, AppState};
 use axum::{
     extract::{Path, State},
@@ -98,10 +100,11 @@ async fn response(
 /// answering it `200` would tell the operator a change was made.
 async fn requested_allow_list(
     db: &rg_db::DatabaseConnection,
+    rule: StoredRule,
     named: Option<&[String]>,
     ids: Option<Vec<i64>>,
 ) -> Result<Vec<i64>, AppError> {
-    resolve_allow_list(db, named, ids)
+    resolve_allow_list(db, Some(rule), named, ids)
         .await
         .map_err(AppError::from)?
         .ok_or_else(|| AppError::bad_request("allowed_users or allowed_user_ids is required"))
@@ -224,6 +227,7 @@ pub async fn create(
     };
     let allowed_user_ids = match resolve_allow_list(
         &state.db,
+        None,
         body.allowed_users.as_deref(),
         body.allowed_user_ids,
     )
@@ -284,6 +288,11 @@ pub async fn update(
     };
     let allowed_user_ids = match requested_allow_list(
         &state.db,
+        StoredRule {
+            repo_id: repo.id,
+            kind: rg_db::user_grants::Target::ProtectedTag,
+            id,
+        },
         body.allowed_users.as_deref(),
         body.allowed_user_ids,
     )

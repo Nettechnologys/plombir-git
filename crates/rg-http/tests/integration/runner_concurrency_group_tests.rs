@@ -96,7 +96,7 @@ async fn a_group_is_busy_until_the_runner_has_stopped_the_canceled_job() {
     let idle = another_runner(&db, &next, "idle").await;
 
     assert_eq!(
-        handed_out(idle.poll(&base, "none").await),
+        handed_out(idle.poll_briefly(&base, "none").await),
         None,
         "the next deploy began while the canceled one was at work"
     );
@@ -129,7 +129,7 @@ async fn a_group_does_not_wait_for_ever_for_a_runner_that_says_nothing() {
     let (_canceled, next, _attempt) = canceled_mid_job(&base, &db, "group-silence").await;
     let idle = another_runner(&db, &next, "idle").await;
     assert_eq!(
-        handed_out(idle.poll(&base, "none").await),
+        handed_out(idle.poll_briefly(&base, "none").await),
         None,
         "the next deploy began while the canceled one was at work"
     );
@@ -205,7 +205,7 @@ async fn a_hold_does_not_run_out_while_no_runner_can_be_heard() {
     set(-8 * 60, -10 * 60).await;
     assert_eq!(waits_for(&db, &next).await, Some(canceled.pipeline_id));
     assert_eq!(
-        handed_out(idle.poll(&base, "none").await),
+        handed_out(idle.poll_briefly(&base, "none").await),
         None,
         "the next deploy began before the runner could report"
     );
@@ -214,7 +214,7 @@ async fn a_hold_does_not_run_out_while_no_runner_can_be_heard() {
     assert!((110..=120).contains(&left().await), "{}", left().await);
     hearing.listen(std::time::Instant::now(), &db, &db).await;
     assert!((110..=120).contains(&left().await), "{}", left().await);
-    assert_eq!(handed_out(idle.poll(&base, "none").await), None);
+    assert_eq!(handed_out(idle.poll_briefly(&base, "none").await), None);
 
     // The clock was set back by an hour.
     set(3600 + 120, 3600).await;
@@ -345,7 +345,7 @@ async fn a_group_is_busy_while_a_variant_canceled_by_fail_fast_is_at_work() {
     assert_eq!(failing.pipeline_status(&db).await, "failed");
 
     assert_eq!(
-        handed_out(failing.poll(&base, "none").await),
+        handed_out(failing.poll_briefly(&base, "none").await),
         None,
         "the next deploy began while a canceled variant of this one was at work"
     );

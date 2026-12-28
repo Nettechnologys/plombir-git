@@ -127,10 +127,15 @@ async fn variants(
     ids
 }
 
+/// Ask for work that is there: the answer comes as soon as the job is found.
 async fn poll(base: &str, seeded: &Seeded) -> Option<i64> {
+    poll_for(base, seeded, 30).await
+}
+
+async fn poll_for(base: &str, seeded: &Seeded, seconds: u8) -> Option<i64> {
     let response = reqwest::Client::new()
         .get(format!(
-            "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+            "{base}/api/v1/runners/{}/jobs/poll?timeout={seconds}",
             seeded.runner_id
         ))
         .bearer_auth(&seeded.runner_token)
@@ -198,7 +203,7 @@ async fn max_parallel_holds_the_next_variant_until_one_finishes() {
 
     assert_eq!(poll(&base, &seeded).await, Some(ids[0]));
     assert_eq!(
-        poll(&base, &seeded).await,
+        poll_for(&base, &seeded, 1).await,
         None,
         "the matrix is at its max-parallel"
     );
@@ -410,6 +415,6 @@ async fn a_placeholder_the_engine_cannot_expand_is_never_handed_out() {
     rg_db::ops::pipeline_matrix_ops::set_deferred_matrix(&db, placeholder, "{}")
         .await
         .unwrap();
-    assert_eq!(poll(&base, &seeded).await, None);
+    assert_eq!(poll_for(&base, &seeded, 1).await, None);
     assert_eq!(status(&db, placeholder).await, "pending");
 }

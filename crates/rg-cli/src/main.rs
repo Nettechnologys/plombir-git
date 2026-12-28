@@ -19,6 +19,8 @@ mod cli;
 mod commands;
 mod config;
 mod dbconn;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod free_memory;
 mod log_rotation;
 mod presence_watch;
 mod repo_root;

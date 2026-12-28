@@ -1189,9 +1189,9 @@ pub async fn npm_registry_metadata(
     headers: axum::http::HeaderMap,
     Path((owner, name, pkg_name)): Path<(String, String, String)>,
     Query(query): Query<NpmPackumentQuery>,
-    CiRead::<Packages> { .. }: CiRead<Packages>,
+    CiRead::<Packages> { repo, .. }: CiRead<Packages>,
 ) -> axum::response::Response {
-    let package = match NpmPackage::load(&state.db, &owner, &name, &pkg_name).await {
+    let package = match NpmPackage::load(&state.db, repo.id, &pkg_name).await {
         Ok(package) => package,
         Err(e) => return package_error_response(e),
     };

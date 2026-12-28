@@ -2,7 +2,9 @@ use crate::agent_scope::TokenGrant;
 use crate::api::access_audit::{grant_actor, named_grant_list, record_grant};
 use crate::api::ci_gates::{Asker, GateJob, Gates, NEEDS_PERSON};
 use crate::api::repo_access::{self, RepoAdmin, RepoAuthRead, RepoRead};
-use crate::api::user_ref::{name_allow_list, resolve_allow_list, shown_to, AllowedUser};
+use crate::api::user_ref::{
+    name_allow_list, resolve_allow_list, shown_to, AllowedUser, StoredRule,
+};
 use crate::{error::AppError, AppState};
 use axum::{
     extract::{Path, State},
@@ -50,6 +52,9 @@ pub struct EnvironmentResponse {
     /// look an id up. See [`AllowedUser`].
     #[schema(value_type = Vec<serde_json::Value>)]
     pub allowed_approvers: Vec<AllowedUser>,
+    /// Where it was last deployed to: the `environment.url` of the job that succeeded
+    /// in it last, among those that left one. `null` when none did.
+    pub url: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -80,12 +85,25 @@ async fn response(
     db: &rg_db::DatabaseConnection,
     model: rg_db::entities::ci_environment::Model,
 ) -> Result<EnvironmentResponse, AppError> {
+    let mut addresses =
+        rg_db::ops::ci_environment_ops::last_addresses(db, std::slice::from_ref(&model.id)).await?;
+    let url = addresses.remove(&model.id);
+    response_with(db, model, url).await
+}
+
+/// [`response`] of an environment last deployed to `url`.
+async fn response_with(
+    db: &rg_db::DatabaseConnection,
+    model: rg_db::entities::ci_environment::Model,
+    url: Option<String>,
+) -> Result<EnvironmentResponse, AppError> {
     let allowed_approver_ids = decode_allowed_approver_ids(&model)?;
     let allowed_approvers = name_allow_list(db, &allowed_approver_ids)
         .await
         .map_err(AppError::from)?;
     Ok(EnvironmentResponse {
         id: model.id,
+        url,
         allowed_approver_ids,
         allowed_approvers,
         name: model.name,
@@ -120,10 +138,12 @@ fn validate_request(body: &EnvironmentRequest) -> Result<(), AppError> {
 /// answers for a body carrying neither field becomes an empty list here.
 async fn requested_approvers(
     db: &rg_db::DatabaseConnection,
+    rule: Option<StoredRule>,
     body: &EnvironmentRequest,
 ) -> Result<Vec<i64>, AppError> {
     Ok(resolve_allow_list(
         db,
+        rule,
         body.allowed_approvers.as_deref(),
         body.allowed_approver_ids.clone(),
     )
@@ -193,9 +213,16 @@ pub async fn list(
         Ok(items) => items,
         Err(error) => return AppError::from(error).into_response(),
     };
+    let ids = items.iter().map(|item| item.id).collect::<Vec<_>>();
+    let addresses = rg_db::ops::ci_environment_ops::last_addresses(&state.db, &ids).await;
+    let mut addresses = match addresses {
+        Ok(addresses) => addresses,
+        Err(error) => return AppError::from(error).into_response(),
+    };
     let mut named = Vec::with_capacity(items.len());
     for item in items {
-        let shown = response(&state.db, item)
+        let url = addresses.remove(&item.id);
+        let shown = response_with(&state.db, item, url)
             .await
             .and_then(|item| shown_to(item, writer));
         match shown {
@@ -222,7 +249,7 @@ pub async fn create(
     if let Err(error) = validate_request(&body) {
         return error.into_response();
     }
-    let approvers = match requested_approvers(&state.db, &body).await {
+    let approvers = match requested_approvers(&state.db, None, &body).await {
         Ok(approvers) => approvers,
         Err(error) => return error.into_response(),
     };
@@ -290,7 +317,17 @@ pub async fn update(
     if let Err(error) = validate_request(&body) {
         return error.into_response();
     }
-    let approvers = match requested_approvers(&state.db, &body).await {
+    let approvers = match requested_approvers(
+        &state.db,
+        Some(StoredRule {
+            repo_id: repo.id,
+            kind: rg_db::user_grants::Target::CiEnvironment,
+            id,
+        }),
+        &body,
+    )
+    .await
+    {
         Ok(approvers) => approvers,
         Err(error) => return error.into_response(),
     };

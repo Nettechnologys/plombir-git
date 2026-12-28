@@ -14710,7 +14710,7 @@
         {
           "tag": "form",
           "label": "updateTriggerRef(event.currentTarget.value)} onchange= } pla",
-          "line": 899,
+          "line": 902,
           "via": null,
           "href": null,
           "handler": "handleTrigger",
@@ -14793,7 +14793,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 928,
+          "line": 931,
           "via": null,
           "href": null,
           "handler": "(event) => setTriggerInput(input.name, event.currentTarget.checked ? 'true' : 'f",
@@ -14803,7 +14803,7 @@
         {
           "tag": "select",
           "label": "",
-          "line": 937,
+          "line": 940,
           "via": null,
           "href": null,
           "handler": "(event) => setTriggerInput(input.name, event.currentTarget.value)",
@@ -14813,7 +14813,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.starting",
-          "line": 965,
+          "line": 968,
           "via": null,
           "href": null,
           "handler": null,
@@ -14823,7 +14823,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.retry",
-          "line": 1029,
+          "line": 1032,
           "via": null,
           "href": null,
           "handler": "() => handleRetry(selectedPipeline.id)",
@@ -14890,7 +14890,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.cancel",
-          "line": 1032,
+          "line": 1035,
           "via": null,
           "href": null,
           "handler": "() => handleCancel(selectedPipeline.id)",
@@ -14913,9 +14913,19 @@
           "unresolved": false
         },
         {
+          "tag": "a",
+          "label": "",
+          "line": 1088,
+          "via": null,
+          "href": "job.environment_url",
+          "handler": "(event) => event.stopPropagation()",
+          "calls": [],
+          "unresolved": true
+        },
+        {
           "tag": "button",
           "label": "i18n:pipeline.play_manual",
-          "line": 1097,
+          "line": 1103,
           "via": null,
           "href": null,
           "handler": "(event) => { event.stopPropagation(); handlePlay(job.id); }",
@@ -14968,7 +14978,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.approve_environment",
-          "line": 1100,
+          "line": 1106,
           "via": null,
           "href": null,
           "handler": "(event) => { event.stopPropagation(); handleApprove(job.id); }",
@@ -15021,7 +15031,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.artifact_downloading",
-          "line": 1141,
+          "line": 1147,
           "via": null,
           "href": null,
           "handler": "() => downloadArtifact(artifact)",
@@ -15046,7 +15056,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.artifact_deleting",
-          "line": 1147,
+          "line": 1153,
           "via": null,
           "href": null,
           "handler": "() => deleteArtifact(artifact)",
@@ -15071,7 +15081,7 @@
         {
           "tag": "button",
           "label": "✕",
-          "line": 1185,
+          "line": 1191,
           "via": null,
           "href": null,
           "handler": "closeLog",
@@ -15081,7 +15091,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.log.all_steps",
-          "line": 1195,
+          "line": 1201,
           "via": null,
           "href": null,
           "handler": "() => showStep(null)",
@@ -15106,7 +15116,7 @@
         {
           "tag": "button",
           "label": ".",
-          "line": 1203,
+          "line": 1209,
           "via": null,
           "href": null,
           "handler": "() => showStep(step.number)",
@@ -23359,7 +23369,7 @@
         {
           "tag": "form",
           "label": "i18n:settings.environments.name",
-          "line": 111,
+          "line": 112,
           "via": null,
           "href": null,
           "handler": "save",
@@ -23423,7 +23433,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 113,
+          "line": 114,
           "via": null,
           "href": null,
           "handler": null,
@@ -23433,7 +23443,7 @@
         {
           "tag": "button",
           "label": "i18n:settings.environments.create",
-          "line": 116,
+          "line": 117,
           "via": null,
           "href": null,
           "handler": null,
@@ -23443,7 +23453,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 116,
+          "line": 117,
           "via": null,
           "href": null,
           "handler": "resetForm",
@@ -23451,9 +23461,19 @@
           "unresolved": true
         },
         {
+          "tag": "a",
+          "label": "",
+          "line": 119,
+          "via": null,
+          "href": "item.url",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 118,
+          "line": 119,
           "via": null,
           "href": null,
           "handler": "() => edit(item)",
@@ -23463,7 +23483,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 118,
+          "line": 119,
           "via": null,
           "href": null,
           "handler": "() => remove(item)",
