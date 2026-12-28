@@ -772,6 +772,9 @@ build:
   published and the reason is appended to the job log. An empty archive is not
   published: it would show an artifact on the pipeline whose emptiness is only
   discovered by whoever unpacks it.
+- A file with several names (hard links) is in the archive once, and `tar` makes the
+  links again. To unpack a single one of the other names, unpack the file it is a link
+  to as well: `tar -tvf` shows which one that is.
 - An archive past the limit on [what a job leaves](#how-large-what-a-job-leaves-may-be)
   fails the job, and neither it nor the job's cache is kept.
 - Any other failed publication does **not** fail the job — the script has already run

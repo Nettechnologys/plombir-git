@@ -30,8 +30,9 @@
 //! runners goes through. The archive is unpacked beside the workspace, where no
 //! job writes, and laid over it from there. `tar::Entry::unpack_in` refuses
 //! entries that escape the destination (`..` components, writes through a
-//! symlink unpacked earlier, hard links to outside files), and the second half
-//! follows only the links that stay in the workspace.
+//! symlink unpacked earlier), a hard link is made only to a file that the same
+//! archive has put there ([`unpacked_file`]), and the second half follows only the
+//! links that stay in the workspace.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -52,6 +53,9 @@ pub struct WorkspaceArchive<W: Write> {
     /// name that has the contents, and all the names they have in it.
     #[cfg(unix)]
     linked: std::collections::HashMap<(u64, u64), (PathBuf, std::collections::HashSet<PathBuf>)>,
+    /// The symlinks in the archive. No link is made to a file through one of them.
+    #[cfg(unix)]
+    symlinks: std::collections::HashSet<PathBuf>,
 }
 
 impl<W: Write> WorkspaceArchive<W> {
@@ -78,6 +82,8 @@ impl<W: Write> WorkspaceArchive<W> {
             root,
             #[cfg(unix)]
             linked: std::collections::HashMap::new(),
+            #[cfg(unix)]
+            symlinks: std::collections::HashSet::new(),
         })
     }
 
@@ -137,14 +143,17 @@ impl<W: Write> WorkspaceArchive<W> {
         if metadata.nlink() < 2 {
             return self.builder.append_file(path, file);
         }
-        let path: PathBuf = path
-            .components()
-            .filter(|part| *part != Component::CurDir)
-            .collect();
+        let path = plain(path);
         let inode = (metadata.dev(), metadata.ino());
         match self.linked.get_mut(&inode) {
             None => {
                 self.builder.append_file(&path, file)?;
+                // Declared by a path that a symlink in the archive is part of: the
+                // next name has the contents once more, and the others are links to it.
+                let mut above = path.ancestors().skip(1);
+                if above.any(|directory| self.symlinks.contains(directory)) {
+                    return Ok(());
+                }
                 let names = std::iter::once(path.clone()).collect();
                 self.linked.insert(inode, (path, names));
             }
@@ -204,6 +213,7 @@ impl<W: Write> WorkspaceArchive<W> {
                     let mut header = nameless_header(&stat, tar::EntryType::Symlink);
                     header.set_mode(0o777);
                     self.builder.append_link(&mut header, &path, &target)?;
+                    self.symlinks.insert(plain(&path));
                 }
                 // Named, never opened: that waits for whoever writes to it.
                 FileType::Fifo => {
@@ -339,16 +349,22 @@ fn unpack_tar(reader: impl Read, destination: &Path, most_closed: usize) -> io::
         let mut entry = entry?;
         let said = headers.allow(&mut entry)?;
         let header = entry.header();
+        if header.entry_type().is_hard_link() {
+            unpack_hard_link(&mut entry, destination)?;
+            continue;
+        }
         if !header.entry_type().is_dir() {
             entry.unpack_in(destination)?;
             continue;
         }
         let waits = header.mode().is_ok_and(|mode| mode & OPEN != OPEN);
-        let path: PathBuf = entry
-            .path()?
-            .components()
-            .filter(|part| !matches!(part, Component::CurDir | Component::RootDir))
-            .collect();
+        let path = plain(&entry.path()?);
+        // Declared by a path through a symlink that is in the archive too: the directory
+        // takes its place, as it does for `tar`.
+        let there = place_of(destination, &path);
+        if let Some(link) = there.filter(|there| there.is_symlink()) {
+            std::fs::remove_file(link)?;
+        }
         // Of two entries for one directory the later one holds.
         if let Some((_, size)) = closed.remove(&path) {
             held -= size;
@@ -372,6 +388,79 @@ fn unpack_tar(reader: impl Read, destination: &Path, most_closed: usize) -> io::
         directory.unpack_in(destination)?;
     }
     Ok(())
+}
+
+/// Unpack a hard link. A file that is there under its name gives way, as it does to
+/// any other entry; it may also be the one the link is to, by a path with a symlink.
+fn unpack_hard_link(entry: &mut tar::Entry<'_, impl Read>, destination: &Path) -> io::Result<()> {
+    let name = plain(&entry.path()?);
+    let target = entry.link_name()?.unwrap_or_default().into_owned();
+    let file = unpacked_file(destination, &target).map_err(|error| {
+        let (name, target) = (name.display(), target.display());
+        let why = format!("`{name}` is a hard link to `{target}`: {error}");
+        io::Error::new(error.kind(), why)
+    })?;
+    if let Some(there) = place_of(destination, &name) {
+        if there == file {
+            return Ok(());
+        }
+        if std::fs::symlink_metadata(&there).is_ok_and(|metadata| !metadata.is_dir()) {
+            std::fs::remove_file(&there)?;
+        }
+    }
+    entry.unpack_in(destination)?;
+    Ok(())
+}
+
+/// Where in `destination` the entry `name` goes, whatever is there. `None` when the
+/// directory it goes into is not there yet, or the name leads out of `destination`:
+/// `unpack_in` makes the one and refuses the other.
+fn place_of(destination: &Path, name: &Path) -> Option<PathBuf> {
+    let mut parts = name.components();
+    if !parts.all(|part| matches!(part, Component::Normal(_))) {
+        return None;
+    }
+    let last = name.file_name()?;
+    let directory = destination.join(name).parent()?.canonicalize().ok()?;
+    directory
+        .starts_with(destination)
+        .then(|| directory.join(last))
+}
+
+/// The file of the archive that a hard link to `target` is to. It has to be in
+/// `destination` by now, by a path that no symlink is part of.
+fn unpacked_file(destination: &Path, target: &Path) -> io::Result<PathBuf> {
+    let refused = |why: &str| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+    let mut file = destination.to_path_buf();
+    let mut kind = None;
+    for part in target.components() {
+        match part {
+            Component::CurDir => continue,
+            Component::Normal(name) => file.push(name),
+            _ => return refused("it is not a path inside the archive"),
+        }
+        kind = Some(match std::fs::symlink_metadata(&file) {
+            Ok(metadata) => metadata.file_type(),
+            Err(error) if is_absent(&error) => {
+                return refused("the archive has no such file before it")
+            }
+            Err(error) => return Err(error),
+        });
+        if kind.is_some_and(|kind| kind.is_symlink()) {
+            return refused("a symlink is part of that path");
+        }
+    }
+    match kind {
+        Some(kind) if kind.is_file() => Ok(file),
+        _ => refused("it is no file"),
+    }
+}
+
+/// `path` without what does not say where it leads.
+fn plain(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|part| !matches!(part, Component::CurDir | Component::RootDir))
+        .collect()
 }
 
 fn is_absent(error: &io::Error) -> bool {
@@ -724,6 +813,188 @@ mod tests {
             SECRET,
             "an archive wrote through a link the destination already held (unpack: {outcome:?})"
         );
+    }
+
+    /// A hard link is made to a file that the archive has already put into the
+    /// destination, and to nothing else.
+    #[test]
+    fn a_hard_link_is_made_only_to_a_file_the_archive_brought() {
+        type Build = fn(&mut tar::Builder<Vec<u8>>);
+        let link = |builder: &mut tar::Builder<Vec<u8>>, path: &str, target: &str| {
+            link_entry(builder, tar::EntryType::Link, path, Path::new(target));
+        };
+        let refused: [(&str, &str, Build); 7] = [
+            ("a name to come", "no such file before it", |builder| {
+                link_entry(builder, tar::EntryType::Link, "second", Path::new("tool"));
+                file_entry(builder, "tool", b"tool");
+            }),
+            (
+                "a file of the workspace",
+                "no such file before it",
+                |builder| {
+                    link_entry(builder, tar::EntryType::Link, "second", Path::new("own"));
+                },
+            ),
+            ("itself", "no such file before it", |builder| {
+                link_entry(builder, tar::EntryType::Link, "tool", Path::new("tool"));
+            }),
+            ("a directory", "it is no file", |builder| {
+                directory_entry(builder, "store", 0o755);
+                link_entry(builder, tar::EntryType::Link, "second", Path::new("store"));
+            }),
+            ("a symlink", "a symlink is part", |builder| {
+                file_entry(builder, "tool", b"tool");
+                link_entry(builder, tar::EntryType::Symlink, "way", Path::new("tool"));
+                link_entry(builder, tar::EntryType::Link, "second", Path::new("way"));
+            }),
+            ("a file in a symlink", "a symlink is part", |builder| {
+                directory_entry(builder, "store", 0o755);
+                file_entry(builder, "store/tool", b"tool");
+                link_entry(builder, tar::EntryType::Symlink, "way", Path::new("store"));
+                link_entry(
+                    builder,
+                    tar::EntryType::Link,
+                    "second",
+                    Path::new("way/tool"),
+                );
+            }),
+            ("a way up", "not a path inside", |builder| {
+                file_entry(builder, "tool", b"tool");
+                link_entry(
+                    builder,
+                    tar::EntryType::Link,
+                    "second",
+                    Path::new("../tool"),
+                );
+            }),
+        ];
+        let fixture = fixture();
+        std::fs::write(fixture.workspace.join("own"), "own").unwrap();
+        for (what, why, build) in refused {
+            let error = unpack_into(&hostile(build)[..], &fixture.workspace).expect_err(what);
+            let error = error.to_string();
+            assert!(error.contains(why), "{what}: {error}");
+            assert!(!fixture.workspace.join("second").exists(), "{what}");
+        }
+        let absolute = fixture.workspace.join("own");
+        let bytes = hostile(|builder| link(builder, "second", absolute.to_str().unwrap()));
+        let error = unpack_into(&bytes[..], &fixture.workspace).expect_err("an absolute path");
+        assert!(error.to_string().contains("not a path inside"), "{error}");
+
+        // The last entry of a name holds, whatever was there, and one that leads out
+        // through a symlink deletes nothing there.
+        let bytes = hostile(|builder| {
+            file_entry(builder, "tool", b"tool");
+            file_entry(builder, "second", b"old");
+            link(builder, "second", "./tool");
+            link(builder, "tool", "tool");
+        });
+        let restored = fixture.outside.join("restored");
+        unpack_into(&bytes[..], &restored).unwrap();
+        assert_eq!(std::fs::read(restored.join("second")).unwrap(), b"tool");
+        let bytes = hostile(|builder| {
+            file_entry(builder, "tool", b"tool");
+            link_entry(builder, tar::EntryType::Symlink, "out", &fixture.outside);
+            link(builder, "out/private", "tool");
+        });
+        unpack_into(&bytes[..], &restored).expect_err("a name outside");
+        let private = std::fs::read(fixture.outside.join("private")).unwrap();
+        assert_eq!(private, SECRET);
+    }
+
+    /// Paths that a symlink is part of may be declared as well as the symlink. No link
+    /// in the archive is to a file through it, and one whose own name leads to the file
+    /// it is to is that file already.
+    #[test]
+    fn a_file_declared_through_a_symlink_comes_back() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let fixture = fixture();
+        for directory in ["app", "store", "other"] {
+            std::fs::create_dir_all(fixture.workspace.join(directory)).unwrap();
+        }
+        let store = fixture.workspace.join("store");
+        std::fs::write(store.join("first"), "of its own").unwrap();
+        std::fs::write(store.join("tool"), "tool").unwrap();
+        for name in ["other/one", "other/two"] {
+            std::fs::hard_link(store.join("tool"), fixture.workspace.join(name)).unwrap();
+        }
+        symlink("../store", fixture.workspace.join("app/way")).unwrap();
+        for (case, declared) in [
+            &["app", "store/first", "app/way/tool", "other"][..],
+            &["app", "store", "app/way/tool", "other"],
+            &["store", "app", "app/way", "other"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let bytes = pack(&fixture.workspace, declared).unwrap();
+            let restored = fixture.outside.join(format!("restored-{case}"));
+            unpack_into(&bytes[..], &restored).unwrap_or_else(|error| panic!("{case}: {error}"));
+            for name in ["app/way/tool", "store/tool", "other/one", "other/two"] {
+                let read = std::fs::read(restored.join(name)).unwrap();
+                assert_eq!(read, b"tool", "{case}: {name}");
+            }
+            let inode = |name: &str| std::fs::metadata(restored.join(name)).unwrap().ino();
+            assert_eq!(inode("other/one"), inode("other/two"), "{case}");
+        }
+    }
+
+    /// Whoever downloads an artifact unpacks it with the tar of their system, and a
+    /// runner of v0.4.6 with the one of the crate, right into the workspace. An archive
+    /// of such a runner has every name as a file.
+    #[test]
+    fn others_unpack_a_linked_file_and_theirs_is_unpacked_here() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let fixture = fixture();
+        let size = 200 * 1024;
+        std::fs::write(fixture.workspace.join("tool-0"), vec![7; size]).unwrap();
+        for number in 1..=10 {
+            let name = fixture.workspace.join(format!("tool-{number}"));
+            std::fs::hard_link(fixture.workspace.join("tool-0"), name).unwrap();
+        }
+        let bytes = pack(&fixture.workspace, &["."]).unwrap();
+        assert!(bytes.len() < 512 * 1024, "{} bytes", bytes.len());
+
+        let unpacked = |name: &str| {
+            let directory = fixture.outside.join(name);
+            std::fs::create_dir(&directory).unwrap();
+            directory
+        };
+        let (of_tar, of_the_crate) = (unpacked("tar"), unpacked("crate"));
+        let archive = fixture.outside.join("artifact.tar");
+        std::fs::write(&archive, &bytes).unwrap();
+        let ran = std::process::Command::new("tar")
+            .arg("-xf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&of_tar)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+        std::fs::write(of_the_crate.join("own"), "of the workspace").unwrap();
+        tar::Archive::new(&bytes[..]).unpack(&of_the_crate).unwrap();
+        let of_this = fixture.outside.join("this");
+        unpack_into(&bytes[..], &of_this).unwrap();
+        for directory in [&of_tar, &of_the_crate, &of_this] {
+            let names = (0..=10).map(|number| directory.join(format!("tool-{number}")));
+            let inodes = names.map(|name| {
+                assert_eq!(std::fs::read(&name).unwrap(), vec![7; size]);
+                std::fs::metadata(&name).unwrap().ino()
+            });
+            let inodes = inodes.collect::<std::collections::HashSet<_>>();
+            assert_eq!(inodes.len(), 1, "{directory:?}");
+        }
+
+        let old = hostile(|builder| {
+            builder.follow_symlinks(false);
+            builder.append_dir_all(".", &fixture.workspace).unwrap();
+        });
+        assert!(old.len() > 11 * size);
+        let restored = fixture.outside.join("of-old");
+        unpack_into(&old[..], &restored).unwrap();
+        assert_eq!(std::fs::read(restored.join("tool-10")).unwrap().len(), size);
     }
 
     /// What an archive says about the next member under one of the headers made

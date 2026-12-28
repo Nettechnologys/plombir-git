@@ -250,6 +250,9 @@ upgrade it together with the server:
   with one `runner.toml` are one runner here, and such a runner does not say which
   job a heartbeat is for. A job whose process spends more than ten minutes on
   fetching the sources or a cache would end as `failed` while it runs.
+- One of v0.4.6 or older unpacks a cache right into the workspace. Where the checkout
+  has a file already that the cache has as a hard link, it stops there: the runner's
+  own log says so, and the job goes on with what is unpacked by then.
 - Below protocol 8, which v0.4.6 is, it is not handed a job that puts
   `steps.*.outputs.*` or `needs.*.outputs.*` into `env:` or `working-directory`.
   The job's log names the runner to upgrade.
