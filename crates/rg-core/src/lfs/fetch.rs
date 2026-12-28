@@ -1366,9 +1366,13 @@ mod tests {
             }
         });
 
-        // Nobody listens at the other one: it refuses at once.
-        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let gone = gone.local_addr().unwrap();
+        // The port of the other one is taken, by a socket that does not listen: it
+        // refuses at once.
+        let taken = tokio::net::TcpSocket::new_v4().expect("a socket");
+        taken
+            .bind("127.0.0.1:0".parse().unwrap())
+            .expect("take a port");
+        let gone = taken.local_addr().expect("the port");
         let trusted = [source, gone].map(trusting);
         let storage = crate::blob_storage::instance_blob_storage(dir.path());
         let mut fetchers = [(source, &trusted[0]), (gone, &trusted[1])].map(|(at, trusted)| {
