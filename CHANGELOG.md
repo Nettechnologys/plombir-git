@@ -104,7 +104,9 @@ This project records user-facing changes here. The format follows
   as `on: release`, is a skipped job instead, and the pipeline does not fail for it.
 - Git requests that are still arriving no longer fill the disk without a limit. Past
   64 KiB each needs one of a bounded number of places, and has to keep arriving at 16
-  KiB a second or so. Slow pushes no longer take the places of clones and fetches.
+  KiB a second or so. For a push that counts from when it has its place, and one pause
+  as long as `[timeouts].git_idle_secs` does not count against it. Slow pushes no longer
+  take the places of clones and fetches.
 - The server and its proxy send small answers at once (`TCP_NODELAY`), which saves some
   40 ms for a file read over a connection that is open already.
 - The server no longer reads the whole log of a CI job when a runner reports on it, a
