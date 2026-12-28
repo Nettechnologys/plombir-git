@@ -83,7 +83,8 @@ pub struct Model {
     pub closed_at: Option<DateTimeUtc>,
     pub merged_at: Option<DateTimeUtc>,
     /// The numbers of the issues its merge closes, as a JSON array: written when
-    /// the merge is claimed, gone once they are closed
+    /// the merge is claimed, gone once they are closed. One that is opened again
+    /// meanwhile is taken off
     /// (`rg_db::ops::merge_completion_ops`).
     #[serde(skip)]
     pub closing_issues: Option<String>,

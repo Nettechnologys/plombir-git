@@ -1003,13 +1003,7 @@ pub async fn claim_merge(
         // this and the claim.
         let closing = issues_to_close(&transaction, pr_id, named).await?;
         if !closing.is_empty() {
-            let closing = serde_json::to_string(&closing).context("db: encode issue numbers")?;
-            PrEntity::update_many()
-                .col_expr(pull_request::Column::ClosingIssues, Expr::value(closing))
-                .filter(pull_request::Column::Id.eq(pr_id))
-                .exec(&transaction)
-                .await
-                .context("db: write down the issues a merge closes")?;
+            write_down_issues(&transaction, pr_id, &closing).await?;
         }
         transaction
             .commit()
@@ -1025,9 +1019,77 @@ pub(crate) fn no_issues() -> SimpleExpr {
     Expr::value(Option::<String>::None)
 }
 
+/// Make `numbers` the issues that the merge of `pr_id` has still to close.
+async fn write_down_issues(db: &impl ConnectionTrait, pr_id: i64, numbers: &[i64]) -> Result<()> {
+    let written = if numbers.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(numbers).context("db: encode issue numbers")?)
+    };
+    PrEntity::update_many()
+        .col_expr(pull_request::Column::ClosingIssues, Expr::value(written))
+        .filter(pull_request::Column::Id.eq(pr_id))
+        .exec(db)
+        .await
+        .context("db: write down the issues a merge closes")?;
+    Ok(())
+}
+
+/// The numbers in a [`pull_request::Model::closing_issues`].
+pub(crate) fn issues_written_down(closing: &str) -> Result<Vec<i64>> {
+    serde_json::from_str(closing).context("db: decode the issues a merge closes")
+}
+
+/// Issue `number` of `repo_id` was opened again: no merge that has begun closes
+/// it any more. In the transaction that opens the issue and after it is written,
+/// which is the order a merge ends in too ([`super::merge_completion_ops`]).
+pub(crate) async fn keep_issue_open(
+    db: &impl ConnectionTrait,
+    repo_id: i64,
+    number: i64,
+) -> Result<()> {
+    let merges: Vec<i64> = PrEntity::find()
+        .select_only()
+        .column(pull_request::Column::Id)
+        .filter(pull_request::Column::RepoId.eq(repo_id))
+        .filter(pull_request::Column::ClosingIssues.is_not_null())
+        .order_by_asc(pull_request::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: find the merges with issues to close")?;
+    for pr_id in merges {
+        let closing: Option<Option<String>> = PrEntity::find_by_id(pr_id)
+            .select_only()
+            .column(pull_request::Column::ClosingIssues)
+            .lock_exclusive()
+            .into_tuple()
+            .one(db)
+            .await
+            .context("db: read the issues a merge closes")?;
+        let Some(closing) = closing.flatten() else {
+            continue;
+        };
+        let mut numbers = match issues_written_down(&closing) {
+            Ok(numbers) => numbers,
+            Err(error) => {
+                // A merge that cannot read them closes none of them either.
+                tracing::warn!(pr_id, error = %format!("{error:#}"), "unreadable issue numbers");
+                continue;
+            }
+        };
+        if numbers.contains(&number) {
+            numbers.retain(|other| *other != number);
+            write_down_issues(db, pr_id, &numbers).await?;
+        }
+    }
+    Ok(())
+}
+
 /// The numbers the merge of `pr_id` closes: those `named` finds in its
-/// description that are issues of the repository by now, if it goes into the
-/// default branch. An issue filed later under such a number is not meant.
+/// description that are open issues of the repository by now, if it goes into the
+/// default branch. An issue filed later under such a number is not meant, and nor
+/// is one that is closed and that somebody opens before the merge has ended.
 async fn issues_to_close(
     transaction: &DatabaseTransaction,
     pr_id: i64,
@@ -1059,6 +1121,7 @@ async fn issues_to_close(
         .column(issue::Column::Number)
         .filter(issue::Column::RepoId.eq(pr.repo_id))
         .filter(issue::Column::Number.is_in(numbers))
+        .filter(issue::Column::State.eq("open"))
         .order_by_asc(issue::Column::Number)
         .into_tuple()
         .all(transaction)
@@ -1112,16 +1175,17 @@ pub async fn list_merged_with_issues_to_close(db: &DatabaseConnection) -> Result
         .context("db: list merged PRs with issues to close")
 }
 
-/// The numbers of the pull requests `ids`, by id.
+/// The numbers of the pull requests `ids`, by repository and id.
 pub async fn numbers_by_ids(
     db: &DatabaseConnection,
     ids: &[i64],
-) -> Result<std::collections::HashMap<i64, i64>> {
+) -> Result<std::collections::HashMap<(i64, i64), i64>> {
     if ids.is_empty() {
         return Ok(Default::default());
     }
-    let numbers: Vec<(i64, i64)> = PrEntity::find()
+    let numbers: Vec<(i64, i64, i64)> = PrEntity::find()
         .select_only()
+        .column(pull_request::Column::RepoId)
         .column(pull_request::Column::Id)
         .column(pull_request::Column::Number)
         .filter(pull_request::Column::Id.is_in(ids.iter().copied()))
@@ -1129,7 +1193,10 @@ pub async fn numbers_by_ids(
         .all(db)
         .await
         .context("db: find PR numbers by ids")?;
-    Ok(numbers.into_iter().collect())
+    Ok(numbers
+        .into_iter()
+        .map(|(repo_id, id, number)| ((repo_id, id), number))
+        .collect())
 }
 
 /// [`pull_request::Model::was_merged`] by the traces of the merge alone.

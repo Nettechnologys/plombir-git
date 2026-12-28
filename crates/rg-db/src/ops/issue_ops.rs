@@ -29,7 +29,9 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Issue
 }
 
 /// Open or close an issue, and say whether it was not in that state yet. One that
-/// was keeps the time it was closed at and what closed it.
+/// was keeps the time it was closed at and what closed it. One that is opened is
+/// closed by no merge that has begun ([`super::pull_request_ops::keep_issue_open`]),
+/// so whoever opens issues calls this in a transaction.
 pub async fn set_state(db: &impl ConnectionTrait, id: i64, state: &str) -> Result<bool> {
     let now = chrono::Utc::now();
     let closed_at = (state == "closed").then_some(now);
@@ -46,7 +48,23 @@ pub async fn set_state(db: &impl ConnectionTrait, id: i64, state: &str) -> Resul
         .exec(db)
         .await
         .context("db: set the state of an issue")?;
-    Ok(result.rows_affected > 0)
+    if result.rows_affected == 0 {
+        return Ok(false);
+    }
+    if state == "open" {
+        let opened: Option<(i64, i64)> = IssueEntity::find_by_id(id)
+            .select_only()
+            .column(issue::Column::RepoId)
+            .column(issue::Column::Number)
+            .into_tuple()
+            .one(db)
+            .await
+            .context("db: read an issue that was opened")?;
+        if let Some((repo_id, number)) = opened {
+            super::pull_request_ops::keep_issue_open(db, repo_id, number).await?;
+        }
+    }
+    Ok(true)
 }
 
 /// Find issues by IDs (batch query using IN clause).

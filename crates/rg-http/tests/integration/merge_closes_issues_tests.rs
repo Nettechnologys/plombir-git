@@ -233,4 +233,37 @@ async fn a_merge_closes_its_issues_whichever_way_it_is_asked_for() {
     let sent = told_of(&db, hook, issue).await;
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0]["sender"].is_null(), "{sent:?}");
+
+    // What an earlier version leaves when it opens the issue, and a pull request of
+    // another repository: neither is what closed this one.
+    let write = |what: String| {
+        let db = db.clone();
+        async move {
+            let done = db.execute_unprepared(&what).await.unwrap();
+            assert_eq!(done.rows_affected(), 1, "{what}");
+        }
+    };
+    write(format!(
+        "UPDATE issues SET state = 'open' WHERE number = {issue}"
+    ))
+    .await;
+    let opened = forge.read_issue(issue).await;
+    assert!(opened.get("closed_by_pull_number").is_none(), "{opened}");
+    write(format!(
+        "UPDATE issues SET state = 'closed' WHERE number = {issue}"
+    ))
+    .await;
+    assert_eq!(
+        forge.read_issue(issue).await["closed_by_pull_number"],
+        number
+    );
+    create_initialised_repo(&forge.base, &forge.owner, "other").await;
+    write(format!(
+        "UPDATE pull_requests SET repo_id = (SELECT id FROM repositories WHERE name = 'other') \
+         WHERE number = {number}"
+    ))
+    .await;
+    let closed = forge.read_issue(issue).await;
+    assert_eq!(closed["state"], "closed");
+    assert!(closed.get("closed_by_pull_number").is_none(), "{closed}");
 }

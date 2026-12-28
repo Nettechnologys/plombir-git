@@ -967,6 +967,12 @@ async fn issue_with_author(
         .ok_or_else(|| AppError::internal("the issue row was lost on the way to its answer"))
 }
 
+/// The pull request that closed `issue`, if it is closed. A server of an earlier
+/// version opens an issue and leaves this in its row.
+fn closing_pull(issue: &rg_db::entities::issue::Model) -> Option<i64> {
+    issue.closed_by_pull_id.filter(|_| issue.state == "closed")
+}
+
 async fn issues_with_authors(
     db: &sea_orm::DatabaseConnection,
     issues: Vec<rg_db::entities::issue::Model>,
@@ -981,10 +987,7 @@ async fn issues_with_authors(
                 .flat_map(|issue| std::iter::once(issue.author_id).chain(issue.assignee_id)),
         )
         .await?;
-    let mut closed_by: Vec<i64> = issues
-        .iter()
-        .filter_map(|issue| issue.closed_by_pull_id)
-        .collect();
+    let mut closed_by: Vec<i64> = issues.iter().filter_map(closing_pull).collect();
     closed_by.sort_unstable();
     closed_by.dedup();
     let pull_numbers = rg_db::ops::pull_request_ops::numbers_by_ids(db, &closed_by)
@@ -996,10 +999,8 @@ async fn issues_with_authors(
     for issue in issues {
         let (author, author_bot_owner) = names.author(db, issue.issue.author_id).await?;
         let assignee = assignee_name(db, &mut names, issue.issue.assignee_id).await?;
-        let closed_by_pull_number = issue
-            .issue
-            .closed_by_pull_id
-            .and_then(|pull| pull_numbers.get(&pull).copied());
+        let closed_by_pull_number = closing_pull(&issue.issue)
+            .and_then(|pull| pull_numbers.get(&(issue.issue.repo_id, pull)).copied());
         responses.push(IssueResponse {
             issue,
             author,

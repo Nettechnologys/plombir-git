@@ -209,26 +209,29 @@ Closes #12, fixes #15 and resolves #16.
 
 - The words are `close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`,
   `resolves` and `resolved`, in any case, and a colon may follow. Each number needs a
-  word of its own: `Closes #12, #15` closes the first one.
+  word of its own: `Closes #12, #15` and `Fixes: #12, #15` close the first one.
 - They are issues of the same repository. `owner/repo#12`, a number without such a
   word and the number of an issue that is not there do nothing, and nor does a merge
   into another branch.
 - What is written in code, in HTML and its comments, or as a link does not count, so a
   template may explain the words in a comment. `Closes \#12` closes nothing either.
+- The sentence around the words is not understood: `This does not fix #12` closes the
+  issue. Quoted and struck-out text counts too, and so do table cells and the items of a
+  checklist, whether they are ticked or not.
 - One merge closes up to 50 issues, the first ones named.
 
 Which issues those are is settled when the merge begins. A later change of the
-description closes no others. An issue that was closed already stays as it was; one
-that is opened again stays open.
+description closes no others. An issue that was closed already stays as it was, and one
+that somebody opens after the merge has begun stays open.
 
 The page of the issue says "Closed in #45", and the API answers
 `closed_by_pull_number` with the issue until it is opened again. The `issue.closed`
 webhook is sent as when somebody closes it by hand, and its `sender` is whose merge it
-was.
+was. A server that stops just after it has closed the issue may not send it.
 
-A merge never fails because of an issue. If the database refuses to close one, the
-pull request is merged all the same and the server closes the issue within about ten
-minutes; the webhook then has no `sender`.
+Once the commit is on the branch, no issue keeps the pull request from being merged. If
+the database refuses to close one, the server closes it within about ten minutes; the
+webhook then has no `sender`.
 
 ## Release drafts
 

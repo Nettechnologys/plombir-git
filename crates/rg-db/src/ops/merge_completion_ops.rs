@@ -11,7 +11,8 @@
 //! deletion of a milestone takes them in that order too
 //! ([`super::milestone_ops::delete_by_id`]), and so does whoever gives imported
 //! issues and pull requests to an account. What a deleted repository leaves goes a
-//! table at a time, a statement each.
+//! table at a time, a statement each. Whoever opens an issue again holds it while
+//! taking it off the pull requests that were going to close it.
 
 use anyhow::{Context, Result};
 use sea_orm::sea_query::Expr;
@@ -104,81 +105,107 @@ async fn together(
     changes: &ActiveModel,
 ) -> Result<Option<Completed>> {
     crate::contention::retry_transaction("close the issues of a merge", || async move {
-        // Before the transaction, which has to begin with a write on SQLite.
-        let issues = issues_of(db, pr_id).await?;
-        let transaction = db.begin().await.context("db: begin the end of a merge")?;
-        let now = chrono::Utc::now();
-        let mut closed = Vec::new();
-        for id in issues {
-            let result = issue::Entity::update_many()
-                .col_expr(issue::Column::State, Expr::value("closed"))
-                .col_expr(issue::Column::ClosedAt, Expr::value(Some(now)))
-                .col_expr(issue::Column::ClosedByPullId, Expr::value(Some(pr_id)))
-                .col_expr(issue::Column::UpdatedAt, Expr::value(now))
-                .filter(issue::Column::Id.eq(id))
-                .filter(issue::Column::State.eq("open"))
-                .exec(&transaction)
-                .await
-                .context("db: close an issue of a merge")?;
-            if result.rows_affected == 1 {
-                closed.push(id);
+        let mut before = None;
+        loop {
+            // Before the transaction, which has to begin with a write on SQLite.
+            let Some(pr) = pull_request_ops::find_by_id(db, pr_id).await? else {
+                return Ok(None);
+            };
+            // Only a list that has changed is worth another attempt.
+            if pr.state != state || before.as_ref() == Some(&pr.closing_issues) {
+                return Ok(None);
             }
+            let completed = attempt(db, &pr, changes).await?;
+            if completed.is_some() {
+                return Ok(completed);
+            }
+            before = Some(pr.closing_issues);
         }
-        let written = pull_request::Entity::update_many()
-            .set(changes.clone())
-            .col_expr(
-                pull_request::Column::ClosingIssues,
-                pull_request_ops::no_issues(),
-            )
-            .filter(pull_request::Column::Id.eq(pr_id))
-            .filter(pull_request::Column::State.eq(state))
-            .exec(&transaction)
-            .await
-            .context("db: write the end of a merge")?;
-        if written.rows_affected == 0 {
-            transaction
-                .rollback()
-                .await
-                .context("db: roll back the end of a merge")?;
-            return Ok(None);
-        }
-        let closed = if closed.is_empty() {
-            Vec::new()
-        } else {
-            issue::Entity::find()
-                .filter(issue::Column::Id.is_in(closed))
-                .order_by_asc(issue::Column::Id)
-                .all(&transaction)
-                .await
-                .context("db: read the issues a merge closed")?
-        };
-        let pull_request = pull_request::Entity::find_by_id(pr_id)
-            .one(&transaction)
-            .await
-            .context("db: read a merged PR")?
-            .context("db: the merged PR is gone")?;
-        transaction
-            .commit()
-            .await
-            .context("db: commit the end of a merge")?;
-        Ok(Some(Completed {
-            pull_request,
-            closed,
-        }))
     })
     .await
 }
 
-/// The ids of the issues written down for `pr_id`, ascending.
-async fn issues_of(db: &DatabaseConnection, pr_id: i64) -> Result<Vec<i64>> {
-    let Some(pr) = pull_request_ops::find_by_id(db, pr_id).await? else {
+/// [`together`] for `pr` as it was read. `None`: its state or its issues are others
+/// by now, and nothing was written. Somebody may have opened one of the issues
+/// again, and that one is to stay open.
+async fn attempt(
+    db: &DatabaseConnection,
+    pr: &PullRequest,
+    changes: &ActiveModel,
+) -> Result<Option<Completed>> {
+    let issues = issues_of(db, pr).await?;
+    let transaction = db.begin().await.context("db: begin the end of a merge")?;
+    let now = chrono::Utc::now();
+    let mut closed = Vec::new();
+    for id in issues {
+        let result = issue::Entity::update_many()
+            .col_expr(issue::Column::State, Expr::value("closed"))
+            .col_expr(issue::Column::ClosedAt, Expr::value(Some(now)))
+            .col_expr(issue::Column::ClosedByPullId, Expr::value(Some(pr.id)))
+            .col_expr(issue::Column::UpdatedAt, Expr::value(now))
+            .filter(issue::Column::Id.eq(id))
+            .filter(issue::Column::State.eq("open"))
+            .exec(&transaction)
+            .await
+            .context("db: close an issue of a merge")?;
+        if result.rows_affected == 1 {
+            closed.push(id);
+        }
+    }
+    let as_it_was = match &pr.closing_issues {
+        Some(closing) => pull_request::Column::ClosingIssues.eq(closing),
+        None => pull_request::Column::ClosingIssues.is_null(),
+    };
+    let written = pull_request::Entity::update_many()
+        .set(changes.clone())
+        .col_expr(
+            pull_request::Column::ClosingIssues,
+            pull_request_ops::no_issues(),
+        )
+        .filter(pull_request::Column::Id.eq(pr.id))
+        .filter(pull_request::Column::State.eq(&pr.state))
+        .filter(as_it_was)
+        .exec(&transaction)
+        .await
+        .context("db: write the end of a merge")?;
+    if written.rows_affected == 0 {
+        transaction
+            .rollback()
+            .await
+            .context("db: roll back the end of a merge")?;
+        return Ok(None);
+    }
+    let closed = if closed.is_empty() {
+        Vec::new()
+    } else {
+        issue::Entity::find()
+            .filter(issue::Column::Id.is_in(closed))
+            .order_by_asc(issue::Column::Id)
+            .all(&transaction)
+            .await
+            .context("db: read the issues a merge closed")?
+    };
+    let pull_request = pull_request::Entity::find_by_id(pr.id)
+        .one(&transaction)
+        .await
+        .context("db: read a merged PR")?
+        .context("db: the merged PR is gone")?;
+    transaction
+        .commit()
+        .await
+        .context("db: commit the end of a merge")?;
+    Ok(Some(Completed {
+        pull_request,
+        closed,
+    }))
+}
+
+/// The ids of the issues written down for `pr`, ascending.
+async fn issues_of(db: &DatabaseConnection, pr: &PullRequest) -> Result<Vec<i64>> {
+    let Some(closing) = &pr.closing_issues else {
         return Ok(Vec::new());
     };
-    let Some(numbers) = pr.closing_issues else {
-        return Ok(Vec::new());
-    };
-    let numbers: Vec<i64> =
-        serde_json::from_str(&numbers).context("db: decode the issues a merge closes")?;
+    let numbers = pull_request_ops::issues_written_down(closing)?;
     issue::Entity::find()
         .select_only()
         .column(issue::Column::Id)

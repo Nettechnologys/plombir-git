@@ -161,6 +161,8 @@ fn merged() -> pull_request::ActiveModel {
 pub async fn a_merge_closes_its_issues(db: &DatabaseConnection) {
     what_is_closed_is_decided_when_the_merge_begins(db).await;
     a_merge_closes_the_open_issues_and_no_other(db).await;
+    an_issue_opened_since_the_merge_began_stays_open(db).await;
+    a_merge_that_waits_for_somebody_opening_an_issue_leaves_it_open(db).await;
     an_issue_forgets_who_closed_it_once_it_is_open(db).await;
     issues_that_cannot_be_closed_keep_no_merge_back(db).await;
     a_commit_under_way_is_waited_for(db).await;
@@ -243,6 +245,102 @@ async fn a_merge_closes_the_open_issues_and_no_other(db: &DatabaseConnection) {
     let closed: Vec<i64> = completed.closed.iter().map(|issue| issue.id).collect();
     assert_eq!(closed, [other]);
     assert_eq!(repo.closed(first).await, (true, Some(pull)));
+}
+
+/// Whatever is left to be closed: before the merge has ended, and after it if the
+/// issues could not be closed with it.
+async fn an_issue_opened_since_the_merge_began_stays_open(db: &DatabaseConnection) {
+    for left in [false, true] {
+        let repo = Repository::new(db).await;
+        let (was_closed, opened, other) = (
+            repo.issue(1).await,
+            repo.issue(2).await,
+            repo.issue(3).await,
+        );
+        let elsewhere = Repository::new(db).await;
+        elsewhere.issue(2).await;
+        let namesake = elsewhere.claimed(1, "2").await;
+        issue_ops::set_state(db, was_closed, "closed")
+            .await
+            .unwrap();
+        let pull = repo.claimed(1, "1 2 3").await;
+        assert_eq!(
+            repo.pull_row(pull).await.closing_issues.as_deref(),
+            Some("[2,3]"),
+            "one that is closed already is not the merge's to close"
+        );
+        let alone = repo.claimed(2, "2").await;
+        if left {
+            for pull in [pull, alone] {
+                assert!(
+                    pull_request_ops::change(db, pull, Some("merging"), merged())
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+
+        assert!(issue_ops::set_state(db, was_closed, "open").await.unwrap());
+        assert!(issue_ops::set_state(db, opened, "closed").await.unwrap());
+        assert!(issue_ops::set_state(db, opened, "open").await.unwrap());
+
+        let closing = |repo: &Repository, pull| {
+            let db = repo.db.clone();
+            async move {
+                let row = pull_request_ops::find_by_id(&db, pull).await.unwrap();
+                row.unwrap().closing_issues
+            }
+        };
+        assert_eq!(closing(&repo, pull).await.as_deref(), Some("[3]"));
+        assert_eq!(closing(&repo, alone).await, None, "nothing is left of it");
+        assert_eq!(
+            closing(&elsewhere, namesake).await.as_deref(),
+            Some("[2]"),
+            "the issue of another repository"
+        );
+        let closed = if left {
+            merge_completion_ops::close_left_issues(db, pull)
+                .await
+                .unwrap()
+        } else {
+            repo.complete(pull).await.closed
+        };
+        let closed: Vec<i64> = closed.iter().map(|issue| issue.id).collect();
+        assert_eq!(closed, [other], "{left}");
+        assert_eq!(repo.closed(was_closed).await, (false, None), "{left}");
+        assert_eq!(repo.closed(opened).await, (false, None), "{left}");
+    }
+}
+
+/// The merge has read what it closes and comes to an issue that somebody is just
+/// opening again.
+async fn a_merge_that_waits_for_somebody_opening_an_issue_leaves_it_open(db: &DatabaseConnection) {
+    let repo = Repository::new(db).await;
+    let (opened, other) = (repo.issue(1).await, repo.issue(2).await);
+    let pull = repo.claimed(1, "1 2").await;
+    issue_ops::set_state(db, opened, "closed").await.unwrap();
+    let opening = db.begin().await.expect("begin");
+    assert!(issue_ops::set_state(&opening, opened, "open")
+        .await
+        .unwrap());
+
+    let merging = tokio::spawn({
+        let db = db.clone();
+        async move { merge_completion_ops::complete(&db, pull, merged()).await }
+    });
+    tokio::time::sleep(WAITING).await;
+    assert!(!merging.is_finished(), "it waits for the issue");
+    opening.commit().await.expect("commit");
+    let completed = tokio::time::timeout(STEP, merging)
+        .await
+        .expect("it ends")
+        .expect("no panic")
+        .expect("mark the pull request merged");
+
+    assert_eq!(completed.pull_request.state, "merged");
+    let closed: Vec<i64> = completed.closed.iter().map(|issue| issue.id).collect();
+    assert_eq!(closed, [other]);
+    assert_eq!(repo.closed(opened).await, (false, None));
 }
 
 async fn an_issue_forgets_who_closed_it_once_it_is_open(db: &DatabaseConnection) {

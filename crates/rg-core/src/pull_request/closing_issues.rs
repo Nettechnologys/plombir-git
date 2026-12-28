@@ -110,6 +110,15 @@ mod tests {
             ("Исправление: fixes #7.", vec![7]),
             // One word, one number.
             ("Closes #1, #2 and #3", vec![1]),
+            ("Fixes: #1, #2", vec![1]),
+            // What stands around it is not understood.
+            ("not fixes #3", vec![3]),
+            ("~~fixes #4~~", vec![4]),
+            ("- [ ] fixes #5\n- [x] fixes #6\n", vec![5, 6]),
+            (
+                "| what | issue |\n|---|---|\n| crash | fixes #7 |\n",
+                vec![7],
+            ),
             ("<details>\n\nCloses #4\n\n</details>", vec![4]),
         ] {
             assert_eq!(named(description), expected, "{description:?}");
@@ -148,6 +157,7 @@ mod tests {
             "Closes <!-- which? --> #12",
             "Closes\n\n#12",
             "- Closes\n- #12",
+            "| fixes | #12 |\n|---|---|\n",
             "Closes [#12](https://example.com/other/repo/issues/12)",
             "[Closes #12](https://example.com)",
             "![Closes #12](picture.png)",
