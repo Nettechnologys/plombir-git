@@ -262,6 +262,10 @@ upgrade it together with the server:
   may show a part of a secret where a newer runner ends a live log early.
 - Below protocol 10 it runs the jobs it ran before as it did. The job's log says
   what differs from a current runner.
+- One of v0.5.1 or older looks for a [pattern](ci.md#paths-and-patterns) or a `~/`
+  among the paths of a cache or an artifact as a file of that very name. It keeps
+  nothing for such a line, and a `!` line leaves nothing out. The server does not
+  store a cache with nothing in it, so the next job is not told that there is one.
 
 A newer runner works with an older server, which ignores the names and the
 attempts. Such a server (v0.4.6 and older) does run a job again by itself: a stop

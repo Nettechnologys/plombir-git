@@ -116,6 +116,7 @@ this table covers — their Actions entries are fixes. Plombir Git's side is spe
 | `github.head_ref` / `github.base_ref` | ✅ the pull request's branches, `''` for other events — `${{ github.head_ref \|\| github.ref }}` groups work | ✅ |
 | `github.ref_name` in `run:`, `env:`, `with:` and job fields | ✅ `CI_REF_NAME`: `main`, `v1.2` | ✅ |
 | `actions/upload-artifact` `name:` / `path:` and `actions/cache` `path:` with expressions | ✅ rendered per matrix variant (`dist-${{ matrix.os }}`, `out-${{ matrix.os }}`); `artifact` without a name | ✅ |
+| Patterns, `!` and `~` in the `path:` of `actions/cache` and `actions/upload-artifact` | ✅ `dist/*.whl`, `**/node_modules`, `~/.npm`; the same in the native `paths` | ✅ |
 | `jobs.<id>.name`, step `name:` with expressions | ✅ rendered per matrix variant (`Build on ${{ matrix.os }}`), shown beside the job id | ✅ |
 | `run-name` | ✅ `github.*`, `inputs.*`, `github.event.inputs.*`, rendered when the run starts and shown in the pipeline list; `matrix.*`, `github.actor` refused by name; one event's workflows are one pipeline, named by each in file order | ✅ |
 | `always()` / `failure()` in a job's `if:` | ✅ answer for every job it needs, transitively; the pipeline stays failed; `cancelled()` refused — a canceled pipeline runs nothing more | ✅ |

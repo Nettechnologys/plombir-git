@@ -490,6 +490,63 @@ async fn a_failed_policy_read_takes_the_uploaded_archive_with_it() {
     );
 }
 
+/// card_b9abee3bf0a9: a runner packed a cache of paths that were not there, and
+/// the next job was told that its cache was: it left out the installation. An old
+/// runner still sends such archives, and rows of them are stored.
+#[tokio::test]
+async fn an_archive_with_nothing_in_it_is_no_cache() {
+    let app = spawn_test_app_for_fault_sweep().await;
+    let client = reqwest::Client::new();
+    let key = "deps-v1";
+    let (repo_id, runner_id, main_job, token) =
+        cache_upload_fixture(&app.base, &app.db, "cache_nothing_in", "nothing-in", key).await;
+    let branch_job =
+        create_cached_job_on(&app.db, repo_id, runner_id, key, "refs/heads/feature").await;
+    let empty = tar::Builder::new(Vec::new()).into_inner().unwrap();
+    let url = |job: i64| {
+        let base = &app.base;
+        format!("{base}/api/v1/runners/{runner_id}/jobs/{job}/cache")
+    };
+    let upload = async |job: i64, archive: Vec<u8>| {
+        let request = client.put(url(job)).bearer_auth(&token);
+        let request = request.header("x-cache-key", key).body(archive);
+        request.send().await.unwrap().status()
+    };
+    let download = async |job: i64| {
+        let request = client.get(url(job)).bearer_auth(&token);
+        let answer = request.header("x-cache-key", key).send().await.unwrap();
+        (answer.status(), answer.bytes().await.unwrap())
+    };
+
+    // It is no error of the job, and nothing is stored, nor replaced.
+    assert_eq!(upload(main_job, empty.clone()).await, 204);
+    assert!(cache_entry(&app.db, repo_id, key).await.is_none());
+    assert_eq!(download(main_job).await.0, 404);
+    assert_eq!(upload(main_job, b"built on main".to_vec()).await, 204);
+    assert_eq!(upload(main_job, empty.clone()).await, 204);
+    assert_eq!(download(main_job).await.1.as_ref(), b"built on main");
+
+    // One that an earlier version stored for the branch stands in nobody's way.
+    assert_eq!(upload(branch_job, b"built on it".to_vec()).await, 204);
+    assert_eq!(download(branch_job).await.1.as_ref(), b"built on it");
+    let scope = rg_core::ci_cache::CacheScope::for_pipeline("refs/heads/feature", "main");
+    let find = rg_db::ops::ci_retention_ops::find_cache_entry;
+    let stored = find(&app.db, repo_id, &scope.save_hash(key)).await;
+    let stored = stored.unwrap().expect("the entry of the branch");
+    std::fs::write(&stored.file_path, &empty).unwrap();
+    let mut stored = sea_orm::IntoActiveModel::into_active_model(stored);
+    stored.size = sea_orm::Set(empty.len() as i64);
+    stored.sha256 = sea_orm::Set(None);
+    sea_orm::ActiveModelTrait::update(stored, &app.db)
+        .await
+        .unwrap();
+    let (status, body) = download(branch_job).await;
+    assert_eq!(
+        (status.as_u16(), body.as_ref()),
+        (200, &b"built on main"[..])
+    );
+}
+
 /// An empty archive is refused — and the spool that received it goes with the
 /// refusal.
 ///

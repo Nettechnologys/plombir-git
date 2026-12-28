@@ -42,6 +42,45 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
 use crate::job_directory::unix as held;
+#[cfg(unix)]
+use crate::kept_paths::Place;
+use crate::kept_paths::Selection;
+
+/// What of the declared paths is in an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// Nothing is at any of them.
+    Nothing,
+    /// Directories, and no file in them.
+    NoFile,
+    Files,
+}
+
+impl Kept {
+    /// Why an archive of `paths` is no artifact, if it is none: whoever unpacks one
+    /// with nothing in it would be the first to learn that the build made no such
+    /// file.
+    pub fn is_no_artifact(self, paths: &[String]) -> Option<String> {
+        let paths = paths.join(", ");
+        match self {
+            Self::Nothing => Some(format!(
+                "none of the declared artifact paths exist in the workspace: {paths}"
+            )),
+            Self::NoFile => Some(format!(
+                "there is no file in the declared artifact paths: {paths}"
+            )),
+            Self::Files => None,
+        }
+    }
+
+    /// Why an archive of `paths` is no cache, if it is none: the next job would be
+    /// told that its cache was there, and leave out what makes the files. A directory
+    /// that is empty is one, as for `actions/cache`.
+    pub fn is_no_cache(self, paths: &[String]) -> Option<String> {
+        let paths = paths.join(", ");
+        (self == Self::Nothing).then(|| format!("there is nothing at its paths: {paths}"))
+    }
+}
 
 /// A `tar` writer whose entries can only come from inside one workspace.
 pub struct WorkspaceArchive<W: Write> {
@@ -58,6 +97,7 @@ pub struct WorkspaceArchive<W: Write> {
     /// The symlinks in the archive. No link is made to a file through one of them.
     #[cfg(unix)]
     symlinks: std::collections::HashSet<PathBuf>,
+    has_files: bool,
 }
 
 impl<W: Write> WorkspaceArchive<W> {
@@ -86,51 +126,105 @@ impl<W: Write> WorkspaceArchive<W> {
             linked: std::collections::HashMap::new(),
             #[cfg(unix)]
             symlinks: std::collections::HashSet::new(),
+            has_files: false,
         })
     }
 
-    /// Add one declared path, archived under the name it was declared with.
+    /// Add what the declared `paths` name ([`crate::kept_paths`]), each under its
+    /// own name in the workspace.
     ///
-    /// `Ok(false)` means the path does not exist in the workspace (the job never
-    /// produced it, or it is a link to nothing in the workspace) or is neither a
-    /// file nor a directory, which callers have always treated as "skip". A path
-    /// that a link takes out of the workspace is an error, whatever is there.
-    pub fn append_declared(&mut self, declared: &str) -> io::Result<bool> {
-        let relative = Path::new(declared);
-        if relative.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        }) {
-            return Err(escapes_workspace(
-                declared,
-                "it is not a relative path inside it",
-            ));
+    /// A path that is not there (the job never produced it, or it is a link to
+    /// nothing in the workspace), or that is neither a file nor a directory, is left
+    /// out: callers have always treated it so. A path that a link takes out of the
+    /// workspace is an error, whatever is there. A pattern is not looked for through
+    /// links, and a link it names is stored as one, like those of a directory.
+    pub fn append_declared(&mut self, paths: &[String]) -> io::Result<Kept> {
+        let selection = self.select(paths).map_err(refused)?;
+        let mut found = false;
+        if let Some(whole) = selection.whole() {
+            for path in whole {
+                found |= self.append_found(&path)?;
+            }
+        } else {
+            found = self.append_selected(selection)?;
         }
-        self.append_found(declared, relative)
+        Ok(match (found, self.has_files) {
+            (_, true) => Kept::Files,
+            (true, false) => Kept::NoFile,
+            (false, false) => Kept::Nothing,
+        })
     }
 
     #[cfg(unix)]
-    fn append_found(&mut self, declared: &str, relative: &Path) -> io::Result<bool> {
+    fn select(&self, paths: &[String]) -> Result<Selection, String> {
+        let names = names_of(&self.workspace);
+        Selection::read(paths, |path| self.root.find(path, &names).is_ok())
+    }
+
+    #[cfg(not(unix))]
+    fn select(&self, paths: &[String]) -> Result<Selection, String> {
+        Selection::read(paths, |path| self.workspace.join(path).exists())
+    }
+
+    #[cfg(unix)]
+    fn append_found(&mut self, relative: &Path) -> io::Result<bool> {
+        self.append_one_path(relative, None)
+    }
+
+    #[cfg(unix)]
+    fn append_selected(&mut self, mut selection: Selection) -> io::Result<bool> {
+        let mut found = false;
+        for (path, place) in selection.one_path_each().map_err(io::Error::other)? {
+            let sifting = Sifting {
+                selection: &mut selection,
+                place: &place,
+                is_search: false,
+            };
+            found |= self.append_one_path(&path, Some(sifting))?;
+        }
+        let top = selection.top();
+        if selection.keeps(&top) || selection.leads_on(&top) {
+            let sifting = Sifting {
+                selection: &mut selection,
+                place: &top,
+                is_search: true,
+            };
+            let root = self.root.directory(".".as_ref())?;
+            found |= self.append_directory(Path::new(""), &root, 0, Some(sifting))?;
+        }
+        Ok(found)
+    }
+
+    /// Add what is at `relative`, and of a directory there what `sifting` keeps.
+    #[cfg(unix)]
+    fn append_one_path(
+        &mut self,
+        relative: &Path,
+        sifting: Option<Sifting<'_>>,
+    ) -> io::Result<bool> {
         match self.root.find(relative, &names_of(&self.workspace)) {
             Ok(held::Found::Directory(directory)) => {
-                self.append_directory(relative, &directory, 0)?;
-                Ok(true)
+                self.append_directory(relative, &directory, 0, sifting)
             }
             Ok(held::Found::File(mut file)) => {
+                if sifting.is_some_and(|sifting| !sifting.selection.keeps(sifting.place)) {
+                    return Ok(false);
+                }
                 self.append_file(relative, &mut file)?;
                 Ok(true)
             }
             Ok(held::Found::Other) | Err(held::NotFound::Absent) => Ok(false),
             // Whether there is anything is not looked at, nor told.
             Err(held::NotFound::Outside(target)) => Err(escapes_workspace(
-                declared,
+                relative,
                 &format!("a symlink resolves it to `{}`", target.display()),
             )),
             Err(held::NotFound::Error(error)) => Err(io::Error::new(
                 error.kind(),
-                format!("failed to resolve the declared path `{declared}`: {error}"),
+                format!(
+                    "failed to resolve the declared path `{}`: {error}",
+                    relative.display()
+                ),
             )),
         }
     }
@@ -141,6 +235,7 @@ impl<W: Write> WorkspaceArchive<W> {
     fn append_file(&mut self, path: &Path, file: &mut std::fs::File) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt as _;
 
+        self.has_files = true;
         let metadata = file.metadata()?;
         if metadata.nlink() < 2 {
             return self.builder.append_file(path, file);
@@ -173,16 +268,17 @@ impl<W: Write> WorkspaceArchive<W> {
         Ok(())
     }
 
-    /// Add what `directory` holds under `path`. What is gone, or has become
-    /// something else, by the time it is opened is left out; so are sockets
-    /// and devices.
+    /// Add what `directory` holds under `path`, all of it or what `sifting` keeps;
+    /// whether that is anything. What is gone, or has become something else, by the
+    /// time it is opened is left out; so are sockets and devices.
     #[cfg(unix)]
     fn append_directory(
         &mut self,
         path: &Path,
         directory: &held::Directory,
         level: usize,
-    ) -> io::Result<()> {
+        mut sifting: Option<Sifting<'_>>,
+    ) -> io::Result<bool> {
         use rustix::fs::FileType;
 
         let failed = |path: &Path, error: io::Error| {
@@ -192,22 +288,53 @@ impl<W: Write> WorkspaceArchive<W> {
             return Err(failed(path, held::too_deep()));
         }
         let _deep = held::wait_to_go_deep(level);
-        if path != Path::new("") {
+        let mut found = sifting
+            .as_ref()
+            .is_none_or(|sifting| sifting.selection.keeps(sifting.place));
+        if found && path != Path::new("") {
             let mut header = tar::Header::new_gnu();
             header.set_metadata(&directory.metadata()?);
             self.builder.append_data(&mut header, path, io::empty())?;
         }
         for name in directory.names().map_err(|error| failed(path, error))? {
+            let place = match &mut sifting {
+                None => None,
+                Some(sifting) => {
+                    let place = sifting.selection.enter(sifting.place, &name);
+                    let place = place.map_err(io::Error::other)?;
+                    // Added already, by its path.
+                    if sifting.is_search && sifting.selection.is_in_one_path(&place) {
+                        continue;
+                    }
+                    Some(place)
+                }
+            };
+            let sifted = sifting.as_ref().zip(place.as_ref());
+            let is_kept = sifted.is_none_or(|(by, place)| by.selection.keeps(place));
+            if !is_kept && sifted.is_some_and(|(by, place)| !by.selection.leads_on(place)) {
+                continue;
+            }
             let path = path.join(&name);
             let Ok(stat) = directory.stat(&name) else {
                 continue;
             };
             match FileType::from_raw_mode(stat.st_mode) {
                 FileType::Directory => match directory.directory(&name) {
-                    Ok(inner) => self.append_directory(&path, &inner, level + 1)?,
+                    Ok(inner) => {
+                        let sifting = sifting.as_mut().zip(place.as_ref());
+                        let sifting = sifting
+                            .filter(|(by, place)| !by.selection.keeps_all_of(place))
+                            .map(|(by, place)| Sifting {
+                                selection: &mut *by.selection,
+                                place,
+                                is_search: by.is_search,
+                            });
+                        found |= self.append_directory(&path, &inner, level + 1, sifting)?;
+                    }
                     Err(error) if held::is_no_directory(error) => {}
                     Err(error) => return Err(failed(&path, error.into())),
                 },
+                _ if !is_kept => {}
                 FileType::Symlink => {
                     let Ok(target) = directory.link(&name) else {
                         continue;
@@ -216,14 +343,20 @@ impl<W: Write> WorkspaceArchive<W> {
                     header.set_mode(0o777);
                     self.builder.append_link(&mut header, &path, &target)?;
                     self.symlinks.insert(plain(&path));
+                    self.has_files = true;
+                    found = true;
                 }
                 // Named, never opened: that waits for whoever writes to it.
                 FileType::Fifo => {
                     let mut header = nameless_header(&stat, tar::EntryType::Fifo);
                     self.builder.append_data(&mut header, &path, io::empty())?;
+                    found = true;
                 }
                 FileType::RegularFile => match directory.file(&name) {
-                    Ok(Some(mut file)) => self.append_file(&path, &mut file)?,
+                    Ok(Some(mut file)) => {
+                        self.append_file(&path, &mut file)?;
+                        found = true;
+                    }
                     Ok(None) => {}
                     Err(error) if is_absent(&error) => {}
                     Err(error) => return Err(failed(&path, error)),
@@ -231,11 +364,20 @@ impl<W: Write> WorkspaceArchive<W> {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(found)
     }
 
     #[cfg(not(unix))]
-    fn append_found(&mut self, declared: &str, relative: &Path) -> io::Result<bool> {
+    fn append_selected(&mut self, _selection: Selection) -> io::Result<bool> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "a runner on this system takes paths only, without patterns",
+        ))
+    }
+
+    #[cfg(not(unix))]
+    fn append_found(&mut self, relative: &Path) -> io::Result<bool> {
+        let declared = relative.display();
         let source = match self.workspace.join(relative).canonicalize() {
             Ok(source) => source,
             Err(error) if is_absent(&error) => return Ok(false),
@@ -248,18 +390,19 @@ impl<W: Write> WorkspaceArchive<W> {
         };
         if !source.starts_with(&self.workspace) {
             return Err(escapes_workspace(
-                declared,
+                relative,
                 &format!("a symlink resolves it to `{}`", source.display()),
             ));
         }
         let metadata = std::fs::metadata(&source)?;
         if metadata.is_dir() {
-            self.builder.append_dir_all(declared, &source)?;
+            self.builder.append_dir_all(relative, &source)?;
         } else if metadata.is_file() {
-            self.builder.append_path_with_name(&source, declared)?;
+            self.builder.append_path_with_name(&source, relative)?;
         } else {
             return Ok(false);
         }
+        self.has_files = true;
         Ok(true)
     }
 
@@ -267,6 +410,16 @@ impl<W: Write> WorkspaceArchive<W> {
     pub fn finish(self) -> io::Result<W> {
         self.builder.into_inner()
     }
+}
+
+/// What of a directory is added, and where in the lines the directory is.
+#[cfg(unix)]
+struct Sifting<'a> {
+    selection: &'a mut Selection,
+    place: &'a Place,
+    /// It is looked for by pattern: what is in one of the paths beside the patterns
+    /// was added with that.
+    is_search: bool,
 }
 
 /// The header of an entry without contents, all but its name.
@@ -539,11 +692,15 @@ fn is_absent(error: &io::Error) -> bool {
     )
 }
 
-fn escapes_workspace(declared: &str, why: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!("declared path `{declared}` leaves the CI workspace: {why}"),
-    )
+fn escapes_workspace(declared: &Path, why: &str) -> io::Error {
+    let declared = declared.display();
+    refused(format!(
+        "declared path `{declared}` leaves the CI workspace: {why}"
+    ))
+}
+
+fn refused(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, why)
 }
 
 #[cfg(all(test, unix))]
@@ -576,11 +733,13 @@ mod tests {
         }
     }
 
+    fn lines(declared: &[&str]) -> Vec<String> {
+        declared.iter().map(|line| (*line).to_owned()).collect()
+    }
+
     fn pack(workspace: &Path, declared: &[&str]) -> io::Result<Vec<u8>> {
         let mut archive = WorkspaceArchive::new(workspace, Vec::new())?;
-        for path in declared {
-            archive.append_declared(path)?;
-        }
+        archive.append_declared(&lines(declared))?;
         archive.finish()
     }
 
@@ -680,6 +839,133 @@ mod tests {
         }
     }
 
+    /// The names in the archive of what `declared` keeps, and what that comes to.
+    fn packed(workspace: &Path, declared: &[&str]) -> io::Result<(Vec<String>, Kept)> {
+        let mut archive = WorkspaceArchive::new(workspace, Vec::new())?;
+        let kept = archive.append_declared(&lines(declared))?;
+        let entries = entries(&archive.finish()?);
+        // A directory is there with a slash behind its name or without one.
+        let names = entries.into_iter().map(|entry| entry.0);
+        let names = names.map(|name| name.trim_end_matches('/').to_owned());
+        let mut names: Vec<String> = names.collect();
+        names.sort_unstable();
+        Ok((names, kept))
+    }
+
+    fn write_all(workspace: &Path, files: &[&str]) {
+        for file in files {
+            let file = workspace.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"built").unwrap();
+        }
+    }
+
+    /// card_b9abee3bf0a9: a pattern was looked for as a file of that very name, and
+    /// a `~` as a directory.
+    #[test]
+    fn patterns_and_the_home_are_read_as_the_actions_read_them() {
+        let fixture = fixture();
+        let workspace = &fixture.workspace;
+        write_all(
+            workspace,
+            &[
+                "dist/a.whl",
+                "dist/a.map",
+                "dist/sub/b.map",
+                "dist/sub/b.js",
+                "app/[slug]/page",
+                "app/s/page",
+                ".npm/x",
+                "z/dist/c.whl",
+            ],
+        );
+        std::fs::create_dir_all(workspace.join("empty/dir")).unwrap();
+        for (declared, names) in [
+            (&["dist/*.whl"][..], &["dist/a.whl"][..]),
+            (&["**/*.whl"], &["dist/a.whl", "z/dist/c.whl"]),
+            (&["~/.npm"], &[".npm", ".npm/x"]),
+            (&["~/.npm/[w-y]"], &[".npm/x"]),
+            (&["app/[slug]"], &["app/[slug]", "app/[slug]/page"]),
+            (&["app/[r-t]"], &["app/s", "app/s/page"]),
+            (
+                &["dist", "!**/*.map"],
+                &["dist", "dist/a.whl", "dist/sub", "dist/sub/b.js"],
+            ),
+            (
+                &["dist/s*", "dist/a.map", "!dist/sub/*.js"],
+                &["dist/a.map", "dist/sub", "dist/sub/b.map"],
+            ),
+            // Once, though two lines name it.
+            (&["dist/a.whl", "dist/*.whl"], &["dist/a.whl"]),
+        ] {
+            let (packed, kept) = packed(workspace, declared).unwrap();
+            assert_eq!(packed, names, "{declared:?}");
+            assert_eq!(kept, Kept::Files, "{declared:?}");
+        }
+        for (declared, expected) in [
+            (&["*.whl"][..], Kept::Nothing),
+            (&["dist/a.whl", "!dist"], Kept::Nothing),
+            (&["empty"], Kept::NoFile),
+            (&["emp*"], Kept::NoFile),
+        ] {
+            let kept = packed(workspace, declared).unwrap().1;
+            assert_eq!(kept, expected, "{declared:?}");
+        }
+    }
+
+    /// Of a directory that a pattern is looked for in, the job may have made a link.
+    #[test]
+    fn a_pattern_is_not_looked_for_through_links() {
+        let fixture = fixture();
+        let workspace = &fixture.workspace;
+        write_all(workspace, &["real/private"]);
+        symlink(&fixture.outside, workspace.join("out")).unwrap();
+        symlink("real", workspace.join("in")).unwrap();
+        symlink("in", workspace.join("round")).unwrap();
+        symlink(".", workspace.join("real/loop")).unwrap();
+
+        let (names, _) = packed(workspace, &["*/private"]).unwrap();
+        assert_eq!(names, ["real/private"]);
+        let (names, _) = packed(workspace, &["**/private"]).unwrap();
+        assert_eq!(names, ["real/private"]);
+        // The link itself is what `out*` names, as one in a directory is.
+        let bytes = pack(workspace, &["o*t", "out*"]).unwrap();
+        assert!(!bytes.windows(SECRET.len()).any(|window| window == SECRET));
+        let entries = entries(&bytes);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].1, tar::EntryType::Symlink);
+        // A path beside a pattern is refused as it is alone.
+        let error = pack(workspace, &["out/private", "r*"]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    }
+
+    /// The author of a pull request writes the pattern and the tree.
+    #[test]
+    fn a_pattern_over_a_large_tree_ends() {
+        let fixture = fixture();
+        let mut path = fixture.workspace.clone();
+        for _ in 0..100 {
+            path.push("a");
+            std::fs::create_dir(&path).unwrap();
+            for name in 0..50 {
+                std::fs::write(path.join(format!("{}{name}", "a".repeat(200))), b"").unwrap();
+            }
+        }
+        let begun = std::time::Instant::now();
+        let stars = format!("**/{}b", "*a".repeat(300));
+        let all = vec![stars.as_str(); 64];
+        for declared in [&["**/**/**/x"][..], &["**/a/**/a/**/a/**/a/**/x"], &all] {
+            match packed(&fixture.workspace, declared) {
+                Ok((names, kept)) => {
+                    assert_eq!((names, kept), (vec![], Kept::Nothing), "{declared:?}");
+                }
+                Err(error) => assert!(error.to_string().contains("too long"), "{error}"),
+            }
+        }
+        let took = begun.elapsed();
+        assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+    }
+
     /// A file that is mostly a hole takes no more room in an archive, nor when it is
     /// restored.
     #[test]
@@ -739,10 +1025,12 @@ mod tests {
         std::fs::write(fixture.workspace.join("plain.txt"), b"plain").unwrap();
 
         let mut archive = WorkspaceArchive::new(&fixture.workspace, Vec::new()).unwrap();
-        assert!(archive.append_declared("latest").unwrap());
-        assert!(archive.append_declared("plain.txt").unwrap());
-        assert!(!archive.append_declared("never-built").unwrap());
-        assert!(!archive.append_declared("plain.txt/child").unwrap());
+        let nothing = lines(&["never-built", "plain.txt/child"]);
+        assert_eq!(archive.append_declared(&nothing).unwrap(), Kept::Nothing);
+        for there in ["latest", "plain.txt"] {
+            let kept = archive.append_declared(&lines(&[there])).unwrap();
+            assert_eq!(kept, Kept::Files, "{there}");
+        }
         let bytes = archive.finish().unwrap();
 
         let entries = entries(&bytes);
@@ -1343,8 +1631,8 @@ mod tests {
         let (done, packed) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut archive = WorkspaceArchive::new(&workspace, Vec::new()).unwrap();
-            let alone = archive.append_declared("pipe").unwrap();
-            let within = archive.append_declared("dist").unwrap();
+            let alone = archive.append_declared(&lines(&["pipe"])).unwrap();
+            let within = archive.append_declared(&lines(&["dist"])).unwrap();
             let size = crate::directory_size(&workspace);
             let _gone = done.send((alone, within, size, archive.finish().unwrap()));
         });
@@ -1352,8 +1640,8 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("the walk waits for a FIFO");
 
-        assert!(!alone, "a FIFO is not something to hand over");
-        assert!(within);
+        assert_eq!(alone, Kept::Nothing, "a FIFO is not something to hand over");
+        assert_eq!(within, Kept::Files);
         assert_eq!(size, Some(5));
         let kinds: Vec<_> = entries(&bytes)
             .into_iter()

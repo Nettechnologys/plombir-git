@@ -5849,6 +5849,133 @@ async fn a_step_reads_whether_the_cache_was_there_on_both_runners() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// card_b9abee3bf0a9: `path:` of `actions/cache` takes patterns and `~`, as GitHub
+/// reads them. Such a line was looked for as it is spelled: the cache was stored
+/// with nothing in it, and the next run was told `cache-hit: true`, left its
+/// installation out and went on without the files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cache_kept_by_a_pattern_or_under_home_comes_back_on_both_runners() {
+    // `path:`, the file the first job makes, whether the second one has it.
+    let cases = [
+        ("kept", "kept/file", true),
+        ("~/.kept", "$HOME/.kept/file", true),
+        (
+            "~/.kept/reg*/ind?x/**",
+            "$HOME/.kept/registry/index/a/file",
+            true,
+        ),
+        ("deep/**/kept", "deep/a/b/kept/file", true),
+        ("[k-l]ept-*.txt", "kept-1.txt", true),
+        ("elsewhere", "other/file", false),
+        ("*.none", "another/file", false),
+    ];
+    let mut workflow = String::from("on: push\njobs:\n");
+    // The jobs of the server's own runner have one workspace. Nothing is left in it
+    // for the second ones to find but what a cache brings back.
+    let saves: Vec<String> = (0..cases.len()).map(|n| format!("save-{n}")).collect();
+    workflow.push_str(&format!(
+        r#"  clear:
+    runs-on: ubuntu-latest
+    needs: [{}]
+    steps:
+      - run: rm -rf kept "$HOME/.kept" deep kept-1.txt other another
+"#,
+        saves.join(", ")
+    ));
+    for (n, (path, file, _)) in cases.iter().enumerate() {
+        for (job, needs) in [("save", ""), ("use", "clear")] {
+            workflow.push_str(&format!(
+                r#"  {job}-{n}:
+    runs-on: ubuntu-latest
+    needs: [{needs}]
+    steps:
+      - id: kept
+        uses: actions/cache@v4
+        with: {{ path: "{path}", key: "case-{n}" }}
+      - run: |
+          test -s "{file}" && there=yes || there=no
+          echo "hit [${{{{ steps.kept.outputs.cache-hit }}}}] there [$there]"
+      - if: steps.kept.outputs.cache-hit != 'true'
+        run: mkdir -p "$(dirname "{file}")" && echo installed > "{file}"
+"#
+            ));
+        }
+    }
+    let mut wrong = Vec::new();
+    for runner in RUNNERS {
+        let ran = run_on(runner, &workflow).await;
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
+        for (n, (path, _, kept)) in cases.iter().enumerate() {
+            let (saved, used) = (ran.log(&format!("save-{n}")), ran.log(&format!("use-{n}")));
+            let expected = if *kept {
+                "hit [true] there [yes]"
+            } else {
+                "hit [] there [no]"
+            };
+            let nothing = "CI cache 'case-";
+            if !used.lines().any(|line| line == expected)
+                || ran.cached(&format!("case-{n}")).await != *kept
+                || saved.contains(nothing) == *kept
+            {
+                wrong.push(format!("{runner}, `{path}`:\n{saved}\n--\n{used}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n====\n"));
+}
+
+/// card_b9abee3bf0a9: `path:` of `actions/upload-artifact` takes them as well, a list
+/// of them too. A `!` line leaves out what a line above it took.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_artifact_named_by_a_pattern_or_under_home_has_its_files_on_both_runners() {
+    let workflow = r#"on: push
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p out/deep "$HOME/.report"
+          echo a > out/a.txt; echo b > out/deep/b.txt
+          echo c > out/c.log; echo d > out/draft.txt
+          echo e > "$HOME/.report/e.xml"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kept
+          path: |
+            out/**/*.txt
+            ~/.report/*.xml
+            !out/draft.txt
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        let log = ran.log("pack");
+        assert_eq!(ran.pipeline.status, "success", "{runner}: {log}");
+        let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&ran.db, ran.pipeline.id).await;
+        let artifact = artifacts
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| panic!("{runner}: {log}"));
+        let answered = reqwest::Client::new()
+            .get(format!(
+                "{}/api/v1/artifacts/{}/download",
+                ran.base, artifact.id
+            ))
+            .bearer_auth(&ran.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answered.status(), StatusCode::OK, "{runner}");
+        let bytes = answered.bytes().await.unwrap();
+        let mut archive = tar::Archive::new(std::io::Cursor::new(bytes));
+        let files = archive.entries().unwrap().map(Result::unwrap);
+        let files = files.filter(|entry| entry.header().entry_type().is_file());
+        let files = files.map(|entry| entry.path().unwrap().display().to_string());
+        let files: std::collections::BTreeSet<_> = files.collect();
+        let expected = [".report/e.xml", "out/a.txt", "out/deep/b.txt"].map(str::to_owned);
+        assert_eq!(files, expected.into(), "{runner}: {log}");
+    }
+}
+
 /// card_b1c80afd7fa6: the `with:` of a call reads `vars.*` and `github.*`, and a
 /// matrix `fromJSON()` of an input and of a variable. Where one has no value in a
 /// run, the one job or call that needs it fails and says why; the file was refused
