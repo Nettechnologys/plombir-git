@@ -1017,6 +1017,76 @@ async fn forgetting_one_subject_leaves_other_notifications_alone_on_a_server() {
     );
 }
 
+/// An administrator who works on an account holds both at once, the lower id first,
+/// as whoever takes the right from one of the two does: while they wait for the
+/// account, their own is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn an_administrator_waits_for_an_older_account_without_their_own_on_a_server() {
+    let (db, _temp, suffix) = setup().await;
+    let target = account(&db, &format!("nlw{suffix}")).await;
+    let by = account(&db, &format!("nlx{suffix}")).await;
+    // A password is set for an account that has one here.
+    user::Entity::update_many()
+        .col_expr(user::Column::AuthProvider, Expr::value("local"))
+        .filter(user::Column::Id.eq(target))
+        .exec(&db)
+        .await
+        .unwrap();
+    set_administrator(&db, by, true).await;
+    let mut held = Vec::new();
+    for what in ["profile", "unlock", "password", "factors"] {
+        let holder = db.begin().await.unwrap();
+        user::Entity::find_by_id(target)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap();
+        let working_db = db.clone();
+        let working = tokio::spawn(async move {
+            let db = &working_db;
+            match what {
+                "profile" => {
+                    let name = Some(Some("Somebody".to_string()));
+                    user_ops::update_by_administrator(db, by, target, name, None, None, None)
+                        .await
+                        .map(drop)
+                }
+                "unlock" => user_ops::admin_unlock(db, Some(by), target).await.map(drop),
+                "password" => user_ops::set_password_by_administrator(db, Some(by), target, "hash")
+                    .await
+                    .map(|written| assert!(written.is_some(), "no password was set")),
+                _ => user_ops::reset_factors_by_administrator(db, Some(by), target)
+                    .await
+                    .map(drop),
+            }
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(!working.is_finished(), "baseline: {what} waits");
+        if !account_is_free(&db, by).await {
+            held.push(what);
+        }
+        holder.rollback().await.unwrap();
+        working.await.unwrap().unwrap_or_else(|error| {
+            panic!("{what}: {error:#}");
+        });
+    }
+    set_administrator(&db, by, false).await;
+    assert!(
+        held.is_empty(),
+        "held their own account while waiting: {held:?}"
+    );
+}
+
+async fn set_administrator(db: &DatabaseConnection, id: i64, is_admin: bool) {
+    user::Entity::update_many()
+        .col_expr(user::Column::IsAdmin, Expr::value(is_admin))
+        .filter(user::Column::Id.eq(id))
+        .exec(db)
+        .await
+        .expect("set the right");
+}
+
 /// Whoever deletes an issue removes its attachments and those of its comments, and
 /// holds no others while it does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
