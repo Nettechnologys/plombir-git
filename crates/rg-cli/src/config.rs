@@ -278,8 +278,8 @@ pub(crate) struct CiConfig {
     /// [`rg_process::tool_cache_limit::DEFAULT_MAX_MB`].
     #[serde(default)]
     pub(crate) tool_cache_max_mb: Option<u64>,
-    /// The archive of a cache or an artifact that this server's own runner makes,
-    /// in MiB; `0` removes the limit. Absent keeps [`DEFAULT_CI_ARCHIVE_MAX_MB`].
+    /// The archive of a cache or an artifact that a runner makes, in MiB; `0`
+    /// removes the limit. Absent keeps [`DEFAULT_CI_ARCHIVE_MAX_MB`].
     #[serde(default)]
     pub(crate) archive_max_mb: Option<u64>,
 }
@@ -1094,7 +1094,7 @@ pub(crate) const DEFAULT_RELEASE_ASSETS_MAX_PER_RELEASE: u64 = 0;
 /// monorepo has, and less than fills the disk all repositories share.
 pub(crate) const DEFAULT_CI_WORKSPACE_MAX_FILES: u64 = 2_000_000;
 pub(crate) const DEFAULT_CI_WORKSPACE_MAX_MB: u64 = 20_480;
-/// `[ci]` `archive_max_mb`: what an external runner may send.
+/// `[ci]` `archive_max_mb`: what an external runner that is told no limit sends.
 pub(crate) const DEFAULT_CI_ARCHIVE_MAX_MB: u64 = 1024;
 
 /// One MiB knob in bytes, `None` for `0`. A value whose byte count

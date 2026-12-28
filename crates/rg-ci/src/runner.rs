@@ -14,9 +14,9 @@
 use anyhow::{Context, Result};
 use sea_orm::DatabaseConnection;
 
-use crate::archive_limit::{self, Limited};
 use rg_core::ci::workspaces;
 use rg_db::ops::{pipeline_concurrency_ops, pipeline_ops};
+use rg_process::archive_limit::{self, Limited};
 use rg_process::job_environment::valid_environment_name;
 use rg_process::work_lock::{current_file as pipeline_lock_file, run_blocking};
 
@@ -2256,16 +2256,43 @@ impl PipelineRunner {
             }
             (true, None) => artifact_spec(artifacts).transpose(),
         };
-        // Both are packed before either is published: one past the operator's
-        // limit fails the job, and a failed job leaves neither.
-        let cache = match cache.filter(|_| publish) {
-            Some((key, paths)) => Some((key, self.pack_cache(&paths).await)),
-            None => None,
-        };
-        let artifact = match artifact {
+        // The artifact goes first: one past the operator's limit fails the job,
+        // as `actions/upload-artifact` does, and a failed job saves no cache.
+        // A publish failure of any other kind does not fail it — the script
+        // already ran and its exit code is the answer — but unlike the cache, an
+        // artifact nobody can find is the *point* of the job, so the notice has
+        // to reach the person reading the log rather than only the server's.
+        let mut refused = false;
+        match artifact {
             Some(Ok((name, paths))) => {
-                let packed = self.pack_artifact(job_id, &name, &paths).await;
-                Some((name, packed))
+                let published = match self.pack_artifact(job_id, &name, &paths).await {
+                    Ok(packed) => self.store_artifact(job_id, &name, &packed.0).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = published {
+                    if let Some(refusal) = archive_limit::refusal(&error) {
+                        tracing::info!(
+                            job_id,
+                            artifact = %name,
+                            "the CI artifact is larger than the server allows; the job failed"
+                        );
+                        cache_notices.push(format!(
+                            "The job failed: the archive of its artifact '{name}' {refusal}"
+                        ));
+                        refused = true;
+                    } else {
+                        tracing::warn!(
+                            job_id,
+                            artifact = %name,
+                            error = %format!("{error:#}"),
+                            "CI artifact publication failed; job remains successful"
+                        );
+                        cache_notices.push(format!(
+                            "CI artifact '{name}' was not published; job remains \
+                             successful: {error:#}"
+                        ));
+                    }
+                }
             }
             Some(Err(error)) => {
                 tracing::error!(
@@ -2277,69 +2304,24 @@ impl PipelineRunner {
                     "CI artifact declaration could not be read; nothing was \
                      published: {error:#}"
                 ));
-                None
             }
-            None => None,
-        };
-        let cache_refused = match &cache {
-            Some((_, Err(error))) => archive_limit::refusal(error),
-            _ => None,
-        };
-        let artifact_refused = match &artifact {
-            Some((name, Err(error))) => {
-                archive_limit::refusal(error).map(|refusal| (name, refusal))
-            }
-            _ => None,
-        };
-        let refused = cache_refused.is_some() || artifact_refused.is_some();
-        if let Some(refusal) = cache_refused {
-            cache_notices.push(format!(
-                "The job failed: the archive of its cache {refusal}"
-            ));
+            None => {}
         }
-        if let Some((name, refusal)) = artifact_refused {
-            cache_notices.push(format!(
-                "The job failed: the archive of its artifact '{name}' {refusal}"
-            ));
-        }
-        if refused {
-            tracing::info!(
-                job_id,
-                "what the CI job leaves is larger than the server allows; the job failed"
-            );
-        }
-
-        if let Some((key, packed)) = cache.filter(|_| !refused) {
-            let saved = match packed {
+        // A cache is an optimisation: one that is not saved, too large or for
+        // any other reason, is a line in the log.
+        if let Some((key, paths)) = cache.filter(|_| publish && !refused) {
+            let saved = match self.pack_cache(&paths).await {
                 Ok(packed) => self.publish_cache(&key, packed).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = saved {
                 tracing::warn!(job_id, error = %format!("{error:#}"), "CI cache save failed; job remains successful");
+                let why = match archive_limit::refusal(&error) {
+                    Some(refusal) => format!("its archive {refusal}"),
+                    None => format!("{error:#}"),
+                };
                 cache_notices.push(format!(
-                    "CI cache save failed; job remains successful: {error:#}"
-                ));
-            }
-        }
-        // A publish failure does not fail the job either — the script already
-        // ran and its exit code is the answer — but unlike the cache, an
-        // artifact nobody can find is the *point* of the job, so the notice has
-        // to reach the person reading the log rather than only the server's.
-        if let Some((name, packed)) = artifact.filter(|_| !refused) {
-            let published = match packed {
-                Ok(packed) => self.store_artifact(job_id, &name, &packed.0).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = published {
-                tracing::warn!(
-                    job_id,
-                    artifact = %name,
-                    error = %format!("{error:#}"),
-                    "CI artifact publication failed; job remains successful"
-                );
-                cache_notices.push(format!(
-                    "CI artifact '{name}' was not published; job remains \
-                     successful: {error:#}"
+                    "CI cache save failed; job remains successful: {why}"
                 ));
             }
         }
@@ -8846,22 +8828,29 @@ esac
     }
 
     /// card_0f9690135caf: with no quota there was no limit to what a job could
-    /// write to the disk of the server. One archive past the limit fails the job,
-    /// and neither of the two is kept.
+    /// write to the disk of the server. An artifact past the limit fails the job,
+    /// which then saves no cache either; a cache past it is a line in the log
+    /// (card_5bd8b452f677).
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_job_that_leaves_more_than_the_server_allows_fails() {
+    async fn an_artifact_past_the_limit_fails_the_job_and_a_cache_does_not() {
         use sea_orm::{ActiveModelTrait as _, IntoActiveModel as _};
         let script = "mkdir -p small large && echo built > small/a && \
                       head -c 1000000 /dev/zero > large/a";
-        for (slug, cache, artifact, refusal) in [
-            ("neither-too-large", "small", "small", None),
-            ("cache-too-large", "large", "small", Some("its cache")),
+        let past = "is larger than `[ci].archive_max_mb` of the server allows: 0 MiB (65536 bytes)";
+        let cache_past =
+            format!("CI cache save failed; job remains successful: its archive {past}");
+        let artifact_past = format!("The job failed: the archive of its artifact 'bundle' {past}");
+        for (slug, cache, artifact, said, cached, published) in [
+            ("neither-too-large", "small", "small", None, 1, 1),
+            ("cache-too-large", "large", "small", Some(&cache_past), 0, 1),
             (
                 "artifact-too-large",
                 "small",
                 "large",
-                Some("its artifact 'bundle'"),
+                Some(&artifact_past),
+                0,
+                0,
             ),
         ] {
             let temp = tempfile::tempdir().unwrap();
@@ -8885,18 +8874,19 @@ esac
             let job = job.await.unwrap().unwrap();
             let log = job.log.unwrap_or_default();
             assert_eq!(cache_dir_leftovers(&staging), Vec::<String>::new());
-            let Some(refusal) = refusal else {
-                assert_eq!(job.status, "success", "{log}");
-                assert_eq!(cache_dir_leftovers(&cache_dir).len(), 1);
-                continue;
+            let end = if published == 0 {
+                ("failed", Some(1))
+            } else {
+                ("success", Some(0))
             };
-            assert_eq!((&*job.status, job.exit_code), ("failed", Some(1)), "{log}");
-            let said = format!(
-                "The job failed: the archive of {refusal} is larger than \
-                 `[ci].archive_max_mb` allows: 0 MiB (65536 bytes)"
-            );
-            assert!(log.contains(&said), "{log}");
-            assert_nothing_published(&db, pipeline_id, &cache_dir).await;
+            assert_eq!((&*job.status, job.exit_code), end, "{slug}: {log}");
+            assert_eq!(log.contains(past), said.is_some(), "{slug}: {log}");
+            if let Some(said) = said {
+                assert!(log.contains(said), "{slug}: {log}");
+            }
+            assert_eq!(cache_dir_leftovers(&cache_dir).len(), cached, "{slug}");
+            let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&db, pipeline_id);
+            assert_eq!(artifacts.await.unwrap().len(), published, "{slug}");
         }
     }
 

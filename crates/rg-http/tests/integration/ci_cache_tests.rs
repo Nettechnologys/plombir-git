@@ -245,8 +245,8 @@ async fn ci_cache_round_trip_records_and_verifies_content_digest() {
     let cache_key = "deps-v1";
     let job_id = create_cached_job(&db, repo_id, runner.id, cache_key).await;
 
-    // Cross Axum's hidden 2 MiB buffered-extractor default. The route declares
-    // 1 GiB, so this must reach the handler and survive the full round trip.
+    // Cross Axum's hidden 2 MiB buffered-extractor default. The route takes
+    // more, so this must reach the handler and survive the full round trip.
     let archive = vec![b'c'; 2 * 1024 * 1024 + 1];
     let expected_sha = hex::encode(Sha256::digest(&archive));
     assert_eq!(expected_sha.len(), 64);

@@ -204,19 +204,21 @@ paths together may be 512 MiB at most.
 
 ### How large what a job leaves may be
 
-One archive of a cache or of an artifact may be 1024 MiB. For the server's own
-runner the operator changes that in `[ci]` of the server's configuration:
+One archive of a cache or of an artifact may be 1024 MiB. The operator changes
+that in `[ci]` of the server's configuration:
 
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `archive_max_mb` | `1024` | One archive, in MiB. `0` removes the limit. |
 
-The writing stops at the limit. The job fails, saves neither its cache nor its
-artifact, and its log says which of them was too large and what is allowed.
+As on GitHub, and on the server's own runner and an external one alike, an
+artifact past the limit fails the job, and a cache past it is only not saved and
+is a line in the log. The writing stops at the limit. An archive also has to fit
+the repository's quota, if there is one.
 
-An external runner sends at most 1024 MiB, whatever is set here. A larger archive
-is not kept and the log says so, but the job ends as it would have. On either
-runner an archive also has to fit the repository's quota, if there is one.
+An external runner of an older release does not know the limit: it sends up to
+1024 MiB, and when the server refuses the archive, its job stays successful and
+the log names the refusal.
 
 ### `image`
 
@@ -758,7 +760,7 @@ build:
   published: it would show an artifact on the pipeline whose emptiness is only
   discovered by whoever unpacks it.
 - An archive past the limit on [what a job leaves](#how-large-what-a-job-leaves-may-be)
-  fails a job on the server's own runner, and nothing is published.
+  fails the job, and neither it nor the job's cache is kept.
 - Any other failed publication does **not** fail the job — the script has already run
   and its exit code is the answer — but, unlike a cache failure, the reason
   always reaches the job log, because a missing artifact is usually the point of

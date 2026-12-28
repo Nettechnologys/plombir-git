@@ -3200,6 +3200,17 @@ async fn run_beside_files(
     workflow: &str,
     started: Started<'_>,
 ) -> Ran {
+    run_within(Default::default(), runner, files, workflow, started).await
+}
+
+/// [`run_beside_files`] on a server with `limits`.
+async fn run_within(
+    limits: rg_core::storage_quota::StorageLimits,
+    runner: &str,
+    files: &[(&str, &str)],
+    workflow: &str,
+    started: Started<'_>,
+) -> Ran {
     use sea_orm::ConnectionTrait;
 
     let external = runner == "external";
@@ -3218,7 +3229,10 @@ async fn run_beside_files(
         db.clone(),
         repo_root,
         StateOverrides {
-            ci_engine: Some(std::sync::Arc::new(rg_ci::CiEngine::new())),
+            ci_engine: Some(std::sync::Arc::new(
+                rg_ci::CiEngine::new().with_storage_limits(limits),
+            )),
+            storage_limits: Some(limits),
             ..StateOverrides::default()
         },
     );
@@ -3706,6 +3720,137 @@ async fn a_built_in_action_a_step_made_unusable_fails_its_job_on_both_runners() 
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// card_5bd8b452f677: past `[ci].archive_max_mb` an artifact fails its job, as
+/// `actions/upload-artifact` does, and a cache does not, as `actions/cache` does
+/// not. The external runner is told the limit with the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_artifact_past_the_limit_fails_the_job_and_a_cache_does_not_on_both_runners() {
+    let mut workflow = String::from("on: push\njobs:\n");
+    for (job, cache, artifact) in [
+        ("neither", "small", "small"),
+        ("cache", "large", "small"),
+        ("artifact", "small", "large"),
+    ] {
+        workflow.push_str(&format!(
+            r#"  {job}:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with: {{ key: "{job}", path: {cache} }}
+      - run: |
+          mkdir -p small large && echo built > small/file
+          head -c 1000000 /dev/zero > large/file
+      - uses: actions/upload-artifact@v4
+        with: {{ name: "{job}", path: {artifact} }}
+"#
+        ));
+    }
+    workflow.push_str(
+        r#"  after:
+    runs-on: ubuntu-latest
+    needs: [artifact]
+    steps:
+      - run: echo never
+"#,
+    );
+    let limits = rg_core::storage_quota::StorageLimits {
+        ci_archive_max_bytes: Some(64 * 1024),
+        ..Default::default()
+    };
+    let past = "is larger than `[ci].archive_max_mb` of the server allows: 0 MiB (65536 bytes)";
+    for runner in RUNNERS {
+        let ran = run_within(limits, runner, &[], &workflow, Started::Push).await;
+        let ended = ["neither", "cache", "artifact", "after"].map(|job| &*ran.jobs[job].status);
+        let logs = ["cache", "artifact"].map(|job| ran.log(job));
+        let expected = ["success", "success", "failed", "skipped"];
+        assert_eq!(ended, expected, "{runner}: {logs:?}");
+        assert_eq!(ran.jobs["artifact"].exit_code, Some(1), "{runner}");
+
+        let published = ran.artifacts().await;
+        let published: Vec<_> = published.iter().map(String::as_str).collect();
+        assert_eq!(published, ["cache", "neither"], "{runner}");
+        for (key, kept) in [("neither", true), ("cache", false), ("artifact", false)] {
+            assert_eq!(ran.cached(key).await, kept, "{runner}: the cache `{key}`");
+        }
+
+        assert!(!ran.log("neither").contains(past), "{runner}");
+        let [cache, artifact] = logs;
+        assert!(
+            cache.contains(&format!("job remains successful: its archive {past}")),
+            "{runner}: {cache}"
+        );
+        let said = format!("The job failed: the archive of its artifact 'artifact' {past}");
+        assert!(artifact.contains(&said), "{runner}: {artifact}");
+    }
+}
+
+/// An older runner is not told the limit and sends what it made. The server takes
+/// no more than its limit, and the job ends as that runner says it did.
+#[tokio::test]
+async fn the_server_takes_no_archive_past_its_limit() {
+    use sea_orm::ConnectionTrait;
+
+    let (db, dir) = crate::common::setup_test_db().await;
+    let limit = 64 * 1024;
+    let state = crate::common::build_test_app_state_with(
+        db.clone(),
+        dir.path().join("repos"),
+        StateOverrides {
+            storage_limits: Some(rg_core::storage_quota::StorageLimits {
+                ci_archive_max_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..StateOverrides::default()
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = rg_http::create_router_for_test(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let seeded = seed(&base, &db, "limit").await;
+    let job_id = job(&db, seeded.stage_id, "leaves", &[]).await;
+    db.execute_unprepared(&format!(
+        "UPDATE pipeline_jobs SET cache_key = 'deps', cache_paths = '[\"out\"]' \
+         WHERE id = {job_id}"
+    ))
+    .await
+    .unwrap();
+    let handed = poll(&base, &seeded, None).await;
+    let handed: serde_json::Value = handed.json().await.unwrap();
+    assert_eq!(handed["archive_max_bytes"], limit, "{handed}");
+
+    let limit = usize::try_from(limit).unwrap();
+    for (route, taken) in [
+        ("cache", StatusCode::NO_CONTENT),
+        ("artifacts/staging", StatusCode::CREATED),
+    ] {
+        for (size, streamed, expected) in [
+            (limit, false, taken),
+            (limit + 1, false, StatusCode::PAYLOAD_TOO_LARGE),
+            (limit + 1, true, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let bytes = vec![7_u8; size];
+            let body = if streamed {
+                reqwest::Body::wrap_stream(futures::stream::iter([Ok::<_, std::io::Error>(bytes)]))
+            } else {
+                bytes.into()
+            };
+            let answered = reqwest::Client::new()
+                .put(format!(
+                    "{base}/api/v1/runners/{}/jobs/{job_id}/{route}",
+                    seeded.runner_id
+                ))
+                .bearer_auth(&seeded.runner_token)
+                .header("x-cache-key", "deps")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answered.status(), expected, "{route}: {size} {streamed}");
+        }
+    }
 }
 
 /// card_1e91f4c5275c: an expression of twenty letters puts a megabyte into a

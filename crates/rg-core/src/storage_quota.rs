@@ -57,8 +57,7 @@ pub struct StorageLimits {
     /// take together ([`crate::ci::tool_caches`]).
     pub ci_tool_caches_max_bytes: Option<u64>,
     /// `[ci] archive_max_mb`: the bytes of one archive of a cache or an artifact
-    /// that the server's own runner makes. One that an external runner sends has
-    /// a ceiling of its own on the way in.
+    /// that a runner makes, the server's own or an external one.
     pub ci_archive_max_bytes: Option<u64>,
 }
 

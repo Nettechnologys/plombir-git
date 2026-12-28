@@ -1,13 +1,13 @@
-//! `[ci].archive_max_mb`: how large the archive of a cache or of an artifact may
-//! become that the server's own runner makes.
+//! `[ci].archive_max_mb` of the server: how large the archive of a cache or of an
+//! artifact may become that a runner makes, the server's own or an external one.
 //!
-//! The archive is written to the disk that all repositories share, so the limit
-//! is on the writing and not on the finished file.
+//! The limit is on the writing and not on the finished file: the server's own
+//! runner writes to the disk that all repositories share.
 
 use std::io::{self, Write};
 
 /// A writer that takes no more than it may.
-pub(crate) struct Limited<W> {
+pub struct Limited<W> {
     writer: W,
     most: Option<u64>,
     written: u64,
@@ -15,7 +15,7 @@ pub(crate) struct Limited<W> {
 
 impl<W> Limited<W> {
     /// `None` is no limit.
-    pub(crate) fn new(writer: W, most: Option<u64>) -> Self {
+    pub fn new(writer: W, most: Option<u64>) -> Self {
         Self {
             writer,
             most,
@@ -43,7 +43,7 @@ impl<W: Write> Write for Limited<W> {
 
 /// The archive would have become larger than the operator allows.
 #[derive(Debug)]
-pub(crate) struct TooLarge {
+pub struct TooLarge {
     most: u64,
 }
 
@@ -51,7 +51,7 @@ impl std::fmt::Display for TooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "is larger than `[ci].archive_max_mb` allows: {} MiB ({} bytes)",
+            "is larger than `[ci].archive_max_mb` of the server allows: {} MiB ({} bytes)",
             self.most / (1024 * 1024),
             self.most
         )
@@ -61,7 +61,7 @@ impl std::fmt::Display for TooLarge {
 impl std::error::Error for TooLarge {}
 
 /// The [`TooLarge`] that `error` comes from, if it does.
-pub(crate) fn refusal(error: &anyhow::Error) -> Option<&TooLarge> {
+pub fn refusal(error: &anyhow::Error) -> Option<&TooLarge> {
     let mut causes = error.chain();
     causes.find_map(|cause| cause.downcast_ref::<io::Error>()?.get_ref()?.downcast_ref())
 }

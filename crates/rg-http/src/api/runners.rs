@@ -33,14 +33,19 @@ use utoipa::{IntoParams, ToSchema};
 /// refused.
 pub(crate) const JOB_LOG_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-/// The declared ceiling for one CI cache archive.
+/// What one archive of a cache or of an artifact may have, that a runner sends:
+/// `[ci].archive_max_mb`, which the server's own runner is held to as well.
 ///
-/// The same number the route's `Wrap::runner_auth_with_body_limit` layers, kept
-/// here so the handler's own backstop and the transport ceiling are one value
-/// rather than two literals that agree today. The archive never becomes a heap
-/// buffer of this size — [`stage_cache_archive`] spools it — so the ceiling
-/// bounds what a job may store, not what a request may cost this process.
-pub(crate) const CACHE_ARCHIVE_MAX_BYTES: usize = 1024 * 1024 * 1024;
+/// The route's `Wrap::runner_auth_with_body_limit` layers it and the handlers
+/// stop at it, so the two are one number. The archive never becomes a heap
+/// buffer of this size — [`stage_cache_archive`] spools it — so it bounds what a
+/// job may store, not what a request may cost this process.
+pub(crate) fn archive_max_bytes(state: &AppState) -> usize {
+    let most = state.storage_limits.ci_archive_max_bytes;
+    most.map_or(usize::MAX, |most| {
+        usize::try_from(most).unwrap_or(usize::MAX)
+    })
+}
 
 // ── Request/Response types ─────────────────────────────────
 
@@ -158,6 +163,11 @@ pub struct PollJobResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schema(value_type = Vec<Object>)]
     actions: Vec<serde_json::Value>,
+    /// The bytes one archive of a cache or of an artifact may have
+    /// (`[ci].archive_max_mb`), `null` for no limit. An artifact past it fails
+    /// the job, and a cache past it is not saved. A runner that does not read
+    /// this sends up to 1 GiB, and what is over the limit is answered `413`.
+    archive_max_bytes: Option<u64>,
 }
 
 /// The job context as `pipeline_jobs.job_context` stores it.
@@ -2666,6 +2676,7 @@ async fn prepare_dispatch(
         artifact_paths,
         timeout: rg_core::ci::dispatched_job_timeout_secs(timeout_secs),
         egress: agent.as_ref().map(|agent| agent.egress.clone()),
+        archive_max_bytes: state.storage_limits.ci_archive_max_bytes,
     };
     Ok((resp, encrypted_mask, agent.map(|agent| agent.token)))
 }
@@ -3598,7 +3609,7 @@ struct StagedCacheArchive {
 /// Stream one cache archive into a request-private spool beside where it will
 /// live, digesting it as it goes.
 ///
-/// The route declares a gigabyte, and before this the handler took the body as
+/// The route takes a gigabyte by default, and before this the handler took the body as
 /// `Bytes`: the declared ceiling was also the amount of heap one request could
 /// hold, so N runners publishing at once cost N gigabytes of this process.
 /// Spooling makes the ceiling a disk number rather than a memory number, and the
@@ -3684,7 +3695,7 @@ async fn stage_cache_archive(
     ),
     request_body(
         content = String,
-        description = "Cache archive, 1 byte to 1 GiB",
+        description = "Cache archive, not empty and not over `[ci].archive_max_mb`",
         content_type = "application/x-tar",
     ),
     responses(
@@ -3692,7 +3703,7 @@ async fn stage_cache_archive(
         (status = 400, description = "Job has no cache configuration, bad x-cache-key, or empty archive", body = serde_json::Value),
         (status = 404, description = "Job, stage or pipeline not found", body = serde_json::Value),
         (status = 409, description = "The job is no longer active (canceled or settled); nothing was stored", body = serde_json::Value),
-        (status = 413, description = "Cache archive exceeds 1 GiB, or a `[limits]` ceiling of the repository has no room for it", body = serde_json::Value),
+        (status = 413, description = "Cache archive exceeds `[ci].archive_max_mb`, or a `[limits]` ceiling of the repository has no room for it", body = serde_json::Value),
     ),
 )]
 pub async fn upload_cache(
@@ -3728,11 +3739,11 @@ pub async fn upload_cache(
         return cache_path_error("CI cache directory", &directory, &error).into_response();
     }
     // Spool the archive to disk as it arrives, digesting it on the way. The
-    // request may be a gigabyte; the ceiling bounds what a job may store, and
+    // request may be a gigabyte and more; the ceiling bounds what a job may store, and
     // this is what keeps that number off the heap — an over-ceiling body is
-    // refused mid-stream rather than after a gigabyte has been collected, and
+    // refused mid-stream rather than after all of it has been collected, and
     // the spool retires itself on every path that does not persist it.
-    let staged = match stage_cache_archive(body, &directory, CACHE_ARCHIVE_MAX_BYTES).await {
+    let staged = match stage_cache_archive(body, &directory, archive_max_bytes(&state)).await {
         Ok(staged) => staged,
         Err(error) => return error.into_response(),
     };
@@ -3742,7 +3753,7 @@ pub async fn upload_cache(
         sha256,
     } = staged;
     if len == 0 {
-        return AppError::bad_request("cache archive must contain 1 byte to 1 GiB").into_response();
+        return AppError::bad_request("cache archive must contain at least 1 byte").into_response();
     }
     // A gigabyte takes its time. The job may have been canceled since, or handed
     // back and started again.
@@ -5104,18 +5115,17 @@ mod cache_upload_staging_tests {
         );
     }
 
-    /// The declared ceiling and the one the router layers have to be one
+    /// The handler's ceiling and the one the router layers have to be one
     /// number: the handler's backstop is meaningless if it sits above the
     /// transport limit, and misleading if it sits below.
     #[test]
-    fn the_declared_ceiling_is_the_one_the_route_table_layers() {
+    fn the_ceiling_is_the_one_the_route_table_layers() {
         let routes = include_str!("../routes.rs");
         assert!(
             rust_source::production_rust_code_only(routes).contains(
-                "Wrap::runner_auth_with_body_limit(state, api::runners::CACHE_ARCHIVE_MAX_BYTES)"
+                "Wrap::runner_auth_with_body_limit(state, api::runners::archive_max_bytes(state))"
             ),
-            "the cache route must layer the ceiling this module declares, not a literal beside it"
+            "the cache route must layer the ceiling this module reads, not a literal beside it"
         );
-        assert_eq!(CACHE_ARCHIVE_MAX_BYTES, 1024 * 1024 * 1024);
     }
 }
