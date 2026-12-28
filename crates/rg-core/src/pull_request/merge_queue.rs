@@ -6689,6 +6689,9 @@ mod stuck_entry_tests {
         second.number = Set(2);
         second.head_branch = Set("second".into());
         second.head_sha = Set(Some(head));
+        // The first may come from a fork.
+        second.head_repo_id = Set(None);
+        second.author_id = Set(fixture.owner.id);
         let second = second.insert(&fixture.db).await.expect("open a second one");
         merge_queue_ops::enqueue(
             &fixture.db,
