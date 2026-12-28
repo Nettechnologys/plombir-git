@@ -2172,8 +2172,9 @@ jobs:
 
 It is read when the run is triggered and says what the new run does to the one before.
 It has to give `true` or `false`, as a boolean or as the text `vars.NAME` and
-`github.event.inputs.NAME` are; anything else refuses the workflow, naming the key. That
-includes nothing at all: a boolean input is `''` in a run that was not dispatched, and
+`github.event.inputs.NAME` are, in lower case, in capitals or as `True` and `False`;
+anything else refuses the workflow, naming the key. That includes nothing at all: a
+boolean input is `''` in a run that was not dispatched, and
 `${{ inputs.cancel || false }}` gives such a run a value.
 
 A group that still contains an unresolved expression after substitution is

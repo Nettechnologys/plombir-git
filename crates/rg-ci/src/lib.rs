@@ -16185,6 +16185,10 @@ jobs:
             vars: &[("CANCEL", "true")],
             ..push
         };
+        let shouted = TestEvent {
+            vars: &[("CANCEL", " TRUE ")],
+            ..push
+        };
         let release = TestEvent {
             ref_name: "refs/heads/release/1",
             ..push
@@ -16192,6 +16196,10 @@ jobs:
         for (written, event, cancels) in [
             ("true", push, true),
             ("false", push, false),
+            // Text of the same spellings is read alike in the file and from a variable.
+            ("' TRUE '", push, true),
+            ("'False'", push, false),
+            ("${{ vars.CANCEL }}", shouted, true),
             (NOT_A_RELEASE, push, true),
             (NOT_A_RELEASE, release, false),
             ("${{ github.event_name == 'pull_request' }}", push, false),
@@ -16281,6 +16289,8 @@ jobs:
         for (written, event, named) in [
             ("sometimes", push, "got `sometimes`"),
             ("1", push, "got `1`"),
+            ("tRUE", push, "got `tRUE`"),
+            ("${{ 'tRUE' }}", push, "gives `tRUE`"),
             ("inputs.cancel", push, "got `inputs.cancel`"),
             ("tr${{ 'ue' }}", push, "got `tr${{ 'ue' }}`"),
             ("${{ github.ref_name }}", push, "gives `main`"),

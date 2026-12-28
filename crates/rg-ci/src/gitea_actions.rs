@@ -1746,17 +1746,29 @@ impl<'de> Deserialize<'de> for CancelInProgress {
             serde_json::Value::String(text) => text,
             other => other.to_string(),
         };
-        match text.as_str() {
-            "true" => Ok(Self::Is(true)),
-            "false" => Ok(Self::Is(false)),
-            _ if crate::condition::whole_expression(&text).is_some() => Ok(Self::Reads {
+        if let Some(value) = boolean(&text) {
+            return Ok(Self::Is(value));
+        }
+        if crate::condition::whole_expression(&text).is_some() {
+            return Ok(Self::Reads {
                 expression: text.clone(),
                 written: text,
-            }),
-            _ => Err(serde::de::Error::custom(format!(
-                "concurrency.cancel-in-progress must be true, false or an expression, got `{text}`"
-            ))),
+            });
         }
+        Err(serde::de::Error::custom(format!(
+            "concurrency.cancel-in-progress must be true, false or an expression, got `{text}`"
+        )))
+    }
+}
+
+/// The boolean a text is, whether the file has it or an expression gives it. The
+/// spellings are those YAML has for one, which are all that GitHub takes; there a text
+/// is no boolean, but `vars.*` and `github.event.inputs.*` hold nothing else.
+fn boolean(text: &str) -> Option<bool> {
+    match text.trim() {
+        "true" | "True" | "TRUE" => Some(true),
+        "false" | "False" | "FALSE" => Some(false),
+        _ => None,
     }
 }
 
@@ -7066,20 +7078,20 @@ impl GiteaWorkflow {
                  `inputs.NAME`, `github.event.inputs.NAME` and `vars.NAME`"
             )
         })?;
-        let cancels = match value.trim() {
-            "true" => true,
-            "false" => false,
-            "" => {
+        let cancels = match boolean(&value) {
+            Some(cancels) => cancels,
+            None if value.trim().is_empty() => {
                 return Err(format!(
                     "concurrency.cancel-in-progress `{written}` is empty in this run, and must be \
                      true or false. Give the expression another value for such a run, as in \
                      `${{{{ inputs.NAME || false }}}}`"
                 ))
             }
-            other => {
+            None => {
                 return Err(format!(
                     "concurrency.cancel-in-progress must be true or false, and `{written}` gives \
-                     `{other}`"
+                     `{}`",
+                    value.trim()
                 ))
             }
         };
