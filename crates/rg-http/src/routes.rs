@@ -1227,9 +1227,6 @@ pub(crate) fn build_all_routes(
     // entire log when it did.
     let runner_auth_job_log =
         Wrap::runner_auth_with_body_limit(state, api::runners::JOB_LOG_MAX_BYTES);
-    // Raised body limits for the routes that carry an upload. Only the
-    // body-carrying method of a resource takes one; a limit on its `GET`
-    // sibling never applied to anything.
     // A route that reads a git directory by the name in its path.
     let in_place = Wrap::plain(|mr: MethodRouter<AppState>| {
         mr.layer(axum::middleware::from_fn_with_state(
@@ -1237,6 +1234,9 @@ pub(crate) fn build_all_routes(
             api::repo_access::answer_in_place,
         ))
     });
+    // Raised body limits for the routes that carry an upload. Only the
+    // body-carrying method of a resource takes one; a limit on its `GET`
+    // sibling never applied to anything.
     let limit_101mb = Wrap::body_limit(101 * 1024 * 1024);
     let lfs_message = Wrap::body_limit(api::lfs::LFS_MESSAGE_MAX_BYTES);
     let lfs_upload_limit = Wrap::body_limit(rg_core::lfs::service::LFS_OBJECT_MAX_BYTES);
