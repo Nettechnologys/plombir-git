@@ -1167,6 +1167,8 @@ pub async fn transfer_repo_handler(
                 .map(|repo| (repo, None))
             };
             operation.notification_hub.access_changed();
+            // Also if it stays where it was: a queue may have met it on the way.
+            operation.wake_merge_queues_waiting_for(repo.id).await;
             let (repo, revoked) = done?;
             let pools = operation.db_pools();
             let runs = rg_core::left_access::end_runs_left_behind(&pools, repo.id, user_id).await;
@@ -1322,7 +1324,7 @@ pub async fn update_repo_handler(
     let operation = state.clone();
     let renamed = state
         .tracked_ref_operation(async move {
-            rg_core::repo::service::rename_repo(
+            let renamed = rg_core::repo::service::rename_repo(
                 &operation.db,
                 repo.id,
                 &owner,
@@ -1334,7 +1336,10 @@ pub async fn update_repo_handler(
                 operation.oci_storage.as_ref(),
                 &audit,
             )
-            .await
+            .await;
+            // Also if it stays where it was: a queue may have met it on the way.
+            operation.wake_merge_queues_waiting_for(repo.id).await;
+            renamed
         })
         .await;
     answer(renamed)

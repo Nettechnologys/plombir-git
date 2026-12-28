@@ -689,8 +689,9 @@ being merged, and neither is the fork the pull request comes from while its comm
 are fetched: the request answers `409` and can be repeated once the merge is made.
 The other way round, a merge answers `409` while the repository is being moved,
 deleted or imported into. Auto-merge and the merge queue come back to it by
-themselves: an entry of the queue keeps its place until its repository, or the fork
-it comes from, is where it belongs again. While the queue puts an entry together, a
+themselves, at once when it was a rename or a transfer. The queue of a repository
+stands still while the repository is busy. An entry whose fork is busy keeps its
+place, the ones behind it are served, and it is given up after an hour. While the queue puts an entry together, a
 rename, transfer or deletion of either answers `409` too.
 
 Of two merges into one branch at the same moment, whatever their strategy, one may

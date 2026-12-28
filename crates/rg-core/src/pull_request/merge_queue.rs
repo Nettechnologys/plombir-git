@@ -924,14 +924,15 @@ async fn process_repository_into(
     // The entry looked at last, as it was then.
     let mut before = None;
 
-    // Entries that broke in this pass. Each is tried once in it.
-    let mut broken = HashSet::new();
+    // Entries that broke in this pass, or have to wait for a fork. Each is tried
+    // once in it.
+    let mut passed_over = HashSet::new();
     let mut first_error = None;
 
     while let Some(entry) = merge_queue_ops::list_by_repo(db, repository.id)
         .await?
         .into_iter()
-        .find(|entry| !broken.contains(&entry.id))
+        .find(|entry| !passed_over.contains(&entry.id))
     {
         // Read after the entry. What the pass finds out is about this head, and
         // is written below only if the pull request still has it.
@@ -958,18 +959,28 @@ async fn process_repository_into(
             db, repo_root, repository, &entry, pr, ci, &mut tried, result,
         )
         .await;
-        match step {
-            Ok(step) => {
+        let (error, reason) = match step {
+            Ok(step @ (Step::Next | Step::Stop)) => {
                 merge_queue_ops::forget_failure(db, &entry, head_sha.as_deref()).await?;
                 if matches!(step, Step::Stop) {
                     break;
                 }
+                continue;
+            }
+            Ok(Step::PassOver) => {
+                tracing::info!(
+                    entry_id = entry.id,
+                    pr_id = entry.pr_id,
+                    repo_id = repository.id,
+                    waiting_since = ?entry.failing_since,
+                    "an entry of the merge queue waits for its fork and is passed over"
+                );
+                (None, BUSY_FORK_REASON)
             }
             // The database answers for every entry, so no other one is served
             // better, and this one is not to blame.
             Err(error) if rg_db::is_database_error(&error) => return Err(error),
             Err(error) => {
-                broken.insert(entry.id);
                 tracing::error!(
                     entry_id = entry.id,
                     pr_id = entry.pr_id,
@@ -978,24 +989,22 @@ async fn process_repository_into(
                     error = %format!("{error:#}"),
                     "the merge queue could not process an entry and passes it over"
                 );
-                let give_up = entry
-                    .failing_since
-                    .is_some_and(|since| since < Utc::now() - GIVE_UP_AFTER);
-                // Another pass, a push or a person may have changed the entry
-                // since it was read. Then neither write below takes place.
-                if give_up
-                    && merge_queue_ops::give_up(db, &entry, head_sha.as_deref(), GIVEN_UP_REASON)
-                        .await?
-                {
-                    let reason = Some(GIVEN_UP_REASON.to_string());
-                    after_finish(db, repo_root, &entry, "failed", reason).await;
-                    result.failed.push(entry.pr_id);
-                    continue;
-                }
-                merge_queue_ops::note_failure(db, &entry, head_sha.as_deref()).await?;
-                first_error.get_or_insert(error);
+                (Some(error), GIVEN_UP_REASON)
             }
+        };
+        passed_over.insert(entry.id);
+        let give_up = entry
+            .failing_since
+            .is_some_and(|since| since < Utc::now() - GIVE_UP_AFTER);
+        // Another pass, a push or a person may have changed the entry since it was
+        // read. Then neither write below takes place.
+        if give_up && merge_queue_ops::give_up(db, &entry, head_sha.as_deref(), reason).await? {
+            after_finish(db, repo_root, &entry, "failed", Some(reason.to_string())).await;
+            result.failed.push(entry.pr_id);
+            continue;
         }
+        merge_queue_ops::note_failure(db, &entry, head_sha.as_deref()).await?;
+        first_error = first_error.or(error);
     }
     match first_error {
         Some(error) => Err(error),
@@ -1003,13 +1012,18 @@ async fn process_repository_into(
     }
 }
 
-/// How long an entry may fail, and do nothing else, before it is given up.
+/// How long an entry may fail or wait for its fork, and do nothing else, before it
+/// is given up.
 const GIVE_UP_AFTER: Duration = Duration::hours(1);
 
 /// What the queue tells the author about an entry it gave up. Fixed text, for
 /// the same reason as [`MERGE_GROUP_CONFLICT_REASON`].
 const GIVEN_UP_REASON: &str = "the server could not process this entry of the merge queue for an \
      hour; an operator has the details. Enqueue the pull request again to retry";
+
+/// The same about an entry whose fork was busy all the time.
+const BUSY_FORK_REASON: &str = "the repository this pull request comes from has been moved, \
+     deleted or imported into for an hour. Enqueue the pull request again once that is over";
 
 const UNSAVED_MERGE_REASON: &str =
     "the pull request was merged, but the server could not record that yet; it tries again";
@@ -1037,6 +1051,9 @@ enum Step {
     Next,
     /// The entry waits for something, and the ones behind it wait for the entry.
     Stop,
+    /// The entry waits for its fork. The ones behind it do not: whose fork it is, and
+    /// for how long it is busy, is not up to this repository.
+    PassOver,
 }
 
 /// Bring `entry` as far as it goes now. An error is one that may pass: the entry
@@ -1226,11 +1243,12 @@ async fn process_entry(
                 );
             }
         }
-        // The repository is being moved or deleted.
+        // The repository or the fork is being moved or deleted. If it is the
+        // repository, the next entry finds that out as well.
         Err(error) if operation_lock::is_busy(&error) => {
             if give_back(db, repo_root, &pr, entry, false).await? {
                 result.waiting_reason = crate::error::client_facing_message(&error);
-                return Ok(Step::Stop);
+                return Ok(Step::PassOver);
             }
         }
         Err(error) => {
@@ -1331,6 +1349,10 @@ async fn judge_entry(
         MergeGroupState::Waiting(reason) => {
             result.waiting_reason = Some(reason);
             Judged::Not(Step::Stop)
+        }
+        MergeGroupState::ForkBusy(reason) => {
+            result.waiting_reason = Some(reason);
+            Judged::Not(Step::PassOver)
         }
         MergeGroupState::Failed => {
             result.failed.push(pr.id);
@@ -1436,6 +1458,8 @@ enum MergeGroupState {
         head_sha: String,
     },
     Waiting(String),
+    /// The fork is being moved, deleted or imported into.
+    ForkBusy(String),
     Failed,
     /// The row still exists, but this worker belongs to an older enqueue
     /// attempt. Its published resources have been compensated, so the queue
@@ -2027,7 +2051,7 @@ async fn ensure_merge_group_ci(
         // its old name does not have says nothing of the fork.
         let head_place = match keep_storage_in_place(db, repo_root, head_repo.id).await {
             Err(error) if operation_lock::is_busy(&error) => {
-                return Ok(MergeGroupState::Waiting(
+                return Ok(MergeGroupState::ForkBusy(
                     crate::error::client_facing_message(&error).unwrap_or_default(),
                 ))
             }
@@ -5032,6 +5056,8 @@ mod unsaved_merge_tests {
         second.number = Set(2);
         second.head_branch = Set("second".into());
         second.head_sha = Set(Some(head));
+        second.head_repo_id = Set(None);
+        second.author_id = Set(fixture.owner.id);
         let second = second.insert(&fixture.db).await.expect("open a second one");
         merge_queue_ops::enqueue(
             &fixture.db,
@@ -5935,9 +5961,12 @@ mod fork_merge_group_approval_tests {
     use super::bounded::process_repository_with_ci;
     use super::merge_group_config_refusal_tests::ci;
     use super::merge_group_ref_cleanup_tests::{fixture, git, Fixture};
-    use super::merged_ref_survives_entry_settlement_tests::{make_mergeable, rev_parse};
+    use super::merged_ref_survives_entry_settlement_tests::{
+        make_mergeable, rev_parse, NoCiConfig,
+    };
+    use super::stuck_entry_tests::queue_a_second;
     use super::*;
-    use sea_orm::ActiveModelTrait;
+    use sea_orm::{ActiveModelTrait, ConnectionTrait};
 
     pub(super) struct PendingCi;
 
@@ -6146,14 +6175,50 @@ mod fork_merge_group_approval_tests {
         assert!(run(&f).await.waiting_reason.is_some());
         let entry = queue_entry(&f).await;
         assert_eq!(entry.status, "queued");
-        assert_eq!(entry.failing_since, None);
+        assert!(entry.failing_since.is_some(), "it does not wait for ever");
         assert_eq!(entry.merge_group_pipeline_id, None);
 
         std::fs::rename(&away, &fork_path).unwrap();
         drop(moving);
         assert!(run(&f).await.waiting_reason.is_some());
-        assert!(queue_entry(&f).await.merge_group_pipeline_id.is_some());
+        let entry = queue_entry(&f).await;
+        assert!(entry.merge_group_pipeline_id.is_some());
+        assert_eq!(entry.failing_since, None);
         assert_eq!(rev_parse(&f, "refs/heads/main"), base);
+    }
+
+    /// Whose fork is busy, and for how long, is not up to the repository.
+    #[tokio::test]
+    async fn a_busy_fork_keeps_only_its_own_entry_waiting() {
+        let (f, _, _) = fork_fixture("q-fork-busy").await;
+        approve(&f, f.owner.id).await;
+        let second = queue_a_second(&f).await;
+        let fork = Subject::Repository(f.pr.head_repo_id.unwrap());
+        let _busy = operation_lock::take(&f.repo_root, fork).await.unwrap();
+        let pass = || async {
+            let ci = ci(&NoCiConfig);
+            process_repository_with_ci(&f.db, &f.repo_root, &f.repository, &ci).await
+        };
+
+        let first = pass().await;
+        assert!(first.error.is_none(), "{:?}", first.error);
+        assert_eq!(first.done.merged, [second], "{:?}", first.done);
+        assert!(first.done.waiting_reason.is_some());
+        let since = queue_entry(&f).await.failing_since;
+        assert!(since.is_some());
+        assert!(pass().await.done.failed.is_empty());
+        assert_eq!(queue_entry(&f).await.failing_since, since);
+
+        f.db.execute_unprepared(
+            "UPDATE merge_queue_entries SET failing_since = '2026-01-01T00:00:00+00:00' \
+             WHERE failing_since IS NOT NULL",
+        )
+        .await
+        .unwrap();
+        assert_eq!(pass().await.done.failed, [f.pr.id]);
+        let entry = queue_entry(&f).await;
+        assert_eq!(entry.status, "failed");
+        assert_eq!(entry.failure_reason.as_deref(), Some(BUSY_FORK_REASON));
     }
 
     #[tokio::test]
@@ -6603,12 +6668,18 @@ mod stuck_entry_tests {
     /// behind it, whose id is returned.
     async fn two_queued(name: &str) -> (Fixture, i64) {
         let fixture = fixture(name).await;
-        let base = make_mergeable(&fixture).await;
-        let head = commit(&fixture, &["-p", &base, "-m", "second"]);
+        make_mergeable(&fixture).await;
+        let second = queue_a_second(&fixture).await;
+        (fixture, second)
+    }
+
+    /// Queue a sound pull request of the repository itself, whose id is returned.
+    pub(super) async fn queue_a_second(fixture: &Fixture) -> i64 {
+        let head = commit(fixture, &["-p", "main", "-m", "second"]);
         git()
             .run(
                 &["update-ref", "refs/heads/second", &head],
-                Some(&repo_path(&fixture)),
+                Some(&repo_path(fixture)),
             )
             .expect("publish the second branch")
             .ensure_success()
@@ -6629,7 +6700,7 @@ mod stuck_entry_tests {
         .await
         .expect("enqueue")
         .expect("the pull request is there");
-        (fixture, second.id)
+        second.id
     }
 
     async fn pass(fixture: &Fixture) -> MergeQueueRun<MergeQueueProcessResult> {

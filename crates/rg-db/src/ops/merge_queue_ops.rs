@@ -630,6 +630,31 @@ pub async fn repositories_in_use(db: &DatabaseConnection) -> Result<Vec<i64>> {
         .context("db: list the repositories with a merge queue")
 }
 
+/// Those of [`repositories_in_use`] where somebody waits for `repo_id`: itself, and
+/// where one of its branches is queued, of which it is a fork.
+pub async fn repositories_waiting_for(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<i64>> {
+    let from_there = PullRequestEntity::find()
+        .select_only()
+        .column(pull_request::Column::Id)
+        .filter(pull_request::Column::HeadRepoId.eq(repo_id))
+        .into_query();
+    QueueEntity::find()
+        .select_only()
+        .column(merge_queue_entry::Column::RepoId)
+        .distinct()
+        .filter(merge_queue_entry::Column::Status.is_in(["queued", "running"]))
+        .filter(
+            Condition::any()
+                .add(merge_queue_entry::Column::RepoId.eq(repo_id))
+                .add(merge_queue_entry::Column::PrId.in_subquery(from_there)),
+        )
+        .order_by_asc(merge_queue_entry::Column::RepoId)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list the merge queues that wait for a repository")
+}
+
 fn finished(status: &str, failure_reason: Option<String>) -> UpdateMany<QueueEntity> {
     let now = Utc::now();
     QueueEntity::update_many()
