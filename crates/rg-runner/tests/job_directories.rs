@@ -118,6 +118,15 @@ fn job(reference: &str, event: &str, steps: &[&str]) -> Value {
 /// Have one runner do `jobs`, one after another, in `root`. How each ended, and
 /// all that was said of them.
 fn done(root: &std::path::Path, jobs: Vec<Value>) -> (Vec<String>, String) {
+    done_with(root, jobs, &[])
+}
+
+/// [`done`] by a runner that is started with `arguments` too.
+fn done_with(
+    root: &std::path::Path,
+    jobs: Vec<Value>,
+    arguments: &[&str],
+) -> (Vec<String>, String) {
     let server = Arc::new(Server::default());
     let many = jobs.len();
     *server.jobs.lock().unwrap() = jobs
@@ -146,6 +155,7 @@ fn done(root: &std::path::Path, jobs: Vec<Value>) -> (Vec<String>, String) {
             .args(["run", "--server", &address])
             .args(["--runner-id", "7", "--token", "secret", "--config"])
             .arg(root.join("absent.toml"))
+            .args(arguments)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
             .env("HOME", root)
@@ -335,4 +345,37 @@ fn a_new_branch_begins_with_the_tools_of_the_default_one() {
     let found = ["first", "own", "main"]
         .map(|name| std::fs::read_to_string(root.path().join(name)).unwrap());
     assert_eq!(found, ["20\n", "20 22\n", "20\n"]);
+}
+
+/// card_5e618eeab68f: the caches of all branches have one limit. The branch no job
+/// was for lately loses its tools, and the default one keeps them.
+#[test]
+fn the_tool_caches_together_take_no_more_than_the_operator_allows() {
+    let root = tempfile::tempdir().unwrap();
+    let main = "refs/heads/main";
+    let install = r#"mkdir -p "$RUNNER_TOOL_CACHE/node/22"; head -c 1048576 /dev/urandom > "$RUNNER_TOOL_CACHE/node/22/node""#;
+    let look = |name: &str| format!(r#"ls "$RUNNER_TOOL_CACHE" | xargs > "$ROOT/{name}""#);
+    let jobs = [
+        (main, install.to_string()),
+        ("refs/heads/first", install.to_string()),
+        ("refs/heads/second", install.to_string()),
+        // A little more than three MiB by now, and there is room for three.
+        ("refs/heads/third", "true".to_string()),
+        ("refs/heads/first", look("first")),
+        ("refs/heads/second", look("second")),
+        (main, look("main")),
+    ]
+    .into_iter()
+    .map(|(reference, script)| {
+        let mut job = job(reference, "push", &[&script]);
+        job["tool_cache_ref"] = json!(reference);
+        job["tool_cache_default_ref"] = json!(main);
+        job
+    })
+    .collect();
+    let (ends, logs) = done_with(root.path(), jobs, &["--tool-cache-max-mb", "3"]);
+    assert_eq!(ends, ["success"; 7], "{logs}");
+    let found = ["first", "second", "main"]
+        .map(|name| std::fs::read_to_string(root.path().join(name)).unwrap());
+    assert_eq!(found, ["\n", "node\n", "node\n"]);
 }

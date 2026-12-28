@@ -74,11 +74,12 @@ async fn ref_of_pipeline(
 }
 
 /// The tool cache of the ref of `pipeline_id` in this server's own storage, for
-/// a job that is about to run.
+/// a job that is about to run. Others go when all take more than `most` bytes.
 pub async fn of_pipeline(
     db: &DatabaseConnection,
     storage_root: &Path,
     pipeline_id: i64,
+    most: Option<u64>,
 ) -> Result<Option<ToolCache>> {
     let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, pipeline_id)
         .await?
@@ -89,15 +90,54 @@ pub async fn of_pipeline(
     let root = storage_root
         .join(DIRECTORY)
         .join(pipeline.repo_id.to_string());
-    tokio::task::spawn_blocking(move || ToolCache::of(&root, "", &refs.own, Some(&refs.default)))
+    let cache = tokio::task::spawn_blocking(move || {
+        ToolCache::of(&root, "", &refs.own, Some(&refs.default))
+    })
+    .await?
+    .context("make the tool cache of a ref")?;
+    if let Err(error) = keep_within(storage_root, most).await {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "could not hold the tool caches to their limit; the next pass tries again"
+        );
+    }
+    Ok(Some(cache))
+}
+
+/// Delete tool caches until those of all repositories take `most` bytes, as far as
+/// no job works with them. How many went.
+async fn keep_within(storage_root: &Path, most: Option<u64>) -> Result<usize> {
+    let Some(most) = most else {
+        return Ok(0);
+    };
+    let directory = storage_root.join(DIRECTORY);
+    let roots: Vec<_> = repositories_in(&directory)
         .await?
-        .context("make the tool cache of a ref")
-        .map(Some)
+        .into_iter()
+        .map(|repo_id| directory.join(repo_id.to_string()))
+        .collect();
+    let removed = tokio::task::spawn_blocking(move || {
+        rg_process::tool_cache_limit::keep_within(&roots, most)
+    })
+    .await?
+    .context("hold the tool caches to their limit")?;
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            "deleted CI tool caches: together they took more than allowed"
+        );
+    }
+    Ok(removed)
 }
 
 /// Delete the tool caches of deleted branches and repositories, and those no
-/// job used for [`tool_cache::KEPT_FOR`]. How many went.
-pub async fn sweep(db: &DatabaseConnection, storage_root: &Path) -> Result<usize> {
+/// job used for [`tool_cache::KEPT_FOR`], and as many of the others as `most`
+/// bytes have no room for. How many went.
+pub async fn sweep(
+    db: &DatabaseConnection,
+    storage_root: &Path,
+    most: Option<u64>,
+) -> Result<usize> {
     let mut repositories = repositories_in(&storage_root.join(DIRECTORY)).await?;
     repositories.extend(repositories_in(&storage_root.join(SHARED_DIRECTORY)).await?);
     let mut removed = 0;
@@ -111,7 +151,7 @@ pub async fn sweep(db: &DatabaseConnection, storage_root: &Path) -> Result<usize
             ),
         }
     }
-    Ok(removed)
+    Ok(removed + keep_within(storage_root, most).await?)
 }
 
 /// The repositories that have an entry in `directory`.
@@ -246,7 +286,7 @@ mod tests {
             std::fs::create_dir_all(shared.join("node/22.0.0")).unwrap();
             shared
         });
-        sweep(&db, temp.path()).await.unwrap();
+        sweep(&db, temp.path(), None).await.unwrap();
         let there: Vec<bool> = kept.iter().map(|path| path.is_dir()).collect();
         assert_eq!(there, [true, false, false]);
         assert_eq!(

@@ -93,7 +93,8 @@ fn tool_cache_ref(told: Option<&Option<String>>, variables: &[(String, String)])
 
 /// The tool cache of the ref a job is for, while the job runs. A new one begins
 /// with the tools of `default`, the ref of the default branch. Those no job used
-/// for long are deleted on the way.
+/// for long are deleted on the way, and then as many as `most` bytes have no room
+/// for.
 ///
 /// Runners of several repositories, and of several servers, may share the
 /// directory: `server` and the repository tell their refs apart.
@@ -103,6 +104,7 @@ pub(crate) async fn tool_cache_of(
     told: Option<&Option<String>>,
     default: Option<&str>,
     variables: &[(String, String)],
+    most: Option<u64>,
 ) -> Option<rg_process::tool_cache::ToolCache> {
     let reference = tool_cache_ref(told, variables)?;
     let default = default.map(str::to_string);
@@ -120,12 +122,15 @@ pub(crate) async fn tool_cache_of(
     let root = cleanup_root().join(RUNNER_DIRECTORY);
     let opened = tokio::task::spawn_blocking(move || {
         sweep_tool_caches(&root);
-        rg_process::tool_cache::ToolCache::of(
+        let cache = rg_process::tool_cache::ToolCache::of(
             &root.join(TOOL_CACHES_DIRECTORY),
             &repository,
             &reference,
             default.as_deref(),
-        )
+        );
+        // This one is in use by now, so it is not among those that go.
+        keep_tool_caches_within(&root, most);
+        cache
     })
     .await
     .unwrap_or_else(|error| Err(std::io::Error::other(error)));
@@ -156,6 +161,21 @@ fn sweep_tool_caches(root: &Path) {
             %error,
             "the tool cache of an earlier version stays"
         ),
+    }
+}
+
+fn keep_tool_caches_within(root: &Path, most: Option<u64>) {
+    let Some(most) = most else {
+        return;
+    };
+    let roots = [root.join(TOOL_CACHES_DIRECTORY)];
+    match rg_process::tool_cache_limit::keep_within(&roots, most) {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(
+            removed,
+            "deleted tool caches: together they took more than allowed"
+        ),
+        Err(error) => tracing::warn!(%error, "failed to hold the tool caches to their limit"),
     }
 }
 
@@ -312,11 +332,20 @@ pub(crate) async fn sweep_stale_job_entries(
 }
 
 /// [`sweep_stale_job_entries`] every few hours, for as long as this is polled: a
-/// runner may go on for months, and nothing else comes back for these files.
-pub(crate) async fn keep_sweeping_stale_job_entries(mut unremoved: Unremoved) {
+/// runner may go on for months, and nothing else comes back for these files. The
+/// tool caches too, which otherwise wait for a job that uses one.
+pub(crate) async fn keep_sweeping(mut unremoved: Unremoved, most: Option<u64>) {
     loop {
         tokio::time::sleep(STALE_JOB_ENTRIES_ASKED_EVERY).await;
         sweep_stale_job_entries(STALE_JOB_ENTRY_AGE, &mut unremoved).await;
+        let root = cleanup_root().join(RUNNER_DIRECTORY);
+        let swept = tokio::task::spawn_blocking(move || {
+            sweep_tool_caches(&root);
+            keep_tool_caches_within(&root, most);
+        });
+        if let Err(error) = swept.await {
+            tracing::warn!(%error, "the sweep of the tool caches ended early");
+        }
     }
 }
 

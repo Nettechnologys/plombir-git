@@ -17,7 +17,10 @@
 //! <digest>/tools        what the jobs see
 //! <digest>/alone        when a job last began with no other of the ref at work
 //! <digest>/begun        a copy that is being made of the default branch's tools
+//! <digest>/ended        dated by the end of its last job
+//! <digest>/size         what it takes ([`crate::tool_cache_limit`])
 //! <digest>.<n>.removed  what is to be deleted
+//! <digest>.default      which entry is that of the default branch of a repository
 //! <name>.seen           since when a directory of an earlier version is watched
 //! ```
 //!
@@ -25,6 +28,7 @@
 //! directly. So a root is never one of those: nothing in it is a job's but what is
 //! in `tools`.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read as _, Seek as _, Write as _};
@@ -36,22 +40,35 @@ use sha2::Digest as _;
 /// How long a ref keeps its directory after its last job.
 pub const KEPT_FOR: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
-const LOCK: &str = "lock";
+pub(crate) const LOCK: &str = "lock";
 const REMOVING: &str = "removing";
-const REF: &str = "ref";
-const TOOLS: &str = "tools";
+pub(crate) const REF: &str = "ref";
+pub(crate) const TOOLS: &str = "tools";
+pub(crate) const ENDED: &str = "ended";
 #[cfg(unix)]
 const ALONE: &str = "alone";
 #[cfg(unix)]
 const BEGUN: &str = "begun";
 const REMOVED: &str = ".removed";
 const SEEN: &str = ".seen";
+const DEFAULT: &str = ".default";
 
 /// The directory of a ref while a job works with it: it is not deleted before
 /// this is dropped.
 pub struct ToolCache {
     tools: PathBuf,
     _at_work: File,
+}
+
+impl Drop for ToolCache {
+    /// The job may have been at it for hours since it began.
+    fn drop(&mut self) {
+        let ended = open_lock(&self.tools.with_file_name(ENDED))
+            .and_then(|ended| ended.set_modified(SystemTime::now()));
+        if let Err(error) = ended {
+            tracing::debug!(%error, "the end of a job is not noted in its tool cache");
+        }
+    }
 }
 
 /// How often it is looked whether another job has made the directory of the ref
@@ -93,6 +110,9 @@ impl ToolCache {
                 at_work.write_all(reference.as_bytes())?;
             }
             at_work.set_modified(SystemTime::now())?;
+            if let Some(default) = default {
+                note_default(root, repository, default)?;
+            }
             if is_alone {
                 begin(
                     &making,
@@ -119,8 +139,41 @@ impl ToolCache {
     }
 }
 
+/// Note in `root` which entry is that of the default branch of `repository`: it is
+/// the last to go when there is no room for all. The caller holds the [`LOCK`].
+fn note_default(root: &Path, repository: &str, default: &str) -> io::Result<()> {
+    // No ref is called that.
+    let mark = root.join(format!("{}{DEFAULT}", digest(repository, "")));
+    let entry = digest(repository, default);
+    match std::fs::read_to_string(&mark) {
+        Ok(noted) if noted == entry => Ok(()),
+        _ => std::fs::write(&mark, entry),
+    }
+}
+
+/// The entries of default branches in `root`, whose [`LOCK`] the caller holds.
+pub(crate) fn default_entries(root: &Path) -> io::Result<BTreeSet<OsString>> {
+    let mut entries = BTreeSet::new();
+    for name in names(root)? {
+        if ends_with(&name, DEFAULT) {
+            entries.insert(std::fs::read_to_string(root.join(name))?.into());
+        }
+    }
+    Ok(entries)
+}
+
+/// When a job last used the entry at `path`, whose [`REF`] is `reference`.
+pub(crate) fn last_used(path: &Path, reference: &File) -> io::Result<SystemTime> {
+    let begun = reference.metadata()?.modified()?;
+    match std::fs::metadata(path.join(ENDED)) {
+        Ok(ended) => Ok(begun.max(ended.modified()?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(begun),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether a lock was given, or somebody else holds it.
-fn is_locked(tried: Result<(), TryLockError>) -> io::Result<bool> {
+pub(crate) fn is_locked(tried: Result<(), TryLockError>) -> io::Result<bool> {
     match tried {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
@@ -259,7 +312,7 @@ fn digest(repository: &str, reference: &str) -> String {
         .collect()
 }
 
-fn open_lock(path: &Path) -> io::Result<File> {
+pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
     File::options()
         .read(true)
         .write(true)
@@ -291,9 +344,24 @@ pub fn sweep(root: &Path, gone: impl Fn(&str) -> bool) -> io::Result<usize> {
             tracing::warn!(path = %path.display(), %error, "a tool cache could not be taken away");
         }
     }
+    forget_defaults(root)?;
     // Deleting takes long, and no job looks for these any more.
     drop(making);
     delete_set_aside(root)
+}
+
+/// Take away the notes of [`note_default`] whose entry is gone.
+fn forget_defaults(root: &Path) -> io::Result<()> {
+    for name in names(root)? {
+        if !ends_with(&name, DEFAULT) {
+            continue;
+        }
+        let mark = root.join(name);
+        if !root.join(std::fs::read_to_string(&mark)?).is_dir() {
+            std::fs::remove_file(&mark)?;
+        }
+    }
+    Ok(())
 }
 
 /// [`sweep`] for a repository that is gone: `root` itself goes too, unless a job
@@ -356,15 +424,19 @@ pub fn sweep_shared(directory: &Path, root: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn names(root: &Path) -> io::Result<Vec<OsString>> {
+pub(crate) fn names(root: &Path) -> io::Result<Vec<OsString>> {
     std::fs::read_dir(root)?
         .map(|entry| Ok(entry?.file_name()))
         .collect()
 }
 
 /// Whether `name` in a root is not the directory of a ref.
-fn is_own(name: &OsStr) -> bool {
-    name == LOCK || name == REMOVING || ends_with(name, SEEN) || ends_with(name, REMOVED)
+pub(crate) fn is_own(name: &OsStr) -> bool {
+    name == LOCK
+        || name == REMOVING
+        || [SEEN, REMOVED, DEFAULT]
+            .iter()
+            .any(|suffix| ends_with(name, suffix))
 }
 
 fn ends_with(name: &OsStr, suffix: &str) -> bool {
@@ -373,7 +445,7 @@ fn ends_with(name: &OsStr, suffix: &str) -> bool {
 
 /// Take `path` away from the jobs, to a name of its own in `root`, whose
 /// [`LOCK`] the caller holds.
-fn set_aside(path: &Path, root: &Path) -> io::Result<()> {
+pub(crate) fn set_aside(path: &Path, root: &Path) -> io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let mut number = 0u64;
     let aside = loop {
@@ -389,7 +461,7 @@ fn set_aside(path: &Path, root: &Path) -> io::Result<()> {
 
 /// Delete what was set aside in `root`, by whomever. One at a time does; one that
 /// cannot be deleted does not keep the others, and is tried again by the next.
-fn delete_set_aside(root: &Path) -> io::Result<usize> {
+pub(crate) fn delete_set_aside(root: &Path) -> io::Result<usize> {
     let removing = open_lock(&root.join(REMOVING))?;
     match removing.try_lock() {
         Ok(()) => {}

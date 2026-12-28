@@ -210,6 +210,12 @@ allow_host_runner = false
 # removes a limit.
 # workspace_max_files = 2000000
 # workspace_max_mb = 20480
+# What the tool caches (RUNNER_TOOL_CACHE) of this server's own runner may take on
+# the disk together, in MiB. Past it, before the next job and once an hour, those
+# no job used for longest are deleted, and those of default branches after all
+# others; one that a job works with stays. 0 removes the limit. An external runner
+# has a setting of its own, `tool_cache_max_mb` in its runner.toml.
+# tool_cache_max_mb = 20480
 
 [releases]
 # Serve the release-asset attestation endpoints: a user with write access signs
