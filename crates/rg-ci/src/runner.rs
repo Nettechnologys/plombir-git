@@ -3389,7 +3389,7 @@ impl PipelineRunner {
             // it was saved before unpacking it into the workspace — a poisoned or
             // corrupted cache must never inject files into the build. Legacy entries
             // carry no digest and are restored without this guard.
-            let digest = hash_archive(&archive)
+            let digest = hash_archive(&archive, &Stop::default())
                 .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
             if let Some(expected) = expected.as_deref() {
                 if digest != expected {
@@ -3441,7 +3441,7 @@ impl PipelineRunner {
                 .metadata()
                 .map_err(|error| cache_path_error("CI cache staging file", spool.path(), &error))?
                 .len() as i64;
-            let digest = hash_archive(spool.path())
+            let digest = hash_archive(spool.path(), &stop)
                 .map_err(|error| cache_path_error("CI cache staging file", spool.path(), &error))?;
             Ok(PackedCache {
                 spool: spool.into_temp_path(),
@@ -3555,7 +3555,7 @@ impl PipelineRunner {
                     artifact_path_error("CI artifact archive", &archive_for_hash, &error)
                 })?
                 .len() as i64;
-            let sha256 = hash_archive(&archive_for_hash).map_err(|error| {
+            let sha256 = hash_archive(&archive_for_hash, &Stop::default()).map_err(|error| {
                 artifact_path_error("CI artifact archive", &archive_for_hash, &error)
             })?;
             Ok((size, sha256))
@@ -3875,13 +3875,14 @@ fn artifact_path_error(
     ))
 }
 
-fn hash_archive(path: &std::path::Path) -> std::io::Result<String> {
+fn hash_archive(path: &std::path::Path, stop: &Stop) -> std::io::Result<String> {
     use sha2::Digest;
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
     let mut hasher = sha2::Sha256::new();
     let mut buf = vec![0u8; 128 * 1024];
     loop {
+        stop.check()?;
         let read = file.read(&mut buf)?;
         if read == 0 {
             break;
@@ -7231,6 +7232,18 @@ esac
         );
     }
 
+    #[test]
+    fn a_packing_that_is_stopped_reads_no_more_of_its_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("archive.tar");
+        std::fs::write(&archive, "packed").unwrap();
+        let packing = StopOnDrop::default();
+        let stop = packing.stop();
+        assert_eq!(hash_archive(&archive, &stop).unwrap().len(), 64);
+        drop(packing);
+        hash_archive(&archive, &stop).unwrap_err();
+    }
+
     /// The server unpacks a cache for its own runner, and a separate runner may
     /// have sent it.
     #[tokio::test]
@@ -7254,7 +7267,7 @@ esac
             .unwrap();
         std::fs::write(&stored, archive).unwrap();
         // As if it had come that way.
-        let digest = hash_archive(&stored).unwrap();
+        let digest = hash_archive(&stored, &Stop::default()).unwrap();
         rg_db::entities::ci_cache_entry::Entity::update_many()
             .col_expr(
                 rg_db::entities::ci_cache_entry::Column::Sha256,
