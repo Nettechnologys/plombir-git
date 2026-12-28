@@ -316,9 +316,10 @@ async fn handle(mut client: TcpStream, allow: &AllowList) -> std::io::Result<()>
                 .await?;
             tunnel(client, upstream, rest, &host, allow.names_port(&host, port)).await
         }
-        Request::Forward { head, .. } => {
+        Request::Forward { mut head, .. } => {
+            // One write, for each goes out on its own.
+            head.extend_from_slice(&rest);
             upstream.write_all(&head).await?;
-            upstream.write_all(&rest).await?;
             tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
             Ok(())
         }

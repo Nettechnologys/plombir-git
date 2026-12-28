@@ -1399,6 +1399,7 @@ async fn trigger_pipeline_sent_by_with_engine(
         engine,
     })
     .await
+    .map_err(|error| error.context(rg_core::ci::PipelineNotStarted { pipeline_id }))
 }
 
 /// How many files of one run may be refused only as their jobs are written, with
@@ -9287,6 +9288,43 @@ mod matrix_tests {
                     .0;
             assert_eq!(started.len(), pipelines, "{workflow}");
         }
+    }
+
+    /// Whoever asked for it would otherwise ask again, and have two.
+    #[tokio::test]
+    async fn an_error_after_the_pipeline_is_recorded_says_so() {
+        use sea_orm::ConnectionTrait as _;
+
+        let (temp, sha, db, user, repo) = concurrency_fixture(
+            b"build:\n  when: manual\n  script: [echo one]\n",
+            "recorded.db",
+        )
+        .await;
+        db.execute_unprepared(
+            "CREATE TRIGGER refuse_stage BEFORE UPDATE ON pipeline_stages \
+             BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END",
+        )
+        .await
+        .unwrap();
+        let error = trigger_pipeline(
+            concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push"),
+            &CiNotifications::default(),
+        )
+        .await
+        .expect_err("the storage refused it");
+        let recorded =
+            rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo.id, 0, 100)
+                .await
+                .unwrap()
+                .0;
+        assert_eq!(recorded.len(), 1, "{error:#}");
+        let not_started = error.downcast_ref::<rg_core::ci::PipelineNotStarted>();
+        assert_eq!(
+            not_started.map(|it| it.pipeline_id),
+            Some(recorded[0].id),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("injected storage failure"));
     }
 
     /// The embedded runner waits as well: nothing of the pipeline runs while

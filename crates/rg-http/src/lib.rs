@@ -630,9 +630,39 @@ impl AppState {
                 return;
             }
         }
+        self.spawn_merge_queue_pass(repository);
+    }
+
+    fn spawn_merge_queue_pass(&self, repository: rg_db::entities::repository::Model) {
         let state = self.clone();
         self.delivery_tracker
             .spawn(async move { state.run_merge_queue(&repository).await });
+    }
+
+    /// Look at the merge queues that may have met `repo_id` while it was being moved:
+    /// its own, and those that one of its branches is in. They waited for that, and
+    /// nothing else says when it is over.
+    pub(crate) async fn wake_merge_queues_waiting_for(&self, repo_id: i64) {
+        let looked = async {
+            let waiting =
+                rg_db::ops::merge_queue_ops::repositories_waiting_for(&self.db, repo_id).await?;
+            for waiting in waiting {
+                if let Some(repository) =
+                    rg_db::ops::repo_ops::find_by_id(&self.db, waiting).await?
+                {
+                    self.spawn_merge_queue_pass(repository);
+                }
+            }
+            anyhow::Ok(())
+        };
+        if let Err(error) = looked.await {
+            tracing::warn!(
+                repo_id,
+                error = %format!("{error:#}"),
+                "could not look at the merge queues that wait for a repository; the next regular \
+                 pass will"
+            );
+        }
     }
 
     async fn run_merge_queue(&self, repository: &rg_db::entities::repository::Model) {

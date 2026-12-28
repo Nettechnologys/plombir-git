@@ -1868,11 +1868,24 @@ async fn synchronize_pull_requests(
     let moved_on = moved_since(params, target).await;
     let target = moved_on.as_ref().unwrap_or(target);
     if moved_on.is_some() {
-        let moved = synchronized.map(|before| before.moved).unwrap_or_default();
-        synchronized = synchronize(target).await.map(|mut now| {
-            now.moved.extend(moved);
-            now
-        });
+        synchronized = match (synchronized, synchronize(target).await) {
+            (Ok(before), Ok(mut now)) => {
+                now.moved.extend(before.moved);
+                Ok(now)
+            }
+            // The rows it has moved are at their new head, and nobody else tells of
+            // that.
+            (Ok(before), Err(error)) => {
+                tracing::warn!(
+                    repo_id = target.repo_id,
+                    branch = %branch_name,
+                    error = %format!("{error:#}"),
+                    "the pull requests of a branch could not be read again after a rename"
+                );
+                Ok(before)
+            }
+            (Err(_), now) => now,
+        };
     }
     match synchronized {
         Ok(mut synchronized) => {
@@ -2244,7 +2257,20 @@ async fn start_push_pipeline(
             );
             PushPipeline::NotWanted
         }
-        Err(error) => PushPipeline::Refused(error),
+        // Another one for the same push would run everything twice.
+        Err(error) => match error.downcast_ref::<crate::ci::PipelineNotStarted>() {
+            Some(&crate::ci::PipelineNotStarted { pipeline_id }) => {
+                tracing::warn!(
+                    repo_id = target.repo_id,
+                    pipeline_id,
+                    ref_name = %update.refname,
+                    error = %format!("{error:#}"),
+                    "the CI pipeline of a push is recorded, but could not be started"
+                );
+                PushPipeline::Started(pipeline_id)
+            }
+            None => PushPipeline::Refused(error),
+        },
     }
 }
 
@@ -4688,6 +4714,90 @@ mod tests {
             .map(|started| (started.ref_name.as_str(), started.status.as_str()))
             .collect();
         assert_eq!(started, [("refs/heads/feature", "pending")]);
+    }
+
+    /// Writes the pipeline down, has the repository renamed, and cannot start it.
+    struct RenamedOnceRecorded<'a>(&'a Lag);
+
+    impl CiTrigger for RenamedOnceRecorded<'_> {
+        fn has_ci_config(&self, _repo_path: &Path, _commit_sha: &str) -> bool {
+            true
+        }
+
+        fn has_workflow_for_event(&self, _query: crate::ci::WorkflowEventQuery<'_>) -> bool {
+            unreachable!("a push is no event of its own")
+        }
+
+        fn trigger_pipeline<'a>(
+            &'a self,
+            params: crate::ci::TriggerPipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<i64>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let pipeline_id = PullRequestCi.trigger_pipeline(params).await?;
+                self.0.is_renamed().await;
+                Err(anyhow::anyhow!("the database is gone")
+                    .context(crate::ci::PipelineNotStarted { pipeline_id }))
+            })
+        }
+
+        fn resume_pipeline<'a>(
+            &'a self,
+            _params: crate::ci::ResumePipelineParams<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>
+        {
+            unreachable!("the test never resumes a pipeline")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_push_whose_pipeline_is_recorded_gets_no_second_one() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let server = lag.server();
+        let ci = RenamedOnceRecorded(&lag);
+        let params = PostPushParams {
+            ci_engine: &ci,
+            ..lag.params(&server)
+        };
+        let mut target = HookTarget::clone(&lag.target);
+        let update = branch_move(&lag.recorded, &lag.tip);
+
+        assert!(trigger_ci_for_push(&params, &mut target, &update, None).await);
+        let recorded = rg_db::entities::pipeline::Entity::find()
+            .all(&lag.db)
+            .await
+            .expect("read the pipelines");
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+    }
+
+    /// The rows are at their new head by then. Nobody comes back to say so.
+    #[tokio::test]
+    async fn pull_requests_that_were_moved_are_told_of_when_the_second_look_fails() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let server = lag.server();
+        let params = lag.params(&server);
+        let update = branch_move(&lag.recorded, &lag.tip);
+        let work = async {
+            synchronize_pull_requests(
+                &params,
+                &lag.target,
+                "feature",
+                &update,
+                None,
+                PullRequestRuns::All,
+                HeadMover::Pusher,
+                None,
+            )
+            .await;
+        };
+        standstill::Standstill::new(standstill::Place::BranchSeen)
+            .run(work, async {
+                lag.is_renamed().await;
+                let moved = lag.target.path.with_file_name("moved.git");
+                std::fs::remove_file(moved.join("HEAD")).expect("make it unreadable");
+            })
+            .await;
+        assert_eq!(lag.announced().await, both_at(&lag.tip));
     }
 
     /// The other repository has no such branch, and that is not to be taken for the

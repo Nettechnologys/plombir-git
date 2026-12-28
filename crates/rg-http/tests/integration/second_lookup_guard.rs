@@ -209,11 +209,13 @@ fn lookups(text: &str) -> BTreeMap<String, usize> {
     let mut rest = code.as_str();
     let mut previous = "";
     while let Some(start) = rest.find(is_ident_char) {
+        // `fn(Name)` is a type, and says nothing of where this is.
+        let is_named = rest[..start].trim().is_empty();
         rest = &rest[start..];
         let end = rest.find(|c| !is_ident_char(c)).unwrap_or(rest.len());
         let word = &rest[..end];
         rest = &rest[end..];
-        if previous == "fn" {
+        if previous == "fn" && is_named {
             within = word.to_string();
         } else if LOOKUPS.contains(&word) && !rest.starts_with([';', ',', '}']) {
             // Anything but an import.
@@ -222,6 +224,13 @@ fn lookups(text: &str) -> BTreeMap<String, usize> {
         previous = word;
     }
     found
+}
+
+#[test]
+fn a_function_type_is_not_taken_for_the_function_a_lookup_is_in() {
+    let text = "async fn outer(then: fn(Model) -> bool) {\n    \
+                find_repo_by_owner_name(db, owner, name).await;\n}\n";
+    assert_eq!(lookups(text), BTreeMap::from([("outer".to_string(), 1)]));
 }
 
 #[test]
