@@ -565,16 +565,22 @@ pub async fn delete_webhook(db: &DatabaseConnection, id: i64) -> Result<bool> {
 // ── Event dispatch ────────────────────────────────────────────────────────
 
 /// Trigger a webhook event: find matching webhooks and deliver payloads.
+///
+/// `sender_id` is whoever did what the event tells of, `None` if nobody did: it
+/// goes out as `sender` ([`completed`]). The caller has it from the event; the
+/// repository's owner is not an answer.
 pub async fn trigger_event(
     db: &impl crate::db::DbPools,
     repo_id: i64,
     event: &str,
+    sender_id: Option<i64>,
     payload: &Value,
 ) -> Result<()> {
     trigger_event_with_tracker(
         db,
         repo_id,
         event,
+        sender_id,
         payload,
         crate::task_tracker::delivery_tracker(),
     )
@@ -583,6 +589,9 @@ pub async fn trigger_event(
 
 /// A terminal CI result. Both the embedded and external runner call this only
 /// after their conditional status write wins, so a retry cannot emit twice.
+///
+/// Its sender is whoever the pipeline was started for, as in the pipeline's own
+/// `triggered_by`: nobody for a scheduled one.
 pub async fn trigger_ci_status(
     db: &impl crate::db::DbPools,
     repo_id: i64,
@@ -598,13 +607,25 @@ pub async fn trigger_ci_status(
         "pipeline_id": pipeline_id,
         "status": status,
     });
-    trigger_event(db, repo_id, "ci.status", &payload).await
+    let sender_id = match rg_db::ops::pipeline_ops::get_pipeline(db.read(), pipeline_id).await {
+        Ok(pipeline) => pipeline.and_then(|pipeline| pipeline.triggered_by),
+        Err(error) => {
+            tracing::warn!(
+                pipeline_id,
+                error = %format!("{error:#}"),
+                "ci.status goes out without who started the pipeline"
+            );
+            None
+        }
+    };
+    trigger_event(db, repo_id, "ci.status", sender_id, &payload).await
 }
 
 pub(crate) async fn trigger_event_with_tracker(
     db: &impl crate::db::DbPools,
     repo_id: i64,
     event: &str,
+    sender_id: Option<i64>,
     payload: &Value,
     delivery_tracker: &crate::task_tracker::TaskTracker,
 ) -> Result<()> {
@@ -615,7 +636,7 @@ pub(crate) async fn trigger_event_with_tracker(
     if hooks.is_empty() {
         return Ok(());
     }
-    let payload = with_repository_name(db.read(), &repo, payload).await;
+    let payload = completed(db.read(), &repo, sender_id, payload).await;
     let payload = serde_json::to_string(&payload).context("serialize webhook payload")?;
 
     // The query narrowed by substring; membership is decided here.
@@ -636,38 +657,55 @@ pub(crate) async fn trigger_event_with_tracker(
     Ok(())
 }
 
-/// `payload` with `repository: "<owner>/<name>"` when it names no repository.
+/// `payload` with what every event says: `sender`, and `repository:
+/// "<owner>/<name>"` when it names no repository.
 ///
-/// The chat formats print that string ("Plombir Git issue.opened in team/app"),
+/// `sender` is `{"id", "login"}`, as `merged_by` of a merge is, or `null` when
+/// the server acted by itself or the account is gone.
+///
+/// The chat formats print the repository ("Plombir Git issue.opened in team/app"),
 /// and most event payloads never carried it, so a channel subscribed to several
 /// repositories could not tell them apart. A payload that already has a
-/// `repository` (push sends an object) is left as it is. An owner that cannot be
-/// read costs the name, not the delivery.
-async fn with_repository_name(
+/// `repository` (push sends an object) is left as it is. An owner or a sender that
+/// cannot be read costs the name, not the delivery.
+async fn completed(
     db: &DatabaseConnection,
     repo: &rg_db::entities::repository::Model,
+    sender_id: Option<i64>,
     payload: &Value,
 ) -> Value {
     let mut payload = payload.clone();
     let Some(object) = payload.as_object_mut() else {
         return payload;
     };
-    if object.contains_key("repository") {
-        return payload;
-    }
-    match crate::notification::thread::repository_owner_name(db, repo).await {
-        Ok(owner) => {
-            object.insert(
-                "repository".to_string(),
-                Value::String(format!("{owner}/{}", repo.name)),
-            );
+    if !object.contains_key("repository") {
+        match crate::notification::thread::repository_owner_name(db, repo).await {
+            Ok(owner) => {
+                object.insert(
+                    "repository".to_string(),
+                    Value::String(format!("{owner}/{}", repo.name)),
+                );
+            }
+            Err(error) => tracing::warn!(
+                repo_id = repo.id,
+                error = %format!("{error:#}"),
+                "webhook payload goes out without its repository name"
+            ),
         }
-        Err(error) => tracing::warn!(
-            repo_id = repo.id,
-            error = %format!("{error:#}"),
-            "webhook payload goes out without its repository name"
-        ),
     }
+    let sender = match sender_id {
+        Some(id) => {
+            crate::notification::best_effort_user_by_id(db, id, repo.id, "webhook", "sender").await
+        }
+        None => None,
+    };
+    object.insert(
+        "sender".to_string(),
+        serde_json::json!(sender.map(|user| serde_json::json!({
+            "id": user.id,
+            "login": user.username,
+        }))),
+    );
     payload
 }
 
@@ -941,58 +979,63 @@ async fn redeliver_with_tracker(
 pub async fn trigger_release_created(
     db: &impl crate::db::DbPools,
     repo_id: i64,
+    sender_id: Option<i64>,
     release: &Value,
 ) -> Result<()> {
     let payload = serde_json::json!({
         "event": "release.created",
         "release": release,
     });
-    trigger_event(db, repo_id, "release.created", &payload).await
+    trigger_event(db, repo_id, "release.created", sender_id, &payload).await
 }
 
 /// Trigger a release.deleted webhook event.
 pub async fn trigger_release_deleted(
     db: &impl crate::db::DbPools,
     repo_id: i64,
+    sender_id: Option<i64>,
     release: &Value,
 ) -> Result<()> {
     let payload = serde_json::json!({
         "event": "release.deleted",
         "release": release,
     });
-    trigger_event(db, repo_id, "release.deleted", &payload).await
+    trigger_event(db, repo_id, "release.deleted", sender_id, &payload).await
 }
 
 /// Trigger an issue.opened webhook event.
 pub async fn trigger_issue_opened(
     db: &impl crate::db::DbPools,
     repo_id: i64,
+    sender_id: Option<i64>,
     issue: &Value,
 ) -> Result<()> {
     let payload = serde_json::json!({
         "event": "issue.opened",
         "issue": issue,
     });
-    trigger_event(db, repo_id, "issue.opened", &payload).await
+    trigger_event(db, repo_id, "issue.opened", sender_id, &payload).await
 }
 
 /// Trigger an issue.closed webhook event.
 pub async fn trigger_issue_closed(
     db: &impl crate::db::DbPools,
     repo_id: i64,
+    sender_id: Option<i64>,
     issue: &Value,
 ) -> Result<()> {
     let payload = serde_json::json!({
         "event": "issue.closed",
         "issue": issue,
     });
-    trigger_event(db, repo_id, "issue.closed", &payload).await
+    trigger_event(db, repo_id, "issue.closed", sender_id, &payload).await
 }
 
 /// Trigger an issue.comment webhook event.
 pub async fn trigger_issue_comment(
     db: &impl crate::db::DbPools,
     repo_id: i64,
+    sender_id: Option<i64>,
     issue: &Value,
     comment: &Value,
 ) -> Result<()> {
@@ -1001,59 +1044,63 @@ pub async fn trigger_issue_comment(
         "issue": issue,
         "comment": comment,
     });
-    trigger_event(db, repo_id, "issue.comment", &payload).await
+    trigger_event(db, repo_id, "issue.comment", sender_id, &payload).await
 }
 
 /// Trigger a pull_request.opened webhook event.
 pub async fn trigger_pr_opened(
     db: &impl crate::db::DbPools,
     repo_id: i64,
+    sender_id: Option<i64>,
     pr: &Value,
 ) -> Result<()> {
     let payload = serde_json::json!({
         "event": "pull_request.opened",
         "pull_request": pr,
     });
-    trigger_event(db, repo_id, "pull_request.opened", &payload).await
+    trigger_event(db, repo_id, "pull_request.opened", sender_id, &payload).await
 }
 
 /// Trigger a pull_request.closed webhook event.
 pub async fn trigger_pr_closed(
     db: &impl crate::db::DbPools,
     repo_id: i64,
+    sender_id: Option<i64>,
     pr: &Value,
 ) -> Result<()> {
     let payload = serde_json::json!({
         "event": "pull_request.closed",
         "pull_request": pr,
     });
-    trigger_event(db, repo_id, "pull_request.closed", &payload).await
+    trigger_event(db, repo_id, "pull_request.closed", sender_id, &payload).await
 }
 
 /// Trigger a pull_request.merged webhook event.
 pub async fn trigger_pr_merged(
     db: &impl crate::db::DbPools,
     repo_id: i64,
+    sender_id: Option<i64>,
     pr: &Value,
 ) -> Result<()> {
     let payload = serde_json::json!({
         "event": "pull_request.merged",
         "pull_request": pr,
     });
-    trigger_event(db, repo_id, "pull_request.merged", &payload).await
+    trigger_event(db, repo_id, "pull_request.merged", sender_id, &payload).await
 }
 
 /// Trigger a milestone.closed webhook event.
 pub async fn trigger_milestone_closed(
     db: &impl crate::db::DbPools,
     repo_id: i64,
+    sender_id: Option<i64>,
     milestone: &Value,
 ) -> Result<()> {
     let payload = serde_json::json!({
         "event": "milestone.closed",
         "milestone": milestone,
     });
-    trigger_event(db, repo_id, "milestone.closed", &payload).await
+    trigger_event(db, repo_id, "milestone.closed", sender_id, &payload).await
 }
 
 #[cfg(test)]
@@ -1149,7 +1196,20 @@ mod tests {
             .expect("create webhook");
         }
 
-        trigger_ci_status(&db, repo.id, 7, "failed")
+        let pipeline = rg_db::entities::pipeline::ActiveModel {
+            repo_id: Set(repo.id),
+            commit_sha: Set("0".repeat(40)),
+            ref_name: Set("refs/heads/main".into()),
+            status: Set("failed".into()),
+            trigger_type: Set("manual".into()),
+            triggered_by: Set(Some(repo.owner_id)),
+            created_at: Set(now.naive_utc()),
+            ..Default::default()
+        };
+        let pipeline = sea_orm::ActiveModelTrait::insert(pipeline, &db)
+            .await
+            .expect("create pipeline");
+        trigger_ci_status(&db, repo.id, pipeline.id, "failed")
             .await
             .expect("trigger ci.status");
 
@@ -1179,7 +1239,18 @@ mod tests {
         );
         assert_eq!(bodies[1]["repository"], "team/app");
         assert_eq!(bodies[1]["repository_id"], repo.id);
-        assert_eq!(bodies[1]["pipeline_id"], 7);
+        assert_eq!(bodies[1]["pipeline_id"], pipeline.id);
+        let starter = rg_db::ops::user_ops::find_by_id(&db, repo.owner_id)
+            .await
+            .expect("read the starter")
+            .expect("the starter is there");
+        assert_eq!(
+            bodies[1]["sender"],
+            serde_json::json!({ "id": starter.id, "login": starter.username })
+        );
+        let nobody = completed(&db, &repo, None, &serde_json::json!({})).await;
+        assert_eq!(nobody["sender"], Value::Null, "{nobody}");
+        assert!(nobody.as_object().unwrap().contains_key("sender"));
     }
 
     /// card_0c749c62f7ab: a Slack/Discord/Teams style hook keeps its secret
@@ -1634,13 +1705,15 @@ mod tests {
         .expect("create delivery hook");
 
         let event = serde_json::json!({"ref": "refs/heads/main", "message": "x".repeat(512)});
-        // The fan-out names the repository on a payload that does not.
+        // The fan-out names the repository on a payload that does not, and says
+        // that nobody sent it.
         let mut journaled = event.clone();
         journaled["repository"] = serde_json::json!(format!("{username}/payload"));
+        journaled["sender"] = Value::Null;
         let expected = serde_json::to_string(&journaled).unwrap();
         assert!(expected.len() > 255);
         let tracker = crate::task_tracker::TaskTracker::new();
-        trigger_event_with_tracker(&db, repo.id, "push", &event, &tracker)
+        trigger_event_with_tracker(&db, repo.id, "push", None, &event, &tracker)
             .await
             .expect("trigger the webhook event");
         tracker.close();

@@ -356,6 +356,7 @@ mod webhook_external_body_limit_tests;
 mod webhook_external_hmac_tests;
 mod webhook_lifecycle_storage_tests;
 mod webhook_secret_at_rest_tests;
+mod webhook_sender_tests;
 mod webhook_transport_policy_tests;
 mod websocket_lost_client_tests;
 mod websocket_query_token_tests;

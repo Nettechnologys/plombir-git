@@ -62,7 +62,14 @@ pub trait PushNotifier: Send + Sync {
 pub struct PushOrigin {
     /// The attempt of an agent run whose token made the write, when one did.
     pub agent_run_attempt_id: Option<i64>,
+    /// When the move is a merge the server made: whose it is. Webhooks are told
+    /// of them, while `pusher_id` is whoever, if anybody, set the server going.
+    pub merge: Option<MergeFor>,
 }
+
+/// Whoever had asked for a merge; `None` when their account is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergeFor(pub Option<i64>);
 
 impl PushOrigin {
     /// The origin the current request's credential gives the writes it makes.
@@ -73,6 +80,7 @@ impl PushOrigin {
         Self {
             agent_run_attempt_id: crate::auth::credential_context::current()
                 .and_then(|credential| credential.agent_run_attempt_id),
+            merge: None,
         }
     }
 
@@ -471,12 +479,16 @@ impl PostPushContext {
                     .repo_root
                     .join(format!("{}/{}.git", merged_ref.owner, merged_ref.repo_name));
                 context
-                    .run(
+                    .run_with_origin(
                         &db,
                         &repo_path,
                         &merged_ref.owner,
                         &merged_ref.repo_name,
                         actor_id,
+                        PushOrigin {
+                            merge: Some(MergeFor(merged_ref.merged_by)),
+                            ..PushOrigin::default()
+                        },
                         std::slice::from_ref(&merged_ref.update),
                     )
                     .await;
@@ -583,8 +595,17 @@ const MAX_MERGE_CASCADE_DEPTH: usize = 8;
 /// merge produces a *new* commit, so a repeat can only come from a cycle. The
 /// depth limit is the backstop for a cycle that keeps minting fresh commits.
 struct RefUpdateCascade {
-    pending: VecDeque<(Arc<HookTarget>, RefUpdate, usize)>,
+    pending: VecDeque<Move>,
     seen: HashSet<(i64, String, String)>,
+}
+
+/// One ref move on the work list of a [`RefUpdateCascade`].
+struct Move {
+    target: Arc<HookTarget>,
+    update: RefUpdate,
+    depth: usize,
+    /// Whose doing it is, as webhooks are told.
+    sender_id: Option<i64>,
 }
 
 /// The repository a queued ref move belongs to.
@@ -621,12 +642,12 @@ fn personal_owner(repo: &rg_db::entities::repository::Model) -> Option<i64> {
 
 impl RefUpdateCascade {
     /// Seed the work list with the updates the transport actually received.
-    fn new(target: Arc<HookTarget>, initial: &[RefUpdate]) -> Self {
+    fn new(target: Arc<HookTarget>, initial: &[RefUpdate], sender_id: Option<i64>) -> Self {
         let mut cascade = Self {
             pending: VecDeque::new(),
             seen: HashSet::new(),
         };
-        cascade.extend(target, initial.iter().cloned(), 0);
+        cascade.extend(target, initial.iter().cloned(), 0, sender_id);
         cascade
     }
 
@@ -637,6 +658,7 @@ impl RefUpdateCascade {
         target: Arc<HookTarget>,
         updates: impl IntoIterator<Item = RefUpdate>,
         depth: usize,
+        sender_id: Option<i64>,
     ) {
         for update in updates {
             if depth > MAX_MERGE_CASCADE_DEPTH {
@@ -661,12 +683,17 @@ impl RefUpdateCascade {
                 );
                 continue;
             }
-            self.pending.push_back((target.clone(), update, depth));
+            self.pending.push_back(Move {
+                target: target.clone(),
+                update,
+                depth,
+                sender_id,
+            });
         }
     }
 
     #[allow(clippy::should_implement_trait)]
-    fn next(&mut self) -> Option<(Arc<HookTarget>, RefUpdate, usize)> {
+    fn next(&mut self) -> Option<Move> {
         self.pending.pop_front()
     }
 }
@@ -765,6 +792,7 @@ struct UnheldHeads {
     branch: String,
     update: RefUpdate,
     depth: usize,
+    sender_id: Option<i64>,
     pull_request_ci: bool,
     mover: HeadMover,
     pull_requests: HashSet<i64>,
@@ -865,11 +893,21 @@ async fn run_ref_move_hooks(
     };
     let mut pipelines = crate::ci::PushPipelines::default();
 
-    let mut cascade = RefUpdateCascade::new(Arc::new(seed), &ref_updates);
+    let sender_id = match params.origin.merge {
+        Some(MergeFor(asked_by)) => asked_by,
+        None => params.pusher_id,
+    };
+    let mut cascade = RefUpdateCascade::new(Arc::new(seed), &ref_updates, sender_id);
     let mut unheld: Vec<UnheldHeads> = Vec::new();
     let mut retries = UNHELD_HEAD_RETRIES.iter();
     loop {
-        let Some((target, update, depth)) = cascade.next() else {
+        let Some(Move {
+            target,
+            update,
+            depth,
+            sender_id,
+        }) = cascade.next()
+        else {
             // Everything else is done; what could not be kept is tried again
             // with nobody waiting behind it.
             if unheld.is_empty() {
@@ -885,6 +923,7 @@ async fn run_ref_move_hooks(
                     &heads.target,
                     &heads.branch,
                     &heads.update,
+                    heads.sender_id,
                     PullRequestRuns::of_move(
                         heads.pull_request_ci,
                         origin,
@@ -952,6 +991,7 @@ async fn run_ref_move_hooks(
                 &target,
                 branch_name,
                 &update,
+                sender_id,
                 PullRequestRuns::of_move(pull_request_ci, origin, depth, &mut pipelines),
                 mover,
             )
@@ -970,6 +1010,7 @@ async fn run_ref_move_hooks(
                     branch: branch_name.to_string(),
                     update: update.clone(),
                     depth,
+                    sender_id,
                     pull_request_ci,
                     mover,
                     pull_requests: synchronized.unheld,
@@ -1014,7 +1055,7 @@ async fn run_ref_move_hooks(
         }
 
         // 2-3. Push + branch/tag webhooks and the real-time notification
-        trigger_push_webhooks(params, &target, &update).await;
+        trigger_push_webhooks(params, &target, &update, sender_id).await;
 
         // 4. Watch fan-out.
         //
@@ -1205,7 +1246,7 @@ async fn queue_merged_refs(
             .map(Arc::new)
         };
         if let Some(next) = next {
-            cascade.extend(next, [merged_ref.update], depth);
+            cascade.extend(next, [merged_ref.update], depth, merged_ref.merged_by);
         }
     }
 }
@@ -1710,6 +1751,7 @@ async fn post_push_branch_maintenance(
     target: &HookTarget,
     branch_name: &str,
     update: &RefUpdate,
+    sender_id: Option<i64>,
     pull_request_runs: PullRequestRuns<'_>,
     mover: HeadMover,
 ) -> SynchronizedPullRequests {
@@ -1718,6 +1760,7 @@ async fn post_push_branch_maintenance(
         target,
         branch_name,
         update,
+        sender_id,
         pull_request_runs,
         mover,
         None,
@@ -1763,11 +1806,16 @@ async fn post_push_branch_maintenance(
 ///
 /// A move nobody can name the maker of was found by looking, and several may be
 /// looking. Only the run that moved a pull request's row announces it then.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one ref move, what it owes its pull requests, and which of them"
+)]
 async fn synchronize_pull_requests(
     params: &PostPushParams<'_>,
     target: &HookTarget,
     branch_name: &str,
     update: &RefUpdate,
+    sender_id: Option<i64>,
     pull_request_runs: PullRequestRuns<'_>,
     mover: HeadMover,
     only: Option<&HashSet<i64>>,
@@ -1827,6 +1875,7 @@ async fn synchronize_pull_requests(
                             &pools,
                             pr.repo_id,
                             "pull_request.synchronize",
+                            sender_id,
                             &payload,
                         )
                         .await
@@ -2367,6 +2416,7 @@ async fn trigger_push_webhooks(
     params: &PostPushParams<'_>,
     target: &HookTarget,
     update: &RefUpdate,
+    sender_id: Option<i64>,
 ) {
     let repo_id = target.repo_id;
     let webhook_db = params.pools();
@@ -2388,6 +2438,7 @@ async fn trigger_push_webhooks(
         &webhook_db,
         repo_id,
         "push",
+        sender_id,
         &payload,
         params.delivery_tracker,
     )
@@ -2410,6 +2461,7 @@ async fn trigger_push_webhooks(
                 &webhook_db,
                 repo_id,
                 "branch.created",
+                sender_id,
                 &payload,
                 params.delivery_tracker,
             )
@@ -2434,6 +2486,7 @@ async fn trigger_push_webhooks(
                 &webhook_db,
                 repo_id,
                 "branch.deleted",
+                sender_id,
                 &payload,
                 params.delivery_tracker,
             )
@@ -2458,6 +2511,7 @@ async fn trigger_push_webhooks(
                 &webhook_db,
                 repo_id,
                 "tag.created",
+                sender_id,
                 &payload,
                 params.delivery_tracker,
             )
@@ -2483,6 +2537,7 @@ async fn trigger_push_webhooks(
                 &webhook_db,
                 repo_id,
                 "tag.deleted",
+                sender_id,
                 &payload,
                 params.delivery_tracker,
             )
@@ -2818,6 +2873,7 @@ mod tests {
                 status: "ok".to_string(),
                 message: String::new(),
             },
+            None,
         )
         .await;
     }
@@ -2929,6 +2985,7 @@ mod tests {
                     "refs/heads/main",
                     "0123456789012345678901234567890123456789",
                 ),
+                None,
             )
             .await;
             assert_eq!(*recording.0.lock().unwrap(), expected);
@@ -3971,6 +4028,7 @@ mod tests {
             &target,
             "feature",
             &stale_update,
+            None,
             PullRequestRuns::All,
             HeadMover::Pusher,
         )
@@ -4785,6 +4843,7 @@ mod tests {
             &lag.target,
             "feature",
             &branch_move(&lag.recorded, &lag.tip),
+            None,
             PullRequestRuns::All,
             HeadMover::Pusher,
             Some(&HashSet::from([left_behind.id])),
@@ -4808,10 +4867,11 @@ mod tests {
     /// would have had no bound.
     #[test]
     fn a_self_feeding_cascade_stops_at_the_depth_limit() {
-        let mut cascade = RefUpdateCascade::new(target(1), &[moved("refs/heads/main", "commit-0")]);
+        let mut cascade =
+            RefUpdateCascade::new(target(1), &[moved("refs/heads/main", "commit-0")], None);
         let mut processed = 0usize;
 
-        while let Some((target, _update, depth)) = cascade.next() {
+        while let Some(Move { target, depth, .. }) = cascade.next() {
             processed += 1;
             assert!(
                 processed <= MAX_MERGE_CASCADE_DEPTH + 1,
@@ -4824,6 +4884,7 @@ mod tests {
                 target,
                 [moved("refs/heads/main", &format!("commit-{}", depth + 1))],
                 depth + 1,
+                None,
             );
         }
 
@@ -4841,13 +4902,19 @@ mod tests {
     #[test]
     fn the_same_ref_move_is_never_processed_twice() {
         let mut cascade =
-            RefUpdateCascade::new(target(1), &[moved("refs/heads/main", "merge-commit")]);
+            RefUpdateCascade::new(target(1), &[moved("refs/heads/main", "merge-commit")], None);
         let mut processed = 0usize;
 
-        while let Some((target, update, depth)) = cascade.next() {
+        while let Some(Move {
+            target,
+            update,
+            depth,
+            ..
+        }) = cascade.next()
+        {
             processed += 1;
             assert!(processed <= 2, "a repeated ref move must not be re-run");
-            cascade.extend(target, [update], depth + 1);
+            cascade.extend(target, [update], depth + 1, None);
         }
 
         assert_eq!(
@@ -4864,11 +4931,16 @@ mod tests {
     #[test]
     fn the_same_ref_name_in_another_repository_is_not_deduplicated() {
         let mut cascade =
-            RefUpdateCascade::new(target(1), &[moved("refs/heads/main", "merge-commit")]);
-        cascade.extend(target(2), [moved("refs/heads/main", "merge-commit")], 1);
+            RefUpdateCascade::new(target(1), &[moved("refs/heads/main", "merge-commit")], None);
+        cascade.extend(
+            target(2),
+            [moved("refs/heads/main", "merge-commit")],
+            1,
+            None,
+        );
 
         let mut repos: Vec<i64> = Vec::new();
-        while let Some((target, _update, _depth)) = cascade.next() {
+        while let Some(Move { target, .. }) = cascade.next() {
             repos.push(target.repo_id);
         }
 
@@ -4903,7 +4975,7 @@ mod tests {
 
         fn contract(source: &str) -> Result<(), String> {
             let spawn = one_call(source, "self.delivery_tracker.spawn")?;
-            let run = one_call(source, "run")?;
+            let run = one_call(source, "run_with_origin")?;
             if !rust_source::call_site_contains(source, spawn, run) {
                 return Err(format!(
                     "merge hook run at push_hooks.rs:{} is outside the tracked spawn at push_hooks.rs:{}",
@@ -4926,7 +4998,7 @@ mod tests {
         let source = include_str!("push_hooks.rs");
         contract(source).unwrap_or_else(|error| panic!("{error}"));
 
-        for name in ["self.delivery_tracker.spawn", "run"] {
+        for name in ["self.delivery_tracker.spawn", "run_with_origin"] {
             let mutated = without_call(source, name);
             assert!(
                 contract(&mutated).is_err(),
@@ -4964,7 +5036,7 @@ fn spawn_for_merged_refs() {
         let updates: Vec<RefUpdate> = (0..50)
             .map(|index| moved(&format!("refs/tags/v{index}"), &format!("tag-{index}")))
             .collect();
-        let mut cascade = RefUpdateCascade::new(target(1), &updates);
+        let mut cascade = RefUpdateCascade::new(target(1), &updates, None);
 
         let mut processed = 0usize;
         while cascade.next().is_some() {

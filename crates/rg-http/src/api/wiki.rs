@@ -186,6 +186,7 @@ pub async fn create_page(
                 &state.db_pools(),
                 repo.id,
                 "wiki.created",
+                Some(user_id),
                 &payload,
             )
             .await
@@ -245,6 +246,7 @@ pub async fn update_page(
                 &state.db_pools(),
                 repo.id,
                 "wiki.updated",
+                Some(user_id),
                 &payload,
             )
             .await
@@ -280,9 +282,9 @@ pub async fn update_page(
 pub async fn delete_page(
     State(state): State<AppState>,
     Path((_, _, title)): Path<(String, String, String)>,
-    RepoWrite { repo, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
 ) -> impl IntoResponse {
-    delete_page_titled(&state, &repo, &title).await
+    delete_page_titled(&state, &repo, actor_id, &title).await
 }
 
 /// `DELETE …/wiki?title=`: a page whose title is no segment of an address.
@@ -309,15 +311,16 @@ pub async fn delete_page(
 )]
 pub async fn delete_page_by_title(
     State(state): State<AppState>,
-    RepoWrite { repo, .. }: RepoWrite,
+    RepoWrite { repo, actor_id }: RepoWrite,
     Query(query): Query<DeleteWikiPageQuery>,
 ) -> impl IntoResponse {
-    delete_page_titled(&state, &repo, &query.title).await
+    delete_page_titled(&state, &repo, actor_id, &query.title).await
 }
 
 async fn delete_page_titled(
     state: &AppState,
     repo: &rg_db::entities::repository::Model,
+    actor_id: i64,
     title: &str,
 ) -> axum::response::Response {
     match rg_core::wiki::service::delete_page(&state.db, repo.id, title).await {
@@ -328,6 +331,7 @@ async fn delete_page_titled(
                 &state.db_pools(),
                 repo.id,
                 "wiki.deleted",
+                Some(actor_id),
                 &payload,
             )
             .await

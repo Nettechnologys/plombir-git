@@ -208,6 +208,7 @@ pub async fn submit_review(
         &pools,
         repo_id,
         "pull_request.review_submitted",
+        Some(reviewer_id),
         &payload,
     )
     .await
@@ -268,6 +269,7 @@ pub fn notify_review_requested(
             &db,
             pr.repo_id,
             "pull_request.review_requested",
+            Some(requested_by_id),
             &payload,
         ).await {
             tracing::warn!(pr_id, reviewer_id, error = %format!("{error:#}"), "failed to trigger review request webhook");

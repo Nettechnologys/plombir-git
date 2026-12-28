@@ -324,6 +324,32 @@ artifact or a cache of a CI job and an attachment are sent the same way:
 - a file uploaded before digests were recorded is sent whole and without these
   headers.
 
+### Who a webhook is about
+
+Every webhook body has `sender` at its top level: the account that did what the event
+tells of, as in GitHub's and Gitea's.
+
+```json
+{ "event": "issue.closed", "issue": { "number": 7, "title": "Crash on start" },
+  "repository": "team/app", "sender": { "id": 12, "login": "alice" } }
+```
+
+It is who acted, not who the issue, the draft or the repository belongs to:
+
+- for `push`, `branch.*`, `tag.*` and `pull_request.synchronize`, whoever pushed or
+  changed the branch in the browser. A bot's token names the bot;
+- for a merge made by auto-merge or the merge queue, whoever turned auto-merge on or
+  put the pull request in the queue, in `pull_request.merged` and in the `push` of the
+  base branch alike;
+- for `release.created`, whoever published the release;
+- for `ci.status`, whoever the pipeline was started for: the account that pushed, or
+  that started or retried it.
+
+`sender` is `null` when nobody acted: a scheduled pipeline, a merge or a branch move
+the server finishes after a restart, a push with a deploy key, which is no account's. It
+is also `null` when the account has been deleted since. A pull mirror's pass sends no
+`push` event at all. A delivery that is sent again has the body it had the first time.
+
 ### Reports from an external CI
 
 A CI that runs elsewhere reports its verdict on a commit with a token of an
