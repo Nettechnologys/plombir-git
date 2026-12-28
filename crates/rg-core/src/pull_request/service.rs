@@ -920,7 +920,13 @@ pub async fn update_pr(
     let new_state = state.filter(|state| *state != pr.state);
     if new_state.as_deref() == Some("open") {
         match super::held_commits::follow_opened(db, repo_root, pr.id).await {
-            Ok(None) => {}
+            // At its tip already, but not always by this call: a push finds it as soon as it
+            // is open.
+            Ok(None) => {
+                updated = pull_request_ops::find_by_id(db, pr.id)
+                    .await?
+                    .ok_or_else(|| NotFound::new("pull request"))?;
+            }
             Ok(Some(moved)) => {
                 updated = moved;
                 if let Some(head) = updated.head_sha.as_deref() {

@@ -1631,6 +1631,41 @@ async fn a_pull_request_opened_again_is_at_the_tip_of_its_branch() {
     assert_eq!(status, 200, "{body}");
 }
 
+/// A push that comes as soon as the pull request is open brings it to the tip first. What
+/// is answered, and built, is the head it has then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_opened_again_is_answered_with_the_head_a_push_gave_it() {
+    use sea_orm::ConnectionTrait;
+
+    let forge = Reviewed::new().await;
+    let owner = &forge.owner;
+    let work = owner.clone_repo(forge.root.path(), "held_owner").await;
+    let old = push(&work, "feature", "old.txt", &[]).await;
+    let number = owner.open("feature").await;
+    owner.close(number).await;
+    let new = push(&work, "feature", "new.txt", &[]).await;
+    forge.wait_until_followed(&new).await;
+    // The push writes the head in the moment the opening is about to, which finds
+    // nothing to change then.
+    forge
+        .db
+        .execute_unprepared(&format!(
+            "CREATE TRIGGER a_push_was_first BEFORE UPDATE OF head_sha ON pull_requests \
+             WHEN OLD.head_sha = '{old}' AND NEW.head_sha = '{new}' BEGIN \
+             UPDATE pull_requests SET head_sha = NEW.head_sha WHERE id = NEW.id; \
+             SELECT RAISE(IGNORE); END"
+        ))
+        .await
+        .unwrap();
+
+    let opened = forge.reopen(number).await;
+    assert_eq!(opened["head_sha"], new.as_str(), "{opened}");
+    assert_eq!(owner.head_of(number).await, new);
+    // Whoever pushed it has told.
+    let told = forge.deliveries("pull_request.synchronize").await;
+    assert!(told.is_empty(), "{told:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_approval_does_not_outlive_the_head_it_was_given_for() {
     let forge = Reviewed::new().await;
