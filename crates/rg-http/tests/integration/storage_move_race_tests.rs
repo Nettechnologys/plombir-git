@@ -1652,3 +1652,90 @@ async fn an_image_is_pushed_in_the_middle_of_a_long_collection() {
     assert_eq!(summary["oci_blobs_deleted"], UNUSED - 1, "{summary}");
     assert_eq!(summary["failures"], 0, "{summary}");
 }
+
+/// A layer that is cleaned up while its manifest waits is one the client has to send
+/// again, and it is told so.
+#[tokio::test]
+async fn an_image_whose_layer_was_just_cleaned_up_is_refused_by_that_layer() {
+    let fixture = Fixture::new().await;
+    create_repo(&fixture.app.base, &fixture.token, "app").await;
+    let payload = b"unused until now";
+    let layer = fixture.push_blob("app", payload).await;
+    let repo_id = fixture.repo_id("app").await;
+    fixture.age_blob(repo_id, &layer).await;
+    let prefix = format!("oci/{OWNER}/app/blobs/");
+    let pause = fixture.app.blob_faults.pause(StoreStep::Delete, &prefix);
+    let collection = fixture.collect("app");
+    pause.reached().await;
+    let push = fixture.image("app", &layer, payload.len());
+    let push = tokio::spawn(async move { push.send().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    assert!(!push.is_finished(), "the push did not wait");
+    pause.go_on();
+    let answer = push.await.unwrap();
+    let status = answer.status();
+    let said: serde_json::Value = answer.json().await.unwrap();
+    assert_eq!(status, 400, "{said}");
+    let code = &said["errors"][0]["code"];
+    assert_eq!(code, "MANIFEST_BLOB_UNKNOWN", "{said}");
+    collection.await.unwrap();
+}
+
+/// A client asks which layers are there, and does not send those. One nothing uses
+/// yet stays until the image comes, if it was a push that asked.
+#[tokio::test]
+async fn a_layer_a_push_found_is_there_when_its_manifest_comes() {
+    let fixture = Fixture::new().await;
+    let db = &fixture.app.db;
+    create_repo(&fixture.app.base, &fixture.token, "app").await;
+    let repo_id = fixture.repo_id("app").await;
+    let found = b"found by a push".as_slice();
+    let found_layer = fixture.push_blob("app", found).await;
+    let read_layer = fixture.push_blob("app", b"found by a reader").await;
+    let registry = rg_db::ops::oci_ops::find_repo_by_id(db, repo_id).await;
+    let registry = registry.unwrap().unwrap();
+    let since = async |layer: &str| {
+        let row = rg_db::ops::oci_ops::find_blob(db, registry.id, layer).await;
+        row.unwrap().unwrap().created_at
+    };
+    let head = async |layer: &str, token: Option<&str>| {
+        let base = &fixture.app.base;
+        let mut request = fixture
+            .client
+            .head(format!("{base}/v2/{OWNER}/app/blobs/{layer}"));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request.send().await.unwrap().status().as_u16()
+    };
+    let (reader, _) = register_full(&fixture.app.base, "reader", "reader@example.com").await;
+
+    // One that is new needs no write.
+    let new = since(&found_layer).await;
+    assert_eq!(head(&found_layer, Some(&fixture.token)).await, 200);
+    assert_eq!(since(&found_layer).await, new);
+
+    fixture.age_blob(repo_id, &found_layer).await;
+    fixture.age_blob(repo_id, &read_layer).await;
+    let aged = since(&read_layer).await;
+    for token in [None, Some(reader.as_str())] {
+        assert_eq!(head(&read_layer, token).await, 200);
+        assert_eq!(since(&read_layer).await, aged, "a reader wrote");
+    }
+    let day_ago = chrono::Utc::now() - chrono::Duration::days(1);
+    let listed = rg_db::ops::oci_ops::list_mature_blobs(db, registry.id, day_ago).await;
+    let listed = listed.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(head(&found_layer, Some(&fixture.token)).await, 200);
+
+    // A collection that has it on its list from before leaves it as well.
+    let found_row = listed.iter().find(|row| row.digest == found_layer).unwrap();
+    let deleted = rg_db::ops::oci_ops::delete_mature_blob(db, found_row.id, day_ago).await;
+    assert!(!deleted.unwrap(), "deleted although a push had found it");
+    let summary = fixture.collect("app").await.unwrap();
+    assert_eq!(summary["oci_blobs_deleted"], 1, "{summary}");
+    assert_eq!(head(&read_layer, Some(&fixture.token)).await, 404);
+    let pushed = fixture.push_image("app", &found_layer, found.len()).await;
+    assert_eq!(pushed, 201, "{summary}");
+    assert_eq!(fixture.pull("app", &found_layer).await, [200, 200]);
+}

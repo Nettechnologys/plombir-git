@@ -815,6 +815,18 @@ pub async fn delete_mature_blob(
         > 0)
 }
 
+/// Make a blob as new as one pushed now, as [`insert_blob`] does for one that is
+/// pushed again. `false` when the row is gone.
+pub async fn renew_blob(db: &DatabaseConnection, id: i64) -> Result<bool, DbErr> {
+    Ok(oci_blob::Entity::update_many()
+        .col_expr(oci_blob::Column::CreatedAt, Expr::value(Utc::now()))
+        .filter(oci_blob::Column::Id.eq(id))
+        .exec(db)
+        .await?
+        .rows_affected
+        > 0)
+}
+
 /// Insert a blob record, or make the one this repository has for the digest as
 /// new as this push: the image that needs it comes next, and the collector takes
 /// what no image has needed for a day.

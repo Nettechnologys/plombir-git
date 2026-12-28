@@ -1740,11 +1740,7 @@ pub async fn put_manifest(
                 }
             };
             if !exists {
-                return oci_err(
-                    StatusCode::BAD_REQUEST,
-                    error_codes::MANIFEST_BLOB_UNKNOWN,
-                    &format!("blob {} not found", blob_digest),
-                );
+                return manifest_blob_unknown(blob_digest);
             }
         }
 
@@ -1806,7 +1802,9 @@ pub async fn put_manifest(
         // Under the metadata lease, because DELETE and the collector retire
         // manifests under the same one: a child checked before it could be gone by
         // the time the index naming it is published.
-        if let Err(refusal) = check_manifest_descriptors(&state, oci_repo.id, &parsed).await {
+        let checked =
+            check_manifest_descriptors(&state, oci_repo.id, &storage_namespace, &parsed).await;
+        if let Err(refusal) = checked {
             release_publication_lease(&state.db, &metadata_lease).await;
             return refusal;
         }
@@ -1845,6 +1843,15 @@ pub async fn put_manifest(
         response
     };
     lock.scope(stored).await
+}
+
+/// The manifest names a layer the repository does not have.
+fn manifest_blob_unknown(digest: &str) -> Response {
+    oci_err(
+        StatusCode::BAD_REQUEST,
+        error_codes::MANIFEST_BLOB_UNKNOWN,
+        &format!("blob {digest} not found"),
+    )
 }
 
 /// The `Content-Type` a manifest is pushed under has to be the type its body
@@ -1893,7 +1900,8 @@ fn manifest_media_type_refusal(content_type: &str, parsed: &ParsedManifest) -> O
 ///   reserves and what a mirror measures progress against. Only the digest was
 ///   checked, so a 2 KiB layer could be published as 2 GiB. The `oci_blob` row
 ///   was written from the bytes at upload time; a blob with bytes and no row is
-///   refused later, by the reference claim in the manifest write.
+///   refused later, by the reference claim in the manifest write. One without
+///   either was cleaned up since it was looked for, and is to be sent again.
 /// * An image index names child manifests, and a pull follows each one. A
 ///   child the repository does not hold published cleanly and surfaced as a
 ///   `404` halfway through someone's pull — after the push, the only place the
@@ -1901,6 +1909,7 @@ fn manifest_media_type_refusal(content_type: &str, parsed: &ParsedManifest) -> O
 async fn check_manifest_descriptors(
     state: &AppState,
     oci_repo_id: i64,
+    at: &StorageNamespace,
     parsed: &ParsedManifest,
 ) -> Result<(), Response> {
     let lookup_failed = |error: sea_orm::DbErr| oci_failure(error);
@@ -1921,6 +1930,13 @@ async fn check_manifest_descriptors(
                     ),
                 ));
             }
+        } else if !state
+            .oci_storage
+            .blob_exists(&at.owner, &at.repo, &descriptor.digest)
+            .await
+            .map_err(oci_blob_storage_error)?
+        {
+            return Err(manifest_blob_unknown(&descriptor.digest));
         }
     }
     for child in &parsed.manifest.manifests {
@@ -2297,6 +2313,11 @@ pub async fn head_blob(
             ),
         );
     };
+    match keep_for_a_push(&state, &headers, &owner, &repo, &blob).await {
+        Ok(true) => {}
+        Ok(false) => return oci_not_found(error_codes::BLOB_UNKNOWN, "blob not found"),
+        Err(error) => return oci_failure(error),
+    }
     let size_hdr = blob.size.to_string();
     let mut response = (
         StatusCode::OK,
@@ -2311,6 +2332,40 @@ pub async fn head_blob(
         stored_file::describe(response.headers_mut(), &digest);
     }
     response
+}
+
+/// How old a layer may be for a push to rely on it without a word: half of what the
+/// collector of unused layers gives it.
+const LAYER_IS_FRESH_FOR: chrono::Duration = chrono::Duration::hours(12);
+
+/// A client that pushes an image asks first which layers are there, and does not
+/// send those. No image may use them yet, so they are to stay until its manifest
+/// comes: `blob` is made as new as if it had been sent.
+///
+/// Only for who may push. A reader's question writes nothing. `false` when the
+/// layer has been collected meanwhile, and is to be sent after all.
+async fn keep_for_a_push(
+    state: &AppState,
+    headers: &HeaderMap,
+    owner: &str,
+    repo: &str,
+    blob: &rg_db::entities::oci_blob::Model,
+) -> anyhow::Result<bool> {
+    if blob.created_at > chrono::Utc::now() - LAYER_IS_FRESH_FOR {
+        return Ok(true);
+    }
+    match check_access(state, headers, owner, repo, "push").await {
+        Ok((true, _)) => Ok(rg_db::ops::oci_ops::renew_blob(&state.db, blob.id).await?),
+        Ok((false, _)) => Ok(true),
+        Err(error) => {
+            tracing::warn!(
+                blob_id = blob.id,
+                status = %error.status(),
+                "a layer was not kept for longer: it cannot be told whether the request may push"
+            );
+            Ok(true)
+        }
+    }
 }
 
 /// `GET /v2/{owner}/{repo}/blobs/{digest}` — pull blob (download layer).
