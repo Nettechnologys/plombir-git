@@ -2567,6 +2567,41 @@ async fn an_assignment_never_commits_without_its_run() {
     );
 }
 
+/// A run names its repository, and MySQL locks what a new row names. The repository is
+/// taken before the issue, as whoever deletes an issue does. SQLite locks no rows, but
+/// the order of the writes is the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_takes_the_repository_before_the_issue() {
+    use sea_orm::{ConnectionTrait as _, Statement};
+    let f = fixture().await;
+    f.db.execute_unprepared(
+        "CREATE TABLE taken (id INTEGER PRIMARY KEY, what TEXT NOT NULL); \
+         CREATE TRIGGER takes_repository AFTER UPDATE ON repositories \
+         BEGIN INSERT INTO taken (what) VALUES ('repository'); END; \
+         CREATE TRIGGER takes_issue AFTER UPDATE ON issues \
+         BEGIN INSERT INTO taken (what) VALUES ('issue'); END; \
+         CREATE TRIGGER takes_run AFTER INSERT ON agent_runs \
+         BEGIN INSERT INTO taken (what) VALUES ('run'); END;",
+    )
+    .await
+    .unwrap();
+
+    f.assign_in_core(f.alice_id).await;
+
+    let rows =
+        f.db.query_all(Statement::from_string(
+            f.db.get_database_backend(),
+            "SELECT what FROM taken ORDER BY id",
+        ))
+        .await
+        .unwrap();
+    let taken: Vec<String> = rows
+        .iter()
+        .map(|row| row.try_get("", "what").unwrap())
+        .collect();
+    assert_eq!(taken[..3], ["repository", "issue", "run"], "{taken:?}");
+}
+
 // ── What a run reads of other people's text (card_dcf93bf54722) ────────────
 
 impl Fixture {

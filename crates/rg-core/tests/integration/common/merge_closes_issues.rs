@@ -167,6 +167,52 @@ pub async fn a_merge_closes_its_issues(db: &DatabaseConnection) {
     issues_that_cannot_be_closed_keep_no_merge_back(db).await;
     a_commit_under_way_is_waited_for(db).await;
     a_merge_waits_for_a_milestone_holding_nothing_it_needs(db).await;
+    a_merge_goes_through_beside_a_deleted_issue(db).await;
+}
+
+/// One of the issues is deleted by an administrator: before the merge has ended, or
+/// while its end waits for that very issue.
+async fn a_merge_goes_through_beside_a_deleted_issue(db: &DatabaseConnection) {
+    for under_way in [false, true] {
+        let repo = Repository::new(db).await;
+        let (deleted, other) = (repo.issue(1).await, repo.issue(2).await);
+        let pull = repo.claimed(1, "1 2").await;
+        let delete = |id| {
+            let (db, by, repo) = (db.clone(), Some(repo.owner), repo.id);
+            async move { issue_ops::delete_with_attachments(&db, by, repo, id).await }
+        };
+        let completed = if under_way {
+            let holding = db.begin().await.expect("begin");
+            issue::Entity::update_many()
+                .col_expr(issue::Column::Title, Expr::value("held"))
+                .filter(issue::Column::Id.eq(deleted))
+                .exec(&holding)
+                .await
+                .expect("hold the issue");
+            let deleting = tokio::spawn(delete(deleted));
+            let merging = tokio::spawn({
+                let db = db.clone();
+                async move { merge_completion_ops::complete(&db, pull, merged()).await }
+            });
+            tokio::time::sleep(WAITING).await;
+            assert!(!deleting.is_finished() && !merging.is_finished());
+            holding.commit().await.expect("commit");
+            let (gone, completed) =
+                tokio::time::timeout(STEP, async { tokio::join!(deleting, merging) })
+                    .await
+                    .expect("both end");
+            assert!(gone.expect("no panic").expect("delete it").is_some());
+            completed.expect("no panic").expect("mark it merged")
+        } else {
+            assert!(delete(deleted).await.expect("delete it").is_some());
+            repo.complete(pull).await
+        };
+
+        assert_eq!(completed.pull_request.state, "merged", "{under_way}");
+        assert_eq!(repo.pull_row(pull).await.closing_issues, None);
+        assert_eq!(repo.closed(other).await, (true, Some(pull)), "{under_way}");
+        assert!(issue_ops::find_by_id(db, deleted).await.unwrap().is_none());
+    }
 }
 
 async fn what_is_closed_is_decided_when_the_merge_begins(db: &DatabaseConnection) {

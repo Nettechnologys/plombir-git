@@ -3,7 +3,8 @@
 //! 1. **Organizations**, in ascending id.
 //! 2. **Accounts**, in ascending id.
 //! 3. **The repository**, and after it whatever hangs on it: leases,
-//!    redirects, packages, deliveries.
+//!    redirects, packages, deliveries. An issue goes before a pull request
+//!    ([`crate::ops::merge_completion_ops`]).
 //!
 //! A transaction takes the steps it needs and skips the others, but never goes
 //! back to an earlier one. PostgreSQL and MySQL lock row by row, so of two

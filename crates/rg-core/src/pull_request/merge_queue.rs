@@ -68,6 +68,9 @@ pub async fn enqueue(
                 .begin()
                 .await
                 .context("db: begin auto-merge to merge-queue handoff")?;
+            // The entry names the repository. Taken after the pull request, it would
+            // meet the deletion of that pull request coming the other way.
+            rg_db::ops::administration_ops::lock_repository(&transaction, repository.id).await?;
             let current = pull_request_ops::lock_by_id_for_update(&transaction, pr.id)
                 .await?
                 .ok_or_else(|| crate::error::not_found("pull request"))?;

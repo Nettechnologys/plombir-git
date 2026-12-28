@@ -701,6 +701,12 @@ pub async fn update_issue(
             async move {
                 let txn = db.begin().await.context("db: begin transaction")?;
                 let written: Result<_> = async {
+                    // The run names the repository. Taken after the issue, it would
+                    // meet the deletion of that issue coming the other way.
+                    if planned_run.is_some() {
+                        rg_db::ops::administration_ops::lock_repository(&txn, issue_repo_id)
+                            .await?;
+                    }
                     hold_milestone(&txn, milestone_id.flatten()).await?;
                     // Not by what was read above: the merge of a pull request may
                     // have closed it since, and one close is told of once.

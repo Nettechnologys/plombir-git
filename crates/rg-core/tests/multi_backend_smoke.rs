@@ -10901,6 +10901,150 @@ async fn a_merge_closes_its_issues() {
     merge_closes_issues::a_merge_closes_its_issues(&db).await;
 }
 
+/// The repository, then the issue, then the pull request. Whoever deletes one of the
+/// two has the repository by the time it comes for it, so whoever writes something that
+/// names them must not hold one while it waits for the repository.
+///
+/// The repository is held here, and each writer in turn waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable PostgreSQL or MySQL database"]
+async fn the_repository_is_taken_before_its_issues_and_pull_requests() {
+    use rg_db::entities::{issue, pr_reviewer_request, pull_request, repository};
+    use rg_db::ops::{issue_ops, pr_event_ops, pr_reviewer_request_ops, pull_request_ops};
+    use sea_orm::QuerySelect as _;
+    use std::time::Duration;
+
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    assert!(
+        !url.starts_with("sqlite"),
+        "SQLite has one writer and no order to keep"
+    );
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+        .await
+        .unwrap();
+    rg_db::run_migrations(&db).await.unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..10].to_string();
+    let username = format!("orderowner{suffix}");
+    let email = format!("{username}@example.invalid");
+    let owner = rg_db::ops::user_ops::create_user(&db, &username, &email, "unused", "Order")
+        .await
+        .unwrap()
+        .id;
+    let repo = namespace_repo(owner, None, &format!("orderrepo{suffix}"));
+    let repo = rg_db::ops::repo_ops::create(&db, repo).await.unwrap();
+
+    let writers = [
+        "queue a pull request",
+        "ask for a review",
+        "delete a pull request",
+        "delete an issue",
+    ];
+    for (number, what) in (1..).zip(writers) {
+        let pull = portable_merge_queue_pr(&db, repo.id, owner, number).await;
+        let now = chrono::Utc::now();
+        let issue = issue::ActiveModel {
+            repo_id: Set(repo.id),
+            number: Set(number),
+            title: Set("ordered".to_string()),
+            state: Set("open".to_string()),
+            author_id: Set(owner),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        let issue = issue.insert(&db).await.unwrap().id;
+
+        let holder = db.begin().await.unwrap();
+        repository::Entity::find_by_id(repo.id)
+            .lock_exclusive()
+            .one(&holder)
+            .await
+            .unwrap();
+        let mut writing = tokio::spawn({
+            let (db, repo, pull) = (db.clone(), repo.clone(), pull.clone());
+            async move {
+                match what {
+                    "queue a pull request" => {
+                        let strategy = rg_core::pull_request::service::MergeStrategy::Merge;
+                        rg_core::pull_request::merge_queue::enqueue(
+                            &db, &repo, &pull, owner, strategy, None,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "ask for a review" => {
+                        let txn = db.begin().await.unwrap();
+                        let request = pr_reviewer_request::ActiveModel {
+                            pr_id: Set(pull.id),
+                            reviewer_id: Set(owner),
+                            requested_by_id: Set(owner),
+                            created_at: Set(now),
+                            ..Default::default()
+                        };
+                        pr_reviewer_request_ops::request(&txn, repo.id, request)
+                            .await
+                            .unwrap();
+                        let (event, about) = ("reviewer_requested", serde_json::json!({}));
+                        pr_event_ops::record(
+                            &txn,
+                            repo.id,
+                            pull.id,
+                            Some(owner),
+                            event,
+                            None,
+                            about,
+                        )
+                        .await
+                        .unwrap();
+                        txn.commit().await.unwrap();
+                    }
+                    "delete a pull request" => {
+                        let by = Some(owner);
+                        pull_request_ops::delete_with_dependents(&db, by, repo.id, pull.id)
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        issue_ops::delete_with_attachments(&db, Some(owner), repo.id, issue)
+                            .await
+                            .unwrap()
+                            .expect("the issue was there");
+                    }
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_probe_stays_blocked(&mut writing, &format!("to {what}")).await;
+
+        let looking = db.begin().await.unwrap();
+        let free = tokio::time::timeout(Duration::from_secs(5), async {
+            issue::Entity::find_by_id(issue)
+                .lock_exclusive()
+                .one(&looking)
+                .await
+                .unwrap()
+                .expect("the issue");
+            pull_request::Entity::find_by_id(pull.id)
+                .lock_exclusive()
+                .one(&looking)
+                .await
+                .unwrap()
+                .expect("the pull request");
+        })
+        .await;
+        assert!(
+            free.is_ok(),
+            "to {what} holds it while it waits for the repository"
+        );
+        looking.rollback().await.unwrap();
+        holder.rollback().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), writing)
+            .await
+            .expect("it ends")
+            .unwrap();
+    }
+}
+
 /// card_8bd15249545e: one query, one answer, whichever database is underneath.
 ///
 /// Words are joined by AND in any order, quotes ask for a phrase, and the case

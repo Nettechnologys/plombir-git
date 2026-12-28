@@ -1694,7 +1694,7 @@ pub async fn request_reviewer(
         Ok(transaction) => transaction,
         Err(error) => return AppError::from(error).into_response(),
     };
-    match rg_db::ops::pr_reviewer_request_ops::create(&transaction, model).await {
+    match rg_db::ops::pr_reviewer_request_ops::request(&transaction, repo_model.id, model).await {
         Ok(request) => {
             if let Err(error) = rg_db::ops::pr_event_ops::record(
                 &transaction,

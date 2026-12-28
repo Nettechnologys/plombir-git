@@ -872,8 +872,9 @@ pub async fn request_codeowners(
                 .begin()
                 .await
                 .context("db: begin CODEOWNER reviewer request")?;
-            let request = pr_reviewer_request_ops::create(
+            let request = pr_reviewer_request_ops::request(
                 &transaction,
+                repository.id,
                 pr_reviewer_request::ActiveModel {
                     id: NotSet,
                     pr_id: Set(pr_id),
