@@ -3296,8 +3296,9 @@ mod tests {
     }
 
     impl CiTrigger for EveryRefCi {
-        fn has_ci_config(&self, _repo_path: &Path, _commit_sha: &str) -> bool {
-            true
+        fn has_ci_config(&self, _repo_path: &Path, commit_sha: &str) -> bool {
+            // A deleted ref is at no commit, and there is nothing to run for it.
+            commit_sha != "0".repeat(40)
         }
 
         fn has_workflow_for_event(&self, query: crate::ci::WorkflowEventQuery<'_>) -> bool {

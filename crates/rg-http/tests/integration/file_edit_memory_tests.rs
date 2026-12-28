@@ -193,7 +193,15 @@ async fn a_manifest_is_not_waited_for_when_nobody_may_push_it() {
     );
     assert!(busy.contains("\"errors\""), "{busy}");
 
-    // An ordinary one is read meanwhile, and answered for what it says.
+    // An ordinary one is read meanwhile, and answered for what it says, once the
+    // repository has images at all: the first upload is what makes it so.
+    let upload = reqwest::Client::new()
+        .post(format!("{base}/v2/editor/files/blobs/uploads/"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), 202);
     let mut small = put(bearer(), 2).await;
     small.write_all(b"{}").await.unwrap();
     let small = answer(&mut small).await;
