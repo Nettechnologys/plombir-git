@@ -258,6 +258,17 @@ A request that met other changes to the same data for too long answers `503` wit
 the code `TRY_AGAIN` and `Retry-After`. Nothing of it was stored, and the same
 request may be sent again.
 
+A file saved through `POST /repos/{owner}/{name}/contents/{path}` is in memory until
+it is committed, so the server takes 128 MiB of such requests at a time, 32 MiB of
+them from one account. One over that answers `503` with the code `SERVER_BUSY` and
+`Retry-After`, and nothing of it was stored. Requests of up to 64 KiB are not
+counted. One that does not arrive within a minute, and a second more for each
+128 KiB of it, is refused with `408`. Manifests pushed to the container registry and
+messages to `/mcp` share these limits.
+
+What runners report of their jobs has 32 MiB of its own. A report waits up to 30
+seconds for room before it is answered `503`, and the runner sends it again.
+
 A personal or bot token with an `expires_at` in the past, and a webhook with no
 events, are refused with `400`: neither would ever have worked.
 

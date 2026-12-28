@@ -1129,6 +1129,9 @@ fn rubygems_protocol_routes(table: RouteTable) -> RouteTable {
         )
 }
 
+/// The most a sign-in, a registration or a proof of who somebody is may have.
+const CREDENTIALS_MAX_BYTES: usize = 64 * 1024;
+
 /// Build every route the server serves, and the access level of each.
 ///
 /// `auth_rate_limiter` is layered only onto the unauthenticated credential
@@ -1150,15 +1153,21 @@ pub(crate) fn build_all_routes(
     // same client-IP resolution as the global limiter. `layer()` returns the
     // same `MethodRouter<AppState>` type in both arms, so the attach-or-not
     // choice stays type-consistent.
-    let auth_rl = Wrap::plain(|mr: MethodRouter<AppState>| -> MethodRouter<AppState> {
-        match auth_rate_limiter {
-            Some(limiter) => mr.layer(axum::middleware::from_fn_with_state(
-                limiter.clone(),
-                rate_limit::rate_limit_middleware,
-            )),
-            None => mr,
-        }
-    });
+    //
+    // Whoever has no account yet or proves who they are sends these, so nothing is
+    // known about them when the body is read: it is a small form, and no more.
+    let auth_rl = Wrap::body_limit_behind(
+        CREDENTIALS_MAX_BYTES,
+        |mr: MethodRouter<AppState>| -> MethodRouter<AppState> {
+            match auth_rate_limiter {
+                Some(limiter) => mr.layer(axum::middleware::from_fn_with_state(
+                    limiter.clone(),
+                    rate_limit::rate_limit_middleware,
+                )),
+                None => mr,
+            }
+        },
+    );
     // Anonymous global search: the same per-client shape on a budget of its
     // own, spent only by requests that carry no session or token. `None` in
     // the test router for the same reason as `auth_rl`.
@@ -1207,6 +1216,7 @@ pub(crate) fn build_all_routes(
     // body-carrying method of a resource takes one; a limit on its `GET`
     // sibling never applied to anything.
     let limit_101mb = Wrap::body_limit(101 * 1024 * 1024);
+    let lfs_message = Wrap::body_limit(api::lfs::LFS_MESSAGE_MAX_BYTES);
     let lfs_upload_limit = Wrap::body_limit(rg_core::lfs::service::LFS_OBJECT_MAX_BYTES);
     let release_asset_limit = Wrap::body_limit(api::releases::RELEASE_ASSET_UPLOAD_MAX_BYTES);
     let avatar_limit = Wrap::body_limit(api::account::AVATAR_UPLOAD_MAX_BYTES);
@@ -1970,10 +1980,11 @@ pub(crate) fn build_all_routes(
             api::wiki::get_revision,
         )
         // ── Git LFS ────────────────────────────────────────────────────────
-        .post(
+        .post_with(
             LFS_PROTOCOL,
             "/repos/{owner}/{name}/lfs/objects/batch",
             api::lfs::batch,
+            &lfs_message,
         )
         .get(
             LFS_PROTOCOL,
@@ -1986,25 +1997,28 @@ pub(crate) fn build_all_routes(
             api::lfs::upload_object,
             &lfs_upload_limit,
         )
-        .post(
+        .post_with(
             LFS_LOCKS,
             "/repos/{owner}/{name}/lfs/locks",
             api::lfs_locks::create_lock,
+            &lfs_message,
         )
         .get(
             LFS_LOCKS,
             "/repos/{owner}/{name}/lfs/locks",
             api::lfs_locks::list_locks,
         )
-        .post(
+        .post_with(
             LFS_LOCKS,
             "/repos/{owner}/{name}/lfs/locks/verify",
             api::lfs_locks::verify_locks,
+            &lfs_message,
         )
-        .post(
+        .post_with(
             LFS_LOCKS,
             "/repos/{owner}/{name}/lfs/locks/{id}/unlock",
             api::lfs_locks::unlock,
+            &lfs_message,
         )
         .get(
             RepoAdmin,

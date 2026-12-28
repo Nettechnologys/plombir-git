@@ -11,6 +11,7 @@ pub mod audit;
 pub mod auth;
 pub(crate) mod author_names;
 pub mod boards;
+pub(crate) mod body_room;
 pub mod bots;
 pub mod branch_protection;
 pub(crate) mod browser_notifications;

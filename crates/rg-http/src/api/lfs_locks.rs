@@ -17,7 +17,8 @@
 //! for a write, either grant for a listing, and a deploy key can list but holds
 //! no lock.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -181,6 +182,43 @@ fn authentication_required() -> Response {
     lfs_refusal(AppError::unauthorized("authentication required"))
 }
 
+/// Somebody who may write to the repository in the path, and so take and release locks
+/// there. Judged ahead of the body, which is read of nobody else.
+pub struct LockWriter {
+    repo: rg_db::entities::repository::Model,
+    /// Whose the locks are; `None` for a deploy key that may push.
+    holder: Option<i64>,
+}
+
+impl FromRequestParts<AppState> for LockWriter {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let (owner, name) = repo_access::route_repo(parts, state)
+            .await
+            .map_err(lfs_refusal)?;
+        let headers = &parts.headers;
+        let repo = repository(state, headers, &owner, &name).await?;
+        let holder = match ssh_granted(state, headers, &repo, true).await? {
+            Some(LfsActor::User { user_id, .. }) => Some(user_id),
+            Some(LfsActor::DeployKey { .. }) => None,
+            None => {
+                let actor = crate::api::auth::extract_user_id(headers, &state.jwt_secret);
+                repo_access::check_write_for(state, &repo, actor)
+                    .await
+                    .map_err(|error| {
+                        lfs_refusal(crate::api::lfs::repository_refusal(state, headers, error))
+                    })?;
+                Some(actor.ok_or_else(authentication_required)?)
+            }
+        };
+        Ok(Self { repo, holder })
+    }
+}
+
 /// Create a lock: POST /repos/:owner/:name/lfs/locks
 #[utoipa::path(
     post,
@@ -201,28 +239,11 @@ fn authentication_required() -> Response {
 )]
 pub async fn create_lock(
     State(state): State<AppState>,
-    Path((owner, name)): Path<(String, String)>,
-    headers: HeaderMap,
+    LockWriter { repo, holder }: LockWriter,
     Json(request): Json<CreateLockRequest>,
 ) -> Response {
-    let repo = match repository(&state, &headers, &owner, &name).await {
-        Ok(repo) => repo,
-        Err(response) => return response,
-    };
-    let user_id = match ssh_granted(&state, &headers, &repo, true).await {
-        Err(response) => return response,
-        Ok(Some(LfsActor::User { user_id, .. })) => user_id,
-        Ok(Some(LfsActor::DeployKey { .. })) => return deploy_key_holds_no_lock(),
-        Ok(None) => {
-            let actor = crate::api::auth::extract_user_id(&headers, &state.jwt_secret);
-            if let Err(error) = repo_access::check_write_for(&state, &repo, actor).await {
-                return lfs_refusal(crate::api::lfs::repository_refusal(&state, &headers, error));
-            }
-            match actor {
-                Some(user_id) => user_id,
-                None => return authentication_required(),
-            }
-        }
+    let Some(user_id) = holder else {
+        return deploy_key_holds_no_lock();
     };
     let ref_name = request.git_ref.as_ref().and_then(|r| r.name.as_deref());
     match locks::create_lock(&state.db, repo.id, user_id, &request.path, ref_name).await {
@@ -314,31 +335,11 @@ pub async fn list_locks(
 )]
 pub async fn verify_locks(
     State(state): State<AppState>,
-    Path((owner, name)): Path<(String, String)>,
-    headers: HeaderMap,
+    LockWriter { repo, holder }: LockWriter,
     Json(request): Json<VerifyLocksRequest>,
 ) -> Response {
-    let repo = match repository(&state, &headers, &owner, &name).await {
-        Ok(repo) => repo,
-        Err(response) => return response,
-    };
     // A deploy key that may push asks too; it holds no lock, so every lock is
     // someone else's.
-    let holder = match ssh_granted(&state, &headers, &repo, true).await {
-        Err(response) => return response,
-        Ok(Some(LfsActor::User { user_id, .. })) => Some(user_id),
-        Ok(Some(LfsActor::DeployKey { .. })) => None,
-        Ok(None) => {
-            let actor = crate::api::auth::extract_user_id(&headers, &state.jwt_secret);
-            if let Err(error) = repo_access::check_write_for(&state, &repo, actor).await {
-                return lfs_refusal(crate::api::lfs::repository_refusal(&state, &headers, error));
-            }
-            match actor {
-                Some(user_id) => Some(user_id),
-                None => return authentication_required(),
-            }
-        }
-    };
     match locks::verify_locks(
         &state.db,
         repo.id,
@@ -380,28 +381,13 @@ pub async fn verify_locks(
 )]
 pub async fn unlock(
     State(state): State<AppState>,
-    Path((owner, name, id)): Path<(String, String, String)>,
+    LockWriter { repo, holder }: LockWriter,
+    Path((_, _, id)): Path<(String, String, String)>,
     headers: HeaderMap,
     Json(request): Json<UnlockRequest>,
 ) -> Response {
-    let repo = match repository(&state, &headers, &owner, &name).await {
-        Ok(repo) => repo,
-        Err(response) => return response,
-    };
-    let user_id = match ssh_granted(&state, &headers, &repo, true).await {
-        Err(response) => return response,
-        Ok(Some(LfsActor::User { user_id, .. })) => user_id,
-        Ok(Some(LfsActor::DeployKey { .. })) => return deploy_key_holds_no_lock(),
-        Ok(None) => {
-            let actor = crate::api::auth::extract_user_id(&headers, &state.jwt_secret);
-            if let Err(error) = repo_access::check_write_for(&state, &repo, actor).await {
-                return lfs_refusal(crate::api::lfs::repository_refusal(&state, &headers, error));
-            }
-            match actor {
-                Some(user_id) => user_id,
-                None => return authentication_required(),
-            }
-        }
+    let Some(user_id) = holder else {
+        return deploy_key_holds_no_lock();
     };
     // `force` is an administrator's word whether or not the lock turns out to
     // be someone else's: a writer saying it is told no, not quietly obliged
