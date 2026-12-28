@@ -2920,11 +2920,11 @@ async fn reactions_go_with_what_they_hang_on_on_every_backend() {
     assert_eq!(left(user_id).await, 6);
 
     let [issue, _, pull, _] = threads[1];
-    issue_ops::delete_with_attachments(&db, issue)
+    issue_ops::delete_with_attachments(&db, None, repo_id, issue)
         .await
         .expect("delete the issue");
     assert_eq!(left(user_id).await, 5);
-    pull_request_ops::delete_with_dependents(&db, pull)
+    pull_request_ops::delete_with_dependents(&db, None, repo_id, pull)
         .await
         .expect("delete the pull request");
     assert_eq!((left(user_id).await, left(leaves).await), (4, 4));

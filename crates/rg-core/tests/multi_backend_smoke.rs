@@ -9972,7 +9972,7 @@ async fn local_numbers_are_unique_under_concurrency_and_never_reused_after_delet
 
     let storage = rg_core::blob_storage::LocalBlobStorage::new(repo_root.path());
     let newest = FILINGS as i64;
-    rg_core::issue::moderation::delete_issue(&db, &storage, repository.id, newest)
+    rg_core::issue::moderation::delete_issue(&db, &storage, repository.id, newest, owner.id)
         .await
         .expect("delete the newest issue");
     rg_core::issue::moderation::delete_pull_request(

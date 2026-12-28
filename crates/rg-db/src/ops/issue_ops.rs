@@ -176,16 +176,21 @@ where
 
 /// Delete an issue; its comments, labels and the rest of what hangs off it go
 /// with it by foreign key. Returns the keys of the files its attachments leave in
-/// the blob storage, or `None` when the issue was already gone.
+/// the blob storage, or `None` when the issue was already gone. `by` is who asks, an
+/// administrator of its repository `repo_id`, see
+/// [`super::administration_ops::begin_in_repository`].
 pub async fn delete_with_attachments(
     db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
     id: i64,
 ) -> Result<Option<Vec<String>>> {
     use crate::entities::issue_comment;
 
     crate::contention::retry_transaction("delete issue", || async move {
-        let txn = db.begin().await.context("db: begin issue delete")?;
+        let txn = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
         let issue = IssueEntity::find_by_id(id)
+            .filter(issue::Column::RepoId.eq(repo_id))
             .lock_exclusive()
             .one(&txn)
             .await

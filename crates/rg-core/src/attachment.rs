@@ -1459,9 +1459,14 @@ mod tests {
             let these = rg_db::ops::attachment_ops::in_issue(issue_id);
             let removal = Removal::declare(&db, &storage, these).await.unwrap();
             if deleted {
-                let left = rg_db::ops::issue_ops::delete_with_attachments(&db, issue_id)
-                    .await
-                    .unwrap();
+                let left = rg_db::ops::issue_ops::delete_with_attachments(
+                    &db,
+                    None,
+                    attachment.repo_id,
+                    issue_id,
+                )
+                .await
+                .unwrap();
                 assert_eq!(left, Some(vec![key.to_string()]));
             }
             assert!(storage.exists(&key).await.unwrap(), "{deleted}");

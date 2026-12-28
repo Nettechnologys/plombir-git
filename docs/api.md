@@ -569,7 +569,8 @@ included, to rename, transfer or delete it, to add, change or remove a collabora
 member or a team member, to create or delete a team, and to change or delete an
 organization is asked for once more in the transaction that writes it. So is the right to
 bring a repository into an organization, by creating, forking, transferring or importing
-one, and to give one a name that still leads to another. A request that was on its way when the right was taken away answers `403`; one
+one, to give one a name that still leads to another, and to delete an issue or a pull
+request. A request that was on its way when the right was taken away answers `403`; one
 that was written first is in the list. An import that is refused then ends as failed, and
 leaves no repository behind.
 

@@ -1681,6 +1681,37 @@ async fn no_repository_enters_an_organization_on_a_right_that_is_gone() {
     );
 }
 
+/// Issues and pull requests are not deleted on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_thread_is_deleted_on_a_right_that_is_gone() {
+    let late = Late::create("talk").await;
+    let owner = &late.org.owner;
+    let body = json!({ "name": "notes", "org": "talk", "auto_init": true, "readme": "default" });
+    late.org.post("/repos", body).await;
+    late.org
+        .forge
+        .collaborator("talk/notes", owner, "talk-eve", "admin")
+        .await;
+    let notes = "/repos/talk/notes";
+    let issue = json!({ "title": "a question" });
+    late.org.post(&format!("{notes}/issues"), issue).await;
+    let file = json!({
+        "branch": "next", "from": "main", "content": "more\n", "message": "more",
+    });
+    let path = format!("{notes}/contents/more.txt");
+    late.org
+        .forge
+        .expect(200, Method::POST, &path, owner, Some(file))
+        .await;
+    let pull = json!({ "title": "more", "head": "next", "base": "main" });
+    late.org.post(&format!("{notes}/pulls"), pull).await;
+    late.refused(vec![
+        (Eve, Method::DELETE, format!("{notes}/issues/1"), None),
+        (Eve, Method::DELETE, format!("{notes}/pulls/1"), None),
+    ])
+    .await;
+}
+
 /// A repository that goes to another namespace says what goes on working for those whose
 /// access was the old one's, and takes it along when asked to. A grant on the repository
 /// itself goes with it, and so does what it covers.

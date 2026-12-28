@@ -1626,6 +1626,7 @@ pub async fn delete_issue(
         state.blob_storage.as_ref(),
         repo.id,
         number,
+        actor_id,
     )
     .await
     {

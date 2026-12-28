@@ -192,15 +192,34 @@ pub async fn delete_review_comment(
     Ok(comment)
 }
 
+/// What a deletion answered, taking the declared `removal` back if whoever asked for it
+/// may not delete any more: nothing goes then.
+async fn unless_refused<'a, T>(
+    deletion: Result<T>,
+    removal: Removal<'a>,
+) -> Result<(T, Removal<'a>)> {
+    match deletion {
+        Ok(answer) => Ok((answer, removal)),
+        Err(error) => {
+            if error.is::<rg_db::ops::administration_ops::NotAdministrator>() {
+                removal.withdraw().await;
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Delete issue `number` of `repo_id` with everything in it — its comments,
 /// labels, attachments. Repository administrators only; the caller has decided
-/// that. The search index follows by its own trigger. The number is retired,
-/// not freed: the next issue does not inherit `#number`.
+/// that, and the transaction that deletes asks it of `actor_id` once more. The
+/// search index follows by its own trigger. The number is retired, not freed: the
+/// next issue does not inherit `#number`.
 pub async fn delete_issue(
     db: &DatabaseConnection,
     storage: &dyn BlobStorage,
     repo_id: i64,
     number: i64,
+    actor_id: i64,
 ) -> Result<Issue> {
     let issue = rg_db::ops::issue_ops::find_by_repo_and_number(db, repo_id, number)
         .await?
@@ -217,7 +236,10 @@ pub async fn delete_issue(
         issue.number,
     )
     .await?;
-    match rg_db::ops::issue_ops::delete_with_attachments(db, issue.id).await? {
+    let deletion =
+        rg_db::ops::issue_ops::delete_with_attachments(db, Some(actor_id), repo_id, issue.id).await;
+    let (deletion, removal) = unless_refused(deletion, removal).await?;
+    match deletion {
         Some(blob_keys) => removal.finish(blob_keys).await,
         None => {
             removal.withdraw().await;
@@ -251,7 +273,8 @@ pub enum PullRequestRemoval {
 /// comments, reviews, reviewer requests, its timeline, attachments, a pending
 /// merge-queue entry, notifications and subscriptions — and cancel the CI it
 /// still has running (card_ee4f318c50f1). Repository administrators only; the
-/// caller has decided that.
+/// caller has decided that, and the transaction that deletes asks it of `actor_id`
+/// once more.
 ///
 /// Only an `open` or `closed` pull request goes. A merged one is the record of
 /// commits that are now in its base branch, and one being merged — by hand or
@@ -315,7 +338,15 @@ pub async fn delete_pull_request(
         rg_db::ops::attachment_ops::in_pull_request(pr.id),
     )
     .await?;
-    match rg_db::ops::pull_request_ops::delete_with_dependents(db, pr.id).await? {
+    let deletion = rg_db::ops::pull_request_ops::delete_with_dependents(
+        db,
+        Some(actor_id),
+        repository.id,
+        pr.id,
+    )
+    .await;
+    let (deletion, removal) = unless_refused(deletion, removal).await?;
+    match deletion {
         PrDeletion::Deleted { blob_keys } => removal.finish(blob_keys).await,
         PrDeletion::Gone => {
             removal.withdraw().await;

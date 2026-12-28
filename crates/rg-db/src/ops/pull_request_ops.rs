@@ -1484,7 +1484,7 @@ mod head_sha_refresh_tests {
     /// merge has one too.
     #[tokio::test]
     async fn a_merge_is_known_by_its_traces_and_not_by_the_state_alone() {
-        let (_temp, db, _repo_id, pr_id) = fixture("traces", "head").await;
+        let (_temp, db, repo_id, pr_id) = fixture("traces", "head").await;
         let now = chrono::Utc::now();
         let sha = || Some("2222222222222222222222222222222222222222".to_string());
         let cases = [
@@ -1541,7 +1541,9 @@ mod head_sha_refresh_tests {
         .await
         .unwrap());
         assert!(matches!(
-            delete_with_dependents(&db, pr_id).await.unwrap(),
+            delete_with_dependents(&db, None, repo_id, pr_id)
+                .await
+                .unwrap(),
             PrDeletion::Refused { .. }
         ));
     }
@@ -1633,14 +1635,23 @@ pub enum PrDeletion {
 /// half-deleted pull request would leave reviews and events pointing at an id
 /// nothing will ever show again. The files of the attachments are the caller's
 /// to delete, and only now: no transaction brings them back.
-pub async fn delete_with_dependents(db: &DatabaseConnection, pr_id: i64) -> Result<PrDeletion> {
+///
+/// `by` is who asks, an administrator of its repository `repo_id`, see
+/// [`super::administration_ops::begin_in_repository`].
+pub async fn delete_with_dependents(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
+    pr_id: i64,
+) -> Result<PrDeletion> {
     use crate::entities::{
         merge_queue_entry, pr_event, pr_review, pr_reviewer_request, review_comment,
     };
 
     crate::contention::retry_transaction("delete pull request", || async move {
-        let txn = db.begin().await.context("db: begin PR delete")?;
-        let Some(pr) = lock_by_id_for_update(&txn, pr_id).await? else {
+        let txn = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
+        let pr = lock_by_id_for_update(&txn, pr_id).await?;
+        let Some(pr) = pr.filter(|pr| pr.repo_id == repo_id) else {
             return Ok(PrDeletion::Gone);
         };
         if pr.was_merged() || (pr.state != "open" && pr.state != "closed") {

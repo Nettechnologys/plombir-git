@@ -512,7 +512,7 @@ async fn link_to_agent_run(
     };
     use rg_db::ops::pull_request_ops::PrDeletion;
 
-    let deleted = pull_request_ops::delete_with_dependents(db, pr.id).await;
+    let deleted = pull_request_ops::delete_with_dependents(db, None, pr.repo_id, pr.id).await;
     if let Err(error) = &deleted {
         tracing::error!(
             pr_id = pr.id,
