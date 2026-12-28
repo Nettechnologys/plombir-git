@@ -214,7 +214,7 @@ impl CiEngine {
         self
     }
 
-    /// Where the transactions that publish a pipeline begin.
+    /// Where the transactions that publish a pipeline and settle it begin.
     fn writes<'a>(
         &'a self,
         db: &'a sea_orm::DatabaseConnection,
@@ -1452,7 +1452,7 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
     // between a stage write and the pipeline write used to leave terminal
     // stages under a pipeline still calling itself `pending`, with nothing
     // durable to come back for it (card_fff21eed27fe).
-    rg_db::ops::pipeline_ops::settle_initial_graph(db, pipeline_id).await?;
+    rg_db::ops::pipeline_ops::settle_initial_graph(engine.writes(db), pipeline_id).await?;
 
     if rg_db::ops::pipeline_ops::get_pipeline(db, pipeline_id)
         .await?
@@ -1504,7 +1504,7 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
             // request on the external path, so the stage's gate and the
             // pipeline's have to become visible together or not at all.
             rg_db::ops::pipeline_ops::pause_initial_stage_at_manual(
-                db,
+                engine.writes(db),
                 pipeline_id,
                 first_stage.id,
             )
