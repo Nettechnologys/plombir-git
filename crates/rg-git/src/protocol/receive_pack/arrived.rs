@@ -43,11 +43,15 @@ impl<P> ArrivedPush<P> {
     ///
     /// `policy` is the one the push was let in with. A pack that none of its commands
     /// needs under that one is not kept.
+    ///
+    /// `idle_secs` is how long `stream` may be silent before it fails, 0 for as long as
+    /// it likes: see [`crate::protocol::pace::Pace`].
     pub async fn receive<S>(
         repo_path: &Path,
         stream: &mut S,
         staging: &Path,
         policy: &PushPolicy,
+        idle_secs: u64,
         find_room: impl FnOnce() -> std::result::Result<P, String>,
     ) -> Result<Self>
     where
@@ -71,7 +75,7 @@ impl<P> ArrivedPush<P> {
 
         let mut kept = None;
         if is_wanted {
-            match keep_pack(&mut reader, find_room, file_in(staging)).await? {
+            match keep_pack(&mut reader, idle_secs, find_room, file_in(staging)).await? {
                 Ok(pack) => kept = Some(pack),
                 Err(refusal) => {
                     commands.refusal = Some(refusal);
@@ -174,6 +178,7 @@ pub async fn report_no_room(begun: &[u8]) -> Result<Vec<u8>> {
 /// say why it is refused.
 async fn keep_pack<R, W, P>(
     reader: &mut BufReader<R>,
+    idle_secs: u64,
     find_room: impl FnOnce() -> std::result::Result<P, String>,
     file: impl Future<Output = Result<W>>,
 ) -> Result<std::result::Result<KeptPack<P>, String>>
@@ -184,9 +189,11 @@ where
     let mut arriving = OnePack::new(reader);
     let kept = async {
         let mut head = Vec::new();
-        let mut first = (&mut arriving).take(KEPT_IN_MEMORY_BYTES as u64);
-        copy_pack_with_limit(&mut first, &mut head, KEPT_IN_MEMORY_BYTES).await?;
-        if head.len() < KEPT_IN_MEMORY_BYTES {
+        // One byte more says that there is more.
+        let most = KEPT_IN_MEMORY_BYTES + 1;
+        let mut first = (&mut arriving).take(most as u64);
+        copy_pack_with_limit(&mut first, &mut head, most).await?;
+        if head.len() <= KEPT_IN_MEMORY_BYTES {
             let pack: KeptPack<P> = (Box::new(std::io::Cursor::new(head)), None);
             return anyhow::Ok(Ok(pack));
         }
@@ -195,7 +202,7 @@ where
             Err(refusal) => return Ok(Err(refusal)),
         };
         let mut file = file.await?;
-        let mut pack = head.chain(Paced::new(&mut arriving));
+        let mut pack = head.chain(Paced::new(&mut arriving, idle_secs));
         copy_pack_with_limit(&mut pack, &mut file, MAX_PACK_INPUT_BYTES).await?;
         let written = "failed to write incoming pack stream";
         file.flush().await.context(written)?;
@@ -366,7 +373,7 @@ mod tests {
     async fn refusal(file: Result<Full>) -> Result<Option<String>> {
         let pack = large_pack();
         let mut reader = BufReader::new(pack.as_slice());
-        let kept = keep_pack(&mut reader, || Ok(()), std::future::ready(file)).await;
+        let kept = keep_pack(&mut reader, 0, || Ok(()), std::future::ready(file)).await;
         kept.map(|kept| kept.err())
     }
 
@@ -395,7 +402,7 @@ mod tests {
         let no_room = || Err::<(), _>("no room".to_string());
         let directory = tempfile::tempdir().unwrap();
         let mut small = BufReader::new(PACK);
-        let kept = keep_pack(&mut small, no_room, file_in(directory.path())).await;
+        let kept = keep_pack(&mut small, 0, no_room, file_in(directory.path())).await;
         let (mut pack, place) = kept.unwrap().unwrap();
         let mut bytes = Vec::new();
         pack.read_to_end(&mut bytes).await.unwrap();
@@ -403,11 +410,11 @@ mod tests {
 
         let large = large_pack();
         let mut reader = BufReader::new(large.as_slice());
-        let refused = keep_pack(&mut reader, no_room, file_in(directory.path())).await;
+        let refused = keep_pack(&mut reader, 0, no_room, file_in(directory.path())).await;
         assert_eq!(refused.unwrap().err().as_deref(), Some("no room"));
 
         let mut reader = BufReader::new(large.as_slice());
-        let kept = keep_pack(&mut reader, || Ok(()), file_in(directory.path())).await;
+        let kept = keep_pack(&mut reader, 0, || Ok(()), file_in(directory.path())).await;
         let (mut pack, place) = kept.unwrap().unwrap();
         let mut bytes = Vec::new();
         pack.read_to_end(&mut bytes).await.unwrap();

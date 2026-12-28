@@ -316,7 +316,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let staging = std::env::temp_dir();
-    let arrived = ArrivedPush::receive(repo_path, stream, &staging, &policy, || Ok(())).await?;
+    let arrived = ArrivedPush::receive(repo_path, stream, &staging, &policy, 0, || Ok(())).await?;
     let published = arrived.publish(repo_path, &policy, applied).await?;
     Ok(published.report(stream).await)
 }
@@ -902,7 +902,7 @@ async fn enforce_ref_rules_off_worker(
 ) -> Result<Vec<RefUpdate>> {
     let repo_path = repo_path.to_path_buf();
     let policy = policy.clone();
-    tokio::task::spawn_blocking(move || {
+    run_blocking(move || {
         enforce_ref_rules(&repo_path, &mut updates, &policy);
         updates
     })
