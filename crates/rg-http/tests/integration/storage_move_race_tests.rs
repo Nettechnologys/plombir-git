@@ -1299,19 +1299,15 @@ impl Fixture {
                 self.app.base
             ))
             .bearer_auth(&self.token);
+        let pause = self
+            .app
+            .blob_faults
+            .pause(StoreStep::Exists, &format!("oci/{OWNER}/other/"));
         let mount = tokio::spawn(async move { mount.send().await.unwrap() });
-        // The last thing it writes before it asks for the repositories.
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            while rg_db::ops::oci_ops::find_repo_by_id(&self.app.db, app)
-                .await
-                .unwrap()
-                .is_none()
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the mount never got to the repository");
+        pause.reached().await;
+        pause.go_on();
+        // From the answer of the store to the question for the repositories.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         meanwhile.await;
         drop(busy);
         mount.await.unwrap().status().as_u16()
@@ -1590,6 +1586,48 @@ async fn a_first_layer_is_recorded_for_the_owner_the_repository_has_by_then() {
     );
 }
 
+/// The registry has a repository down for whoever owns it, under its address. A
+/// transfer changes both, so the row is not made while one is under way.
+#[tokio::test]
+async fn a_repository_enters_the_registry_while_it_stays_in_place() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let fixture = Fixture::new().await;
+    create_repo(&fixture.app.base, &fixture.token, "source").await;
+    let layer = fixture.push_blob("source", PAYLOAD).await;
+    for (repo, query, status) in [
+        ("uploaded", String::new(), 202),
+        (
+            "mounted",
+            format!("?mount={layer}&from={OWNER}/source"),
+            201,
+        ),
+    ] {
+        let id = create_repo(&fixture.app.base, &fixture.token, repo).await;
+        let registered = async || {
+            let row = rg_db::ops::oci_ops::find_repo_by_id(&fixture.app.db, id).await;
+            row.unwrap().is_some()
+        };
+        let moving = take(&fixture.app.repo_root, Subject::Repository(id))
+            .await
+            .unwrap();
+        let push = fixture
+            .client
+            .post(format!(
+                "{}/v2/{OWNER}/{repo}/blobs/uploads/{query}",
+                fixture.app.base
+            ))
+            .bearer_auth(&fixture.token);
+        let push = tokio::spawn(async move { push.send().await.unwrap() });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!push.is_finished(), "{repo}: the push did not wait");
+        assert!(!registered().await, "{repo} is in the registry already");
+        drop(moving);
+        assert_eq!(push.await.unwrap().status(), status, "{repo}");
+        assert!(registered().await, "{repo}");
+    }
+}
+
 /// A layer stored under another spelling of its repository is where its row says,
 /// and is mounted from there as it is pulled from there.
 #[tokio::test]
@@ -1630,6 +1668,21 @@ async fn a_layer_is_mounted_from_the_key_its_row_names() {
         .unwrap();
     assert_eq!(pulled.status(), 200);
     assert_eq!(pulled.bytes().await.unwrap(), PAYLOAD);
+
+    // The path of a layer from before there were keys, whose file is gone: there is
+    // no such layer, and the client sends its own.
+    std::fs::remove_file(&there).unwrap();
+    oci_blob::ActiveModel {
+        id: Set(stored.id),
+        storage_path: Set(there.to_str().unwrap().to_string()),
+        ..Default::default()
+    }
+    .update(&fixture.app.db)
+    .await
+    .unwrap();
+    create_repo(&fixture.app.base, &fixture.token, "next").await;
+    let answer = fixture.mount("next", &layer, "source").send().await;
+    assert_eq!(answer.unwrap().status(), 202);
 }
 
 /// An LFS object is downloaded from the repository the request was let in to: the

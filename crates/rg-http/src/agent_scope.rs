@@ -39,7 +39,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axum::extract::{FromRequestParts, RawPathParams, Request};
+use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sea_orm::DatabaseConnection;
@@ -414,27 +414,9 @@ pub(crate) async fn enforce(
             .into_response();
     }
 
-    let params = RawPathParams::from_request_parts(&mut parts, &())
-        .await
-        .ok()
-        .map(|params| {
-            params
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let param = |name: &str| {
-        params
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.clone())
-    };
-    let owner = param("owner");
-    let name = param("name").or_else(|| param("repo"));
-
-    let repository = match (&owner, &name) {
-        (Some(owner), Some(name)) => {
+    let named = crate::api::repo_access::route_names(&mut parts).await;
+    let repository = match &named {
+        Some((owner, name)) => {
             match rg_core::repo::service::find_repo_by_owner_name(&grant.0.db, owner, name).await {
                 Ok(repository) => repository,
                 Err(error) => return AppError::from(error).into_response(),
@@ -444,7 +426,7 @@ pub(crate) async fn enforce(
         // (`/artifacts/{id}`), or a foreign route that names none, cannot be
         // judged before its handler runs; a confined token is refused it
         // rather than trusted with it.
-        _ => None,
+        None => None,
     };
     if let Some(repository) = repository.filter(|repository| grant.admits_repository(repository.id))
     {
@@ -458,9 +440,9 @@ pub(crate) async fn enforce(
 
     // An unknown repository and one outside the allow-list get the same answer,
     // so the confinement is not an existence oracle the account did not have.
-    let target = match (&owner, &name) {
-        (Some(owner), Some(name)) => redact_path(&format!("{owner}/{name}")).into_owned(),
-        _ => path.clone(),
+    let target = match &named {
+        Some((owner, name)) => redact_path(&format!("{owner}/{name}")).into_owned(),
+        None => path.clone(),
     };
     grant
         .record_denial(

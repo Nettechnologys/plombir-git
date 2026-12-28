@@ -2564,9 +2564,9 @@ pub async fn start_upload(
     }
 
     let started = async {
-        let oci_repo = find_or_create_oci_repo(&state.db, &admitted).await?;
         let (lock, namespace) = keep_for_upload(&state, admitted.repository.id).await?;
         let started = async {
+            let oci_repo = find_or_create_oci_repo(&state.db, &admitted).await?;
             let (uuid, upload_path) = state
                 .oci_storage
                 .create_upload(&namespace.owner, &namespace.repo)
@@ -2658,17 +2658,9 @@ async fn handle_mount(
     // to nobody, and those under the source's name can be of who has it now.
     let source_blob = source_blob?;
 
-    // The row that owns the mounted blob must exist before bytes are copied.
-    // Otherwise a repository-row failure leaves an object behind that no OCI
-    // read or reclamation path can discover.
-    let oci_repo = match find_or_create_oci_repo(&state.db, destination).await {
-        Ok(found) => found,
-        Err(error) => return Some(oci_not_kept(error)),
-    };
-
     // A mount is a write to the destination like an upload is: the blob gets
     // a row of its own there, and on a backend without links its own bytes.
-    if let Some(refusal) = mount_budget_refusal(state, &oci_repo, &source_blob).await {
+    if let Some(refusal) = mount_budget_refusal(state, destination, &source_blob).await {
         return Some(refusal);
     }
 
@@ -2677,7 +2669,7 @@ async fn handle_mount(
     // publishes into the destination repository's content-addressed key, so a
     // concurrent push of that digest is racing for the same bytes.
     let mounted = async {
-        let (lock, destination) = keep_for_publication(state, destination.repository.id).await?;
+        let (lock, namespace) = keep_for_publication(state, destination.repository.id).await?;
         let mounted = async {
             let (lock, place) = match keep_for_upload(state, source.repository.id).await {
                 Ok(kept) => kept,
@@ -2688,6 +2680,10 @@ async fn handle_mount(
             let Some(blob) = find_blob_of(&state.db, &source, mount_digest).await? else {
                 return Ok(None);
             };
+            // The row that owns the mounted blob must exist before bytes are copied.
+            // Otherwise a repository-row failure leaves an object behind that no OCI
+            // read or reclamation path can discover.
+            let oci_repo = find_or_create_oci_repo(&state.db, destination).await?;
             let from = BlobSource::Mount {
                 from_owner: &place.owner,
                 from_repo: &place.repo,
@@ -2697,8 +2693,8 @@ async fn handle_mount(
                 &state.db,
                 &state.oci_storage,
                 oci_repo.id,
-                &destination.owner,
-                &destination.repo,
+                &namespace.owner,
+                &namespace.repo,
                 mount_digest,
                 from,
             );
@@ -2730,17 +2726,17 @@ async fn handle_mount(
     })
 }
 
-/// Why `oci_repo`'s repository has no room for `source`, the blob a mount would
-/// give it. A digest it stores already adds nothing.
+/// Why the repository `destination` has no room for `source`, the blob a mount
+/// would give it. A digest it stores already adds nothing.
 async fn mount_budget_refusal(
     state: &AppState,
-    oci_repo: &rg_db::entities::oci_repository::Model,
+    destination: &Admitted,
     source: &rg_db::entities::oci_blob::Model,
 ) -> Option<Response> {
     state.storage_limits.repo_quota_bytes?;
-    match rg_db::ops::oci_ops::find_blob(&state.db, oci_repo.id, &source.digest).await {
+    match find_blob_of(&state.db, destination, &source.digest).await {
         Ok(Some(_)) => None,
-        Ok(None) => budget_refusal(state, oci_repo.repo_id, source.size).await,
+        Ok(None) => budget_refusal(state, destination.repository.id, source.size).await,
         Err(error) => Some(oci_failure(
             anyhow::Error::new(error)
                 .context("failed to look the mounted blob up in its destination"),
@@ -4080,7 +4076,9 @@ async fn recorded_blob(
 }
 
 /// The `oci_repository` row of the repository the request was let in to, created
-/// on the first push, under the address the repository has then.
+/// on the first push, under the address the repository has then. Whoever asks holds
+/// the lock of the repository: a transfer rewrites the row it finds, and would find
+/// none.
 ///
 /// `owner_id` on the row means the namespace's owner, so it comes off the
 /// repository, not off whoever happens to be pushing.

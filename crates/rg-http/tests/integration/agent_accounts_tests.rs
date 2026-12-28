@@ -2442,3 +2442,32 @@ async fn a_confined_token_never_reaches_the_repository_that_took_the_name() {
 
     assert_never_theirs(&f.db, [ids[0], ids[1]], requests.into(), Vec::new()).await;
 }
+
+/// A confined token may use every spelling of the address that the gate reads as
+/// its repository.
+#[tokio::test]
+async fn a_confined_token_reads_an_address_as_the_gate_does() {
+    let f = fixture(StateOverrides::default()).await;
+    let (status, own) = f
+        .post(
+            &f.alice,
+            "/users/tokens",
+            serde_json::json!({
+                "name": "confined", "scopes": "repo", "repositories": ["alice/app"],
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "{own}");
+    for token in [f.alice.as_str(), own["token"].as_str().unwrap()] {
+        for (address, status) in [("alice/%61pp", 200), ("alice/%62pp", 404)] {
+            let answer = f
+                .http
+                .get(format!("{}/api/v1/repos/{address}", f.base))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), status, "{address}");
+        }
+    }
+}
