@@ -488,10 +488,10 @@ fn after_suggestions_applied(
 )]
 pub async fn list_reviews(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
-    RepoRead { .. }: RepoRead,
+    Path((_, _, number)): Path<(String, String, i64)>,
+    RepoRead { repo }: RepoRead,
 ) -> impl IntoResponse {
-    match rg_core::review::service::list_reviews(&state.db, &owner, &repo, number).await {
+    match rg_core::review::service::list_reviews(&state.db, &repo, number).await {
         Ok(reviews) => (StatusCode::OK, Json(reviews)).into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
@@ -799,7 +799,7 @@ pub async fn list_review_comments(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let reader = crate::api::auth::extract_user_id(&headers, &state.jwt_secret);
-    match rg_core::review::service::list_review_comments(&state.db, &owner, &repo, number).await {
+    match rg_core::review::service::list_review_comments(&state.db, &repo_model, number).await {
         Ok(comments) => {
             match review_comment_responses(
                 &state,

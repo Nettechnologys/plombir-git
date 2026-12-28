@@ -1,10 +1,10 @@
 //! card_1e8e51a9cbe8: what a service of `rg-core` reads or writes is in the
 //! repository the request was let in to, whoever has its name by then.
 
-use sea_orm::EntityTrait as _;
+use sea_orm::{ActiveModelTrait as _, EntityTrait as _, Set};
 
 use crate::common::{
-    create_initialised_repo,
+    create_initialised_repo, insert_pull_request,
     name_swap::{assert_never_theirs, OURS, THEIRS},
     register_full, spawn_test_app_with_db,
 };
@@ -15,13 +15,14 @@ struct Fixture {
     db: rg_db::DatabaseConnection,
     session: String,
     token: String,
+    alice_id: i64,
     ids: [i64; 2],
 }
 
 impl Fixture {
     async fn new() -> Self {
         let (base, db) = spawn_test_app_with_db().await;
-        let (session, _) = register_full(&base, "alice", "alice@example.com").await;
+        let (session, alice_id) = register_full(&base, "alice", "alice@example.com").await;
         let app = create_initialised_repo(&base, &session, "app").await;
         let other = create_initialised_repo(&base, &session, "other").await;
         let mut fixture = Self {
@@ -29,6 +30,7 @@ impl Fixture {
             db,
             session,
             token: String::new(),
+            alice_id,
             ids: [app, other],
         };
         let token = fixture
@@ -194,4 +196,48 @@ async fn a_label_is_one_of_the_repository_the_request_was_let_in_to() {
         .map(|label| (label.name.as_str(), label.color.as_str()))
         .collect();
     assert_eq!(theirs, [(THEIRS, "#ff0000")], "the labels of the other");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_is_one_of_the_repository_the_request_was_let_in_to() {
+    use rg_db::entities::{pr_review, review_comment};
+
+    let f = Fixture::new().await;
+    let now = chrono::Utc::now();
+    for (repo_id, (_, mark)) in f.ids.into_iter().zip(Fixture::marked()) {
+        let pr_id = insert_pull_request(&f.db, repo_id, f.alice_id, 1).await;
+        let review = pr_review::ActiveModel {
+            pr_id: Set(pr_id),
+            repo_id: Set(repo_id),
+            reviewer_id: Set(f.alice_id),
+            action: Set("comment".to_string()),
+            body: Set(Some(mark.to_string())),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&f.db)
+        .await
+        .unwrap();
+        review_comment::ActiveModel {
+            review_id: Set(review.id),
+            pr_id: Set(pr_id),
+            author_id: Set(f.alice_id),
+            path: Set("README.md".to_string()),
+            line: Set(Some(1)),
+            body: Set(mark.to_string()),
+            commit_named: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(&f.db)
+        .await
+        .unwrap();
+    }
+
+    let own = vec![
+        ("the reviews", f.get("pulls/1/reviews")),
+        ("the comments on lines", f.get("pulls/1/comments")),
+    ];
+    assert_never_theirs(&f.db, f.ids, own, Vec::new()).await;
 }
