@@ -297,6 +297,7 @@ on:
   schedule:
     - cron: '0 3 * * *'
     - cron: '30 12 * * MON-FRI'
+      timezone: Europe/Prague
 jobs:
   audit:
     runs-on: ubuntu-latest
@@ -312,9 +313,17 @@ jobs:
   week both written without `*` match on *either*: `0 0 1 * MON` is the 1st and
   every Monday. `N/step` without a range reads as `N-<max>/step`, as Gitea reads
   it. Refused by name: the `@daily` family (GitHub does not accept it either), a
-  sixth field, values out of range, an entry key other than `cron`, an entry
-  longer than 255 bytes, and a schedule that can never fire (`0 0 30 2 *`).
-- **Times are UTC.**
+  sixth field, values out of range, an entry key other than `cron` and `timezone`, an
+  entry longer than 255 bytes with its time zone, and a schedule that can never fire (`0 0 30 2 *`).
+- **Times are UTC, or those of the entry's `timezone`,** a name of the IANA time zone
+  database such as `Europe/Prague`. Any other text there, an empty one too, is refused
+  with the key and the text. The rules of the zones are those the server was built with.
+  - *The clock is put forward:* an entry whose time is skipped fires at the moment the
+    clock changes, as on GitHub: `30 2 * * *` runs at 3:00 that night. It runs once,
+    however many of its times were skipped.
+  - *The clock is put back:* an hour comes twice. GitHub does not document what it does.
+    Here an entry with an hour of its own (`30 1 * * *`) runs the first time only, and
+    one whose hour begins with `*` (`30 * * * *`) runs both times.
 - **The schedule is the default branch's.** Entries on any other branch schedule
   nothing, and neither do a pull mirror's: its workflows are its upstream's,
   which is also why a mirror sync runs no `push` pipeline. A push to the default branch that adds, changes or removes an entry

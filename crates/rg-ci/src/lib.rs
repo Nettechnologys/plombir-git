@@ -5876,11 +5876,11 @@ pub fn scheduled_workflows(
             );
             continue;
         }
-        let crons = workflow.schedules();
-        if !crons.is_empty() {
+        let entries = workflow.schedules();
+        if !entries.is_empty() {
             schedules.push(rg_core::ci::WorkflowSchedule {
                 workflow: name.clone(),
-                crons,
+                entries,
             });
         }
     }
@@ -10476,7 +10476,13 @@ mod matrix_tests {
 
         assert_eq!(schedules.len(), 1, "{schedules:?}");
         assert_eq!(schedules[0].workflow, "nightly.yml");
-        assert_eq!(schedules[0].crons, vec!["0 3 * * *".to_string()]);
+        assert_eq!(
+            schedules[0].entries,
+            [rg_core::ci::ScheduleEntry {
+                cron: "0 3 * * *".into(),
+                timezone: None,
+            }]
+        );
     }
 
     /// The mode check must not swallow the case it sits in front of: an entry
@@ -15682,6 +15688,59 @@ jobs:
         }
         jobs.sort();
         assert_eq!(jobs, [vec!["backup/dump"], vec!["nightly/audit"]]);
+    }
+
+    /// card_1896cfed00da: an entry with a `timezone:` runs by the clock there, and beside
+    /// another with the same `cron:` it keeps its own place in the ledger. An entry given
+    /// another zone starts over.
+    #[tokio::test]
+    async fn an_entry_runs_by_the_clock_of_its_time_zone() {
+        let workflow = |entries: &str| {
+            format!("on:\n  schedule:\n{entries}jobs:\n  audit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ${{{{ github.event.schedule }}}}\n")
+        };
+        let both = workflow(
+            "    - cron: '0 3 * * *'\n    - cron: '0 3 * * *'\n      timezone: Europe/Prague\n",
+        );
+        let path = ".gitea/workflows/nightly.yml";
+        let fixture = fixture(&[(path, both.as_bytes())]).await;
+        let mut cache = rg_core::ci::schedule::ScheduleCache::default();
+        let mut ran = Vec::new();
+        // Summer time in Prague ends on 2026-10-25.
+        for now in [
+            "2026-10-24T00:00:00Z",
+            "2026-10-24T00:59:00Z",
+            "2026-10-24T01:00:30Z",
+            "2026-10-24T03:00:30Z",
+            "2026-10-26T01:00:30Z",
+            "2026-10-26T02:00:30Z",
+            "2026-10-26T03:00:30Z",
+        ] {
+            for run in fixture.pass(&mut cache, default_config(), now).await {
+                assert_eq!(run.cron, "0 3 * * *");
+                assert!(run.pipeline_id.is_some(), "{now}");
+                ran.push(format!("{}", run.tick.format("%dT%H:%M")));
+            }
+        }
+        // The first pass on the 26th still finds the ticks of the 25th.
+        assert_eq!(
+            ran,
+            ["24T01:00", "24T03:00", "25T03:00", "25T02:00", "26T02:00", "26T03:00"]
+        );
+        assert!(fixture
+            .pipelines()
+            .await
+            .iter()
+            .all(
+                |pipeline| pipeline.schedule_cron.as_deref() == Some("0 3 * * *")
+                    && pipeline.status != "failed"
+            ));
+
+        let moved = workflow("    - cron: '0 3 * * *'\n      timezone: Asia/Tokyo\n");
+        fixture.commit(&[(path, moved.as_bytes())]);
+        let mut pass = async |now| fixture.pass(&mut cache, default_config(), now).await.len();
+        assert_eq!(pass("2026-10-26T18:00:00Z").await, 0, "a new entry waits");
+        assert_eq!(pass("2026-10-27T03:00:00Z").await, 0);
+        assert_eq!(pass("2026-10-27T18:00:00Z").await, 1);
     }
 
     /// The default branch is the schedule. A push that removes an entry stops

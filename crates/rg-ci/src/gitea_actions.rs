@@ -136,7 +136,7 @@ pub struct WorkflowTriggerSingle {
     /// Not deserialized into a typed list: [`WorkflowTriggers`] is untagged, so
     /// a wrongly shaped entry would collapse into serde's context-free "did not
     /// match any variant", and an empty `schedule:` would read as absent.
-    /// [`schedule_crons`] judges the value instead, naming the entry and the
+    /// [`schedule_entries`] judges the value instead, naming the entry and the
     /// field it cannot honour.
     #[serde(default, deserialize_with = "deserialize_present_value")]
     pub schedule: Option<serde_json::Value>,
@@ -412,10 +412,12 @@ const MAX_CRON_BYTES: usize = 255;
 /// The `- cron:` entries of an `on: schedule` declaration, or the reason it
 /// cannot be run, naming the entry.
 ///
-/// GitHub gives an entry one key, `cron`. Anything else under it — and any
-/// value that is not a cron expression GitHub would accept — is refused here,
-/// where the file is read, rather than parsed and never fired.
-fn schedule_crons(value: &serde_json::Value) -> std::result::Result<Vec<String>, String> {
+/// GitHub gives an entry two keys, `cron` and `timezone`. Anything else under it —
+/// and any value GitHub would not accept there — is refused here, where the file is
+/// read, rather than parsed and never fired, or fired at another hour.
+fn schedule_entries(
+    value: &serde_json::Value,
+) -> std::result::Result<Vec<rg_core::ci::ScheduleEntry>, String> {
     // `schedule:` with nothing under it is an empty list, not an absent key.
     let entries = match value {
         serde_json::Value::Null => &[][..],
@@ -428,7 +430,7 @@ fn schedule_crons(value: &serde_json::Value) -> std::result::Result<Vec<String>,
             "schedule declares no `- cron:` entry, so nothing would ever run the workflow".into(),
         );
     }
-    let mut crons = Vec::with_capacity(entries.len());
+    let mut read = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let Some(entry) = entry.as_object() else {
             return Err(format!(
@@ -437,13 +439,13 @@ fn schedule_crons(value: &serde_json::Value) -> std::result::Result<Vec<String>,
         };
         let mut unknown = entry
             .keys()
-            .filter(|key| *key != "cron")
+            .filter(|key| !["cron", "timezone"].contains(&key.as_str()))
             .cloned()
             .collect::<Vec<_>>();
         unknown.sort();
         if !unknown.is_empty() {
             return Err(format!(
-                "schedule[{index}] has unsupported key(s) {}; an entry has only `cron`",
+                "schedule[{index}] has unsupported key(s) {}; an entry has only `cron` and `timezone`",
                 unknown.join(", ")
             ));
         }
@@ -460,9 +462,30 @@ fn schedule_crons(value: &serde_json::Value) -> std::result::Result<Vec<String>,
         }
         rg_core::ci::cron::CronSchedule::parse(cron)
             .map_err(|reason| format!("schedule[{index}].cron `{cron}`: {reason}"))?;
-        crons.push(cron.to_string());
+        let timezone = match entry.get("timezone") {
+            None => None,
+            Some(value) => {
+                let name = value
+                    .as_str()
+                    .ok_or_else(|| format!("schedule[{index}].timezone must be a string"))?;
+                rg_core::ci::cron::TimeZone::named(name)
+                    .map_err(|reason| format!("schedule[{index}].timezone `{name}`: {reason}"))?;
+                Some(name.to_string())
+            }
+        };
+        let entry = rg_core::ci::ScheduleEntry {
+            cron: cron.to_string(),
+            timezone,
+        };
+        if entry.key().len() > MAX_CRON_BYTES {
+            return Err(format!(
+                "schedule[{index}]: `cron` and `timezone` may be at most {MAX_CRON_BYTES} bytes \
+                 long together"
+            ));
+        }
+        read.push(entry);
     }
-    Ok(crons)
+    Ok(read)
 }
 
 /// `on:` names that are not events a producer emits.
@@ -3927,14 +3950,14 @@ impl GiteaWorkflow {
     ///
     /// The bare spellings — `on: schedule`, `on: [push, schedule]` — name the
     /// event and carry no `- cron:` entry, so nothing could ever say when to
-    /// run them. The mapped one is judged entry by entry by [`schedule_crons`].
+    /// run them. The mapped one is judged entry by entry by [`schedule_entries`].
     fn validate_schedule(&self) -> Result<()> {
         let bare = match &self.on {
             WorkflowTriggers::Simple(name) => name == SCHEDULE_TRIGGER,
             WorkflowTriggers::Array(names) => names.iter().any(|name| name == SCHEDULE_TRIGGER),
             WorkflowTriggers::Single(trigger) => {
                 if let Some(value) = &trigger.schedule {
-                    schedule_crons(value)
+                    schedule_entries(value)
                         .map_err(|reason| anyhow::anyhow!("invalid `on: schedule`: {reason}"))?;
                 }
                 false
@@ -3949,15 +3972,15 @@ impl GiteaWorkflow {
         Ok(())
     }
 
-    /// The `- cron:` entries this workflow declares, as written. Empty for a
+    /// The entries of `on: schedule` this workflow declares, as written. Empty for a
     /// workflow without `on: schedule`, and for one whose declaration
     /// [`Self::validate_supported_triggers`] refuses.
-    pub fn schedules(&self) -> Vec<String> {
+    pub fn schedules(&self) -> Vec<rg_core::ci::ScheduleEntry> {
         match &self.on {
             WorkflowTriggers::Single(trigger) => trigger
                 .schedule
                 .as_ref()
-                .and_then(|value| schedule_crons(value).ok())
+                .and_then(|value| schedule_entries(value).ok())
                 .unwrap_or_default(),
             _ => Vec::new(),
         }
@@ -3971,7 +3994,7 @@ impl GiteaWorkflow {
     /// exactly as it declares it — two files that both say `0 3 * * *` each get
     /// their own tick, and their own run.
     pub fn matches_schedule(&self, cron: &str) -> bool {
-        self.schedules().iter().any(|declared| declared == cron)
+        self.schedules().iter().any(|entry| entry.cron == cron)
     }
 
     /// Reject workflows that would otherwise appear successful after silently
@@ -9463,7 +9486,7 @@ pub struct GiteaStep {
         // A model that stops being reachable takes its keys out of `checked`
         // along with itself, so the key floor alone cannot tell "documented"
         // from "no longer looked at". Thirteen since `on: schedule` stopped
-        // being a struct: its one key, `cron`, is judged by `schedule_crons`
+        // being a struct: its keys, `cron` and `timezone`, are judged by `schedule_entries`
         // and pinned by `a_schedule_that_cannot_fire_as_written_is_refused_by_name`.
         assert!(
             models >= 13,
@@ -12319,8 +12342,24 @@ mod schedule_tests {
                 "schedule[0].cron is required",
             ),
             (
-                "on:\n  schedule:\n    - cron: '0 3 * * *'\n      timezone: Europe/Prague\n",
-                "schedule[0] has unsupported key(s) timezone",
+                "on:\n  schedule:\n    - cron: '0 3 * * *'\n      branch: main\n",
+                "schedule[0] has unsupported key(s) branch",
+            ),
+            (
+                "on:\n  schedule:\n    - cron: '0 3 * * *'\n    - cron: '0 3 * * *'\n      timezone: Europe/Prag\n",
+                "schedule[1].timezone `Europe/Prag`: it is no name of the IANA",
+            ),
+            (
+                "on:\n  schedule:\n    - cron: '0 3 * * *'\n      timezone: ''\n",
+                "schedule[0].timezone ``",
+            ),
+            (
+                "on:\n  schedule:\n    - cron: '0 3 * * *'\n      timezone:\n",
+                "schedule[0].timezone must be a string",
+            ),
+            (
+                "on:\n  schedule:\n    - cron: '0 3 * * *'\n      timezone: 2\n",
+                "schedule[0].timezone must be a string",
             ),
             (
                 "on:\n  schedule:\n    - cron: '0 3 * * *'\n    - cron: '@daily'\n",
@@ -12361,8 +12400,9 @@ mod schedule_tests {
         ))
         .unwrap();
         workflow.validate_supported_triggers().unwrap();
+        let crons = workflow.schedules().into_iter().map(|entry| entry.cron);
         assert_eq!(
-            workflow.schedules(),
+            crons.collect::<Vec<_>>(),
             ["0 3 * * *", "*/30 * * * MON-FRI"],
             "the entries are listed as written, in order"
         );

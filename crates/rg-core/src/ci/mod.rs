@@ -268,9 +268,28 @@ pub struct ScheduledRun<'a> {
 pub struct WorkflowSchedule {
     /// The file name under the commit's workflow directory.
     pub workflow: String,
-    /// Every `- cron:` value, as written, each already accepted by
-    /// [`cron::CronSchedule::parse`].
-    pub crons: Vec<String>,
+    pub entries: Vec<ScheduleEntry>,
+}
+
+/// One entry of `on: schedule`, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleEntry {
+    /// Already accepted by [`cron::CronSchedule::parse`].
+    pub cron: String,
+    /// Already accepted by [`cron::TimeZone::named`]. UTC without one.
+    pub timezone: Option<String>,
+}
+
+impl ScheduleEntry {
+    /// What the entry is known by in the ledger of ticks: two entries with one `cron` in
+    /// two zones are two. No `cron` ends with the name of a zone, for it would have six
+    /// fields.
+    pub fn key(&self) -> String {
+        match &self.timezone {
+            Some(timezone) => format!("{} {timezone}", self.cron.trim_end()),
+            None => self.cron.clone(),
+        }
+    }
 }
 
 /// A valid CI definition selected no work for this ref.
