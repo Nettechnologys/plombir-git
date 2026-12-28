@@ -228,17 +228,16 @@ pub fn checks_the_commit(trigger_type: &str) -> bool {
 /// Whether what waits to be merged is looked at again, now that `pipeline` has
 /// come to its status.
 ///
-/// A success may be the one a merge waited for. The merge queue also goes on
-/// after a group that has failed, was canceled or had every job skipped, and one that
-/// has failed may say so only by waiting for a person: the queue is what finds that out.
+/// They are whatever that status is, once nothing more happens to the pipeline by
+/// itself. A rule that names its checks may be content with a pipeline that ran
+/// nothing, or with the one job it names of a branch's pipeline that failed, was
+/// canceled or waits for a person; and the merge queue goes on after any of them.
+/// Whether a merge may take place is for the rule to say, not for this.
 pub fn moves_waiting_merges(pipeline: &rg_db::entities::pipeline::Model) -> bool {
-    match pipeline.status.as_str() {
-        "success" => checks_the_commit(&pipeline.trigger_type),
-        "failed" | "canceled" | "skipped" | "manual" | "waiting_approval" => {
-            pipeline.trigger_type == rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER
-        }
-        _ => false,
-    }
+    matches!(
+        pipeline.status.as_str(),
+        "success" | "failed" | "canceled" | "skipped" | "manual" | "waiting_approval"
+    ) && checks_the_commit(&pipeline.trigger_type)
 }
 
 /// The event a cron tick of `on: schedule` runs a workflow under.
