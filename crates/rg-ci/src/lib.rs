@@ -49,7 +49,7 @@ use crate::budget::Budget;
 use crate::job_row::{JobRow, Start};
 use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
-use rg_db::ops::pipeline_concurrency_ops::{EndedPipeline, Joining};
+use rg_db::ops::pipeline_concurrency_ops::{EndedPipeline, JobJoining, Joining};
 use rg_process::ci_condition::end_of_expression;
 use rg_process::ci_steps::named;
 use rg_process::step_text::{edit_pieces, is_no_code, TextPiece};
@@ -399,10 +399,11 @@ impl rg_core::ci::CiTrigger for CiEngine {
     fn decide_deferred_condition<'a>(
         &'a self,
         db: &'a sea_orm::DatabaseConnection,
+        repo_path: &'a std::path::Path,
         job: &'a rg_db::entities::pipeline_job::Model,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<EndedPipeline>>> + Send + 'a>>
     {
-        Box::pin(decide_deferred_condition(db, job, true))
+        Box::pin(decide_deferred_condition(db, repo_path, job, true))
     }
 
     fn trigger_pipeline<'a>(
@@ -1009,7 +1010,7 @@ async fn trigger_pipeline_sent_by_with_engine(
 ) -> Result<i64> {
     let started_for = &params;
     let TriggerPipelineParams {
-        by_hand: _,
+        by_hand,
         db,
         repo_root,
         repo_path,
@@ -1122,6 +1123,11 @@ async fn trigger_pipeline_sent_by_with_engine(
     validate_execution_semantics(&config)?;
     validate_runner_routing(&config, external_runners, engine.runner_labels())?;
     select_jobs_for_ref(&mut config, ref_name)?;
+    for job in config.jobs.values_mut() {
+        if let Some(group) = &mut job.concurrency {
+            group.by_hand = by_hand;
+        }
+    }
     // Held until every verdict about the client's file has been given, and still
     // before the first write.
     let (repo_owner, repo_name) = identity?;
@@ -3396,9 +3402,13 @@ async fn decide_scope(
 /// another caller already decided is left alone. Answers the pipelines that ended
 /// by it, for the caller's completion hooks: the job's own when the verdict
 /// finished it, and those of the others in the concurrency group the job joins.
+///
+/// A job that finds somebody in its group for a newer commit is canceled, and leaves
+/// them alone ([`late_run`]). `repo_path` is where that is read.
 /// `roll_up` is [`Joining::roll_up`], for those.
 pub async fn decide_deferred_condition(
     db: &sea_orm::DatabaseConnection,
+    repo_path: &std::path::Path,
     job: &rg_db::entities::pipeline_job::Model,
     roll_up: bool,
 ) -> Result<Vec<EndedPipeline>> {
@@ -3446,30 +3456,60 @@ pub async fn decide_deferred_condition(
         },
         None => None,
     };
-    let joining = group.as_ref().map(|(group, cancel_in_progress)| Joining {
-        group,
-        cancel_in_progress: *cancel_in_progress,
-        roll_up,
-    });
+    let by_hand = held.concurrency.as_ref().is_some_and(|group| group.by_hand);
     let environment = held.environment.as_deref();
-    let released =
-        pipeline_condition_ops::release_deferred_job(db, job, joining, |tx| async move {
-            let attached = async {
-                if let Some(name) = environment {
-                    let found =
-                        resolve_job_environment(&tx, pipeline.repo_id, &job.name, name).await?;
-                    rg_db::ops::ci_environment_ops::attach_job(&tx, job.id, Some(&found), name)
-                        .await?;
-                }
-                Ok(())
+    let pipeline = &pipeline;
+    let mut looks = 0;
+    let released = loop {
+        looks += 1;
+        let seen = match &group {
+            Some((group, _)) if !by_hand => {
+                Some(late_run::look_for_job(db, repo_path, pipeline, group).await?)
             }
+            _ => None,
+        };
+        let joining = group
+            .as_ref()
+            .map(|(group, cancel_in_progress)| JobJoining {
+                joining: Joining {
+                    group,
+                    cancel_in_progress: *cancel_in_progress,
+                    roll_up,
+                },
+                seen: seen.as_ref(),
+                looks_again: looks < late_run::LOOKS,
+            });
+        let tried =
+            pipeline_condition_ops::release_deferred_job(db, job, joining, |tx| async move {
+                let attached = async {
+                    if let Some(name) = environment {
+                        let found =
+                            resolve_job_environment(&tx, pipeline.repo_id, &job.name, name).await?;
+                        rg_db::ops::ci_environment_ops::attach_job(&tx, job.id, Some(&found), name)
+                            .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                (tx, attached)
+            })
             .await;
-            (tx, attached)
-        })
-        .await;
+        if !matches!(tried, Ok(Release::Unseen)) {
+            break tried;
+        }
+    };
     match released {
         Ok(Release::Released(ended)) => Ok(ended),
-        Ok(Release::Gone) => Ok(Vec::new()),
+        // The last look joins whoever has come, so there is no other than `Gone`.
+        Ok(Release::Gone | Release::Unseen) => Ok(Vec::new()),
+        Ok(Release::Late(newer)) => {
+            let group = group.as_ref().map_or("", |(group, _)| group);
+            settle(
+                "canceled",
+                late_run::job_came_late(group, newer, &pipeline.ref_name),
+            )
+            .await
+        }
         Ok(Release::Never(reason)) => settle("failed", not_started(format!("{reason}."))).await,
         Err(error)
             if error
@@ -18675,9 +18715,14 @@ jobs:
             .await
             .unwrap()
         {
-            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
-                .await
-                .unwrap();
+            rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                &held,
+            )
+            .await
+            .unwrap();
         }
         assert_eq!(pick().await.map(|job| job.name), None);
         for job in rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
@@ -19513,13 +19558,17 @@ jobs:
             .await
             .unwrap();
         assert_eq!(ready.len(), 1);
-        let finished =
-            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &ready[0])
-                .await
-                .unwrap()
-                .pop()
-                .expect("the pipeline has nothing left to run")
-                .pipeline;
+        let finished = rg_core::ci::CiTrigger::decide_deferred_condition(
+            &CiEngine::new(),
+            &db,
+            std::path::Path::new(""),
+            &ready[0],
+        )
+        .await
+        .unwrap()
+        .pop()
+        .expect("the pipeline has nothing left to run")
+        .pipeline;
         assert_eq!(
             (finished.id, finished.status.as_str()),
             (pipeline_id, "failed")
@@ -21493,9 +21542,14 @@ jobs:
                 .await
                 .unwrap()
             {
-                rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
-                    .await
-                    .unwrap();
+                rg_core::ci::CiTrigger::decide_deferred_condition(
+                    &CiEngine::new(),
+                    &db,
+                    std::path::Path::new(""),
+                    &held,
+                )
+                .await
+                .unwrap();
             }
             assert_eq!(pick().await.as_deref(), Some(name));
             let row = job(name).await;
@@ -21530,9 +21584,14 @@ jobs:
             .await
             .unwrap()
         {
-            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
-                .await
-                .unwrap();
+            rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                &held,
+            )
+            .await
+            .unwrap();
         }
         let report = job("build/report").await;
         assert_eq!(report.status, "skipped", "{:?}", report.log);
@@ -21788,6 +21847,7 @@ jobs:
                                 rg_core::ci::CiTrigger::decide_deferred_condition(
                                     &CiEngine::new(),
                                     &db,
+                                    std::path::Path::new(""),
                                     job,
                                 )
                                 .await
@@ -21870,9 +21930,14 @@ jobs:
                         .await
                         .unwrap()
                 {
-                    rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
-                        .await
-                        .unwrap();
+                    rg_core::ci::CiTrigger::decide_deferred_condition(
+                        &CiEngine::new(),
+                        &db,
+                        std::path::Path::new(""),
+                        &held,
+                    )
+                    .await
+                    .unwrap();
                 }
             };
             let status = || async {
@@ -21999,9 +22064,14 @@ jobs:
             .await
             .unwrap()
         {
-            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
-                .await
-                .unwrap();
+            rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                &held,
+            )
+            .await
+            .unwrap();
         }
         let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&db, pipeline_id)
             .await
@@ -22166,12 +22236,15 @@ jobs:
         held_ids.sort_unstable();
         assert_eq!(ready_ids, held_ids);
         for held in &ready {
-            assert!(
-                rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, held)
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                held
+            )
+            .await
+            .unwrap()
+            .is_empty());
         }
         let reread = |id: i64| {
             let db = db.clone();
@@ -22195,9 +22268,14 @@ jobs:
 
         // Deciding again changes nothing.
         for held in &ready {
-            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, held)
-                .await
-                .unwrap();
+            rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                held,
+            )
+            .await
+            .unwrap();
         }
         assert_eq!(reread(deploy.id).await.status, "waiting_approval");
         assert_eq!(reread(preview.id).await.status, "skipped");
@@ -23294,6 +23372,7 @@ jobs:
             assert!(rg_core::ci::CiTrigger::decide_deferred_condition(
                 &CiEngine::new(),
                 &db,
+                std::path::Path::new(""),
                 &held
             )
             .await

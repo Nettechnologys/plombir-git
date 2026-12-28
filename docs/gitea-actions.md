@@ -2218,6 +2218,10 @@ jobs:
 - One job or pipeline of a group is at work and one waits at most. A newer one takes
   the place of the one that waited. With `cancel-in-progress` it also cancels the one
   at work: a job alone, or a pipeline whole.
+- A job of an older commit that comes to its group after one of a newer commit, or after
+  a pipeline of it, is `canceled` and leaves the newer one alone, however long its own
+  pipeline has been there. That is of the same branch, tag or pull request and the same
+  event; a run that a person starts or retries takes its place whatever its commit is.
 - A job canceled by its group is `canceled`, with the reason in its log, and for the
   jobs that need it `needs.<job>.result` is `cancelled`: they are skipped unless their
   `if:` says otherwise, as with `always()`. The other jobs of the pipeline go on. The

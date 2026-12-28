@@ -56,10 +56,10 @@ impl Stand {
                 // Published only: the runner below is driven and awaited.
                 external_runners: true,
                 allow_host_runner: false,
-                by_hand: false,
                 jwt_secret: Some("secret"),
                 encryption_key: Some("secret"),
                 external_url: None,
+                by_hand: false,
             },
             &CiNotifications::default(),
         )

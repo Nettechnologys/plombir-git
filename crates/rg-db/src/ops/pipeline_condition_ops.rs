@@ -17,7 +17,7 @@ use sea_orm::{
 };
 
 use crate::entities::{pipeline, pipeline_job, pipeline_stage};
-use crate::ops::pipeline_concurrency_ops::{self, EndedPipeline, Joined, Joining};
+use crate::ops::pipeline_concurrency_ops::{self, EndedPipeline, JobJoining, Joined};
 use crate::ops::pipeline_ops;
 
 /// Hold a job until its stage is reached: `decision` is what decides then
@@ -98,6 +98,12 @@ pub enum Release {
     Released(Vec<EndedPipeline>),
     /// Another caller had decided the job.
     Gone,
+    /// This pipeline is in the job's concurrency group for a newer commit. The job is
+    /// held still, and nothing is written.
+    Late(i64),
+    /// Somebody is in the group whom [`JobJoining::seen`] does not know. The job is
+    /// held still, and nothing is written.
+    Unseen,
     /// The job would wait for its concurrency group for ever, for this reason. It
     /// is held still, and nothing is written.
     Never(String),
@@ -119,7 +125,7 @@ pub enum Release {
 pub async fn release_deferred_job<F, Fut>(
     db: &DatabaseConnection,
     job: &pipeline_job::Model,
-    joining: Option<Joining<'_>>,
+    joining: Option<JobJoining<'_>>,
     on_release: F,
 ) -> Result<Release>
 where
@@ -164,7 +170,7 @@ async fn take_hold(
     tx: &DatabaseTransaction,
     job: &pipeline_job::Model,
     stage: &pipeline_stage::Model,
-    joining: Option<Joining<'_>>,
+    joining: Option<JobJoining<'_>>,
 ) -> Result<Release> {
     let queue = match joining {
         Some(joining) => {
@@ -175,7 +181,7 @@ async fn take_hold(
                 tx,
                 repo_id,
                 stage.pipeline_id,
-                joining.group,
+                joining.joining.group,
             );
             Some((queue.await?, joining))
         }
@@ -208,8 +214,10 @@ async fn take_hold(
         return Ok(Release::Released(Vec::new()));
     };
     Ok(
-        match pipeline_concurrency_ops::join(tx, queue, job.id, joining).await? {
+        match pipeline_concurrency_ops::join(tx, queue, job, joining).await? {
             Joined::In(ended) => Release::Released(ended),
+            Joined::Late(newer) => Release::Late(newer),
+            Joined::Unseen => Release::Unseen,
             Joined::Never(reason) => Release::Never(reason),
         },
     )
@@ -218,8 +226,8 @@ async fn take_hold(
 /// Finish a held job that is not to run, as `outcome`, with `log` saying why,
 /// and roll its stage and pipeline up: `skipped` for a held job whose `if:` is
 /// false or one of whose needed jobs was skipped, or a matrix placeholder whose
-/// needed job was; `failed` for a condition that has no answer. Both holds are
-/// cleared: a finished row is never expanded or decided again. A failed one is
+/// needed job was; `failed` for a condition that has no answer; `canceled` for one
+/// that came late to its concurrency group. Both holds are cleared: a finished row is never expanded or decided again. A failed one is
 /// no longer allowed to fail: `continue-on-error` is about what a job runs, and
 /// this one never ran. It cancels the other variants of its matrix like one that
 /// ran and failed.
@@ -232,8 +240,8 @@ pub async fn settle_held_job(
     log: &str,
 ) -> Result<Option<pipeline::Model>> {
     anyhow::ensure!(
-        matches!(outcome, "skipped" | "failed"),
-        "a held job finishes skipped or failed, not {outcome}"
+        matches!(outcome, "skipped" | "failed" | "canceled"),
+        "a held job finishes skipped, failed or canceled, not {outcome}"
     );
     let stage = pipeline_ops::get_stage_by_id(db, job.stage_id)
         .await?

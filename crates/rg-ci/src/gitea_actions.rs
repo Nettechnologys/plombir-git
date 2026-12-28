@@ -1837,6 +1837,8 @@ impl GiteaConcurrency {
             },
             // Known where the file is.
             workflow: String::new(),
+            // Known where the run is.
+            by_hand: false,
         }
     }
 

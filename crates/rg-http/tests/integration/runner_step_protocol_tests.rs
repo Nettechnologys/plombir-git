@@ -834,6 +834,7 @@ impl rg_core::ci::CiTrigger for SkippingEngine {
     fn decide_deferred_condition<'a>(
         &'a self,
         db: &'a rg_db::DatabaseConnection,
+        _repo_path: &'a std::path::Path,
         job: &'a rg_db::entities::pipeline_job::Model,
     ) -> std::pin::Pin<
         Box<

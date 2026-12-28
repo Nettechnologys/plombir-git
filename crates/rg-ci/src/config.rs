@@ -214,6 +214,9 @@ pub(crate) struct JobGroup {
     pub(crate) cancel_in_progress: String,
     /// `github.workflow`, for both.
     pub(crate) workflow: String,
+    /// Whether a person asked for the run: its job takes its place in the group whatever
+    /// is there ([`rg_core::ci::TriggerPipelineParams::by_hand`]).
+    pub(crate) by_hand: bool,
 }
 
 /// One call of a reusable workflow: what decides whether it is made. Read by

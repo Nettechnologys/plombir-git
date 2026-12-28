@@ -3882,42 +3882,6 @@ pub async fn count_active_pipelines(db: &DatabaseConnection, repo_id: i64) -> Re
     Ok(count)
 }
 
-/// Find active pipelines belonging to a `concurrency.group`.
-///
-/// This is the question `concurrency:` actually asks, and it is not the same
-/// question as "what else is running on this branch" (card_4c5214698ae9). A
-/// fixed group such as `deploy-production` is shared *across* refs and must
-/// serialize across them; two workflows that declare different groups on one ref
-/// must not touch each other's pipelines.
-///
-/// A `NULL` group can never match: a workflow that declared no `concurrency:`
-/// block is not part of anyone's group, so it is neither waited for nor
-/// cancelled. `Column::ConcurrencyGroup.eq(group)` is already `NULL`-safe in SQL
-/// — `NULL = 'x'` is unknown, not true — but the guarantee is stated here
-/// because it is the half of the fix that prevents *over*-cancelling.
-///
-/// Two spellings of one group have one [`concurrency_key`], which is what is
-/// compared.
-pub async fn find_active_pipelines_by_group(
-    db: &impl ConnectionTrait,
-    repo_id: i64,
-    group: &str,
-) -> Result<Vec<pipeline::Model>> {
-    pipeline::Entity::find()
-        .filter(pipeline::Column::RepoId.eq(repo_id))
-        .filter(pipeline::Column::ConcurrencyKey.eq(concurrency_key(group)))
-        .filter(pipeline::Column::Status.is_in([
-            "pending",
-            "running",
-            "manual",
-            "waiting_approval",
-        ]))
-        .order_by_asc(pipeline::Column::Id)
-        .all(db)
-        .await
-        .context("db: find active pipelines by concurrency group")
-}
-
 /// Whether a push of `commit_sha` to `ref_name` has had its pipeline, whatever
 /// became of it.
 pub async fn push_pipeline_exists(

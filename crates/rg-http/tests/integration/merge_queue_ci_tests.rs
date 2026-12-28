@@ -2453,6 +2453,9 @@ async fn a_failed_merge_group_wakes_its_queue() {
 /// published needs all of them.
 const SHIPS: &str = "on:\n  merge_group:\n  workflow_dispatch:\n    inputs:\n      apart:\n        type: string\njobs:\n  ship:\n    strategy:\n      matrix:\n        n: [1, 2, 3]\n    concurrency: ship${{ inputs.apart && matrix.n }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ship\n  publish:\n    needs: ship\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo publish\n";
 
+/// `ship` comes to its group once `test` has passed.
+const TESTS_AND_SHIPS: &str = "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo test\n  ship:\n    needs: test\n    concurrency:\n      group: ship\n      cancel-in-progress: true\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ship\n";
+
 /// One job, of a group.
 const DEPLOYS: &str = "on: [merge_group, workflow_dispatch]\njobs:\n  deploy:\n    concurrency: deploy\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo deploy\n";
 
@@ -2754,4 +2757,61 @@ async fn a_merge_group_whose_waiting_job_is_replaced_wakes_its_queue() {
     for pipeline in [holder, last] {
         assert_eq!(fixture.pipeline_status(pipeline).await, "success");
     }
+}
+
+/// The tests of the first of two pushes take longer. Its job comes to the concurrency
+/// group while that of the second is at work, and leaves it alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_of_an_older_push_leaves_the_one_of_a_newer_push_at_work() {
+    let owner = "group-late-job";
+    let fixture = served_by_runners(owner, TESTS_AND_SHIPS).await;
+    let (mut one, mut two) = (fixture.runner("one").await, fixture.runner("two").await);
+    let mut attempts = Vec::new();
+    for (runner, path) in [(&mut one, "first"), (&mut two, "second")] {
+        let written = reqwest::Client::new()
+            .post(format!(
+                "{}/api/v1/repos/{owner}/group/contents/{path}",
+                fixture.base
+            ))
+            .bearer_auth(&fixture.token)
+            .json(&serde_json::json!({ "branch": "feature", "content": path, "message": path }))
+            .send()
+            .await
+            .unwrap();
+        assert!(written.status().is_success(), "{}", written.status());
+        let handed = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(handed) = fixture.hand_out(runner).await {
+                    break handed;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let (name, attempt) = handed.await.expect("the push has a pipeline");
+        assert_eq!(name, "test");
+        attempts.push(attempt);
+    }
+    let (first, second) = (one.pipeline_id, two.pipeline_id);
+    assert!(first < second);
+
+    fixture.passes(&two, attempts[1]).await;
+    let (name, _) = fixture.hand_out(&mut two).await.expect("the newer job");
+    assert_eq!((name.as_str(), two.pipeline_id), ("ship", second));
+    fixture.passes(&one, attempts[0]).await;
+    assert_eq!(
+        fixture.hand_out(&mut one).await,
+        None,
+        "the older one is late"
+    );
+
+    let of = |name: &str, status: &str| (name.to_owned(), status.to_owned(), None);
+    assert_eq!(
+        fixture.shown(owner, first).await,
+        [of("test", "success"), of("ship", "canceled")]
+    );
+    assert_eq!(fixture.pipeline_status(first).await, "canceled");
+    assert_eq!(
+        fixture.shown(owner, second).await,
+        [of("test", "success"), of("ship", "running")]
+    );
 }

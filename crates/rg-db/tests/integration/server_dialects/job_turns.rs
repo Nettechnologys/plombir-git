@@ -3,7 +3,7 @@
 use rg_db::entities::{pipeline, pipeline_job, pipeline_job_turn, runner_job_stop};
 use rg_db::ops::pipeline_concurrency_ops::{
     self as groups, begin_joining, has_stopped, jobs_wait_for, make_room_for_a_pipeline, waits_for,
-    EndedPipeline, Joining,
+    EndedPipeline, JobJoining, Joining, Seen,
 };
 use rg_db::ops::pipeline_condition_ops::{release_deferred_job, set_deferred_condition, Release};
 use rg_db::sea_orm::PaginatorTrait;
@@ -121,7 +121,23 @@ impl Repository {
 
     /// Release a held job, into a group when it has one.
     async fn release(&self, id: i64, joining: Option<Joining<'_>>) -> Release {
+        self.release_as(id, joining, None, false).await
+    }
+
+    /// With what was seen of the group before.
+    async fn release_as(
+        &self,
+        id: i64,
+        joining: Option<Joining<'_>>,
+        seen: Option<&Seen>,
+        looks_again: bool,
+    ) -> Release {
         let held = self.job(id).await;
+        let joining = joining.map(|joining| JobJoining {
+            joining,
+            seen,
+            looks_again,
+        });
         release_deferred_job(&self.db, &held, joining, |tx| async move { (tx, Ok(())) })
             .await
             .expect("release a job")
@@ -601,5 +617,62 @@ impl Repository {
             .expect("read a stage")
             .expect("the stage is there")
             .pipeline_id
+    }
+}
+
+/// A job is about to join a group that one of a newer commit has come to since git was
+/// read. It is told so, and leaves the group alone once it knows.
+#[tokio::test]
+async fn a_job_leaves_a_group_to_one_of_a_newer_commit_on_every_backend() {
+    let ours = fixture().await;
+    let repository = Repository::of(&ours);
+    for cancels in [true, false] {
+        let group = format!("late-{cancels}");
+        let (older, jobs) = repository.pipeline(None, 1).await;
+        let (newer, newer_jobs) = repository.pipeline(None, 1).await;
+        pipeline::Entity::update_many()
+            .col_expr(
+                pipeline::Column::CommitSha,
+                rg_db::sea_orm::sea_query::Expr::value("2".repeat(40)),
+            )
+            .filter(pipeline::Column::Id.eq(newer))
+            .exec(&repository.db)
+            .await
+            .expect("give a pipeline another commit");
+        let joining = Some(joining(&group, cancels));
+        let nobody = Seen::default();
+        repository.join(newer_jobs[0], &group, cancels).await;
+
+        let release = repository
+            .release_as(jobs[0], joining, Some(&nobody), true)
+            .await;
+        assert!(matches!(release, Release::Unseen), "{release:?}");
+        let seen = Seen {
+            others: vec![newer],
+            newer: vec![newer],
+        };
+        let release = repository
+            .release_as(jobs[0], joining, Some(&seen), false)
+            .await;
+        assert!(
+            matches!(release, Release::Late(by) if by == newer),
+            "{release:?}"
+        );
+        assert!(repository.job(jobs[0]).await.deferred_condition.is_some());
+        assert_eq!(repository.job(newer_jobs[0]).await.status, "pending");
+        assert_eq!(repository.status(newer).await, "pending");
+
+        // The newer one was looked at, and is not newer after all.
+        let seen = Seen {
+            others: vec![newer],
+            newer: Vec::new(),
+        };
+        let release = repository
+            .release_as(jobs[0], joining, Some(&seen), true)
+            .await;
+        assert!(matches!(release, Release::Released(_)), "{release:?}");
+        let left = if cancels { "canceled" } else { "pending" };
+        assert_eq!(repository.job(newer_jobs[0]).await.status, left);
+        assert_eq!(repository.status(older).await, "pending");
     }
 }

@@ -404,6 +404,104 @@ pub(crate) fn has_its_turn() -> SimpleExpr {
         .and(Expr::exists(jobs).not())
 }
 
+/// What a pipeline is run for. Another one of the same event for another commit of the
+/// same ref does the same work, and makes up for it if its commit is newer. Another
+/// event starts other workflows, and so does another entry of the schedule.
+#[derive(Clone, Copy, Debug)]
+pub struct Errand<'a> {
+    pub commit_sha: &'a str,
+    pub ref_name: &'a str,
+    pub trigger_type: &'a str,
+    pub schedule_workflow: Option<&'a str>,
+    pub schedule_cron: Option<&'a str>,
+}
+
+impl<'a> From<&'a pipeline::Model> for Errand<'a> {
+    fn from(pipeline: &'a pipeline::Model) -> Self {
+        Self {
+            commit_sha: &pipeline.commit_sha,
+            ref_name: &pipeline.ref_name,
+            trigger_type: &pipeline.trigger_type,
+            schedule_workflow: pipeline.schedule_workflow.as_deref(),
+            schedule_cron: pipeline.schedule_cron.as_deref(),
+        }
+    }
+}
+
+/// The pipelines in the queue of `group`, themselves or with a job, that are on
+/// `errand` for another commit, with that commit, by id.
+pub async fn others_on_errand(
+    db: &impl ConnectionTrait,
+    repo_id: i64,
+    group: &str,
+    errand: Errand<'_>,
+) -> Result<Vec<(i64, String)>> {
+    let members = members(db, repo_id, &concurrency_key(group)).await?;
+    others_among(db, &members, errand).await
+}
+
+async fn others_among(
+    db: &impl ConnectionTrait,
+    members: &[Member],
+    errand: Errand<'_>,
+) -> Result<Vec<(i64, String)>> {
+    let ids: BTreeSet<i64> = members.iter().map(|member| member.pipeline_id).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pipelines = pipeline::Entity::find()
+        .filter(pipeline::Column::Id.is_in(ids))
+        .order_by_asc(pipeline::Column::Id)
+        .all(db)
+        .await
+        .context("db: read the pipelines of a concurrency group")?;
+    Ok(pipelines
+        .into_iter()
+        .filter(|other| {
+            let other = Errand::from(other);
+            other.ref_name == errand.ref_name
+                && other.commit_sha != errand.commit_sha
+                && other.trigger_type == errand.trigger_type
+                && other.schedule_workflow == errand.schedule_workflow
+                && other.schedule_cron == errand.schedule_cron
+        })
+        .map(|other| (other.id, other.commit_sha))
+        .collect())
+}
+
+/// The [others](others_on_errand) as they were when git was read for them, which is
+/// before the group is locked.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    pub others: Vec<i64>,
+    /// Those of them that are for a newer commit.
+    pub newer: Vec<i64>,
+}
+
+/// How somebody who joins a group stands to the [others](others_on_errand) there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    InTime,
+    /// This pipeline is for a newer commit.
+    Late(i64),
+    /// One has come that was not [seen](Seen).
+    Unseen,
+}
+
+impl Seen {
+    /// `others` are those that are there now, under the group's lock.
+    pub fn compare(&self, others: &[(i64, String)]) -> Standing {
+        let newer = others.iter().rev().find(|(id, _)| self.newer.contains(id));
+        if let Some((id, _)) = newer {
+            return Standing::Late(*id);
+        }
+        if others.iter().any(|(id, _)| !self.others.contains(id)) {
+            return Standing::Unseen;
+        }
+        Standing::InTime
+    }
+}
+
 /// Somebody in the queue of a group: a pipeline, or a job of one.
 #[derive(Clone, Copy, Debug)]
 struct Member {
@@ -630,6 +728,13 @@ pub async fn finished_ahead_of(
         .context("db: find the finished pipelines of a concurrency group")
 }
 
+/// What the log of a job says that came late to `group`, for `reason`.
+pub fn came_late(group: &str, reason: &str) -> String {
+    format!(
+        "Canceled before it started: it came late to the concurrency group '{group}'; {reason}."
+    )
+}
+
 /// Cancel `pipeline_id`, which the caller has added to `group` in this transaction, for
 /// `reason`: it came late and is not to run.
 pub async fn give_way(
@@ -638,9 +743,7 @@ pub async fn give_way(
     group: &str,
     reason: &str,
 ) -> Result<()> {
-    let reason = format!(
-        "Canceled before it started: it came late to the concurrency group '{group}'; {reason}."
-    );
+    let reason = came_late(group, reason);
     pipeline_ops::cancel_waiting_pipeline_in_transaction(db, pipeline_id, &reason)
         .await
         .with_context(|| format!("db: cancel late pipeline {pipeline_id}"))?;
@@ -673,6 +776,17 @@ pub struct Joining<'a> {
     /// Whether to roll up the pipeline of a job canceled alone. The embedded
     /// runner does it itself as it walks its pipeline, and tells about the end.
     pub roll_up: bool,
+}
+
+/// How a job joins a concurrency group.
+#[derive(Clone, Copy, Debug)]
+pub struct JobJoining<'a> {
+    pub joining: Joining<'a>,
+    /// Whom the job leaves alone if they are for a newer commit. `None` for a run that
+    /// a person asked for: it takes its place whatever is there.
+    pub seen: Option<&'a Seen>,
+    /// Whether to come back with [`Joined::Unseen`], or join all the same.
+    pub looks_again: bool,
 }
 
 /// Make room in the queue of a group for one more pipeline: cancel the ones that
@@ -865,11 +979,16 @@ pub(crate) struct Queue {
 pub(crate) enum Joined {
     /// The job is in the queue, and these ended by it.
     In(Vec<EndedPipeline>),
+    /// This pipeline is in the group for a newer commit. Nothing is written.
+    Late(i64),
+    /// Somebody is there who was not [seen](Seen). Nothing is written.
+    Unseen,
     /// It would wait for ever, for this reason. Nothing is written.
     Never(String),
 }
 
-/// Put a job into the queue of a group: at once at its head when nobody is
+/// Put a job into the queue of a group, unless somebody is there for a newer commit
+/// ([`JobJoining::seen`]): at once at its head when nobody is
 /// there, else behind the one that holds it, in the place of whoever waited.
 ///
 /// Refused when the job would wait for itself. That is a job of the group its own
@@ -882,9 +1001,14 @@ pub(crate) enum Joined {
 pub(crate) async fn join(
     tx: &DatabaseTransaction,
     queue: Queue,
-    job_id: i64,
-    joining: Joining<'_>,
+    job: &pipeline_job::Model,
+    how: JobJoining<'_>,
 ) -> Result<Joined> {
+    let JobJoining {
+        joining,
+        seen,
+        looks_again,
+    } = how;
     let Queue {
         repo_id,
         pipeline_id,
@@ -900,6 +1024,16 @@ pub(crate) async fn join(
             "its concurrency group '{group}' is the one of its own pipeline, which holds it until \
              every job has finished: the job would wait for itself. Give one of them another group"
         )));
+    }
+    if let Some(seen) = seen {
+        let own = pipeline_ops::get_pipeline(tx, pipeline_id)
+            .await?
+            .with_context(|| format!("the pipeline of job {} is gone", job.id))?;
+        match seen.compare(&others_among(tx, &members, Errand::from(&own)).await?) {
+            Standing::Late(newer) => return Ok(Joined::Late(newer)),
+            Standing::Unseen if looks_again => return Ok(Joined::Unseen),
+            Standing::Unseen | Standing::InTime => {}
+        }
     }
     if !joining.cancel_in_progress {
         if let Some(holder) = members.first().filter(|member| member.job_id.is_none()) {
@@ -934,7 +1068,7 @@ pub(crate) async fn join(
         .await
         .context("db: find the last job of a concurrency group")?;
     let turn = pipeline_job_turn::ActiveModel {
-        job_id: Set(job_id),
+        job_id: Set(job.id),
         pipeline_id: Set(pipeline_id),
         repo_id: Set(repo_id),
         concurrency_key: Set(key),

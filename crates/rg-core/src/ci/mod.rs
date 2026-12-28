@@ -1281,7 +1281,8 @@ pub trait CiTrigger: Send + Sync {
     ///
     /// Answers the pipelines that ended by it: the job's own when that verdict
     /// finished it, and those of the others in the concurrency group the job
-    /// joined. The caller owes each what follows its end.
+    /// joined. The caller owes each what follows its end. `repo_path` is the
+    /// repository on disk.
     ///
     /// Fails loudly by default, for the reason
     /// [`Self::expand_deferred_matrix`] does: a silent no-op would leave the
@@ -1290,6 +1291,7 @@ pub trait CiTrigger: Send + Sync {
     fn decide_deferred_condition<'a>(
         &'a self,
         _db: &'a DatabaseConnection,
+        _repo_path: &'a Path,
         _job: &'a rg_db::entities::pipeline_job::Model,
     ) -> Pin<
         Box<

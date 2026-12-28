@@ -1551,7 +1551,9 @@ impl PipelineRunner {
         )
         .await?;
         for job in &held {
-            let ended = crate::decide_deferred_condition(&self.db_write, job, false).await?;
+            let ended =
+                crate::decide_deferred_condition(&self.db_write, &self.repo_path, job, false)
+                    .await?;
             let (own, others): (Vec<_>, Vec<_>) = ended
                 .into_iter()
                 .partition(|ended| ended.pipeline.id == self.pipeline_id);
