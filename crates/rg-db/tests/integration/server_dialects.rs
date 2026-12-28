@@ -287,7 +287,8 @@ async fn a_live_log_takes_each_piece_once_while_its_attempt_runs_on_every_backen
             }
             "handed back" => assert!(pipeline_ops::hand_back_active_job(db, id)
                 .await
-                .expect("hand back")),
+                .expect("hand back")
+                .is_queued()),
             _ => {
                 let said = pipeline_ops::end_live_job_log(db, id, 1, "no more")
                     .await
@@ -448,7 +449,8 @@ async fn a_variant_canceled_by_fail_fast_keeps_its_live_log_on_every_backend() {
     // Its second attempt has shown nothing yet.
     assert!(pipeline_ops::hand_back_active_job(db, again)
         .await
-        .expect("hand it back"));
+        .expect("hand it back")
+        .is_queued());
     assert!(pipeline_ops::start_job_if_active(db, again, None)
         .await
         .expect("start it again"));

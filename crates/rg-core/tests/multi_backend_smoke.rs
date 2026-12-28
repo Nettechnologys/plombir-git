@@ -39,7 +39,9 @@ async fn retire_as_read(db: &DatabaseConnection, runner_id: i64) -> anyhow::Resu
     let runner = rg_db::ops::runner_ops::find_by_id(db, runner_id)
         .await?
         .expect("the runner is there");
-    rg_db::ops::runner_ops::retire_unreachable_runner(db, runner_id, runner.last_seen_at).await
+    rg_db::ops::runner_ops::retire_unreachable_runner(db, runner_id, runner.last_seen_at)
+        .await
+        .map(|settled| settled.map(|settled| settled.handed_back))
 }
 
 /// Wait until this process has the file at `path` open `times` times: whoever is to
@@ -895,7 +897,8 @@ async fn exercise_lost_runner_job_contract(db: &DatabaseConnection, repo_id: i64
         if attempt == 1 {
             assert!(pipeline_ops::hand_back_unstarted_job(db, &assigned)
                 .await
-                .expect("hand the unread job back"));
+                .expect("hand the unread job back")
+                .is_queued());
         }
     }
     assert!(
@@ -920,7 +923,8 @@ async fn exercise_lost_runner_job_contract(db: &DatabaseConnection, repo_id: i64
     // A stop that does not name it leaves it.
     assert!(runner_ops::stop_runner_holding(db, runner_id, &[])
         .await
-        .expect("stop the runner"));
+        .expect("stop the runner")
+        .is_some());
     let later = chrono::Utc::now().naive_utc() + chrono::Duration::minutes(1);
     let open = pipeline_ops::open_jobs_of_runner(db, runner_id, Some(later))
         .await
@@ -10602,7 +10606,9 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
                         )
                         .await
                     }
-                    "handed back" => pipeline_ops::hand_back_active_job(&db, job.id).await,
+                    "handed back" => pipeline_ops::hand_back_active_job(&db, job.id)
+                        .await
+                        .map(|handed_back| handed_back.is_queued()),
                     _ => retire_as_read(&db, runner_id)
                         .await
                         .map(|handed_back| handed_back > Some(0)),
@@ -10691,6 +10697,30 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
     );
     assert!(ending.await.unwrap().unwrap(), "the run was ended");
     ended_whole(crossing, run.id, attempt.id, job.id).await;
+
+    // Nobody is in the way: whoever hands the job back is told how its pipeline
+    // ended, and only the first of them.
+    let (_, _, pipeline, job) = queue_run("handed back alone").await;
+    assert!(pipeline_ops::assign_job(&db, job.id, runner.id)
+        .await
+        .unwrap());
+    let assigned = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+    let first = pipeline_ops::hand_back_unstarted_job(&db, &assigned)
+        .await
+        .unwrap();
+    let pipeline_ops::HandBack::Ended(ended) = first else {
+        panic!("an agent run's job was not ended: {first:?}");
+    };
+    assert!(ended.transition.pipeline_completed_now);
+    let told = ended.transition.completed_pipeline.expect("its pipeline");
+    assert_eq!((told.id, told.status.as_str()), (pipeline.id, "failed"));
+    let again = pipeline_ops::hand_back_unstarted_job(&db, &assigned)
+        .await
+        .unwrap();
+    assert!(
+        matches!(again, pipeline_ops::HandBack::Left),
+        "it ended twice: {again:?}"
+    );
 
     a_runner_is_locked_after_its_jobs(&db, repo.id).await;
 }

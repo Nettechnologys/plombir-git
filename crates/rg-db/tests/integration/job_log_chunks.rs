@@ -200,7 +200,10 @@ async fn an_interrupted_attempt_keeps_its_log_when_the_job_runs_again() {
         let read_so_far = whole_log(&db, id).await;
         assert!(read_so_far.starts_with(&kept), "{read_so_far:?}");
 
-        assert!(pipeline_ops::hand_back_active_job(&db, id).await.unwrap());
+        assert!(pipeline_ops::hand_back_active_job(&db, id)
+            .await
+            .unwrap()
+            .is_queued());
 
         let log = whole_log(&db, id).await;
         assert!(
@@ -294,7 +297,10 @@ async fn a_step_the_live_log_shows_is_not_kept_twice() {
             .await
             .unwrap());
     }
-    assert!(pipeline_ops::hand_back_active_job(&db, id).await.unwrap());
+    assert!(pipeline_ops::hand_back_active_job(&db, id)
+        .await
+        .unwrap()
+        .is_queued());
 
     let log = whole_log(&db, id).await;
     assert_eq!(log.matches("warning").count(), 1, "{log:?}");
@@ -329,7 +335,10 @@ async fn a_pipeline_that_fails_later_keeps_the_log_of_an_interrupted_attempt() {
     stream_next(&db, id, "first half of a deploy\n")
         .await
         .unwrap();
-    assert!(pipeline_ops::hand_back_active_job(&db, id).await.unwrap());
+    assert!(pipeline_ops::hand_back_active_job(&db, id)
+        .await
+        .unwrap()
+        .is_queued());
     assert!(
         pipeline_ops::fail_pipeline_chain(&db, pipeline_id, "no workspace")
             .await
@@ -382,7 +391,10 @@ async fn the_log_of_a_job_interrupted_over_and_over_stops_growing() {
         .await
         .unwrap();
         assert!(recorded);
-        assert!(pipeline_ops::hand_back_active_job(&db, id).await.unwrap());
+        assert!(pipeline_ops::hand_back_active_job(&db, id)
+            .await
+            .unwrap()
+            .is_queued());
 
         let log = log_in_slices(&db, id, SLICE).await;
         assert!(

@@ -7,7 +7,7 @@ use sea_orm::*;
 
 use crate::entities::repository;
 use crate::entities::runner::{ActiveModel, Column, Entity as RunnerEntity, Model as Runner};
-use crate::ops::pipeline_ops::{self, EndedJob, RunnerGoes, RunnerJob};
+use crate::ops::pipeline_ops::{self, EndedJob, RunnerGoes, RunnerJob, SettledWork};
 use crate::token_digest;
 
 /// Register a new runner.
@@ -410,14 +410,14 @@ pub async fn mark_busy_runner_online(db: &impl ConnectionTrait, runner_id: i64) 
 /// the pair is the same pair, and the failure of either write must leave the
 /// runner in a status the next tick still selects, sixty seconds later.
 ///
-/// `last_word` is the `last_seen_at` the watchdog judged it by. Returns how many
-/// jobs were handed back to the queue, or `None`, with nothing written, when the
-/// runner has said something since or is not there any more.
+/// `last_word` is the `last_seen_at` the watchdog judged it by. `None`, with
+/// nothing written, when the runner has said something since or is not there any
+/// more.
 pub async fn retire_unreachable_runner(
     db: &DatabaseConnection,
     runner_id: i64,
     last_word: chrono::DateTime<Utc>,
-) -> Result<Option<u64>> {
+) -> Result<Option<SettledWork>> {
     until_all_seen("retire an unreachable runner", || {
         retire_once(db, runner_id, last_word)
     })
@@ -428,11 +428,11 @@ async fn retire_once(
     db: &DatabaseConnection,
     runner_id: i64,
     last_word: chrono::DateTime<Utc>,
-) -> Result<Try<Option<u64>>> {
+) -> Result<Try<Option<SettledWork>>> {
     let work = pipeline_ops::work_of_runners(db, &[runner_id]).await?;
     let txn = begin_reading_committed(db).await?;
 
-    let released = pipeline_ops::release_unreachable_runner_jobs(&txn, &work).await?;
+    let settled = pipeline_ops::release_unreachable_runner_jobs(&txn, &work).await?;
     match runners_go(&txn, &[runner_id], RowGoes::Silent(last_word), &work).await? {
         RowsGone::Gone => {}
         // One that was removed meanwhile left no job behind.
@@ -448,7 +448,7 @@ async fn retire_once(
     txn.commit()
         .await
         .context("db: commit offline runner retirement")?;
-    Ok(Try::Went(Some(released)))
+    Ok(Try::Went(Some(settled)))
 }
 
 /// Undo a try that found a job it had not read.
@@ -482,16 +482,15 @@ pub async fn stop_runner(db: &DatabaseConnection, runner_id: i64) -> Result<Opti
 }
 
 /// [`stop_runner`] for a runner that says which jobs it holds, as
-/// `(id, attempt)`: those go back to the queue, with the ones it never started,
-/// and none ends ([`hand_back_held_jobs`](crate::ops::pipeline_ops::hand_back_held_jobs)).
-/// Whether there was such a runner.
+/// `(id, attempt)`: those go back to the queue, with the ones it never started
+/// ([`hand_back_held_jobs`](crate::ops::pipeline_ops::hand_back_held_jobs)). Only
+/// the jobs of agent runs end.
 pub async fn stop_runner_holding(
     db: &DatabaseConnection,
     runner_id: i64,
     held: &[(i64, Option<i64>)],
-) -> Result<bool> {
-    let stopped = until_all_seen("stop a runner", || stop_once(db, runner_id, Some(held))).await?;
-    Ok(stopped.is_some())
+) -> Result<Option<Vec<EndedJob>>> {
+    until_all_seen("stop a runner", || stop_once(db, runner_id, Some(held))).await
 }
 
 async fn stop_once(
@@ -503,10 +502,7 @@ async fn stop_once(
     let txn = begin_reading_committed(db).await?;
 
     let ended = match held {
-        Some(held) => {
-            pipeline_ops::hand_back_held_jobs(&txn, &work, held).await?;
-            Vec::new()
-        }
+        Some(held) => pipeline_ops::hand_back_held_jobs(&txn, &work, held).await?,
         None => pipeline_ops::take_back_runner_jobs(&txn, &work, RunnerGoes::Stopped).await?,
     };
 

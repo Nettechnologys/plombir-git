@@ -670,7 +670,6 @@ pub async fn deregister(
         Ok(Some(held)) => {
             rg_db::ops::runner_ops::stop_runner_holding(&state.db, runner_id, &as_named(&held))
                 .await
-                .map(|stopped| stopped.then(Vec::new))
         }
         Ok(None) => rg_db::ops::runner_ops::stop_runner(&state.db, runner_id).await,
         Err(error) => return error.into_response(),
@@ -694,9 +693,12 @@ pub async fn deregister(
     }
 }
 
-/// What follows once a runner has stopped or been removed, and `ended` with it:
-/// the same as after a finish of those jobs.
-async fn settle_ended_jobs(state: &AppState, ended: Vec<rg_db::ops::pipeline_ops::EndedJob>) {
+/// What follows once a runner is gone, and `ended` with it: the same as after a
+/// finish of those jobs.
+pub(crate) async fn settle_ended_jobs(
+    state: &AppState,
+    ended: Vec<rg_db::ops::pipeline_ops::EndedJob>,
+) {
     for rg_db::ops::pipeline_ops::EndedJob { job, transition } in ended {
         tracing::warn!(
             job_id = job.id,
@@ -706,22 +708,33 @@ async fn settle_ended_jobs(state: &AppState, ended: Vec<rg_db::ops::pipeline_ops
         );
         after_job_settled(state, &job, "failed", transition).await;
     }
-    settle_lost_agent_runs(state).await;
 }
 
-/// End the agent runs whose job a runner took with it — failed by the job
-/// release itself (`fail_agent_run_jobs`) — and delete their tokens now,
-/// rather than at the next agent run pass (card_4e61d764c20c). Logged, never
-/// the caller's failure: that pass does the same a minute later.
+/// What follows once a job was to go back to the queue. Whether it is there.
+pub(crate) async fn after_hand_back(
+    state: &AppState,
+    handed_back: rg_db::ops::pipeline_ops::HandBack,
+) -> bool {
+    let queued = handed_back.is_queued();
+    if let rg_db::ops::pipeline_ops::HandBack::Ended(ended) = handed_back {
+        settle_ended_jobs(state, vec![*ended]).await;
+    }
+    queued
+}
+
+/// End the agent runs whose pipeline is over and which were not told, and delete
+/// their tokens now, rather than at the next agent run pass
+/// (card_4e61d764c20c). Logged, never the caller's failure: that pass does the
+/// same a minute later.
 pub(crate) async fn settle_lost_agent_runs(state: &AppState) {
     match rg_core::agent::run::settle_runs_of_settled_pipelines(&state.db_pools(), &state.repo_root)
         .await
     {
         Ok(0) => {}
-        Ok(ended) => tracing::info!(ended, "ended the agent runs a released runner took with it"),
+        Ok(ended) => tracing::info!(ended, "ended the agent runs whose pipeline was over"),
         Err(error) => tracing::warn!(
             error = %format!("{error:#}"),
-            "agent runs of a released runner could not be ended now; the next agent run pass ends them"
+            "agent runs whose pipeline is over could not be ended now; the next agent run pass ends them"
         ),
     }
 }
@@ -768,6 +781,9 @@ fn as_named(jobs: &[rg_core::ci::ClaimedJob]) -> Vec<(i64, Option<i64>)> {
 /// End what the runner was given and, by its own word, does not have: the
 /// process that had it was killed, or never read the answer that handed the job
 /// out. Logged, never the request's failure: the next one asks again.
+///
+/// A task of its own: the request may be a poll, which is dropped with its
+/// connection, and a job that has ended is announced once, by whoever ended it.
 async fn settle_jobs_not_held(state: &AppState, runner_id: i64, held: &[rg_core::ci::ClaimedJob]) {
     let silent_since = chrono::Utc::now().naive_utc() - LOST_JOB_SILENCE;
     let silent = match rg_db::ops::pipeline_ops::open_jobs_of_runner(
@@ -783,19 +799,37 @@ async fn settle_jobs_not_held(state: &AppState, runner_id: i64, held: &[rg_core:
             return;
         }
     };
-    let mut settled = false;
-    for job in &silent {
-        if held.iter().any(|held| held.is(job.id, job.attempt)) {
-            continue;
-        }
+    let lost: Vec<_> = silent
+        .into_iter()
+        .filter(|job| !held.iter().any(|held| held.is(job.id, job.attempt)))
+        .collect();
+    if lost.is_empty() {
+        return;
+    }
+    let server = state.clone();
+    let settled = state.tracked_ref_operation(async move {
+        settle_jobs_of_no_runner(&server, runner_id, &lost).await;
+        Ok(())
+    });
+    if let Err(error) = settled.await {
+        tracing::error!(runner_id, error = %format!("{error:#}"), "the jobs a runner does not hold could not be settled");
+    }
+}
+
+/// End the `running` jobs among `lost` and put the others back in the queue.
+async fn settle_jobs_of_no_runner(
+    state: &AppState,
+    runner_id: i64,
+    lost: &[rg_db::entities::pipeline_job::Model],
+) {
+    for job in lost {
         if job.status == "running" {
-            settled |= end_lost_job(state, job, JOB_NOT_HELD_NOTICE).await;
+            end_lost_job(state, job, JOB_NOT_HELD_NOTICE).await;
             continue;
         }
         match rg_db::ops::pipeline_ops::hand_back_unstarted_job(&state.db, job).await {
             Ok(handed_back) => {
-                settled = true;
-                if handed_back {
+                if after_hand_back(state, handed_back).await {
                     tracing::info!(
                         runner_id,
                         job_id = job.id,
@@ -807,9 +841,6 @@ async fn settle_jobs_not_held(state: &AppState, runner_id: i64, held: &[rg_core:
                 tracing::error!(runner_id, job_id = job.id, error = %format!("{error:#}"), "a job its runner never heard of could not be handed back");
             }
         }
-    }
-    if settled {
-        settle_lost_agent_runs(state).await;
     }
 }
 
@@ -2446,9 +2477,19 @@ async fn agent_run_variables(
         }
         Some(Err(rg_core::agent::job::NotHandedOut(why))) => {
             let log = format!("This agent run job was not started: {why}.");
-            if let Err(error) =
-                rg_db::ops::pipeline_ops::fail_pipeline_chain(&state.db, pipeline.id, &log).await
-            {
+            let (server, pipeline_id, reason) = (state.clone(), pipeline.id, log.clone());
+            // A task of its own: the poll is dropped with its connection.
+            let settled = state.tracked_ref_operation(async move {
+                use rg_db::ops::pipeline_ops;
+                if !pipeline_ops::fail_pipeline_chain(&server.db, pipeline_id, &reason).await? {
+                    return Ok(());
+                }
+                if let Some(ended) = pipeline_ops::get_pipeline(&server.db, pipeline_id).await? {
+                    pipeline_finished(&server, &ended, true).await;
+                }
+                Ok(())
+            });
+            if let Err(error) = settled.await {
                 tracing::error!(pipeline_id = pipeline.id, error = %format!("{error:#}"), "poll_job: a stale agent run job could not be settled");
             }
             Err(AppError::conflict(log).into_response())
@@ -2519,13 +2560,18 @@ async fn fail_what_reads_too_much(
         return Ok(false);
     };
     let log = format!("[plombir-git] the job was not started: {reason}\n");
-    match rg_db::ops::pipeline_ops::fail_waiting_job(&state.db, job, &log).await {
-        Ok(Some(transition)) => after_job_settled(state, job, "failed", transition).await,
-        Ok(None) => {}
-        Err(error) => {
-            tracing::error!(job_id = job.id, error = %format!("{error:#}"), "poll_job: a job that reads too much could not be ended");
-            return Err(AppError::from(error).into_response());
+    let (server, waiting) = (state.clone(), job.clone());
+    // A task of its own: the poll is dropped with its connection.
+    let ended = state.tracked_ref_operation(async move {
+        let ended = rg_db::ops::pipeline_ops::fail_waiting_job(&server.db, &waiting, &log).await?;
+        if let Some(transition) = ended {
+            after_job_settled(&server, &waiting, "failed", transition).await;
         }
+        Ok(())
+    });
+    if let Err(error) = ended.await {
+        tracing::error!(job_id = job.id, error = %format!("{error:#}"), "poll_job: a job that reads too much could not be ended");
+        return Err(AppError::from(error).into_response());
     }
     Ok(true)
 }
@@ -2681,9 +2727,8 @@ async fn prepare_dispatch(
         actions: context.actions,
         steps,
         job_id: job.id,
-        // What the claim makes of it. Were the job claimed and handed back
-        // between this read and the claim, the number would be too low: the
-        // start is then answered 404 and the job goes out again, not twice.
+        // What the claim makes of it, which is refused when the job is no longer
+        // at the attempt it was read at.
         attempt: job.attempt + 1,
         pipeline_id: pipeline.id,
         stage_id: job.stage_id,
@@ -2728,7 +2773,7 @@ async fn claim_dispatched_job(
     crate::spawn_in_request_context(
         &state.delivery_tracker,
         claim_to_its_end(
-            state.db.clone(),
+            state.clone(),
             runner_id,
             job,
             encrypted_mask,
@@ -2769,12 +2814,12 @@ async fn claim_dispatched_job(
 /// Claim `job` for `runner_id`, tell the request the `outcome`, and put the job
 /// back in the queue if the request is gone before its `answer`: the runner never
 /// hears of that job, and it would wait for the watchdog. One of an agent run is
-/// ended instead, as the watchdog would end it.
+/// ended instead, as the watchdog would end it, with all that follows.
 ///
 /// Only this hand-out is put back, and only unstarted. An answer that is lost on
 /// its way to the runner is the watchdog's.
 async fn claim_to_its_end(
-    db: rg_db::DatabaseConnection,
+    state: AppState,
     runner_id: i64,
     mut job: rg_db::entities::pipeline_job::Model,
     encrypted_mask: String,
@@ -2788,7 +2833,7 @@ async fn claim_to_its_end(
         .as_ref()
         .map(|token| rg_core::agent::job::hand_out(token.clone()));
     let claimed = rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(
-        &db,
+        &state.db,
         &job,
         runner_id,
         &encrypted_mask,
@@ -2802,18 +2847,17 @@ async fn claim_to_its_end(
     }
     job.runner_id = Some(runner_id);
     job.attempt += 1;
-    match rg_db::ops::pipeline_ops::hand_back_unstarted_job(&db, &job).await {
-        Ok(true) => tracing::info!(
-            job_id = job.id,
-            runner_id,
-            "poll_job: the runner left while it was given a job, which is back in the queue"
-        ),
-        Ok(false) => tracing::info!(
-            job_id = job.id,
-            runner_id,
-            "poll_job: the runner left while it was given a job, which was not put back: it is \
-             an agent run's, or was changed meanwhile"
-        ),
+    match rg_db::ops::pipeline_ops::hand_back_unstarted_job(&state.db, &job).await {
+        Ok(handed_back) => {
+            let queued = after_hand_back(&state, handed_back).await;
+            tracing::info!(
+                job_id = job.id,
+                runner_id,
+                queued,
+                "poll_job: the runner left while it was given a job, which is back in the queue \
+                 unless it is an agent run's or was changed meanwhile"
+            );
+        }
         Err(error) => tracing::error!(
             job_id = job.id,
             runner_id,
