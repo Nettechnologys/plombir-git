@@ -151,7 +151,7 @@ fn reachable_from_advertised_refs(repo_path: &Path, commit: &str) -> Result<bool
     let output = crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?
-        .run(&args, Some(repo_path))?;
+        .run_with_env(&args, Some(repo_path), &[crate::kept_refs::SKIP_GONE_REFS])?;
     output.ensure_success()?;
     Ok(output.stdout_str().trim().is_empty())
 }

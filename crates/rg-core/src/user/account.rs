@@ -365,7 +365,7 @@ pub async fn promote_to_admin(
 /// Give `target_user_id` a new password chosen by an administrator, which its
 /// holder must replace on first use. Every session and reset link the account
 /// had is revoked in the same commit. `by` is that administrator, asked for once
-/// more by the write ([`administration_ops::begin_on_instance`]).
+/// more by the write ([`rg_db::ops::administration_ops::begin_on_instance`]).
 pub async fn reset_password(
     db: &DatabaseConnection,
     by: Option<i64>,

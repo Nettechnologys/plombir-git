@@ -429,7 +429,7 @@ pub async fn delete_bot(
                 &operation.db,
                 None,
                 &operation.repo_root,
-                operation.blob_storage.as_ref(),
+                &operation.blob_storage,
                 operation.oci_storage.as_ref(),
                 bot.id,
                 &audit,

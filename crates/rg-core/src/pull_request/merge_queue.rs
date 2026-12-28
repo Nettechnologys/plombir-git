@@ -4569,6 +4569,7 @@ mod branch_protection_check_failure_tests {
         make_mergeable(&fixture).await;
         crate::branch_protection::service::create_protection(
             &fixture.db,
+            None,
             &fixture.owner.username,
             &fixture.repository.name,
             "main".to_string(),
@@ -6728,6 +6729,7 @@ mod stuck_entry_tests {
                 .expect("make the protected branch");
             crate::branch_protection::service::create_protection(
                 &fixture.db,
+                None,
                 &fixture.owner.username,
                 &fixture.repository.name,
                 "protected".to_string(),
@@ -6840,6 +6842,7 @@ mod stuck_entry_tests {
         let long_ago = "UPDATE merge_queue_entries SET failing_since = '2026-01-01T00:00:00+00:00'";
         crate::branch_protection::service::create_protection(
             &fixture.db,
+            None,
             &fixture.owner.username,
             &fixture.repository.name,
             "main".to_string(),

@@ -339,9 +339,12 @@ async fn ssh_push_runs_the_post_push_hooks() {
 }
 
 /// A branch of a repository on the server whose update cannot finish: the lock
-/// file git itself would leave there is held, and the server is configured to
-/// wait for it. A push is then stuck in the publication of its refs, past the
-/// point of no return.
+/// file git itself would leave there is held. A push is then stuck in the
+/// publication of its refs, past the point of no return.
+///
+/// The server waits five seconds for the lock. A push of this branch and another
+/// waits twice: for both of them, and then for this one alone. So there are ten
+/// seconds to release it in, which is more than the budget of the push.
 struct HeldBranch {
     lock: std::path::PathBuf,
     packs: std::path::PathBuf,
@@ -349,10 +352,6 @@ struct HeldBranch {
 
 impl HeldBranch {
     fn hold(repo: &Path, branch: &str) -> Self {
-        git(
-            &["config", "core.filesRefLockTimeout", "120000"],
-            Some(repo),
-        );
         let lock = repo.join(format!("refs/heads/{branch}.lock"));
         std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
         std::fs::write(&lock, "").unwrap();
@@ -464,7 +463,7 @@ async fn an_ssh_push_that_times_out_while_its_refs_are_written_still_runs_the_ho
             .as_ref()
             .unwrap()
             .run_with_env(
-                &["push", &remote, "main"],
+                &["push", &remote, "main", "main:other"],
                 Some(&worktree),
                 &[("GIT_SSH_COMMAND", ssh_command.as_str())],
             )
@@ -482,14 +481,161 @@ async fn an_ssh_push_that_times_out_while_its_refs_are_written_still_runs_the_ho
     tokio::time::timeout(Duration::from_secs(120), tracker.wait())
         .await
         .expect("delivery tracker drained within timeout");
+    let mut triggered = triggered.lock().unwrap().clone();
+    triggered.sort_by(|one, other| one.ref_name.cmp(&other.ref_name));
+    let expected = ["main", "other"].map(|branch| TriggeredPipeline {
+        commit_sha: pushed_sha.clone(),
+        ref_name: format!("refs/heads/{branch}"),
+        trigger_type: "push".to_string(),
+    });
     assert_eq!(
-        *triggered.lock().unwrap(),
-        vec![TriggeredPipeline {
-            commit_sha: pushed_sha,
-            ref_name: "refs/heads/main".to_string(),
-            trigger_type: "push".to_string(),
-        }],
-        "the branch moved after the timeout and its hooks never ran"
+        triggered, expected,
+        "the branches moved after the timeout and their hooks never ran"
     );
+    fixture.server.abort();
+}
+
+/// The `push` webhook names the account behind the key. A deploy key is the
+/// repository's, whoever added it, and names nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_push_webhook_names_the_account_behind_the_ssh_key() {
+    use rg_core::webhook::service::{self, CreateWebhookRequest};
+
+    let fixture = crate::ssh_failure_semantics_tests::fixture_with(|config| {
+        config.post_push = Some(Arc::new(rg_core::push_hooks::PostPushContext {
+            repo_root: config.repo_root.clone(),
+            docker_enabled: false,
+            external_runners: false,
+            allow_host_runner: false,
+            jwt_secret: Some("test-secret".to_string()),
+            encryption_key: Some("test-encryption-key".to_string()),
+            smtp_config: None,
+            ci_engine: Arc::new(RecordingCi::default()),
+            external_url: None,
+            notifier: None,
+            delivery_tracker: rg_core::task_tracker::TaskTracker::new(),
+            write_pool: None,
+            storage_limits: Default::default(),
+        }));
+    })
+    .await;
+    let db = &fixture.db;
+    let repo =
+        rg_core::repo::service::find_repo_by_owner_name(db, "ssh-failure-owner", "private-repo")
+            .await
+            .unwrap()
+            .unwrap();
+
+    let client = tempfile::tempdir().unwrap();
+    let own_key = client.path().join("own_ed25519");
+    fixture
+        .owner_key
+        .write_openssh_file(&own_key, russh::keys::ssh_key::LineEnding::LF)
+        .unwrap();
+    let deploy_key = client.path().join("deploy_ed25519");
+    let keygen = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&deploy_key)
+        .status()
+        .expect("ssh-keygen must be installed for SSH integration tests");
+    assert!(keygen.success());
+    let public_key = std::fs::read_to_string(deploy_key.with_extension("pub")).unwrap();
+    let public_key = public_key.trim();
+    rg_db::ops::deploy_key_ops::create(
+        db,
+        rg_db::entities::deploy_key::ActiveModel {
+            repo_id: Set(repo.id),
+            created_by_id: Set(Some(repo.owner_id)),
+            title: Set("robot".to_string()),
+            public_key: Set(public_key.to_string()),
+            fingerprint: Set(rg_core::auth::ssh_key::fingerprint_from_openssh(public_key).unwrap()),
+            read_only: Set(false),
+            created_at: Set(chrono::Utc::now()),
+            last_used_at: Set(None),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    // Nobody is there to take it: the delivery is written down all the same.
+    let hook = service::create_webhook(
+        db,
+        None,
+        repo.id,
+        &CreateWebhookRequest {
+            url: "https://hooks.example.invalid/push".to_string(),
+            content_type: None,
+            secret: None,
+            active: None,
+            events: vec!["push".to_string()],
+        },
+        "test-encryption-key",
+        Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let worktree = client.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    git(&["init", "--initial-branch=main"], Some(&worktree));
+    let remote = format!(
+        "ssh://git@{}/ssh-failure-owner/private-repo.git",
+        fixture.server.addr()
+    );
+    for (branch, key, sender) in [
+        ("by-hand", &own_key, Some("ssh-failure-owner")),
+        ("by-robot", &deploy_key, None),
+    ] {
+        let identity = ["-c", "user.name=Two", "-c", "user.email=two@example.com"];
+        git(
+            &[&identity[..], &["commit", "--allow-empty", "-m", branch]].concat(),
+            Some(&worktree),
+        );
+        let ssh_command = format!(
+            "ssh -F /dev/null -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes",
+            key.display()
+        );
+        let refspec = format!("HEAD:refs/heads/{branch}");
+        let (cwd, remote) = (worktree.clone(), remote.clone());
+        let pushed = tokio::task::spawn_blocking(move || {
+            rg_git::cli_gateway::global_gateway()
+                .as_ref()
+                .unwrap()
+                .run_with_env(
+                    &["push", &remote, &refspec],
+                    Some(&cwd),
+                    &[("GIT_SSH_COMMAND", ssh_command.as_str())],
+                )
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(pushed.success(), "{branch}: {}", pushed.stderr_str());
+
+        let refname = format!("refs/heads/{branch}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let sent = loop {
+            let sent = service::list_deliveries(db, hook.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|delivery| delivery.request_payload)
+                .map(|body| serde_json::from_str::<serde_json::Value>(&body).unwrap())
+                .find(|body| body["ref"] == refname.as_str());
+            if let Some(sent) = sent {
+                break sent;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "nothing was sent about {branch}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(sent.get("sender").is_some(), "{branch}: {sent}");
+        match sender {
+            Some(login) => assert_eq!(sent["sender"]["login"], login, "{branch}: {sent}"),
+            None => assert!(sent["sender"].is_null(), "{branch}: {sent}"),
+        }
+    }
     fixture.server.abort();
 }

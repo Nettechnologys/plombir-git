@@ -27,65 +27,47 @@ pub async fn get_policy(
         }))
 }
 
-/// Store a repository's retention policy, creating the row on first use.
-///
-/// `repo_id` is the table's primary key, and the lookup below is a separate
-/// statement from the insert that follows it. Two admins saving the settings
-/// form at once both read `None` and both insert; one meets the key. That loss
-/// says the policy row this call wanted now exists, so it is resolved by
-/// re-reading it and writing this call's days onto it — last save wins, all
-/// numbers from the same submission, never one field from each.
+/// Save how long `repo_id` keeps its artifacts, caches and logs, for `by`, an
+/// administrator of it. Whoever saves last wins, with all numbers of one submission:
+/// the writers take turns at the repository's row.
 ///
 /// `log_days` is `None` from a client that says nothing of logs, and what the
 /// policy has stays; `Some(None)` takes the repository's own limit off.
-///
-/// Only a UNIQUE/primary-key violation is treated this way. A foreign key
-/// failure (no such repository) or a broken connection stays an error: the
-/// policy genuinely was not stored, and answering `200` would tell an admin
-/// their retention window changed when it did not.
-///
-/// `None` means an existing policy disappeared under a repository cascade
-/// before this call's update. That DELETE is authoritative and this primitive
-/// never recreates the policy from its stale snapshot.
 pub async fn upsert_policy(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     artifact_days: i32,
     cache_days: i32,
     log_days: Option<Option<i32>>,
 ) -> Result<Option<ci_retention_policy::Model>> {
-    if let Some(model) = ci_retention_policy::Entity::find_by_id(repo_id)
-        .one(db)
-        .await?
-    {
-        return apply_policy(db, model, artifact_days, cache_days, log_days).await;
-    }
-
-    let insert = ci_retention_policy::ActiveModel {
-        repo_id: Set(repo_id),
-        artifact_retention_days: Set(artifact_days),
-        cache_retention_days: Set(cache_days),
-        log_retention_days: Set(log_days.flatten()),
-        updated_at: Set(Utc::now()),
-    }
-    .insert(db)
-    .await;
-
-    match insert {
-        Ok(created) => Ok(Some(created)),
-        Err(error) if crate::is_unique_violation(&error) => {
-            match ci_retention_policy::Entity::find_by_id(repo_id)
-                .one(db)
-                .await?
-            {
-                Some(model) => apply_policy(db, model, artifact_days, cache_days, log_days).await,
-                // Not there after all, so the collision was on some other
-                // constraint. Report the original failure.
-                None => Err(error).context("db: create CI retention policy"),
+    crate::contention::retry_transaction("save a CI retention policy", || async {
+        let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
+        super::administration_ops::lock_repository(&transaction, repo_id).await?;
+        let policy = ci_retention_policy::Entity::find_by_id(repo_id)
+            .one(&transaction)
+            .await?;
+        let saved = match policy {
+            Some(policy) => {
+                apply_policy(&transaction, policy, artifact_days, cache_days, log_days).await?
             }
-        }
-        Err(error) => Err(error).context("db: create CI retention policy"),
-    }
+            None => Some(
+                ci_retention_policy::ActiveModel {
+                    repo_id: Set(repo_id),
+                    artifact_retention_days: Set(artifact_days),
+                    cache_retention_days: Set(cache_days),
+                    log_retention_days: Set(log_days.flatten()),
+                    updated_at: Set(Utc::now()),
+                }
+                .insert(&transaction)
+                .await
+                .context("db: create CI retention policy")?,
+            ),
+        };
+        transaction.commit().await?;
+        Ok(saved)
+    })
+    .await
 }
 
 /// Write this call's retention days onto an existing policy row.
@@ -94,7 +76,7 @@ pub async fn upsert_policy(
 /// cascade between the read and this write returns `None`, never SeaORM's
 /// backend-shaped `RecordNotUpdated` and never a resurrected policy.
 pub async fn apply_policy(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     model: ci_retention_policy::Model,
     artifact_days: i32,
     cache_days: i32,
@@ -228,10 +210,7 @@ pub async fn replace_cache_entry(
                         Ok(true)
                     }
                     Err(error) if crate::is_unique_violation(&error) => {
-                        transaction
-                            .rollback()
-                            .await
-                            .context("db: roll back a CI cache entry that is there already")?;
+                        crate::roll_back_failed(transaction, "a CI cache entry").await;
                         Ok(false)
                     }
                     Err(error) => Err(error).context("db: add CI cache entry"),

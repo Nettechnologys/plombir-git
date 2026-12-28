@@ -1366,6 +1366,402 @@ async fn the_bots_of_a_private_organization_are_named_to_its_members() {
     assert_eq!(list(&guest).await, ["bot veil-bot", "bot veil-bot"]);
 }
 
+/// What is there already is not changed or taken away on such a right either: an
+/// address moved is as good as one added (card_a4322000d88e).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_way_in_is_changed_on_a_right_that_is_gone() {
+    let late = Late::create("ways").await;
+    let hook = json!({ "url": "https://ci.example.com/x", "events": ["push"] });
+    let hook_id = late.made("{repo}/hooks", hook.clone()).await;
+    let org_hook = late.made("{org}/hooks", hook).await;
+    let copy = json!({ "url": "https://example.com/copy.git" });
+    let push_mirror = late.made("{repo}/push_mirrors", copy).await;
+    let source = json!({ "url": "https://example.com/source.git", "sync_interval_seconds": 3600 });
+    late.made("{repo}/mirror", source).await;
+    let key = json!({ "title": "ci", "key": public_key(31), "read_only": true });
+    let key_id = late.made("{repo}/keys", key).await;
+    let elsewhere = || Some(json!({ "url": "https://drop.example.net/x" }));
+    late.refused(vec![
+        (
+            Eve,
+            Method::PATCH,
+            format!("{{repo}}/hooks/{hook_id}"),
+            elsewhere(),
+        ),
+        (
+            Eve,
+            Method::DELETE,
+            format!("{{repo}}/hooks/{hook_id}"),
+            None,
+        ),
+        (
+            Ann,
+            Method::PATCH,
+            format!("{{org}}/hooks/{org_hook}"),
+            elsewhere(),
+        ),
+        (
+            Ann,
+            Method::DELETE,
+            format!("{{org}}/hooks/{org_hook}"),
+            None,
+        ),
+        (
+            Eve,
+            Method::PATCH,
+            format!("{{repo}}/push_mirrors/{push_mirror}"),
+            elsewhere(),
+        ),
+        (
+            Eve,
+            Method::DELETE,
+            format!("{{repo}}/push_mirrors/{push_mirror}"),
+            None,
+        ),
+        (Eve, Method::PATCH, "{repo}/mirror".into(), elsewhere()),
+        (Eve, Method::DELETE, "{repo}/mirror".into(), None),
+        (Eve, Method::DELETE, format!("{{repo}}/keys/{key_id}"), None),
+    ])
+    .await;
+}
+
+/// Nor is any other setting of the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_setting_is_changed_on_a_right_that_is_gone() {
+    let late = Late::create("ruled").await;
+    let rule = |name: &str| json!({ "branch_name": name, "require_pr": true });
+    let tags = |pattern: &str| json!({ "pattern": pattern, "allowed_users": [] });
+    let environment = |name: &str| {
+        json!({
+            "name": name, "protected": false,
+            "required_approvals": 1, "allowed_approvers": [],
+        })
+    };
+    let branch_id = late.made("{repo}/branches/protection", rule("main")).await;
+    let tag_id = late.made("{repo}/tags/protection", tags("v*")).await;
+    let environment_id = late
+        .made("{repo}/actions/environments", environment("staging"))
+        .await;
+    let value = || Some(json!({ "value": "eu-west" }));
+    let branch = format!("{{repo}}/branches/protection/{branch_id}");
+    let tag = format!("{{repo}}/tags/protection/{tag_id}");
+    let place = format!("{{repo}}/actions/environments/{environment_id}");
+    let to = |path: &str| path.to_string();
+    late.refused(vec![
+        (
+            Eve,
+            Method::POST,
+            to("{repo}/branches/protection"),
+            Some(rule("next")),
+        ),
+        (
+            Eve,
+            Method::PATCH,
+            branch.clone(),
+            Some(json!({ "require_pr": false })),
+        ),
+        (Eve, Method::DELETE, branch, None),
+        (
+            Eve,
+            Method::POST,
+            to("{repo}/tags/protection"),
+            Some(tags("w*")),
+        ),
+        (
+            Eve,
+            Method::PATCH,
+            tag.clone(),
+            Some(json!({ "allowed_users": ["ruled-eve"] })),
+        ),
+        (Eve, Method::DELETE, tag, None),
+        (
+            Eve,
+            Method::POST,
+            to("{repo}/actions/environments"),
+            Some(environment("live")),
+        ),
+        (
+            Eve,
+            Method::PUT,
+            place.clone(),
+            Some(environment("renamed")),
+        ),
+        (Eve, Method::DELETE, place, None),
+        (
+            Eve,
+            Method::PUT,
+            to("{repo}/actions/secrets/TOKEN"),
+            value(),
+        ),
+        (
+            Eve,
+            Method::DELETE,
+            to("{repo}/actions/secrets/TOKEN"),
+            None,
+        ),
+        (
+            Eve,
+            Method::PUT,
+            to("{repo}/actions/variables/REGION"),
+            value(),
+        ),
+        (
+            Eve,
+            Method::DELETE,
+            to("{repo}/actions/variables/REGION"),
+            None,
+        ),
+        (
+            Ann,
+            Method::PUT,
+            to("{org}/actions/variables/REGION"),
+            value(),
+        ),
+        (
+            Ann,
+            Method::DELETE,
+            to("{org}/actions/variables/REGION"),
+            None,
+        ),
+        (
+            Eve,
+            Method::PUT,
+            to("{repo}/actions/retention"),
+            Some(json!({ "artifact_retention_days": 1, "cache_retention_days": 1 })),
+        ),
+        (
+            Eve,
+            Method::PATCH,
+            to("{repo}"),
+            Some(json!({ "is_private": false })),
+        ),
+    ])
+    .await;
+}
+
+/// A repository is neither renamed nor given away nor deleted on it, and its files are
+/// back where its row says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repository_is_not_moved_on_a_right_that_is_gone() {
+    use sea_orm::ConnectionTrait;
+
+    let late = Late::create("kept").await;
+    let (boss, boss_id) = late.org.member("boss", "owner").await;
+    let vault = format!("/repos/{}", late.org.vault());
+    late.refused_once(
+        &late.eve,
+        (
+            Method::PATCH,
+            vault.clone(),
+            Some(json!({ "name": "renamed" })),
+        ),
+        &late.grant("read"),
+    )
+    .await;
+    late.refused_once(
+        &boss,
+        (
+            Method::POST,
+            format!("{vault}/transfer"),
+            Some(json!({ "new_owner": "kept-boss" })),
+        ),
+        &format!("UPDATE organization_members SET role = 'admin' WHERE user_id = {boss_id}"),
+    )
+    .await;
+    let (forge, owner) = (&late.org.forge, &late.org.owner);
+    let branches = format!("{vault}/branches");
+    forge.expect(200, Method::GET, &branches, owner, None).await;
+
+    let role = |role: &str| {
+        format!("UPDATE organization_members SET role = '{role}' WHERE user_id = {boss_id}")
+    };
+    let db = &late.org.db;
+    db.execute_unprepared(&role("owner")).await.expect("raise");
+    let deletion = (Method::DELETE, vault.clone(), None);
+    late.refused_once(&boss, deletion, &role("admin")).await;
+    forge.expect(200, Method::GET, &branches, owner, None).await;
+    db.execute_unprepared(&role("owner")).await.expect("raise");
+    forge.expect(200, Method::DELETE, &vault, &boss, None).await;
+    forge.expect(404, Method::GET, &branches, owner, None).await;
+}
+
+/// A repository that goes to another namespace says what goes on working for those whose
+/// access was the old one's, and takes it along when asked to. A grant on the repository
+/// itself goes with it, and so does what it covers.
+#[tokio::test]
+async fn a_transfer_shows_what_it_leaves_and_takes_it_when_asked() {
+    use sea_orm::{ConnectionTrait, Statement};
+
+    let org = OrgForge::create("handed").await;
+    let (forge, vault) = (&org.forge, org.vault());
+    let (ann, _) = org.member("ann", "admin").await;
+    let (eve, _) = org.person("eve").await;
+    org.person("reader").await;
+    for (name, permission) in [("eve", "admin"), ("reader", "read")] {
+        forge
+            .collaborator(&vault, &org.owner, &format!("handed-{name}"), permission)
+            .await;
+    }
+    forge.bot(&ann, "handed-ann-bot").await;
+    forge
+        .collaborator(&vault, &org.owner, "handed-ann-bot", "write")
+        .await;
+    forge.bot(&eve, "handed-eve-bot").await;
+    forge
+        .collaborator(&vault, &org.owner, "handed-eve-bot", "write")
+        .await;
+    for (seed, (title, token)) in [("ann", &ann), ("eve", &eve), ("owner", &org.owner)]
+        .into_iter()
+        .enumerate()
+    {
+        forge
+            .deploy_key(&vault, token, title, 40 + seed as u8, false)
+            .await;
+    }
+    let hooks = format!("/repos/{vault}/hooks");
+    forge.hook(&hooks, &ann, "https://ann.example.com/x").await;
+    let org_hooks = format!("/orgs/{}/hooks", org.org);
+    forge
+        .hook(&org_hooks, &ann, "https://org.example.com/x")
+        .await;
+    forge
+        .push_mirror(&vault, &ann, "https://copy.example.com/a.git")
+        .await;
+
+    // Whoever was removed before, and whose key was kept then, loses nothing now.
+    let (kim, kim_id) = org.member("kim", "admin").await;
+    forge.deploy_key(&vault, &kim, "kim", 45, false).await;
+    let seat = format!("/members/{kim_id}");
+    let gone = format!("{}/api/v1/orgs/{}{seat}", forge.base, org.org);
+    assert_eq!(call(Method::DELETE, gone, &org.owner, None).await.0, 200);
+
+    let of_ann = [
+        "bot handed-ann-bot",
+        "deploy_key ann",
+        "push_mirror https://copy.example.com",
+        "webhook https://ann.example.com",
+    ];
+    let asked = |to: &str| format!("/repos/{vault}/transfer/left-access?new_owner={to}");
+    let to_owner = asked("handed-owner");
+    let found = forge
+        .expect(200, Method::GET, &to_owner, &org.owner, None)
+        .await;
+    assert_eq!(items(&found["left"]), of_ann, "{found}");
+    for item in found["left"].as_array().expect("a list") {
+        assert_eq!(item["left_by"], "handed-ann", "{item}");
+        assert_eq!(item["revocable"], true, "{item}");
+    }
+    // To where ann administers just as well, nothing is left; nor by staying.
+    org.post("/orgs", json!({ "name": "handed-too" })).await;
+    let member = json!({ "username": "handed-ann", "role": "admin" });
+    org.post("/orgs/handed-too/members", member).await;
+    for to in ["handed-too", "handed"] {
+        let found = forge
+            .expect(200, Method::GET, &asked(to), &org.owner, None)
+            .await;
+        assert_eq!(found["left"], json!([]), "to {to}: {found}");
+    }
+    // The answer is for whoever could make the transfer.
+    for (status, to, token) in [
+        (403, "handed-owner", &ann),
+        (403, "handed-eve", &org.owner),
+        (403, "nobody-of-that-name", &org.owner),
+        (404, "handed-owner", &org.person("stranger").await.0),
+    ] {
+        forge
+            .expect(status, Method::GET, &asked(to), token, None)
+            .await;
+    }
+
+    // What cannot be taken keeps the repository where it is, with all of it.
+    let transfer = format!("/repos/{vault}/transfer?revoke_left_access=true");
+    let to = || Some(json!({ "new_owner": "handed-owner" }));
+    let db = &org.db;
+    db.execute_unprepared(
+        "CREATE TRIGGER keep_hooks BEFORE DELETE ON webhooks \
+         BEGIN SELECT RAISE(ABORT, 'kept'); END",
+    )
+    .await
+    .expect("create the trigger");
+    forge
+        .expect(500, Method::POST, &transfer, &org.owner, to())
+        .await;
+    db.execute_unprepared("DROP TRIGGER keep_hooks")
+        .await
+        .expect("drop the trigger");
+    let found = forge
+        .expect(200, Method::GET, &to_owner, &org.owner, None)
+        .await;
+    assert_eq!(items(&found["left"]), of_ann, "{found}");
+
+    let moved = forge
+        .expect(200, Method::POST, &transfer, &org.owner, to())
+        .await;
+    assert_eq!(moved["name"], "vault", "{moved}");
+    assert_eq!(items(&moved["revoked"]), of_ann, "{moved}");
+    assert_eq!(moved["revoked"][0]["repository"], "handed-owner/vault");
+    let listed = async |what: &str, field: &str| {
+        let path = format!("/repos/handed-owner/vault/{what}");
+        forge.listed(&path, &org.owner, field).await
+    };
+    assert_eq!(listed("keys", "title").await, ["eve", "kim", "owner"]);
+    assert!(listed("hooks", "url").await.is_empty());
+    assert!(listed("push_mirrors", "url").await.is_empty());
+    assert_eq!(
+        listed("collaborators", "username").await,
+        ["handed-eve", "handed-eve-bot", "handed-reader"]
+    );
+    // The organization's own webhook did not move.
+    let kept = forge.listed(&org_hooks, &org.owner, "url").await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let lines = db
+        .query_all(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT details FROM audit_log WHERE action = 'repo.transfer'",
+        ))
+        .await
+        .expect("read the audit log");
+    assert_eq!(lines.len(), 1);
+    let details: String = lines[0].try_get("", "details").expect("details");
+    assert!(details.contains("handed-ann-bot"), "{details}");
+}
+
+/// Unasked nothing is taken, and whoever gives their own repository away is among those
+/// who leave something.
+#[tokio::test]
+async fn a_transfer_takes_nothing_unasked_and_names_the_former_owner() {
+    let org = OrgForge::create("given").await;
+    let forge = &org.forge;
+    let open = json!({ "members_can_create_repos": true });
+    org.ask(200, Method::PATCH, "", Some(open)).await;
+    let (dan, _) = org.member("dan", "member").await;
+    let body = json!({ "name": "notes", "is_private": true });
+    forge
+        .expect(201, Method::POST, "/repos", &dan, Some(body))
+        .await;
+    forge
+        .deploy_key("given-dan/notes", &dan, "dan", 50, true)
+        .await;
+    forge
+        .deploy_key("given-dan/notes", &dan, "dan-writes", 51, false)
+        .await;
+
+    // A member may read, and a key that only reads gives no more than that.
+    let asked = "/repos/given-dan/notes/transfer/left-access?new_owner=given";
+    let found = forge.expect(200, Method::GET, asked, &dan, None).await;
+    assert_eq!(items(&found["left"]), ["deploy_key dan-writes"], "{found}");
+    assert_eq!(found["left"][0]["left_by"], "given-dan", "{found}");
+
+    let to = Some(json!({ "new_owner": "given" }));
+    let transfer = "/repos/given-dan/notes/transfer";
+    let moved = forge.expect(200, Method::POST, transfer, &dan, to).await;
+    assert_eq!(moved["revoked"], Value::Null, "{moved}");
+    let keys = forge
+        .listed("/repos/given/notes/keys", &org.owner, "title")
+        .await;
+    assert_eq!(keys, ["dan", "dan-writes"]);
+}
+
 /// Who asks: through a role of the organization, or through a grant.
 #[derive(Clone, Copy)]
 enum By {

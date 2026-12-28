@@ -476,6 +476,7 @@
     "title": "These were set up by this person and will keep working:",
     "title_self": "You set these up, and they will keep working:",
     "title_team": "These were set up by members of the team and will keep working:",
+    "title_transfer": "These were set up by people who lose their access with the transfer, and will keep working:",
     "revoke": "Also take these away",
     "unknown": "What would keep working could not be checked. If the box below is ticked, whatever is found is taken away.",
     "unattributed": "There are also keys, webhooks or mirrors without a recorded author. They will stay; review them in the settings.",

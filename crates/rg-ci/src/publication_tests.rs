@@ -130,6 +130,37 @@ async fn a_refused_pipeline_is_published_once_and_looks_at_its_group_again() {
     }
 }
 
+/// W23S-N1: what settles a pipeline on its arrival writes where the pipeline was
+/// written, and not among the readers.
+#[tokio::test]
+async fn a_published_pipeline_is_settled_through_the_write_pool() {
+    const CONFIG: &[u8] = b"release:\n  when: manual\n  script: [echo one]\n";
+    let (temp, sha, db, user, repo) =
+        trigger_fixture(&[(".plombir-git-ci.yml", CONFIG)], "settled.db").await;
+    let url = format!("sqlite://{}", temp.path().join("settled.db").display());
+    let [reads, writes] =
+        [0, 1].map(|_| rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1));
+    let (reads, writes) = (reads.await.unwrap(), writes.await.unwrap());
+    reads
+        .execute_unprepared("PRAGMA query_only = ON")
+        .await
+        .unwrap();
+
+    let published = trigger_pipeline_with_engine(
+        concurrency_trigger(&reads, temp.path(), repo.id, &sha, user.id, "push"),
+        &CiEngine::new().with_write_pool(writes),
+    )
+    .await
+    .expect("nothing is written among the readers");
+
+    let pipeline = rg_db::entities::pipeline::Entity::find_by_id(published)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pipeline.status, "manual", "it waits at its gate");
+}
+
 /// The attempt of an agent run gets its one pipeline, too.
 #[tokio::test]
 async fn the_refused_pipeline_of_an_agent_run_is_published_once() {

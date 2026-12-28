@@ -1988,6 +1988,80 @@ async fn every_route_that_takes_access_away_ends_the_runs_at_once() {
     }
 }
 
+/// Nor does a repository that goes to another namespace, whatever is asked to go along with
+/// it: its members' access was that of the old one. Whoever keeps theirs goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_ends_the_runs_of_those_it_leaves_behind_at_once() {
+    use reqwest::Method;
+    use sea_orm::ConnectionTrait as _;
+    use serde_json::json;
+
+    let f = fixture().await;
+    let (_, carol_id) = register_full(&f.base, "carol", "carol@example.test").await;
+    f.send(&f.alice, Method::POST, "orgs", json!({ "name": "guild" }))
+        .await;
+    let join = json!({ "username": "carol", "role": "admin" });
+    f.send(&f.alice, Method::POST, "orgs/guild/members", join)
+        .await;
+    let to_guild = json!({ "new_owner": "guild" });
+    let to_alice = json!({ "new_owner": "alice" });
+    for (path, stuck) in [
+        ("repos/guild/app/transfer", false),
+        ("repos/guild/app/transfer?revoke_left_access=true", false),
+        ("repos/guild/app/transfer", true),
+    ] {
+        f.send(
+            &f.alice,
+            Method::POST,
+            "repos/alice/app/transfer",
+            to_guild.clone(),
+        )
+        .await;
+        let run = f.active_run(f.bot.id, carol_id).await;
+        if stuck {
+            f.db.execute_unprepared(
+                "CREATE TRIGGER refuse_the_end BEFORE UPDATE ON agent_runs \
+                 WHEN NEW.status = 'cancelled' \
+                 BEGIN SELECT RAISE(ABORT, 'injected: the run could not be ended'); END",
+            )
+            .await
+            .unwrap();
+        }
+        let (status, answer) = f
+            .answer(&f.alice, Method::POST, path, to_alice.clone())
+            .await;
+        let row = f.run_row(run).await;
+        if stuck {
+            assert_eq!(status, 202, "{path}: {answer}");
+            assert_eq!(answer["agent_runs_stopping"], true, "{path}: {answer}");
+            f.db.execute_unprepared("DROP TRIGGER refuse_the_end")
+                .await
+                .unwrap();
+            f.db.execute_unprepared("UPDATE agent_runs SET status = 'cancelled', active = NULL")
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(status, 200, "{path}: {answer}");
+            assert_eq!(
+                (row.status.as_str(), row.active),
+                ("cancelled", None),
+                "{path} left a run going"
+            );
+        }
+    }
+
+    f.send(&f.alice, Method::POST, "repos/alice/app/transfer", to_guild)
+        .await;
+    let run = f.active_run(f.bot.id, f.alice_id).await;
+    f.send(&f.alice, Method::POST, "repos/guild/app/transfer", to_alice)
+        .await;
+    assert_eq!(
+        f.run_row(run).await.active,
+        Some(true),
+        "alice lost nothing"
+    );
+}
+
 /// An account its holder deletes, and a bot its owner deletes, leave no run
 /// going either (card_108f6865e91b).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -160,7 +160,7 @@ pub async fn old_job_logs_are_deleted(db: &DatabaseConnection) {
 async fn a_repository_chooses_how_long_it_keeps_logs(db: &DatabaseConnection) {
     let repo = Repository::new(db).await;
     let save = |days: Option<Option<i32>>| async move {
-        let policy = ci_retention_ops::upsert_policy(db, repo.id, 30, 7, days).await;
+        let policy = ci_retention_ops::upsert_policy(db, None, repo.id, 30, 7, days).await;
         policy.unwrap().expect("a policy").log_retention_days
     };
     let chosen = || async { chosen_days(db).await.unwrap().get(&repo.id).copied() };

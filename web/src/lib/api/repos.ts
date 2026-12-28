@@ -9,6 +9,7 @@ import {
 import { NO_TIMEOUT } from './timeouts';
 import { repoPath, repoOwnerPath } from './repoPath';
 import type { DiffContent } from './pulls';
+import type { LeftAccess, RunsStopping } from './leftAccess';
 
 function encodeRepoPath(path: string): string {
   return path.split('/').map(encodeURIComponent).join('/');
@@ -358,6 +359,21 @@ export const repos = {
       body: JSON.stringify({ new_owner: newOwner }),
       timeoutMs: NO_TIMEOUT,
     }),
+  /** What would go on working for those who lose their access with the transfer. */
+  leftByTransfer: (owner: string, repo: string, newOwner: string) =>
+    request<LeftAccess>(
+      `${repoPath(owner, repo)}/transfer/left-access?new_owner=${encodeURIComponent(newOwner)}`,
+    ),
+  /** `transfer`, taking along what `leftByTransfer` lists. */
+  transferWithLeftAccess: (owner: string, repo: string, newOwner: string) =>
+    request<{ revoked: LeftAccess['left'] } & RunsStopping>(
+      `${repoPath(owner, repo)}/transfer?revoke_left_access=true`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ new_owner: newOwner }),
+        timeoutMs: NO_TIMEOUT,
+      },
+    ),
   createCommitStatus: (owner: string, repo: string, sha: string, data: { state: string; context: string; description?: string; target_url?: string }) =>
     request<any>(`${repoPath(owner, repo)}/statuses/${sha}`, {
       method: 'POST',

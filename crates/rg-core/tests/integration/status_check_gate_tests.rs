@@ -95,6 +95,7 @@ async fn setup(directory: &std::path::Path) -> (sea_orm::DatabaseConnection, i64
 
     rg_core::branch_protection::service::create_protection(
         &db,
+        None,
         "gatekeeper",
         "gated",
         "main".to_string(),
@@ -814,6 +815,7 @@ async fn the_verdict_names_the_head_its_approvals_were_counted_for() {
     }
     rg_core::branch_protection::service::create_protection(
         &db,
+        None,
         "gatekeeper",
         "gated",
         "m*".to_string(),
@@ -975,6 +977,7 @@ async fn a_rule_with_a_name_that_cannot_be_reported_does_not_lock_the_branch() {
             "gatekeeper",
             "gated",
             rule.id,
+            None,
             None,
             None,
             Some(checks),

@@ -181,9 +181,12 @@ async fn post_push_hooks_are_drained_by_the_delivery_tracker() {
 }
 
 /// A branch of a repository on the server whose update cannot finish: the lock
-/// file git itself would leave there is held, and the server is configured to
-/// wait for it. A push is then stuck in the publication of its refs, past the
-/// point of no return.
+/// file git itself would leave there is held. A push is then stuck in the
+/// publication of its refs, past the point of no return.
+///
+/// The server waits five seconds for the lock. A push of this branch and another
+/// waits twice: for both of them, and then for this one alone. So there are ten
+/// seconds to release it in, which is more than the budget of the push.
 struct HeldBranch {
     lock: std::path::PathBuf,
     packs: std::path::PathBuf,
@@ -191,10 +194,6 @@ struct HeldBranch {
 
 impl HeldBranch {
     fn hold(repo: &Path, branch: &str) -> Self {
-        git(
-            &["config", "core.filesRefLockTimeout", "120000"],
-            Some(repo),
-        );
         let lock = repo.join(format!("refs/heads/{branch}.lock"));
         std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
         std::fs::write(&lock, "").unwrap();
@@ -307,7 +306,7 @@ async fn a_push_that_times_out_while_its_refs_are_written_still_runs_the_hooks()
             .as_ref()
             .expect("git gateway must initialize")
             .run(
-                &["push", &url, "main", "main:release"],
+                &["push", &url, "main", "main:other", "main:release"],
                 Some(worktree.path()),
             )
             .expect("run git push")

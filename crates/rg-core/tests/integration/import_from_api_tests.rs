@@ -1867,11 +1867,7 @@ async fn a_cancelled_import_keeps_its_repository_until_git_is_done() {
         serde_json::json!([a_fork_pull_request(7, "open", &source.main(), &head)]),
     );
 
-    // Git waits for whoever holds this file before it makes the branch.
-    git(
-        &target.bare(),
-        &["config", "core.filesRefLockTimeout", "120000"],
-    );
+    // Git waits five seconds for whoever holds this file before it makes the branch.
     let held = target.bare().join("refs/heads/pr-7/feature.lock");
     std::fs::create_dir_all(held.parent().unwrap()).unwrap();
     std::fs::write(&held, "").unwrap();

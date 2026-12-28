@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rg_db::{
     entities::repository::ActiveModel as RepoActiveModel,
-    ops::{repo_ops, user_ops},
+    ops::{administration_ops::Asker, repo_ops, user_ops},
 };
 
 use super::templates;
@@ -1845,7 +1845,17 @@ fn auto_init_repo(
         let refspec = format!("{}:{}", default_branch, default_branch);
 
         let output = gateway
-            .run(&["push", "--quiet", &push_url, &refspec], Some(&tmp))
+            .run_with_env(
+                &[
+                    "push",
+                    "--quiet",
+                    &rg_git::invocation::receive_pack_option(),
+                    &push_url,
+                    &refspec,
+                ],
+                Some(&tmp),
+                &[rg_git::kept_refs::SKIP_GONE_REFS],
+            )
             .context("git push failed")?;
         if !output.success() {
             bail!("git push to bare repo failed: {}", output.stderr_str());
@@ -2948,7 +2958,8 @@ pub async fn delete_repo(
 /// The line is written in the transaction that retires the row. So it is there
 /// exactly when the repository is gone, whatever becomes of this process or of
 /// the cleanup afterwards: an error can also mean that only the cleanup failed
-/// (card_cb354009d3a6).
+/// (card_cb354009d3a6). `by` is who asked for it, if it takes a right on the repository:
+/// that transaction asks for the right once more.
 pub async fn delete_repo_with_audit(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -2956,8 +2967,10 @@ pub async fn delete_repo_with_audit(
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     repo: &rg_db::entities::repository::Model,
     audit: &AuditEvent,
+    by: Option<Asker>,
 ) -> Result<()> {
-    delete_under_locks(db, repo_root, blob_storage, oci_storage, repo, Some(audit)).await
+    let audit = Some((audit, by));
+    delete_under_locks(db, repo_root, blob_storage, oci_storage, repo, audit).await
 }
 
 async fn delete_under_locks(
@@ -2966,7 +2979,7 @@ async fn delete_under_locks(
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     repo: &rg_db::entities::repository::Model,
-    audit: Option<&AuditEvent>,
+    audit: Option<(&AuditEvent, Option<Asker>)>,
 ) -> Result<()> {
     let lock = match operation_lock::take(repo_root, Subject::Repository(repo.id)).await {
         Ok(lock) => lock,
@@ -2997,7 +3010,7 @@ async fn delete_locked_repository(
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     asked_for: &rg_db::entities::repository::Model,
-    audit: Option<&AuditEvent>,
+    audit: Option<(&AuditEvent, Option<Asker>)>,
 ) -> Result<()> {
     // What an earlier operation left aside is brought home first, so that it is
     // deleted along.
@@ -3396,12 +3409,12 @@ fn remove_staged_repository_directory(staged_path: &std::path::Path, repo_id: i6
 async fn retire_repository_row(
     db: &DatabaseConnection,
     repo_id: i64,
-    audit: Option<&AuditEvent>,
+    audit: Option<(&AuditEvent, Option<Asker>)>,
 ) -> RowDeletion {
     let stale_before = Utc::now() - rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER;
     let retired = match audit {
-        Some(audit) => {
-            repo_ops::soft_delete_with_audit(db, repo_id, stale_before, &audit.entry()).await
+        Some((audit, by)) => {
+            repo_ops::soft_delete_with_audit(db, repo_id, stale_before, &audit.entry(), by).await
         }
         None => repo_ops::soft_delete_unless_mirror_syncing(db, repo_id, stale_before).await,
     };
@@ -4028,6 +4041,50 @@ pub async fn transfer_repo(
     .await
 }
 
+/// [`transfer_repo`], taking away what goes on working for those whose access the
+/// repository leaves behind with its namespace ([`left_access::by_transfer`]), all of
+/// it or nothing. Returns what was taken as well.
+///
+/// [`left_access::by_transfer`]: crate::left_access::by_transfer
+#[allow(clippy::too_many_arguments, reason = "what transfer_repo takes")]
+pub async fn transfer_repo_with_left_access(
+    db: &DatabaseConnection,
+    user_id: i64,
+    owner: &str,
+    repo_name: &str,
+    new_owner: &str,
+    repo_root: &std::path::Path,
+    blob_storage: &dyn BlobStorage,
+    oci_storage: &crate::package_registry::oci::storage::OciStorage,
+    audit: &AuditEvent,
+) -> Result<(
+    rg_db::entities::repository::Model,
+    Vec<crate::left_access::Left>,
+)> {
+    let taken = Taken::default();
+    let moved = rebind_repository_with_after_commit(
+        db,
+        Some(user_id),
+        owner,
+        repo_name,
+        new_owner,
+        None,
+        &RepoSettingsChange {
+            by: Some(Asker::Owner(user_id)),
+            ..Default::default()
+        },
+        repo_root,
+        blob_storage,
+        oci_storage,
+        audit,
+        Some(&taken),
+        || async {},
+    )
+    .await?;
+    let taken = taken.into_inner().unwrap_or_else(|held| held.into_inner());
+    Ok((moved, taken))
+}
+
 /// The transfer implementation with one deliberately narrow observation point
 /// after the ownership transaction commits.
 ///
@@ -4063,11 +4120,15 @@ where
         // A transfer keeps the repository's own name, as its row spells it —
         // not as the request happened to (card_3f1936e7d4a7).
         None,
-        &RepoSettingsChange::default(),
+        &RepoSettingsChange {
+            by: Some(Asker::Owner(user_id)),
+            ..Default::default()
+        },
         repo_root,
         blob_storage,
         oci_storage,
         audit,
+        None,
         after_commit,
     )
     .await
@@ -4076,6 +4137,8 @@ where
 /// The settings a repository administrator edits in place.
 #[derive(Debug, Default)]
 pub struct RepoSettingsChange {
+    /// Who asks, see [`repo_ops::SettingsUpdate::by`].
+    pub by: Option<Asker>,
     /// `Some(None)` clears the description.
     pub description: Option<Option<String>>,
     pub is_private: Option<bool>,
@@ -4107,6 +4170,7 @@ impl RepoSettingsChange {
     /// What of it goes into the row, once `HEAD` is at `default_branch`.
     fn in_the_row(&self, default_branch: Option<String>) -> repo_ops::SettingsUpdate {
         repo_ops::SettingsUpdate {
+            by: self.by,
             description: self
                 .description
                 .clone()
@@ -5418,10 +5482,15 @@ pub async fn rename_repo(
         blob_storage,
         oci_storage,
         audit,
+        None,
         || async {},
     )
     .await
 }
+
+/// Where a move that takes along what people leave puts what it took. It is written
+/// before the commit, so it holds even where the commit did not answer.
+type Taken = std::sync::Mutex<Vec<crate::left_access::Left>>;
 
 /// Move a repository to `new_owner/new_repo_name` — a transfer, a rename, or
 /// both. `required_owner` is the account that alone may do it, when the
@@ -5445,6 +5514,7 @@ async fn rebind_repository_with_after_commit<F, Fut>(
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     audit: &AuditEvent,
+    taken: Option<&Taken>,
     after_commit: F,
 ) -> Result<rg_db::entities::repository::Model>
 where
@@ -5471,6 +5541,7 @@ where
         blob_storage,
         oci_storage,
         audit,
+        taken,
         after_commit,
     ))
     .await
@@ -5493,6 +5564,7 @@ async fn rebind_locked_repository<F, Fut>(
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     audit: &AuditEvent,
+    taken: Option<&Taken>,
     after_commit: F,
 ) -> Result<rg_db::entities::repository::Model>
 where
@@ -5612,6 +5684,7 @@ where
                 blob_storage,
                 oci_storage,
                 audit,
+                taken,
                 repo_root,
                 old_path,
                 new_path,
@@ -5689,6 +5762,7 @@ async fn move_repository_storage_and_commit(
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     audit: &AuditEvent,
+    taken: Option<&Taken>,
     repo_root: &std::path::Path,
     old_path: &std::path::Path,
     new_path: &std::path::Path,
@@ -5745,6 +5819,7 @@ async fn move_repository_storage_and_commit(
         blob_storage,
         oci_storage,
         audit,
+        taken,
         old_path,
         new_path,
         transfer_id,
@@ -5781,6 +5856,7 @@ async fn move_journaled_repository_storage_and_commit(
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     audit: &AuditEvent,
+    taken: Option<&Taken>,
     old_path: &std::path::Path,
     new_path: &std::path::Path,
     transfer_id: &str,
@@ -5855,6 +5931,15 @@ async fn move_journaled_repository_storage_and_commit(
     // agree on the order of their locks (`rg_db`'s `namespace_locks`), but on a
     // server the database takes locks of its own for foreign keys and index
     // gaps, and may still end this transaction in favour of another one.
+    let taking = taken.map(|taken| crate::left_access::TakenByTransfer {
+        namespace: new_owner_name,
+        repo,
+        audit,
+        taken,
+    });
+    let taking = taking
+        .as_ref()
+        .map(|taking| taking as &dyn repo_ops::WithTransfer);
     let audit = audit.entry();
     let transfer = rg_db::contention::retry_transaction("transfer a repository", || {
         repo_ops::transfer_owner(
@@ -5878,6 +5963,7 @@ async fn move_journaled_repository_storage_and_commit(
             },
             settings,
             Some(&audit),
+            taking,
         )
     })
     .await;
@@ -6499,9 +6585,17 @@ fn push_branch_with_lease(
         None => format!("--force-with-lease=refs/heads/{branch}:"),
     };
     let output = gateway
-        .run(
-            &["push", &lease, &push_url, "--", &destination],
+        .run_with_env(
+            &[
+                "push",
+                &lease,
+                &rg_git::invocation::receive_pack_option(),
+                &push_url,
+                "--",
+                &destination,
+            ],
             Some(working_tree),
+            &[rg_git::kept_refs::SKIP_GONE_REFS],
         )
         .context("git push failed")?;
     if output.success() {
@@ -10019,7 +10113,7 @@ mod repository_deletion_tests {
             &db,
             None,
             &repo_root,
-            &blob_storage,
+            &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage,
             source.id,
             &crate::audit::AuditEvent::of_a_test(),
@@ -10453,7 +10547,6 @@ mod repository_deletion_tests {
         .expect("create source owner");
         let sandbox = tempfile::tempdir().expect("create repository root");
         let repo_root = sandbox.path().join("repos");
-        let blob_storage = LocalBlobStorage::new(&repo_root);
         let oci_storage = oci_storage_for(&repo_root);
 
         let repo = create_repo(&db, source.id, "abandoned", None, false, &repo_root, None)
@@ -10482,7 +10575,7 @@ mod repository_deletion_tests {
             &db,
             None,
             &repo_root,
-            &blob_storage,
+            &crate::blob_storage::shared_for_a_test(&repo_root),
             &oci_storage,
             source.id,
             &crate::audit::AuditEvent::of_a_test(),

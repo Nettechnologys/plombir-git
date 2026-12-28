@@ -214,7 +214,7 @@ impl CiEngine {
         self
     }
 
-    /// Where the transactions that publish a pipeline begin.
+    /// Where the transactions that publish a pipeline and settle it begin.
     fn writes<'a>(
         &'a self,
         db: &'a sea_orm::DatabaseConnection,
@@ -1452,7 +1452,7 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
     // between a stage write and the pipeline write used to leave terminal
     // stages under a pipeline still calling itself `pending`, with nothing
     // durable to come back for it (card_fff21eed27fe).
-    rg_db::ops::pipeline_ops::settle_initial_graph(db, pipeline_id).await?;
+    rg_db::ops::pipeline_ops::settle_initial_graph(engine.writes(db), pipeline_id).await?;
 
     if rg_db::ops::pipeline_ops::get_pipeline(db, pipeline_id)
         .await?
@@ -1504,7 +1504,7 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
             // request on the external path, so the stage's gate and the
             // pipeline's have to become visible together or not at all.
             rg_db::ops::pipeline_ops::pause_initial_stage_at_manual(
-                db,
+                engine.writes(db),
                 pipeline_id,
                 first_stage.id,
             )
@@ -7900,6 +7900,7 @@ mod matrix_tests {
     async fn seed_environment(db: &rg_db::DatabaseConnection, repo_id: i64, name: &str) {
         rg_db::ops::ci_environment_ops::create_with_approvers(
             db,
+            None,
             rg_db::entities::ci_environment::ActiveModel {
                 id: NotSet,
                 repo_id: Set(repo_id),
@@ -12374,6 +12375,7 @@ mod matrix_tests {
         for name in ["deploy-linux", "deploy-macos", "production"] {
             let environment = rg_db::ops::ci_environment_ops::create_with_approvers(
                 &db,
+                None,
                 rg_db::entities::ci_environment::ActiveModel {
                     id: NotSet,
                     repo_id: Set(repo.id),
@@ -15826,6 +15828,7 @@ mod step_model_tests {
         for (name, protected) in environments {
             rg_db::ops::ci_environment_ops::create_with_approvers(
                 &db,
+                None,
                 rg_db::entities::ci_environment::ActiveModel {
                     id: NotSet,
                     repo_id: Set(repo.id),
@@ -20873,7 +20876,7 @@ jobs:
             .await
             .unwrap();
             rg_db::ops::protected_branch_ops::create_with_push_grants(
-                &db,
+                &db, None,
                 rg_db::entities::protected_branch::ActiveModel {
                     id: NotSet,
                     repo_id: Set(pipeline.repo_id),

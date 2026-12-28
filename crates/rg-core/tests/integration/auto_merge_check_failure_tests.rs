@@ -145,6 +145,7 @@ async fn a_rule_that_refused_is_still_a_pending_merge_in_its_own_words() {
 
     rg_core::branch_protection::service::create_protection(
         &db,
+        None,
         "automerger",
         "auto",
         "main".to_string(),

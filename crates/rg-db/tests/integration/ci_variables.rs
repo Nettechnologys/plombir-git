@@ -99,6 +99,31 @@ async fn a_repository_overrides_its_organization_and_both_die_with_their_owner()
         .unwrap();
     let repo = seed_repo(&db, owner, Some(org.id), "app").await;
     let other = seed_repo(&db, owner, None, "solo").await;
+    // Only an administrator of either sets a variable.
+    rg_db::entities::organization_member::Entity::insert(
+        rg_db::entities::organization_member::ActiveModel {
+            org_id: Set(org.id),
+            user_id: Set(author),
+            role: Set("admin".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        },
+    )
+    .exec(&db)
+    .await
+    .expect("let the author administer the organization");
+    rg_db::entities::repo_collaborator::Entity::insert(
+        rg_db::entities::repo_collaborator::ActiveModel {
+            repo_id: Set(other),
+            user_id: Set(author),
+            permission: Set("admin".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        },
+    )
+    .exec(&db)
+    .await
+    .expect("let the author administer the other repository");
 
     for (scope, name, value) in [
         (Owner::Organization(org.id), "REGION", "eu"),
@@ -159,12 +184,12 @@ async fn a_repository_overrides_its_organization_and_both_die_with_their_owner()
         .unwrap()
         .is_empty());
     assert!(
-        ci_variable_ops::delete(&db, Owner::Repository(other), "ONLY")
+        ci_variable_ops::delete(&db, None, Owner::Repository(other), "ONLY")
             .await
             .unwrap()
     );
     assert!(
-        !ci_variable_ops::delete(&db, Owner::Repository(other), "ONLY")
+        !ci_variable_ops::delete(&db, None, Owner::Repository(other), "ONLY")
             .await
             .unwrap()
     );

@@ -914,7 +914,7 @@ pub async fn update_pr(
     let judged_by = (state.is_some() || is_draft.is_some()).then_some(pr.state.as_str());
     let written = pull_request_ops::change(db, pr.id, judged_by, changes).await?;
     drop(base);
-    let updated = pull_request_ops::find_by_id(db, pr.id)
+    let mut updated = pull_request_ops::find_by_id(db, pr.id)
         .await?
         .ok_or_else(|| NotFound::new("pull request"))?;
     if !written {
@@ -924,6 +924,38 @@ pub async fn update_pr(
         )));
     }
     let new_state = state.filter(|state| *state != pr.state);
+    if new_state.as_deref() == Some("open") {
+        match super::held_commits::follow_opened(db, repo_root, pr.id).await {
+            // At its tip already, but not always by this call: a push finds it as soon as it
+            // is open.
+            Ok(None) => {
+                updated = pull_request_ops::find_by_id(db, pr.id)
+                    .await?
+                    .ok_or_else(|| NotFound::new("pull request"))?;
+            }
+            Ok(Some(moved)) => {
+                updated = moved;
+                if let Some(head) = updated.head_sha.as_deref() {
+                    if let Err(error) = crate::webhook::service::trigger_pr_synchronize(
+                        &pools,
+                        &updated,
+                        head,
+                        Some(actor_id),
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %format!("{error:#}"), "failed to trigger PR synchronize webhook");
+                    }
+                }
+            }
+            // It is open, and the daily pass looks for heads that lag behind.
+            Err(error) => tracing::error!(
+                pr_id = pr.id,
+                error = %format!("{error:#}"),
+                "a pull request was opened again, but could not be brought to the tip of its branch"
+            ),
+        }
+    }
     if let Some(is_draft) = is_draft.filter(|draft| *draft != pr.is_draft) {
         let event_type = if is_draft {
             "pull_request_converted_to_draft"
@@ -5313,6 +5345,42 @@ pub(crate) async fn unconsented_head_move(
     Some(UnconsentedHeadMove::WithoutBaseWriteAccess { pusher_id })
 }
 
+/// [`unconsented_head_move`] for a move that is told of by the record of the pushes
+/// alone: `ref_name` of `head_repo_id` is at `new_head`. What has no record is a
+/// merge of this server's or a mirror's pass, unless it is `in_doubt` that somebody
+/// else made it; a move in doubt leaves no consent standing.
+pub(crate) async fn recorded_head_move(
+    db: &DatabaseConnection,
+    pr: &PullRequest,
+    head_repo_id: i64,
+    ref_name: &str,
+    new_head: &str,
+    in_doubt: bool,
+) -> Option<UnconsentedHeadMove> {
+    const UNKNOWN: UnconsentedHeadMove =
+        UnconsentedHeadMove::WithoutBaseWriteAccess { pusher_id: None };
+    match rg_db::ops::branch_push_ops::latest_of_branch_at(db, head_repo_id, ref_name, new_head)
+        .await
+    {
+        Ok(None) if in_doubt => Some(UNKNOWN),
+        Ok(push) => {
+            let (pusher_id, attempt) = push.map_or((None, None), |push| {
+                (push.pusher_id, push.agent_run_attempt_id)
+            });
+            unconsented_head_move(db, pr, head_repo_id, pusher_id, attempt).await
+        }
+        Err(error) => {
+            tracing::error!(
+                pr_id = pr.id,
+                new_head,
+                error = %format!("{error:#}"),
+                "who moved a pull request's head could not be read; withdrawing its merge consent"
+            );
+            Some(UNKNOWN)
+        }
+    }
+}
+
 /// Whether the account that moved fork pull request `pr`'s head keeps the
 /// merge consent given for the old head: only someone who could have pushed
 /// to the base repository does. A permission that cannot be read keeps
@@ -5938,12 +6006,14 @@ async fn merge_under_lock(
         ));
     }
 
+    let marks = MergeMarks::of(&repo_path, pr.id);
     let merge = merge_claimed_pr(
         pools,
         repo_root,
         owner,
         repo_name,
         pr.clone(),
+        &marks,
         merger,
         strategy,
         pinned_head.as_deref(),
@@ -5954,6 +6024,11 @@ async fn merge_under_lock(
     drop(objects);
     let result = match attempt {
         Ok(merged) => merged,
+        // Not asked of the refs, where a mark may stand that could not be removed.
+        Err(error) if !marks.may_have_moved_the_branch() => {
+            reopen_unmerged(db, pr.id).await;
+            return Err(error);
+        }
         // An error does not say that the base branch did not move: a push may
         // land and its answer be lost.
         Err(error) => match super::held_commits::merge_outcome(&repo_path, &pr).await {
@@ -6393,6 +6468,7 @@ async fn merge_claimed_pr(
     owner: &str,
     repo_name: &str,
     pr: PullRequest,
+    marks: &MergeMarks,
     merger: Actor,
     strategy: MergeStrategy,
     expected_head_sha: Option<&str>,
@@ -6503,6 +6579,7 @@ async fn merge_claimed_pr(
         let repo_path_for_git = repo_path.clone();
         let pr_for_git = pr.clone();
         let identity = identity.clone();
+        let marks = marks.clone();
         let merged = crate::blocking::change_repository("merging a pull request", move || {
             let merged = merge_and_hold(
                 &repo_path_for_git,
@@ -6510,6 +6587,7 @@ async fn merge_claimed_pr(
                 &head_sha,
                 strategy,
                 &identity,
+                &marks,
             );
             discard_legacy_fork_ref(&repo_path_for_git, &legacy_ref);
             merged
@@ -6544,9 +6622,9 @@ async fn merge_claimed_pr(
         .context("hold the head that is about to be merged")?;
 
     let merged = {
-        let pr = pr.clone();
+        let (pr, marks) = (pr.clone(), marks.clone());
         crate::blocking::change_repository("merging a pull request", move || {
-            merge_and_hold(&repo_path, &pr, &head_sha, strategy, &identity)
+            merge_and_hold(&repo_path, &pr, &head_sha, strategy, &identity, &marks)
         })
         .await?
     };
@@ -6594,6 +6672,7 @@ fn merge_and_hold(
     head_rev: &str,
     strategy: MergeStrategy,
     identity: &MergeIdentity,
+    marks: &MergeMarks,
 ) -> Result<LandedMerge> {
     let held = std::cell::OnceCell::new();
     let hold = |base: &str, merge: &str| -> Result<()> {
@@ -6601,8 +6680,7 @@ fn merge_and_hold(
         held.get_or_init(|| base.to_string());
         Ok(())
     };
-    let marks = MergeMarks::of(repo_path, pr.id);
-    let merge = merge_head_rev(repo_path, pr, head_rev, strategy, identity, &hold, &marks)?;
+    let merge = merge_head_rev(repo_path, pr, head_rev, strategy, identity, &hold, marks)?;
     let base = held
         .into_inner()
         .context("a merge was published without its commits being held")?;
@@ -7294,15 +7372,9 @@ fn git_rebase_merge(
     let target_ref = format!("{rebased}:refs/heads/{base_branch}");
     // Not a leave to overwrite anything: the replay is on top of that tip.
     let lease = format!("--force-with-lease=refs/heads/{base_branch}:{upstream_before}");
-    // Git waits a tenth of a second for the lock of a ref, and one merge can hold
-    // it for longer than that against another. The setting is for the side that
-    // moves the branch, which a `-c` of the push does not reach.
-    let receive_pack = format!(
-        "--receive-pack=git -c core.filesRefLockTimeout={} receive-pack",
-        REF_LOCK_WAIT.as_millis()
-    );
+    let receive_pack = rg_git::invocation::receive_pack_option();
     marks.begin(&rebased)?;
-    let push = git.run(
+    let push = git.run_with_env(
         &[
             "push",
             "--porcelain",
@@ -7312,10 +7384,11 @@ fn git_rebase_merge(
             &target_ref,
         ],
         Some(worktree.path()),
+        &[rg_git::kept_refs::SKIP_GONE_REFS],
     )?;
     if !push.success() {
         if push_was_refused(&push.stdout_str()) {
-            marks.clear();
+            marks.refused();
         }
         // Split the lost race from our own failures the way
         // `repo::service::push_branch_with_lease` does: ask the repository
@@ -7693,7 +7766,8 @@ fn discard_legacy_fork_ref(repo_path: &std::path::Path, ref_name: &str) {
             .is_ok_and(|reference| reference.is_some())
     });
     if exists {
-        if let Err(error) = gix_delete_ref(repo_path, ref_name) {
+        if let Err(error) = rg_git::kept_refs::release_blocking(repo_path, &[ref_name.to_string()])
+        {
             tracing::warn!(
                 ref_name,
                 error = %format!("{error:#}"),
@@ -7798,31 +7872,6 @@ async fn adopt_fork_lfs_objects(
     )))
 }
 
-/// Delete a reference using gix (replaces `git update-ref -d <ref>`).
-fn gix_delete_ref(repo_path: &std::path::Path, ref_name: &str) -> Result<()> {
-    let repo = rg_git::repository::open(repo_path)
-        .with_context(|| format!("failed to open repository: {:?}", repo_path))?;
-
-    use gix::refs::transaction::{Change, PreviousValue, RefEdit, RefLog};
-    use gix::refs::FullName;
-
-    let full_name: FullName = ref_name
-        .try_into()
-        .map_err(|e| anyhow::anyhow!("invalid ref name '{}': {}", ref_name, e))?;
-
-    repo.edit_reference(RefEdit {
-        change: Change::Delete {
-            expected: PreviousValue::Any,
-            log: RefLog::AndReference,
-        },
-        name: full_name,
-        deref: false,
-    })
-    .map_err(|e| anyhow::anyhow!("failed to delete ref '{}': {}", ref_name, e))?;
-
-    Ok(())
-}
-
 /// Perform a `--no-ff` merge using gix merge_commits API.
 /// Creates a merge commit with two parents (the selected base + `head_ref`).
 fn gix_merge_no_ff(
@@ -7895,11 +7944,6 @@ pub(super) fn lost_the_base(error: &anyhow::Error) -> bool {
     error.downcast_ref::<BaseMoved>().is_some()
 }
 
-/// How long a merge waits for whoever has the lock file of one of its refs.
-/// Moving a ref takes a moment, so a lock that is there for longer was left
-/// behind.
-const REF_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Move `base_ref` from the tip a merge was made onto to the merge, or fail if
 /// it is no longer there.
 ///
@@ -7915,8 +7959,7 @@ fn advance_base_branch(
     committer: gix::actor::SignatureRef<'_>,
     marks: &MergeMarks,
 ) -> Result<()> {
-    use gix::refs::transaction::{PreviousValue, RefEdit};
-    use gix::refs::{FullName, Target};
+    use rg_git::ref_transaction::{change_refs, RefChange, Was};
 
     // The edit of what a symbolic name stands for would be put behind the others,
     // and `landed` has to be the last.
@@ -7927,42 +7970,38 @@ fn advance_base_branch(
     while let Some(next) = branch.follow() {
         branch = next.map_err(|e| anyhow::anyhow!("failed to follow {base_ref}: {e}"))?;
     }
-    let mark = |name: &str| -> Result<RefEdit> {
-        let name: FullName = name
-            .try_into()
-            .map_err(|e| anyhow::anyhow!("invalid ref '{name}': {e}"))?;
-        Ok(RefEdit::update(
-            name,
-            to,
-            PreviousValue::Any,
-            "merge pull request",
-        ))
+    let (branch, old, new) = (
+        branch.name().as_bstr().to_string(),
+        from.to_string(),
+        to.to_string(),
+    );
+    let change = |name, was| RefChange {
+        name,
+        to: Some(&new),
+        was,
     };
-    let edits = [
-        mark(&marks.publishing)?,
-        RefEdit::update(
-            branch.name().to_owned(),
-            to,
-            PreviousValue::MustExistAndMatch(Target::Object(from)),
-            "merge pull request",
-        ),
-        mark(&marks.landed)?,
+    let changes = [
+        change(&marks.publishing, Was::Anything),
+        change(&branch, Was::At(&old)),
+        change(&marks.landed, Was::Anything),
     ];
-    let give_up = std::time::Instant::now() + REF_LOCK_WAIT;
-    while let Err(error) = repo.edit_references_as(edits.clone(), Some(committer)) {
+    marks.moves_the_branch();
+    let moved = change_refs(
+        repo.git_dir(),
+        &changes,
+        "merge pull request",
+        Some(committer),
+    );
+    if let Err(error) = moved {
         // Asked of the repository, not of the error: whoever held the lock may
         // have been the one to move the branch.
         let tip = branch_commit(repo, base_ref)?;
         if tip != Some(from) && tip != Some(to) {
-            tracing::warn!(base_ref, %error, "the base branch moved under a merge");
+            tracing::warn!(base_ref, error = %format!("{error:#}"),
+                "the base branch moved under a merge");
             return Err(base_moved(BASE_MOVED));
         }
-        if tip == Some(to) || !error.is_retryable() || std::time::Instant::now() >= give_up {
-            return Err(anyhow::anyhow!(
-                "failed to move {base_ref} to the merge: {error}"
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        return Err(error.context(format!("failed to move {base_ref} to the merge")));
     }
     marks.clear();
     Ok(())
@@ -9970,11 +10009,15 @@ mod rebase_merge_status_tests {
     /// to move while that push is being served. The hook reads its stdin so git
     /// never sees a broken pipe instead of the exit status under test.
     fn plant_pre_receive(bare: &Path, body: &str) {
+        plant_hook(bare, "pre-receive", &format!("cat >/dev/null\n{body}"));
+    }
+
+    fn plant_hook(bare: &Path, name: &str, body: &str) {
         use std::os::unix::fs::PermissionsExt;
 
-        let hook = bare.join("hooks").join("pre-receive");
+        let hook = bare.join("hooks").join(name);
         std::fs::create_dir_all(hook.parent().expect("hooks directory")).expect("hooks directory");
-        std::fs::write(&hook, format!("#!/bin/sh\ncat >/dev/null\n{body}")).expect("hook script");
+        std::fs::write(&hook, format!("#!/bin/sh\n{body}")).expect("hook script");
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
             .expect("hook must be executable");
     }
@@ -10381,6 +10424,58 @@ mod rebase_merge_status_tests {
 
         released.into_inner().expect("held").join().expect("unlock");
         assert_eq!(git_stdout(&bare, &["rev-parse", "refs/heads/main"]), merged);
+    }
+
+    /// No `gc` of git's own goes on behind the push: it would delete unreachable
+    /// objects, and have the locks of the refs that the merge writes next.
+    #[test]
+    fn a_rebase_starts_no_collection() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let worktree = content_merge_fixture(dir.path());
+        let bare = dir.path().join("served.git");
+        serve_bare(&worktree, &bare);
+        // One pack is too many already, and git asks this hook before it begins.
+        for branch in ["main", "feature"] {
+            let pack = bare.join("objects/pack").join(branch);
+            let commit = git_stdout(&bare, &["rev-parse", branch]);
+            let list = dir.path().join("commit");
+            std::fs::write(&list, commit).expect("list the commit");
+            let script = format!("git pack-objects -q {pack:?} <{list:?}");
+            let status = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .current_dir(&bare)
+                .stdout(std::process::Stdio::null())
+                .status();
+            assert!(status.expect("pack the commit").success());
+        }
+        git(&bare, &["config", "gc.autoPackLimit", "1"]);
+        git(&bare, &["config", "gc.autoDetach", "false"]);
+        let asked = dir.path().join("asked");
+        plant_hook(&bare, "pre-auto-gc", &format!("touch {asked:?}\nexit 1\n"));
+        let push = |option: Option<&str>| {
+            let bare = bare.to_str().expect("a path");
+            let mut args = vec!["push", "-q"];
+            args.extend(option);
+            let refspec = format!("main:refs/heads/copy-{}", option.is_some());
+            args.extend([bare, &refspec]);
+            git(&worktree, &args);
+        };
+        push(None);
+        assert!(asked.exists(), "the control: git collects by itself");
+        std::fs::remove_file(&asked).expect("forget it");
+
+        super::git_rebase_merge(
+            &bare,
+            "main",
+            "refs/heads/feature",
+            &super::GitPerson::server(),
+            &|_, _| Ok(()),
+            &super::MergeMarks::of(&bare, 1),
+        )
+        .expect("the merge");
+        push(Some(&rg_git::invocation::receive_pack_option()));
+
+        assert!(!asked.exists(), "a collection was to begin");
     }
 
     /// The base branch moves while the replay is running and the fast-forward is

@@ -515,6 +515,7 @@ async fn retire_org_repositories(
                 oci_storage,
                 repo,
                 &audit,
+                None,
             )
             .await
             {

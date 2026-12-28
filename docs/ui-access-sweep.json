@@ -2188,7 +2188,7 @@
           "page": "/[owner]/[repo]/settings",
           "kind": "control",
           "control": "handleSave",
-          "line": 343,
+          "line": 358,
           "symbol": "repos.update",
           "method": "PATCH",
           "routeUrl": "/api/v1/repos/{owner}/{name}",
@@ -2207,10 +2207,20 @@
           "page": "/[owner]/[repo]/settings",
           "kind": "control",
           "control": "handleTransfer",
-          "line": 515,
+          "line": 478,
           "symbol": "repos.transfer",
           "method": "POST",
           "routeUrl": "/api/v1/repos/{owner}/{name}/transfer",
+          "access": "RepoOwner"
+        },
+        {
+          "page": "/[owner]/[repo]/settings",
+          "kind": "control",
+          "control": "handleTransfer",
+          "line": 478,
+          "symbol": "repos.leftByTransfer",
+          "method": "GET",
+          "routeUrl": "/api/v1/repos/{owner}/{name}/transfer/left-access",
           "access": "RepoOwner"
         }
       ]

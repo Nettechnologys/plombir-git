@@ -1640,6 +1640,7 @@ async fn exercise_ci_secret_update_contract(db: &DatabaseConnection, repo_id: i6
 
     assert!(rg_db::ops::ci_secret_ops::delete_by_repo_and_name(
         db,
+        None,
         repo_id,
         None,
         "PORTABLE_DEPLOY_TOKEN",
@@ -1748,10 +1749,11 @@ async fn exercise_retention_watch_parent_delete_contract(
     surviving_repo_id: i64,
     watcher_id: i64,
 ) {
-    let policy = rg_db::ops::ci_retention_ops::upsert_policy(db, deleted_repo_id, 30, 7, None)
-        .await
-        .expect("create the portable retention policy")
-        .expect("the portable policy repository exists");
+    let policy =
+        rg_db::ops::ci_retention_ops::upsert_policy(db, None, deleted_repo_id, 30, 7, None)
+            .await
+            .expect("create the portable retention policy")
+            .expect("the portable policy repository exists");
     let policy = rg_db::ops::ci_retention_ops::apply_policy(db, policy, 30, 7, None)
         .await
         .expect("repeat an unchanged portable policy update")
@@ -3754,6 +3756,7 @@ async fn branch_pushes_outlive_accounts_and_go_with_the_repository() {
         repositories[2],
         chrono::Utc::now(),
         &deletion_line("repo", repositories[2]),
+        None,
     )
     .await
     .expect("delete a repository");
@@ -4329,6 +4332,7 @@ async fn repository_settings_old_branch_rules_and_deletions_with_their_lines() {
     let now = chrono::Utc::now();
 
     let settings = repo_ops::SettingsUpdate {
+        by: None,
         description: Some(Some("changed".to_string())),
         is_private: Some(true),
         default_branch: Some("dev".to_string()),
@@ -4361,6 +4365,7 @@ async fn repository_settings_old_branch_rules_and_deletions_with_their_lines() {
     ] {
         protected_branch_ops::create_with_push_grants(
             &db,
+            None,
             rg_db::entities::protected_branch::ActiveModel {
                 repo_id: Set(repo.id),
                 branch_name: Set(branch.to_string()),
@@ -4707,9 +4712,11 @@ async fn push_mirror_state_transitions_are_portable() {
     assert_eq!(paused.pending_revision, failed.pending_revision + 1);
     let (failing, _) = push_mirror_ops::health(&db).await.unwrap();
     assert!(failing >= 1);
-    assert!(push_mirror_ops::delete_for_repo(&db, repo.id, mirror.id)
-        .await
-        .unwrap());
+    assert!(
+        push_mirror_ops::delete_for_repo(&db, None, repo.id, mirror.id)
+            .await
+            .unwrap()
+    );
 }
 
 /// card_a3336549de13: a pull mirror's pass records its failure in the same
@@ -4813,6 +4820,7 @@ async fn a_pull_mirror_records_a_failure_longer_than_a_text_column() {
     );
     mirror_ops::delete_by_id_unless_syncing(
         &db,
+        None,
         mirror.id,
         repo.id,
         chrono::Utc::now() - mirror_ops::SYNC_LEASE_STALE_AFTER,
@@ -7203,6 +7211,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     // integration test in rg-db.
     let branch = rg_db::ops::protected_branch_ops::create_with_push_grants(
         &db,
+        None,
         rg_db::entities::protected_branch::ActiveModel {
             repo_id: Set(repo.id),
             branch_name: Set(format!("grant-{suffix}")),
@@ -7224,6 +7233,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .expect("create cross-backend branch grant");
     let tag = rg_db::ops::protected_tag_ops::create_with_push_grants(
         &db,
+        None,
         rg_db::entities::protected_tag::ActiveModel {
             repo_id: Set(repo.id),
             pattern: Set(format!("grant-{suffix}-*")),
@@ -7242,6 +7252,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     branch_update.updated_at = chrono::Utc::now();
     let branch = rg_db::ops::protected_branch_ops::update_with_push_grants(
         &db,
+        None,
         branch_update,
         Some(vec![user.id]),
     )
@@ -7252,14 +7263,19 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
 
     let mut tag_update = tag.clone();
     tag_update.updated_at = chrono::Utc::now();
-    let tag =
-        rg_db::ops::protected_tag_ops::update_with_push_grants(&db, tag_update, vec![user.id])
-            .await
-            .expect("update cross-backend protected tag and grants")
-            .expect("the cross-backend protected tag still exists");
+    let tag = rg_db::ops::protected_tag_ops::update_with_push_grants(
+        &db,
+        None,
+        tag_update,
+        vec![user.id],
+    )
+    .await
+    .expect("update cross-backend protected tag and grants")
+    .expect("the cross-backend protected tag still exists");
 
     let doomed_branch = rg_db::ops::protected_branch_ops::create_with_push_grants(
         &db,
+        None,
         rg_db::entities::protected_branch::ActiveModel {
             repo_id: Set(repo.id),
             branch_name: Set(format!("doomed-{suffix}")),
@@ -7280,7 +7296,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .await
     .expect("create doomed cross-backend branch grant");
     assert!(
-        rg_db::ops::protected_branch_ops::delete_by_id(&db, doomed_branch.id)
+        rg_db::ops::protected_branch_ops::delete_by_id(&db, None, doomed_branch.id)
             .await
             .expect("delete doomed cross-backend branch")
     );
@@ -7289,6 +7305,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     assert!(
         rg_db::ops::protected_branch_ops::update_with_push_grants(
             &db,
+            None,
             deleted_branch_update,
             Some(vec![user.id]),
         )
@@ -7300,6 +7317,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
 
     let doomed_tag = rg_db::ops::protected_tag_ops::create_with_push_grants(
         &db,
+        None,
         rg_db::entities::protected_tag::ActiveModel {
             repo_id: Set(repo.id),
             pattern: Set(format!("doomed-{suffix}-*")),
@@ -7313,7 +7331,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .await
     .expect("create doomed cross-backend tag grant");
     assert!(
-        rg_db::ops::protected_tag_ops::delete_by_id(&db, doomed_tag.id)
+        rg_db::ops::protected_tag_ops::delete_by_id(&db, None, doomed_tag.id)
             .await
             .expect("delete doomed cross-backend tag")
     );
@@ -7322,6 +7340,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     assert!(
         rg_db::ops::protected_tag_ops::update_with_push_grants(
             &db,
+            None,
             deleted_tag_update,
             vec![user.id],
         )
@@ -7333,6 +7352,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
 
     let environment = rg_db::ops::ci_environment_ops::create_with_approvers(
         &db,
+        None,
         rg_db::entities::ci_environment::ActiveModel {
             repo_id: Set(repo.id),
             name: Set(format!("grant-{suffix}")),
@@ -7349,6 +7369,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .expect("create cross-backend environment grant");
     let environment = rg_db::ops::ci_environment_ops::update_with_approvers(
         &db,
+        None,
         environment.id,
         repo.id,
         format!("grant-{suffix}-updated"),
@@ -8203,6 +8224,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     .expect("create smoke-test mirror");
     let mirror = rg_db::ops::mirror_ops::update_settings(
         &db,
+        None,
         mirror.id,
         Some("https://example.com/updated.git".to_string()),
         Some(Some("sync-bot".to_string())),
@@ -8225,6 +8247,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     assert_eq!(
         rg_db::ops::mirror_ops::delete_by_id_unless_syncing(
             &db,
+            None,
             mirror.id,
             repo.id,
             chrono::Utc::now() - rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER,
@@ -8236,6 +8259,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     assert_eq!(
         rg_db::ops::mirror_ops::update_settings(
             &db,
+            None,
             mirror.id,
             None,
             None,
@@ -8654,6 +8678,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     assert_eq!(
         rg_db::ops::mirror_ops::delete_by_id_unless_syncing(
             &db,
+            None,
             mirror.id,
             repo.id,
             sync_stale_before()
@@ -8692,6 +8717,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
     assert_eq!(
         rg_db::ops::mirror_ops::delete_by_id_unless_syncing(
             &db,
+            None,
             mirror.id,
             repo.id,
             sync_stale_before()

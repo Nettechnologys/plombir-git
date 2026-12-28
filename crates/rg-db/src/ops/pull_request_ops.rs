@@ -474,6 +474,24 @@ pub async fn list_open_changed_since(
         .context("db: find the pull requests changed since a time")
 }
 
+/// [`list_open_with_head`] for the ones that are being merged. A merge that does not
+/// take place leaves them open.
+pub async fn list_merging_with_head(
+    db: &DatabaseConnection,
+    source_repo_id: i64,
+    head_branch: &str,
+) -> Result<Vec<PullRequest>> {
+    with_head_query(
+        db.get_database_backend(),
+        source_repo_id,
+        head_branch,
+        "merging",
+    )
+    .all(db)
+    .await
+    .context("db: find the PRs being merged for a source branch")
+}
+
 /// Open PRs whose head is one of the named branches of this source repository.
 pub async fn list_open_with_heads(
     db: &DatabaseConnection,
@@ -504,6 +522,15 @@ pub(crate) fn open_with_head_query(
     source_repo_id: i64,
     head_branch: &str,
 ) -> Select<PrEntity> {
+    with_head_query(backend, source_repo_id, head_branch, "open")
+}
+
+fn with_head_query(
+    backend: DbBackend,
+    source_repo_id: i64,
+    head_branch: &str,
+    state: &str,
+) -> Select<PrEntity> {
     PrEntity::find()
         .filter(head_repository_condition(source_repo_id))
         .filter(exact::eq(
@@ -511,7 +538,7 @@ pub(crate) fn open_with_head_query(
             pull_request::Column::HeadBranch,
             head_branch,
         ))
-        .filter(pull_request::Column::State.eq("open"))
+        .filter(pull_request::Column::State.eq(state))
 }
 
 /// Open PRs whose head is a branch of this source repository whose name starts
