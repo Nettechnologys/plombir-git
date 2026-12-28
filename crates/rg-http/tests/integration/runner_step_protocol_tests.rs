@@ -772,6 +772,8 @@ async fn a_finished_job_leaves_its_outputs_masked_and_bounded() {
         "version": "1.2.3",
         "token": format!("t={job_token}"),
         "controls": controls,
+        // It takes no room from them, and the job does not fail for it.
+        "environment.url": "-".repeat(limit),
     }))
     .await
     .unwrap();
@@ -790,6 +792,13 @@ async fn a_finished_job_leaves_its_outputs_masked_and_bounded() {
         serde_json::from_str(stored.outputs.as_deref().expect("outputs stored")).unwrap();
     assert_eq!(outputs["version"], "1.2.3");
     assert_eq!(outputs["controls"], controls);
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(stored.environment_url, None);
+    let log = log_of(&db, job_id).await;
+    assert!(
+        log.contains("environment.url was not kept: an address may have at most 2048 bytes"),
+        "{log}"
+    );
     assert!(outputs["token"].starts_with("t="));
     assert!(
         !outputs["token"].contains(&job_token),

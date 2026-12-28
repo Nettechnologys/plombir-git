@@ -903,9 +903,10 @@ there, as on GitHub.
   shows the address of the job that succeeded in the environment last, and the API
   gives them as `environment_url` of a job and `url` of an environment.
 - Only an absolute `http://` or `https://` address is kept, of at most 2048 bytes,
-  without a user name or a password in it. One that holds the value of a secret is not
-  kept either. The job does not fail for such an address: its log says
-  why there is no link. An empty one is none.
+  without a user name, a password or a control character in it. One that holds the value
+  of a secret is not kept either. The job does not fail for such an address: its log says
+  why there is no link. An empty one is none. It does not count towards the megabyte
+  that the job's `outputs:` may take.
 - A job that is run again starts without an address.
 - A `plombir-git-runner` older than the server gives the address of a job that
   succeeded. It gives none when the job failed, and `env.*` in it is the

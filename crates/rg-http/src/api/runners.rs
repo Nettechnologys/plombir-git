@@ -4109,9 +4109,10 @@ pub async fn finish_job(
     // while it is still `running`, so it is in place before the roll-up below
     // can release the next stage.
     if !req.outputs.is_empty() {
-        let size = req
-            .outputs
-            .iter()
+        // The address of the environment travels with them and is none of them.
+        let outputs = req.outputs.iter();
+        let size = outputs
+            .filter(|(name, _)| *name != rg_core::ci::ENVIRONMENT_URL)
             .map(|(name, value)| name.len() + value.len())
             .sum::<usize>();
         // The runner already holds a job to GitHub's 1 MiB.

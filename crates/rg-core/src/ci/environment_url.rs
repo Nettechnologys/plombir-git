@@ -7,10 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use rg_process::ci_steps::ENVIRONMENT_URL;
-
-/// The most bytes such an address may have.
-pub const MAX_ENVIRONMENT_URL_BYTES: usize = 2048;
+use rg_process::ci_steps::{ENVIRONMENT_URL, MAX_ENVIRONMENT_URL_BYTES};
 
 /// What a job left as its `environment.url`.
 #[derive(Debug, Default, PartialEq, Eq)]
