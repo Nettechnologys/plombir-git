@@ -35,13 +35,17 @@ pub async fn list_by_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<D
         .context("db: list deploy keys by repository")
 }
 
+/// Add a deploy key. Whoever it names as its author has to administer the
+/// repository when it is written ([`super::administration_ops`]).
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<DeployKey> {
     crate::contention::retry_transaction("create a deploy key", || create_once(db, model.clone()))
         .await
 }
 
 async fn create_once(db: &DatabaseConnection, model: ActiveModel) -> Result<DeployKey> {
-    let txn = db.begin().await?;
+    let by = model.created_by_id.clone().take().flatten();
+    let repo_id = *model.repo_id.as_ref();
+    let txn = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
     let key = model.insert(&txn).await.context("db: create deploy key")?;
     record(
         &txn,

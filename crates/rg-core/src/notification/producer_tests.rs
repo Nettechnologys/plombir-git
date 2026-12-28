@@ -461,6 +461,18 @@ async fn a_deploy_key_is_reported_to_the_owners_of_the_repository() {
     for org_id in [None, Some(org.id)] {
         let repo = access_repo(&db, owner.id, org_id).await;
         let title = format!("ci-{}", repo.id);
+        repo_collaborator_ops::create(
+            &db,
+            rg_db::entities::repo_collaborator::ActiveModel {
+                repo_id: Set(repo.id),
+                user_id: Set(admin.id),
+                permission: Set("admin".into()),
+                created_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         rg_db::notification::scope(Some(admin.id), Metadata::default(), async {
             let key = deploy_key_ops::create(
                 &db,
@@ -642,7 +654,7 @@ async fn collaborator_changes_notify_owner_and_affected_account_once_without_act
             .await
             .unwrap();
             assert!(
-                !repo_collaborator_ops::update_permission(&db, added.id, "read".into())
+                !repo_collaborator_ops::update_permission(&db, None, added.id, "read".into())
                     .await
                     .unwrap()
                     .unwrap()
@@ -653,19 +665,19 @@ async fn collaborator_changes_notify_owner_and_affected_account_once_without_act
                 2
             );
             assert!(
-                repo_collaborator_ops::update_permission(&db, added.id, "admin".into())
+                repo_collaborator_ops::update_permission(&db, None, added.id, "admin".into())
                     .await
                     .unwrap()
                     .unwrap()
                     .changed
             );
             assert!(
-                repo_collaborator_ops::delete_by_repo_and_user(&db, repo.id, member.id)
+                repo_collaborator_ops::delete_by_repo_and_user(&db, None, repo.id, member.id)
                     .await
                     .unwrap()
             );
             assert!(
-                !repo_collaborator_ops::delete_by_repo_and_user(&db, repo.id, member.id)
+                !repo_collaborator_ops::delete_by_repo_and_user(&db, None, repo.id, member.id)
                     .await
                     .unwrap()
             );
@@ -716,13 +728,13 @@ async fn outbox_failure_rolls_back_access_grants_revocations_and_visibility() {
     org_ops::add_org_member(&db, org.id, member.id, "member")
         .await
         .unwrap();
-    org_ops::add_team_member(&db, team.id, member.id, "member")
+    org_ops::add_team_member(&db, team.id, member.id, "member", None)
         .await
         .unwrap();
     db.execute(Statement::from_string(DatabaseBackend::Sqlite,
         "CREATE TRIGGER refuse_notices BEFORE INSERT ON notification_deliveries BEGIN SELECT RAISE(ABORT, 'fixture notification failure'); END".to_owned())).await.unwrap();
     assert!(
-        repo_collaborator_ops::update_permission(&db, row.id, "admin".into())
+        repo_collaborator_ops::update_permission(&db, None, row.id, "admin".into())
             .await
             .is_err()
     );
@@ -735,7 +747,7 @@ async fn outbox_failure_rolls_back_access_grants_revocations_and_visibility() {
         "read"
     );
     assert!(
-        repo_collaborator_ops::delete_by_repo_and_user(&db, repo.id, member.id)
+        repo_collaborator_ops::delete_by_repo_and_user(&db, None, repo.id, member.id)
             .await
             .is_err()
     );
@@ -773,7 +785,7 @@ async fn outbox_failure_rolls_back_access_grants_revocations_and_visibility() {
             .len(),
         1
     );
-    assert!(org_ops::delete_team(&db, team.id).await.is_err());
+    assert!(org_ops::delete_team(&db, None, team.id).await.is_err());
     assert!(org_ops::get_team(&db, team.id).await.unwrap().is_some());
     assert!(ci_secret_ops::upsert(
         &db,
@@ -823,14 +835,14 @@ async fn removing_organization_membership_erases_team_authority_and_reinvitation
     let team = org_ops::create_team(&db, org.id, "admins", None, "admin")
         .await
         .unwrap();
-    let refused = crate::org::add_team_member(&db, team.id, member.id, "member")
+    let refused = crate::org::add_team_member(&db, team.id, member.id, "member", owner.id)
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("organization before"));
     org_ops::add_org_member(&db, org.id, member.id, "member")
         .await
         .unwrap();
-    crate::org::add_team_member(&db, team.id, member.id, "member")
+    crate::org::add_team_member(&db, team.id, member.id, "member", owner.id)
         .await
         .unwrap();
     assert!(

@@ -1463,7 +1463,7 @@ async fn settle_refused_merge_group_config(
             commit_sha: group_sha,
             ref_name: group_ref,
             trigger_type: "merge_group",
-            triggered_by: Some(entry.enqueued_by_id),
+            by: Some(entry.enqueued_by_id).into(),
             // `merge_group` shares the `on: pull_request` filter and the ref
             // above is the synthetic group ref, so the branch the filter is
             // about is the one the queue merges into — the same value the
@@ -6159,6 +6159,7 @@ mod fork_merge_group_approval_tests {
             if change == "permission" {
                 rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(
                     &f.db,
+                    None,
                     f.repository.id,
                     approver.id,
                 )
@@ -6215,7 +6216,7 @@ mod fork_merge_group_approval_tests {
 
     async fn set_source_role(f: &Fixture, user_id: i64, role: Option<&str>) {
         let source_id = f.pr.head_repo_id.unwrap();
-        rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(&f.db, source_id, user_id)
+        rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(&f.db, None, source_id, user_id)
             .await
             .unwrap();
         if let Some(role) = role {

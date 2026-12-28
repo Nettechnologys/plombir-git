@@ -1,4 +1,4 @@
-/** Something that goes on working after the person who set it up is removed. */
+/** Something that goes on working after the person who set it up loses their access. */
 export interface LeftItem {
   kind: 'deploy_key' | 'webhook' | 'push_mirror' | 'pull_mirror' | 'bot' | 'collaborator';
   id: number;
@@ -7,12 +7,16 @@ export interface LeftItem {
   /** A title, an account, or only the origin of an address. */
   name: string;
   access: string;
+  /** Whether the change can take it along; the rest is taken away where it comes from. */
+  revocable: boolean;
+  /** Whose it is, where a change reaches several people. */
+  left_by?: string;
 }
 
 export interface LeftAccess {
-  /** What a removal can take along. */
+  /** What goes on working. */
   left: LeftItem[];
-  /** What is there without a recorded author; a removal leaves it alone. */
+  /** What is there without a recorded author; the change leaves it alone. */
   unattributed: LeftItem[];
 }
 

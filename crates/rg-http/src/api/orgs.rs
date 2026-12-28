@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::agent_runs::withdrawn_answer;
 use crate::api::auth::AuthUser;
+use crate::api::collaborators::with_revoked;
 use crate::api::user_ref::{accounts_by_id, UserRef};
 use crate::error::AppError;
 use crate::AppState;
@@ -334,6 +335,7 @@ pub async fn update_org(
     };
     match rg_core::org::update_org(
         &state.db,
+        Some(actor_id),
         org.id,
         body.display_name.as_deref(),
         body.description.as_deref(),
@@ -536,7 +538,7 @@ pub async fn add_org_member(
         }
     }
 
-    match rg_core::org::add_org_member(&state.db, org.id, member_user.id, role).await {
+    match rg_core::org::add_org_member(&state.db, org.id, member_user.id, role, actor_id).await {
         Ok(m) => {
             // The journal records the name too: this whole endpoint exists
             // because an owner could not find out who `#3` was, and an audit
@@ -597,10 +599,13 @@ pub async fn add_org_member(
     params(
         ("name" = String, Path, description = "name"),
         ("user_id" = i64, Path, description = "user_id"),
+        ("revoke_left_access" = Option<bool>, Query, description = "Also take away what the \
+          person set up with the access they lose (see …/left-access?role=). Default: false"),
     ),
     request_body(content = serde_json::Value, description = "`{ \"role\": \"owner\" | \"admin\" | \"member\" }`"),
     responses(
-        (status = 200, description = "The member with the role they hold now", body = serde_json::Value),
+        (status = 200, description = "The role is changed; with `revoke_left_access`, `revoked` lists what \
+          was taken away", body = serde_json::Value),
         (status = 202, description = "The same change, and an agent run that rested on it is still \
           going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 400, description = "Unknown role, or a bot offered the owner role", body = serde_json::Value),
@@ -614,6 +619,7 @@ pub async fn change_org_member_role(
     State(state): State<AppState>,
     OrgAdmin { org, actor_id }: OrgAdmin,
     super::auth::SudoUser(_): super::auth::SudoUser,
+    Query(query): Query<super::collaborators::RemovalQuery>,
     headers: HeaderMap,
     Path((_name, user_id)): Path<(String, i64)>,
     Json(body): Json<ChangeOrgMemberRoleRequest>,
@@ -629,12 +635,21 @@ pub async fn change_org_member_role(
     };
     // Giving the role and taking it are both an owner's; that is decided where
     // the change is made, on the roles as they are then.
-    let member = match rg_core::org::change_org_member_role(
-        &state.db, org.id, user_id, &previous, &body.role, actor_id,
-    )
-    .await
-    {
-        Ok(member) => member,
+    let outcome = if query.revoke_left_access {
+        rg_core::left_access::change_org_member_role(
+            &state.db, &org, user_id, &previous, &body.role, actor_id,
+        )
+        .await
+        .map(|(member, revoked)| (member, Some(revoked)))
+    } else {
+        rg_core::org::change_org_member_role(
+            &state.db, org.id, user_id, &previous, &body.role, actor_id,
+        )
+        .await
+        .map(|member| (member, None))
+    };
+    let (member, revoked) = match outcome {
+        Ok(changed) => changed,
         Err(error) => return AppError::from(error).into_response(),
     };
     let named = match accounts_by_id(&state.db, &[member.user_id]).await {
@@ -648,7 +663,8 @@ pub async fn change_org_member_role(
     };
     let mut runs = rg_core::left_access::RunsEnded::Now;
     if previous != member.role {
-        runs = rg_core::left_access::end_runs(&state.db_pools(), &[user_id], actor_id).await;
+        let people = rg_core::left_access::who_lost_access([user_id], revoked.as_deref());
+        runs = rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
         rg_core::audit::record(
             &state.db,
             &audit_actor,
@@ -663,6 +679,7 @@ pub async fn change_org_member_role(
                 "member_username": named.as_ref().map(|user| &user.username),
                 "old_role": previous,
                 "role": member.role,
+                "revoked": revoked,
             })),
         )
         .await;
@@ -679,15 +696,18 @@ pub async fn change_org_member_role(
     }
     withdrawn_answer(
         runs,
-        serde_json::json!(OrgMemberResponse {
-            id: member.id,
-            org_id: member.org_id,
-            user_id: member.user_id,
-            username: named.as_ref().map(|user| user.username.clone()),
-            display_name: named.and_then(|user| user.display_name),
-            role: member.role,
-            created_at: member.created_at.to_string(),
-        }),
+        with_revoked(
+            serde_json::json!(OrgMemberResponse {
+                id: member.id,
+                org_id: member.org_id,
+                user_id: member.user_id,
+                username: named.as_ref().map(|user| user.username.clone()),
+                display_name: named.and_then(|user| user.display_name),
+                role: member.role,
+                created_at: member.created_at.to_string(),
+            }),
+            revoked,
+        ),
     )
 }
 
@@ -701,9 +721,12 @@ pub async fn change_org_member_role(
     tag = "Organizations",
     params(
         ("name" = String, Path, description = "name"),
+        ("revoke_left_access" = Option<bool>, Query, description = "Also take away what the \
+          caller set up and may delete (see …/left-access). Default: false"),
     ),
     responses(
-        (status = 200, description = "The caller left the organization", body = serde_json::Value),
+        (status = 200, description = "The caller left the organization; with `revoke_left_access`, `revoked` lists what \
+          was taken away", body = serde_json::Value),
         (status = 202, description = "The same change, and an agent run that rested on it is still \
           going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
@@ -716,15 +739,26 @@ pub async fn leave_org(
     State(state): State<AppState>,
     super::auth::SudoUser(user_id): super::auth::SudoUser,
     OrgRead { org }: OrgRead,
+    Query(query): Query<super::collaborators::RemovalQuery>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let audit_actor = match rg_core::audit::AuditActor::resolve(&state.db, user_id).await {
         Ok(actor) => actor,
         Err(error) => return AppError::from(error).into_response(),
     };
-    match rg_core::org::remove_org_member(&state.db, org.id, user_id, user_id).await {
-        Ok(()) => {
-            let runs = rg_core::left_access::end_runs(&state.db_pools(), &[user_id], user_id).await;
+    let outcome = if query.revoke_left_access {
+        rg_core::left_access::remove_org_member(&state.db, &org, user_id, user_id)
+            .await
+            .map(Some)
+    } else {
+        rg_core::org::remove_org_member(&state.db, org.id, user_id, user_id)
+            .await
+            .map(|()| None)
+    };
+    match outcome {
+        Ok(revoked) => {
+            let people = rg_core::left_access::who_lost_access([user_id], revoked.as_deref());
+            let runs = rg_core::left_access::end_runs(&state.db_pools(), &people, user_id).await;
             rg_core::audit::record(
                 &state.db,
                 &audit_actor,
@@ -733,21 +767,66 @@ pub async fn leave_org(
                 Some(org.id),
                 Some(&org.name),
                 Some(&headers),
-                Some(serde_json::json!({ "org_name": org.name })),
+                Some(serde_json::json!({ "org_name": org.name, "revoked": revoked })),
             )
             .await;
             state.notification_hub.access_changed();
-            withdrawn_answer(runs, serde_json::json!({"left": true}))
+            withdrawn_answer(
+                runs,
+                with_revoked(serde_json::json!({"left": true}), revoked),
+            )
         }
         Err(error) => AppError::from(error).into_response(),
     }
+}
+
+/// GET /api/v1/orgs/:name/membership/left-access
+///
+/// What the caller leaves by leaving, for them to take along.
+#[utoipa::path(
+    get,
+    path = "/orgs/{name}/membership/left-access",
+    tag = "Organizations",
+    params(
+        ("name" = String, Path, description = "name"),
+    ),
+    responses(
+        (status = 200, description = "`left`: what goes on working; what is `revocable` of it, \
+          the caller may take along with `revoke_left_access`, and the rest is an administrator's \
+          to delete. `unattributed`: what is there without anybody's name on it, told to owners \
+          and admins", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 404, description = "No such organization, or the caller is not a member of it", body = serde_json::Value),
+    ),
+)]
+pub async fn own_leftovers(
+    State(state): State<AppState>,
+    AuthUser(user_id): AuthUser,
+    OrgRead { org }: OrgRead,
+) -> impl IntoResponse {
+    match member_role(&state.db, &org, user_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return AppError::not_found("organization member not found").into_response(),
+        Err(error) => return AppError::from(error).into_response(),
+    }
+    match rg_core::left_access::leaving(&state.db, &org, user_id).await {
+        Ok(found) => Json(found).into_response(),
+        Err(error) => AppError::from(error).into_response(),
+    }
+}
+
+/// The role a member is asked about having, instead of being removed.
+#[derive(Deserialize)]
+pub struct RoleQuery {
+    pub role: Option<String>,
 }
 
 /// GET /api/v1/orgs/:name/members/:user_id/left-access
 ///
 /// What somebody leaves in the organization and its repositories when they are
 /// removed: keys, webhooks and mirrors they set up, bots of theirs, and grants
-/// of their own on single repositories.
+/// of their own on single repositories. With `role`, what they had set up beyond
+/// what that role gives them.
 #[utoipa::path(
     get,
     path = "/orgs/{name}/members/{user_id}/left-access",
@@ -755,11 +834,14 @@ pub async fn leave_org(
     params(
         ("name" = String, Path, description = "name"),
         ("user_id" = i64, Path, description = "user_id"),
+        ("role" = Option<String>, Query, description = "What the member would leave by having \
+          this role: owner, admin or member. Default: by being removed"),
     ),
     responses(
-        (status = 200, description = "`left`: what a removal with `revoke_left_access` takes \
-          along. `unattributed`: what is there without anybody's name on it, which it does not",
-          body = serde_json::Value),
+        (status = 200, description = "`left`: what goes on working; what is `revocable` of it, \
+          the change takes along with `revoke_left_access`. `unattributed`: what is there without \
+          anybody's name on it, which it does not", body = serde_json::Value),
+        (status = 400, description = "No such role", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = serde_json::Value),
         (status = 404, description = "Organization not found", body = serde_json::Value),
@@ -769,12 +851,22 @@ pub async fn org_member_leftovers(
     State(state): State<AppState>,
     OrgAdmin { org, .. }: OrgAdmin,
     Path((_name, user_id)): Path<(String, i64)>,
+    Query(query): Query<RoleQuery>,
 ) -> impl IntoResponse {
+    let change = match query.role.as_deref() {
+        Some(role) => {
+            if let Err(error) = rg_core::org::check_org_role(role) {
+                return AppError::from(error).into_response();
+            }
+            rg_core::left_access::Change::Role(role)
+        }
+        None => rg_core::left_access::Change::Removed,
+    };
     let place = rg_core::left_access::Place::Organization {
         id: org.id,
         name: &org.name,
     };
-    match rg_core::left_access::find(&state.db, place, user_id).await {
+    match rg_core::left_access::find(&state.db, place, user_id, change).await {
         Ok(found) => Json(found).into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
@@ -837,7 +929,7 @@ pub async fn remove_org_member(
     match outcome {
         Ok(revoked) => {
             state.notification_hub.access_changed();
-            let people = rg_core::left_access::who_lost_access(user_id, revoked.as_deref());
+            let people = rg_core::left_access::who_lost_access([user_id], revoked.as_deref());
             let runs = rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
             let details = serde_json::json!({
                 "org_name": org.name,
@@ -916,6 +1008,7 @@ pub async fn create_team(
 
     match rg_core::org::create_team(
         &state.db,
+        actor_id,
         org.id,
         &body.name,
         body.description.as_deref(),
@@ -1035,9 +1128,12 @@ pub async fn get_team(
     params(
         ("name" = String, Path, description = "name"),
         ("team_id" = i64, Path, description = "team_id"),
+        ("revoke_left_access" = Option<bool>, Query, description = "Also take away what the \
+          members set up with the access they lose (see …/left-access). Default: false"),
     ),
     responses(
-        (status = 200, description = "Deleted", body = serde_json::Value),
+        (status = 200, description = "Deleted; with `revoke_left_access`, `revoked` lists what \
+          was taken away", body = serde_json::Value),
         (status = 202, description = "The same change, and an agent run that rested on it is still \
           going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 204, description = "No content"),
@@ -1049,6 +1145,7 @@ pub async fn delete_team(
     State(state): State<AppState>,
     OrgAdmin { org, actor_id }: OrgAdmin,
     super::auth::SudoUser(_): super::auth::SudoUser,
+    Query(query): Query<super::collaborators::RemovalQuery>,
     headers: HeaderMap,
     Path((_name, team_id)): Path<(String, i64)>,
 ) -> impl IntoResponse {
@@ -1073,10 +1170,22 @@ pub async fn delete_team(
         Err(error) => return AppError::from(error).into_response(),
     };
 
-    match rg_core::org::delete_team(&state.db, team.id).await {
-        Ok(()) => {
+    let outcome = if query.revoke_left_access {
+        rg_core::left_access::delete_team(&state.db, actor_id, &org, team.id)
+            .await
+            .map(Some)
+    } else {
+        rg_core::org::delete_team(&state.db, actor_id, team.id)
+            .await
+            .map(|()| None)
+    };
+    match outcome {
+        Ok(revoked) => {
             state.notification_hub.access_changed();
-            let people: Vec<i64> = members.iter().map(|member| member.user_id).collect();
+            let people = rg_core::left_access::who_lost_access(
+                members.iter().map(|member| member.user_id),
+                revoked.as_deref(),
+            );
             let runs = rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
             for member in &members {
                 announce_membership_change(
@@ -1100,16 +1209,56 @@ pub async fn delete_team(
                     "org": org.name,
                     "org_id": org.id,
                     "permission": team.permission,
+                    "revoked": revoked,
                 })),
             )
             .await;
-            withdrawn_answer(runs, serde_json::json!({"deleted": true}))
+            withdrawn_answer(
+                runs,
+                with_revoked(serde_json::json!({"deleted": true}), revoked),
+            )
         }
         // Only the typed `NotFound` the service raises for an absent team may
         // become a `404` here; a failed delete is ours and stays a 5xx (its
         // `db: …` context would otherwise reach the body verbatim — a `404` is
         // not sanitized in `IntoResponse`).
         Err(e) => AppError::from(e).into_response(),
+    }
+}
+
+/// GET /api/v1/orgs/:name/teams/:team_id/left-access
+///
+/// What the members of the team set up with what it gives them, and would go on
+/// working without it.
+#[utoipa::path(
+    get,
+    path = "/orgs/{name}/teams/{team_id}/left-access",
+    tag = "Organizations",
+    params(
+        ("name" = String, Path, description = "name"),
+        ("team_id" = i64, Path, description = "team_id"),
+    ),
+    responses(
+        (status = 200, description = "`left`: what goes on working, each with the `left_by` who set it up; what is `revocable` of it, \
+          the change takes along with `revoke_left_access`. `unattributed`: what is there without \
+          anybody's name on it, which it does not", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "Forbidden", body = serde_json::Value),
+        (status = 404, description = "No such organization or team", body = serde_json::Value),
+    ),
+)]
+pub async fn team_leftovers(
+    State(state): State<AppState>,
+    OrgAdmin { org, .. }: OrgAdmin,
+    Path((_name, team_id)): Path<(String, i64)>,
+) -> impl IntoResponse {
+    let team = match resolve_team_in_org(&state.db, org.id, team_id).await {
+        Ok(team) => team,
+        Err(e) => return e.into_response(),
+    };
+    match rg_core::left_access::without_team(&state.db, &org, team.id).await {
+        Ok(found) => Json(found).into_response(),
+        Err(error) => AppError::from(error).into_response(),
     }
 }
 
@@ -1212,7 +1361,7 @@ pub async fn add_team_member(
         Err(e) => return AppError::from(e).into_response(),
     };
 
-    match rg_core::org::add_team_member(&state.db, team.id, member_user.id, role).await {
+    match rg_core::org::add_team_member(&state.db, team.id, member_user.id, role, actor_id).await {
         Ok(m) => {
             rg_core::audit::record(
                 &state.db,
@@ -1266,9 +1415,12 @@ pub async fn add_team_member(
         ("name" = String, Path, description = "name"),
         ("team_id" = i64, Path, description = "team_id"),
         ("user_id" = i64, Path, description = "user_id"),
+        ("revoke_left_access" = Option<bool>, Query, description = "Also take away what the \
+          person set up with the access they lose (see …/left-access). Default: false"),
     ),
     responses(
-        (status = 200, description = "Deleted", body = serde_json::Value),
+        (status = 200, description = "Removed; with `revoke_left_access`, `revoked` lists what \
+          was taken away", body = serde_json::Value),
         (status = 202, description = "The same change, and an agent run that rested on it is still \
           going: `agent_runs_stopping` is true, and the run ends within a minute", body = serde_json::Value),
         (status = 204, description = "No content"),
@@ -1281,6 +1433,7 @@ pub async fn remove_team_member(
     State(state): State<AppState>,
     OrgAdmin { org, actor_id }: OrgAdmin,
     super::auth::SudoUser(_): super::auth::SudoUser,
+    Query(query): Query<super::collaborators::RemovalQuery>,
     headers: HeaderMap,
     Path((_name, team_id, user_id)): Path<(String, i64, i64)>,
 ) -> impl IntoResponse {
@@ -1298,11 +1451,20 @@ pub async fn remove_team_member(
         Err(error) => return AppError::from(error).into_response(),
     };
 
-    match rg_core::org::remove_team_member(&state.db, team.id, user_id).await {
-        Ok(()) => {
+    let outcome = if query.revoke_left_access {
+        rg_core::left_access::remove_team_member(&state.db, actor_id, &org, &team, user_id)
+            .await
+            .map(Some)
+    } else {
+        rg_core::org::remove_team_member(&state.db, actor_id, team.id, user_id)
+            .await
+            .map(|()| None)
+    };
+    match outcome {
+        Ok(revoked) => {
             state.notification_hub.access_changed();
-            let runs =
-                rg_core::left_access::end_runs(&state.db_pools(), &[user_id], actor_id).await;
+            let people = rg_core::left_access::who_lost_access([user_id], revoked.as_deref());
+            let runs = rg_core::left_access::end_runs(&state.db_pools(), &people, actor_id).await;
             rg_core::audit::record(
                 &state.db,
                 &audit_actor,
@@ -1316,6 +1478,7 @@ pub async fn remove_team_member(
                     "org_id": org.id,
                     "member_user_id": user_id,
                     "team_permission": team.permission,
+                    "revoked": revoked,
                 })),
             )
             .await;
@@ -1327,9 +1490,54 @@ pub async fn remove_team_member(
                 actor_id,
                 rg_core::collaborator::service::AccessChange::Revoked,
             );
-            withdrawn_answer(runs, serde_json::json!({"removed": true}))
+            withdrawn_answer(
+                runs,
+                with_revoked(serde_json::json!({"removed": true}), revoked),
+            )
         }
         Err(e) => AppError::from(e).into_response(),
+    }
+}
+
+/// GET /api/v1/orgs/:name/teams/:team_id/members/:user_id/left-access
+///
+/// What somebody set up with what the team gives them, and would go on working
+/// without it.
+#[utoipa::path(
+    get,
+    path = "/orgs/{name}/teams/{team_id}/members/{user_id}/left-access",
+    tag = "Organizations",
+    params(
+        ("name" = String, Path, description = "name"),
+        ("team_id" = i64, Path, description = "team_id"),
+        ("user_id" = i64, Path, description = "user_id"),
+    ),
+    responses(
+        (status = 200, description = "`left`: what goes on working; what is `revocable` of it, \
+          the change takes along with `revoke_left_access`. `unattributed`: what is there without \
+          anybody's name on it, which it does not", body = serde_json::Value),
+        (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "Forbidden", body = serde_json::Value),
+        (status = 404, description = "No such organization or team", body = serde_json::Value),
+    ),
+)]
+pub async fn team_member_leftovers(
+    State(state): State<AppState>,
+    OrgAdmin { org, .. }: OrgAdmin,
+    Path((_name, team_id, user_id)): Path<(String, i64, i64)>,
+) -> impl IntoResponse {
+    let team = match resolve_team_in_org(&state.db, org.id, team_id).await {
+        Ok(team) => team,
+        Err(e) => return e.into_response(),
+    };
+    let place = rg_core::left_access::Place::Organization {
+        id: org.id,
+        name: &org.name,
+    };
+    let change = rg_core::left_access::Change::Team(team.id);
+    match rg_core::left_access::find(&state.db, place, user_id, change).await {
+        Ok(found) => Json(found).into_response(),
+        Err(error) => AppError::from(error).into_response(),
     }
 }
 

@@ -630,6 +630,7 @@ async fn a_push_to_a_fork_is_announced_to_the_repository_of_the_pull_request() {
             "pull_request": { "id": f.pr().await.id, "number": 1 },
             "head_sha": head,
             "branch": "feature",
+            "sender": { "id": f.mallory_id, "login": "mallory" },
         }),
         "what the base repository is told about a fork"
     );

@@ -266,7 +266,7 @@ async fn private_fork_publication_requires_write_even_though_compare_only_requir
         serde_json::json!({"title":"private source", "head":"source-owner:feature", "base":"main"});
     let mut number = None;
     for role in ["read", "write", "read"] {
-        rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(&db, source_id, author_id)
+        rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(&db, None, source_id, author_id)
             .await
             .unwrap();
         rg_db::ops::repo_collaborator_ops::create(

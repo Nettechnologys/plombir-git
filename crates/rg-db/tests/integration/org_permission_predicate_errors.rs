@@ -101,7 +101,7 @@ async fn join_team(db: &DatabaseConnection, org_id: i64, user_id: i64, permissio
     let team = rg_db::ops::org_ops::create_team(db, org_id, permission, None, permission)
         .await
         .expect("create the team");
-    rg_db::ops::org_ops::add_team_member(db, team.id, user_id, "member")
+    rg_db::ops::org_ops::add_team_member(db, team.id, user_id, "member", None)
         .await
         .expect("add the account to the team");
 }

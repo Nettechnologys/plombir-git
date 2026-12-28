@@ -210,6 +210,11 @@ const FOREIGN: &[Occupied] = &[
         named: "live_log_next",
     },
     Occupied {
+        migration: "m20261228_000020_pipelines_name_their_sender",
+        by: &["ALTER TABLE pipelines ADD COLUMN sender_id VARCHAR(20) NULL"],
+        named: "sender_id",
+    },
+    Occupied {
         migration: WITHHELD_PUSHES,
         by: &["ALTER TABLE pipelines ADD COLUMN concurrency_key BIGINT NULL"],
         named: "concurrency_key",

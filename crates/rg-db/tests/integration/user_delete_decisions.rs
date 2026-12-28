@@ -421,6 +421,12 @@ const DECISIONS: &[(&str, &str, &str, &str)] = &[
         "card_7e4a56345094: the run is repository history and keeps its trigger actor as a ghost",
     ),
     (
+        "pipelines",
+        "sender_id",
+        "NO FOREIGN KEY",
+        "card_788b6825b9c5: whom ci.status names; a webhook finds no such account and says null",
+    ),
+    (
         "pr_reviewer_requests",
         "requested_by_id",
         "NO FOREIGN KEY",
@@ -512,6 +518,7 @@ const USER_REFERENCE_COLUMN_NAMES: &[&str] = &[
     "requested_by_id",
     "resolved_by_id",
     "reviewer_id",
+    "sender_id",
     "suggestion_applied_by_id",
     "triggered_by",
     "uploader_id",

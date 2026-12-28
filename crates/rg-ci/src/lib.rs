@@ -403,6 +403,16 @@ impl rg_core::ci::CiTrigger for CiEngine {
         Box::pin(trigger_pipeline_with_engine(params, self))
     }
 
+    fn trigger_pipeline_sent_by<'a>(
+        &'a self,
+        params: rg_core::ci::TriggerPipelineParams<'a>,
+        sender_id: Option<i64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64>> + Send + 'a>> {
+        Box::pin(trigger_pipeline_sent_by_with_engine(
+            params, sender_id, self, None, false,
+        ))
+    }
+
     fn trigger_withheld_push<'a>(
         &'a self,
         params: rg_core::ci::TriggerPipelineParams<'a>,
@@ -509,6 +519,7 @@ async fn enqueue_agent_run_with_engine(
         ref_name,
         trigger_type: rg_core::ci::AGENT_RUN_EVENT,
         triggered_by,
+        sender_id: triggered_by,
         concurrency_group: None,
         dispatch_inputs: None,
         base_branch: None,
@@ -758,7 +769,7 @@ mod engine_ci_config_gate_tests {
     #[test]
     fn the_trigger_reads_its_config_inside_a_blocking_boundary() {
         let source = include_str!("lib.rs");
-        let function = "trigger_pipeline_with_barrier_and_engine";
+        let function = "trigger_pipeline_sent_by_with_engine";
         let boundary = super::matrix_tests::rust_source::production_function_call_sites(
             source,
             function,
@@ -951,6 +962,25 @@ async fn instance_action_repository(
 /// ([`rg_core::ci::CiTrigger::trigger_withheld_push`]).
 async fn trigger_pipeline_with_barrier_and_engine(
     params: TriggerPipelineParams<'_>,
+    engine: &CiEngine,
+    before_concurrency_lock: Option<&tokio::sync::Barrier>,
+    withheld_push: bool,
+) -> Result<i64> {
+    let sender_id = params.triggered_by;
+    trigger_pipeline_sent_by_with_engine(
+        params,
+        sender_id,
+        engine,
+        before_concurrency_lock,
+        withheld_push,
+    )
+    .await
+}
+
+/// With a sender of its own, see [`rg_core::ci::StartedBy`].
+async fn trigger_pipeline_sent_by_with_engine(
+    params: TriggerPipelineParams<'_>,
+    sender_id: Option<i64>,
     engine: &CiEngine,
     before_concurrency_lock: Option<&tokio::sync::Barrier>,
     withheld_push: bool,
@@ -1215,6 +1245,7 @@ async fn trigger_pipeline_with_barrier_and_engine(
                 ref_name,
                 trigger_type,
                 triggered_by,
+                sender_id,
                 concurrency_group: concurrency_group.as_deref(),
                 dispatch_inputs: dispatch_inputs.as_deref(),
                 base_branch: persisted_replay_value(base_branch),
@@ -1527,6 +1558,8 @@ struct PipelineGraph<'a> {
     ref_name: &'a str,
     trigger_type: &'a str,
     triggered_by: Option<i64>,
+    /// Whom its webhooks name, see [`rg_core::ci::StartedBy`].
+    sender_id: Option<i64>,
     /// The resolved `concurrency.group` this pipeline joins, or `None` when the
     /// config declared no `concurrency:` block. Written onto the pipeline row so
     /// the *next* trigger can find it — the group was previously computed,
@@ -1570,7 +1603,7 @@ impl PipelineGraph<'_> {
     /// jobs, a protected job not yet gated behind its environment — are never
     /// observable by a runner.
     async fn create(&self, tx: &sea_orm::DatabaseTransaction) -> Result<i64> {
-        let pipeline = rg_db::ops::pipeline_ops::create_pipeline_row(
+        let pipeline = rg_db::ops::pipeline_ops::create_pipeline_row_sent_by(
             tx,
             rg_db::ops::pipeline_ops::NewPipeline {
                 repo_id: self.repo_id,
@@ -1586,6 +1619,7 @@ impl PipelineGraph<'_> {
                 schedule: self.schedule.map(|run| (run.workflow, run.cron)),
                 run_name: self.config.run_name.as_deref(),
             },
+            self.sender_id,
         )
         .await?;
 

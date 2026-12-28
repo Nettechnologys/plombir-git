@@ -171,7 +171,10 @@ pub async fn create_issue(
         "state": issue.state,
         "author_id": issue.author_id,
     });
-    if let Err(e) = crate::webhook::service::trigger_issue_opened(&pools, repo_id, &payload).await {
+    if let Err(e) =
+        crate::webhook::service::trigger_issue_opened(&pools, repo_id, Some(author_id), &payload)
+            .await
+    {
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger issue.opened webhook");
     }
 
@@ -768,9 +771,14 @@ pub async fn update_issue(
     });
     if edited {
         let payload = serde_json::json!({ "event": "issue.edited", "issue": issue_payload });
-        if let Err(error) =
-            crate::webhook::service::trigger_event(&pools, issue_repo_id, "issue.edited", &payload)
-                .await
+        if let Err(error) = crate::webhook::service::trigger_event(
+            &pools,
+            issue_repo_id,
+            "issue.edited",
+            actor_id,
+            &payload,
+        )
+        .await
         {
             tracing::warn!(issue_id, error = %format!("{error:#}"), "failed to trigger issue.edited webhook");
         }
@@ -779,9 +787,14 @@ pub async fn update_issue(
         let payload = serde_json::json!({
             "event": "issue.labeled", "issue": issue_payload, "label_ids": added_label_ids,
         });
-        if let Err(error) =
-            crate::webhook::service::trigger_event(&pools, issue_repo_id, "issue.labeled", &payload)
-                .await
+        if let Err(error) = crate::webhook::service::trigger_event(
+            &pools,
+            issue_repo_id,
+            "issue.labeled",
+            actor_id,
+            &payload,
+        )
+        .await
         {
             tracing::warn!(issue_id, error = %format!("{error:#}"), "failed to trigger issue.labeled webhook");
         }
@@ -797,6 +810,7 @@ pub async fn update_issue(
             &pools,
             issue_repo_id,
             "issue.assigned",
+            actor_id,
             &payload,
         )
         .await
@@ -836,9 +850,13 @@ pub async fn update_issue(
                 "title": updated.title,
                 "state": s,
             });
-            if let Err(e) =
-                crate::webhook::service::trigger_issue_closed(&pools, issue_repo_id, &close_payload)
-                    .await
+            if let Err(e) = crate::webhook::service::trigger_issue_closed(
+                &pools,
+                issue_repo_id,
+                actor_id,
+                &close_payload,
+            )
+            .await
             {
                 tracing::warn!(error = %format!("{e:#}"), "failed to trigger issue.closed webhook");
             }
@@ -902,6 +920,7 @@ pub async fn add_comment(
     if let Err(e) = crate::webhook::service::trigger_issue_comment(
         &pools,
         issue.repo_id,
+        Some(author_id),
         &issue_payload,
         &comment_payload,
     )
@@ -988,7 +1007,7 @@ pub async fn notify_milestone_closed(
         "repo_id": repo_id,
     });
     if let Err(e) =
-        crate::webhook::service::trigger_milestone_closed(&pools, repo_id, &payload).await
+        crate::webhook::service::trigger_milestone_closed(&pools, repo_id, actor_id, &payload).await
     {
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger milestone.closed webhook");
     }

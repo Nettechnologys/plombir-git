@@ -305,7 +305,7 @@ async fn staged_requests_recheck_grants_visibility_and_repository_identity() {
                 while_staging(&fixture, push, credential, move || async move {
                     if change == "collaborator" {
                         rg_db::ops::repo_collaborator_ops::delete_by_repo_and_user(
-                            &db, repo_id, writer,
+                            &db, None, repo_id, writer,
                         )
                         .await
                         .unwrap();

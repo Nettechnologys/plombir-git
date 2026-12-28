@@ -296,7 +296,9 @@ pub async fn create_pr(
         "head_repo_id": pr.head_repo_id,
         "author_id": pr.author_id,
     });
-    if let Err(e) = crate::webhook::service::trigger_pr_opened(&pools, repo_id, &payload).await {
+    if let Err(e) =
+        crate::webhook::service::trigger_pr_opened(&pools, repo_id, Some(author_id), &payload).await
+    {
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger PR opened webhook");
     }
 
@@ -955,8 +957,13 @@ pub async fn update_pr(
                 "title": updated.title,
                 "state": new_state,
             });
-            if let Err(e) =
-                crate::webhook::service::trigger_pr_closed(&pools, updated.repo_id, &payload).await
+            if let Err(e) = crate::webhook::service::trigger_pr_closed(
+                &pools,
+                updated.repo_id,
+                Some(actor_id),
+                &payload,
+            )
+            .await
             {
                 tracing::warn!(error = %format!("{e:#}"), "failed to trigger PR closed webhook");
             }
@@ -5653,6 +5660,9 @@ pub struct MergedRef {
     pub owner: String,
     pub repo_name: String,
     pub update: RefUpdate,
+    /// Whose merge it is, as in the `pull_request.merged` webhook: who asked for
+    /// it, not who pushed the commit it was waiting for.
+    pub merged_by: Option<i64>,
 }
 
 /// Result of a merge operation.
@@ -7039,8 +7049,13 @@ async fn announce_merged(
             "login": user.username,
         })),
     });
-    if let Err(e) =
-        crate::webhook::service::trigger_pr_merged(pools, merged_pr.repo_id, &merge_payload).await
+    if let Err(e) = crate::webhook::service::trigger_pr_merged(
+        pools,
+        merged_pr.repo_id,
+        merged_by.map(Actor::id),
+        &merge_payload,
+    )
+    .await
     {
         tracing::warn!(error = %format!("{e:#}"), "failed to trigger PR merged webhook");
     }
@@ -7069,6 +7084,7 @@ async fn announce_merged(
                 owner: owner.to_string(),
                 repo_name: repo_name.to_string(),
                 update,
+                merged_by: merged_by.map(Actor::id),
             }),
         merge_commit_sha,
         strategy: format!("{:?}", strategy).to_lowercase(),

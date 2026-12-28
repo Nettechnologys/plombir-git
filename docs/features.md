@@ -416,17 +416,30 @@ Organizations** marks such an organization, and `plombir-git set-org-owner <orga
 <username>` on the server gives it an owner; an instance administrator can also delete it.
 
 A deploy key, a webhook, a mirror and a bot keep working after the person who set
-them up is gone. Removing a collaborator or an organization member therefore shows
-what that person leaves behind — in the repository, or in the organization and all
-its repositories — and takes it away in the same step unless the box is cleared:
-deploy keys, webhooks and push mirrors are deleted, a pull mirror is switched off,
-and the person's own bots lose their access. A person who still has the same access
-to the repository some other way, as its owner, through their role or through a
-team, keeps what they set up there. Webhooks and mirrors created before their
-author was recorded are pointed out in the dialog and stay; look through them in
-the settings. Access goes at once for open connections too: a running `git-lfs-transfer`
-session and an open job log ask for it again. Leaving on one's own, losing a team
-and being given a lower role do not take anything away.
+them up has lost their access. So whatever takes access away shows first what the
+person leaves behind: removing a collaborator or an organization member, lowering a
+permission or a role, removing somebody from a team, deleting a team, and leaving an
+organization on one's own. The same step takes it away unless the box is cleared:
+deploy keys, webhooks and push mirrors are deleted, a pull mirror is switched off, and
+the person's own bots lose their access. What the person could still set up with the
+access they keep, as the repository's owner, through their role, a team or a grant of
+their own, is not listed and stays.
+
+Three things are listed or pointed out and stay:
+
+- a bot that is itself a member of the organization, when its owner loses a role, a
+  team or a grant on one repository. It has its access from its own membership; remove
+  the bot from the organization to end it;
+- for somebody who leaves on their own, what only an administrator may delete;
+- webhooks and mirrors created before their author was recorded. Look through them in
+  the settings.
+
+A key, a webhook or a mirror that is being added while the right to add it is taken
+away is refused, and so is a change of who has access: to a collaborator, a member, a
+team or the organization itself. Access goes at once for open connections too: a running
+`git-lfs-transfer` session and an open job log ask for it again. A `git` transfer that
+has begun goes on to its end, and a mirror pass that is running may finish; neither is
+let in again.
 
 Removing an organization member clears that organization's team grants in the same
 transaction. A later invitation cannot restore old team privileges. Adding someone
