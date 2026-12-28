@@ -158,12 +158,12 @@ pub async fn cleanup(
         Ok(actor) => actor,
         Err(error) => return error.into_response(),
     };
-    let result = cleanup_expired_storage(&state, Some(repo.id)).await;
-    // A pass that failed may have deleted something before it did.
-    let details = match &result {
-        Ok(summary) => serde_json::json!(summary),
-        Err(_) => serde_json::json!({ "failed": true }),
-    };
+    let mut summary = CleanupResponse::default();
+    let result = clean_up(&state, Some(repo.id), &mut summary).await;
+    let mut details = serde_json::json!(summary);
+    if result.is_err() {
+        details["failed"] = true.into();
+    }
     record_grant(
         &state,
         &audit_actor,
@@ -175,7 +175,7 @@ pub async fn cleanup(
     )
     .await;
     match result {
-        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Ok(()) => (StatusCode::OK, Json(summary)).into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
 }
@@ -188,26 +188,36 @@ pub async fn cleanup_expired_storage(
     repo_filter: Option<i64>,
 ) -> anyhow::Result<CleanupResponse> {
     let mut summary = CleanupResponse::default();
+    clean_up(state, repo_filter, &mut summary).await?;
+    Ok(summary)
+}
+
+/// [`cleanup_expired_storage`] that has said in `summary` what it deleted even if it
+/// fails after that.
+async fn clean_up(
+    state: &AppState,
+    repo_filter: Option<i64>,
+    summary: &mut CleanupResponse,
+) -> anyhow::Result<()> {
     for artifact in rg_db::ops::artifact_ops::list_expired(&state.db).await? {
         if state.stopping.is_cancelled() {
-            return Ok(summary);
+            return Ok(());
         }
         if let Some(repo_id) = repo_filter {
             if artifact_repo_id(state, artifact.job_id).await? != Some(repo_id) {
                 continue;
             }
         }
-        rg_core::storage_work::recorded(delete_expired_artifact(state, &artifact, &mut summary))
-            .await;
+        rg_core::storage_work::recorded(delete_expired_artifact(state, &artifact, summary)).await;
     }
     for cache in rg_db::ops::ci_retention_ops::list_expired_cache(&state.db).await? {
         if state.stopping.is_cancelled() {
-            return Ok(summary);
+            return Ok(());
         }
         if repo_filter.is_some_and(|repo_id| repo_id != cache.repo_id) {
             continue;
         }
-        rg_core::storage_work::recorded(delete_expired_cache(state, &cache, &mut summary)).await;
+        rg_core::storage_work::recorded(delete_expired_cache(state, &cache, summary)).await;
     }
 
     // Abandoned `docker push` sessions. `create_upload` has always stamped a
@@ -220,7 +230,7 @@ pub async fn cleanup_expired_storage(
     // place anybody looks.
     for (upload, oci_repo) in rg_db::ops::oci_ops::list_expired_uploads(&state.db).await? {
         if state.stopping.is_cancelled() {
-            return Ok(summary);
+            return Ok(());
         }
         // `oci_repository.repo_id` is the Plombir Git repository id, so the routed
         // per-repository cleanup filters on it directly — no second lookup that
@@ -228,8 +238,7 @@ pub async fn cleanup_expired_storage(
         if repo_filter.is_some_and(|repo_id| repo_id != oci_repo.repo_id) {
             continue;
         }
-        let Some((lock, oci_repo)) = keep_registry_in_place(state, &oci_repo, &mut summary).await
-        else {
+        let Some((lock, oci_repo)) = keep_registry_in_place(state, &oci_repo, summary).await else {
             continue;
         };
         // The namespace column is `{owner}/{repo}` — the same string the push
@@ -287,10 +296,9 @@ pub async fn cleanup_expired_storage(
     // same lease, and each object gets its publication lease before deletion.
     for oci_repo in rg_db::ops::oci_ops::list_repositories(&state.db, repo_filter).await? {
         if state.stopping.is_cancelled() {
-            return Ok(summary);
+            return Ok(());
         }
-        let Some((lock, oci_repo)) = keep_registry_in_place(state, &oci_repo, &mut summary).await
-        else {
+        let Some((lock, oci_repo)) = keep_registry_in_place(state, &oci_repo, summary).await else {
             continue;
         };
         let Some((owner, repo)) = oci_repo.namespace.split_once('/') else {
@@ -314,12 +322,12 @@ pub async fn cleanup_expired_storage(
     }
 
     // Last, because there can be many of them the first time.
-    if let Err(error) = delete_old_logs(state, repo_filter, &mut summary).await {
+    if let Err(error) = delete_old_logs(state, repo_filter, summary).await {
         summary.failures += 1;
         tracing::error!(error = %format!("{error:#}"), "could not go through the old job logs");
     }
 
-    Ok(summary)
+    Ok(())
 }
 
 /// Delete the logs of the jobs that finished longer ago than their repository, or
@@ -1162,11 +1170,11 @@ pub async fn run_cleanup_loop(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
-        match cleanup_expired_storage(&state, None).await {
-            Ok(summary) => log_cleanup_summary(&summary),
-            Err(error) => {
-                tracing::error!(error = %format!("{error:#}"), "CI retention cleanup failed")
-            }
+        let mut summary = CleanupResponse::default();
+        let result = clean_up(&state, None, &mut summary).await;
+        log_cleanup_summary(&summary);
+        if let Err(error) = result {
+            tracing::error!(error = %format!("{error:#}"), "CI retention cleanup failed");
         }
         if *shutdown_rx.borrow() {
             tracing::info!("CI retention cleanup received shutdown, stopping");
