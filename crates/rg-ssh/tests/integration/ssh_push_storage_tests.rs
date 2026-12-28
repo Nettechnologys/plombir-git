@@ -13,7 +13,7 @@ use anyhow::Context as _;
 use rg_core::operation_lock::{take, take_if_free, Subject};
 use tokio::io::AsyncWriteExt;
 
-use crate::ssh_push_policy_tests::{fixture_giving_git, git, Fixture, Outcome};
+use crate::ssh_push_policy_tests::{fixture_giving_git, git, person, Fixture, Outcome};
 use crate::ssh_push_waits_for_lfs_tests::{push_of_one_commit, push_of_one_commit_with};
 
 /// The repository of the fixture, and beside it one that takes its name.
@@ -476,4 +476,55 @@ async fn a_fetch_is_of_the_repository_it_was_let_in_to() {
         let answer = String::from_utf8_lossy(&answer);
         assert_eq!(sent, wants_its_own, "{answer}");
     }
+}
+
+/// Between the directory and the row of a rename there is nothing to read, and the
+/// client is told to come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_during_a_rename_is_asked_to_try_again() {
+    let names = names(300).await;
+    let subject = Subject::Repository(names.fixture.repo_id);
+    let rename = take(&names.root, subject).await.unwrap();
+    std::fs::rename(names.bare("policy"), names.bare("moved")).unwrap();
+    let refused = names.open("git-upload-pack").wait_with_output();
+    let refused = tokio::time::timeout(Duration::from_secs(60), refused).await;
+    let refused = refused.expect("the fetch is answered").unwrap();
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{said}");
+    assert!(
+        said.contains("being renamed") && said.contains("try again"),
+        "{said}"
+    );
+    drop(rename);
+}
+
+/// Who may not read a private repository hears nothing of its rename.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_is_not_told_to_a_stranger() {
+    let names = names(300).await;
+    let stranger = person(&names.fixture.db, &names.root, "stranger").await;
+    let ask = |repo: &str| {
+        let url = format!("ssh://git@{}/owner/{repo}.git", names.fixture.server.addr());
+        let (work, command) = (names.fixture.work.clone(), stranger.ssh_command.clone());
+        let repo = repo.to_string();
+        tokio::task::spawn_blocking(move || {
+            let begun = std::time::Instant::now();
+            let asked = git(&work, &["ls-remote", &url], Some(&command));
+            assert!(!asked.success, "{}", asked.output);
+            (asked.output.replace(&repo, "REPO"), begun.elapsed())
+        })
+    };
+    // The first one also learns the key of the server.
+    ask("none").await.unwrap();
+    let (absent, _) = ask("none").await.unwrap();
+    let subject = Subject::Repository(names.fixture.repo_id);
+    let _rename = take(&names.root, subject).await.unwrap();
+    std::fs::rename(names.bare("policy"), names.bare("moved")).unwrap();
+    let mut soonest = Duration::MAX;
+    for _ in 0..3 {
+        let (told, took) = ask("policy").await.unwrap();
+        assert_eq!(told, absent);
+        soonest = soonest.min(took);
+    }
+    assert!(soonest < Duration::from_secs(2), "{soonest:?}");
 }

@@ -89,7 +89,7 @@ pub async fn download_archive(
     let repo_path = state.repo_root.join(format!("{}/{}.git", owner, name));
     // Whose it is, `answer_in_place` asks once the answer has begun. The rest of the
     // archive is still read from this one then.
-    let directory = match crate::error::hold_repository_storage(&repo_path) {
+    let directory = match crate::error::hold_repository_storage(&repo_path).await {
         Ok(directory) => directory,
         Err(e) => return AppError::from(e).into_response(),
     };

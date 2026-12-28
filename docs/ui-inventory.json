@@ -2498,6 +2498,7 @@
       "access": "RepoAdmin",
       "handler": "api::lfs_storage::list_orphans",
       "testedIn": [
+        "rust",
         "web",
         "browser"
       ],
@@ -3506,6 +3507,7 @@
       "access": "RepoRead",
       "handler": "api::repo_content::get_raw",
       "testedIn": [
+        "rust",
         "web"
       ],
       "reachedFromUi": true
@@ -6812,6 +6814,7 @@
           "handler": "api::repo_content::get_raw",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
@@ -7070,6 +7073,7 @@
               "handler": "api::repo_content::get_raw",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }
@@ -7168,6 +7172,7 @@
               "handler": "api::repo_content::get_raw",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web"
               ]
             }
@@ -7412,6 +7417,7 @@
           "handler": "api::repo_content::get_raw",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
@@ -23864,6 +23870,7 @@
               "handler": "api::lfs_storage::list_orphans",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "browser"
               ],

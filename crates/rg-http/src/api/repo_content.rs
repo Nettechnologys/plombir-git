@@ -855,7 +855,7 @@ pub async fn get_raw(
     let git_ref = params.r#ref.unwrap_or_else(|| "HEAD".to_string());
 
     // Whose it is, `answer_in_place` asks once the answer has begun.
-    let directory = match crate::error::hold_repository_storage(&repo_path) {
+    let directory = match crate::error::hold_repository_storage(&repo_path).await {
         Ok(directory) => directory,
         Err(e) => return AppError::from(e).into_response(),
     };

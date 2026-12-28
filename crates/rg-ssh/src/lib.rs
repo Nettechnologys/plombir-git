@@ -315,6 +315,8 @@ enum GitServiceError {
     /// client gets, so it says what to do instead.
     NotOffered(&'static str),
     ServerUnavailable(anyhow::Error),
+    /// The repository is being renamed or transferred. It is served again in a moment.
+    BeingMoved,
     /// No place in the process-wide git-session limiter the HTTP transport
     /// shares (card_b14a241b1e18). Nothing was started; trying again later is
     /// the whole answer.
@@ -331,6 +333,9 @@ impl GitServiceError {
             Self::AccessDenied(_) => "repository not found",
             Self::NotOffered(reason) => reason,
             Self::ServerUnavailable(_) => "server temporarily unavailable; try again later",
+            Self::BeingMoved => {
+                "this repository is being renamed or moved right now; try again in a moment"
+            }
             Self::Busy(saturated) => saturated.client_message(),
         }
     }
@@ -342,6 +347,7 @@ impl GitServiceError {
             Self::AccessDenied(_) => "access_denied",
             Self::NotOffered(_) => "not_offered",
             Self::ServerUnavailable(_) => "server_unavailable",
+            Self::BeingMoved => "being_moved",
             Self::Busy(_) => "busy",
         }
     }
@@ -352,6 +358,7 @@ impl GitServiceError {
             Self::RepositoryNotFound => "repository not found".to_string(),
             Self::AccessDenied(reason) | Self::NotOffered(reason) => (*reason).to_string(),
             Self::ServerUnavailable(error) => format!("{error:#}"),
+            Self::BeingMoved => "the repository is being renamed or moved".to_string(),
             Self::Busy(saturated) => saturated.to_string(),
         }
     }
@@ -2071,13 +2078,12 @@ impl Handler for SshHandler {
         };
 
         // The address is as the client wrote it, with `.git` or without.
-        let named = self.shared.repo_root.join(&repo_path);
-        let named = if named.exists() {
-            named
-        } else {
-            self.shared.repo_root.join(format!("{repo_path}.git"))
-        };
-        let directory = match rg_core::repo::reading::hold_directory(db, &named, &repo).await {
+        let address = repo_path.trim_matches('/');
+        let address = address.strip_suffix(".git").unwrap_or(address);
+        let named = self.shared.repo_root.join(format!("{address}.git"));
+        let root = &self.shared.repo_root;
+        let directory = rg_core::repo::reading::hold_directory(db, root, &named, &repo);
+        let directory = match directory.await {
             Ok(directory) => directory,
             Err(error) => {
                 // A row without a directory is the server's storage out of step with its
@@ -2085,6 +2091,8 @@ impl Handler for SshHandler {
                 // connection.
                 let error = if error.is::<rg_core::error::NotFound>() {
                     GitServiceError::RepositoryNotFound
+                } else if error.is::<rg_core::error::TryAgain>() {
+                    GitServiceError::BeingMoved
                 } else {
                     GitServiceError::ServerUnavailable(error)
                 };

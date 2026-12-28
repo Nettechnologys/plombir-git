@@ -66,7 +66,7 @@ pub(crate) struct Person {
     pub(crate) ssh_command: String,
 }
 
-async fn person(db: &sea_orm::DatabaseConnection, dir: &Path, name: &str) -> Person {
+pub(crate) async fn person(db: &sea_orm::DatabaseConnection, dir: &Path, name: &str) -> Person {
     let user =
         rg_db::ops::user_ops::create_user(db, name, &format!("{name}@example.com"), "", name)
             .await

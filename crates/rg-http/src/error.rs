@@ -52,8 +52,8 @@ pub(crate) fn ensure_repository_storage(repo_path: &Path) -> anyhow::Result<()> 
 
 /// [`ensure_repository_storage`], for whoever goes on reading the directory after it was
 /// asked whose it is: what is held stays that of the repository it is.
-pub(crate) fn hold_repository_storage(repo_path: &Path) -> anyhow::Result<HeldDirectory> {
-    HeldDirectory::open(repo_path).map_err(|error| repository_storage_probe_error(repo_path, error))
+pub(crate) async fn hold_repository_storage(repo_path: &Path) -> anyhow::Result<HeldDirectory> {
+    rg_core::repo::reading::open_directory(repo_path).await
 }
 
 /// Structured error response body.
