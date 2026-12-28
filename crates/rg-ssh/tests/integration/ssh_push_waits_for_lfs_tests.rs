@@ -96,6 +96,11 @@ async fn open_upload(session: &Client) -> Channel<russh::client::Msg> {
 
 /// The commands and the pack of a push that creates `main`, and its commit.
 pub(crate) fn push_of_one_commit() -> (Vec<u8>, String) {
+    push_of_one_commit_with(b"")
+}
+
+/// The same with a file in the commit.
+pub(crate) fn push_of_one_commit_with(file: &[u8]) -> (Vec<u8>, String) {
     let worktree = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
         let output = rg_git::cli_gateway::global_gateway()
@@ -109,7 +114,9 @@ pub(crate) fn push_of_one_commit() -> (Vec<u8>, String) {
     git(&["init", "-q", "--initial-branch=main"]);
     git(&["config", "user.name", "Pusher"]);
     git(&["config", "user.email", "pusher@example.com"]);
-    git(&["commit", "-q", "--allow-empty", "-m", "after the upload"]);
+    std::fs::write(worktree.path().join("file"), file).unwrap();
+    git(&["add", "file"]);
+    git(&["commit", "-q", "-m", "after the upload"]);
     let tip = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
     let tip = tip.trim().to_string();
     let command = format!("{} {tip} refs/heads/main\0report-status\n", "0".repeat(40));

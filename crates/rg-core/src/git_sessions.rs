@@ -15,12 +15,11 @@
 //! once (HTTP `503` with `Retry-After`, SSH a failed command with the reason on
 //! stderr) instead of holding a connection open while it waits.
 //!
-//! An SSH push is let in when its client sends its commands: until then it waits
-//! for the `pre-push` hook, for hours if that uploads LFS objects, and runs no
-//! `git`. What bounds the waiting ones is a [`GitSessionLimiter`] of their own.
-//!
-//! So is what bounds the requests over HTTP that are still arriving: see
-//! [`GitBodyRoom`].
+//! A push has its place from when all of it is there. Until then it runs no `git`
+//! and comes in its client's time: over SSH it waits for the `pre-push` hook first,
+//! for hours if that uploads LFS objects. What bounds the waiting ones is a
+//! [`GitSessionLimiter`] of their own, and what bounds those on the disk is
+//! [`GitBodyRoom`], over either transport.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -221,8 +220,8 @@ fn of_this_machine() -> GitSessionLimiter {
     GitSessionLimiter::new(capacity, capacity / 2)
 }
 
-/// Places for the bodies of git requests over HTTP that are on the disk, each up to
-/// the size of a whole pack.
+/// Places for the bodies of git requests that are on the disk, each up to the size of a
+/// whole pack.
 ///
 /// They arrive as slowly as their clients like, so they do not wait for that in the
 /// places of [`global`], which clones need; nor do pushes in those of fetches. A body

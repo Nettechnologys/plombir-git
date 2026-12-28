@@ -18,7 +18,7 @@ use tokio::io::AsyncWriteExt;
 use rg_core::lfs::activity::UploadActivity;
 use rg_git::io_timeout::{is_idle_timeout, IdleTimeout, PeerRest};
 use rg_git::protocol::receive_pack::{
-    AdmitPush, AppliedRefUpdates, ArrivedPush, PushPolicy, ReceivePackOutcome, RefUpdate,
+    AppliedRefUpdates, ArrivedPush, PushPolicy, ReceivePackOutcome, RefUpdate,
 };
 use rg_git::protocol::upload_pack::handle_upload_pack_stream;
 use rg_git::protocol::v2::handle_v2_stream;
@@ -1419,9 +1419,20 @@ async fn receive_push(
     policy: PushPolicy,
     push: &OpenPush,
     applied: &AppliedRefUpdates,
+    session: &PlaceForPush,
 ) -> Result<ReceivePackOutcome> {
     let staging = rg_core::staging::StagingArea::GitRequests.path_in(&push.shared.repo_root);
-    let mut arrived = ArrivedPush::receive(opened, stream, &staging, &policy).await?;
+    let find_room = || {
+        let room = &rg_core::git_sessions::GitBodyRoom::global().pushes;
+        let place = room.try_acquire(session.source);
+        place.map_err(|saturated| saturated.client_message().to_string())
+    };
+    let mut arrived = ArrivedPush::receive(opened, stream, &staging, &policy, find_room).await?;
+    if arrived.is_pending() {
+        if let Err(saturated) = session.take() {
+            arrived.refuse(saturated.client_message().to_string());
+        }
+    }
     let place = if arrived.is_pending() {
         push.kept_in_place().await?.map(Some)
     } else {
@@ -1441,10 +1452,9 @@ async fn receive_push(
     Ok(published.report(stream).await)
 }
 
-/// The place of a push among the git sessions, taken when its client has sent
-/// its commands: before that no `git` runs for it. The session holds it to its
-/// end, past a handler that ran out of time, for its refs may still be moving.
-#[derive(Debug)]
+/// The place of a push among the git sessions, taken when all of it is there: before
+/// that no `git` runs for it, and it arrives in its client's time. The session holds it
+/// to its end, past a handler that ran out of time, for its refs may still be moving.
 struct PlaceForPush {
     source: Option<rg_core::git_sessions::SessionSource>,
     taken: std::sync::Mutex<Option<rg_core::git_sessions::GitSessionPermit>>,
@@ -1457,13 +1467,9 @@ impl PlaceForPush {
             taken: std::sync::Mutex::default(),
         }
     }
-}
 
-impl AdmitPush for PlaceForPush {
-    fn admit(&self) -> std::result::Result<(), String> {
-        let permit = rg_core::git_sessions::global()
-            .try_acquire(self.source)
-            .map_err(|saturated| saturated.client_message().to_string())?;
+    fn take(&self) -> std::result::Result<(), rg_core::git_sessions::GitSessionsSaturated> {
+        let permit = rg_core::git_sessions::global().try_acquire(self.source)?;
         *self
             .taken
             .lock()
@@ -2020,7 +2026,7 @@ impl Handler for SshHandler {
             }
         }
 
-        let mut receive_pack_context = if service == "git-receive-pack" {
+        let receive_pack_context = if service == "git-receive-pack" {
             match load_receive_pack_context(
                 &self.shared,
                 repo.id,
@@ -2078,19 +2084,14 @@ impl Handler for SshHandler {
         // charged to the account (or, for a deploy key, to the address):
         // without it one connection multiplexing channels ran a git process
         // per channel, with no ceiling (card_b14a241b1e18). A push takes it when
-        // its client has spoken, and until then only a place among the open ones.
+        // all of it is there, and until then only a place among the open ones.
         let source = rg_core::git_sessions::SessionSource::of(
             self.authenticated_identity
                 .as_ref()
                 .and_then(AuthenticatedIdentity::user_id),
             self.peer.map(|peer| peer.ip()),
         );
-        let place_for_push = receive_pack_context.as_mut().map(|context| {
-            let place = Arc::new(PlaceForPush::of(source));
-            context.policy.admission = Some(place.clone());
-            place
-        });
-        let limiter = if place_for_push.is_some() {
+        let limiter = if receive_pack_context.is_some() {
             &self.shared.open_pushes
         } else {
             rg_core::git_sessions::global()
@@ -2154,7 +2155,7 @@ impl Handler for SshHandler {
         self.shared.git_sessions.spawn(async move {
             // All live exactly as long as the git session.
             let _place = place;
-            let _place_for_push = place_for_push;
+            let session_of_push = PlaceForPush::of(source);
             let _live_exec = live_exec;
             tracing::info!(%service_name, path = %repo_full_path.display(), "Starting git SSH session");
 
@@ -2221,6 +2222,7 @@ impl Handler for SshHandler {
                             context.policy,
                             &context.open,
                             &applied,
+                            &session_of_push,
                         )
                         .await?;
                         Ok(Some(outcome))

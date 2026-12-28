@@ -175,7 +175,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let staging = tempfile::tempdir()?;
-    let arrived = ArrivedPush::receive(bare, stream, staging.path(), &policy).await?;
+    let arrived = ArrivedPush::receive(bare, stream, staging.path(), &policy, || Ok(())).await?;
     let applied = AppliedRefUpdates::default();
     let published = arrived.publish(bare, &policy, &applied).await?;
     Ok(published.report(stream).await)

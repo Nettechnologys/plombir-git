@@ -504,7 +504,7 @@ async fn a_push_that_finds_no_room_is_not_put_on_the_disk() {
     let pushed = third.sends("receive", small).await;
     assert_eq!(
         pushed.text().await.unwrap(),
-        "000eunpack ok\n0019ok refs/heads/small\n0000"
+        "000eunpack ok\n0018ok refs/heads/small\n0000"
     );
 
     for slow in [slow, other] {
