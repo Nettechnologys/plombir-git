@@ -76,6 +76,7 @@ export const EXCLUDED = new Map([
 //              looking identical.
 export const CARGO_JOBS = new Map([
   ['fmt', { verifier: 'cargo fmt' }],
+  // Its check of the runner for Windows is in CI alone: it needs the MinGW compiler.
   ['clippy', { verifier: 'cargo clippy' }],
   ['docs', { verifier: 'cargo doc' }],
   [
