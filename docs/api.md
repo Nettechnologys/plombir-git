@@ -339,11 +339,14 @@ It is who acted, not who the issue, the draft or the repository belongs to:
 - for `push`, `branch.*`, `tag.*` and `pull_request.synchronize`, whoever pushed or
   changed the branch in the browser. A bot's token names the bot;
 - for a merge made by auto-merge or the merge queue, whoever turned auto-merge on or
-  put the pull request in the queue, in `pull_request.merged` and in the `push` of the
-  base branch alike;
+  put the pull request in the queue, in `pull_request.merged`, in the `push` of the
+  base branch and in the `ci.status` of what that push starts alike;
 - for `release.created`, whoever published the release;
-- for `ci.status`, whoever the pipeline was started for: the account that pushed, or
-  that started or retried it.
+- for `ci.status`, whoever's the push, the merge or the pull request was that the
+  pipeline ran for, or who started or retried it by hand. This is not always the
+  `triggered_by` of the pipeline: a merge the server makes later is started for whoever
+  set it going, with an approval for example, and the workload identity of its jobs
+  names that account.
 
 `sender` is `null` when nobody acted: a scheduled pipeline, a merge or a branch move
 the server finishes after a restart, a push with a deploy key, which is no account's. It

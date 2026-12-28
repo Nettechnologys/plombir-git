@@ -161,6 +161,14 @@ impl PostPushParams<'_> {
         }
     }
 
+    /// Who a pipeline of a move `sender_id` made is started for.
+    fn started_by(&self, sender_id: Option<i64>) -> crate::ci::StartedBy {
+        crate::ci::StartedBy {
+            triggered_by: self.pusher_id,
+            sender_id,
+        }
+    }
+
     /// The read and write pools this run writes through, announcing the
     /// notification rows they write on this run's hub.
     fn pools(&self) -> crate::db::Db {
@@ -1049,8 +1057,8 @@ async fn run_ref_move_hooks(
                  CI waits for a person to approve this commit there"
             );
         } else if depth == 0 && pipelines.is_full() {
-            leave_out_of_push(params, &target, &update, &mut pipelines).await;
-        } else if trigger_ci_for_push(params, &target, &update).await && depth == 0 {
+            leave_out_of_push(params, &target, &update, sender_id, &mut pipelines).await;
+        } else if trigger_ci_for_push(params, &target, &update, sender_id).await && depth == 0 {
             pipelines.count_started();
         }
 
@@ -1086,7 +1094,7 @@ async fn run_ref_move_hooks(
         params.write_pool,
         params.notifier,
         repo_id,
-        params.pusher_id,
+        params.started_by(sender_id),
         &pipelines,
     )
     .await
@@ -1910,7 +1918,7 @@ async fn synchronize_pull_requests(
                             params.db,
                             params.repo_root,
                             pr,
-                            params.pusher_id,
+                            params.started_by(sender_id),
                             &params.pipeline_ci(),
                             within.as_deref_mut(),
                         )
@@ -2059,6 +2067,7 @@ async fn leave_out_of_push(
     params: &PostPushParams<'_>,
     target: &HookTarget,
     update: &RefUpdate,
+    sender_id: Option<i64>,
     pipelines: &mut crate::ci::PushPipelines,
 ) {
     if update.new_sha == crate::ci::NO_COMMIT {
@@ -2091,7 +2100,7 @@ async fn leave_out_of_push(
     match was_to_start {
         Ok(false) => {}
         _ if is_of_pull_request => {
-            let failure = push_failure_params(params, target, update);
+            let failure = push_failure_params(params, target, update, sender_id);
             if let Err(error) = pipelines.fail(failure).await {
                 tracing::error!(
                     repo_id = target.repo_id,
@@ -2137,6 +2146,7 @@ fn push_failure_params<'a>(
     params: &'a PostPushParams<'_>,
     target: &HookTarget,
     update: &'a RefUpdate,
+    sender_id: Option<i64>,
 ) -> crate::ci::ConfigurationFailureParams<'a> {
     crate::ci::ConfigurationFailureParams {
         db: params.db,
@@ -2146,7 +2156,7 @@ fn push_failure_params<'a>(
         commit_sha: &update.new_sha,
         ref_name: &update.refname,
         trigger_type: "push",
-        triggered_by: params.pusher_id,
+        by: params.started_by(sender_id),
         base_branch: None,
         head_branch: None,
         previous_sha: Some(&update.old_sha),
@@ -2159,10 +2169,13 @@ fn push_failure_params<'a>(
 /// real-time owner notification and the optional SMTP email.
 ///
 /// Whether there is a pipeline now, be it the one that failed on its configuration.
+///
+/// `sender_id` is whose the move is, as every webhook about it says.
 async fn trigger_ci_for_push(
     params: &PostPushParams<'_>,
     target: &HookTarget,
     update: &RefUpdate,
+    sender_id: Option<i64>,
 ) -> bool {
     let has_ci_config = match params
         .ci_engine
@@ -2181,9 +2194,8 @@ async fn trigger_ci_for_push(
     if !has_ci_config {
         return false;
     }
-    let pipeline_id = match params
-        .ci_engine
-        .trigger_pipeline(crate::ci::TriggerPipelineParams {
+    let started = params.ci_engine.trigger_pipeline_sent_by(
+        crate::ci::TriggerPipelineParams {
             db: params.db,
             repo_root: params.repo_root,
             repo_path: &target.path,
@@ -2210,9 +2222,10 @@ async fn trigger_ci_for_push(
             encryption_key: params.encryption_key,
             external_url: params.external_url,
             schedule: None,
-        })
-        .await
-    {
+        },
+        sender_id,
+    );
+    let pipeline_id = match started.await {
         Ok(pipeline_id) => pipeline_id,
         Err(error)
             if error
@@ -2227,7 +2240,7 @@ async fn trigger_ci_for_push(
         }
         Err(error) => {
             let published = crate::ci::publish_configuration_failure(
-                push_failure_params(params, target, update),
+                push_failure_params(params, target, update, sender_id),
                 &error,
             )
             .await;
@@ -3032,7 +3045,7 @@ mod tests {
             "0123456789012345678901234567890123456789",
         );
 
-        trigger_ci_for_push(&params, &target, &update).await;
+        trigger_ci_for_push(&params, &target, &update, None).await;
 
         let (pipelines, total) =
             rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, target.repo_id, 0, 10)

@@ -1463,7 +1463,7 @@ async fn settle_refused_merge_group_config(
             commit_sha: group_sha,
             ref_name: group_ref,
             trigger_type: "merge_group",
-            triggered_by: Some(entry.enqueued_by_id),
+            by: Some(entry.enqueued_by_id).into(),
             // `merge_group` shares the `on: pull_request` filter and the ref
             // above is the synthetic group ref, so the branch the filter is
             // about is the one the queue merges into — the same value the

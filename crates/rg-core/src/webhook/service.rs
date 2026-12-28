@@ -564,6 +564,41 @@ pub async fn delete_webhook(db: &DatabaseConnection, id: i64) -> Result<bool> {
 
 // ── Event dispatch ────────────────────────────────────────────────────────
 
+/// Whom an event names as its sender.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Sender {
+    /// Whoever did it; `None` if nobody did.
+    Account(Option<i64>),
+    /// The sender of this pipeline, looked up once somebody listens.
+    OfPipeline(i64),
+}
+
+impl From<Option<i64>> for Sender {
+    fn from(account: Option<i64>) -> Self {
+        Self::Account(account)
+    }
+}
+
+impl Sender {
+    async fn id(self, db: &DatabaseConnection) -> Option<i64> {
+        let pipeline_id = match self {
+            Self::Account(id) => return id,
+            Self::OfPipeline(id) => id,
+        };
+        match rg_db::ops::pipeline_ops::get_pipeline(db, pipeline_id).await {
+            Ok(pipeline) => pipeline.and_then(|pipeline| pipeline.sender_id),
+            Err(error) => {
+                tracing::warn!(
+                    pipeline_id,
+                    error = %format!("{error:#}"),
+                    "ci.status goes out without who started the pipeline"
+                );
+                None
+            }
+        }
+    }
+}
+
 /// Trigger a webhook event: find matching webhooks and deliver payloads.
 ///
 /// `sender_id` is whoever did what the event tells of, `None` if nobody did: it
@@ -590,8 +625,8 @@ pub async fn trigger_event(
 /// A terminal CI result. Both the embedded and external runner call this only
 /// after their conditional status write wins, so a retry cannot emit twice.
 ///
-/// Its sender is whoever the pipeline was started for, as in the pipeline's own
-/// `triggered_by`: nobody for a scheduled one.
+/// Its sender is the pipeline's own: whoever made the push or the merge it runs for, or
+/// started it by hand, and nobody for a scheduled one.
 pub async fn trigger_ci_status(
     db: &impl crate::db::DbPools,
     repo_id: i64,
@@ -607,25 +642,22 @@ pub async fn trigger_ci_status(
         "pipeline_id": pipeline_id,
         "status": status,
     });
-    let sender_id = match rg_db::ops::pipeline_ops::get_pipeline(db.read(), pipeline_id).await {
-        Ok(pipeline) => pipeline.and_then(|pipeline| pipeline.triggered_by),
-        Err(error) => {
-            tracing::warn!(
-                pipeline_id,
-                error = %format!("{error:#}"),
-                "ci.status goes out without who started the pipeline"
-            );
-            None
-        }
-    };
-    trigger_event(db, repo_id, "ci.status", sender_id, &payload).await
+    trigger_event_with_tracker(
+        db,
+        repo_id,
+        "ci.status",
+        Sender::OfPipeline(pipeline_id),
+        &payload,
+        crate::task_tracker::delivery_tracker(),
+    )
+    .await
 }
 
 pub(crate) async fn trigger_event_with_tracker(
     db: &impl crate::db::DbPools,
     repo_id: i64,
     event: &str,
-    sender_id: Option<i64>,
+    sender: impl Into<Sender>,
     payload: &Value,
     delivery_tracker: &crate::task_tracker::TaskTracker,
 ) -> Result<()> {
@@ -636,6 +668,7 @@ pub(crate) async fn trigger_event_with_tracker(
     if hooks.is_empty() {
         return Ok(());
     }
+    let sender_id = sender.into().id(db.read()).await;
     let payload = completed(db.read(), &repo, sender_id, payload).await;
     let payload = serde_json::to_string(&payload).context("serialize webhook payload")?;
 
@@ -661,7 +694,7 @@ pub(crate) async fn trigger_event_with_tracker(
 /// "<owner>/<name>"` when it names no repository.
 ///
 /// `sender` is `{"id", "login"}`, as `merged_by` of a merge is, or `null` when
-/// the server acted by itself or the account is gone.
+/// the server acted by itself or the account is gone or being deleted.
 ///
 /// The chat formats print the repository ("Plombir Git issue.opened in team/app"),
 /// and most event payloads never carried it, so a channel subscribed to several
@@ -695,7 +728,9 @@ async fn completed(
     }
     let sender = match sender_id {
         Some(id) => {
-            crate::notification::best_effort_user_by_id(db, id, repo.id, "webhook", "sender").await
+            crate::notification::best_effort_user_by_id(db, id, repo.id, "webhook", "sender")
+                .await
+                .filter(|user| user.deleted_at.is_none())
         }
         None => None,
     };
@@ -1203,6 +1238,7 @@ mod tests {
             status: Set("failed".into()),
             trigger_type: Set("manual".into()),
             triggered_by: Set(Some(repo.owner_id)),
+            sender_id: Set(Some(repo.owner_id)),
             created_at: Set(now.naive_utc()),
             ..Default::default()
         };
@@ -1713,7 +1749,7 @@ mod tests {
         let expected = serde_json::to_string(&journaled).unwrap();
         assert!(expected.len() > 255);
         let tracker = crate::task_tracker::TaskTracker::new();
-        trigger_event_with_tracker(&db, repo.id, "push", None, &event, &tracker)
+        trigger_event_with_tracker(&db, repo.id, "push", None::<i64>, &event, &tracker)
             .await
             .expect("trigger the webhook event");
         tracker.close();

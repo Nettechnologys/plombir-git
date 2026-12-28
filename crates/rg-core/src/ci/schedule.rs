@@ -390,7 +390,7 @@ async fn trigger(
                     commit_sha,
                     ref_name,
                     trigger_type: SCHEDULE_EVENT,
-                    triggered_by: None,
+                    by: super::StartedBy::from(None),
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,

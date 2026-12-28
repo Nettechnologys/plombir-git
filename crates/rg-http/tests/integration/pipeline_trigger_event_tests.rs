@@ -899,10 +899,11 @@ async fn the_record_of_refs_without_a_pipeline_is_not_retried() {
     let h = harness("retry-limit").await;
     let mut left_out = rg_core::ci::PushPipelines::default();
     left_out.leave_out("refs/heads/main");
-    let record = rg_core::ci::publish_left_out(&h.db, None, None, h.repo_id, None, &left_out)
-        .await
-        .expect("record what was left out")
-        .expect("something was");
+    let record =
+        rg_core::ci::publish_left_out(&h.db, None, None, h.repo_id, None.into(), &left_out)
+            .await
+            .expect("record what was left out")
+            .expect("something was");
 
     let response = reqwest::Client::new()
         .post(format!(
