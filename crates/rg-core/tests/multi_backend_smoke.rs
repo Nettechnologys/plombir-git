@@ -10,6 +10,8 @@ use sea_orm::{
 
 #[path = "integration/common/commit_in_flight.rs"]
 mod commit_in_flight;
+#[path = "integration/common/merge_closes_issues.rs"]
+mod merge_closes_issues;
 
 /// Assert a spawned probe is still parked behind the boundary under test — and
 /// say what it actually did when it is not.
@@ -2142,7 +2144,7 @@ async fn exercise_auto_merge_attempt_contract(
     };
     assert!(stands().await);
     let claim = || async {
-        pull_request_ops::claim_merge(db, pr.id, "merge", Some(&enabled))
+        pull_request_ops::claim_merge(db, pr.id, "merge", Some(&enabled), |_| Vec::new())
             .await
             .expect("claim the merge of an auto-merge")
     };
@@ -7507,6 +7509,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await
@@ -10860,6 +10863,17 @@ async fn recovery_waits_for_a_commit_under_way() {
     commit_in_flight::package_rows_wait_for_the_address(&db).await;
     commit_in_flight::images_wait_for_the_address(&db).await;
     commit_in_flight::a_publication_is_not_taken_back(&db).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn a_merge_closes_its_issues() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL").expect("disposable database URL");
+    let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
+        .await
+        .unwrap();
+    rg_db::run_migrations(&db).await.unwrap();
+    merge_closes_issues::a_merge_closes_its_issues(&db).await;
 }
 
 /// card_8bd15249545e: one query, one answer, whichever database is underneath.

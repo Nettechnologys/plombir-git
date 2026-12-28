@@ -1,6 +1,7 @@
 //! Database operations for issues.
 
 use anyhow::{Context, Result};
+use sea_orm::sea_query::Expr;
 use sea_orm::*;
 
 use crate::entities::issue::{self, Entity as IssueEntity, Model as Issue};
@@ -25,6 +26,27 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Issue
         .one(db)
         .await
         .context("db: find issue by id")
+}
+
+/// Open or close an issue, and say whether it was not in that state yet. One that
+/// was keeps the time it was closed at and what closed it.
+pub async fn set_state(db: &impl ConnectionTrait, id: i64, state: &str) -> Result<bool> {
+    let now = chrono::Utc::now();
+    let closed_at = (state == "closed").then_some(now);
+    let result = IssueEntity::update_many()
+        .col_expr(issue::Column::State, Expr::value(state))
+        .col_expr(issue::Column::ClosedAt, Expr::value(closed_at))
+        .col_expr(
+            issue::Column::ClosedByPullId,
+            Expr::value(Option::<i64>::None),
+        )
+        .col_expr(issue::Column::UpdatedAt, Expr::value(now))
+        .filter(issue::Column::Id.eq(id))
+        .filter(issue::Column::State.ne(state))
+        .exec(db)
+        .await
+        .context("db: set the state of an issue")?;
+    Ok(result.rows_affected > 0)
 }
 
 /// Find issues by IDs (batch query using IN clause).
@@ -230,6 +252,7 @@ mod tests {
             original_author: sea_orm::NotSet,
             original_author_id: sea_orm::NotSet,
             original_service: sea_orm::NotSet,
+            closed_by_pull_id: sea_orm::NotSet,
         };
         model.insert(db).await.expect("create test issue")
     }

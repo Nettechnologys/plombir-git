@@ -40,6 +40,7 @@ mod interrupted_publication_tests;
 mod lfs_race_tests;
 mod local_number_race_tests;
 mod merge_bookkeeping_failure_tests;
+mod merge_closes_issues_tests;
 mod merge_lock_tests;
 mod mirror_create_race_tests;
 mod pull_request_backfill_tests;

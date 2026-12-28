@@ -1,10 +1,11 @@
 //! Database operations for pull requests.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::{Expr, Func};
+use sea_orm::sea_query::{Expr, Func, SimpleExpr};
 use sea_orm::*;
 
 use crate::entities::pull_request::{self, ActiveModel, Entity as PrEntity, Model as PullRequest};
+use crate::entities::{issue, repository};
 use crate::exact;
 
 /// Find a PR by database ID.
@@ -963,26 +964,106 @@ fn auto_merge_attempt(attempt: &PullRequest) -> Condition {
 /// For an auto-merge, `attempt` is the row it was read from, and the claim holds
 /// only while it stands ([`auto_merge_stands`]): much is read between that
 /// question and this write, and whoever calls it off meanwhile has called it off.
+///
+/// The issues the merge closes are written down with the claim too, when the pull
+/// request goes into the default branch: `named` finds in its description the
+/// numbers it wants closed. A change of the description or of the default branch
+/// after this changes nothing.
 pub async fn claim_merge(
     db: &DatabaseConnection,
     pr_id: i64,
     strategy: &str,
     attempt: Option<&PullRequest>,
+    named: fn(&str) -> Vec<i64>,
 ) -> Result<bool> {
-    let result = PrEntity::update_many()
-        .col_expr(pull_request::Column::State, Expr::value("merging"))
-        .col_expr(pull_request::Column::MergeStrategy, Expr::value(strategy))
-        .col_expr(
-            pull_request::Column::UpdatedAt,
-            Expr::value(chrono::Utc::now()),
-        )
-        .filter(pull_request::Column::Id.eq(pr_id))
-        .filter(attempt.map_or_else(Condition::all, auto_merge_attempt))
-        .filter(pull_request::Column::State.eq("open"))
-        .exec(db)
+    crate::contention::retry_transaction("claim a merge", || async move {
+        let transaction = db.begin().await.context("db: begin the claim of a merge")?;
+        let result = PrEntity::update_many()
+            .col_expr(pull_request::Column::State, Expr::value("merging"))
+            .col_expr(pull_request::Column::MergeStrategy, Expr::value(strategy))
+            .col_expr(pull_request::Column::ClosingIssues, no_issues())
+            .col_expr(
+                pull_request::Column::UpdatedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(pull_request::Column::Id.eq(pr_id))
+            .filter(attempt.map_or_else(Condition::all, auto_merge_attempt))
+            .filter(pull_request::Column::State.eq("open"))
+            .exec(&transaction)
+            .await
+            .context("db: claim PR merge")?;
+        if result.rows_affected != 1 {
+            transaction
+                .rollback()
+                .await
+                .context("db: roll back the claim of a merge")?;
+            return Ok(false);
+        }
+        // Read now that the row is held: nobody edits the description between
+        // this and the claim.
+        let closing = issues_to_close(&transaction, pr_id, named).await?;
+        if !closing.is_empty() {
+            let closing = serde_json::to_string(&closing).context("db: encode issue numbers")?;
+            PrEntity::update_many()
+                .col_expr(pull_request::Column::ClosingIssues, Expr::value(closing))
+                .filter(pull_request::Column::Id.eq(pr_id))
+                .exec(&transaction)
+                .await
+                .context("db: write down the issues a merge closes")?;
+        }
+        transaction
+            .commit()
+            .await
+            .context("db: commit the claim of a merge")?;
+        Ok(true)
+    })
+    .await
+}
+
+/// What [`pull_request::Model::closing_issues`] is when there is nothing to close.
+pub(crate) fn no_issues() -> SimpleExpr {
+    Expr::value(Option::<String>::None)
+}
+
+/// The numbers the merge of `pr_id` closes: those `named` finds in its
+/// description that are issues of the repository by now, if it goes into the
+/// default branch. An issue filed later under such a number is not meant.
+async fn issues_to_close(
+    transaction: &DatabaseTransaction,
+    pr_id: i64,
+    named: fn(&str) -> Vec<i64>,
+) -> Result<Vec<i64>> {
+    let Some(pr) = PrEntity::find_by_id(pr_id)
+        .one(transaction)
         .await
-        .context("db: claim PR merge")?;
-    Ok(result.rows_affected == 1)
+        .context("db: read a claimed PR")?
+    else {
+        return Ok(Vec::new());
+    };
+    let numbers = named(pr.body.as_deref().unwrap_or_default());
+    if numbers.is_empty() {
+        return Ok(numbers);
+    }
+    let default_branch: Option<String> = repository::Entity::find_by_id(pr.repo_id)
+        .select_only()
+        .column(repository::Column::DefaultBranch)
+        .into_tuple()
+        .one(transaction)
+        .await
+        .context("db: read the default branch a merge goes into")?;
+    if default_branch.as_deref() != Some(pr.base_branch.as_str()) {
+        return Ok(Vec::new());
+    }
+    issue::Entity::find()
+        .select_only()
+        .column(issue::Column::Number)
+        .filter(issue::Column::RepoId.eq(pr.repo_id))
+        .filter(issue::Column::Number.is_in(numbers))
+        .order_by_asc(issue::Column::Number)
+        .into_tuple()
+        .all(transaction)
+        .await
+        .context("db: find the issues a merge closes")
 }
 
 /// Give a claim back: the merge did not take place.
@@ -993,6 +1074,7 @@ pub async fn restore_merge_claim(db: &DatabaseConnection, pr_id: i64) -> Result<
             pull_request::Column::MergeStrategy,
             Expr::value(Option::<String>::None),
         )
+        .col_expr(pull_request::Column::ClosingIssues, no_issues())
         .col_expr(
             pull_request::Column::UpdatedAt,
             Expr::value(chrono::Utc::now()),
@@ -1014,6 +1096,40 @@ pub async fn list_merging(db: &DatabaseConnection) -> Result<Vec<PullRequest>> {
         .all(db)
         .await
         .context("db: list claimed PR merges")
+}
+
+/// Merged pull requests whose issues could not be closed with them.
+pub async fn list_merged_with_issues_to_close(db: &DatabaseConnection) -> Result<Vec<i64>> {
+    PrEntity::find()
+        .select_only()
+        .column(pull_request::Column::Id)
+        .filter(pull_request::Column::State.eq("merged"))
+        .filter(pull_request::Column::ClosingIssues.is_not_null())
+        .order_by_asc(pull_request::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: list merged PRs with issues to close")
+}
+
+/// The numbers of the pull requests `ids`, by id.
+pub async fn numbers_by_ids(
+    db: &DatabaseConnection,
+    ids: &[i64],
+) -> Result<std::collections::HashMap<i64, i64>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let numbers: Vec<(i64, i64)> = PrEntity::find()
+        .select_only()
+        .column(pull_request::Column::Id)
+        .column(pull_request::Column::Number)
+        .filter(pull_request::Column::Id.is_in(ids.iter().copied()))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: find PR numbers by ids")?;
+    Ok(numbers.into_iter().collect())
 }
 
 /// [`pull_request::Model::was_merged`] by the traces of the merge alone.
@@ -1038,11 +1154,13 @@ pub async fn list_merged_in_another_state(db: &DatabaseConnection) -> Result<Vec
 }
 
 /// Make the state of a pull request that was merged say so again. Returns
-/// whether it did not. Nobody may be merging it.
+/// whether it did not. Nobody may be merging it. It closes no issue: it was merged
+/// long ago.
 pub async fn restore_merged(db: &DatabaseConnection, pr_id: i64) -> Result<bool> {
     let result = PrEntity::update_many()
         .col_expr(pull_request::Column::State, Expr::value("merged"))
         .col_expr(pull_request::Column::AutoMergeEnabled, Expr::value(false))
+        .col_expr(pull_request::Column::ClosingIssues, no_issues())
         .filter(pull_request::Column::Id.eq(pr_id))
         .filter(pull_request::Column::State.ne("merged"))
         .filter(has_traces_of_a_merge())
@@ -1211,6 +1329,7 @@ mod head_sha_refresh_tests {
                 original_author: NotSet,
                 original_author_id: NotSet,
                 original_service: NotSet,
+                closing_issues: sea_orm::NotSet,
             },
         )
         .await
@@ -1241,7 +1360,9 @@ mod head_sha_refresh_tests {
             title: Set(title.to_string()),
             ..Default::default()
         };
-        assert!(claim_merge(&db, pr_id, "merge", None).await.unwrap());
+        assert!(claim_merge(&db, pr_id, "merge", None, |_| Vec::new())
+            .await
+            .unwrap());
 
         let closed = ActiveModel {
             state: Set("closed".to_string()),

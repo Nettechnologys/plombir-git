@@ -140,6 +140,10 @@ pub struct IssueResponse {
     /// itself, left out of listings.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub original_assignees: Vec<ImportedPerson>,
+    /// The number of the pull request whose merge closed the issue. Absent from
+    /// one that is open or was closed by hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_by_pull_number: Option<i64>,
     /// The issue's page in the web app, when `external_url` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub html_url: Option<String>,
@@ -785,10 +789,6 @@ pub async fn update_issue(
         }
     }
 
-    // Capture the open→closed transition before `req.state` moves into the call
-    // (idempotent re-close of an already-closed issue is not double-counted).
-    let closing = req.state.as_deref() == Some("closed") && existing.state != "closed";
-
     match rg_core::issue::update_issue(
         &state.db_pools(),
         &owner,
@@ -806,9 +806,6 @@ pub async fn update_issue(
     .await
     {
         Ok(issue) => {
-            if closing {
-                crate::metrics::recorder::issue_closed();
-            }
             let issue = match issue_with_author(&state.db, issue).await {
                 Ok(issue) => issue.linked(&crate::html_url::Links::new(&state, &owner, &repo)),
                 Err(error) => return error.into_response(),
@@ -964,21 +961,10 @@ async fn issue_with_author(
     db: &sea_orm::DatabaseConnection,
     issue: rg_db::entities::issue::Model,
 ) -> Result<IssueResponse, AppError> {
-    let mut names = super::author_names::AuthorNames::default();
-    let (author, author_bot_owner) = names.author(db, issue.author_id).await?;
-    let assignee = assignee_name(db, &mut names, issue.assignee_id).await?;
-    let issue = rg_core::issue::issue_with_labels(db, issue)
-        .await
-        .map_err(AppError::from)?;
-    Ok(IssueResponse {
-        issue,
-        author,
-        author_bot_owner,
-        assignee,
-        original_assignees: Vec::new(),
-        html_url: None,
-        author_can_write: None,
-    })
+    issues_with_authors(db, vec![issue])
+        .await?
+        .pop()
+        .ok_or_else(|| AppError::internal("the issue row was lost on the way to its answer"))
 }
 
 async fn issues_with_authors(
@@ -995,18 +981,32 @@ async fn issues_with_authors(
                 .flat_map(|issue| std::iter::once(issue.author_id).chain(issue.assignee_id)),
         )
         .await?;
+    let mut closed_by: Vec<i64> = issues
+        .iter()
+        .filter_map(|issue| issue.closed_by_pull_id)
+        .collect();
+    closed_by.sort_unstable();
+    closed_by.dedup();
+    let pull_numbers = rg_db::ops::pull_request_ops::numbers_by_ids(db, &closed_by)
+        .await
+        .map_err(AppError::from)?;
     let issues = rg_core::issue::issues_with_labels(db, issues)
         .await
         .map_err(AppError::from)?;
     for issue in issues {
         let (author, author_bot_owner) = names.author(db, issue.issue.author_id).await?;
         let assignee = assignee_name(db, &mut names, issue.issue.assignee_id).await?;
+        let closed_by_pull_number = issue
+            .issue
+            .closed_by_pull_id
+            .and_then(|pull| pull_numbers.get(&pull).copied());
         responses.push(IssueResponse {
             issue,
             author,
             author_bot_owner,
             assignee,
             original_assignees: Vec::new(),
+            closed_by_pull_number,
             html_url: None,
             author_can_write: None,
         });
@@ -1683,6 +1683,7 @@ mod author_enrichment_tests {
             original_author: None,
             original_author_id: None,
             original_service: None,
+            closed_by_pull_id: None,
         }
     }
 

@@ -873,6 +873,7 @@
     "empty_all": "No issues.",
     "meta": "#{number} opened {date} by {author}",
     "opened_by": "opened {date} by {author}",
+    "closed_in": "Closed in",
     "commented": "{author} commented {date}",
     "state_label": {
       "open": "open",

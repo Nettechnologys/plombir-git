@@ -263,6 +263,11 @@ const FOREIGN: &[Occupied] = &[
         by: &["ALTER TABLE push_mirrors ADD COLUMN timed_out_passes VARCHAR(20) NULL"],
         named: "timed_out_passes",
     },
+    Occupied {
+        migration: "m20261228_000040_merges_close_issues",
+        by: &["ALTER TABLE issues ADD COLUMN closed_by_pull_id VARCHAR(20) NULL"],
+        named: "closed_by_pull_id",
+    },
 ];
 
 /// What only MySQL has, or only there gets in the way of a migration.

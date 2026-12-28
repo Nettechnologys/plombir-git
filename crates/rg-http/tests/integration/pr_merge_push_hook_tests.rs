@@ -347,6 +347,7 @@ async fn a_pipeline_going_green_runs_the_hooks_for_the_merge_it_triggers() {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await
@@ -541,6 +542,7 @@ async fn a_merge_the_hooks_trigger_cascades_once_and_terminates() {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await
@@ -721,6 +723,7 @@ async fn a_queue_pass_that_fails_later_still_runs_the_hooks_for_what_it_merged()
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await

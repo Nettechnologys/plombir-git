@@ -9,7 +9,7 @@
 | Git transport | Smart Protocol V1 & V2 over HTTPS and SSH (`russh`); pkt-line, sideband-64k, packfile encode/decode | [V2 transport](../crates/rg-git/src/protocol/v2.rs) |
 | Repositories | Create / delete / transfer, fork, private & public, collaborators (read/write/admin), file & tree browsing, file editing in the browser (UTF-8 text; a file in another encoding is shown but cannot be saved from there; a new branch for an edit starts from the branch, tag or commit the file was opened at, and is made only once the author confirms it), commit log, branches, tags, pull and push mirrors | [Repository API](../crates/rg-http/src/api/repos.rs) |
 | Auth | User registration & login (argon2 + JWT), SSH public-key auth, Personal Access Tokens, MFA, SSO, remembered browser sessions | [Auth API](../crates/rg-http/src/api/auth.rs) |
-| Issues | Create, view, edit and delete issues and comments; reactions to the comments of issues and pull requests ([API](api.md#reactions)); close/reopen, labels, milestones, Gitea-compatible issue templates and chooser ([template reference](issue-templates.md)) | [Issue API](../crates/rg-http/src/api/issues.rs) |
+| Issues | Create, view, edit and delete issues and comments; reactions to the comments of issues and pull requests ([API](api.md#reactions)); close/reopen, by hand or by the merge of a pull request that says `Closes #12` ([details](#issues-a-merge-closes)), labels, milestones, Gitea-compatible issue templates and chooser ([template reference](issue-templates.md)) | [Issue API](../crates/rg-http/src/api/issues.rs) |
 | Pull requests | Diff, three merge strategies (merge / squash / rebase), cross-repo (fork) PRs, code review (approve / request changes / inline comments), branch protection ([reference](branch-protection.md)), repository pull-request template ([reference](issue-templates.md#pull-request-templates)), CODEOWNERS auto-review ([reference](codeowners.md)) | [PR API](../crates/rg-http/src/api/pulls.rs) |
 | Wiki | Markdown page CRUD with revision history stored in the database (no `.wiki.git` repository) | [Wiki API](../crates/rg-http/src/api/wiki.rs) |
 | Git LFS | Batch API, object upload/download, zstd compression; works from both the HTTPS and the SSH clone URL ([details](using-git.md#git-lfs)) | [LFS API](../crates/rg-http/src/api/lfs.rs) |
@@ -197,6 +197,38 @@ An attempt that ends in an error of the server, or with the server itself, is ma
 again about every ten minutes, without another review or check to wake it. One that was refused, for a
 conflict for example, is made again when the pull request changes, and otherwise
 about once a day.
+
+### Issues a merge closes
+
+A pull request that says in its description which issues it settles closes them when
+it is merged into the default branch: by hand, by auto-merge or by the merge queue.
+
+```markdown
+Closes #12, fixes #15 and resolves #16.
+```
+
+- The words are `close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`,
+  `resolves` and `resolved`, in any case, and a colon may follow. Each number needs a
+  word of its own: `Closes #12, #15` closes the first one.
+- They are issues of the same repository. `owner/repo#12`, a number without such a
+  word and the number of an issue that is not there do nothing, and nor does a merge
+  into another branch.
+- What is written in code, in HTML and its comments, or as a link does not count, so a
+  template may explain the words in a comment. `Closes \#12` closes nothing either.
+- One merge closes up to 50 issues, the first ones named.
+
+Which issues those are is settled when the merge begins. A later change of the
+description closes no others. An issue that was closed already stays as it was; one
+that is opened again stays open.
+
+The page of the issue says "Closed in #45", and the API answers
+`closed_by_pull_number` with the issue until it is opened again. The `issue.closed`
+webhook is sent as when somebody closes it by hand, and its `sender` is whose merge it
+was.
+
+A merge never fails because of an issue. If the database refuses to close one, the
+pull request is merged all the same and the server closes the issue within about ten
+minutes; the webhook then has no `sender`.
 
 ## Release drafts
 

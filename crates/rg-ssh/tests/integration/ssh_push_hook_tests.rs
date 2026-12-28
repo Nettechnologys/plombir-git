@@ -171,6 +171,7 @@ async fn ssh_push_runs_the_post_push_hooks() {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         },
     )
     .await

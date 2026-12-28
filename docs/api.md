@@ -340,7 +340,8 @@ It is who acted, not who the issue, the draft or the repository belongs to:
   changed the branch in the browser. A bot's token names the bot;
 - for a merge made by auto-merge or the merge queue, whoever turned auto-merge on or
   put the pull request in the queue, in `pull_request.merged`, in the `push` of the
-  base branch and in the `ci.status` of what that push starts alike;
+  base branch, in the `ci.status` of what that push starts and in the `issue.closed`
+  of [every issue the merge closes](features.md#issues-a-merge-closes) alike;
 - for `release.created`, whoever published the release;
 - for `ci.status`, whoever's the push, the merge or the pull request was that the
   pipeline ran for, or who started or retried it by hand. This is not always the

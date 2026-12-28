@@ -2705,6 +2705,7 @@ mod merge_group_ref_cleanup_tests {
             original_author: NotSet,
             original_author_id: NotSet,
             original_service: NotSet,
+            closing_issues: sea_orm::NotSet,
         }
         .insert(&db)
         .await

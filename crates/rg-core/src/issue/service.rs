@@ -98,13 +98,6 @@ pub async fn issues_with_labels(
         .collect()
 }
 
-pub async fn issue_with_labels(db: &DatabaseConnection, issue: Issue) -> Result<IssueWithLabels> {
-    issues_with_labels(db, vec![issue])
-        .await?
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("label enrichment lost the issue row"))
-}
-
 /// Create a new issue in the given repo.
 pub async fn create_issue(
     db: &impl crate::db::DbPools,
@@ -157,6 +150,7 @@ pub async fn create_issue(
         original_author: sea_orm::NotSet,
         original_author_id: sea_orm::NotSet,
         original_service: sea_orm::NotSet,
+        closed_by_pull_id: sea_orm::NotSet,
     };
 
     // FTS sync is handled by database triggers created in the migration chain.
@@ -638,7 +632,6 @@ pub async fn update_issue(
     };
     let issue_id = existing.id;
     let issue_repo_id = existing.repo_id;
-    let was_open = existing.state == "open";
     let edited = title.as_ref().is_some_and(|value| value != &existing.title)
         || body
             .as_ref()
@@ -658,12 +651,6 @@ pub async fn update_issue(
             return Err(crate::error::invalid_request(format!(
                 "invalid issue state: {s}, must be open or closed"
             )));
-        }
-        active.state = Set(s.clone());
-        if s == "closed" {
-            active.closed_at = Set(Some(Utc::now()));
-        } else {
-            active.closed_at = Set(None);
         }
     }
     // Resolved before the update statement, and applied inside the same
@@ -704,7 +691,8 @@ pub async fn update_issue(
     let planned_run = agent_plan
         .as_ref()
         .and_then(crate::agent::run::AssignmentPlan::planned);
-    let (updated, reservation, ended_runs) =
+    let state = state.as_deref();
+    let (updated, state_changed, reservation, ended_runs) =
         rg_db::contention::retry_transaction("update an issue", || {
             let active = active.clone();
             let label_ids = label_ids.clone();
@@ -714,6 +702,12 @@ pub async fn update_issue(
                 let txn = db.begin().await.context("db: begin transaction")?;
                 let written: Result<_> = async {
                     hold_milestone(&txn, milestone_id.flatten()).await?;
+                    // Not by what was read above: the merge of a pull request may
+                    // have closed it since, and one close is told of once.
+                    let state_changed = match state {
+                        Some(state) => issue_ops::set_state(&txn, issue_id, state).await?,
+                        None => false,
+                    };
                     let updated = active.update(&txn).await.context("db: update issue")?;
                     if let Some(ids) = label_ids {
                         issue_label_ops::set_labels(&txn, issue_id, ids).await?;
@@ -739,7 +733,7 @@ pub async fn update_issue(
                         }
                         _ => None,
                     };
-                    Ok((updated, reservation, ended))
+                    Ok((updated, state_changed, reservation, ended))
                 }
                 .await;
                 match written {
@@ -841,29 +835,33 @@ pub async fn update_issue(
     if let (Some(launcher), Some(plan)) = (agent_runs, agent_plan) {
         crate::agent::run::launch(&pools, launcher, &updated, plan, reservation).await;
     }
-    if let Some(ref s) = state {
-        if was_open && s == "closed" {
-            let close_payload = serde_json::json!({
-                "id": updated.id,
-                "repo_id": issue_repo_id,
-                "number": updated.number,
-                "title": updated.title,
-                "state": s,
-            });
-            if let Err(e) = crate::webhook::service::trigger_issue_closed(
-                &pools,
-                issue_repo_id,
-                actor_id,
-                &close_payload,
-            )
-            .await
-            {
-                tracing::warn!(error = %format!("{e:#}"), "failed to trigger issue.closed webhook");
-            }
-        }
+    if state_changed && state == Some("closed") {
+        announce_closed(&pools, &updated, actor_id).await;
     }
 
     Ok(updated)
+}
+
+/// Count an issue that `actor` has just closed, by hand or by a merge, and tell the
+/// webhooks. Only whoever wrote the change calls this.
+pub(crate) async fn announce_closed(pools: &crate::db::Db, issue: &Issue, actor: Option<i64>) {
+    crate::metrics_hook::record_issue_closed();
+    let payload = serde_json::json!({
+        "id": issue.id,
+        "repo_id": issue.repo_id,
+        "number": issue.number,
+        "title": issue.title,
+        "state": issue.state,
+    });
+    if let Err(error) =
+        crate::webhook::service::trigger_issue_closed(pools, issue.repo_id, actor, &payload).await
+    {
+        tracing::warn!(
+            issue_id = issue.id,
+            error = %format!("{error:#}"),
+            "failed to trigger issue.closed webhook"
+        );
+    }
 }
 
 // ── Issue Comments ──────────────────────────────────────────────────────
@@ -1159,6 +1157,7 @@ mod number_allocation_tests {
             original_author: sea_orm::NotSet,
             original_author_id: sea_orm::NotSet,
             original_service: sea_orm::NotSet,
+            closed_by_pull_id: sea_orm::NotSet,
         }
     }
 

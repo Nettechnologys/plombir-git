@@ -5426,6 +5426,7 @@ async fn import_github_issue(
         original_author: Set(byline.login.clone()),
         original_author_id: Set(byline.id),
         original_service: Set(byline.service.clone()),
+        closed_by_pull_id: sea_orm::NotSet,
     };
 
     let rows: Vec<_> = comments
@@ -5691,6 +5692,7 @@ async fn import_github_pr_with_review_comments(
         original_author: Set(byline.login.clone()),
         original_author_id: Set(byline.id),
         original_service: Set(byline.service.clone()),
+        closing_issues: sea_orm::NotSet,
     };
 
     // The pull request's conversation. ForgeKeep has no comment table for
@@ -6522,6 +6524,7 @@ async fn import_gitlab_issue(
         original_author: Set(byline.login.clone()),
         original_author_id: Set(byline.id),
         original_service: Set(byline.service.clone()),
+        closed_by_pull_id: sea_orm::NotSet,
     };
 
     // Notes, without the system ones.
@@ -6730,6 +6733,7 @@ async fn import_gitlab_mr(
         original_author: Set(byline.login.clone()),
         original_author_id: Set(byline.id),
         original_service: Set(byline.service.clone()),
+        closing_issues: sea_orm::NotSet,
     };
 
     // Who approved, as approvals under their bylines (card_9e786df82fd9). Like

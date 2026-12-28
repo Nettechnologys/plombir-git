@@ -638,6 +638,11 @@
           <span class="text-secondary">
             {t('issues.opened_by', { date: formatDate(issue.created_at), author: issue.author || t('common.unknown') })}<BotBadge owner={issue.author_bot_owner} /><ImportedBadge login={issue.original_author} service={issue.original_service} />
           </span>
+          {#if issue.closed_by_pull_number}
+            <span class="text-secondary closed-in">
+              {t('issues.closed_in')} <a href={`/${owner}/${repo}/pulls/${issue.closed_by_pull_number}`}>#{issue.closed_by_pull_number}</a>
+            </span>
+          {/if}
           {#if issue.labels?.length}
             {#each issue.labels as label}
               <LabelChip name={label} color={labelColors.get(label)} />
