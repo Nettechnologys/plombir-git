@@ -202,6 +202,22 @@ Submodules and LFS objects are not laid out, so a submodule counts as one empty
 directory and an LFS file as its pointer. While `workspace_max_files` is on, the
 paths together may be 512 MiB at most.
 
+### How large what a job leaves may be
+
+One archive of a cache or of an artifact may be 1024 MiB. For the server's own
+runner the operator changes that in `[ci]` of the server's configuration:
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `archive_max_mb` | `1024` | One archive, in MiB. `0` removes the limit. |
+
+The writing stops at the limit. The job fails, saves neither its cache nor its
+artifact, and its log says which of them was too large and what is allowed.
+
+An external runner sends at most 1024 MiB, whatever is set here. A larger archive
+is not kept and the log says so, but the job ends as it would have. On either
+runner an archive also has to fit the repository's quota, if there is one.
+
 ### `image`
 
 The image the job runs in. Two instance-level settings decide whether a job is
@@ -741,7 +757,9 @@ build:
   published and the reason is appended to the job log. An empty archive is not
   published: it would show an artifact on the pipeline whose emptiness is only
   discovered by whoever unpacks it.
-- A failed publication does **not** fail the job — the script has already run
+- An archive past the limit on [what a job leaves](#how-large-what-a-job-leaves-may-be)
+  fails a job on the server's own runner, and nothing is published.
+- Any other failed publication does **not** fail the job — the script has already run
   and its exit code is the answer — but, unlike a cache failure, the reason
   always reaches the job log, because a missing artifact is usually the point of
   the job.

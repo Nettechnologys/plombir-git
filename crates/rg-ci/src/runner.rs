@@ -14,6 +14,7 @@
 use anyhow::{Context, Result};
 use sea_orm::DatabaseConnection;
 
+use crate::archive_limit::{self, Limited};
 use rg_core::ci::workspaces;
 use rg_db::ops::{pipeline_concurrency_ops, pipeline_ops};
 use rg_process::job_environment::valid_environment_name;
@@ -2239,66 +2240,111 @@ impl PipelineRunner {
                 }
             }
         }
-        if let (true, Some((key, paths))) = (publish, &cache) {
-            if let Err(error) = self.save_cache(key, paths).await {
+        // Artifacts are published only for a job that succeeded: a failed run's
+        // output is a partial build, and publishing it under the same name a
+        // green run uses would hand whoever downloads it a broken artifact with
+        // nothing in the metadata saying so.
+        let artifact = match (publish, taken.artifact) {
+            (false, _) => None,
+            (true, Some((name, paths))) => {
+                let declared = crate::config::ArtifactsConfig {
+                    name: Some(name),
+                    paths,
+                };
+                let spec = crate::artifact_spec("", &declared);
+                Some(spec.map_err(|error| anyhow::anyhow!(error)))
+            }
+            (true, None) => artifact_spec(artifacts).transpose(),
+        };
+        // Both are packed before either is published: one past the operator's
+        // limit fails the job, and a failed job leaves neither.
+        let cache = match cache.filter(|_| publish) {
+            Some((key, paths)) => Some((key, self.pack_cache(&paths).await)),
+            None => None,
+        };
+        let artifact = match artifact {
+            Some(Ok((name, paths))) => {
+                let packed = self.pack_artifact(job_id, &name, &paths).await;
+                Some((name, packed))
+            }
+            Some(Err(error)) => {
+                tracing::error!(
+                    job_id,
+                    error = %format!("{error:#}"),
+                    "stored CI artifact declaration is unreadable; nothing was published"
+                );
+                cache_notices.push(format!(
+                    "CI artifact declaration could not be read; nothing was \
+                     published: {error:#}"
+                ));
+                None
+            }
+            None => None,
+        };
+        let cache_refused = match &cache {
+            Some((_, Err(error))) => archive_limit::refusal(error),
+            _ => None,
+        };
+        let artifact_refused = match &artifact {
+            Some((name, Err(error))) => {
+                archive_limit::refusal(error).map(|refusal| (name, refusal))
+            }
+            _ => None,
+        };
+        let refused = cache_refused.is_some() || artifact_refused.is_some();
+        if let Some(refusal) = cache_refused {
+            cache_notices.push(format!(
+                "The job failed: the archive of its cache {refusal}"
+            ));
+        }
+        if let Some((name, refusal)) = artifact_refused {
+            cache_notices.push(format!(
+                "The job failed: the archive of its artifact '{name}' {refusal}"
+            ));
+        }
+        if refused {
+            tracing::info!(
+                job_id,
+                "what the CI job leaves is larger than the server allows; the job failed"
+            );
+        }
+
+        if let Some((key, packed)) = cache.filter(|_| !refused) {
+            let saved = match packed {
+                Ok(packed) => self.publish_cache(&key, packed).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = saved {
                 tracing::warn!(job_id, error = %format!("{error:#}"), "CI cache save failed; job remains successful");
                 cache_notices.push(format!(
                     "CI cache save failed; job remains successful: {error:#}"
                 ));
             }
         }
-        // Artifacts are published only for a job that succeeded: a failed run's
-        // output is a partial build, and publishing it under the same name a
-        // green run uses would hand whoever downloads it a broken artifact with
-        // nothing in the metadata saying so.
-        //
         // A publish failure does not fail the job either — the script already
         // ran and its exit code is the answer — but unlike the cache, an
         // artifact nobody can find is the *point* of the job, so the notice has
         // to reach the person reading the log rather than only the server's.
-        if publish {
-            let artifact = match taken.artifact {
-                Some((name, paths)) => {
-                    let declared = crate::config::ArtifactsConfig {
-                        name: Some(name),
-                        paths,
-                    };
-                    crate::artifact_spec("", &declared)
-                        .map(Some)
-                        .map_err(|error| anyhow::anyhow!(error))
-                }
-                None => artifact_spec(artifacts),
+        if let Some((name, packed)) = artifact.filter(|_| !refused) {
+            let published = match packed {
+                Ok(packed) => self.store_artifact(job_id, &name, &packed.0).await,
+                Err(error) => Err(error),
             };
-            match artifact {
-                Ok(Some((name, paths))) => {
-                    if let Err(error) = self.publish_artifact(job_id, &name, &paths).await {
-                        tracing::warn!(
-                            job_id,
-                            artifact = %name,
-                            error = %format!("{error:#}"),
-                            "CI artifact publication failed; job remains successful"
-                        );
-                        cache_notices.push(format!(
-                            "CI artifact '{name}' was not published; job remains \
-                             successful: {error:#}"
-                        ));
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::error!(
-                        job_id,
-                        error = %format!("{error:#}"),
-                        "stored CI artifact declaration is unreadable; nothing was published"
-                    );
-                    cache_notices.push(format!(
-                        "CI artifact declaration could not be read; nothing was \
-                         published: {error:#}"
-                    ));
-                }
+            if let Err(error) = published {
+                tracing::warn!(
+                    job_id,
+                    artifact = %name,
+                    error = %format!("{error:#}"),
+                    "CI artifact publication failed; job remains successful"
+                );
+                cache_notices.push(format!(
+                    "CI artifact '{name}' was not published; job remains \
+                     successful: {error:#}"
+                ));
             }
         }
         result.map(|(code, log)| {
+            let code = if refused { 1 } else { code };
             let log = append_job_notices(log, &cache_notices);
             Some((
                 code,
@@ -3037,43 +3083,47 @@ impl PipelineRunner {
         Ok(true)
     }
 
-    /// Save `key` under this pipeline's ref only (card_b7a25458b98b).
-    async fn save_cache(&self, key: &str, paths: &[String]) -> Result<()> {
-        let key_hash = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id)
-            .await?
-            .save_hash(key);
+    /// Pack `paths` from the workspace into the archive of a cache.
+    async fn pack_cache(&self, paths: &[String]) -> Result<PackedCache> {
         let directory = self.cache_archive_dir();
         let workspace = self.workspace_path();
         let paths = paths.to_vec();
-        let (spool, size, digest) =
-            run_blocking_archive_work("packing CI cache archive", move || {
-                std::fs::create_dir_all(&directory)
-                    .map_err(|error| cache_path_error("CI cache directory", &directory, &error))?;
-                let spool = rg_core::ci_cache::spool_in(&directory).map_err(|error| {
-                    cache_path_error("CI cache staging file", &directory, &error)
-                })?;
-                Self::pack_cache_archive(&workspace, &paths, spool.path())?;
-                let size = spool
-                    .as_file()
-                    .metadata()
-                    .map_err(|error| {
-                        cache_path_error("CI cache staging file", spool.path(), &error)
-                    })?
-                    .len() as i64;
-                let digest = hash_archive(spool.path()).map_err(|error| {
-                    cache_path_error("CI cache staging file", spool.path(), &error)
-                })?;
-                Ok((spool.into_temp_path(), size, digest))
+        let most = self.storage_limits.ci_archive_max_bytes;
+        run_blocking_archive_work("packing CI cache archive", move || {
+            std::fs::create_dir_all(&directory)
+                .map_err(|error| cache_path_error("CI cache directory", &directory, &error))?;
+            let spool = rg_core::ci_cache::spool_in(&directory)
+                .map_err(|error| cache_path_error("CI cache staging file", &directory, &error))?;
+            Self::pack_cache_archive(&workspace, &paths, spool.path(), most)?;
+            let size = spool
+                .as_file()
+                .metadata()
+                .map_err(|error| cache_path_error("CI cache staging file", spool.path(), &error))?
+                .len() as i64;
+            let digest = hash_archive(spool.path())
+                .map_err(|error| cache_path_error("CI cache staging file", spool.path(), &error))?;
+            Ok(PackedCache {
+                spool: spool.into_temp_path(),
+                size,
+                digest,
             })
-            .await?;
+        })
+        .await
+    }
+
+    /// Save `key` under this pipeline's ref only (card_b7a25458b98b).
+    async fn publish_cache(&self, key: &str, packed: PackedCache) -> Result<()> {
+        let key_hash = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id)
+            .await?
+            .save_hash(key);
         rg_core::ci_cache::publish_from_spool(
             &self.db,
             self.storage_root(),
             self.repo_id,
             &key_hash,
-            spool,
-            size,
-            &digest,
+            packed.spool,
+            packed.size,
+            &packed.digest,
             &self.storage_limits,
         )
         .await?;
@@ -3085,6 +3135,7 @@ impl PipelineRunner {
         workspace: &std::path::Path,
         paths: &[String],
         temporary: &std::path::Path,
+        most: Option<u64>,
     ) -> Result<()> {
         if let Some(parent) = temporary.parent() {
             std::fs::create_dir_all(parent)
@@ -3092,6 +3143,7 @@ impl PipelineRunner {
         }
         let file = std::fs::File::create(temporary)
             .map_err(|error| cache_path_error("CI cache archive", temporary, &error))?;
+        let file = Limited::new(file, most);
         let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?;
         for path in paths {
             builder.append_declared(path).with_context(|| {
@@ -3110,41 +3162,34 @@ impl PipelineRunner {
         Ok(())
     }
 
-    /// Pack this job's declared paths and publish them as a downloadable CI
-    /// artifact.
+    /// Pack this job's declared paths, to be published as a downloadable CI
+    /// artifact by [`Self::store_artifact`].
     ///
     /// The archive is written next to the repositories, under the same
     /// `_artifacts/jobs/<job>/` staging directory the runner-facing HTTP route
     /// uses, and then handed to blob storage under the key the download route
-    /// resolves. The staging copy is removed once the row names the blob: it is
-    /// a second full copy of the artifact that no row and no retention sweep
-    /// would ever come back for.
-    async fn publish_artifact(&self, job_id: i64, name: &str, paths: &[String]) -> Result<()> {
+    /// resolves.
+    async fn pack_artifact(
+        &self,
+        job_id: i64,
+        name: &str,
+        paths: &[String],
+    ) -> Result<PackedArtifact> {
         let staging = rg_core::artifact::staging_directory(self.storage_root(), job_id);
-        let archive = staging.join(rg_core::staging::artifact_archive_spool_name(
+        let packed = PackedArtifact(staging.join(rg_core::staging::artifact_archive_spool_name(
             uuid::Uuid::new_v4(),
             Some(name),
-        ));
+        )));
         let workspace = self.workspace_path();
         let pack_paths = paths.to_vec();
-        let pack_archive = archive.clone();
-        // Packing walks the workspace and can be arbitrarily large; keep it off
-        // the async worker the way the cache save does.
-        let packed = run_blocking_archive_work("packing CI artifact archive", move || {
-            pack_archive_from(&workspace, &pack_paths, &pack_archive)
+        let most = self.storage_limits.ci_archive_max_bytes;
+        // Packing walks the workspace and can take long; keep it off the async
+        // worker the way the cache save does.
+        run_blocking_archive_work("packing CI artifact archive", move || {
+            pack_archive_from(&workspace, &pack_paths, &packed.0, most)?;
+            Ok(packed)
         })
-        .await;
-        if let Err(error) = packed {
-            remove_artifact_staging(&archive);
-            return Err(error);
-        }
-
-        let published = self.store_artifact(job_id, name, &archive).await;
-        // Whether the row was written or the publication failed, the staging
-        // copy has done its job — on the failure path nothing points at it at
-        // all, which is exactly when it would be left behind forever.
-        remove_artifact_staging(&archive);
-        published
+        .await
     }
 
     /// Copy a packed archive into blob storage and record the row that names
@@ -3410,6 +3455,7 @@ fn pack_archive_from(
     workspace: &std::path::Path,
     paths: &[String],
     archive: &std::path::Path,
+    most: Option<u64>,
 ) -> Result<()> {
     if let Some(parent) = archive.parent() {
         std::fs::create_dir_all(parent)
@@ -3417,6 +3463,7 @@ fn pack_archive_from(
     }
     let file = std::fs::File::create(archive)
         .map_err(|error| artifact_path_error("CI artifact archive", archive, &error))?;
+    let file = Limited::new(file, most);
     let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?;
     let mut packed = 0usize;
     for path in paths {
@@ -3441,6 +3488,24 @@ fn pack_archive_from(
         );
     }
     Ok(())
+}
+
+/// The archive of a cache that is not saved yet; it goes with this value.
+struct PackedCache {
+    spool: tempfile::TempPath,
+    size: i64,
+    digest: String,
+}
+
+/// The staged archive of an artifact. Whether it was published or not, the
+/// staging copy goes with this value: it is a second full copy of the artifact
+/// that no row and no retention sweep would ever come back for.
+struct PackedArtifact(std::path::PathBuf);
+
+impl Drop for PackedArtifact {
+    fn drop(&mut self) {
+        remove_artifact_staging(&self.0);
+    }
 }
 
 /// Drop a staging archive, reporting a failure rather than leaving an
@@ -3622,8 +3687,8 @@ mod tests {
                 "restore_cache_entry",
                 &["hash_archive", "workspace_archive::unpack_into"] as &[&str],
             ),
-            ("save_cache", &["pack_cache_archive", "hash_archive"]),
-            ("publish_artifact", &["pack_archive_from"]),
+            ("pack_cache", &["pack_cache_archive", "hash_archive"]),
+            ("pack_artifact", &["pack_archive_from"]),
             ("store_artifact", &["std::fs::metadata", "hash_archive"]),
         ] {
             let boundary = rust_source::production_function_call_sites(
@@ -3690,14 +3755,14 @@ mod tests {
             let bytes = std::fs::read(archive).unwrap();
             bytes.windows(SECRET.len()).any(|window| window == SECRET)
         };
-        type Packer = fn(&std::path::Path, &[String], &std::path::Path) -> Result<()>;
+        type Packer = fn(&std::path::Path, &[String], &std::path::Path, Option<u64>) -> Result<()>;
         let packers: [(&str, Packer); 2] = [
             ("artifact", pack_archive_from),
             ("cache", PipelineRunner::pack_cache_archive),
         ];
         for (what, pack) in packers {
             let archive = output.path().join(format!("{what}.tar"));
-            pack(&workspace, &["dist".to_string()], &archive)
+            pack(&workspace, &["dist".to_string()], &archive, None)
                 .unwrap_or_else(|error| panic!("{what}: dist must pack: {error:#}"));
             assert!(
                 !carries_secret(&archive),
@@ -3714,7 +3779,7 @@ mod tests {
             .enumerate()
             {
                 let archive = output.path().join(format!("{what}-{index}.tar"));
-                let error = pack(&workspace, &[declared.to_string()], &archive)
+                let error = pack(&workspace, &[declared.to_string()], &archive, None)
                     .expect_err("a declared path that resolves outside must be refused");
                 assert!(
                     format!("{error:#}").contains("leaves the CI workspace"),
@@ -6912,6 +6977,18 @@ esac
     }
 
     /// Everything left lying in the repository's cache directory, sorted.
+    impl PipelineRunner {
+        async fn save_cache(&self, key: &str, paths: &[String]) -> Result<()> {
+            let packed = self.pack_cache(paths).await?;
+            self.publish_cache(key, packed).await
+        }
+
+        async fn publish_artifact(&self, job_id: i64, name: &str, paths: &[String]) -> Result<()> {
+            let packed = self.pack_artifact(job_id, name, paths).await?;
+            self.store_artifact(job_id, name, &packed.0).await
+        }
+    }
+
     fn cache_dir_leftovers(directory: &std::path::Path) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(directory) else {
             return Vec::new();
@@ -8766,6 +8843,77 @@ esac
             1,
             "the fixture's artifact declaration published nothing"
         );
+    }
+
+    /// card_0f9690135caf: with no quota there was no limit to what a job could
+    /// write to the disk of the server. One archive past the limit fails the job,
+    /// and neither of the two is kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_that_leaves_more_than_the_server_allows_fails() {
+        use sea_orm::{ActiveModelTrait as _, IntoActiveModel as _};
+        let script = "mkdir -p small large && echo built > small/a && \
+                      head -c 1000000 /dev/zero > large/a";
+        for (slug, cache, artifact, refusal) in [
+            ("neither-too-large", "small", "small", None),
+            ("cache-too-large", "large", "small", Some("its cache")),
+            (
+                "artifact-too-large",
+                "small",
+                "large",
+                Some("its artifact 'bundle'"),
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut runner, db, job, pipeline_id) =
+                publishing_job(temp.path(), slug, script).await;
+            let job_id = job.id;
+            let mut job = job.into_active_model();
+            job.cache_paths = Set(Some(format!(r#"["{cache}"]"#)));
+            let artifact = format!(r#"{{"name":"bundle","paths":["{artifact}"]}}"#);
+            job.artifacts = Set(Some(artifact));
+            job.update(&db).await.unwrap();
+            runner.set_storage_limits(rg_core::storage_quota::StorageLimits {
+                ci_archive_max_bytes: Some(64 * 1024),
+                ..Default::default()
+            });
+            let cache_dir = runner.cache_archive_dir();
+            let staging = rg_core::artifact::staging_directory(runner.storage_root(), job_id);
+            runner.run().await.unwrap();
+
+            let job = rg_db::ops::pipeline_ops::get_job(&db, job_id);
+            let job = job.await.unwrap().unwrap();
+            let log = job.log.unwrap_or_default();
+            assert_eq!(cache_dir_leftovers(&staging), Vec::<String>::new());
+            let Some(refusal) = refusal else {
+                assert_eq!(job.status, "success", "{log}");
+                assert_eq!(cache_dir_leftovers(&cache_dir).len(), 1);
+                continue;
+            };
+            assert_eq!((&*job.status, job.exit_code), ("failed", Some(1)), "{log}");
+            let said = format!(
+                "The job failed: the archive of {refusal} is larger than \
+                 `[ci].archive_max_mb` allows: 0 MiB (65536 bytes)"
+            );
+            assert!(log.contains(&said), "{log}");
+            assert_nothing_published(&db, pipeline_id, &cache_dir).await;
+        }
+    }
+
+    /// The limit is on the writing: what does not fit is never on the disk.
+    #[test]
+    fn an_archive_past_its_limit_is_not_written_to_its_end() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("out")).unwrap();
+        std::fs::write(temp.path().join("out/large"), vec![0; 4 * 1024 * 1024]).unwrap();
+        let archive = temp.path().join("archive.tar");
+        let most = 64 * 1024;
+        let error = pack_archive_from(temp.path(), &["out".into()], &archive, Some(most))
+            .expect_err("it does not fit");
+        assert!(archive_limit::refusal(&error).is_some(), "{error:#}");
+        assert!(std::fs::metadata(&archive).unwrap().len() <= most);
+        pack_archive_from(temp.path(), &["out".into()], &archive, None).unwrap();
+        assert!(std::fs::metadata(&archive).unwrap().len() > 4 * 1024 * 1024);
     }
 
     /// A job canceled between the stage snapshot and its start is not run at

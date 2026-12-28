@@ -31,6 +31,7 @@
 //! ```
 
 pub mod actions;
+mod archive_limit;
 mod budget;
 pub mod condition;
 pub mod config;

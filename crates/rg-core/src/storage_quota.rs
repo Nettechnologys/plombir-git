@@ -29,10 +29,10 @@
 use anyhow::Result;
 use sea_orm::DatabaseConnection;
 
-/// The `[limits]` ceilings and those of `[ci]` on what CI jobs lay out, resolved
-/// once at startup. `None` is no ceiling, and [`Default`] is every one `None`:
-/// what an instance gets without a `[limits]` table, but for those of `[ci]`,
-/// which are on until the operator takes them off.
+/// The `[limits]` ceilings and those of `[ci]` on what CI jobs lay out and leave,
+/// resolved once at startup. `None` is no ceiling, and [`Default`] is every one
+/// `None`: what an instance gets without a `[limits]` table, but for those of
+/// `[ci]`, which are on until the operator takes them off.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct StorageLimits {
     /// Total bytes one repository may hold across LFS, releases, attachments,
@@ -56,6 +56,10 @@ pub struct StorageLimits {
     /// `[ci] tool_cache_max_mb`: what the tool caches of the embedded runner may
     /// take together ([`crate::ci::tool_caches`]).
     pub ci_tool_caches_max_bytes: Option<u64>,
+    /// `[ci] archive_max_mb`: the bytes of one archive of a cache or an artifact
+    /// that the server's own runner makes. One that an external runner sends has
+    /// a ceiling of its own on the way in.
+    pub ci_archive_max_bytes: Option<u64>,
 }
 
 /// What one repository currently holds, per store.
@@ -283,6 +287,7 @@ mod tests {
                 ci_tool_caches_max_bytes: None,
                 ci_workspace_max_files: None,
                 ci_workspace_max_bytes: None,
+                ci_archive_max_bytes: None,
             }
         );
     }

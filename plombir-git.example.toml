@@ -216,6 +216,11 @@ allow_host_runner = false
 # others; one that a job works with stays. 0 removes the limit. An external runner
 # has a setting of its own, `tool_cache_max_mb` in its runner.toml.
 # tool_cache_max_mb = 20480
+# How large one archive of a cache or of an artifact may be, in MiB, that a job
+# leaves on this server's own runner. The writing stops at the limit and the job
+# fails with the name of the setting. An external runner sends at most 1024 MiB,
+# whatever is set here. 0 removes the limit.
+# archive_max_mb = 1024
 
 [releases]
 # Serve the release-asset attestation endpoints: a user with write access signs
