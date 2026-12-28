@@ -128,6 +128,8 @@ This project records user-facing changes here. The format follows
 - Containers that the embedded runner left are stopped also after a move to external
   runners.
 - What a job had printed before the update from 0.4.6 interrupted it is kept.
+- The end of a long log that says a secret in nearly every line is no longer left
+  out in one job of twenty.
 - The directory of a job that could not be deleted is tried again every six hours,
   and not only at the next start.
 - A cache or an artifact stores a file that has several names once, and many deep
