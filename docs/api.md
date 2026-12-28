@@ -337,7 +337,8 @@ tells of, as in GitHub's and Gitea's.
 It is who acted, not who the issue, the draft or the repository belongs to:
 
 - for `push`, `branch.*`, `tag.*` and `pull_request.synchronize`, whoever pushed or
-  changed the branch in the browser. A bot's token names the bot;
+  changed the branch in the browser. A bot's token names the bot. When a pull request
+  is opened again and its branch has moved, it is whoever opened it;
 - for a merge made by auto-merge or the merge queue, whoever turned auto-merge on or
   put the pull request in the queue, in `pull_request.merged`, in the `push` of the
   base branch and in the `ci.status` of what that push starts alike;

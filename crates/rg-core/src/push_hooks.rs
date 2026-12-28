@@ -817,8 +817,8 @@ enum HeadMover {
     Unknown,
 }
 
-/// Pull requests left at their old head because the new one could not be kept,
-/// with what the move owes them once it can.
+/// Pull requests left at their old head because the new one could not be kept or
+/// they were being merged, with what the move owes them once that is over.
 struct UnheldHeads {
     target: Arc<HookTarget>,
     branch: String,
@@ -1586,8 +1586,21 @@ async fn synchronize_open_pr_heads(
     let superseded = |head: &Option<String>| {
         mover == HeadMover::Unknown && head.as_deref() != Some(update.new_sha.as_str())
     };
+    // One that is being merged is looked at again later: a merge that does not take
+    // place leaves it open, at the head it had. Asked before the open ones are read as
+    // well as after, because it may be over in between.
+    let merging_from_branch = || async {
+        let merging = rg_db::ops::pull_request_ops::list_merging_with_head(
+            params.db,
+            target.repo_id,
+            branch_name,
+        )
+        .await?;
+        anyhow::Ok(merging.into_iter().map(|pr| pr.id).collect::<HashSet<_>>())
+    };
     let mut moved: HashMap<i64, Option<String>> = HashMap::new();
     for attempt in 1..=OPEN_PR_HEAD_REFRESH_ATTEMPTS {
+        let merging = merging_from_branch().await?;
         let path = target.path.clone();
         let branch = branch_name.to_string();
         let head_before =
@@ -1664,10 +1677,16 @@ async fn synchronize_open_pr_heads(
         }
 
         if head_before == head_after && mismatched_rows == 0 {
+            let mut unheld = refreshed.unheld;
+            unheld.extend(merging);
+            unheld.extend(merging_from_branch().await?);
+            for pr in &refreshed.open_prs {
+                unheld.remove(&pr.id);
+            }
             return Ok(OpenPrHeadSync {
                 open_prs: refreshed.open_prs,
                 head_sha: head_after,
-                unheld: refreshed.unheld,
+                unheld,
                 moved,
             });
         }
@@ -1913,21 +1932,11 @@ async fn synchronize_pull_requests(
                 if update.old_sha != update.new_sha && protocol_head == Some(head_sha) {
                     let pools = params.pools();
                     for pr in &synchronized.open_prs {
-                        let payload = serde_json::json!({
-                            "event": "pull_request.synchronize",
-                            "pull_request": { "id": pr.id, "number": pr.number },
-                            "head_sha": head_sha,
-                            "branch": branch_name,
-                        });
                         // An event of the repository the pull request is in, as
                         // opening and closing it are. `target` may be a fork,
                         // which nobody told about its base's pull requests.
-                        if let Err(error) = crate::webhook::service::trigger_event(
-                            &pools,
-                            pr.repo_id,
-                            "pull_request.synchronize",
-                            sender_id,
-                            &payload,
+                        if let Err(error) = crate::webhook::service::trigger_pr_synchronize(
+                            &pools, pr, head_sha, sender_id,
                         )
                         .await
                         {
@@ -2000,10 +2009,8 @@ async fn unconsented_head_move(
     mover: HeadMover,
     new_head: &str,
 ) -> Option<crate::pull_request::UnconsentedHeadMove> {
-    use crate::pull_request::{unconsented_head_move, UnconsentedHeadMove};
+    use crate::pull_request::{recorded_head_move, unconsented_head_move};
 
-    const UNKNOWN: UnconsentedHeadMove =
-        UnconsentedHeadMove::WithoutBaseWriteAccess { pusher_id: None };
     if mover != HeadMover::Unknown && update.new_sha == new_head {
         let attempt = (mover == HeadMover::AgentRun)
             .then_some(params.origin.agent_run_attempt_id)
@@ -2011,33 +2018,15 @@ async fn unconsented_head_move(
         return unconsented_head_move(params.db, pr, target.repo_id, params.pusher_id, attempt)
             .await;
     }
-    match rg_db::ops::branch_push_ops::latest_of_branch_at(
+    recorded_head_move(
         params.db,
+        pr,
         target.repo_id,
         &update.refname,
         new_head,
+        mover == HeadMover::Unknown,
     )
     .await
-    {
-        Ok(None) if mover == HeadMover::Unknown => Some(UNKNOWN),
-        // What has no record is a merge of this server's or a mirror's pass, and
-        // neither is an agent's.
-        Ok(push) => {
-            let (pusher_id, attempt) = push.map_or((None, None), |push| {
-                (push.pusher_id, push.agent_run_attempt_id)
-            });
-            unconsented_head_move(params.db, pr, target.repo_id, pusher_id, attempt).await
-        }
-        Err(error) => {
-            tracing::error!(
-                pr_id = pr.id,
-                new_head,
-                error = %format!("{error:#}"),
-                "who moved a pull request's head could not be read; withdrawing its merge consent"
-            );
-            Some(UNKNOWN)
-        }
-    }
 }
 
 /// Whether `update` moved a ref under the write prefix of one of the
@@ -4827,6 +4816,46 @@ mod tests {
             assert!(refreshed.unheld.is_empty(), "there is nothing to try again");
             assert_eq!(refreshed.stale_rows, 2);
         }
+    }
+
+    /// A push that arrives while a pull request is being merged. If the merge does not
+    /// take place, the pull request is open again and about the new commit, which is
+    /// announced and run like for any other.
+    #[tokio::test]
+    async fn a_pull_request_whose_merge_failed_follows_a_push_of_that_moment() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let first = rg_db::entities::pull_request::Entity::find()
+            .one(&lag.db)
+            .await
+            .expect("read")
+            .expect("the first pull request");
+        assert!(
+            rg_db::ops::pull_request_ops::claim_merge(&lag.db, first.id, "merge", None)
+                .await
+                .expect("claim it for a merge")
+        );
+
+        let merge_fails = async {
+            loop {
+                let heads = lag.heads().await;
+                if heads.contains(&Some(lag.tip.clone())) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            rg_db::ops::pull_request_ops::restore_merge_claim(&lag.db, first.id)
+                .await
+                .expect("the merge did not take place");
+        };
+        tokio::join!(lag.hooks_of_the_push(&lag.recorded, &lag.tip), merge_fails);
+
+        let at_tip = Some(lag.tip.clone());
+        assert_eq!(lag.heads().await, [at_tip.clone(), at_tip]);
+        assert_eq!(
+            (lag.announced().await, lag.run().await),
+            (both_at(&lag.tip), both_at(&lag.tip)),
+            "announced and run"
+        );
     }
 
     /// The branch goes on between the look that found the lag and the run that

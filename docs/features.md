@@ -605,6 +605,15 @@ such a `PATCH` returns HTTP 409. In v0.4.6 and older it could be; a pull request
 left open or closed by them although it was merged is not merged again or deleted,
 and within ten minutes it is `merged` again, without new events or webhooks.
 
+A closed pull request stays at the head it had, whatever is pushed to its branch.
+Opened again, it goes to the tip the branch has by then, also when the branch is in a
+fork: its commits, its diff and its CI are those of the new head, and
+`pull_request.synchronize` is sent. Approvals given for the old head do not count for
+the new one, and auto-merge stays off: closing turned it off. If the branch is gone,
+the pull request opens at its old head, cannot be merged, and follows the branch as
+soon as somebody pushes it again. A push that arrives while a merge is under way is
+followed as well if that merge does not take place.
+
 "Delete the branch after merge" keeps the branch if another open pull request
 comes from it or goes into it, and the answer to the merge says which
 (`head_branch_kept`). So of two pull requests on top of each other, the upper one

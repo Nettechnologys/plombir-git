@@ -821,13 +821,11 @@ async fn a_delayed_pr_open_cannot_publish_ci_after_the_pr_was_closed() {
 
 /// The second producer reaches the same shared protocol through post-push head
 /// synchronisation. While its old head is blocked, close the PR, advance the
-/// stored head, and reopen it so a current run is published first. Releasing
+/// branch, and reopen it so a current run is published first. Releasing
 /// the stale producer must cancel only its own id, not that newer graph on the
 /// same stable PR ref.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delayed_pr_sync_cancels_only_its_stale_head_pipeline() {
-    use sea_orm::Set;
-
     let fixture = fixture("prstale", "pr-stale-repo", true).await;
     open_pr(&fixture, "prstale", "pr-stale-repo").await;
     drain_delivery_tracker(&fixture.delivery_tracker, "the initial PR's CI trigger").await;
@@ -863,12 +861,28 @@ async fn a_delayed_pr_sync_cancels_only_its_stale_head_pipeline() {
     fixture
         .set_pr_state("prstale", "pr-stale-repo", "closed")
         .await;
-    let current_head = "c".repeat(40);
-    let mut current: rg_db::entities::pull_request::ActiveModel = fixture.pr().await.into();
-    current.head_sha = Set(Some(current_head.clone()));
-    rg_db::ops::pull_request_ops::update(&fixture.db, current)
-        .await
-        .expect("advance the closed PR to the head it will reopen on");
+    // The branch goes on, without hooks that would start CI of their own.
+    let bare = fixture.repo_root.join("prstale/pr-stale-repo.git");
+    let git = |args: &[&str]| {
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let output = git.run(args, Some(&bare)).unwrap();
+        assert!(output.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    let tree = format!("{delayed_head}^{{tree}}");
+    let current_head = git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit-tree",
+        &tree,
+        "-p",
+        &delayed_head,
+        "-m",
+        "go on",
+    ]);
+    git(&["update-ref", "refs/heads/feature", &current_head]);
 
     let current_graph_created = fixture.ci_engine.graph_created.notified();
     fixture
@@ -1621,5 +1635,50 @@ async fn a_same_repository_pr_needs_no_approval() {
         "a PR whose head lives in this repository must run without an approval"
     );
 
+    fixture.server.abort();
+}
+
+/// card_1bfccf149f49: the branch moved while the pull request was closed. Opening it
+/// again runs CI for what the branch holds, and only for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opening_again_runs_the_pipeline_of_the_tip_of_the_branch() {
+    let fixture = fixture("prreopen", "pr-reopen-repo", true).await;
+    let pr = open_pr(&fixture, "prreopen", "pr-reopen-repo").await;
+    let repo = format!("{}/api/v1/repos/prreopen/pr-reopen-repo", fixture.base);
+    let pull = format!("{repo}/pulls/{}", pr["number"]);
+    let client = reqwest::Client::new();
+    let set_state = |state: &'static str| {
+        let request = client
+            .patch(&pull)
+            .bearer_auth(&fixture.jwt)
+            .json(&serde_json::json!({ "state": state }));
+        async move {
+            let answer = request.send().await.unwrap();
+            assert_eq!(answer.status(), 200, "{state}");
+        }
+    };
+    set_state("closed").await;
+    let written: serde_json::Value = client
+        .post(format!("{repo}/contents/later.md"))
+        .bearer_auth(&fixture.jwt)
+        .json(&serde_json::json!({
+            "content": "later\n", "message": "go on", "branch": "feature",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tip = written["commit_sha"].as_str().unwrap().to_string();
+    drain_delivery_tracker(&fixture.delivery_tracker, "the hooks of the write").await;
+    fixture.ci_engine.triggered.lock().unwrap().clear();
+
+    set_state("open").await;
+    drain_delivery_tracker(&fixture.delivery_tracker, "the reopened PR's CI").await;
+
+    let triggered = fixture.ci_engine.triggered.lock().unwrap().clone();
+    let commits: Vec<_> = triggered.iter().map(|(sha, ..)| sha.as_str()).collect();
+    assert_eq!(commits, [tip.as_str()], "{triggered:?}");
     fixture.server.abort();
 }

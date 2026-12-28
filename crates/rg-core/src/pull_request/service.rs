@@ -908,7 +908,7 @@ pub async fn update_pr(
     let judged_by = (state.is_some() || is_draft.is_some()).then_some(pr.state.as_str());
     let written = pull_request_ops::change(db, pr.id, judged_by, changes).await?;
     drop(base);
-    let updated = pull_request_ops::find_by_id(db, pr.id)
+    let mut updated = pull_request_ops::find_by_id(db, pr.id)
         .await?
         .ok_or_else(|| NotFound::new("pull request"))?;
     if !written {
@@ -918,6 +918,32 @@ pub async fn update_pr(
         )));
     }
     let new_state = state.filter(|state| *state != pr.state);
+    if new_state.as_deref() == Some("open") {
+        match super::held_commits::follow_opened(db, repo_root, pr.id).await {
+            Ok(None) => {}
+            Ok(Some(moved)) => {
+                updated = moved;
+                if let Some(head) = updated.head_sha.as_deref() {
+                    if let Err(error) = crate::webhook::service::trigger_pr_synchronize(
+                        &pools,
+                        &updated,
+                        head,
+                        Some(actor_id),
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %format!("{error:#}"), "failed to trigger PR synchronize webhook");
+                    }
+                }
+            }
+            // It is open, and the daily pass looks for heads that lag behind.
+            Err(error) => tracing::error!(
+                pr_id = pr.id,
+                error = %format!("{error:#}"),
+                "a pull request was opened again, but could not be brought to the tip of its branch"
+            ),
+        }
+    }
     if let Some(is_draft) = is_draft.filter(|draft| *draft != pr.is_draft) {
         let event_type = if is_draft {
             "pull_request_converted_to_draft"
@@ -5304,6 +5330,42 @@ pub(crate) async fn unconsented_head_move(
         return None;
     }
     Some(UnconsentedHeadMove::WithoutBaseWriteAccess { pusher_id })
+}
+
+/// [`unconsented_head_move`] for a move that is told of by the record of the pushes
+/// alone: `ref_name` of `head_repo_id` is at `new_head`. What has no record is a
+/// merge of this server's or a mirror's pass, unless it is `in_doubt` that somebody
+/// else made it; a move in doubt leaves no consent standing.
+pub(crate) async fn recorded_head_move(
+    db: &DatabaseConnection,
+    pr: &PullRequest,
+    head_repo_id: i64,
+    ref_name: &str,
+    new_head: &str,
+    in_doubt: bool,
+) -> Option<UnconsentedHeadMove> {
+    const UNKNOWN: UnconsentedHeadMove =
+        UnconsentedHeadMove::WithoutBaseWriteAccess { pusher_id: None };
+    match rg_db::ops::branch_push_ops::latest_of_branch_at(db, head_repo_id, ref_name, new_head)
+        .await
+    {
+        Ok(None) if in_doubt => Some(UNKNOWN),
+        Ok(push) => {
+            let (pusher_id, attempt) = push.map_or((None, None), |push| {
+                (push.pusher_id, push.agent_run_attempt_id)
+            });
+            unconsented_head_move(db, pr, head_repo_id, pusher_id, attempt).await
+        }
+        Err(error) => {
+            tracing::error!(
+                pr_id = pr.id,
+                new_head,
+                error = %format!("{error:#}"),
+                "who moved a pull request's head could not be read; withdrawing its merge consent"
+            );
+            Some(UNKNOWN)
+        }
+    }
 }
 
 /// Whether the account that moved fork pull request `pr`'s head keeps the

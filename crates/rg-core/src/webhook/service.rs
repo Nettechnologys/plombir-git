@@ -1108,6 +1108,29 @@ pub async fn trigger_pr_closed(
     trigger_event(db, repo_id, "pull_request.closed", sender_id, &payload).await
 }
 
+/// Trigger a pull_request.synchronize webhook event: `pr` is at `head_sha` now.
+pub(crate) async fn trigger_pr_synchronize(
+    db: &impl crate::db::DbPools,
+    pr: &rg_db::entities::pull_request::Model,
+    head_sha: &str,
+    sender_id: Option<i64>,
+) -> Result<()> {
+    let payload = serde_json::json!({
+        "event": "pull_request.synchronize",
+        "pull_request": { "id": pr.id, "number": pr.number },
+        "head_sha": head_sha,
+        "branch": pr.head_branch,
+    });
+    trigger_event(
+        db,
+        pr.repo_id,
+        "pull_request.synchronize",
+        sender_id,
+        &payload,
+    )
+    .await
+}
+
 /// Trigger a pull_request.merged webhook event.
 pub async fn trigger_pr_merged(
     db: &impl crate::db::DbPools,

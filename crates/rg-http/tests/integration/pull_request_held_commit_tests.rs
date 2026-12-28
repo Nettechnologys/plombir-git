@@ -1467,3 +1467,299 @@ async fn a_review_names_only_commits_of_its_pull_request() {
     prune(&bare).await;
     assert!(holds(&bare, &older) && holds(&bare, &replaced));
 }
+
+/// A repository whose `main` takes a pull request once somebody else approved it.
+struct Reviewed {
+    owner: Person,
+    reviewer: Person,
+    db: rg_db::DatabaseConnection,
+    root: tempfile::TempDir,
+    repo_root: PathBuf,
+}
+
+impl Reviewed {
+    async fn new() -> Self {
+        use reqwest::Method;
+
+        let (base, db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+        let owner = Person::register(&base, "held_owner").await;
+        owner.create_repo().await;
+        let reviewer = Person::register(&base, "held_reviewer").await;
+        for (path, body) in [
+            (
+                "/collaborators",
+                serde_json::json!({ "username": "held_reviewer", "permission": "write" }),
+            ),
+            (
+                "/branches/protection",
+                serde_json::json!({
+                    "branch_name": "main", "require_pr": true,
+                    "require_approval": true, "required_approvals": 1,
+                }),
+            ),
+            // Its deliveries say that the hooks of a push are through with it.
+            (
+                "/hooks",
+                serde_json::json!({
+                    "url": "https://hooks.example.invalid/x",
+                    "events": ["push", "pull_request.synchronize"],
+                }),
+            ),
+        ] {
+            let (status, answer) = owner
+                .api(
+                    Method::POST,
+                    &format!("/repos/held_owner/proj{path}"),
+                    Some(body),
+                )
+                .await;
+            assert!((200..300).contains(&status), "{path}: {answer}");
+        }
+        Self {
+            owner,
+            reviewer,
+            db,
+            root: tempfile::tempdir().unwrap(),
+            repo_root,
+        }
+    }
+
+    async fn deliveries(&self, event: &str) -> Vec<serde_json::Value> {
+        use rg_db::entities::webhook_delivery::{Column, Entity};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        Entity::find()
+            .filter(Column::Event.eq(event))
+            .all(&self.db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| serde_json::from_str(row.request_payload.as_deref().unwrap()).unwrap())
+            .collect()
+    }
+
+    /// The hooks of a push see to the pull requests before they announce it.
+    async fn wait_until_followed(&self, commit: &str) {
+        for _ in 0..200 {
+            if self
+                .deliveries("push")
+                .await
+                .iter()
+                .any(|push| push["after"] == commit)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the push of {commit} was never announced");
+    }
+
+    async fn approve(&self, number: i64, head: &str) {
+        let (status, body) = self
+            .reviewer
+            .api(
+                reqwest::Method::POST,
+                &format!("/repos/held_owner/proj/pulls/{number}/reviews"),
+                Some(serde_json::json!({ "action": "approve", "commit_id": head })),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+    }
+
+    async fn auto_merge(&self, number: i64, head: &str) {
+        let (status, body) = self
+            .owner
+            .api(
+                reqwest::Method::PUT,
+                &format!("/repos/held_owner/proj/pulls/{number}/auto-merge"),
+                Some(serde_json::json!({ "strategy": "merge", "head_sha": head })),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    async fn reopen(&self, number: i64) -> serde_json::Value {
+        let (status, pr) = self
+            .owner
+            .edit(number, serde_json::json!({ "state": "open" }))
+            .await;
+        assert_eq!(status, 200, "{pr}");
+        pr
+    }
+}
+
+/// card_1bfccf149f49: the branch went on while the pull request was closed. Open
+/// again, it is about what the branch holds now, and what was agreed to before
+/// does not count for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_opened_again_is_at_the_tip_of_its_branch() {
+    let forge = Reviewed::new().await;
+    let owner = &forge.owner;
+    let work = owner.clone_repo(forge.root.path(), "held_owner").await;
+    let old = push(&work, "feature", "old.txt", &[]).await;
+    let number = owner.open("feature").await;
+    // It would merge with one approval, and the approval comes when it is closed
+    // already.
+    forge.auto_merge(number, &old).await;
+    owner.close(number).await;
+    let new = push(&work, "feature", "new.txt", &[]).await;
+    forge.wait_until_followed(&new).await;
+    assert_eq!(
+        owner.head_of(number).await,
+        old,
+        "closed, it stays as it was"
+    );
+
+    let opened = forge.reopen(number).await;
+    assert_eq!(opened["head_sha"], new.as_str(), "{opened}");
+    assert_eq!(opened["auto_merge_enabled"], false, "{opened}");
+    assert_eq!(owner.head_of(number).await, new);
+    assert_eq!(
+        owner.changed_paths(number).await,
+        Ok(vec!["new.txt".to_string(), "old.txt".to_string()])
+    );
+    let told = forge.deliveries("pull_request.synchronize").await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["head_sha"], new.as_str(), "{told:?}");
+    assert_eq!(told[0]["sender"]["login"], "held_owner", "{told:?}");
+
+    // Approved, but nobody asked for the merge of what it is now.
+    forge.approve(number, &new).await;
+    let pr = owner.pull_request(number).await;
+    assert_eq!(pr["state"], "open", "{pr}");
+    let (status, body) = owner.merge(number, "merge").await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_does_not_outlive_the_head_it_was_given_for() {
+    let forge = Reviewed::new().await;
+    let owner = &forge.owner;
+    let work = owner.clone_repo(forge.root.path(), "held_owner").await;
+    let old = push(&work, "feature", "old.txt", &[]).await;
+    let number = owner.open("feature").await;
+    forge.approve(number, &old).await;
+    owner.close(number).await;
+    let new = push(&work, "feature", "new.txt", &[]).await;
+    forge.wait_until_followed(&new).await;
+    forge.reopen(number).await;
+
+    // Neither for whoever saw the old head nor for whoever sees the new one.
+    for head in [&old, &new] {
+        let (status, body) = owner
+            .api(
+                reqwest::Method::POST,
+                &format!("/repos/held_owner/proj/pulls/{number}/merge"),
+                Some(serde_json::json!({ "strategy": "merge", "head_sha": head })),
+            )
+            .await;
+        assert!([403, 409, 422].contains(&status), "{head}: {status} {body}");
+    }
+    let bare = forge.repo_root.join("held_owner/proj.git");
+    assert!(!git(&bare, &["log", "--format=%H", "main"]).contains(&new));
+
+    forge.approve(number, &new).await;
+    let (status, body) = owner.merge(number, "merge").await;
+    assert_eq!(status, 200, "the control: {body}");
+}
+
+/// The branch of a fork, which nobody writes to the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_from_a_fork_opened_again_is_at_the_tip_of_its_branch() {
+    let forge = Reviewed::new().await;
+    let author = Person::register(&forge.owner.base, "held_author").await;
+    let (status, fork) = author
+        .api(reqwest::Method::POST, "/repos/held_owner/proj/fork", None)
+        .await;
+    assert_eq!(status, 201, "{fork}");
+    let work = author.clone_repo(forge.root.path(), "held_author").await;
+    let old = push(&work, "feature", "old.txt", &[]).await;
+    let number = author.open("held_author:feature").await;
+    forge.approve(number, &old).await;
+    forge.owner.close(number).await;
+    in_work(&work, &["reset", "-q", "--hard", "origin/main"]).await;
+    let new = push(&work, "feature", "new.txt", &["--force"]).await;
+
+    let bare = forge.repo_root.join("held_owner/proj.git");
+    // Its hooks are the fork's, and find no open pull request whenever they run.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let opened = forge.reopen(number).await;
+    assert_eq!(opened["head_sha"], new.as_str(), "{opened}");
+    prune(&bare).await;
+    assert!(holds(&bare, &new), "nothing keeps the new head");
+    assert!(
+        holds(&bare, &old),
+        "nothing keeps the head that was reviewed"
+    );
+    assert_eq!(
+        forge.owner.changed_paths(number).await,
+        Ok(vec!["new.txt".to_string()])
+    );
+    let (status, body) = forge.owner.merge(number, "merge").await;
+    assert!([403, 409, 422].contains(&status), "{status} {body}");
+}
+
+/// Somebody asks for auto-merge right after the opening, and sees the old head still.
+/// That does not count for what the branch of a fork holds by then, as for any push to
+/// one. For the branch of somebody who may write here it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_merge_asked_for_while_a_pull_request_is_opened_is_not_for_a_forks_new_head() {
+    use sea_orm::ConnectionTrait;
+
+    let forge = Reviewed::new().await;
+    let author = Person::register(&forge.owner.base, "held_author").await;
+    let (status, fork) = author
+        .api(reqwest::Method::POST, "/repos/held_owner/proj/fork", None)
+        .await;
+    assert_eq!(status, 201, "{fork}");
+    forge
+        .db
+        .execute_unprepared(
+            "CREATE TRIGGER asked_at_once AFTER UPDATE OF state ON pull_requests \
+             WHEN OLD.state = 'closed' AND NEW.state = 'open' BEGIN \
+             UPDATE pull_requests SET auto_merge_enabled = 1, auto_merge_strategy = 'merge', \
+             auto_merge_enabled_by_id = (SELECT owner_id FROM repositories WHERE id = NEW.repo_id), \
+             auto_merge_enabled_at = NEW.updated_at WHERE id = NEW.id; END",
+        )
+        .await
+        .unwrap();
+    for (person, name, head, stays) in [
+        (&author, "held_author", "held_author:feature", false),
+        (&forge.owner, "held_owner", "feature", true),
+    ] {
+        let work = person.clone_repo(forge.root.path(), name).await;
+        push(&work, "feature", "old.txt", &[]).await;
+        let number = person.open(head).await;
+        forge.owner.close(number).await;
+        let new = push(&work, "feature", "new.txt", &[]).await;
+        // As above: a fork's hooks announce nothing here.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let opened = forge.reopen(number).await;
+        assert_eq!(opened["head_sha"], new.as_str(), "{head}: {opened}");
+        assert_eq!(opened["auto_merge_enabled"], stays, "{head}: {opened}");
+    }
+}
+
+/// Without its branch a pull request shows what it had. It cannot be merged, and
+/// goes on with the branch once there is one again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_opened_again_without_its_branch_keeps_its_head() {
+    let forge = Reviewed::new().await;
+    let owner = &forge.owner;
+    let work = owner.clone_repo(forge.root.path(), "held_owner").await;
+    let old = push(&work, "feature", "old.txt", &[]).await;
+    let number = owner.open("feature").await;
+    forge.approve(number, &old).await;
+    owner.close(number).await;
+    in_work(&work, &["push", "-q", "origin", ":feature"]).await;
+    forge.wait_until_followed(&"0".repeat(40)).await;
+
+    let opened = forge.reopen(number).await;
+    assert_eq!(opened["head_sha"], old.as_str(), "{opened}");
+    let (status, body) = owner.merge(number, "merge").await;
+    assert!([404, 409, 422].contains(&status), "{status} {body}");
+    assert_eq!(owner.pull_request(number).await["state"], "open");
+
+    let new = push(&work, "feature", "new.txt", &[]).await;
+    owner.wait_for_head(number, &new).await;
+}
