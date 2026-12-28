@@ -472,7 +472,7 @@ mod tests {
         let closed = left(root.path(), "1", "refs/heads/closed", 100);
         let open = left(root.path(), "1", "refs/heads/open", 900);
         let hidden = closed.join("node/22/x64");
-        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read_dir(&hidden).is_ok() {
             eprintln!("skipped: this account may read anywhere");
             return;
