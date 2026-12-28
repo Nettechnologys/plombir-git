@@ -43,8 +43,6 @@ fn main() -> anyhow::Result<()> {
         let applied = unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
         anyhow::ensure!(applied != 0, "failed to cap glibc malloc arenas");
     }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    free_memory::give_back_when_idle()?;
 
     run()
 }
