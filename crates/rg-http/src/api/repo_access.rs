@@ -73,8 +73,8 @@ pub(crate) async fn path_repository(
 /// the path. The name can pass to another repository after access was decided, and
 /// then the directory is that one's. The row loses the name before another
 /// repository can have it, so a row that is still what it was says whose directory
-/// has been read. The directory loses it first, so a request that comes in between waits
-/// for the rename a little.
+/// has been read. The directory loses it first, so the gate waits a little for a rename
+/// under way ([`until_its_directory_is_there`]).
 ///
 /// Not seen: a name that went and came back meanwhile, and what a streamed body
 /// opens after the answer has begun.
@@ -84,6 +84,7 @@ pub(crate) async fn answer_in_place(
     next: axum::middleware::Next,
 ) -> Response {
     let (mut parts, body) = request.into_parts();
+    parts.extensions.insert(ReadsDirectory);
     let found = match route_names(&mut parts).await {
         Some(_) => match to_be_asked_again(path_repository(&mut parts, &state).await) {
             Ok(found) => found,
@@ -92,14 +93,6 @@ pub(crate) async fn answer_in_place(
         // What is wrong with the path the gate says.
         None => None,
     };
-    if let (Some(found), Some((owner, name))) = (&found, route_names(&mut parts).await) {
-        let directory = state.repo_root.join(owner).join(format!("{name}.git"));
-        let there =
-            rg_core::repo::reading::wait_until_it_is_there(&state.repo_root, &directory, found.id);
-        if let Err(error) = there.await {
-            return AppError::from(error).into_response();
-        }
-    }
     let response = next.run(Request::from_parts(parts, body)).await;
     let Some(found) = found else {
         return response;
@@ -116,6 +109,28 @@ pub(crate) async fn answer_in_place(
         Ok(false) => AppError::not_found("repository not found").into_response(),
         Err(error) => AppError::from(error).into_response(),
     }
+}
+
+/// In the extensions of a request whose handler reads the git directory of the name in
+/// its path.
+#[derive(Clone, Copy)]
+struct ReadsDirectory;
+
+/// Wait for a rename of `repo` under way, if the request reads its directory. For a gate
+/// that has let the request in, and not before: the wait, and the `503` at its end, say
+/// that there is such a repository.
+async fn until_its_directory_is_there(
+    parts: &mut Parts,
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+) -> Result<(), AppError> {
+    if parts.extensions.get::<ReadsDirectory>().is_none() {
+        return Ok(());
+    }
+    let (owner, name) = route_repo(parts).await?;
+    let directory = state.repo_root.join(owner).join(format!("{name}.git"));
+    rg_core::repo::reading::wait_until_it_is_there(&state.repo_root, &directory, repo.id).await?;
+    Ok(())
 }
 
 /// The repository [`answer_in_place`] looks at again. Where there is none, there is
@@ -631,7 +646,7 @@ pub(crate) async fn require_namespace_write(
     actor_id: i64,
     owner: &str,
     name: &str,
-) -> Result<Option<rg_db::entities::repository::Model>, AppError> {
+) -> Result<(), AppError> {
     let existing = rg_core::repo::service::find_repo_by_owner_name(&state.db, owner, name)
         .await
         .map_err(AppError::from)?;
@@ -642,11 +657,11 @@ pub(crate) async fn require_namespace_write(
                 require_namespace_create(state, actor_id, Some(owner), name).await?;
                 Err(hidden)
             }
-            decided => decided.map(|()| Some(repo)),
+            decided => decided,
         },
         None => require_namespace_create(state, actor_id, Some(owner), name)
             .await
-            .map(|_| None),
+            .map(|_| ()),
     }
 }
 
@@ -887,6 +902,7 @@ impl FromRequestParts<AppState> for RepoRead {
     ) -> Result<Self, Self::Rejection> {
         let repo = path_repository(parts, state).await?;
         let repo = require_read(state, &parts.headers, repo).await?;
+        until_its_directory_is_there(parts, state, &repo).await?;
         Ok(Self { repo })
     }
 }
@@ -933,6 +949,7 @@ impl<S: CiScope> FromRequestParts<AppState> for CiRead<S> {
         let repo = require_read_with_ci(state, &parts.headers, repo, S::SCOPE)
             .await
             .map_err(|error| registry_refusal(parts, state, error))?;
+        until_its_directory_is_there(parts, state, &repo).await?;
         Ok(Self {
             repo,
             _scope: PhantomData,
@@ -959,6 +976,7 @@ impl FromRequestParts<AppState> for RepoAuthRead {
     ) -> Result<Self, Self::Rejection> {
         let repo = path_repository(parts, state).await?;
         let (repo, actor_id) = require_authenticated_read(state, &parts.headers, repo).await?;
+        until_its_directory_is_there(parts, state, &repo).await?;
         Ok(Self { repo, actor_id })
     }
 }
@@ -984,6 +1002,7 @@ impl FromRequestParts<AppState> for RepoWrite {
         let (repo, actor_id) = require_write(state, &parts.headers, repo)
             .await
             .map_err(|error| registry_refusal(parts, state, error))?;
+        until_its_directory_is_there(parts, state, &repo).await?;
         Ok(Self { repo, actor_id })
     }
 }
@@ -1006,6 +1025,7 @@ impl FromRequestParts<AppState> for RepoOwner {
     ) -> Result<Self, Self::Rejection> {
         let repo = path_repository(parts, state).await?;
         let (repo, actor_id) = require_owner(state, &parts.headers, repo).await?;
+        until_its_directory_is_there(parts, state, &repo).await?;
         Ok(Self { repo, actor_id })
     }
 }
@@ -1022,9 +1042,6 @@ impl FromRequestParts<AppState> for RepoOwner {
 /// Being a body extractor, it must be the *last* argument of the handler.
 pub struct NamespaceWrite<B> {
     pub actor_id: i64,
-    /// The repository that was there, and that the caller may write to; `None` for a
-    /// free name. Whoever looked for it by the name once more could find another one.
-    pub repository: Option<rg_db::entities::repository::Model>,
     pub body: B,
 }
 
@@ -1046,15 +1063,9 @@ where
             .await
             .map_err(|rejection| AppError::bad_request(rejection.body_text()))?;
 
-        let repository =
-            require_namespace_write(state, actor_id, body.target_owner(), &body.target_name())
-                .await?;
+        require_namespace_write(state, actor_id, body.target_owner(), &body.target_name()).await?;
 
-        Ok(Self {
-            actor_id,
-            repository,
-            body,
-        })
+        Ok(Self { actor_id, body })
     }
 }
 
@@ -1266,6 +1277,7 @@ impl FromRequestParts<AppState> for RepoAdmin {
     ) -> Result<Self, Self::Rejection> {
         let repo = path_repository(parts, state).await?;
         let (repo, actor_id) = require_admin(state, &parts.headers, repo).await?;
+        until_its_directory_is_there(parts, state, &repo).await?;
         Ok(Self { repo, actor_id })
     }
 }
