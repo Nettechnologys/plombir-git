@@ -433,6 +433,10 @@ pub use rg_process::claimed_job::{
     parse_held_jobs, ClaimedJob, CONTAINERS_ONLY_HEADER, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER,
 };
 
+/// Which waiting jobs a runner that runs jobs only in containers has an image for,
+/// for the HTTP layer — see [`rg_process::label_images`].
+pub use rg_process::label_images::{parse_image_labels, IMAGE_LABELS_HEADER};
+
 /// [`rg_process::ci_steps::ActionStep::using`] of a composite action's step
 /// that has the action's files beside it.
 pub const COMPOSITE_ACTION_USING: &str = rg_process::ci_steps::ActionStep::COMPOSITE;

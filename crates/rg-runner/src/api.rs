@@ -9,6 +9,7 @@ pub use rg_process::claimed_job::ClaimedJob;
 use rg_process::claimed_job::{
     format_held_jobs, CONTAINERS_ONLY_HEADER, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER,
 };
+use rg_process::label_images::IMAGE_LABELS_HEADER;
 use rg_process::packing::{Deadline, Stop, StopOnDrop};
 
 use crate::workspace::{
@@ -72,14 +73,16 @@ pub async fn register_runner(
 }
 
 /// Poll for a pending job (long-polling with 30s timeout). With
-/// `containers_only` for one that names an image; a server that does not know the
-/// header may still answer with another.
+/// `containers_only` for one that names an image or asks for a label of `images`; a
+/// server that does not know the headers may still answer with another, or keep such
+/// a one back.
 pub async fn poll_job(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
     token: &str,
     containers_only: bool,
+    images: &rg_process::label_images::LabelImages,
 ) -> Result<Option<PollJobResponse>> {
     let mut request = client
         .get(format!(
@@ -97,6 +100,9 @@ pub async fn poll_job(
         .header(HELD_JOBS_HEADER, format_held_jobs(&[]));
     if containers_only {
         request = request.header(CONTAINERS_ONLY_HEADER, "true");
+        if !images.is_empty() {
+            request = request.header(IMAGE_LABELS_HEADER, images.header());
+        }
     }
     let resp = request.send().await?;
 
@@ -123,6 +129,9 @@ pub struct PollJobResponse {
     pub(crate) name: String,
     pub(crate) script: Vec<String>,
     pub(crate) image: Option<String>,
+    /// The labels the job asks for; `None` from a server that does not say.
+    #[serde(default)]
+    pub(crate) tags: Option<Vec<String>>,
     pub(crate) variables: Option<serde_json::Value>,
     pub(crate) cache_key: Option<String>,
     pub(crate) cache_paths: Option<Vec<String>>,

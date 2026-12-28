@@ -216,15 +216,6 @@ struct TurnsOfJobs {
     said: std::collections::HashMap<i64, String>,
 }
 
-/// Whether anything of `job` runs in a container.
-fn works_in_containers(job: &rg_db::entities::pipeline_job::Model) -> bool {
-    job.image.is_some()
-        || job.job_context.as_deref().is_some_and(|context| {
-            serde_json::from_str::<rg_process::ci_steps::JobContext>(context)
-                .is_ok_and(|context| !context.services.is_empty())
-        })
-}
-
 /// What stands between a pipeline and its turn.
 enum Ahead {
     /// Nothing, or it does not matter any more.
@@ -449,6 +440,8 @@ pub struct PipelineRunner {
     storage_limits: rg_core::storage_quota::StorageLimits,
     /// `[ci]` job container ceiling. See [`PipelineRunner::set_job_limits`].
     job_limits: rg_process::docker_job::JobLimits,
+    /// `[ci.label_images]`. See [`PipelineRunner::set_label_images`].
+    label_images: rg_process::label_images::LabelImages,
     /// `[ci] actions_*`: nothing this runner does itself asks for it, but the
     /// pipeline of a merge it unblocks is read under it.
     actions_policy: crate::actions::ActionsPolicy,
@@ -512,6 +505,7 @@ impl PipelineRunner {
             job_heartbeat_interval: JOB_HEARTBEAT_INTERVAL,
             storage_limits: rg_core::storage_quota::StorageLimits::default(),
             job_limits: rg_process::docker_job::JobLimits::default(),
+            label_images: Default::default(),
             actions_policy: crate::actions::ActionsPolicy::default(),
             agents_enabled: false,
         }
@@ -563,6 +557,7 @@ impl PipelineRunner {
             job_heartbeat_interval: JOB_HEARTBEAT_INTERVAL,
             storage_limits: rg_core::storage_quota::StorageLimits::default(),
             job_limits: rg_process::docker_job::JobLimits::default(),
+            label_images: Default::default(),
             actions_policy: crate::actions::ActionsPolicy::default(),
             agents_enabled: false,
         }
@@ -620,6 +615,12 @@ impl PipelineRunner {
     /// wait for a real runner asks for.
     pub fn set_runner_labels(&mut self, labels: Vec<String>) {
         self.runner_labels = labels;
+    }
+
+    /// The images of `[ci.label_images]`: a job that names none and asks for one of
+    /// these labels runs in the image of that label.
+    pub fn set_label_images(&mut self, images: rg_process::label_images::LabelImages) {
+        self.label_images = images;
     }
 
     /// Set the JWT secret (for CI_JOB_TOKEN generation).
@@ -832,6 +833,17 @@ impl PipelineRunner {
         }
     }
 
+    /// Whether anything of `job` runs in a container.
+    fn works_in_containers(&self, job: &rg_db::entities::pipeline_job::Model) -> bool {
+        job.image.is_some()
+            || pipeline_ops::decode_job_tags(job.tags.as_deref())
+                .is_ok_and(|tags| self.label_images.of(&tags).is_some())
+            || job.job_context.as_deref().is_some_and(|context| {
+                serde_json::from_str::<rg_process::ci_steps::JobContext>(context)
+                    .is_ok_and(|context| !context.services.is_empty())
+            })
+    }
+
     /// Give one interrupted job back to the pool.
     ///
     /// Order matters the same way it does on the external runner
@@ -844,7 +856,7 @@ impl PipelineRunner {
     /// still be there stays `running`, like that of a server that was killed: the
     /// next one takes it back, and removes its containers before it runs it.
     async fn hand_job_back(&self, job: &rg_db::entities::pipeline_job::Model) {
-        if works_in_containers(job) && !self.containers_are_gone(job.id).await {
+        if self.works_in_containers(job) && !self.containers_are_gone(job.id).await {
             tracing::warn!(
                 job_id = job.id,
                 pipeline_id = self.pipeline_id,
@@ -1897,7 +1909,7 @@ impl PipelineRunner {
     /// concurrency group. When that cannot be shown, they wait as long as they do
     /// for a runner that never answers.
     async fn say_it_has_stopped(&self, job: &rg_db::entities::pipeline_job::Model) {
-        if works_in_containers(job) {
+        if self.works_in_containers(job) {
             let owner = [self.job_container_name(job.id)];
             let program = self.docker_program.as_os_str();
             let gone = rg_process::ci_services::remove_everything_of(program, &owner, &[]);
@@ -2085,6 +2097,7 @@ impl PipelineRunner {
         .with_write_pool(self.db_write.clone())
         .with_storage_limits(self.storage_limits)
         .with_job_limits(self.job_limits.clone())
+        .with_label_images(self.label_images.clone())
         .with_actions_policy(self.actions_policy.clone())
         .with_agents_enabled(self.agents_enabled);
         match &self.shutdown {
@@ -2190,6 +2203,16 @@ impl PipelineRunner {
             tracing::warn!(job_id, "{}", msg);
             return Err(anyhow::anyhow!("{}", msg));
         }
+
+        // A job without an image gets the one of its label, and from here on it is a
+        // job in a container like any other: it does not run on this host, whatever
+        // `ci.allow_host_runner` says.
+        let of_label = match image {
+            Some(_) => None,
+            None => self.label_images.of(&declared_tags),
+        };
+        let image = image.or(of_label.map(|found| found.image.as_str()));
+        let of_label = of_label.map(|found| found.said("ci.label_images"));
 
         let job_start = chrono::Utc::now().naive_utc();
 
@@ -2327,8 +2350,9 @@ impl PipelineRunner {
             if !self.docker_enabled {
                 let msg = format!(
                     "Job requires Docker image '{}' but Docker is disabled on this runner. \
-                     Refusing to fall back to local execution for security reasons.",
-                    img
+                     Refusing to fall back to local execution for security reasons.{}",
+                    img,
+                    of_label.map_or_else(String::new, |said| format!(" {said}"))
                 );
                 tracing::warn!(job_id, "{}", msg);
                 return Err(anyhow::anyhow!("{}", msg));
@@ -2344,6 +2368,7 @@ impl PipelineRunner {
                        host-shell CI execution is disabled (ci.allow_host_runner = false). \
                        Add an `image:` to run in a sandboxed Docker container, dispatch the job \
                        to a dedicated runner with `tags:` (which needs ci.external_runners on), \
+                       have the operator name an image for a label of the job (ci.label_images), \
                        or enable ci.allow_host_runner on a trusted single-tenant instance.";
             tracing::warn!(job_id, "{}", msg);
             return Err(anyhow::anyhow!("{}", msg));
@@ -2634,9 +2659,18 @@ impl PipelineRunner {
                 ));
             }
         }
+        // Whatever became of the container, the image is not one the job names.
+        let result = result.map_err(|error| match &of_label {
+            Some(said) => anyhow::anyhow!("{error:#} {said}"),
+            None => error,
+        });
         result.map(|(code, log)| {
             let code = if refused { 1 } else { code };
             let log = append_job_notices(log, &cache_notices);
+            let log = match &of_label {
+                Some(said) => format!("{JOB_NOTICE_PREFIX}{said}\n{log}"),
+                None => log,
+            };
             Some((
                 code,
                 rg_core::auth::encryption::mask_values(&log, &secret_values),
@@ -4290,6 +4324,8 @@ mod tests {
             .with_memory("ci.job_memory", "12g")
             .unwrap();
         runner.set_job_limits(job_limits.clone());
+        let images = label_images(&[("my-gpu-box", "cuda:12")]);
+        runner.set_label_images(images.clone());
 
         let engine = runner.engine_one_hop_down();
         let nested = crate::build_internal_runner(
@@ -4313,6 +4349,7 @@ mod tests {
         shutdown_tx.send(true).unwrap();
         assert!(nested.shutting_down());
         assert_eq!(nested.storage_limits, limits);
+        assert_eq!(nested.label_images, images);
         assert_eq!(
             nested.job_limits, job_limits,
             "the merge commit's jobs must start under the operator's job limits, not the defaults"
@@ -8606,6 +8643,129 @@ esac
                 "the job container did not start with {flag} {value}: {run_args:?}"
             );
         }
+    }
+
+    fn label_images(images: &[(&str, &str)]) -> rg_process::label_images::LabelImages {
+        let images = images.iter();
+        let images = images
+            .map(|(label, image)| (label.to_string(), image.to_string()))
+            .collect();
+        rg_process::label_images::LabelImages::read("ci.label_images", &images).unwrap()
+    }
+
+    async fn give_tags(db: &rg_db::DatabaseConnection, job_id: i64, tags: &[&str]) {
+        let tags = serde_json::json!(tags);
+        db.execute_unprepared(&format!(
+            "UPDATE pipeline_jobs SET tags = '{tags}' WHERE id = {job_id}"
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// card_281ac9c66bdf: a job that names no image and asks for a label with one
+    /// runs in a container of it, whether or not the host may run jobs, and its log
+    /// says where the image is from. The image a job names itself comes first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_without_an_image_runs_in_that_of_its_label() {
+        const LABELLED: &str = "7777777777777777";
+        const OWN: &str = "5555555555555555";
+        for (own, host, tags, started) in [
+            (None, false, &["ubuntu-latest"][..], Some(LABELLED)),
+            (
+                None,
+                true,
+                &["Self-Hosted", "UBUNTU-latest"],
+                Some(LABELLED),
+            ),
+            (
+                Some("fixture:success"),
+                false,
+                &["ubuntu-latest"],
+                Some(OWN),
+            ),
+            (None, false, &["self-hosted"], None),
+            (None, false, &[], None),
+        ] {
+            let case = format!("own {own:?}, host {host}, tags {tags:?}");
+            let temp = tempfile::tempdir().unwrap();
+            let fixture = DockerFixture::new(&temp.path().join("fake-docker"));
+            let ran_here = temp.path().join("ran-here");
+            let script = format!("touch '{}'", ran_here.display());
+            let (mut runner, db, job) =
+                runner_with_one_job(temp.path(), "of-a-label", &script, own, 30).await;
+            give_tags(&db, job.id, tags).await;
+            runner.docker_enabled = true;
+            runner.set_docker_program(&fixture.program);
+            runner.set_allow_host_runner(host);
+            runner.set_label_images(label_images(&[("Ubuntu-Latest", "fixture:label")]));
+
+            runner.run().await.unwrap();
+
+            let ended = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+            let log = whole_log(&db, job.id).await;
+            let run = std::fs::read_to_string(fixture.root.join("run.args")).unwrap_or_default();
+            assert!(!ran_here.exists(), "{case}: it ran on the host");
+            let said = "[plombir-git] This job names no image and runs in `fixture:label`, the \
+                        image of its label `Ubuntu-Latest` (ci.label_images).\n";
+            assert_eq!(
+                log.starts_with(said),
+                started == Some(LABELLED),
+                "{case}: {log}"
+            );
+            match started {
+                Some(image) => assert!(run.contains(image), "{case}: {run} {log}"),
+                None => {
+                    assert_eq!(
+                        (run.as_str(), ended.status.as_str()),
+                        ("", "failed"),
+                        "{case}"
+                    );
+                    assert!(log.contains("(ci.label_images)"), "{case}: {log}");
+                }
+            }
+        }
+    }
+
+    /// Without Docker such a job is refused, and is not run on the host instead: the
+    /// refusal names the label and the image, which are not in the workflow.
+    #[tokio::test]
+    async fn a_job_with_an_image_of_its_label_is_refused_without_docker() {
+        let temp = tempfile::tempdir().unwrap();
+        let ran_here = temp.path().join("ran-here");
+        let script = format!("touch '{}'", ran_here.display());
+        let (mut runner, db, job) =
+            runner_with_one_job(temp.path(), "no-docker", &script, None, 30).await;
+        give_tags(&db, job.id, &["ubuntu-latest"]).await;
+        runner.set_label_images(label_images(&[("ubuntu-latest", "node:22-bookworm")]));
+
+        runner.run().await.unwrap();
+
+        let ended = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+        let log = whole_log(&db, job.id).await;
+        assert_eq!(ended.status, "failed", "{log}");
+        assert!(!ran_here.exists(), "it ran on the host");
+        for named in [
+            "Docker is disabled",
+            "`node:22-bookworm`",
+            "`ubuntu-latest`",
+        ] {
+            assert!(log.contains(named), "{named}: {log}");
+        }
+    }
+
+    /// Its containers are looked for when it is stopped, as those of a job that
+    /// names an image are.
+    #[tokio::test]
+    async fn a_job_with_an_image_of_its_label_works_in_containers() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut runner, db, job) =
+            runner_with_one_job(temp.path(), "stops", "true", None, 30).await;
+        give_tags(&db, job.id, &["ubuntu-latest"]).await;
+        let job = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+        assert!(!runner.works_in_containers(&job));
+        runner.set_label_images(label_images(&[("ubuntu-latest", "node:22-bookworm")]));
+        assert!(runner.works_in_containers(&job));
     }
 
     /// The embedded timeout owns the shell's whole process tree. Recording both
