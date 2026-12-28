@@ -385,7 +385,9 @@ impl MaskStream {
             &self.buffer,
             cut.saturating_sub(self.mask.longest.saturating_sub(1)),
         );
-        self.buffer.drain(..keep_from);
+        // A string of its own: `drain` would keep the room of the longest piece there
+        // was, for as long as the job runs.
+        self.buffer = self.buffer[keep_from..].to_owned();
         self.unemitted = cut - keep_from;
         masked
     }
@@ -500,6 +502,17 @@ mod tests {
         ];
         forms.dedup();
         forms
+    }
+
+    /// A server follows thousands of live logs, each for as long as its job runs.
+    #[test]
+    fn a_stream_does_not_keep_the_room_of_a_long_piece() {
+        let mut stream = LogMask::new(&["secret-value-123".to_string()]).stream();
+        let piece = "a line of a log\n".repeat(100_000);
+        let emitted = stream.push(&piece);
+        assert!(emitted.len() > piece.len() - 100);
+        assert!(stream.buffer.capacity() < 100);
+        assert_eq!(emitted + &stream.finish(), piece);
     }
 
     #[test]
