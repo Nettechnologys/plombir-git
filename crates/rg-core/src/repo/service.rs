@@ -5160,6 +5160,50 @@ mod default_branch_change_tests {
         assert_eq!(head(&bare("club/third")), "ref: refs/heads/release");
         assert_eq!(row(others[1]).await.default_branch, "release");
 
+        // Its first push did not get to a default branch.
+        let packed = bare("passer/second");
+        git(&["pack-refs", "--all"], Some(&packed));
+        git(&["branch", "-D", "main"], Some(&bare("club/third")));
+        for (repo_id, address) in [(others[0], "passer/second"), (others[1], "club/third")] {
+            git(
+                &["symbolic-ref", "HEAD", "refs/heads/unborn"],
+                Some(&bare(address)),
+            );
+            assert!(
+                rg_db::ops::repo_ops::set_default_branch(&db, repo_id, "unborn")
+                    .await
+                    .unwrap()
+            );
+        }
+        // A mirror is asked about the one its upstream has.
+        let now = chrono::Utc::now();
+        let mirror = rg_db::ops::mirror_ops::create(
+            &db,
+            rg_db::entities::mirror::ActiveModel {
+                repo_id: sea_orm::Set(others[0]),
+                url: sea_orm::Set("https://upstream.invalid/second.git".into()),
+                sync_interval_seconds: sea_orm::Set(3600),
+                status: sea_orm::Set(rg_db::entities::mirror::STATUS_ACTIVE.into()),
+                created_at: sea_orm::Set(now),
+                updated_at: sea_orm::Set(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        crate::repo::settle_default_branches(&db, root).await;
+        assert_eq!(head(&packed), "ref: refs/heads/unborn");
+        let mut mirror: rg_db::entities::mirror::ActiveModel = mirror.into();
+        mirror.status = sea_orm::Set(rg_db::entities::mirror::STATUS_INACTIVE.into());
+        sea_orm::ActiveModelTrait::update(mirror, &db)
+            .await
+            .unwrap();
+        crate::repo::settle_default_branches(&db, root).await;
+        assert_eq!(head(&packed), "ref: refs/heads/main");
+        assert_eq!(row(others[0]).await.default_branch, "main");
+        assert_eq!(head(&bare("club/third")), "ref: refs/heads/dev");
+        assert_eq!(row(others[1]).await.default_branch, "dev");
+
         drop(rename);
         let settled = row(others[0]).await.updated_at;
         crate::repo::settle_default_branches(&db, root).await;
