@@ -34,8 +34,11 @@ const LOOKUPS: &[&str] = &[
 const SCANNED: &[&str] = &[
     "rg-http/src",
     "rg-ssh/src",
-    "rg-core/src/package_registry",
+    "rg-core/src/issue",
+    "rg-core/src/label",
     "rg-core/src/lfs",
+    "rg-core/src/package_registry",
+    "rg-core/src/review",
 ];
 
 /// The file, the function, how many lookups it has, and why.

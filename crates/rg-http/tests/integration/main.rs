@@ -184,6 +184,7 @@ mod milestone_state_tests;
 mod mirror_deletion_storage_tests;
 mod mirror_tests;
 mod mirror_transport_policy_tests;
+mod name_swap_tests;
 mod namespace_identity_tests;
 mod namespace_reservation_guard;
 mod non_ascii_filename_download_tests;

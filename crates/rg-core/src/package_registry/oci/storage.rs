@@ -922,7 +922,9 @@ impl OciStorage {
     /// storage keys followed the repository row (card_7e82c1b1f642).
     ///
     /// Only a key of the same shape, for the same digest, is ever tried — the
-    /// row narrows which namespace spelling, never which object.
+    /// row narrows which namespace spelling, never which object. A path of the
+    /// layout before there were keys is none: [`Self::legacy_blob_path`] is where
+    /// such a blob is, if it is there.
     fn recorded_blob_key(
         &self,
         owner: &str,
@@ -934,7 +936,9 @@ impl OciStorage {
             return Ok(None);
         };
         let canonical = self.blob_key(owner, repo, digest)?;
-        let recorded = BlobKey::new(recorded)?;
+        let Ok(recorded) = BlobKey::new(recorded) else {
+            return Ok(None);
+        };
         let tail = |key: &BlobKey| -> Option<(String, String)> {
             let segments: Vec<&str> = key.as_str().split('/').collect();
             (segments.len() == 7 && segments[0] == "oci")

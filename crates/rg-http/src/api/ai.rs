@@ -170,7 +170,6 @@ pub async fn ai_repo_summary(
 pub async fn ai_list_issues(
     State(state): State<AppState>,
     RepoRead { repo }: RepoRead,
-    Path((owner, name)): Path<(String, String)>,
     Query(params): Query<IssueListQuery>,
 ) -> Result<(StatusCode, Json<Vec<IssueSummary>>), AppError> {
     let limit = ai_limit(params.limit)?;
@@ -188,16 +187,10 @@ pub async fn ai_list_issues(
     // documented maximum on the way out while ignoring it on the way in: the
     // cost of `?limit=20` was set by the repository's issue count, and this is
     // the surface an agent polls.
-    let (issues, _total) = rg_core::issue::service::list_issues_paginated(
-        &state.db,
-        &owner,
-        &name,
-        state_filter,
-        0,
-        limit,
-    )
-    .await
-    .map_err(AppError::from)?;
+    let (issues, _total) =
+        rg_core::issue::service::list_issues_paginated(&state.db, repo.id, state_filter, 0, limit)
+            .await
+            .map_err(AppError::from)?;
     // An agent run reads the titles of issues by people who can write, and
     // its own issue's; the rest list with a marker (card_f913f12a2bce).
     let issues = match rg_core::agent::trust::RunReader::for_request(

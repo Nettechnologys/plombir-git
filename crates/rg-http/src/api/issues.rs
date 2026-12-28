@@ -375,7 +375,7 @@ impl CommentResponse {
 )]
 pub async fn list_issues(
     State(state): State<AppState>,
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo: repo_model }: RepoRead,
     Path((owner, repo)): Path<(String, String)>,
     // The repeated `label` key cannot come in through `ListQuery`: that struct
     // reaches serde behind a `#[serde(flatten)]`, and the flattened form only
@@ -398,8 +398,7 @@ pub async fn list_issues(
     if !label_names.is_empty() {
         return match rg_core::issue::list_issues_filtered_by_labels(
             &state.db,
-            &owner,
-            &repo,
+            repo_model.id,
             state_filter,
             &label_names,
             pagination.offset(),
@@ -428,8 +427,7 @@ pub async fn list_issues(
 
     match rg_core::issue::list_issues_paginated(
         &state.db,
-        &owner,
-        &repo,
+        repo_model.id,
         state_filter,
         pagination.offset(),
         pagination.limit(),
@@ -474,7 +472,7 @@ pub async fn get_issue(
     Path((owner, repo, number)): Path<(String, String, i64)>,
     RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
-    match rg_core::issue::get_issue(&state.db, &owner, &repo, number).await {
+    match rg_core::issue::get_issue(&state.db, repository.id, number).await {
         Ok(issue) => {
             // An agent run reads the issue's text only when the issue is its
             // own or its author can write (card_f913f12a2bce).
@@ -722,7 +720,7 @@ pub async fn update_issue(
     }: RepoAuthRead,
     Json(req): Json<UpdateIssueRequest>,
 ) -> impl IntoResponse {
-    let existing = match rg_core::issue::get_issue(&state.db, &owner, &repo, number).await {
+    let existing = match rg_core::issue::get_issue(&state.db, repo_model.id, number).await {
         Ok(issue) => issue,
         Err(e) => return AppError::from(e).into_response(),
     };
@@ -791,8 +789,7 @@ pub async fn update_issue(
 
     match rg_core::issue::update_issue(
         &state.db_pools(),
-        &owner,
-        &repo,
+        repo_model.id,
         number,
         req.title,
         req.body,
@@ -871,7 +868,7 @@ pub async fn list_comments(
     Query(query): Query<CommentPageQuery>,
 ) -> impl IntoResponse {
     let reader = super::auth::extract_user_id(&headers, &state.jwt_secret);
-    match rg_core::issue::list_comments(&state.db, &owner, &repo, number, query.page()).await {
+    match rg_core::issue::list_comments(&state.db, repo_model.id, number, query.page()).await {
         Ok(comments) => {
             match comment_responses(
                 &state,
@@ -917,7 +914,7 @@ pub async fn add_comment(
     }: RepoAuthRead,
     Json(req): Json<CreateCommentRequest>,
 ) -> impl IntoResponse {
-    match rg_core::issue::add_comment(&state.db_pools(), &owner, &repo, number, user_id, req.body)
+    match rg_core::issue::add_comment(&state.db_pools(), repo_model.id, number, user_id, req.body)
         .await
     {
         Ok(comment) => {
@@ -1438,14 +1435,14 @@ pub async fn delete_milestone(
 )]
 pub async fn get_issue_labels(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
-    RepoRead { .. }: RepoRead,
+    Path((_, _, number)): Path<(String, String, i64)>,
+    RepoRead { repo }: RepoRead,
 ) -> impl IntoResponse {
     // Same gate as `get_issue` / `list_comments`: the labels of an issue are as
     // private as the issue itself, and without `HeaderMap` this handler could
     // not tell an anonymous caller from the owner at all.
 
-    match rg_core::issue::get_issue(&state.db, &owner, &repo, number).await {
+    match rg_core::issue::get_issue(&state.db, repo.id, number).await {
         Ok(issue) => match rg_core::label::service::get_issue_labels(&state.db, issue.id).await {
             Ok(labels) => (StatusCode::OK, Json(serde_json::json!(labels))).into_response(),
             Err(e) => AppError::from(e).into_response(),

@@ -60,7 +60,7 @@ pub(crate) async fn path_repository(
     if let Some(FoundRepository(repo)) = parts.extensions.get() {
         return Ok(repo.clone());
     }
-    let (owner, name) = route_repo(parts, state).await?;
+    let (owner, name) = route_repo(parts).await?;
     let repo = resolve_repo(state, &owner, &name).await?;
     parts.extensions.insert(FoundRepository(repo.clone()));
     Ok(repo)
@@ -768,26 +768,23 @@ fn address_still_followed() -> AppError {
 /// Extracting `Path` here does not consume it: axum reads the captures out of
 /// the request extensions, so the handler can still take its own `Path<...>`
 /// for the segments it actually needs.
-pub(crate) async fn route_repo(
-    parts: &mut Parts,
-    state: &AppState,
-) -> Result<(String, String), AppError> {
-    let Path(params) = Path::<HashMap<String, String>>::from_request_parts(parts, state)
-        .await
-        .map_err(|_| AppError::internal("route carries no path parameters to authorize against"))?;
+pub(crate) async fn route_repo(parts: &mut Parts) -> Result<(String, String), AppError> {
+    route_names(parts).await.ok_or_else(|| {
+        AppError::internal("route is not repository-scoped: no {owner}/{name} captures")
+    })
+}
 
-    let owner = params.get("owner");
+/// [`route_repo`], for a layer that also sees routes without a repository.
+pub(crate) async fn route_names(parts: &mut Parts) -> Option<(String, String)> {
+    let Path(mut params) = Path::<HashMap<String, String>>::from_request_parts(parts, &())
+        .await
+        .ok()?;
+    let owner = params.remove("owner")?;
     // REST names the second segment `{name}`; git-over-HTTP and the OCI
     // registry name it `{repo}`. Accept both so a route cannot silently fall
     // through the gate over a naming choice.
-    let name = params.get("name").or_else(|| params.get("repo"));
-
-    match (owner, name) {
-        (Some(owner), Some(name)) => Ok((owner.clone(), name.clone())),
-        _ => Err(AppError::internal(
-            "route is not repository-scoped: no {owner}/{name} captures",
-        )),
-    }
+    let name = params.remove("name").or_else(|| params.remove("repo"))?;
+    Some((owner, name))
 }
 
 /// The refusal a gate in front of the package registries sends.
@@ -1051,7 +1048,7 @@ where
             });
 
         let (mut parts, request_body) = req.into_parts();
-        let route_name = route_repo(&mut parts, state).await.map(|(_, name)| name);
+        let route_name = route_repo(&mut parts).await.map(|(_, name)| name);
         let req = Request::from_parts(parts, request_body);
 
         let body = if let Some(empty_body) = B::from_empty_body() {
@@ -1167,7 +1164,7 @@ where
             return Err(refuse_confined(grant, &parts.headers, refused, Some(namespace)).await);
         }
         let namespace = namespace.to_owned();
-        let (_, name) = route_repo(parts, state).await?;
+        let (_, name) = route_repo(parts).await?;
         let NamespaceCreateGrant { org_id, .. } =
             require_namespace_create(state, actor_id, Some(&namespace), &name).await?;
         Ok(Self {

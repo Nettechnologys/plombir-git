@@ -5139,16 +5139,10 @@ async fn free_text_at_the_ceiling_round_trips() {
         "an issue body",
     );
 
-    let comment = rg_core::issue::service::add_comment(
-        &db,
-        &username,
-        &repo_name,
-        issue.number,
-        owner.id,
-        body.clone(),
-    )
-    .await
-    .expect("a comment at the ceiling is created");
+    let comment =
+        rg_core::issue::service::add_comment(&db, repo.id, issue.number, owner.id, body.clone())
+            .await
+            .expect("a comment at the ceiling is created");
     let stored = rg_db::entities::issue_comment::Entity::find_by_id(comment.id)
         .one(&db)
         .await
@@ -5158,8 +5152,7 @@ async fn free_text_at_the_ceiling_round_trips() {
     refused(
         rg_core::issue::service::add_comment(
             &db,
-            &username,
-            &repo_name,
+            repo.id,
             issue.number,
             owner.id,
             over_body.clone(),
@@ -8939,8 +8932,7 @@ async fn neighbouring_issue_relabels_all_land() {
     for label in ["red", "green", "blue"] {
         rg_core::label::service::create_label(
             &db,
-            &username,
-            &repo_name,
+            repo.id,
             label.to_string(),
             "#000000".to_string(),
             None,
@@ -8967,8 +8959,7 @@ async fn neighbouring_issue_relabels_all_land() {
     let palettes: [&[&str]; 3] = [&["red"], &["green", "blue"], &["blue", "red", "green"]];
     let edits = numbers.iter().map(|&number| {
         let db = db.clone();
-        let username = username.clone();
-        let repo_name = repo_name.clone();
+        let repo_id = repo.id;
         tokio::spawn(async move {
             for round in 0..ROUNDS {
                 let labels = palettes[(round + number as usize) % palettes.len()]
@@ -8977,8 +8968,7 @@ async fn neighbouring_issue_relabels_all_land() {
                     .collect();
                 rg_core::issue::service::update_issue(
                     &db,
-                    &username,
-                    &repo_name,
+                    repo_id,
                     number,
                     None,
                     None,
@@ -9002,7 +8992,7 @@ async fn neighbouring_issue_relabels_all_land() {
 
     for result in finished {
         let number = result.unwrap_or_else(|error| panic!("a relabel failed: {error}"));
-        let issue = rg_core::issue::service::get_issue(&db, &username, &repo_name, number)
+        let issue = rg_core::issue::service::get_issue(&db, repo.id, number)
             .await
             .expect("reload issue");
         let mut held: Vec<String> =
