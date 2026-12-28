@@ -292,9 +292,15 @@ pub async fn update_push_mirror(
     if let Some(seconds) = changes.sync_interval_seconds {
         check_sync_interval(seconds)?;
         model.sync_interval_seconds = Set(seconds);
-        model.next_sync_at = Set(match current.pending_since {
+        let next = match current.pending_since {
             Some(_) => Some(rg_db::ops::push_mirror_ops::due_now()),
             None => next_scheduled(seconds),
+        };
+        // How often it is pushed says nothing of a remote that ran out of time:
+        // it is left alone for as long as before.
+        model.next_sync_at = Set(match current.timed_out_passes {
+            0 => next,
+            _ => next.max(current.next_sync_at),
         });
     }
     if let Some(force) = changes.force {
@@ -1804,6 +1810,22 @@ mod tests {
         assert_eq!(moved.next_sync_at, first.next_sync_at, "a push ended it");
         let second = pass().await;
         assert_eq!((second.timed_out_passes, waits(&second)), (2, 20));
+
+        // Nor does another interval, which is no word of the remote.
+        let policy = MirrorTransportPolicy::new(true);
+        let more_often = PushMirrorChanges {
+            sync_interval_seconds: Some(MIN_SYNC_INTERVAL_SECONDS),
+            ..Default::default()
+        };
+        let kept = update_push_mirror(&db, repo_id, mirror.id, more_often, policy, KEY)
+            .await
+            .unwrap();
+        assert_eq!(kept.sync_interval_seconds, MIN_SYNC_INTERVAL_SECONDS);
+        assert_eq!(kept.timed_out_passes, 2);
+        assert_eq!(
+            kept.next_sync_at, second.next_sync_at,
+            "the interval ended it"
+        );
 
         // Another failure is not one of time, and a new credential is a reason
         // to look at once.
