@@ -2308,7 +2308,12 @@ async fn the_documented_query_lists_what_has_no_limit() {
         .parse::<chrono::DateTime<chrono::Utc>>()
         .unwrap();
     let now = chrono::Utc::now();
-    let mut expected = Vec::new();
+    let repository = rg_db::ops::repo_ops::find_by_id(db, fixture.repo_id)
+        .await
+        .expect("look the repository up")
+        .expect("the repository")
+        .name;
+    let (mut expected, mut ids) = (Vec::new(), Vec::new());
     for limit in [None, Some(far)] {
         let token = access_token::ActiveModel {
             user_id: Set(fixture.user_id),
@@ -2323,19 +2328,26 @@ async fn the_documented_query_lists_what_has_no_limit() {
             ..Default::default()
         };
         let token = token.insert(db).await.expect("store a token");
-        let milestone = milestone::ActiveModel {
-            repo_id: Set(fixture.repo_id),
-            title: Set("release".to_string()),
-            state: Set("open".to_string()),
-            due_date: Set(limit.map(Into::into)),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        };
-        let milestone = milestone.insert(db).await.expect("store a milestone");
         if limit.is_none() {
-            expected.push(("token".to_string(), token.id, "deploy".to_string()));
-            expected.push(("milestone".to_string(), milestone.id, "release".to_string()));
+            expected.push(["token", "", "deploy", ""].map(str::to_string));
+            ids.push(token.id);
+        }
+        // One that was closed may be the reason that nothing said it was late.
+        for (state, seconds) in [("open", 0), ("closed", 1)] {
+            let milestone = milestone::ActiveModel {
+                repo_id: Set(fixture.repo_id),
+                title: Set("release".to_string()),
+                state: Set(state.to_string()),
+                due_date: Set(limit.map(Into::into)),
+                created_at: Set(now + chrono::Duration::seconds(seconds)),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+            let milestone = milestone.insert(db).await.expect("store a milestone");
+            if limit.is_none() {
+                expected.push(["milestone", &repository, "release", state].map(str::to_string));
+                ids.push(milestone.id);
+            }
         }
     }
 
@@ -2348,7 +2360,7 @@ async fn the_documented_query_lists_what_has_no_limit() {
         .query_all(Statement::from_string(db.get_database_backend(), query))
         .await
         .expect("run the documented query");
-    let listed: Vec<(String, i64, String)> = rows
+    let (listed, listed_ids): (Vec<_>, Vec<i64>) = rows
         .iter()
         .filter(|row| row.try_get::<String>("", "owner").unwrap() == owner)
         .map(|row| {
@@ -2356,10 +2368,12 @@ async fn the_documented_query_lists_what_has_no_limit() {
             assert!(row
                 .try_get::<chrono::DateTime<chrono::Utc>>("", "created_at")
                 .is_ok());
-            (value("kind"), row.try_get("", "id").unwrap(), value("name"))
+            let words = ["kind", "repository", "name", "state"].map(value);
+            (words, row.try_get::<i64>("", "id").unwrap())
         })
-        .collect();
+        .unzip();
     assert_eq!(listed, expected);
+    assert_eq!(listed_ids, ids);
 }
 
 /// card_4daf63cdfe5d: a pass may be hours about one mirror, and the queue leaves

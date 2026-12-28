@@ -223,17 +223,19 @@ never set, so nothing is changed or revoked by itself. List what has no limit
 now, and replace each token that was meant to have one:
 
 ```sql
-SELECT 'token' AS kind, t.id, u.username AS owner, t.name, t.created_at AS created_at
+SELECT 'token' AS kind, t.id, u.username AS owner, '' AS repository, t.name,
+       '' AS state, t.created_at AS created_at
 FROM access_tokens t
 JOIN users u ON u.id = t.user_id
 WHERE t.expires_at IS NULL AND u.is_active AND u.deleted_at IS NULL
 UNION ALL
-SELECT 'milestone', m.id, COALESCE(o.name, u.username), m.title, m.created_at
+SELECT 'milestone', m.id, COALESCE(o.name, u.username), r.name, m.title,
+       m.state, m.created_at
 FROM milestones m
 JOIN repositories r ON r.id = m.repo_id
 JOIN users u ON u.id = r.owner_id
 LEFT JOIN organizations o ON o.id = r.org_id
-WHERE m.due_date IS NULL AND m.state = 'open' AND r.deleted_at IS NULL
+WHERE m.due_date IS NULL AND r.deleted_at IS NULL
 ORDER BY kind DESC, created_at
 ```
 

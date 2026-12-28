@@ -283,7 +283,10 @@ pub async fn refresh_cache_entry(
 
 pub async fn list_expired_cache(db: &DatabaseConnection) -> Result<Vec<ci_cache_entry::Model>> {
     ci_cache_entry::Entity::find()
-        .filter(ci_cache_entry::Column::ExpiresAt.lte(Utc::now()))
+        .filter(
+            ci_cache_entry::Column::ExpiresAt
+                .lte(FarDate::bound(db.get_database_backend(), Utc::now())),
+        )
         .all(db)
         .await
         .context("db: list expired CI caches")
@@ -362,7 +365,10 @@ pub async fn delete_cache_entry_if_expired(
         .filter(ci_cache_entry::Column::RepoId.eq(observed.repo_id))
         .filter(ci_cache_entry::Column::KeyHash.eq(observed.key_hash.clone()))
         .filter(ci_cache_entry::Column::FilePath.eq(observed.file_path.clone()))
-        .filter(ci_cache_entry::Column::ExpiresAt.lte(Utc::now()))
+        .filter(
+            ci_cache_entry::Column::ExpiresAt
+                .lte(FarDate::bound(db.get_database_backend(), Utc::now())),
+        )
         .exec(&transaction)
         .await
         .context("db: delete CI cache entry")?;

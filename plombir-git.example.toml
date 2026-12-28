@@ -350,6 +350,7 @@ enabled = true
 # absolute path (`/data/repos` → `/data/audit-archive`), so the archive lands on
 # the same volume as the rest of the state; otherwise `./data/audit-archive`.
 archive_dir = "./data/audit-archive"
+# 1-18250 days.
 archive_after_days = 90
 interval_minutes = 60
 # Rows per archive file (1-10000); a pass writes files until none are left.
@@ -358,7 +359,7 @@ batch_size = 1000
 [retention]
 # Webhook deliveries, notifications and login attempts are written on every
 # event and were never deleted. This sweep keeps each to a window; set
-# `enabled = false` to keep every row. Each value is a number of days (> 0).
+# `enabled = false` to keep every row. Each value is a number of days (1-18250).
 enabled = true
 # A delivery keeps the full request payload and the receiver's response body;
 # a hook's page shows the latest 50.
