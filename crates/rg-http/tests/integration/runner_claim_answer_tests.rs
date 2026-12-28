@@ -13,7 +13,7 @@ use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
 
 use super::runner_concurrency_group_tests::handed_out;
 use super::runner_lost_job_tests::{seed, Seeded};
-use crate::common::spawn_test_app_with_db;
+use crate::common::{set_runner_status, spawn_test_app_with_db};
 
 /// How long [`SlowClaim`] holds a claim up: longer than any poll here waits.
 const HELD_UP: Duration = Duration::from_secs(4);
@@ -133,6 +133,78 @@ async fn claim_begins(db: &rg_db::DatabaseConnection) {
     }
 }
 
+/// Holds the row of a job, and has written another attempt into it: another runner
+/// was given the job and it came back, both since the poll that is to begin now has
+/// read it.
+struct GivenAndBack {
+    holder: sea_orm::DatabaseTransaction,
+    db: rg_db::DatabaseConnection,
+}
+
+impl GivenAndBack {
+    async fn of(db: &rg_db::DatabaseConnection, seeded: &Seeded) -> Self {
+        // The poll has nothing to write before its claim.
+        set_runner_status(db, seeded.runner_id, "online")
+            .await
+            .unwrap();
+        let holder = db.begin().await.unwrap();
+        holder
+            .execute_unprepared(&format!(
+                "UPDATE pipeline_jobs SET attempt = attempt + 1 WHERE id = {}",
+                seeded.job_id
+            ))
+            .await
+            .unwrap();
+        Self {
+            holder,
+            db: db.clone(),
+        }
+    }
+
+    /// Wait until a claim waits for the row.
+    async fn claim_waits(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let backend = self.db.get_database_backend();
+        let mut waits = 0;
+        // SQLite does not say who waits. The claim keeps its connection all the
+        // while, which a query does not.
+        let long_enough = if backend == DbBackend::Sqlite { 50 } else { 1 };
+        while waits < long_enough {
+            assert!(Instant::now() < deadline, "no claim waits for the job");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let waiting = match backend {
+                DbBackend::Sqlite => self.db.get_sqlite_connection_pool().num_idle() == 0,
+                DbBackend::Postgres => {
+                    self.is_there(
+                        "SELECT 1 AS held FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                         AND datname = current_database() AND query LIKE 'UPDATE%pipeline_jobs%'",
+                    )
+                    .await
+                }
+                DbBackend::MySql => {
+                    self.is_there(
+                        "SELECT 1 AS held FROM information_schema.processlist WHERE \
+                         db = DATABASE() AND command = 'Execute' AND \
+                         info LIKE 'UPDATE%pipeline_jobs%'",
+                    )
+                    .await
+                }
+            };
+            waits = if waiting { waits + 1 } else { 0 };
+        }
+    }
+
+    /// Let the claim go on, and see the other attempt.
+    async fn is_seen(self) {
+        self.holder.commit().await.unwrap();
+    }
+
+    async fn is_there(&self, query: &str) -> bool {
+        let row = Statement::from_string(self.db.get_database_backend(), query);
+        self.holder.query_one(row).await.unwrap().is_some()
+    }
+}
+
 async fn state_of(db: &rg_db::DatabaseConnection, seeded: &Seeded) -> (String, Option<i64>, i64) {
     let job = seeded.job(db).await;
     (job.status, job.runner_id, job.attempt)
@@ -211,5 +283,74 @@ pub(crate) async fn the_runner_leaves_during_the_claim(
     assert_eq!(
         state_of(db, &seeded).await,
         ("assigned".into(), Some(seeded.runner_id), 2)
+    );
+}
+
+/// card_c4641a4caf48: the attempt the runner is told is the one it was given, and so
+/// the one its reports are taken for.
+#[tokio::test]
+async fn a_runner_is_told_the_attempt_it_was_given() {
+    let (base, db) = spawn_test_app_with_db().await;
+    the_job_was_given_and_came_back_before_the_claim(&base, &db, "claim-attempt").await;
+}
+
+pub(crate) async fn the_job_was_given_and_came_back_before_the_claim(
+    base: &str,
+    db: &rg_db::DatabaseConnection,
+    name: &str,
+) {
+    let seeded = seed(base, db, name, "echo once").await;
+    let given_and_back = GivenAndBack::of(db, &seeded).await;
+    let (polled, ()) = tokio::join!(seeded.poll(base, "none"), async {
+        given_and_back.claim_waits().await;
+        given_and_back.is_seen().await;
+    });
+    let told = polled.expect("the job is there")["attempt"]
+        .as_i64()
+        .expect("the attempt");
+    assert_eq!(
+        (told, state_of(db, &seeded).await),
+        (2, ("assigned".into(), Some(seeded.runner_id), 2))
+    );
+    for (report, body) in [
+        ("start", serde_json::json!({})),
+        (
+            "finish",
+            serde_json::json!({ "status": "success", "exit_code": 0 }),
+        ),
+    ] {
+        let answer = seeded.report(base, report, told, body).await;
+        assert_eq!(answer, reqwest::StatusCode::OK, "{report}");
+    }
+}
+
+/// The same job, and the runner is gone by the time of the claim. What is put back is
+/// the attempt that was claimed, so a claim of another one would keep the job from
+/// everybody until the watchdog comes.
+#[tokio::test]
+async fn a_job_that_came_back_is_not_kept_for_a_runner_that_left() {
+    let (base, db) = spawn_test_app_with_db().await;
+    the_job_came_back_and_the_runner_left(&base, &db, "claim-attempt-left").await;
+}
+
+pub(crate) async fn the_job_came_back_and_the_runner_left(
+    base: &str,
+    db: &rg_db::DatabaseConnection,
+    name: &str,
+) {
+    let seeded = seed(base, db, name, "echo once").await;
+    let given_and_back = GivenAndBack::of(db, &seeded).await;
+    tokio::select! {
+        answer = seeded.poll(base, "none") => panic!("answered before it left: {answer:?}"),
+        () = given_and_back.claim_waits() => {}
+    }
+    // The server is to know that the connection is gone.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    given_and_back.is_seen().await;
+    assert_eq!(
+        handed_out(seeded.poll(base, "none").await),
+        Some(seeded.job_id),
+        "nobody is given the job: {:?}",
+        state_of(db, &seeded).await
     );
 }

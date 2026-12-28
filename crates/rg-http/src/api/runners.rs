@@ -2789,7 +2789,7 @@ async fn claim_to_its_end(
         .map(|token| rg_core::agent::job::hand_out(token.clone()));
     let claimed = rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(
         &db,
-        job.id,
+        &job,
         runner_id,
         &encrypted_mask,
         hand_out.as_deref(),

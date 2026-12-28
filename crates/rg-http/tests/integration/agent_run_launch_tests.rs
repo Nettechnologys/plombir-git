@@ -3870,7 +3870,7 @@ async fn only_the_winning_claim_writes_the_hand_out() {
         assert_eq!(
             rg_db::ops::pipeline_ops::assign_job_with_mask_snapshot(
                 &f.db,
-                job.id,
+                &job,
                 runner,
                 "mask",
                 Some(&*hand_out),

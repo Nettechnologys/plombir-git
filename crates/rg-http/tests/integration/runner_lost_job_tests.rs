@@ -1526,6 +1526,59 @@ async fn a_cache_that_arrives_after_its_job_was_canceled_is_not_stored() {
     assert!(cached.is_empty(), "{cached:?}");
 }
 
+/// The bytes of an artifact are here already, and the job is canceled while the server
+/// reads them for their digest. A pipe in place of the file is read for as long as
+/// the test wants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_artifact_whose_job_is_canceled_while_it_is_read_is_not_published() {
+    let (base, db, repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
+    let extras = Extras {
+        artifact: true,
+        ..Extras::default()
+    };
+    let seeded = seed_with(&base, &db, "slow-digest", "echo deploy", extras).await;
+    let attempt = seeded.begin(&base).await;
+    let staging = rg_core::artifact::staging_directory(&repo_root, seeded.job_id);
+    std::fs::create_dir_all(&staging).unwrap();
+    let archive = staging.join("bundle.tar");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&archive)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo {}", archive.display());
+
+    let canceled_meanwhile = async {
+        let pipe = archive.clone();
+        // Opened once the server has begun to read.
+        let mut writer = tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new().write(true).open(pipe).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, seeded.pipeline_id)
+                .await
+                .unwrap()
+        );
+        // Whoever opens it from here on finds a file, and does not wait.
+        let file = staging.join("bytes");
+        std::fs::write(&file, "of a canceled run").unwrap();
+        std::fs::rename(&file, &archive).unwrap();
+        std::io::Write::write_all(&mut writer, b"of a canceled run").unwrap();
+    };
+    let publish = serde_json::json!({ "name": "bundle", "file_path": archive });
+    let (answer, ()) = tokio::join!(
+        seeded.report(&base, "artifacts", attempt, publish),
+        canceled_meanwhile
+    );
+    assert_eq!(answer, StatusCode::CONFLICT);
+    assert!(!archive.exists(), "the archive nobody publishes was left");
+    let published = rg_db::ops::artifact_ops::list_by_pipeline(&db, seeded.pipeline_id)
+        .await
+        .unwrap();
+    assert!(published.is_empty(), "{published:?}");
+}
+
 /// W5B-L3: the server ended the job as lost, and the same runner is at the next
 /// one when the process that had it reports after all.
 #[tokio::test]

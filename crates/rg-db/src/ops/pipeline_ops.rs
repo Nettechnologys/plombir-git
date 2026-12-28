@@ -3673,27 +3673,32 @@ async fn settle_runner_work(
 /// makes it.
 pub async fn assign_job(db: &DatabaseConnection, job_id: i64, runner_id: i64) -> Result<bool> {
     crate::ops::runner_ops::mark_polling_runner_online(db, runner_id).await?;
-    assign_job_with_snapshot(db, job_id, runner_id, None).await
+    let Some(job) = get_job(db, job_id).await? else {
+        return Ok(false);
+    };
+    assign_job_with_snapshot(db, &job, runner_id, None).await
 }
 
 /// Claim a job and persist its sealed log mask in the same conditional write.
 /// The runner must never receive secret values without the matching durable
 /// snapshot; a refused claim stores neither ownership nor the snapshot.
 ///
+/// `job` is the row that the answer to the runner was prepared from. The answer
+/// names the attempt after that of `job`, so the claim is refused when the job was
+/// handed out and came back since.
+///
 /// `hand_out` is what an agent run's job writes when it is handed out — its
 /// token ([`assign_agent_job`]); `None` for every other job.
 pub async fn assign_job_with_mask_snapshot(
     db: &DatabaseConnection,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: &str,
     hand_out: Option<HandOut<'_>>,
 ) -> Result<bool> {
     match hand_out {
-        Some(hand_out) => {
-            assign_agent_job(db, job_id, runner_id, encrypted_snapshot, hand_out).await
-        }
-        None => assign_job_with_snapshot(db, job_id, runner_id, Some(encrypted_snapshot)).await,
+        Some(hand_out) => assign_agent_job(db, job, runner_id, encrypted_snapshot, hand_out).await,
+        None => assign_job_with_snapshot(db, job, runner_id, Some(encrypted_snapshot)).await,
     }
 }
 
@@ -3709,35 +3714,32 @@ pub type HandOut<'a> = &'a HandOutFn;
 
 async fn assign_job_with_snapshot(
     db: &DatabaseConnection,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: Option<&str>,
 ) -> Result<bool> {
-    keep_log_of_a_lost_attempt(db, job_id).await?;
+    keep_log_of_a_lost_attempt(db, job.id).await?;
     // A variant of a matrix with `max-parallel` is claimed under the graph
     // lock: two pollers that both saw one slot left must not both take it.
-    let limited = match get_job(db, job_id).await? {
-        Some(job) => match job.matrix_max_parallel {
-            Some(limit) => {
-                let stage = get_stage_by_id(db, job.stage_id)
-                    .await?
-                    .with_context(|| format!("stage {} of job {job_id} is gone", job.stage_id))?;
-                Some((limit, job.matrix_group, stage))
-            }
-            None => None,
-        },
+    let limited = match job.matrix_max_parallel {
+        Some(limit) => {
+            let stage = get_stage_by_id(db, job.stage_id)
+                .await?
+                .with_context(|| format!("stage {} of job {} is gone", job.stage_id, job.id))?;
+            Some((limit, stage))
+        }
         None => None,
     };
     crate::contention::retry_transaction("claim a job", || async {
         let tx = db.begin().await.context("db: begin job claim")?;
         let claimed = async {
-            if let Some((limit, group, stage)) = &limited {
+            if let Some((limit, stage)) = &limited {
                 lock_graph_for_stage_transition(&tx, stage.id, stage.pipeline_id, "matrix claim")
                     .await?;
                 let has_room = crate::ops::pipeline_matrix_ops::below_max_parallel(
                     &tx,
                     stage.id,
-                    group.as_deref(),
+                    job.matrix_group.as_deref(),
                     *limit,
                 )
                 .await?;
@@ -3745,7 +3747,7 @@ async fn assign_job_with_snapshot(
                     return Ok(false);
                 }
             }
-            claim_pending_job(&tx, job_id, runner_id, encrypted_snapshot).await
+            claim_pending_job(&tx, job, runner_id, encrypted_snapshot).await
         }
         .await;
         end_claim(tx, claimed).await
@@ -3753,7 +3755,7 @@ async fn assign_job_with_snapshot(
     .await
 }
 
-/// Claim agent run job `job_id` for `runner_id`, as
+/// Claim agent run job `job` for `runner_id`, as
 /// [`assign_job_with_mask_snapshot`] does, and — only when this claim is the
 /// one that wins — run `hand_out` in the same transaction: the run's token is
 /// written there, so a poller that lost the claim never wrote one, and the
@@ -3765,19 +3767,19 @@ async fn assign_job_with_snapshot(
 /// deletes the token the first one wrote.
 async fn assign_agent_job(
     db: &DatabaseConnection,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: &str,
     hand_out: HandOut<'_>,
 ) -> Result<bool> {
     crate::contention::retry_transaction("claim an agent run job", || async {
-        let run = super::agent_run_ops::run_id_of_job(db, job_id).await?;
+        let run = super::agent_run_ops::run_id_of_job(db, job.id).await?;
         let tx = db.begin().await.context("db: begin agent run job claim")?;
         let claimed = async {
             if let Some(run_id) = run {
                 super::agent_run_ops::lock_run(&tx, run_id).await?;
             }
-            if !claim_pending_job(&tx, job_id, runner_id, Some(encrypted_snapshot)).await? {
+            if !claim_pending_job(&tx, job, runner_id, Some(encrypted_snapshot)).await? {
                 return Ok(false);
             }
             hand_out(&tx).await?;
@@ -3800,7 +3802,8 @@ async fn end_claim(tx: DatabaseTransaction, claimed: Result<bool>) -> Result<boo
     claimed
 }
 
-/// Give `job_id` to the runner, in a transaction that [`end_claim`] ends.
+/// Give `job`, still at the attempt it was read at, to the runner, in a transaction
+/// that [`end_claim`] ends.
 ///
 /// The runner's row is locked after the job's and has to be there, not `offline`.
 /// The request that asks for work stays open for up to five minutes, and the
@@ -3809,13 +3812,14 @@ async fn end_claim(tx: DatabaseTransaction, claimed: Result<bool>) -> Result<boo
 /// looks at its jobs once more after that ([`took_no_more`]).
 async fn claim_pending_job(
     db: &DatabaseTransaction,
-    job_id: i64,
+    job: &pipeline_job::Model,
     runner_id: i64,
     encrypted_snapshot: Option<&str>,
 ) -> Result<bool> {
     let now = chrono::Utc::now().naive_utc();
     let result = pipeline_job::Entity::update_many()
-        .filter(pipeline_job::Column::Id.eq(job_id))
+        .filter(pipeline_job::Column::Id.eq(job.id))
+        .filter(pipeline_job::Column::Attempt.eq(job.attempt))
         .filter(pipeline_job::Column::Status.eq("pending"))
         .filter(pipeline_job::Column::RunnerId.is_null())
         // A held job or a matrix placeholder is never anyone's to run, even
