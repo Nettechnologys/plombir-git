@@ -1461,6 +1461,17 @@ async fn exercise_embedded_ci_graph_transitions(
     )
     .await
     .expect("create embedded deploy job");
+    rg_db::ops::pipeline_ops::update_job_result(
+        db,
+        deploy_job.id,
+        "manual",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("leave the embedded deploy job to a person");
     rg_db::ops::pipeline_ops::update_pipeline_status(db, pipeline.id, "running", None, None)
         .await
         .expect("start embedded pipeline");
@@ -11301,8 +11312,8 @@ async fn a_gate_opens_only_where_the_pipeline_stands() {
     assert!(release("manual", pipeline_id, second.0, second.1[0]).await);
 
     // At once, over connections of their own. A play leaves the stage to the
-    // runner, so one goes through; an approval leaves the pipeline where it is
-    // until the last one, so all do.
+    // runner, so one goes through; an approval waits for no other job of its stage,
+    // so all do.
     for (gate, through) in [("manual", 1), ("waiting_approval", AT_ONCE)] {
         for _ in 0..5 {
             let (pipeline_id, stages) = gated(gate, AT_ONCE).await;

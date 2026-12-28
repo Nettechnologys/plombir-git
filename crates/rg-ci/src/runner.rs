@@ -152,6 +152,17 @@ enum StageOutcome {
     Interrupted,
 }
 
+/// What going through the jobs of a stage once came to.
+enum Walk {
+    /// This runner is to do no more of the stage.
+    Stopped(StageOutcome),
+    /// Every job has been looked at. `gate` is what the stage still waits for.
+    Through {
+        outcome: Outcome,
+        gate: Option<&'static str>,
+    },
+}
+
 /// What a stage or the pipeline comes to, the worse the greater
 /// ([`pipeline_ops::outcome_of_stage`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1561,16 +1572,95 @@ impl PipelineRunner {
             crate::follow_the_ended(self.post_push_context(&self.storage_root), &self.db, others);
         }
 
+        let mut turns = TurnsOfJobs::default();
+        let outcome = loop {
+            let (outcome, gate) = match self.walk_stage(stage, after_failure, &mut turns).await? {
+                Walk::Stopped(stopped) => return Ok(stopped),
+                Walk::Through { outcome, gate } => (outcome, gate),
+            };
+            let Some(gate) = gate else {
+                break outcome;
+            };
+            // The last job to finish may have parked the stage at its gate already,
+            // and somebody may have opened that since. Whoever opens one of a stage
+            // that is not parked leaves the job to this runner.
+            if pipeline_ops::pause_embedded_stage_at_gate(
+                &self.db_write,
+                self.pipeline_id,
+                stage.id,
+                gate,
+            )
+            .await?
+            {
+                tracing::info!(
+                    pipeline_id = self.pipeline_id,
+                    stage_id = stage.id,
+                    gate,
+                    "Pipeline paused at a gate"
+                );
+                return Ok(StageOutcome::Paused);
+            }
+            let goes_on = pipeline_ops::settle_stage_if_active(
+                &self.db_write,
+                stage.id,
+                "running",
+                None,
+                None,
+            )
+            .await?
+                && pipeline_ops::settle_pipeline_if_active(
+                    &self.db_write,
+                    self.pipeline_id,
+                    "running",
+                    None,
+                    None,
+                )
+                .await?;
+            if !goes_on {
+                return Ok(StageOutcome::Settled);
+            }
+        };
+
+        // The confirming write. On a stage that ran at least one job the last
+        // completion already rolled this stage — and, when it was the last
+        // stage, the pipeline — up inside that job's transaction, so this
+        // rewrites the status it already carries. It is still the only write
+        // for a stage whose jobs were all terminal in the snapshot (and for an
+        // empty one), which is why it carries the pipeline roll-up too rather
+        // than leaving a terminal stage under a running pipeline.
+        let stage_end = chrono::Utc::now().naive_utc();
+        let settled = pipeline_ops::settle_embedded_stage(
+            &self.db_write,
+            self.pipeline_id,
+            stage.id,
+            outcome.status(),
+            Some(stage_end),
+        )
+        .await?;
+        self.note_the_end(settled.pipeline_status.is_some());
+        if !settled.stage_settled {
+            return Ok(StageOutcome::Settled);
+        }
+
+        Ok(StageOutcome::Completed(outcome))
+    }
+
+    /// Go through the jobs of a stage once, for [`Self::run_stage`], and run those
+    /// that may run. While one waits for its turn in its concurrency group, a job
+    /// that somebody lets go meanwhile is run too.
+    async fn walk_stage(
+        &self,
+        stage: &rg_db::entities::pipeline_stage::Model,
+        after_failure: bool,
+        turns: &mut TurnsOfJobs,
+    ) -> Result<Walk> {
         let mut outcome = Outcome::Success;
         let mut gate = None;
-        // Expanding a matrix and deciding a held job park the stage at its gate
-        // like finishing a job does.
-        let mut settled_a_job = !matrices.is_empty() || !held.is_empty();
+        let mut at_gate = Vec::new();
         let jobs = pipeline_ops::list_jobs_by_stage(&self.db_write, stage.id).await?;
         let mut jobs = std::collections::VecDeque::from_iter(jobs.iter().map(|job| job.id));
         // How many of the last ones in a row had to wait for their turn.
         let mut put_off = 0;
-        let mut turns = TurnsOfJobs::default();
 
         while let Some(id) = jobs.pop_front() {
             // Re-read: a variant that failed under `strategy.fail-fast` has
@@ -1607,7 +1697,7 @@ impl PipelineRunner {
                     stage_id = stage.id,
                     "pipeline settled mid-stage — stopping before the next job"
                 );
-                return Ok(StageOutcome::Settled);
+                return Ok(Walk::Stopped(StageOutcome::Settled));
             }
             // A gate holds the stages after this one, not the jobs beside it.
             if matches!(job.status.as_str(), "manual" | "waiting_approval") {
@@ -1618,6 +1708,7 @@ impl PipelineRunner {
                         "waiting_approval"
                     });
                 }
+                at_gate.push(id);
                 continue;
             }
             if job.status != "pending" {
@@ -1640,12 +1731,11 @@ impl PipelineRunner {
                 )
                 .await?;
                 self.note_the_end(skipped.pipeline_status.is_some());
-                settled_a_job = true;
                 continue;
             }
-            match self.turn_of(job, &mut turns).await {
+            match self.turn_of(job, turns).await {
                 JobTurn::Come => put_off = 0,
-                JobTurn::Stopping => return Ok(StageOutcome::Interrupted),
+                JobTurn::Stopping => return Ok(Walk::Stopped(StageOutcome::Interrupted)),
                 JobTurn::NotYet => {
                     jobs.push_back(id);
                     put_off += 1;
@@ -1654,9 +1744,11 @@ impl PipelineRunner {
                         tokio::select! {
                             () = tokio::time::sleep(CONCURRENCY_GROUP_POLL) => {}
                             () = self.shutdown_requested() => {
-                                return Ok(StageOutcome::Interrupted);
+                                return Ok(Walk::Stopped(StageOutcome::Interrupted));
                             }
                         }
+                        jobs.extend(at_gate.drain(..));
+                        gate = None;
                     }
                     continue;
                 }
@@ -1669,7 +1761,7 @@ impl PipelineRunner {
                     job_id = job.id,
                     "server is stopping — not starting the next CI job"
                 );
-                return Ok(StageOutcome::Interrupted);
+                return Ok(Walk::Stopped(StageOutcome::Interrupted));
             }
 
             // And this is the one that matters: the signal is honoured *inside*
@@ -1686,7 +1778,7 @@ impl PipelineRunner {
                 biased;
                 () = self.shutdown_requested() => {
                     self.hand_job_back(job).await;
-                    return Ok(StageOutcome::Interrupted);
+                    return Ok(Walk::Stopped(StageOutcome::Interrupted));
                 }
                 of_job = self.run_and_record_job(job) => match of_job? {
                     Some(of_job) => of_job,
@@ -1695,62 +1787,15 @@ impl PipelineRunner {
                     None => {
                         self.say_it_has_stopped(job).await;
                         if !pipeline_ops::pipeline_is_active(&self.db, self.pipeline_id).await? {
-                            return Ok(StageOutcome::Settled);
+                            return Ok(Walk::Stopped(StageOutcome::Settled));
                         }
                         Outcome::Canceled
                     }
                 },
             };
-            settled_a_job = true;
             outcome = outcome.max(of_job);
         }
-
-        if let Some(gate) = gate {
-            // The last job of the walk to finish has already parked the stage
-            // at its gate, in its own transaction. Parking it again could undo
-            // a gate somebody has opened since.
-            if !settled_a_job
-                && !pipeline_ops::pause_embedded_stage_at_gate(
-                    &self.db_write,
-                    self.pipeline_id,
-                    stage.id,
-                    gate,
-                )
-                .await?
-            {
-                return Ok(StageOutcome::Settled);
-            }
-            tracing::info!(
-                pipeline_id = self.pipeline_id,
-                stage_id = stage.id,
-                gate,
-                "Pipeline paused at a gate"
-            );
-            return Ok(StageOutcome::Paused);
-        }
-
-        // The confirming write. On a stage that ran at least one job the last
-        // completion already rolled this stage — and, when it was the last
-        // stage, the pipeline — up inside that job's transaction, so this
-        // rewrites the status it already carries. It is still the only write
-        // for a stage whose jobs were all terminal in the snapshot (and for an
-        // empty one), which is why it carries the pipeline roll-up too rather
-        // than leaving a terminal stage under a running pipeline.
-        let stage_end = chrono::Utc::now().naive_utc();
-        let settled = pipeline_ops::settle_embedded_stage(
-            &self.db_write,
-            self.pipeline_id,
-            stage.id,
-            outcome.status(),
-            Some(stage_end),
-        )
-        .await?;
-        self.note_the_end(settled.pipeline_status.is_some());
-        if !settled.stage_settled {
-            return Ok(StageOutcome::Settled);
-        }
-
-        Ok(StageOutcome::Completed(outcome))
+        Ok(Walk::Through { outcome, gate })
     }
 
     /// Whether `job` may start now.

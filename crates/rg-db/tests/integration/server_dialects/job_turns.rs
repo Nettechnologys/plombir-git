@@ -676,3 +676,107 @@ async fn a_job_leaves_a_group_to_one_of_a_newer_commit_on_every_backend() {
         assert_eq!(repository.status(older).await, "pending");
     }
 }
+
+impl Repository {
+    /// Release a held job into `group` and leave it to somebody to approve.
+    async fn join_to_be_approved(&self, id: i64, group: &str) {
+        let held = self.job(id).await;
+        let joining = JobJoining {
+            joining: joining(group, false),
+            seen: None,
+            looks_again: false,
+        };
+        let released = release_deferred_job(&self.db, &held, Some(joining), |tx| async move {
+            let gated = pipeline_ops::update_job_result(
+                &tx,
+                id,
+                "waiting_approval",
+                None,
+                None,
+                None,
+                None,
+            );
+            let gated = gated.await;
+            (tx, gated)
+        })
+        .await
+        .expect("release a job to be approved");
+        assert!(matches!(released, Release::Released(_)), "{released:?}");
+    }
+
+    async fn approve(&self, id: i64) -> pipeline_ops::ApprovalRelease {
+        let pipeline_id = self.pipeline_of(id).await;
+        let stage_id = self.job(id).await.stage_id;
+        pipeline_ops::release_approved_job_and_resume_approval_chain(
+            &self.db,
+            pipeline_id,
+            stage_id,
+            id,
+        )
+        .await
+        .expect("approve a job")
+    }
+}
+
+/// W24JG-R1: a job is approved while another of its stage waits for the group it
+/// holds. The runner in the server, which is still at the stage then, is not told to
+/// leave.
+#[tokio::test]
+async fn a_job_is_approved_while_another_waits_for_its_group_on_every_backend() {
+    let fixture = fixture().await;
+    let repository = Repository::of(&fixture);
+    let (pipeline, jobs) = repository.pipeline(None, 2).await;
+    let stage = repository.job(jobs[0]).await.stage_id;
+    let waits = repository.job_in(&fixture.db, stage).await;
+    repository.join_to_be_approved(jobs[0], "deploy").await;
+    repository.join(waits, "deploy", false).await;
+    assert_eq!(repository.status(pipeline).await, "pending");
+    assert_eq!(repository.offered().await, Vec::<i64>::new());
+
+    let approved = repository.approve(jobs[0]).await;
+    assert!(
+        approved.released && !approved.resumed_pipeline,
+        "{approved:?}"
+    );
+    assert_eq!(repository.offered().await, [jobs[0]]);
+    let leaves = pipeline_ops::pause_embedded_stage_at_gate(
+        &fixture.db,
+        pipeline,
+        stage,
+        "waiting_approval",
+    );
+    assert!(!leaves.await.expect("ask to leave"));
+    assert!(!repository.approve(jobs[0]).await.released, "twice");
+    repository.finish(jobs[0]).await;
+    assert_eq!(repository.offered().await, [waits]);
+
+    // Not before its stage: what is ahead has not finished.
+    repository.release(jobs[1], None).await;
+    pipeline_ops::update_job_result(
+        &fixture.db,
+        jobs[1],
+        "waiting_approval",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("gate the job of the next stage");
+    assert!(!repository.approve(jobs[1]).await.released);
+    repository.finish(waits).await;
+    let next = repository.job(jobs[1]).await.stage_id;
+    assert!(
+        pipeline_ops::pause_initial_stage_at_manual(&fixture.db, pipeline, next)
+            .await
+            .expect("park the pipeline")
+    );
+    assert_eq!(repository.status(pipeline).await, "waiting_approval");
+    let approved = repository.approve(jobs[1]).await;
+    assert!(
+        approved.released && approved.resumed_pipeline,
+        "{approved:?}"
+    );
+    repository.finish(jobs[1]).await;
+    assert_eq!(repository.status(pipeline).await, "success");
+}

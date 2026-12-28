@@ -512,9 +512,12 @@ pub struct ApprovalRelease {
     pub resumed_pipeline: bool,
 }
 
-/// Release an approved job and, when it was the last gate, resume its graph.
-/// Nothing is released while the pipeline does not wait at the job's stage.
-/// [`MergeGroupOver`] when it waits there in vain.
+/// Release an approved job, and resume its graph if that waits for a person.
+/// Nothing is released before the pipeline has [come to](waits_at_stage) the job's
+/// stage. [`MergeGroupOver`] when it waits there in vain.
+///
+/// As on GitHub the job waits neither for the others of its stage nor for their
+/// approvals. One of them may wait for the concurrency group this one holds.
 pub async fn release_approved_job_and_resume_approval_chain(
     db: &DatabaseConnection,
     pipeline_id: i64,
@@ -528,12 +531,11 @@ pub async fn release_approved_job_and_resume_approval_chain(
             .context("db: begin approved job release transaction")?;
 
         let transition = async {
-            // Distinct approval jobs can be released concurrently. Serialize
-            // their "last waiting job" decision on the shared stage so two
-            // transactions cannot both observe the other's uncommitted gate
-            // and leave an otherwise-ready graph parked forever. SeaQuery
-            // omits FOR UPDATE on SQLite; the pipeline lock is an UPDATE there
-            // and provides serialization.
+            // Distinct approval jobs can be released concurrently, and a runner may
+            // be about to park the stage. Whether it is parked is read under the
+            // lock of the pipeline, so exactly one of them brings a runner to a
+            // parked one. SeaQuery omits FOR UPDATE on SQLite; the pipeline lock is
+            // an UPDATE there and provides serialization.
             let released = lock_graph_at_gate(
                 &tx,
                 stage_id,
@@ -550,7 +552,9 @@ pub async fn release_approved_job_and_resume_approval_chain(
                 });
             }
 
-            let resumed_pipeline = !stage_has_job_status(&tx, stage_id, "waiting_approval").await?;
+            let resumed_pipeline = get_stage_by_id(&tx, stage_id)
+                .await?
+                .is_some_and(|stage| stage.status == "waiting_approval");
             if resumed_pipeline {
                 resume_pipeline_state_chain_in_transaction(
                     &tx,
@@ -672,6 +676,11 @@ pub(crate) async fn lock_graph_for_stage_transition(
 /// The statuses of a stage or a pipeline that waits for a person.
 const GATE_STATUSES: [&str; 2] = ["manual", "waiting_approval"];
 
+/// Whether a stage or a pipeline with this status waits for a person.
+pub(crate) fn is_at_gate(status: &str) -> bool {
+    GATE_STATUSES.contains(&status)
+}
+
 /// Whether a pipeline with `stages` and this status waits for a person at
 /// `stage_id`, whose jobs wait in the status `gate`.
 ///
@@ -687,13 +696,32 @@ const GATE_STATUSES: [&str; 2] = ["manual", "waiting_approval"];
 /// gate the pipeline shows. The stages before it still run first
 /// ([`stage_is_reached`]). A pipeline that was sent on past a stage shows no gate
 /// at all; it waits at that stage once everything ahead has finished.
+///
+/// A job that waits for an approval may have it as soon as its stage is reached,
+/// while others of the stage are at work or wait: the stage shows the gate only when
+/// they are done, and one of them may wait for the concurrency group of this job.
 pub fn waits_at_stage(
     pipeline_status: &str,
     stages: &[pipeline_stage::Model],
     stage_id: i64,
     gate: &str,
 ) -> bool {
-    let is_at_gate = |status: &str| GATE_STATUSES.contains(&status);
+    let has_finished_ahead_of = |stage: &pipeline_stage::Model| {
+        stages
+            .iter()
+            .filter(|ahead| ahead.stage_order < stage.stage_order)
+            .all(|ahead| is_finished_pipeline_work(&ahead.status))
+    };
+    if gate == "waiting_approval"
+        && is_runnable_pipeline(pipeline_status)
+        && stages.iter().any(|stage| {
+            stage.id == stage_id
+                && is_active_pipeline_work(&stage.status)
+                && has_finished_ahead_of(stage)
+        })
+    {
+        return true;
+    }
     let Some(first) = stages
         .iter()
         .filter(|stage| is_at_gate(&stage.status))
@@ -702,11 +730,7 @@ pub fn waits_at_stage(
         return false;
     };
     let has_come_there = is_at_gate(pipeline_status)
-        || is_active_pipeline_work(pipeline_status)
-            && stages
-                .iter()
-                .filter(|ahead| ahead.stage_order < first.stage_order)
-                .all(|ahead| is_finished_pipeline_work(&ahead.status));
+        || is_active_pipeline_work(pipeline_status) && has_finished_ahead_of(first);
     has_come_there && first.id == stage_id && first.status == gate
 }
 
@@ -1425,20 +1449,6 @@ pub async fn get_job_log_slice(
         content: Some(content),
         total_length: Some(base.total_length),
     }))
-}
-
-pub async fn stage_has_job_status(
-    db: &impl ConnectionTrait,
-    stage_id: i64,
-    status: &str,
-) -> Result<bool> {
-    Ok(pipeline_job::Entity::find()
-        .filter(pipeline_job::Column::StageId.eq(stage_id))
-        .filter(pipeline_job::Column::Status.eq(status))
-        .count(db)
-        .await
-        .context("db: count jobs by stage status")?
-        > 0)
 }
 
 /// Update job result.
@@ -4884,6 +4894,11 @@ pub async fn skip_embedded_stage(
 /// still calling itself `running` advertises a gate on a run that looks busy,
 /// and the pause is not retryable afterwards: the runner's next pass sees a
 /// stage it has already moved.
+///
+/// `false`, and nothing written, when the runner is not to leave: the stage has a job
+/// to run, because somebody has opened a gate since the runner was there, or none of
+/// its jobs waits any more; or the stage has ended. Who opens a gate of a stage that is not
+/// parked relies on this and brings no other runner.
 pub async fn pause_embedded_stage_at_gate(
     db: &DatabaseConnection,
     pipeline_id: i64,
@@ -4897,7 +4912,14 @@ pub async fn pause_embedded_stage_at_gate(
         "embedded stage pause",
         |tx| async move {
             let step = async {
-                if !settle_stage_if_active(&tx, stage_id, gate_status, None, None).await? {
+                let statuses = statuses_in_stage(&tx, stage_id).await?;
+                if statuses.iter().any(|(status, _)| status == "pending")
+                    || !statuses.is_empty()
+                        && statuses
+                            .iter()
+                            .all(|(status, _)| is_finished_pipeline_work(status))
+                    || !settle_stage_if_active(&tx, stage_id, gate_status, None, None).await?
+                {
                     return Ok(false);
                 }
                 settle_pipeline_if_active(&tx, pipeline_id, gate_status, None, None).await?;

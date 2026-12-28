@@ -370,7 +370,9 @@ The name of an environment **the repository already has**, 1–255 characters, n
 control characters. If that environment is marked protected, the job waits for
 an approval instead of running. The approval can be given once the stages before
 it have finished; until then the pipeline page says what the job waits for, and
-the API answers `409`. The job reads that environment's
+the API answers `409`. It waits for nothing else of its stage: the job can be
+approved while others there run or wait, and runs once it has its own approval,
+whatever other approvals the pipeline still waits for. The job reads that environment's
 [secrets](#secrets-and-workload-identity), and its OIDC token names the
 environment instead of the ref.
 
@@ -837,7 +839,8 @@ deploy:
   process behind. Containers it stops itself. The first waiting job says in its
   log what it waits for; [A job that is interrupted](#a-job-that-is-interrupted)
   says what to do about it.
-- A pipeline that stopped at a `manual` job or an approval still holds its group.
+- A pipeline that stopped at a `manual` job or an approval still holds its group, and
+  so does a job of an Actions workflow that waits for an approval in a group of its own.
   Run the job, or cancel the pipeline, to let the next one start.
 
 ## How many pipelines one push starts

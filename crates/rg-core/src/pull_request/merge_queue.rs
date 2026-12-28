@@ -2471,9 +2471,16 @@ async fn merge_group_state(
         }
         // It stands until somebody approves or starts a job, and whatever comes
         // of that the group cannot pass any more. One still at work comes to
-        // its end by itself.
-        status @ ("manual" | "waiting_approval")
-            if rg_db::ops::pipeline_ops::has_failed_work(db, pipeline.id).await? =>
+        // its end by itself, but not when all that is left waits for a job to be
+        // approved.
+        status
+            if rg_db::ops::pipeline_ops::has_failed_work(db, pipeline.id).await?
+                && (matches!(status, "manual" | "waiting_approval")
+                    || rg_db::ops::pipeline_concurrency_ops::waits_only_for_an_approval(
+                        db,
+                        pipeline.id,
+                    )
+                    .await?) =>
         {
             let reason = format!(
                 "a job of merge-group pipeline #{} has failed, and the rest of it is {status}",
@@ -6705,6 +6712,105 @@ mod stuck_entry_tests {
                 "{waits}: the next pull request is verified"
             );
         }
+    }
+
+    /// W24JG-R1: nor when the pipeline shows no gate, because a job beside the one to
+    /// be approved waits for the concurrency group that one holds. Nobody may approve
+    /// a job of a failed group, so neither would ever go on.
+    #[tokio::test]
+    async fn a_failed_group_does_not_wait_for_a_job_behind_an_approval() {
+        use rg_db::ops::{pipeline_concurrency_ops, pipeline_condition_ops, pipeline_ops};
+
+        let (fixture, _) = two_queued("queue-failed-group").await;
+        let pass = || async {
+            process_repository_with_ci(
+                &fixture.db,
+                &fixture.repo_root,
+                &fixture.repository,
+                &ci(&PendingCi),
+            )
+            .await
+        };
+        assert!(pass().await.error.is_none());
+        let pipeline = first_entry(&fixture)
+            .await
+            .merge_group_pipeline_id
+            .expect("the group has a pipeline");
+        let stage = pipeline_ops::create_stage(&fixture.db, pipeline, "build", 0)
+            .await
+            .unwrap()
+            .id;
+        let mut jobs = Vec::new();
+        for name in ["test", "prod", "staging"] {
+            let job = pipeline_ops::create_job(
+                &fixture.db,
+                stage,
+                name,
+                "true",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            jobs.push(job.id);
+        }
+        let set_job = |id: i64, status: &'static str| {
+            pipeline_ops::update_job_result(&fixture.db, id, status, None, None, None, None)
+        };
+        for id in &jobs[1..] {
+            pipeline_condition_ops::set_deferred_condition(&fixture.db, *id, "{}")
+                .await
+                .unwrap();
+            let held = pipeline_ops::get_job(&fixture.db, *id)
+                .await
+                .unwrap()
+                .unwrap();
+            let joining = pipeline_concurrency_ops::JobJoining {
+                joining: pipeline_concurrency_ops::Joining {
+                    group: "deploy",
+                    cancel_in_progress: false,
+                    roll_up: true,
+                },
+                seen: None,
+                looks_again: false,
+            };
+            let released = pipeline_condition_ops::release_deferred_job(
+                &fixture.db,
+                &held,
+                Some(joining),
+                |tx| async move { (tx, Ok(())) },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                released,
+                pipeline_condition_ops::Release::Released(_)
+            ));
+        }
+        set_job(jobs[1], "waiting_approval").await.unwrap();
+        pipeline_ops::update_pipeline_status(&fixture.db, pipeline, "running", None, None)
+            .await
+            .unwrap();
+
+        set_job(jobs[0], "running").await.unwrap();
+        assert!(pass().await.done.failed.is_empty(), "nothing has failed");
+        set_job(jobs[0], "failed").await.unwrap();
+        // The one at the head of the group is at work.
+        set_job(jobs[1], "running").await.unwrap();
+        assert!(pass().await.done.failed.is_empty(), "still at work");
+        set_job(jobs[1], "waiting_approval").await.unwrap();
+        let run = pass().await;
+        assert!(run.error.is_none(), "{:?}", run.error);
+        assert_eq!(run.done.failed, vec![fixture.pr.id]);
+        assert_eq!(first_entry(&fixture).await.status, "failed");
     }
 
     /// card_b08d0e7e64a8: no approval brings back a branch, so what cannot be

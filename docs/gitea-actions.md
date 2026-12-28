@@ -2235,6 +2235,8 @@ jobs:
 - Every variant of a matrix comes to its group by itself. Of four variants of one
   group the first runs, then the last, and the two between them are canceled. A
   `matrix.NAME` in the group lets them all run.
+- A job that waits for an approval holds its group from then on. It can be approved
+  while others of its pipeline run, or wait for that group.
 - A job whose group is the one its own pipeline holds could never start, and fails
   with the reason. So does a job that would close a circle: its pipeline holds the
   group `a` and it waits for `b`, whose holder waits for `a`.

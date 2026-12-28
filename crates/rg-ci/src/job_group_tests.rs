@@ -21,7 +21,25 @@ struct Stand {
 
 impl Stand {
     async fn of(files: &[(&str, &str)], event: TestEvent<'_>) -> anyhow::Result<Self> {
-        let (db, first, repo_id, temp) = publish_workflows_for(files, &[], event).await?;
+        Self::with(files, &[], event).await
+    }
+
+    /// One whose environment `production` somebody has to approve jobs for.
+    async fn guarded(files: &[(&str, &str)], event: TestEvent<'_>) -> Self {
+        Self::with(files, &[("production", true)], event)
+            .await
+            .unwrap()
+    }
+
+    async fn with(
+        files: &[(&str, &str)],
+        environments: &[(&str, bool)],
+        event: TestEvent<'_>,
+    ) -> anyhow::Result<Self> {
+        let (db, first, repo_id, temp) = publish_workflows_for(files, environments, event).await?;
+        // Where the server looks for it when it brings a runner back by itself.
+        let owner = temp.path().join("step-owner");
+        std::fs::rename(owner.join("steps"), owner.join("steps.git")).unwrap();
         Ok(Self {
             db,
             repo_id,
@@ -32,6 +50,11 @@ impl Stand {
 
     /// Another pipeline of the same commit, for `event`.
     async fn another(&self, event: &str) -> i64 {
+        // Published only: the runner below is driven and awaited.
+        self.triggered(event, true).await
+    }
+
+    async fn triggered(&self, event: &str, external_runners: bool) -> i64 {
         let commit = pipeline_ops::get_pipeline(&self.db, self.first)
             .await
             .unwrap()
@@ -41,7 +64,7 @@ impl Stand {
             TriggerPipelineParams {
                 db: &self.db,
                 repo_root: self.temp.path(),
-                repo_path: &self.temp.path().join("step-owner/steps"),
+                repo_path: &self.temp.path().join("step-owner/steps.git"),
                 repo_id: self.repo_id,
                 commit_sha: &commit,
                 ref_name: "refs/heads/main",
@@ -53,9 +76,8 @@ impl Stand {
                 schedule: None,
                 triggered_by: None,
                 docker_enabled: false,
-                // Published only: the runner below is driven and awaited.
-                external_runners: true,
-                allow_host_runner: false,
+                external_runners,
+                allow_host_runner: true,
                 jwt_secret: Some("secret"),
                 encryption_key: Some("secret"),
                 external_url: None,
@@ -68,7 +90,7 @@ impl Stand {
     }
 
     fn runner(&self, pipeline_id: i64) -> PipelineRunner {
-        let repo_path = self.temp.path().join("step-owner/steps");
+        let repo_path = self.temp.path().join("step-owner/steps.git");
         let mut runner = PipelineRunner::new_local_only(
             self.db.clone(),
             self.temp.path(),
@@ -103,6 +125,106 @@ impl Stand {
         let pipeline = pipeline_ops::get_pipeline(&self.db, pipeline_id).await;
         statuses.insert(String::new(), pipeline.unwrap().unwrap().status);
         statuses
+    }
+
+    /// Decide a held job, which joins its group by that, as the runner in the server
+    /// does or as the server does for a registered one.
+    async fn decide(&self, pipeline_id: i64, name: &str, registered: bool) {
+        let job = self.jobs(pipeline_id).await.remove(name).unwrap();
+        let repo_path = self.temp.path().join("step-owner/steps.git");
+        crate::decide_deferred_condition(&self.db, &repo_path, &job, registered)
+            .await
+            .unwrap();
+    }
+
+    /// Approve a job, which has to be possible. A pipeline that waited for it goes on.
+    async fn approve(&self, pipeline_id: i64, name: &str, registered: bool) {
+        let job = self.jobs(pipeline_id).await.remove(name).unwrap();
+        assert_eq!(job.status, "waiting_approval", "{name}");
+        let release = pipeline_ops::release_approved_job_and_resume_approval_chain(
+            &self.db,
+            pipeline_id,
+            job.stage_id,
+            job.id,
+        )
+        .await
+        .unwrap();
+        assert!(release.released, "{name} cannot be approved");
+        if release.resumed_pipeline && !registered {
+            self.start(pipeline_id);
+        }
+    }
+
+    /// Everything a registered runner is given, until it is given nothing.
+    async fn poll(&self) {
+        use rg_db::ops::{pipeline_condition_ops, runner_ops};
+        let name = format!("runner-{}", uuid::Uuid::new_v4());
+        let (runner, _) =
+            runner_ops::register_runner(&self.db, None, self.repo_id, &name, "", None, None, None)
+                .await
+                .unwrap();
+        loop {
+            let held = pipeline_condition_ops::ready_deferred_conditions(&self.db, self.repo_id);
+            let held = held.await.unwrap();
+            // What is decided may have others to decide come after it.
+            let decided = !held.is_empty();
+            for job in held {
+                let repo_path = self.temp.path().join("step-owner/steps.git");
+                crate::decide_deferred_condition(&self.db, &repo_path, &job, true)
+                    .await
+                    .unwrap();
+            }
+            let next =
+                pipeline_ops::find_pending_job_matching_labels(&self.db, self.repo_id, &[]).await;
+            let Some(job) = next.unwrap() else {
+                if decided {
+                    continue;
+                }
+                return;
+            };
+            assert!(pipeline_ops::assign_job(&self.db, job.id, runner.id)
+                .await
+                .unwrap());
+            let now = chrono::Utc::now().naive_utc();
+            let job = pipeline_ops::get_job(&self.db, job.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(pipeline_ops::start_runner_job(&self.db, &job, now)
+                .await
+                .unwrap());
+            let job = pipeline_ops::get_job(&self.db, job.id)
+                .await
+                .unwrap()
+                .unwrap();
+            let ended = pipeline_ops::finish_runner_job(
+                &self.db,
+                runner.id,
+                &job,
+                "success",
+                Some(0),
+                None,
+                Some(now),
+            );
+            assert!(ended.await.unwrap().job_settled);
+        }
+    }
+
+    /// Until a pipeline has `status`.
+    async fn until_it_is(&self, pipeline_id: i64, status: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let now = self.statuses(pipeline_id).await;
+            if now[""] == status {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                let jobs = self.jobs(pipeline_id).await.into_values();
+                let logs: Vec<_> = jobs.map(|job| (job.name, job.log)).collect();
+                panic!("pipeline {pipeline_id} is not {status}: {now:?} {logs:?}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// Until the job `name` of a pipeline has `status`.
@@ -549,4 +671,122 @@ async fn variants_of_one_group_leave_the_first_and_the_last() {
         HashMap::from([("success", 2), ("canceled", 2)]),
         "{statuses:?}"
     );
+}
+
+/// W24JG-R1: a job that waits for an approval holds its group, and one beside it
+/// waits for the group. It is approved all the same, and both run, whichever runner
+/// has them.
+async fn a_job_is_approved_while_another_waits_for_its_group(registered: bool) {
+    let workflow = "on: push\njobs:\n  prod:\n    environment: production\n    concurrency: deploy\n    steps: [{ run: 'true' }]\n  staging:\n    concurrency: deploy\n    steps: [{ run: 'true' }]\n  beside:\n    steps: [{ run: 'true' }]\n  after:\n    needs: [prod, staging]\n    steps: [{ run: 'true' }]\n";
+    let stand = Stand::guarded(&[("build.yml", workflow)], TestEvent::on("push", None)).await;
+    for name in ["prod", "staging"] {
+        stand.decide(stand.first, name, registered).await;
+    }
+    if registered {
+        stand.poll().await;
+    } else {
+        stand.start(stand.first);
+    }
+    stand.until(stand.first, "beside", "success").await;
+    let now = stand.statuses(stand.first).await;
+    assert_eq!(now["staging"], "pending", "registered {registered}");
+
+    stand.approve(stand.first, "prod", registered).await;
+    if registered {
+        stand.poll().await;
+    }
+    stand.until_it_is(stand.first, "success").await;
+}
+
+#[tokio::test]
+async fn a_job_is_approved_while_another_waits_for_its_group_in_the_server() {
+    a_job_is_approved_while_another_waits_for_its_group(false).await;
+}
+
+#[tokio::test]
+async fn a_job_is_approved_while_another_waits_for_its_group_on_a_runner() {
+    a_job_is_approved_while_another_waits_for_its_group(true).await;
+}
+
+/// W24JG-R1, across two pipelines: each has a job that waits for an approval in the
+/// group a job of the other waits for.
+async fn pipelines_whose_jobs_wait_for_each_others_approval_go_on(registered: bool) {
+    let workflow = |event: &str, approved: &str, waits: &str| {
+        format!(
+            "on: {event}\njobs:\n  prod:\n    environment: production\n    concurrency: {approved}\n    \
+             steps: [{{ run: 'true' }}]\n  staging:\n    concurrency: {waits}\n    steps: [{{ run: 'true' }}]\n  \
+             beside:\n    steps: [{{ run: 'true' }}]\n"
+        )
+    };
+    let files = [
+        ("one.yml", workflow("push", "east", "west")),
+        ("two.yml", workflow("workflow_dispatch", "west", "east")),
+    ];
+    let files = [(files[0].0, &*files[0].1), (files[1].0, &*files[1].1)];
+    let stand = Stand::guarded(&files, TestEvent::on("push", None)).await;
+    let (one, two) = (stand.first, stand.another("workflow_dispatch").await);
+    for name in ["prod", "staging"] {
+        for pipeline in [one, two] {
+            stand.decide(pipeline, name, registered).await;
+        }
+    }
+    for pipeline in [one, two] {
+        if registered {
+            stand.poll().await;
+        } else {
+            stand.start(pipeline);
+        }
+        stand.until(pipeline, "beside", "success").await;
+    }
+    for (approved, freed) in [(one, two), (two, one)] {
+        assert_eq!(stand.statuses(freed).await["staging"], "pending");
+        stand.approve(approved, "prod", registered).await;
+        if registered {
+            stand.poll().await;
+        }
+        stand.until(freed, "staging", "success").await;
+    }
+    for pipeline in [one, two] {
+        stand.until_it_is(pipeline, "success").await;
+    }
+}
+
+#[tokio::test]
+async fn pipelines_whose_jobs_wait_for_each_others_approval_go_on_in_the_server() {
+    pipelines_whose_jobs_wait_for_each_others_approval_go_on(false).await;
+}
+
+#[tokio::test]
+async fn pipelines_whose_jobs_wait_for_each_others_approval_go_on_on_a_runner() {
+    pipelines_whose_jobs_wait_for_each_others_approval_go_on(true).await;
+}
+
+/// One of two jobs that wait for an approval runs once it has its own.
+async fn an_approved_job_does_not_wait_for_the_approval_of_another(registered: bool) {
+    let workflow = "on: push\njobs:\n  eu:\n    environment: production\n    concurrency: eu\n    steps: [{ run: 'true' }]\n  us:\n    environment: production\n    concurrency: us\n    steps: [{ run: 'true' }]\n";
+    let stand = Stand::guarded(&[("build.yml", workflow)], TestEvent::on("push", None)).await;
+    if registered {
+        stand.poll().await;
+    } else {
+        ended(stand.start(stand.first)).await;
+    }
+    for (name, then) in [("eu", "waiting_approval"), ("us", "success")] {
+        assert_eq!(stand.statuses(stand.first).await[""], "waiting_approval");
+        stand.approve(stand.first, name, registered).await;
+        if registered {
+            stand.poll().await;
+        }
+        stand.until(stand.first, name, "success").await;
+        stand.until_it_is(stand.first, then).await;
+    }
+}
+
+#[tokio::test]
+async fn an_approved_job_does_not_wait_for_the_approval_of_another_in_the_server() {
+    an_approved_job_does_not_wait_for_the_approval_of_another(false).await;
+}
+
+#[tokio::test]
+async fn an_approved_job_does_not_wait_for_the_approval_of_another_on_a_runner() {
+    an_approved_job_does_not_wait_for_the_approval_of_another(true).await;
 }

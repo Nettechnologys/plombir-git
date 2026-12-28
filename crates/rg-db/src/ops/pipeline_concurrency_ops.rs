@@ -655,6 +655,43 @@ pub async fn jobs_wait_for(
     Ok(holders)
 }
 
+/// Whether nothing more happens to a pipeline that shows no gate unless somebody
+/// approves a job of it: of the stage it has come to, one job waits for an approval
+/// and every other that is left waits for the group this pipeline holds with it.
+pub async fn waits_only_for_an_approval(
+    db: &impl ConnectionTrait,
+    pipeline_id: i64,
+) -> Result<bool> {
+    let stages = pipeline_ops::list_stages_by_pipeline(db, pipeline_id).await?;
+    let Some(stage) = stages
+        .iter()
+        .filter(|stage| pipeline_ops::is_active_pipeline_work(&stage.status))
+        .min_by_key(|stage| stage.stage_order)
+    else {
+        return Ok(false);
+    };
+    let left: Vec<(i64, String)> = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .column(pipeline_job::Column::Status)
+        .filter(pipeline_job::Column::StageId.eq(stage.id))
+        .filter(pipeline_job::Column::Status.is_in(ACTIVE_WORK_STATUSES))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: find what is left of a stage")?;
+    let (to_approve, others): (Vec<_>, Vec<_>) = left
+        .into_iter()
+        .partition(|(_, status)| status == "waiting_approval");
+    if to_approve.is_empty() || others.iter().any(|(_, status)| status != "pending") {
+        return Ok(false);
+    }
+    let holders = jobs_wait_for(db, others.iter().map(|(id, _)| *id)).await?;
+    Ok(others
+        .iter()
+        .all(|(id, _)| holders.get(id) == Some(&pipeline_id)))
+}
+
 /// A pipeline before `turn` in its group with a job left to stop.
 async fn left_to_stop_ahead_of(
     db: &impl ConnectionTrait,
