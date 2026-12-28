@@ -34,6 +34,7 @@ const LOOKUPS: &[&str] = &[
 const SCANNED: &[&str] = &[
     "rg-http/src",
     "rg-ssh/src",
+    "rg-core/src/branch_protection",
     "rg-core/src/issue",
     "rg-core/src/label",
     "rg-core/src/lfs",

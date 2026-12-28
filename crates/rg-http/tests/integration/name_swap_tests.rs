@@ -241,3 +241,26 @@ async fn a_review_is_one_of_the_repository_the_request_was_let_in_to() {
     ];
     assert_never_theirs(&f.db, f.ids, own, Vec::new()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_protection_rule_is_one_of_the_repository_the_request_was_let_in_to() {
+    let f = Fixture::new().await;
+    let mut rules = Vec::new();
+    for (repo, mark) in Fixture::marked() {
+        let rule = f
+            .make(
+                &format!("repos/alice/{repo}/branches/protection"),
+                serde_json::json!({ "branch_name": mark }),
+            )
+            .await;
+        rules.push(rule["id"].as_i64().unwrap());
+    }
+
+    let rule = |id: i64| f.get(&format!("branches/protection/{id}"));
+    let own = vec![
+        ("the rules", f.get("branches/protection")),
+        ("a rule", rule(rules[0])),
+    ];
+    let foreign = vec![("their rule", rule(rules[1]))];
+    assert_never_theirs(&f.db, f.ids, own, foreign).await;
+}

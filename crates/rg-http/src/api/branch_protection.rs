@@ -151,7 +151,6 @@ fn protection_details(response: &ProtectionResponse) -> serde_json::Value {
 pub async fn list_protections(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((owner, repo)): Path<(String, String)>,
     RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
     let viewer = super::auth::extract_user_id(&headers, &state.jwt_secret);
@@ -160,7 +159,7 @@ pub async fn list_protections(
         Err(error) => return error.into_response(),
     };
     let protections =
-        match rg_core::branch_protection::service::list_protections(&state.db, &owner, &repo).await
+        match rg_core::branch_protection::service::list_protections(&state.db, repository.id).await
         {
             Ok(protections) => protections,
             Err(e) => {
@@ -202,7 +201,7 @@ pub async fn list_protections(
 )]
 pub async fn create_protection(
     State(state): State<AppState>,
-    Path((owner, repo)): Path<(String, String)>,
+    Path((owner, _)): Path<(String, String)>,
     RepoAdmin {
         repo: repository,
         actor_id,
@@ -231,8 +230,7 @@ pub async fn create_protection(
     match rg_core::branch_protection::service::create_protection(
         &state.db,
         Some(actor_id),
-        &owner,
-        &repo,
+        repository.id,
         req.branch_name,
         req.require_pr,
         req.require_status_check,
@@ -261,9 +259,8 @@ pub async fn create_protection(
             }
             Err(e) => AppError::from(e).into_response(),
         },
-        // An already-protected branch stays 400 (typed in the service), an
-        // unknown repository is the 404 `resolve_repo` reports, and the insert
-        // failing is a 5xx — all three were 400.
+        // An already-protected branch is the caller's (typed in the service), and
+        // the insert failing is a 5xx — both were 400.
         Err(e) => AppError::from(e).into_response(),
     }
 }
@@ -289,7 +286,7 @@ pub async fn create_protection(
 pub async fn get_protection(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((owner, repo, id)): Path<(String, String, i64)>,
+    Path((_, _, id)): Path<(String, String, i64)>,
     RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
     let viewer = super::auth::extract_user_id(&headers, &state.jwt_secret);
@@ -297,7 +294,7 @@ pub async fn get_protection(
         Ok(writer) => writer,
         Err(error) => return error.into_response(),
     };
-    match rg_core::branch_protection::service::get_protection_for_repo(&state.db, &owner, &repo, id)
+    match rg_core::branch_protection::service::get_protection_for_repo(&state.db, repository.id, id)
         .await
     {
         Ok(protection) => match named_response(&state.db, protection).await {
@@ -330,7 +327,7 @@ pub async fn get_protection(
 )]
 pub async fn update_protection(
     State(state): State<AppState>,
-    Path((owner, repo, id)): Path<(String, String, i64)>,
+    Path((owner, _, id)): Path<(String, String, i64)>,
     RepoAdmin {
         repo: repository,
         actor_id,
@@ -360,8 +357,7 @@ pub async fn update_protection(
     };
     match rg_core::branch_protection::service::update_protection_for_repo(
         &state.db,
-        &owner,
-        &repo,
+        repository.id,
         id,
         Some(actor_id),
         req.require_pr,
@@ -417,7 +413,7 @@ pub async fn update_protection(
 )]
 pub async fn delete_protection(
     State(state): State<AppState>,
-    Path((owner, repo, id)): Path<(String, String, i64)>,
+    Path((owner, _, id)): Path<(String, String, i64)>,
     RepoAdmin {
         repo: repository,
         actor_id,
@@ -435,7 +431,9 @@ pub async fn delete_protection(
     // lookup is the same one the delete performs, so a rule that is missing or
     // another repository's is refused here with the same 404.
     let removed = match rg_core::branch_protection::service::get_protection_for_repo(
-        &state.db, &owner, &repo, id,
+        &state.db,
+        repository.id,
+        id,
     )
     .await
     {
@@ -445,8 +443,7 @@ pub async fn delete_protection(
     let branch_name = removed.branch_name.clone();
     match rg_core::branch_protection::service::delete_protection_for_repo(
         &state.db,
-        &owner,
-        &repo,
+        repository.id,
         id,
         Some(actor_id),
     )

@@ -141,13 +141,12 @@ async fn a_protection_rule_that_could_not_be_read_is_not_a_pending_merge() {
 #[tokio::test]
 async fn a_rule_that_refused_is_still_a_pending_merge_in_its_own_words() {
     let directory = tempfile::tempdir().expect("temp dir");
-    let (db, _repo) = setup(directory.path()).await;
+    let (db, repo) = setup(directory.path()).await;
 
     rg_core::branch_protection::service::create_protection(
         &db,
         None,
-        "automerger",
-        "auto",
+        repo.id,
         "main".to_string(),
         true,
         false,

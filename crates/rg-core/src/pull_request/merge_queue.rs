@@ -4582,8 +4582,7 @@ mod branch_protection_check_failure_tests {
         crate::branch_protection::service::create_protection(
             &fixture.db,
             None,
-            &fixture.owner.username,
-            &fixture.repository.name,
+            fixture.repository.id,
             "main".to_string(),
             true,
             false,
@@ -6841,8 +6840,7 @@ mod stuck_entry_tests {
             crate::branch_protection::service::create_protection(
                 &fixture.db,
                 None,
-                &fixture.owner.username,
-                &fixture.repository.name,
+                fixture.repository.id,
                 "protected".to_string(),
                 true,
                 false,
@@ -6954,8 +6952,7 @@ mod stuck_entry_tests {
         crate::branch_protection::service::create_protection(
             &fixture.db,
             None,
-            &fixture.owner.username,
-            &fixture.repository.name,
+            fixture.repository.id,
             "main".to_string(),
             true,
             false,

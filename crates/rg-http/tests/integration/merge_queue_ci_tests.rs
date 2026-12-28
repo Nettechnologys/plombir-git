@@ -2757,8 +2757,7 @@ async fn a_pipeline_with_a_job_its_group_canceled_is_no_success() {
     rg_core::branch_protection::service::create_protection(
         &fixture.db,
         None,
-        owner,
-        "group",
+        fixture.repo_id,
         "main".to_string(),
         true,
         true,

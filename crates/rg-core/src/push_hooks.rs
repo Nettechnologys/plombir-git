@@ -3168,8 +3168,7 @@ mod tests {
         crate::branch_protection::service::create_protection(
             &db,
             None,
-            &target.owner,
-            &target.name,
+            target.repo_id,
             "release/*".to_string(),
             false,
             false,
@@ -3506,8 +3505,7 @@ mod tests {
             crate::branch_protection::service::create_protection(
                 &db,
                 None,
-                &target.owner,
-                &target.name,
+                target.repo_id,
                 pattern.to_string(),
                 require_status_check,
                 require_status_check,
@@ -3608,8 +3606,7 @@ mod tests {
         crate::branch_protection::service::create_protection(
             &db,
             None,
-            &target.owner,
-            &target.name,
+            target.repo_id,
             "main".to_string(),
             true,
             true,
@@ -3721,8 +3718,7 @@ mod tests {
         crate::branch_protection::service::create_protection(
             &db,
             None,
-            &target.owner,
-            &target.name,
+            target.repo_id,
             "main".to_string(),
             true,
             true,

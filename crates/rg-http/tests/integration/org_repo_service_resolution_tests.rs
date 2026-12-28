@@ -540,11 +540,7 @@ fn rg_core_resolve_repo_helpers_delegate_to_the_namespace_canon() {
     helpers.sort();
     assert_eq!(
         helpers,
-        [
-            "branch_protection/service.rs",
-            "collaborator/service.rs",
-            "pull_request/service.rs",
-        ],
+        ["collaborator/service.rs", "pull_request/service.rs",],
         "the services that look their repository up by name are not these: one that \
          takes the repository from its caller leaves the list, and none joins it"
     );
