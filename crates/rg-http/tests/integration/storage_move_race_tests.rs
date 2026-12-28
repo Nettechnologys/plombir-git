@@ -2066,3 +2066,129 @@ async fn a_layer_a_push_found_is_there_when_its_manifest_comes() {
     assert_eq!(pushed, 201, "{summary}");
     assert_eq!(fixture.pull("app", &found_layer).await, [200, 200]);
 }
+
+/// A repository of one commit that `app` knows nothing of, to be pushed to it.
+fn commit_to_push() -> tempfile::TempDir {
+    let work = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["commit", "--quiet", "--allow-empty", "-m", "a commit"],
+    ] {
+        let (done, said) = git(work.path(), args);
+        assert!(done, "git {args:?}: {said}");
+    }
+    work
+}
+
+fn git(cwd: &Path, args: &[&str]) -> (bool, String) {
+    let output = rg_git::cli_gateway::global_gateway()
+        .as_ref()
+        .unwrap()
+        .run_with_env(
+            args,
+            Some(cwd),
+            &[
+                ("GIT_AUTHOR_NAME", OWNER),
+                ("GIT_AUTHOR_EMAIL", "mover@example.com"),
+                ("GIT_COMMITTER_NAME", OWNER),
+                ("GIT_COMMITTER_EMAIL", "mover@example.com"),
+                ("GIT_TERMINAL_PROMPT", "0"),
+            ],
+        )
+        .unwrap();
+    (output.success(), output.stderr_str().to_string())
+}
+
+impl Fixture {
+    /// Push what is in `work` to the branch `arrived` of the repository `app`.
+    /// Answers whether git was content, and what it said.
+    fn push(&self, work: &tempfile::TempDir) -> tokio::task::JoinHandle<(bool, String)> {
+        let host = self.app.base.strip_prefix("http://").unwrap();
+        let to = format!("http://{OWNER}:{}@{host}/{OWNER}/app.git", self.token);
+        let work = work.path().to_path_buf();
+        tokio::task::spawn_blocking(move || git(&work, &["push", &to, "HEAD:refs/heads/arrived"]))
+    }
+
+    async fn has_arrived(&self, repo: &str) -> bool {
+        let branches = self
+            .api(reqwest::Method::GET, &format!("{repo}/branches"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(branches.status(), 200);
+        branches.text().await.unwrap().contains("arrived")
+    }
+}
+
+/// card_31b9196610b7: a push is written to the directory of a name. The name stays
+/// with the repository whose access was checked until the refs are written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_goes_to_the_repository_whose_access_was_checked() {
+    use rg_core::operation_lock::{take, take_if_free, Subject};
+
+    let fixture = Fixture::new().await;
+    for repo in ["app", "other"] {
+        create_initialised_repo(&fixture.app.base, &fixture.token, repo).await;
+    }
+    let root = &fixture.app.repo_root;
+    let app = fixture.repo_id("app").await;
+    // The pack of the push waits for this one, and everything before it is done.
+    let cleaning = take(root, Subject::Objects(app)).await.unwrap();
+    let work = commit_to_push();
+    let push = fixture.push(&work);
+    for _ in 0..100 {
+        let free = take_if_free(root, Subject::Repository(app)).await.unwrap();
+        if free.is_none() {
+            break;
+        }
+        drop(free);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let moved = fixture.moves_away_for_another().await;
+    drop(cleaning);
+    let (pushed, said) = push.await.unwrap();
+    assert!(pushed, "{said}");
+    let (ours, others) = if moved {
+        ("moved", "app")
+    } else {
+        ("app", "other")
+    };
+    assert!(
+        !fixture.has_arrived(others).await,
+        "the push is in another repository"
+    );
+    assert!(fixture.has_arrived(ours).await);
+
+    // And it is in nobody's way once it is done.
+    if !moved {
+        assert!(fixture.moves_away_for_another().await);
+        assert!(fixture.has_arrived("moved").await);
+    }
+}
+
+/// A push that meets a rename waits for it a while, and can be repeated as it is
+/// when that was not enough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_waits_for_a_rename_under_way() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let app = fixture.repo_id("app").await;
+    let work = commit_to_push();
+    let renaming = take(&fixture.app.repo_root, Subject::Repository(app))
+        .await
+        .unwrap();
+    let (pushed, said) = fixture.push(&work).await.unwrap();
+    assert!(!pushed && said.contains("503"), "{said}");
+    assert!(!fixture.has_arrived("app").await);
+
+    let push = fixture.push(&work);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(!push.is_finished(), "the push did not wait");
+    drop(renaming);
+    let (pushed, said) = push.await.unwrap();
+    assert!(pushed, "{said}");
+    assert!(fixture.has_arrived("app").await);
+}

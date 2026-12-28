@@ -1588,7 +1588,7 @@ pub(crate) async fn handle_git_upload_pack(
 
     let session = match acquire_git_session(state.git_sessions, actor_id, &headers, "upload-pack") {
         Ok(permit) => permit,
-        Err(saturated) => return git_busy_response(saturated),
+        Err(saturated) => return git_busy_response(&saturated),
     };
 
     stream_upload_pack_response(
@@ -1627,15 +1627,37 @@ pub(crate) fn acquire_git_session(
         })
 }
 
-/// The answer to a git session [`acquire_git_session`] found no place for.
-fn git_busy_response(saturated: rg_core::git_sessions::GitSessionsSaturated) -> Response {
+/// The answer to a push whose repository could not be kept where it is: it is gone,
+/// or somebody has it to themselves for longer than a push waits.
+fn refused_storage(error: &anyhow::Error, actor_id: Option<i64>) -> Response {
+    if error.is::<rg_core::error::NotFound>() {
+        return missing_git_repository(actor_id).into_response();
+    }
+    if error.is::<rg_core::operation_lock::RepositoryInUse>()
+        || error.is::<rg_core::error::TryAgain>()
+    {
+        if let Some(message) = rg_core::error::client_facing_message(error) {
+            return git_busy_response(&message);
+        }
+    }
+    (
+        git_db_status(error),
+        [(header::CONTENT_TYPE, "text/plain")],
+        Body::from(git_failure_body("keep the repository in place", error)),
+    )
+        .into_response()
+}
+
+/// The answer to a request that can be repeated as it is in a moment, one that
+/// [`acquire_git_session`] found no place for among them.
+fn git_busy_response(reason: &dyn std::fmt::Display) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [
             (header::CONTENT_TYPE, "text/plain"),
             (header::RETRY_AFTER, GIT_SESSION_RETRY_AFTER_SECS),
         ],
-        Body::from(format!("{saturated}\n")),
+        Body::from(format!("{reason}\n")),
     )
         .into_response()
 }
@@ -1744,6 +1766,22 @@ pub(crate) async fn handle_git_receive_pack(
                 .into_response();
         }
     };
+    // Nobody renames the repository from here until its refs are written. The name
+    // of the request is looked up once more under the lock, so `repo_path` is the
+    // directory of the repository whose access is checked.
+    let in_place = match rg_core::repo::service::keep_storage_for_upload(
+        &state.db,
+        &state.repo_root,
+        repo_model.id,
+    )
+    .await
+    {
+        Ok(place) => place.lock,
+        Err(error) => {
+            let actor_id = credential.as_ref().map(|credential| credential.user_id);
+            return refused_storage(&error, actor_id);
+        }
+    };
     let (credential, repo_model) = match authorize_staged_git_request(
         &state,
         &headers,
@@ -1779,7 +1817,7 @@ pub(crate) async fn handle_git_receive_pack(
     let session = match acquire_git_session(state.git_sessions, actor_id, &headers, "receive-pack")
     {
         Ok(permit) => permit,
-        Err(saturated) => return git_busy_response(saturated),
+        Err(saturated) => return git_busy_response(&saturated),
     };
 
     // One operation from the first Git process to the hook hand-off. The refs
@@ -1810,12 +1848,14 @@ pub(crate) async fn handle_git_receive_pack(
 
             let received = match with_git_timeout(
                 state.git_stream_timeout_secs,
-                rg_git::protocol::receive_pack::handle_receive_pack_http_with_rejections(
-                    &repo_path,
-                    file,
-                    &mut buf_writer,
-                    push_policy,
-                    &applied,
+                in_place.scope(
+                    rg_git::protocol::receive_pack::handle_receive_pack_http_with_rejections(
+                        &repo_path,
+                        file,
+                        &mut buf_writer,
+                        push_policy,
+                        &applied,
+                    ),
                 ),
             )
             .await
@@ -1830,6 +1870,7 @@ pub(crate) async fn handle_git_receive_pack(
                 // What is left is the client's report-status, and whether that reaches
                 // it decides the status code, *not* whether the hooks run.
                 Ok(outcome) => {
+                    drop(in_place);
                     let (ref_updates, response) =
                         finish_landed_receive_pack(outcome, buf_writer, reader_task).await;
                     record_token_push_denials(
@@ -1891,6 +1932,7 @@ pub(crate) async fn handle_git_receive_pack(
                     // The refs may be on their way right now: that step is not
                     // cancelled with the handler (card_bad1d1a2ca97).
                     applied.settled().await;
+                    drop(in_place);
                     let (landed, response) = split_failed_receive_pack(failure, &applied);
                     if let Some(ref_updates) = landed {
                         tracing::warn!(
