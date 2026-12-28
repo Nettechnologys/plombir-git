@@ -3819,7 +3819,8 @@ pub async fn upload_cache(
 /// as a check that said no.
 ///
 /// Every request about a job comes through here, and is a word about it
-/// ([`keep_alive`]).
+/// ([`keep_alive`]). Here and in what is built on it the job comes without its log:
+/// `log` is `None`, whatever the row has.
 pub(crate) async fn assigned_job(
     state: &AppState,
     runner_id: i64,
