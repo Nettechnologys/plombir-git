@@ -2084,6 +2084,7 @@ impl GroupRun {
         let now = chrono::Utc::now();
         rg_db::ops::ci_environment_ops::create_with_approvers(
             &fixture.db,
+            None,
             rg_db::entities::ci_environment::ActiveModel {
                 repo_id: sea_orm::Set(fixture.repo_id),
                 name: sea_orm::Set("production".into()),

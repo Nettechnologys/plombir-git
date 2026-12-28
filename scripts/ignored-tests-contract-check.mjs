@@ -404,6 +404,8 @@ function readInvocation(words, where) {
   if (sub !== 'test' && !nextest) return null;
 
   const args = words.slice(start + (nextest ? 3 : 2));
+  // Builds the tests and runs none.
+  if (args.includes('--no-run')) return null;
   const dash = args.indexOf('--');
   const cargoArgs = dash < 0 ? args : args.slice(0, dash);
   const harnessArgs = dash < 0 ? [] : args.slice(dash + 1);

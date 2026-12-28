@@ -14,6 +14,7 @@ use sea_orm::*;
 
 use super::{org_ops, user_ops};
 use crate::entities::{repo_collaborator, repository, user};
+use crate::user_grants;
 
 /// Whoever asked for the write may not, or not any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -25,6 +26,69 @@ pub enum NotAdministrator {
     /// The words of the routes that only an administrator of the instance may use.
     #[error("admin required")]
     Instance,
+    #[error("only the repository owner can do this")]
+    Owner,
+}
+
+/// Who asks for a change of a repository, and the right it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asker {
+    Administrator(i64),
+    Owner(i64),
+}
+
+impl Asker {
+    pub fn user_id(self) -> i64 {
+        match self {
+            Self::Administrator(id) | Self::Owner(id) => id,
+        }
+    }
+}
+
+/// [`NotAdministrator`] if `by` has not the right any more to change `repo_id` in
+/// `transaction`, which holds `org_id`, the organization the repository is in, and is
+/// the writer on SQLite.
+pub(super) async fn ask_again(
+    transaction: &DatabaseTransaction,
+    repo_id: i64,
+    org_id: Option<i64>,
+    by: Asker,
+) -> Result<()> {
+    lock_repository(transaction, repo_id).await?;
+    lock_grant(transaction, repo_id, by.user_id()).await?;
+    let repo = repository::Entity::find_by_id(repo_id)
+        .filter(repository::Column::DeletedAt.is_null())
+        .one(transaction)
+        .await
+        .context("db: read the repository that is written to")?
+        // One that moved to another organization meanwhile: that one is not locked.
+        .filter(|repo| repo.org_id == org_id);
+    let allowed = match (repo, by) {
+        (None, _) => false,
+        (Some(repo), Asker::Administrator(id)) => administers(transaction, &repo, id).await?,
+        (Some(repo), Asker::Owner(id)) => match repo.org_id {
+            Some(org_id) => org_ops::role_lacking(transaction, org_id, id, true)
+                .await?
+                .is_none(),
+            None => repo.owner_id == id,
+        },
+    };
+    match (allowed, by) {
+        (true, _) => Ok(()),
+        (false, Asker::Administrator(_)) => Err(NotAdministrator::Repository.into()),
+        (false, Asker::Owner(_)) => Err(NotAdministrator::Owner.into()),
+    }
+}
+
+/// The organization to lock for a write to `repo_id`. It only says that, and is asked
+/// for outside the transaction: the first plain read in one fixes what MySQL shows to
+/// all the later ones.
+pub(super) async fn organization_of(db: &DatabaseConnection, repo_id: i64) -> Result<Option<i64>> {
+    let repo = repository::Entity::find_by_id(repo_id)
+        .one(db)
+        .await
+        .context("db: find the organization of a repository")?;
+    Ok(repo.and_then(|repo| repo.org_id))
 }
 
 /// Begin a transaction that writes into repository `repo_id` for `by`, an
@@ -35,19 +99,28 @@ pub async fn begin_in_repository(
     repo_id: i64,
     by: Option<i64>,
 ) -> Result<DatabaseTransaction> {
+    begin_naming(db, repo_id, by, &[]).await
+}
+
+/// [`begin_in_repository`] for a write that names the accounts `named`, which it holds
+/// from here on as well: accounts come before the repository
+/// ([`crate::namespace_locks`]), and a row that names one locks it. The author of a key
+/// or a webhook is named in it, so `by` is among them.
+pub(super) async fn begin_naming(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    by: Option<i64>,
+    named: &[i64],
+) -> Result<DatabaseTransaction> {
     let Some(by) = by else {
-        return db
+        let transaction = db
             .begin()
             .await
-            .context("db: begin a write to a repository");
+            .context("db: begin a write to a repository")?;
+        user_grants::lock_principals(&transaction, named).await?;
+        return Ok(transaction);
     };
-    // Only says which organization to lock, and outside the transaction: the
-    // first plain read in one fixes what MySQL shows to all the later ones.
-    let org_id = repository::Entity::find_by_id(repo_id)
-        .one(db)
-        .await
-        .context("db: find the organization of a repository")?
-        .and_then(|repo| repo.org_id);
+    let org_id = organization_of(db, repo_id).await?;
     let transaction = db
         .begin()
         .await
@@ -55,20 +128,9 @@ pub async fn begin_in_repository(
     if let Some(org_id) = org_id {
         org_ops::lock_org(&transaction, org_id).await?;
     }
-    lock_repository(&transaction, repo_id).await?;
-    lock_grant(&transaction, repo_id, by).await?;
-    let repo = repository::Entity::find_by_id(repo_id)
-        .filter(repository::Column::DeletedAt.is_null())
-        .one(&transaction)
-        .await
-        .context("db: read the repository that is written to")?;
-    // One that moved to another organization meanwhile: that one is not locked.
-    let allowed = match repo.filter(|repo| repo.org_id == org_id) {
-        Some(repo) => administers(&transaction, &repo, by).await?,
-        None => false,
-    };
-    if !allowed {
-        return refused(transaction, NotAdministrator::Repository.into()).await;
+    user_grants::lock_principals(&transaction, &[named, &[by]].concat()).await?;
+    if let Err(refusal) = ask_again(&transaction, repo_id, org_id, Asker::Administrator(by)).await {
+        return refused(transaction, refusal).await;
     }
     Ok(transaction)
 }

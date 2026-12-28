@@ -195,6 +195,16 @@ async fn handler_inputs_reach_the_published_openapi_document() {
             &["revoke_left_access"][..],
         ),
         (
+            "post",
+            "/repos/{owner}/{name}/transfer",
+            &["revoke_left_access"][..],
+        ),
+        (
+            "get",
+            "/repos/{owner}/{name}/transfer/left-access",
+            &["new_owner"][..],
+        ),
+        (
             "get",
             "/repos/{owner}/{name}/collaborators/{id}/left-access",
             &["permission"][..],

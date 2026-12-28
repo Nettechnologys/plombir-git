@@ -265,6 +265,7 @@ async fn deleting_a_mirror_refuses_while_a_sync_is_in_flight() {
     assert_eq!(
         rg_db::ops::mirror_ops::delete_by_id_unless_syncing(
             &db,
+            None,
             mirror.id,
             repo_id,
             stale_before()

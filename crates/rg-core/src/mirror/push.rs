@@ -171,6 +171,7 @@ fn accept_remote(
 /// Add a push mirror to a repository.
 pub async fn create_push_mirror(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     new: NewPushMirror,
     transport_policy: MirrorTransportPolicy,
@@ -211,7 +212,7 @@ pub async fn create_push_mirror(
             timed_out_passes: Set(0),
             lease_token: Set(None),
             lease_acquired_at: Set(None),
-            created_by_id: Set(rg_db::notification::current_actor_id()),
+            created_by_id: Set(by),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()
@@ -229,9 +230,10 @@ fn not_found() -> anyhow::Error {
     crate::error::not_found("push mirror")
 }
 
-/// Change a push mirror's settings.
+/// Change a push mirror's settings for `by`, an administrator of the repository.
 pub async fn update_push_mirror(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     id: i64,
     changes: PushMirrorChanges,
@@ -324,7 +326,7 @@ pub async fn update_push_mirror(
         model.next_sync_at = Set(Some(rg_db::ops::push_mirror_ops::due_now()));
     }
     model.updated_at = Set(Utc::now());
-    let updated = rg_db::ops::push_mirror_ops::update(db, model).await?;
+    let updated = rg_db::ops::push_mirror_ops::update(db, by, model).await?;
     wake_scheduler();
     Ok(updated)
 }
@@ -363,8 +365,13 @@ pub async fn push_mirror_activity(
         .collect())
 }
 
-pub async fn delete_push_mirror(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<()> {
-    if rg_db::ops::push_mirror_ops::delete_for_repo(db, repo_id, id).await? {
+pub async fn delete_push_mirror(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
+    id: i64,
+) -> Result<()> {
+    if rg_db::ops::push_mirror_ops::delete_for_repo(db, by, repo_id, id).await? {
         Ok(())
     } else {
         Err(not_found())
@@ -1417,9 +1424,16 @@ mod tests {
         let mut new = new_mirror("https://github.example/org/repo.git");
         new.username = Some("mirror-bot".into());
         new.password = Some("s3cret".into());
-        let mirror = create_push_mirror(&db, repo_id, new, MirrorTransportPolicy::default(), KEY)
-            .await
-            .unwrap();
+        let mirror = create_push_mirror(
+            &db,
+            None,
+            repo_id,
+            new,
+            MirrorTransportPolicy::default(),
+            KEY,
+        )
+        .await
+        .unwrap();
         let change = |url: &str, password: Option<&str>| PushMirrorChanges {
             url: Some(url.to_string()),
             password: password.map(str::to_string),
@@ -1428,6 +1442,7 @@ mod tests {
 
         let error = update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             change("https://collector.example/org/repo.git", None),
@@ -1440,6 +1455,7 @@ mod tests {
 
         let moved = update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             change("https://github.example/org/renamed.git", None),
@@ -1452,6 +1468,7 @@ mod tests {
 
         let rehomed = update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             change("https://collector.example/org/repo.git", Some("")),
@@ -1516,6 +1533,7 @@ mod tests {
         let repo_id = seeded_repo(&db).await;
         let mirror = create_push_mirror(
             &db,
+            None,
             repo_id,
             new_mirror("https://mirror-bot:s3cret@example.com/org/repo.git"),
             MirrorTransportPolicy::default(),
@@ -1545,6 +1563,7 @@ mod tests {
         let repo_id = seeded_repo(&db).await;
         let mirror = create_push_mirror(
             &db,
+            None,
             repo_id,
             new_mirror("https://example.com/org/repo.git"),
             MirrorTransportPolicy::default(),
@@ -1617,6 +1636,7 @@ mod tests {
         // Switched off, a mirror is neither marked nor swept.
         update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             PushMirrorChanges {
@@ -1844,7 +1864,7 @@ mod tests {
             sync_interval_seconds: Some(MIN_SYNC_INTERVAL_SECONDS),
             ..Default::default()
         };
-        let kept = update_push_mirror(&db, repo_id, mirror.id, more_often, policy, KEY)
+        let kept = update_push_mirror(&db, None, repo_id, mirror.id, more_often, policy, KEY)
             .await
             .unwrap();
         assert_eq!(kept.sync_interval_seconds, MIN_SYNC_INTERVAL_SECONDS);
@@ -1861,9 +1881,10 @@ mod tests {
             ..Default::default()
         };
         let policy = MirrorTransportPolicy::new(true);
-        let changed = update_push_mirror(&db, repo_id, mirror.id, new_credential, policy, KEY)
-            .await
-            .unwrap();
+        let changed =
+            update_push_mirror(&db, None, repo_id, mirror.id, new_credential, policy, KEY)
+                .await
+                .unwrap();
         assert_eq!(changed.timed_out_passes, 0);
         assert!(changed.next_sync_at.is_some_and(|due| due <= Utc::now()));
         the_remote("exit 1");

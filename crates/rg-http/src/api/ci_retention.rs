@@ -71,7 +71,7 @@ pub async fn get_policy(
 pub async fn update_policy(
     State(state): State<AppState>,
     Path((_, _)): Path<(String, String)>,
-    RepoAdmin { repo, .. }: RepoAdmin,
+    RepoAdmin { repo, actor_id }: RepoAdmin,
     Json(body): Json<RetentionPolicyRequest>,
 ) -> impl IntoResponse {
     if !(1..=3650).contains(&body.artifact_retention_days)
@@ -81,6 +81,7 @@ pub async fn update_policy(
     }
     match rg_db::ops::ci_retention_ops::upsert_policy(
         &state.db,
+        Some(actor_id),
         repo.id,
         body.artifact_retention_days,
         body.cache_retention_days,

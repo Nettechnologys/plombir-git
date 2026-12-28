@@ -626,6 +626,7 @@ async fn store_push_mirror(
 ) -> rg_db::entities::push_mirror::Model {
     rg_core::mirror::push::create_push_mirror(
         db,
+        None,
         repo_id,
         rg_core::mirror::push::NewPushMirror {
             url: "https://mirror.example.invalid/fixture.git".to_string(),

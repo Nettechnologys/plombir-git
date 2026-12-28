@@ -1437,7 +1437,7 @@ impl std::error::Error for AnsweredTooLarge {}
 async fn artifact_refusal(step: &str, response: reqwest::Response) -> anyhow::Error {
     let status = response.status();
     let answer = response.text().await.unwrap_or_default();
-    let said = format!("{step} failed ({status}): {answer}");
+    let said = format!("{step} failed ({status}): {}", body_excerpt(&answer));
     if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
         anyhow::Error::new(AnsweredTooLarge(said))
     } else {

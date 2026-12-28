@@ -227,6 +227,7 @@ pub async fn create_protection(
     };
     match rg_core::branch_protection::service::create_protection(
         &state.db,
+        Some(actor_id),
         &owner,
         &repo,
         req.branch_name,
@@ -354,6 +355,7 @@ pub async fn update_protection(
         &owner,
         &repo,
         id,
+        Some(actor_id),
         req.require_pr,
         req.require_status_check,
         req.required_status_checks,
@@ -434,7 +436,11 @@ pub async fn delete_protection(
     };
     let branch_name = removed.branch_name.clone();
     match rg_core::branch_protection::service::delete_protection_for_repo(
-        &state.db, &owner, &repo, id,
+        &state.db,
+        &owner,
+        &repo,
+        id,
+        Some(actor_id),
     )
     .await
     {

@@ -137,6 +137,7 @@ fn grant_write_error(error: anyhow::Error) -> axum::response::Response {
 /// entry confirming a write that never happened.
 async fn update_after_read<F, Fut, P, PublishFut, T>(
     db: &rg_db::DatabaseConnection,
+    by: Option<i64>,
     mut model: rg_db::entities::protected_tag::Model,
     allowed_user_ids: Vec<i64>,
     after_read: F,
@@ -151,14 +152,18 @@ where
     after_read().await?;
     model.updated_at = chrono::Utc::now();
 
-    let updated =
-        match rg_db::ops::protected_tag_ops::update_with_push_grants(db, model, allowed_user_ids)
-            .await
-        {
-            Ok(Some(updated)) => updated,
-            Ok(None) => return Err(AppError::not_found("tag protection not found")),
-            Err(error) => return Err(grant_write_app_error(error)),
-        };
+    let updated = match rg_db::ops::protected_tag_ops::update_with_push_grants(
+        db,
+        by,
+        model,
+        allowed_user_ids,
+    )
+    .await
+    {
+        Ok(Some(updated)) => updated,
+        Ok(None) => return Err(AppError::not_found("tag protection not found")),
+        Err(error) => return Err(grant_write_app_error(error)),
+    };
 
     publish(updated).await
 }
@@ -227,8 +232,13 @@ pub async fn create(
         Ok(ids) => ids,
         Err(e) => return AppError::from(e).into_response(),
     };
-    match rg_db::ops::protected_tag_ops::create_with_push_grants(&state.db, model, allowed_user_ids)
-        .await
+    match rg_db::ops::protected_tag_ops::create_with_push_grants(
+        &state.db,
+        Some(actor_id),
+        model,
+        allowed_user_ids,
+    )
+    .await
     {
         Ok(v) => match response(&state.db, v).await {
             Ok(body) => {
@@ -285,6 +295,7 @@ pub async fn update(
     let db = state.db.clone();
     match update_after_read(
         &db,
+        Some(actor_id),
         model,
         allowed_user_ids,
         || async { Ok(()) },
@@ -332,7 +343,7 @@ pub async fn delete(
     // That lookup and this `DELETE` are two statements, so a concurrent delete
     // can land in between; the 204 therefore comes from `rows_affected` rather
     // than from the row having existed a moment ago.
-    match rg_db::ops::protected_tag_ops::delete_by_id(&state.db, id).await {
+    match rg_db::ops::protected_tag_ops::delete_by_id(&state.db, Some(actor_id), id).await {
         Ok(true) => {
             record_grant(
                 &state,
@@ -449,6 +460,7 @@ mod tests {
         .expect("create repository");
         let protection = rg_db::ops::protected_tag_ops::create_with_push_grants(
             &db,
+            None,
             rg_db::entities::protected_tag::ActiveModel {
                 id: NotSet,
                 repo_id: Set(repo.id),
@@ -474,11 +486,12 @@ mod tests {
 
         let error = update_after_read(
             &db,
+            None,
             protection,
             vec![replacement_id],
             || async {
                 assert!(
-                    rg_db::ops::protected_tag_ops::delete_by_id(&db, protection_id)
+                    rg_db::ops::protected_tag_ops::delete_by_id(&db, None, protection_id)
                         .await
                         .map_err(AppError::from)?,
                     "the injected DELETE must remove the protected tag"
@@ -528,6 +541,7 @@ mod tests {
 
         let updated = update_after_read(
             &db,
+            None,
             protection,
             vec![replacement_id],
             || async { Ok(()) },

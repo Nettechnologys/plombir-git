@@ -185,6 +185,7 @@ pub async fn create_mirror(
     };
     match rg_core::mirror::service::create_mirror(
         &state.db,
+        Some(actor_id),
         repo.id,
         body.url,
         body.username,
@@ -306,6 +307,7 @@ pub async fn update_mirror(
 
     match rg_core::mirror::service::update_mirror(
         &state.db,
+        Some(actor_id),
         repo.id,
         body.url,
         body.username,
@@ -374,7 +376,14 @@ pub async fn delete_mirror(
         Err(e) => return AppError::from(e).into_response(),
     };
 
-    match rg_core::mirror::service::delete_mirror(&state.db, repo.id, &state.repo_root).await {
+    match rg_core::mirror::service::delete_mirror(
+        &state.db,
+        Some(actor_id),
+        repo.id,
+        &state.repo_root,
+    )
+    .await
+    {
         Ok(()) => {
             if let Some(mirror) = existing {
                 record_grant(

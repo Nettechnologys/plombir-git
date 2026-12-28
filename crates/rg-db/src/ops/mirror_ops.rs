@@ -106,7 +106,8 @@ pub async fn switch_off_in(txn: &impl ConnectionTrait, repo_id: i64, id: i64) ->
     Ok(true)
 }
 
-/// Update operator-owned mirror settings in one conditional statement.
+/// Update operator-owned mirror settings in one conditional statement, for `by`, an
+/// administrator of the repository.
 ///
 /// A background pass writes through [`finish_pass`]. This narrower primitive is
 /// for PATCH: the service has already read the row, and a concurrent DELETE is
@@ -114,6 +115,7 @@ pub async fn switch_off_in(txn: &impl ConnectionTrait, repo_id: i64, id: i64) ->
 #[allow(clippy::too_many_arguments)]
 pub async fn update_settings(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     url: Option<String>,
     username: Option<Option<String>>,
@@ -125,6 +127,7 @@ pub async fn update_settings(
     crate::contention::retry_transaction("change mirror settings", || {
         update_settings_once(
             db,
+            by,
             id,
             url.clone(),
             username.clone(),
@@ -140,6 +143,7 @@ pub async fn update_settings(
 #[allow(clippy::too_many_arguments)]
 async fn update_settings_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     url: Option<String>,
     username: Option<Option<String>>,
@@ -148,7 +152,11 @@ async fn update_settings_once(
     status: Option<String>,
     updated_at: DateTimeUtc,
 ) -> Result<Option<Model>> {
-    let transaction = db.begin().await?;
+    let Some(mirror) = find_by_id(db, id).await? else {
+        return Ok(None);
+    };
+    let transaction =
+        super::administration_ops::begin_in_repository(db, mirror.repo_id, by).await?;
     MirrorEntity::update_many()
         .col_expr(
             mirror::Column::UpdatedAt,
@@ -271,26 +279,25 @@ pub enum MirrorRetirement {
 /// writer slot outright instead of leaving a lock-upgrade window.
 pub async fn delete_by_id_unless_syncing(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     repo_id: i64,
     stale_before: DateTimeUtc,
 ) -> Result<MirrorRetirement> {
     crate::contention::retry_transaction("delete a mirror", || {
-        delete_by_id_unless_syncing_once(db, id, repo_id, stale_before)
+        delete_by_id_unless_syncing_once(db, by, id, repo_id, stale_before)
     })
     .await
 }
 
 async fn delete_by_id_unless_syncing_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     repo_id: i64,
     stale_before: DateTimeUtc,
 ) -> Result<MirrorRetirement> {
-    let transaction = db
-        .begin()
-        .await
-        .context("db: begin guarded mirror delete")?;
+    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
 
     let deleted = MirrorEntity::delete_by_id(id)
         .exec(&transaction)

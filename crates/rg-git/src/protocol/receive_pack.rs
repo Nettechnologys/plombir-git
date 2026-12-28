@@ -2301,6 +2301,7 @@ fn tips_connected(repo_path: &Path, tips: &[String], env: &[(&str, &str)]) -> Re
     // blobs included, and dies on a missing one — git's own `check_connected`
     // runs exactly this. `--verify-objects` would additionally inflate every
     // blob, which costs a second read of the whole push for nothing more.
+    let env = [env, &[crate::kept_refs::SKIP_GONE_REFS]].concat();
     let output = crate::cli_gateway::global_gateway()
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -2314,7 +2315,7 @@ fn tips_connected(repo_path: &Path, tips: &[String], env: &[(&str, &str)]) -> Re
                 "--all",
             ],
             Some(repo_path),
-            env,
+            &env,
             (tips.join("\n") + "\n").as_bytes(),
         )?;
     Ok(output.success())
@@ -2920,23 +2921,8 @@ fn update_ref(repo: &gix::Repository, refname: &str, old_sha: &str, new_sha: &st
 /// update gets, so a deletion racing another push removes nothing it did not
 /// see.
 fn delete_ref(repo: &gix::Repository, refname: &str, old_sha: &str) -> Result<()> {
-    use gix::refs::transaction::{Change, PreviousValue, RefEdit, RefLog};
-
-    let old_object_id = gix::ObjectId::from_hex(old_sha.as_bytes())
-        .map_err(|e| anyhow::anyhow!("invalid old SHA: {}", e))?;
-    let name: gix::refs::FullName = refname
-        .try_into()
-        .map_err(|e| anyhow::anyhow!("invalid refname {refname}: {e}"))?;
-    repo.edit_reference(RefEdit {
-        change: Change::Delete {
-            expected: PreviousValue::MustExistAndMatch(gix::refs::Target::Object(old_object_id)),
-            log: RefLog::AndReference,
-        },
-        name,
-        deref: false,
-    })
-    .map_err(|e| anyhow::anyhow!("failed to delete ref {}: {}", refname, e))?;
-    Ok(())
+    crate::ref_deletion::delete_refs(repo.git_dir(), &[(refname, Some(old_sha))])
+        .with_context(|| format!("failed to delete ref {refname}"))
 }
 
 /// Send the response back to the client using the report-status protocol —

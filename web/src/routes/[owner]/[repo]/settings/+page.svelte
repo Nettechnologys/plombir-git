@@ -10,12 +10,16 @@
     type RepoSettingsFormState,
     type RepositoryDetail,
   } from '#lib/api/client.svelte';
+  import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { createConfirmer } from '#lib/confirm.svelte';
+  import { askingAboutLeftAccess, stillStopping } from '#lib/leftAccess';
   import { LatestRepositoryRequestFence } from '#lib/asyncStateOwnership';
   import { isRepoAdmin } from '#lib/repoPermission';
   import { createT } from '#lib/i18n';
 
   const t = createT();
+  const confirmer = createConfirmer();
 
   let { data } = $props();
 
@@ -62,6 +66,8 @@
   // Transfer state
   let newOwner = $state('');
   let transferring = $state(false);
+  // From the click to the answer in the dialog.
+  let transferAsked = false;
   let transferError = $state('');
   let transferSuccess = $state('');
   let transferRedirectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -241,18 +247,12 @@
   // (card_270a0a77fd79): the native dialog cannot say which repository and
   // which destination it is about, is styled by the browser, and a browser
   // set to suppress dialogs answers it `false` without asking anybody.
-  let transferConfirmOpen = $state(false);
   // The repository's name goes in as text, not through `{@html}`: the sentence
   // is split around its placeholder and the name is rendered between.
   const deleteInstruction = $derived(
     t('settings.delete.confirm_instruction', { repo: '\u0001' }).split('\u0001'),
   );
   let deleteConfirmOpen = $state(false);
-
-  function askTransfer() {
-    if (!newOwner.trim() || transferring) return;
-    transferConfirmOpen = true;
-  }
 
   function askDelete() {
     if (deleteConfirm !== repositoryPath || deleting) return;
@@ -261,20 +261,34 @@
 
   async function handleTransfer() {
     const destinationOwner = newOwner.trim();
-    transferConfirmOpen = false;
-    if (!destinationOwner) return;
+    if (!destinationOwner || transferring || transferAsked) return;
     const expectedOwner = owner;
     const expectedRepo = repo;
     const expectedRoute = routeGeneration;
-    
+
     try {
-      transferring = true;
+      transferAsked = true;
       transferError = '';
       transferSuccess = '';
-      
-      await repos.transfer(expectedOwner, expectedRepo, destinationOwner);
+
+      const question = await askingAboutLeftAccess(
+        t,
+        {
+          title: t('settings.transfer.title'),
+          message: `${expectedOwner}/${expectedRepo} → ${destinationOwner}/${expectedRepo}\n${t('settings.transfer.warning')}`,
+          confirmLabel: t('settings.transfer.confirm'),
+        },
+        () => repos.leftByTransfer(expectedOwner, expectedRepo, destinationOwner),
+        'transfer',
+      );
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
-      transferSuccess = t('settings.transfer.success');
+      if (!(await confirmer.ask(question))) return;
+      transferring = true;
+      const answer = confirmer.optionChecked
+        ? await repos.transferWithLeftAccess(expectedOwner, expectedRepo, destinationOwner)
+        : await repos.transfer(expectedOwner, expectedRepo, destinationOwner);
+      if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
+      transferSuccess = [t('settings.transfer.success'), stillStopping(t, answer)].filter(Boolean).join(' ');
       // Redirect to new repo URL
       if (transferRedirectTimer !== undefined) clearTimeout(transferRedirectTimer);
       transferRedirectTimer = setTimeout(() => {
@@ -288,6 +302,7 @@
         transferError = err.message || t('settings.transfer.failed');
       }
     } finally {
+      transferAsked = false;
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) transferring = false;
     }
   }
@@ -462,7 +477,7 @@
           />
           <button 
             class="btn btn-warning transfer-repo"
-            onclick={askTransfer}
+            onclick={handleTransfer}
             disabled={!newOwner.trim() || transferring}
           >
             {transferring ? t('settings.transfer.confirming') : t('settings.transfer.confirm')}
@@ -506,19 +521,7 @@
   {/if}
 </div>
 
-{#if transferConfirmOpen && repository}
-  <Modal onclose={() => (transferConfirmOpen = false)} labelledby="transfer-confirm-title">
-    <h2 id="transfer-confirm-title">{t('settings.transfer.title')}</h2>
-    <p class="confirm-target"><strong>{repositoryPath}</strong> → <strong>{newOwner.trim()}/{repo}</strong></p>
-    <p>{t('settings.transfer.warning')}</p>
-    <div class="modal-actions">
-      <button class="btn btn-warning confirm-transfer" onclick={handleTransfer} disabled={transferring}>
-        {t('settings.transfer.confirm')}
-      </button>
-      <button class="btn" onclick={() => (transferConfirmOpen = false)} data-autofocus>{t('common.cancel')}</button>
-    </div>
-  </Modal>
-{/if}
+<ConfirmModal {confirmer} />
 
 {#if deleteConfirmOpen && repository}
   <Modal onclose={() => (deleteConfirmOpen = false)} labelledby="delete-confirm-title">

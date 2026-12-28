@@ -305,6 +305,37 @@ where
     out
 }
 
+/// W23S-N4: the same for a link to an account that is there.
+#[tokio::test]
+async fn a_link_that_cannot_be_rolled_back_keeps_its_error() {
+    let (db, _temp) = setup("link_rollback").await;
+    let user =
+        rg_db::ops::user_ops::create_user(&db, "linked", "linked@example.invalid", "", "Linked")
+            .await
+            .expect("create an account");
+    db.execute_unprepared(
+        "CREATE TRIGGER refuse BEFORE INSERT ON oauth_accounts BEGIN \
+         SELECT RAISE(ROLLBACK, 'injected'); END",
+    )
+    .await
+    .expect("inject a failure");
+
+    let error = rg_db::ops::oauth_account_ops::link(
+        &db,
+        user.id,
+        "provider",
+        "42",
+        "linked",
+        "linked@example.invalid",
+    )
+    .await
+    .expect_err("the link is refused");
+    assert!(
+        matches!(error, DbErr::Exec(_) | DbErr::Query(_)) && error.to_string().contains("injected"),
+        "{error:?}"
+    );
+}
+
 /// card_1092e7cdd5a3: a lost connection fails the write and its rollback. Whoever
 /// calls tells by the first error whether to come back, so that one is passed on.
 #[tokio::test]
