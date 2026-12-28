@@ -42,6 +42,10 @@
   let selectedPipelineId = $state<number | null>(null);
   let loading = $state(true);
   let error = $state('');
+  // Why the list, or the pipeline that is open, could not be read. The next
+  // answer takes it back.
+  let listError = $state('');
+  let detailError = $state('');
   let selectedJob = $state<any>(null);
   let showLogPanel = $state(false);
   let logContent = $state('');
@@ -143,6 +147,8 @@
     busyJobIds = new Set();
     loading = true;
     error = '';
+    listError = '';
+    detailError = '';
     void loadTriggerRefs(expectedOwner, expectedRepo);
     return () => { if (refreshInterval) clearInterval(refreshInterval); };
   });
@@ -248,6 +254,7 @@
       if (await leftForLastPage(expectedPage, pipeResult, pageHref)) return;
       totalPages = pipeResult.pagination?.total_pages ?? 1;
       pipelineList = pipeResult.data;
+      listError = '';
       if (selectedPipelineId === null) {
         // A link names its pipeline — the API's `html_url` is
         // `…/pipelines?pipeline=<id>`, and that one may be older than the
@@ -259,7 +266,7 @@
       }
     } catch (e: any) {
       if (pipelineListRequests.owns(claim, owner, repo)) {
-        error = e.message;
+        listError = e.message;
         totalPages = null;
       }
     } finally {
@@ -442,13 +449,14 @@
         && isCurrentSelection(expectedOwner, expectedRepo, id, expectedRoute, expectedSelection)
       ) {
         selectedPipeline = normalizePipelineDetail(detail);
+        detailError = '';
       }
     } catch (e: any) {
       if (
         pipelineDetailRequests.owns(claim, owner, repo, selectedPipelineId ?? 0)
         && isCurrentSelection(expectedOwner, expectedRepo, id, expectedRoute, expectedSelection)
       ) {
-        error = e.message;
+        detailError = e.message;
       }
     }
   }
@@ -468,6 +476,7 @@
     const claim = pipelineDetailRequests.begin(expectedOwner, expectedRepo, id);
     selectedPipelineId = id;
     selectedPipeline = null;
+    detailError = '';
     selectedJob = null;
     busyPipelineIds = new Set();
     busyJobIds = new Set();
@@ -484,7 +493,7 @@
       selectedPipeline = normalizePipelineDetail(detail);
       await loadArtifacts(expectedOwner, expectedRepo, id);
     } catch (e: any) {
-      if (pipelineDetailRequests.owns(claim, owner, repo, selectedPipelineId ?? 0)) error = e.message;
+      if (pipelineDetailRequests.owns(claim, owner, repo, selectedPipelineId ?? 0)) detailError = e.message;
     }
   }
 
@@ -963,8 +972,8 @@
   </form>
   {/if}
 
-  {#if error}
-    <ErrorBanner message={error} />
+  {#if error || detailError || listError}
+    <ErrorBanner message={error || detailError || listError} />
   {/if}
 
   {#if loading}

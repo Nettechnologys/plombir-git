@@ -9,12 +9,14 @@ import { productionTsSource, tsFunctionBody } from './lib/ts-source.mjs';
 const root = process.cwd();
 const resetPagePath = path.join(root, 'web/src/routes/reset-password/+page.svelte');
 const forgotPagePath = path.join(root, 'web/src/routes/forgot-password/+page.svelte');
+const authStorePath = path.join(root, 'web/src/lib/stores/auth.svelte.ts');
 const loginPagePath = path.join(root, 'web/src/routes/login/+page.svelte');
 const passwordValidatorPath = path.join(root, 'crates/rg-core/src/auth/password.rs');
 const userServicePath = path.join(root, 'crates/rg-core/src/user/service.rs');
 
 const resetPage = productionTsSource(readFileSync(resetPagePath, 'utf8'));
 const forgotPage = existsSync(forgotPagePath) ? productionTsSource(readFileSync(forgotPagePath, 'utf8')) : '';
+const authStore = productionTsSource(readFileSync(authStorePath, 'utf8'));
 const loginPage = productionTsSource(readFileSync(loginPagePath, 'utf8'));
 const passwordValidator = productionRustSource(readFileSync(passwordValidatorPath, 'utf8'));
 const userService = stripRustComments(readFileSync(userServicePath, 'utf8'));
@@ -91,8 +93,16 @@ if (validatePassword === null) {
   expect(validatePassword, /specialChars\.test\(value\)/, 'Reset page must require a special character before submitting');
 }
 expect(resetPage, /auth\.resetPassword\(token,\s*password\)/, 'Reset page must still call the reset-password API after validation');
-expect(resetPage, /import\s*\{\s*fetchUser\s*\}\s*from\s*['"]#lib\/stores\/auth\.svelte['"]/, 'Reset page must import the auth-store profile refresh helper');
-expect(resetPage, /setToken\(res\.token\)[\s\S]*await\s+fetchUser\(\)/, 'Reset page must refresh the auth store after storing the reset JWT');
+expect(resetPage, /import\s*\{[^}]*\badoptConfirmedSession\b[^}]*\}\s*from\s*['"]#lib\/stores\/auth\.svelte['"]/, 'Reset page must import the auth-store helper that takes a session');
+expect(resetPage, /await\s+adoptConfirmedSession\(res\.token\)/, 'Reset page must hand the reset JWT to the auth store');
+// The page leaves the token and the profile to the store, so the store is held to both.
+const storeBody = (name) => {
+  const body = tsFunctionBody(authStore, name);
+  if (body === null) failures.push(`Cannot read ${name} of the auth store`);
+  return body ?? '';
+};
+expect(storeBody('adoptConfirmedSession'), /await\s+adoptSession\(token\)/, 'adoptConfirmedSession must take the session it is given');
+expect(storeBody('adoptSession'), /setToken\(token\)[\s\S]*await\s+auth\.me\(\)[\s\S]*currentUser\s*=/, 'The auth store must keep the JWT and load the profile it belongs to');
 expect(loginPage, /href="\/forgot-password"/, 'Login page must link to the password reset request page');
 expect(forgotPage, /auth\.forgotPassword\(/, 'Forgot password page must call the forgot-password API');
 expect(forgotPage, /type="email"/, 'Forgot password page must collect an email address');

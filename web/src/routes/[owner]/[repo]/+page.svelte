@@ -3,7 +3,6 @@
   import { page } from '$app/state';
   import { browser } from '$app/env';
   import { goto } from '$app/navigation';
-  import { tick } from 'svelte';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import GoToFile from '#lib/components/GoToFile.svelte';
   import RefPicker from '#lib/components/RefPicker.svelte';
@@ -15,7 +14,8 @@
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate, formatRelativeTime, pluralForm } from '#lib/i18n';
   import { canWriteRepo } from '#lib/repoPermission';
-  import { renderMarkdown } from '#lib/utils/markdown';
+  import { headingLinks } from '#lib/headingLinks.svelte';
+  import { renderDocument } from '#lib/utils/markdown';
   import { findReadme, readmeDirectories, type RepositoryLinkTargets } from '#lib/repoReadme';
   import { sortTreeEntries } from '#lib/repoTree';
 
@@ -44,7 +44,9 @@
   // path the file view and issues use.
   let readmeIsMarkdown = $derived(/\.(md|markdown)$/i.test(readmeName ?? ''));
   let renderedReadme = $derived(
-    readmeContent && readmeIsMarkdown ? renderMarkdown(readmeContent, readmeLinks(readmeDirectory)) : '',
+    renderDocument(
+      readmeContent && readmeIsMarkdown ? readmeContent : '', readmeLinks(readmeDirectory),
+    ),
   );
   let readmeLoading = $state(false);
   let readmeError = $state('');
@@ -302,31 +304,20 @@
     return `/${owner}/${repo}/commits${qs ? `?${qs}` : ''}`;
   });
 
-  // README outline: the headings of the rendered README, read from the page
-  // once it is drawn. Choosing one scrolls to it; the sanitizer gives
-  // headings no ids, so there is nothing to link to.
-  let readmeBody = $state<HTMLElement | null>(null);
+  const headings = headingLinks(
+    () => [owner, repo, queryRef, queryPath],
+    () => renderedReadme.places,
+  );
   let outlineOpen = $state(false);
-  let readmeOutline = $state<{ level: number; text: string }[]>([]);
+  let readmeOutline = $derived(renderedReadme.headings.filter((heading) => heading.level <= 3));
   $effect(() => {
     void renderedReadme;
-    const body = readmeBody;
     outlineOpen = false;
-    if (!body) {
-      readmeOutline = [];
-      return;
-    }
-    void tick().then(() => {
-      readmeOutline = Array.from(body.querySelectorAll('h1, h2, h3')).map((heading) => ({
-        level: Number(heading.tagName.slice(1)),
-        text: heading.textContent?.trim() ?? '',
-      }));
-    });
   });
 
-  function showHeading(index: number) {
+  function showHeading(id: string) {
     outlineOpen = false;
-    readmeBody?.querySelectorAll('h1, h2, h3')[index]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    headings.show(id);
   }
 
   /** The current directory as clickable steps, each leading to its own listing. */
@@ -558,9 +549,9 @@ git push -u origin {repoInfo?.default_branch || 'main'}</code></pre>
                   </button>
                   {#if outlineOpen}
                     <ul class="outline-list">
-                      {#each readmeOutline as heading, index}
+                      {#each readmeOutline as heading (heading.id)}
                         <li style:padding-left={`${(heading.level - 1) * 12 + 12}px`}>
-                          <button type="button" class="outline-item" onclick={() => showHeading(index)}>{heading.text}</button>
+                          <button type="button" class="outline-item" onclick={() => showHeading(heading.id)}>{heading.text}</button>
                         </li>
                       {/each}
                     </ul>
@@ -568,9 +559,9 @@ git push -u origin {repoInfo?.default_branch || 'main'}</code></pre>
                 </div>
               {/if}
             </div>
-            <div class="readme-body" bind:this={readmeBody}>
+            <div class="readme-body" bind:this={headings.content}>
               {#if readmeIsMarkdown}
-                <div class="markdown-body">{@html renderedReadme}</div>
+                <div class="markdown-body">{@html renderedReadme.html}</div>
               {:else}
                 <pre class="readme-plain">{readmeContent}</pre>
               {/if}

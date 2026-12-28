@@ -1225,9 +1225,9 @@ async fn process_entry(
 
     // The queue worker is a background loop, not a request path: the merge
     // announcement goes to the process-global delivery tracker. The stored
-    // enqueuer is durable provenance, not a durable grant: `merge_queued_pr`
+    // enqueuer is durable provenance, not a durable grant: `merge_pr_holding`
     // revalidates that actor's standing and current write permission.
-    match service::merge_queued_pr(
+    match service::merge_pr_holding(
         &crate::db::Db::new(db.clone(), ci.write_pool.unwrap_or(db).clone()),
         repo_root,
         namespace,
@@ -1241,7 +1241,8 @@ async fn process_entry(
         // merge re-fetches the fork's current tip, so that window is a fetch
         // wide. Pinning the verified commit makes a moved head a `Conflict`
         // the next pass rebuilds the group on (card_758aa42d9d22).
-        &verified_head_sha,
+        Some(&verified_head_sha),
+        None,
         &ci.storage_limits,
         &lock,
     )
@@ -4866,9 +4867,7 @@ mod unsaved_merge_tests {
         make_mergeable, repo_path, rev_parse, NoCiConfig,
     };
     use super::*;
-    use sea_orm::{
-        ActiveModelTrait, ColumnTrait, ConnectionTrait, NotSet, PaginatorTrait, QueryFilter,
-    };
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, NotSet};
 
     /// Only this write fails: reads go through, and so does every other update.
     async fn refuse_to_mark_merged(fixture: &Fixture, pr_id: i64) {
@@ -4912,14 +4911,15 @@ mod unsaved_merge_tests {
             .state
     }
 
-    async fn merged_events(fixture: &Fixture, pr_id: i64) -> u64 {
-        use rg_db::entities::pr_event;
-        pr_event::Entity::find()
-            .filter(pr_event::Column::PrId.eq(pr_id))
-            .filter(pr_event::Column::EventType.eq("pull_request_merged"))
-            .count(&fixture.db)
+    /// Whose merge each of the events says it was.
+    async fn merged_by(fixture: &Fixture, pr_id: i64) -> Vec<Option<i64>> {
+        rg_db::ops::pr_event_ops::list_by_pr(&fixture.db, pr_id)
             .await
-            .expect("count the events")
+            .expect("read the events")
+            .into_iter()
+            .filter(|event| event.event_type == "pull_request_merged")
+            .map(|event| event.actor_id)
+            .collect()
     }
 
     /// Another pull request into `main`, whose tip is `base`, behind the first.
@@ -4987,7 +4987,8 @@ mod unsaved_merge_tests {
         merge_unsaved(&fixture, &fixture.pr).await;
         let tip = rev_parse(&fixture, "refs/heads/main");
         assert_ne!(tip, base_before);
-        let events = merged_events(&fixture, fixture.pr.id).await;
+        let owner = Some(fixture.owner.id);
+        assert_eq!(merged_by(&fixture, fixture.pr.id).await, [owner]);
 
         let done = pass(&fixture).await;
         assert!(done.waiting_reason.is_some(), "{done:?}");
@@ -4996,7 +4997,7 @@ mod unsaved_merge_tests {
             "nothing was settled: {done:?}"
         );
         assert_eq!(state(&fixture, fixture.pr.id).await, "merging");
-        assert_eq!(merged_events(&fixture, fixture.pr.id).await, events);
+        assert_eq!(merged_by(&fixture, fixture.pr.id).await, [owner]);
         let entry = merge_queue_ops::find_by_pr(&fixture.db, fixture.pr.id)
             .await
             .expect("read the entry")
@@ -5011,7 +5012,8 @@ mod unsaved_merge_tests {
         let done = pass(&fixture).await;
         assert_eq!(done.merged, vec![fixture.pr.id], "{done:?}");
         assert_eq!(state(&fixture, fixture.pr.id).await, "merged");
-        assert_eq!(merged_events(&fixture, fixture.pr.id).await, events + 1);
+        // The pass finished a merge it did not begin, and cannot say whose it was.
+        assert_eq!(merged_by(&fixture, fixture.pr.id).await, [owner, None]);
         // The hooks of the move are owed once, now that it is written down.
         let [moved] = done.merged_ref_updates.as_slice() else {
             panic!("one move is owed to the hooks: {done:?}");

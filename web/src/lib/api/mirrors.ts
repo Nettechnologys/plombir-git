@@ -13,6 +13,8 @@ export interface RepositoryMirror {
   last_sync_at: string | null;
   last_sync_error: string | null;
   status: string;
+  /** A sync is under way; the mirror cannot be deleted until it is over. */
+  syncing: boolean;
   created_at: string;
   updated_at: string;
 }

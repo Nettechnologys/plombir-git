@@ -25,6 +25,9 @@
   let formatFilter = $state<string>('');
   let searchQuery = $state<string>('');
   let packageList = $state<any[]>([]);
+  // Which filter and page the rows on the screen are of: they stay there until
+  // the ones that were asked for are read.
+  let listed = '';
   let ociImages = $state<OciImageSummary[]>([]);
   let ociNext = $state<string | null>(null);
   let ociRequestGeneration = 0;
@@ -151,6 +154,7 @@
       );
       if (ownsPackageList(claim, expectedOwner, expectedRepo, expectedRoute)) {
         packageList = res.data;
+        listed = packageListIntent(expectedFormat, expectedQuery, expectedPage);
         totalPages = res.pagination.total_pages;
         failedRegistryTypes = res.failedRegistryTypes;
       }
@@ -158,6 +162,7 @@
       if (ownsPackageList(claim, expectedOwner, expectedRepo, expectedRoute)) {
         error = e.message;
         failedRegistryTypes = [];
+        if (listed !== packageListIntent(expectedFormat, expectedQuery, expectedPage)) packageList = [];
       }
     } finally {
       if (ownsPackageList(claim, expectedOwner, expectedRepo, expectedRoute)) {
@@ -219,7 +224,7 @@
   <section class="oci-images" aria-label={t('packages.oci_images', 'Container images')}>
     <h2>{t('packages.oci_images', 'Container images')}</h2>
     {#if ociError}<ErrorBanner message={ociError} />{/if}
-    {#if ociLoading}
+    {#if ociLoading && ociImages.length === 0}
       <p class="loading-text">{t('common.loading')}</p>
     {:else if ociImages.length === 0}
       <p>{t('packages.no_oci_images', 'No container images')}</p>
@@ -300,15 +305,15 @@
     </div>
   </div>
 
-  {#if loading}
+  {#if loading && packageList.length === 0}
     <p class="loading-text">{t('common.loading')}</p>
   {:else if packageList.length === 0 && failedRegistryTypes.length === 0}
     {#if ociImages.length === 0 && !ociLoading}
       <div class="empty"><p>{t('packages.no_packages')}</p></div>
     {/if}
   {:else}
-    <div class="package-list">
-      {#each packageList as pkg}
+    <div class="package-list" aria-busy={loading}>
+      {#each packageList as pkg (pkg.id)}
         <div class="package-card">
           <div class="package-header">
             <a href={packageHref(pkg)} class="package-name">{pkg.name}</a>

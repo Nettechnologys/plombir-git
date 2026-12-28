@@ -5,16 +5,25 @@
 
   // Uploading and deleting are `RepoWrite` on the server; a reader sees the
   // files and nothing to do with them (card_270a0a77fd79).
-  let { owner, repo, target, targetId, canWrite = false }: {
+  //
+  // A comment comes with its files, so its panel is given them as `attached` and
+  // asks for nothing; the panel of an issue or a pull request reads its own.
+  // `change` is called before a given list is changed on the server, and what it
+  // returns when that is over: with what the change makes of the list there is by
+  // then, or with nothing after a refusal.
+  let { owner, repo, target, targetId, canWrite = false, attached, change }: {
     owner: string;
     repo: string;
     target: AttachmentTarget;
     targetId: number;
     canWrite?: boolean;
+    attached?: Attachment[];
+    change?: () => (update?: (now: { attachments?: Attachment[] }) => { attachments: Attachment[] }) => void;
   } = $props();
 
   const t = createT();
-  let items = $state<Attachment[]>([]);
+  let loaded = $state<Attachment[]>([]);
+  let items = $derived(attached ?? loaded);
   let uploading = $state(false);
   let deletingId = $state<number | null>(null);
   let error = $state('');
@@ -24,42 +33,51 @@
     repo;
     target;
     targetId;
-    load();
+    if (!attached) load();
   });
 
   async function load() {
     try {
-      items = await attachments.list(owner, repo, target, targetId);
+      loaded = await attachments.list(owner, repo, target, targetId);
     } catch (e: any) {
       error = e.message;
     }
+  }
+
+  function show(update: (now: Attachment[]) => Attachment[], changed?: ReturnType<NonNullable<typeof change>>) {
+    if (attached) changed?.((now) => ({ attachments: update(now.attachments ?? []) }));
+    else loaded = update(loaded);
   }
 
   async function upload(event: Event) {
     const field = event.currentTarget as HTMLInputElement;
     const file = field.files?.[0];
     if (!file) return;
+    const changed = change?.();
     try {
       uploading = true;
       error = '';
       const item = await attachments.upload(owner, repo, target, targetId, file);
-      items = [...items, item];
+      show((now) => [...now.filter((known) => known.id !== item.id), item], changed);
       field.value = '';
     } catch (e: any) {
       error = e.message;
+      changed?.();
     } finally {
       uploading = false;
     }
   }
 
   async function remove(id: number) {
+    const changed = change?.();
     try {
       deletingId = id;
       error = '';
       await attachments.remove(owner, repo, target, targetId, id);
-      items = items.filter((item) => item.id !== id);
+      show((now) => now.filter((item) => item.id !== id), changed);
     } catch (e: any) {
       error = e.message;
+      changed?.();
     } finally {
       deletingId = null;
     }

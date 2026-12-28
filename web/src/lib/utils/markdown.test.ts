@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { renderMarkdown, sanitizeHtml, withHeadingIds } from './markdown';
+import { renderDocument, renderMarkdown, sanitizeHtml, withHeadingIds } from './markdown';
 
 // The tags `sanitizeHtml` is allowed to emit, restated here on purpose. If the
 // test imported the allowlist from the module it would assert "the sanitizer
@@ -510,8 +510,70 @@ describe('withHeadingIds', () => {
 		}
 		vi.stubGlobal('DOMParser', Broken);
 		vi.spyOn(console, 'error').mockImplementation(() => {});
-		expect(withHeadingIds('<h1>One</h1>')).toEqual({ html: '<h1>One</h1>', headings: [] });
+		expect(withHeadingIds('<h1>One</h1>')).toEqual({ html: '<h1>One</h1>', headings: [], places: new Map() });
 		vi.restoreAllMocks();
+	});
+});
+
+describe('what a text calls its places', () => {
+	/** The ids of `content`, after a look that nothing else a page finds things by is left. */
+	function idsOf(content: string): string[] {
+		const body = new DOMParser().parseFromString(renderDocument(content).html, 'text/html').body;
+		expect(body.querySelector('[name]')).toBeNull();
+		return Array.from(body.querySelectorAll('[id]')).map((place) => place.id);
+	}
+
+	it('stays behind the prefix, on whatever element it was', () => {
+		expect(idsOf('<a name="one"></a> <a id="two">2</a> <img id="three" src="/x.png">')).toEqual([
+			'user-content-one', 'user-content-two', 'user-content-three',
+		]);
+		expect(idsOf('<div id="one">\n<span id="two">x</span>\n</div>\n\n<p id="three">y</p>')).toEqual([
+			'user-content-one', 'user-content-two', 'user-content-three',
+		]);
+		expect(idsOf('<form id="body"><input name="getAttribute" id="before"></form>')).toEqual([
+			'user-content-body',
+		]);
+	});
+
+	it('gets the prefix once', () => {
+		expect(idsOf('<a name="user-content-one"></a><a id="one"></a>')).toEqual(['user-content-one']);
+	});
+
+	it('is an id once, and the heading of that name has it', () => {
+		expect(idsOf('<a name="usage"></a><a name="usage"></a>\n\n# Usage\n\n# Usage\n\n<a id="x"></a><b id="x"></b>'))
+			.toEqual(['user-content-usage', 'user-content-usage-2', 'user-content-x']);
+	});
+
+	it('is dropped by a text whose links are not followed', () => {
+		const out = renderMarkdown('<a name="one"></a><h2 id="two">x</h2><div id="three">y</div>');
+		expect(out).not.toMatch(/\b(id|name)=|<span/);
+	});
+
+	it('leaves nothing that runs, whatever is in it', () => {
+		const names = ['"><img src=x onerror=alert(1)>', '&quot;&gt;&lt;script&gt;', '<!--', ' ', '__proto__'];
+		for (const name of names) {
+			for (const tag of ['a', 'div', 'h2', 'svg', 'form', 'template']) {
+				const { html } = renderDocument(`<${tag} id="${name}">x</${tag}>`);
+				const body = new DOMParser().parseFromString(html, 'text/html').body;
+				for (const place of Array.from(body.querySelectorAll('span'))) {
+					expect(place.outerHTML).toMatch(/^<span id="user-content-[^"]*"><\/span>$/);
+					place.remove();
+				}
+				for (const place of Array.from(body.querySelectorAll('[id]'))) {
+					expect(place.id).toMatch(/^user-content-/);
+				}
+				expectInertTree(body, html);
+			}
+		}
+	});
+
+	it('is what it is in a browser, whatever the fields of a form are called', () => {
+		vi.stubGlobal('DOMParser', NamingParser);
+		for (const field of ['getAttribute', 'id', 'before', 'parentNode', 'attributes']) {
+			const { html } = renderDocument(`<form id="there"><input name="${field}">ok</form>`);
+			expect(html, field).toBe('<span id="user-content-there"></span>ok');
+		}
+		vi.unstubAllGlobals();
 	});
 });
 

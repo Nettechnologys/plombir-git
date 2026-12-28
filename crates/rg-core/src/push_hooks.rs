@@ -1261,13 +1261,12 @@ async fn adopt_unborn_head(
     target: &HookTarget,
     ref_updates: &[RefUpdate],
 ) -> Option<String> {
-    let path = target.path.clone();
     let default_branch = target.default_branch.clone();
     let updates = ref_updates.to_vec();
-    let db = params.db.clone();
-    let repo_id = target.repo_id;
-    let branch = match crate::repo::service::adopt_unborn_default_branch_with(
-        path,
+    let branch = match crate::repo::service::adopt_unborn_default_branch(
+        params.db,
+        params.repo_root,
+        target.repo_id,
         move |path| {
             let advertisement = rg_git::ref_advertisement::collect(path)
                 .with_context(|| format!("could not read HEAD at {}", path.display()))?;
@@ -1303,9 +1302,6 @@ async fn adopt_unborn_head(
             };
 
             Ok(Some(branch.to_string()))
-        },
-        move |branch| async move {
-            rg_db::ops::repo_ops::set_default_branch(&db, repo_id, &branch).await
         },
     )
     .await
@@ -1538,6 +1534,8 @@ async fn synchronize_open_pr_heads(
         } else {
             moved.extend(refreshed.moved);
         }
+        #[cfg(test)]
+        standstill::at(standstill::Place::RowsMoved).await;
         let path = target.path.clone();
         let branch = branch_name.to_string();
         let head_after =
@@ -1545,6 +1543,8 @@ async fn synchronize_open_pr_heads(
                 crate::repo::service::try_get_branch_sha(&path, &branch)
             })
             .await?;
+        #[cfg(test)]
+        standstill::at(standstill::Place::BranchSeen).await;
         if superseded(&head_after) {
             let is_from_there = |pr_id| moved.get(pr_id) == Some(&head_after);
             let is_left_behind = refreshed.open_prs.iter().any(|pr| {
@@ -1595,6 +1595,73 @@ async fn synchronize_open_pr_heads(
         "open PR heads for branch '{branch_name}' did not converge after \
          {OPEN_PR_HEAD_REFRESH_ATTEMPTS} compare-and-swap attempts"
     )
+}
+
+/// Where a test has the run it started stand still, to do something meanwhile.
+#[cfg(test)]
+mod standstill {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Place {
+        /// The rows are moved, and the branch is not looked at again yet.
+        RowsMoved,
+        /// The branch is looked at again, and nothing is made of it yet.
+        BranchSeen,
+    }
+
+    tokio::task_local! {
+        static HERE: Arc<Standstill>;
+    }
+
+    pub struct Standstill {
+        place: Place,
+        was_there: AtomicBool,
+        reached: Notify,
+        go_on: Notify,
+    }
+
+    impl Standstill {
+        pub fn new(place: Place) -> Arc<Self> {
+            Arc::new(Self {
+                place,
+                was_there: AtomicBool::new(false),
+                reached: Notify::new(),
+                go_on: Notify::new(),
+            })
+        }
+
+        /// Run `work`, and `meanwhile` while it stands still. It goes on after that.
+        pub async fn run<T>(
+            self: Arc<Self>,
+            work: impl std::future::Future<Output = ()>,
+            meanwhile: impl std::future::Future<Output = T>,
+        ) -> T {
+            let ((), done) = tokio::join!(HERE.scope(self.clone(), work), async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), self.reached.notified())
+                    .await
+                    .unwrap_or_else(|_| panic!("the run never got to {:?}", self.place));
+                let done = meanwhile.await;
+                self.go_on.notify_one();
+                done
+            });
+            done
+        }
+    }
+
+    /// Stand still if this is the place, the first time the run comes by.
+    pub async fn at(place: Place) {
+        let Ok(here) = HERE.try_with(Arc::clone) else {
+            return;
+        };
+        if here.place == place && !here.was_there.swap(true, Ordering::SeqCst) {
+            here.reached.notify_one();
+            here.go_on.notified().await;
+        }
+    }
 }
 
 /// What [`crate::pull_request::refresh_open_heads`] asks before it moves the row
@@ -4518,52 +4585,63 @@ mod tests {
         }
     }
 
-    /// The branch goes on after the catch-up has moved the rows, and the hooks of
-    /// that push are done before it looks at the branch again.
-    #[tokio::test]
-    async fn a_commit_pushed_during_the_catch_up_is_announced_once() {
-        // More than one connection: the catch-up is stopped where it stands, and
-        // has one of its own then.
-        let directory = tempfile::tempdir().expect("create a directory for the database");
-        let path = directory.path().join("lag.db");
-        crate::test_support::write_migrated_database(&path).await;
-        let url = format!("sqlite://{}?mode=rwc", path.display());
-        let db = rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
-            .await
-            .expect("connect to the database");
-        let lag = Lag::new(db).await;
-        // Without a consent to withdraw the rows are the last it writes, so it is not
-        // stopped in the middle of a transaction.
-        lag.db
-            .execute_unprepared("UPDATE pull_requests SET auto_merge_enabled = 0")
-            .await
-            .expect("take the consent back");
-
+    /// The branch goes on while a catch-up that has moved the rows stands still at
+    /// `place`, and the hooks of that push are done before it goes on. Answers with
+    /// the commit pushed.
+    async fn pushed_during_the_catch_up(lag: &Lag, place: standstill::Place) -> String {
         let server = lag.server();
         let update = [branch_move(&lag.recorded, &lag.tip)];
         let params = lag.params(&server);
-        let mut catch_up = Box::pin(run_ref_move_hooks(
-            &params,
-            &update,
-            RefMoveOrigin::HeadCatchUp,
-        ));
-        let moved = [Some(lag.tip.clone()), Some(lag.tip.clone())];
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while lag.heads().await != moved {
-                assert!(futures::poll!(&mut catch_up).is_pending());
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the catch-up moves the rows");
+        let latest = standstill::Standstill::new(place)
+            .run(
+                run_ref_move_hooks(&params, &update, RefMoveOrigin::HeadCatchUp),
+                async {
+                    let at_tip = Some(lag.tip.clone());
+                    assert_eq!(lag.heads().await, [at_tip.clone(), at_tip], "{place:?}");
+                    let latest = lag.push("pushed meanwhile");
+                    lag.hooks_of_the_push(&lag.tip, &latest).await;
+                    latest
+                },
+            )
+            .await;
+        let at_latest = Some(latest.clone());
+        assert_eq!(
+            lag.heads().await,
+            [at_latest.clone(), at_latest],
+            "{place:?}"
+        );
+        latest
+    }
 
-        let latest = lag.push("pushed meanwhile");
-        lag.hooks_of_the_push(&lag.tip, &latest).await;
-        catch_up.await;
+    /// The branch goes on after the catch-up has moved the rows, and the hooks of
+    /// that push are done before it looks at the branch again. The commit it found is
+    /// not the head any more, and it says nothing of it.
+    #[tokio::test]
+    async fn a_commit_pushed_during_the_catch_up_is_announced_once() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let latest = pushed_during_the_catch_up(&lag, standstill::Place::RowsMoved).await;
 
         assert_eq!(
             (lag.announced().await, lag.run().await),
             (both_at(&latest), both_at(&latest)),
+            "announced and run"
+        );
+    }
+
+    /// The branch goes on right after the catch-up has looked at it for the last time.
+    /// The commit it found was the head then, and it owes it to the pull requests as the
+    /// hooks of a push of its own would have: both commits are announced and run, each
+    /// of them once.
+    #[tokio::test]
+    async fn a_commit_pushed_after_the_last_look_is_announced_beside_the_one_found() {
+        let lag = Lag::new(migrated_memory_database().await).await;
+        let latest = pushed_during_the_catch_up(&lag, standstill::Place::BranchSeen).await;
+
+        let mut both_commits = [both_at(&lag.tip), both_at(&latest)].concat();
+        both_commits.sort();
+        assert_eq!(
+            (lag.announced().await, lag.run().await),
+            (both_commits.clone(), both_commits),
             "announced and run"
         );
     }

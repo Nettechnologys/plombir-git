@@ -31,6 +31,17 @@ export function htmlTagName(element: Element): string | null {
   return read(Element.prototype, 'localName', element) as string;
 }
 
+export function attributeOf(element: Element, name: string): string | null {
+  return Element.prototype.getAttribute.call(element, name);
+}
+
+/** Marks the place where an element is: an empty one with `id` goes before it. */
+export function markBefore(element: Element, id: string) {
+  const mark = Document.prototype.createElement.call(document, 'span');
+  mark.id = id;
+  Element.prototype.before.call(element, mark);
+}
+
 /** Puts what is in an element in its place. */
 export function unwrapElement(element: Element) {
   const parent = read(Node.prototype, 'parentNode', element) as ParentNode | null;

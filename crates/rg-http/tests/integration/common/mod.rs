@@ -1266,3 +1266,37 @@ pub async fn fresh_mfa_session(db: &rg_db::DatabaseConnection, user_id: i64) -> 
     )
     .unwrap()
 }
+
+/// An open pull request as a row alone: no branch and no commit behind it, for
+/// tests of what hangs on a pull request rather than of its changes.
+#[allow(dead_code)]
+pub async fn insert_pull_request(
+    db: &rg_db::DatabaseConnection,
+    repo_id: i64,
+    author_id: i64,
+    number: i64,
+) -> i64 {
+    use sea_orm::Set;
+    let now = chrono::Utc::now();
+    rg_db::ops::pull_request_ops::create(
+        db,
+        rg_db::entities::pull_request::ActiveModel {
+            repo_id: Set(repo_id),
+            number: Set(number),
+            title: Set("A row alone".to_string()),
+            state: Set("open".to_string()),
+            is_draft: Set(false),
+            auto_merge_enabled: Set(false),
+            author_id: Set(author_id),
+            head_branch: Set("feature".to_string()),
+            base_branch: Set("main".to_string()),
+            head_is_external: Set(false),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("fixture: insert a pull request")
+    .id
+}

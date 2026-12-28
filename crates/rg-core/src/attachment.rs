@@ -7,8 +7,10 @@ use crate::storage_work::StorageWork;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rg_db::entities::attachment::{ActiveModel, Entity as AttachmentRow, Model as Attachment};
+use rg_db::ops::comment_kind::CommentKind;
 use sea_orm::{ActiveValue::Set, DatabaseConnection};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -472,6 +474,29 @@ pub async fn list_attachments(
             rg_db::ops::attachment_ops::list_by_review_comment(db, repo_id, id).await
         }
     }
+}
+
+/// The attachments of the comments `comment_ids`, by comment: one query for a
+/// page of them, however many comments it has.
+///
+/// An agent run is given none. It reads what people with write access wrote,
+/// and has no tool to fetch a file with.
+pub async fn attachments_of_comments(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    kind: CommentKind,
+    comment_ids: &[i64],
+) -> Result<HashMap<i64, Vec<Attachment>>> {
+    let mut by_comment: HashMap<i64, Vec<Attachment>> = HashMap::new();
+    if crate::agent::trust::reading_for_a_run() {
+        return Ok(by_comment);
+    }
+    for (comment, attachment) in
+        rg_db::ops::attachment_ops::list_by_comments(db, repo_id, kind, comment_ids).await?
+    {
+        by_comment.entry(comment).or_default().push(attachment);
+    }
+    Ok(by_comment)
 }
 
 pub async fn get_attachment(

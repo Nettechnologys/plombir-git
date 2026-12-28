@@ -6,6 +6,8 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
+  import { poll } from '#lib/polling';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -21,14 +23,23 @@
   let syncing = $state(false);
   let deleting = $state(false);
   let error = $state('');
+  // Why the mirror could not be read. The next answer takes it back.
+  let readError = $state('');
+  // The server refuses to say how the pass is getting on.
+  let isLost = $state(false);
   let success = $state('');
+  /** `success` says that a pass has begun, which is untrue once it has ended. */
+  let saysBegun = false;
   let url = $state('');
   let username = $state('');
   let password = $state('');
   let clearPassword = $state(false);
   let intervalHours = $state(24);
+  // The server is at it, whoever asked for it. `syncing` is this page asking.
+  const underWay = $derived(Boolean(mirror?.syncing) && !isLost);
   const mirrorRequests = new LatestRepositoryRequestFence();
   let routeGeneration = 0;
+  const focus = focusHold();
 
   $effect(() => {
     const expectedOwner = owner;
@@ -41,9 +52,27 @@
     syncing = false;
     deleting = false;
     error = '';
+    readError = '';
+    isLost = false;
     success = '';
+    saysBegun = false;
     void loadMirror(expectedOwner, expectedRepo, routeGeneration);
   });
+
+  $effect(() => {
+    if (!underWay) return;
+    const [expectedOwner, expectedRepo, expectedRoute] = [owner, repo, routeGeneration];
+    return poll(() => readProgress(expectedOwner, expectedRepo, expectedRoute), (cause, isOver) => {
+      readError = (cause as Error)?.message || t('settings.mirror.load_failed');
+      isLost = isOver;
+      if (!isOver) return;
+      success = '';
+      void focus.giveBack();
+    });
+  });
+
+  const storedHours = (from: RepositoryMirror | null) =>
+    Math.max(1, Math.round((from?.sync_interval_seconds ?? 86400) / 3600));
 
   function fillForm(next: RepositoryMirror | null) {
     mirror = next;
@@ -51,7 +80,28 @@
     username = next?.username ?? '';
     password = '';
     clearPassword = false;
-    intervalHours = Math.max(1, Math.round((next?.sync_interval_seconds ?? 86400) / 3600));
+    intervalHours = storedHours(next);
+  }
+
+  /** What was read again. A field that differs from the last answer is being edited and stays. */
+  function refresh(next: RepositoryMirror | null) {
+    const before = mirror;
+    if (!next) {
+      // A mirror that is gone takes its form along; a new one being typed stays.
+      if (before) fillForm(null);
+      return;
+    }
+    mirror = next;
+    if (before?.syncing && !next.syncing) {
+      // One that was cut short left no word of itself, and is no success.
+      const succeeded = next.last_sync_at !== before.last_sync_at && !next.last_sync_error;
+      if (succeeded) success = t('settings.mirror.synced');
+      else if (saysBegun) success = '';
+      saysBegun = false;
+    }
+    if (url === (before?.url ?? '')) url = next.url;
+    if (username === (before?.username ?? '')) username = next.username ?? '';
+    if (intervalHours === storedHours(before)) intervalHours = storedHours(next);
   }
 
   function isCurrentRoute(expectedOwner: string, expectedRepo: string, expectedRoute: number) {
@@ -62,24 +112,29 @@
     return saving || syncing || deleting;
   }
 
+  function isNotConfigured(cause: any) {
+    return String(cause?.message || '').toLowerCase().includes('no mirror configured');
+  }
+
   async function loadMirror(expectedOwner: string, expectedRepo: string, expectedRoute: number) {
     if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
     const claim = mirrorRequests.begin(expectedOwner, expectedRepo);
     try {
       loading = true;
-      error = '';
+      readError = '';
+      isLost = false;
       const next = await mirrors.get(expectedOwner, expectedRepo);
       if (mirrorRequests.owns(claim, owner, repo) && isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
-        fillForm(next);
+        refresh(next);
         loaded = true;
       }
     } catch (err: any) {
       if (mirrorRequests.owns(claim, owner, repo) && isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
-        if (String(err?.message || '').toLowerCase().includes('no mirror configured')) {
-          fillForm(null);
+        if (isNotConfigured(err)) {
+          refresh(null);
           loaded = true;
         } else {
-          error = err.message || t('settings.mirror.load_failed');
+          readError = err.message || t('settings.mirror.load_failed');
         }
       }
     } finally {
@@ -87,6 +142,26 @@
         loading = false;
       }
     }
+  }
+
+  /** How the pass that is under way is getting on. Whatever else the page does goes first. */
+  async function readProgress(expectedOwner: string, expectedRepo: string, expectedRoute: number) {
+    if (isBusy() || loading || !isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
+    const claim = mirrorRequests.begin(expectedOwner, expectedRepo);
+    let next: RepositoryMirror | null = null;
+    let failure: unknown;
+    try {
+      next = await mirrors.get(expectedOwner, expectedRepo);
+    } catch (cause) {
+      // Somebody else removed it.
+      if (!isNotConfigured(cause)) failure = cause;
+    }
+    if (!mirrorRequests.owns(claim, owner, repo) || !isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
+    if (failure) throw failure;
+    readError = '';
+    if (!next) success = '';
+    refresh(next);
+    if (!next?.syncing) void focus.giveBack();
   }
 
   function payload() {
@@ -112,10 +187,12 @@
     const claim = mirrorRequests.begin(expectedOwner, expectedRepo);
     const nextPayload = payload();
 
+    focus.take();
     try {
       saving = true;
       error = '';
       success = '';
+      saysBegun = false;
       const wasConfigured = Boolean(mirror);
       const next = mirror
         ? await mirrors.update(expectedOwner, expectedRepo, nextPayload)
@@ -130,6 +207,7 @@
       }
     } finally {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) saving = false;
+      void focus.giveBack();
     }
   }
 
@@ -139,6 +217,7 @@
     const expectedRepo = repo;
     const expectedRoute = routeGeneration;
     const claim = mirrorRequests.begin(expectedOwner, expectedRepo);
+    focus.take();
     try {
       syncing = true;
       error = '';
@@ -146,6 +225,8 @@
       await mirrors.sync(expectedOwner, expectedRepo);
       if (!mirrorRequests.owns(claim, owner, repo) || !isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
       success = t('settings.mirror.sync_started');
+      saysBegun = true;
+      if (mirror) mirror = { ...mirror, syncing: true };
       await loadMirror(expectedOwner, expectedRepo, expectedRoute);
     } catch (err: any) {
       if (mirrorRequests.owns(claim, owner, repo) && isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
@@ -153,6 +234,7 @@
       }
     } finally {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) syncing = false;
+      void focus.giveBack();
     }
   }
 
@@ -167,6 +249,7 @@
     const expectedRoute = routeGeneration;
     const claim = mirrorRequests.begin(expectedOwner, expectedRepo);
 
+    focus.take();
     try {
       deleting = true;
       error = '';
@@ -182,6 +265,7 @@
       }
     } finally {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) deleting = false;
+      void focus.giveBack();
     }
   }
 
@@ -206,11 +290,11 @@
     <div class="success-banner" role="status">{success}</div>
   {/if}
 
-  {#if error}
-    <ErrorBanner message={error} />
+  {#if error || readError}
+    <ErrorBanner message={error || readError} />
   {/if}
 
-  {#if loading}
+  {#if loading && !loaded}
     <div class="loading">{t('common.loading')}</div>
   {:else if !loaded}
     <button type="button" class="btn" onclick={() => void loadMirror(owner, repo, routeGeneration)}>{t('common.retry')}</button>
@@ -258,10 +342,10 @@
             {saving ? t('common.loading') : t('common.save')}
           </button>
           {#if mirror}
-            <button class="btn btn-outline" type="button" onclick={syncMirror} disabled={syncing || saving || deleting}>
-              {syncing ? t('common.loading') : t('settings.mirror.sync_now')}
+            <button class="btn btn-outline" type="button" onclick={syncMirror} disabled={underWay || syncing || saving || deleting}>
+              {underWay ? t('settings.mirror.syncing') : syncing ? t('common.loading') : t('settings.mirror.sync_now')}
             </button>
-            <button class="btn btn-danger" type="button" onclick={removeMirror} disabled={deleting || saving || syncing}>
+            <button class="btn btn-danger" type="button" onclick={removeMirror} disabled={underWay || deleting || saving || syncing}>
               {deleting ? t('common.loading') : t('settings.mirror.delete')}
             </button>
           {/if}
@@ -275,7 +359,13 @@
         <dl class="status-grid">
           <div>
             <dt>{t('settings.mirror.state')}</dt>
-            <dd><span class:error-state={mirror.status === 'error'}>{mirror.status}</span></dd>
+            <dd>
+              {#if underWay}
+                {t('settings.mirror.syncing')}
+              {:else}
+                <span class:error-state={mirror.status === 'error'}>{mirror.status}</span>
+              {/if}
+            </dd>
           </div>
           <div>
             <dt>{t('settings.mirror.last_sync')}</dt>
@@ -287,8 +377,8 @@
           </div>
         </dl>
 
-        {#if mirror.last_sync_error}
-          <div class="error-detail">{mirror.last_sync_error}</div>
+        {#if mirror.last_sync_error && !underWay}
+          <div class="error-detail" role="alert">{mirror.last_sync_error}</div>
         {/if}
       </section>
     {:else}

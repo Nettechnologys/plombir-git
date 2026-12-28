@@ -31,7 +31,10 @@ export function fragmentId(hash: string): string | null {
 export function reveal(element: Element, options: ScrollIntoViewOptions = { block: 'start' }): void {
   element.scrollIntoView?.(options);
   if (!(element instanceof HTMLElement)) return;
-  if (element.tabIndex < 0) element.tabIndex = -1;
+  element.focus({ preventScroll: true });
+  if (document.activeElement === element) return;
+  // Not asked of `tabIndex`: an `<a>` that leads nowhere says 0 and takes no focus.
+  element.tabIndex = -1;
   element.focus({ preventScroll: true });
 }
 

@@ -1705,6 +1705,22 @@ pub(crate) fn build_all_routes(
             "/repos/{owner}/{name}/issues/comments/{comment_id}/assets/{attachment_id}",
             api::attachments::delete_issue_comment_attachment,
         )
+        // Reactions. Whoever may comment may react, and takes back their own.
+        .get(
+            RepoRead,
+            "/repos/{owner}/{name}/issues/comments/{comment_id}/reactions",
+            api::reactions::list_issue_comment_reactions,
+        )
+        .post(
+            RepoAuthRead,
+            "/repos/{owner}/{name}/issues/comments/{comment_id}/reactions",
+            api::reactions::add_issue_comment_reaction,
+        )
+        .delete(
+            RepoAuthRead,
+            "/repos/{owner}/{name}/issues/comments/{comment_id}/reactions/{reaction_id}",
+            api::reactions::remove_issue_comment_reaction,
+        )
         // ── Pull requests ──────────────────────────────────────────────────
         .get(
             RepoRead,
@@ -1772,6 +1788,21 @@ pub(crate) fn build_all_routes(
             RepoWrite,
             "/repos/{owner}/{name}/pulls/comments/{comment_id}/assets/{attachment_id}",
             api::attachments::delete_review_comment_attachment,
+        )
+        .get(
+            RepoRead,
+            "/repos/{owner}/{name}/pulls/comments/{comment_id}/reactions",
+            api::reactions::list_review_comment_reactions,
+        )
+        .post(
+            RepoAuthRead,
+            "/repos/{owner}/{name}/pulls/comments/{comment_id}/reactions",
+            api::reactions::add_review_comment_reaction,
+        )
+        .delete(
+            RepoAuthRead,
+            "/repos/{owner}/{name}/pulls/comments/{comment_id}/reactions/{reaction_id}",
+            api::reactions::remove_review_comment_reaction,
         )
         .get(
             RepoRead,

@@ -7,22 +7,25 @@
 //! file.
 
 use rg_db::entities::{
-    access_token, audit_log, ci_environment, commit_status, lfs_object, milestone, mirror,
-    mirror_sync_lease, notification, oauth_account, oci_publication_lease, protected_branch,
-    protected_tag, pull_request, push_mirror, release, repository, wiki_page,
+    access_token, audit_log, ci_environment, comment_reaction, commit_status, issue, issue_comment,
+    lfs_object, milestone, mirror, mirror_sync_lease, notification, oauth_account,
+    oci_publication_lease, pr_review, protected_branch, protected_tag, pull_request, push_mirror,
+    release, repository, review_comment, wiki_page,
 };
 use rg_db::ops::ci_schedule_ops::{self, TickClaim};
+use rg_db::ops::comment_kind::CommentKind;
+use rg_db::ops::comment_reaction_ops::{self, Added};
 use rg_db::ops::imported_object_ops::{self, ObjectKind, SourceRepository};
 use rg_db::ops::lfs_lock_ops::{self, LockAttempt, LockQuery};
 use rg_db::ops::oci_ops::{self, ManifestInsertOutcome};
 use rg_db::ops::sso_provider_ops::{self, SsoProviderInput, SsoProviderUpdate};
 use rg_db::ops::{
     artifact_ops, audit_log_ops, branch_push_ops, ci_environment_ops, commit_status_ops,
-    email_confirmation_ops, lfs_object_ops, login_log_ops, mirror_ops, notification_ops,
-    npm_dist_tag_ops, oauth_account_ops, org_ops, package_file_ops, package_ops,
-    package_registry_ops, package_version_ops, pipeline_matrix_ops, pipeline_ops,
+    email_confirmation_ops, issue_comment_ops, issue_ops, lfs_object_ops, login_log_ops,
+    mirror_ops, notification_ops, npm_dist_tag_ops, oauth_account_ops, org_ops, package_file_ops,
+    package_ops, package_registry_ops, package_version_ops, pipeline_matrix_ops, pipeline_ops,
     protected_branch_ops, protected_tag_ops, pull_request_ops, push_mirror_ops, release_ops,
-    runner_ops, thread_subscription_ops, user_ops, wiki_page_ops,
+    review_comment_ops, runner_ops, thread_subscription_ops, user_ops, wiki_page_ops,
 };
 use rg_db::sea_orm::sea_query::Expr;
 use rg_db::sea_orm::{
@@ -2426,4 +2429,270 @@ async fn the_files_of_a_jobs_artifacts_are_listed_on_every_backend() {
         files.sort();
         assert_eq!(files, expected);
     }
+}
+
+/// An issue and a pull request, each with a comment on it.
+async fn two_comments(db: &DatabaseConnection, repo_id: i64, author: i64, number: i64) -> [i64; 4] {
+    let now = chrono::Utc::now();
+    let issue = issue::ActiveModel {
+        repo_id: Set(repo_id),
+        number: Set(number),
+        title: Set("Reactions".to_string()),
+        state: Set("open".to_string()),
+        author_id: Set(author),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("create an issue");
+    let comment = issue_comment::ActiveModel {
+        issue_id: Set(issue.id),
+        author_id: Set(author),
+        body: Set("words".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("comment on the issue");
+    let pull = pull_request::ActiveModel {
+        repo_id: Set(repo_id),
+        number: Set(number),
+        title: Set("Reactions".to_string()),
+        state: Set("open".to_string()),
+        is_draft: Set(false),
+        auto_merge_enabled: Set(false),
+        author_id: Set(author),
+        head_branch: Set("feature".to_string()),
+        base_branch: Set("main".to_string()),
+        head_is_external: Set(false),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("create a pull request");
+    let review = pr_review::ActiveModel {
+        pr_id: Set(pull.id),
+        repo_id: Set(repo_id),
+        reviewer_id: Set(author),
+        action: Set("comment".to_string()),
+        created_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("review the pull request");
+    let remark = review_comment::ActiveModel {
+        review_id: Set(review.id),
+        pr_id: Set(pull.id),
+        author_id: Set(author),
+        path: Set("a.rs".to_string()),
+        body: Set("words".to_string()),
+        commit_named: Set(false),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("comment on the pull request");
+    [issue.id, comment.id, pull.id, remark.id]
+}
+
+async fn react(
+    db: &DatabaseConnection,
+    kind: CommentKind,
+    comment: i64,
+    user: i64,
+    content: &str,
+) -> Added {
+    comment_reaction_ops::add(db, kind, comment, user, content)
+        .await
+        .expect("react to a comment")
+}
+
+/// card_17593f7f902c: a person has each reaction to a comment once, however
+/// often and however simultaneously they ask for it, and the summary of a page
+/// counts everybody, names the first ten and finds the reader's own.
+#[tokio::test]
+async fn reactions_are_given_once_and_summed_up_on_every_backend() {
+    let Fixture {
+        db,
+        user_id,
+        repo_id,
+        _dir,
+    } = fixture().await;
+    let [_, comment, _, remark] = two_comments(&db, repo_id, user_id, 1).await;
+    let [_, silent, _, _] = two_comments(&db, repo_id, user_id, 2).await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let mut people = Vec::new();
+    for n in 0..12 {
+        let name = format!("reacts{}{n}", &suffix[..8]);
+        let person =
+            user_ops::create_user(&db, &name, &format!("{name}@example.com"), "", "Reacts")
+                .await
+                .expect("create an account");
+        people.push((person.id, name));
+    }
+
+    for (kind, id) in [(CommentKind::Issue, comment), (CommentKind::Review, remark)] {
+        let person = people[0].0;
+        let at_once: Vec<_> = (0..8)
+            .map(|_| {
+                let db = db.clone();
+                tokio::spawn(async move { react(&db, kind, id, person, "eyes").await })
+            })
+            .collect();
+        let mut ids = std::collections::HashSet::new();
+        let mut new = 0;
+        for answer in at_once {
+            match answer.await.expect("one of the simultaneous reactions") {
+                Added::New(reaction) => {
+                    new += 1;
+                    ids.insert(reaction.id);
+                }
+                Added::Before(reaction) => {
+                    ids.insert(reaction.id);
+                }
+                Added::NothingToReactTo => panic!("the comment is there"),
+            }
+        }
+        assert_eq!((new, ids.len()), (1, 1), "{kind:?}");
+        for (person, _) in &people[1..] {
+            assert!(matches!(
+                react(&db, kind, id, *person, "eyes").await,
+                Added::New(_)
+            ));
+        }
+        // No two of the names are the same to the database.
+        for content in ["+1", "-1", "laugh", "hooray", "confused", "heart", "rocket"] {
+            assert!(
+                matches!(react(&db, kind, id, user_id, content).await, Added::New(_)),
+                "{content}"
+            );
+        }
+
+        let (last, _) = people[11];
+        let own = comment_reaction_ops::list(&db, kind, id, Some("eyes"), (11, 5))
+            .await
+            .expect("the last page");
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].user_id, last);
+        for (reader, own_id) in [
+            (Some(last), Some(own[0].id)),
+            (Some(user_id), None),
+            (None, None),
+        ] {
+            let found = comment_reaction_ops::summaries(&db, kind, &[silent, id], reader)
+                .await
+                .expect("sum up");
+            assert_eq!(found.len(), 1, "a comment without reactions: {found:?}");
+            let of_comment = &found[&id];
+            assert_eq!(of_comment.len(), 8);
+            let eyes = of_comment
+                .iter()
+                .find(|summary| summary.content == "eyes")
+                .expect("the eyes");
+            assert_eq!((eyes.count, eyes.own_id), (12, own_id), "{reader:?}");
+            let first: Vec<_> = people[..10].iter().map(|(_, name)| name.clone()).collect();
+            assert_eq!(eyes.users, first);
+        }
+
+        assert!(
+            !comment_reaction_ops::remove(&db, kind, id, user_id, own[0].id)
+                .await
+                .expect("ask for somebody else's")
+        );
+        let other = match kind {
+            CommentKind::Issue => CommentKind::Review,
+            CommentKind::Review => CommentKind::Issue,
+        };
+        assert!(
+            !comment_reaction_ops::remove(&db, other, id, last, own[0].id)
+                .await
+                .expect("ask at the other kind of comment")
+        );
+        assert!(comment_reaction_ops::remove(&db, kind, id, last, own[0].id)
+            .await
+            .expect("take back one's own"));
+        assert!(
+            !comment_reaction_ops::remove(&db, kind, id, last, own[0].id)
+                .await
+                .expect("ask again")
+        );
+    }
+    assert_eq!(
+        react(&db, CommentKind::Issue, i64::MAX, user_id, "eyes").await,
+        Added::NothingToReactTo
+    );
+}
+
+/// card_17593f7f902c: a reaction goes with its comment, whatever the comment
+/// goes with, and with the account that gave it.
+#[tokio::test]
+async fn reactions_go_with_what_they_hang_on_on_every_backend() {
+    let Fixture {
+        db,
+        user_id,
+        repo_id,
+        _dir,
+    } = fixture().await;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let name = format!("leaves{}", &suffix[..10]);
+    let leaves = user_ops::create_user(&db, &name, &format!("{name}@example.com"), "", "Leaves")
+        .await
+        .expect("create an account")
+        .id;
+    let left = |user: i64| {
+        let db = db.clone();
+        async move {
+            comment_reaction::Entity::find()
+                .filter(comment_reaction::Column::UserId.eq(user))
+                .all(&db)
+                .await
+                .expect("read the reactions")
+                .len()
+        }
+    };
+
+    let mut threads = Vec::new();
+    for number in 1..=4 {
+        let thread = two_comments(&db, repo_id, user_id, number).await;
+        for who in [user_id, leaves] {
+            react(&db, CommentKind::Issue, thread[1], who, "heart").await;
+            react(&db, CommentKind::Review, thread[3], who, "heart").await;
+        }
+        threads.push(thread);
+    }
+    assert_eq!((left(user_id).await, left(leaves).await), (8, 8));
+
+    let [_, comment, _, remark] = threads[0];
+    issue_comment_ops::delete_with_attachments(&db, comment)
+        .await
+        .expect("delete the comment");
+    assert_eq!(left(user_id).await, 7);
+    review_comment_ops::delete_with_attachments(&db, remark)
+        .await
+        .expect("delete the review comment");
+    assert_eq!(left(user_id).await, 6);
+
+    let [issue, _, pull, _] = threads[1];
+    issue_ops::delete_with_attachments(&db, issue)
+        .await
+        .expect("delete the issue");
+    assert_eq!(left(user_id).await, 5);
+    pull_request_ops::delete_with_dependents(&db, pull)
+        .await
+        .expect("delete the pull request");
+    assert_eq!((left(user_id).await, left(leaves).await), (4, 4));
+
+    assert!(user_ops::delete_by_id(&db, leaves)
+        .await
+        .expect("delete the account"));
+    assert_eq!((left(user_id).await, left(leaves).await), (4, 0));
 }

@@ -239,6 +239,14 @@ fn due() -> Select<Entity> {
         )
 }
 
+/// Whether a pass is at `mirror`, as [`list_due`] sees it.
+pub fn is_syncing(mirror: &Model) -> bool {
+    mirror.lease_token.is_some()
+        && mirror
+            .lease_acquired_at
+            .is_none_or(|since| since >= Utc::now() - SYNC_LEASE_STALE_AFTER)
+}
+
 /// Take the lease for one pass. `false` when another pass holds a fresh one or
 /// the mirror was switched off or deleted since it was listed.
 pub async fn acquire_lease(db: &DatabaseConnection, id: i64, token: &str) -> Result<bool> {

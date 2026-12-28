@@ -1767,6 +1767,54 @@ async fn the_next_entry_moves_up_when_the_one_before_it_goes() {
     }
 }
 
+/// card_06fdac5d9131: whoever cancels the pipeline of a merge group ends the
+/// attempt, and the queue finds that out then, not on its next regular pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_canceled_merge_group_pipeline_wakes_its_queue() {
+    let (owner, repo) = ("queue-pipe-cancel", "woken");
+    let fixture = QueueFixture::build(owner, repo).await;
+    let client = reqwest::Client::new();
+    let url = fixture.queue_url(owner, repo);
+    let queued = client
+        .put(&url)
+        .bearer_auth(&fixture.token)
+        .json(&merge_of(&url, &fixture.token).await)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(queued.status(), 200, "{}", queued.text().await.unwrap());
+    let pipeline_id = fixture
+        .entry()
+        .await
+        .merge_group_pipeline_id
+        .expect("the entry waits for its pipeline");
+
+    let canceled = client
+        .post(format!(
+            "{}/api/v1/repos/{owner}/{repo}/pipelines/{pipeline_id}/cancel",
+            fixture.base
+        ))
+        .bearer_auth(&fixture.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(canceled.status(), 200, "{}", canceled.text().await.unwrap());
+
+    let entry = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let entry = fixture.entry().await;
+            if entry.status != "queued" {
+                break entry;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("nobody looked at the queue");
+    assert_eq!(entry.status, "failed");
+    assert_eq!(fixture.pipeline_status(pipeline_id).await, "canceled");
+}
+
 /// Not everything an entry waits for says when it is over, so the server goes
 /// over the queues by itself too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

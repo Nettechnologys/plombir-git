@@ -49,6 +49,8 @@ struct Store {
     stopped: Notify,
     released: Notify,
     refuses_to_restore: AtomicBool,
+    stops_after_setting_aside: AtomicBool,
+    refuses_to_empty: AtomicBool,
 }
 
 impl Store {
@@ -60,6 +62,8 @@ impl Store {
             stopped: Notify::new(),
             released: Notify::new(),
             refuses_to_restore: AtomicBool::new(false),
+            stops_after_setting_aside: AtomicBool::new(false),
+            refuses_to_empty: AtomicBool::new(false),
         })
     }
 }
@@ -127,12 +131,28 @@ impl BlobStorage for Store {
                     std::io::Error::other("injected refusal to put bytes back"),
                 ));
             }
-            self.inner.move_prefix(source, destination).await
+            let moved = self.inner.move_prefix(source, destination).await;
+            if self.stops_after_setting_aside.swap(false, Ordering::SeqCst) {
+                self.stopped.notify_one();
+                self.released.notified().await;
+            }
+            moved
         })
     }
 
     fn delete_prefix<'a>(&'a self, prefix: &'a BlobKey) -> BoxFuture<'a, Result<bool>> {
-        self.inner.delete_prefix(prefix)
+        Box::pin(async move {
+            if self.refuses_to_empty.load(Ordering::SeqCst)
+                && prefix.as_str().starts_with("releases/")
+            {
+                return Err(BlobStorageError::io(
+                    "blob prefix",
+                    prefix.as_str(),
+                    std::io::Error::other("injected refusal to delete"),
+                ));
+            }
+            self.inner.delete_prefix(prefix).await
+        })
     }
 
     fn local_path(&self, key: &BlobKey) -> Option<PathBuf> {
@@ -464,6 +484,63 @@ async fn bytes_that_could_not_be_put_back_are_put_back_later() {
         );
         assert_eq!((report.restored, report.failed), (1, 0), "{what:?}");
         assert_eq!(instance.open_entries().await, 0, "{what:?}");
+    }
+}
+
+/// card_66a58e1ed10f: a file is added to a release whose bytes are set aside
+/// already, and its row goes with the release. So do its bytes, at once or, when
+/// the store refuses, with the next pass of recovery.
+#[tokio::test]
+async fn a_file_added_while_its_release_is_deleted_leaves_no_bytes() {
+    for store_refuses in [false, true] {
+        let instance = Instance::new().await;
+        let (release_id, _) = instance.release().await;
+        let store = &instance.store;
+        store
+            .stops_after_setting_aside
+            .store(true, Ordering::SeqCst);
+        let deletion = tokio::spawn({
+            let (db, store, root) = (
+                instance.db.clone(),
+                instance.store.clone(),
+                instance.root.clone(),
+            );
+            async move { delete_release(&db, release_id, store.as_ref(), &root, &unlogged()).await }
+        });
+        tokio::time::timeout(STEP, store.stopped.notified())
+            .await
+            .expect("the deletion never set the bytes aside");
+        instance
+            .upload_to(release_id, "late.bin")
+            .await
+            .expect("the upload ran")
+            .expect("the release is still there");
+        assert_eq!(instance.files_under("releases").await, 1);
+        store
+            .refuses_to_empty
+            .store(store_refuses, Ordering::SeqCst);
+        store.released.notify_one();
+        deletion
+            .await
+            .expect("the deletion does not panic")
+            .expect("the release is deleted");
+
+        assert_eq!(instance.rows(Deleted::Release(release_id)).await, 0);
+        assert_eq!(instance.rows(Deleted::Asset(0)).await, 0);
+        if store_refuses {
+            assert_eq!(instance.files_under("releases").await, 1);
+            assert_eq!(instance.open_entries().await, 1, "nobody knows of the file");
+            let report = RecoveryWatch::default()
+                .pass(&instance.db, &instance.root)
+                .await;
+            assert_eq!((report.destroyed, report.failed), (1, 0), "{report:?}");
+        }
+        assert_eq!(
+            instance.files_under("releases").await,
+            0,
+            "the file stayed without a row, the store refused first: {store_refuses}"
+        );
+        assert_eq!(instance.open_entries().await, 0);
     }
 }
 

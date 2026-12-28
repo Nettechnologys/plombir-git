@@ -9,6 +9,7 @@ use crate::entities::attachment::{
     Model as AttachmentModel,
 };
 use crate::entities::{issue_comment, review_comment};
+use crate::ops::comment_kind::{CommentKind, COMMENTS_PER_QUERY};
 
 /// Record an attachment. An error that is not [`crate::CommitOutcomeUnknown`]
 /// leaves no row.
@@ -125,6 +126,39 @@ async fn list_for_target(
         .all(db)
         .await
         .context("db: list attachments for target")
+}
+
+/// The attachments of `comment_ids`, each beside the id of its comment, in the
+/// order the list of one comment has.
+pub async fn list_by_comments(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    kind: CommentKind,
+    comment_ids: &[i64],
+) -> Result<Vec<(i64, AttachmentModel)>> {
+    let column = match kind {
+        CommentKind::Issue => attachment::Column::IssueCommentId,
+        CommentKind::Review => attachment::Column::ReviewCommentId,
+    };
+    let mut found = Vec::new();
+    for ids in comment_ids.chunks(COMMENTS_PER_QUERY) {
+        let rows = AttachmentEntity::find()
+            .filter(attachment::Column::RepoId.eq(repo_id))
+            .filter(column.is_in(ids.iter().copied()))
+            .order_by_asc(attachment::Column::CreatedAt)
+            .order_by_asc(attachment::Column::Id)
+            .all(db)
+            .await
+            .context("db: list the attachments of comments")?;
+        found.extend(rows.into_iter().filter_map(|row| {
+            let comment = match kind {
+                CommentKind::Issue => row.issue_comment_id,
+                CommentKind::Review => row.review_comment_id,
+            };
+            comment.map(|comment| (comment, row))
+        }));
+    }
+    Ok(found)
 }
 
 /// The attachments of an issue and of its comments.

@@ -14,7 +14,8 @@
   import { createT } from '#lib/i18n';
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
-  import { renderMarkdown } from '#lib/utils/markdown';
+  import { headingLinks } from '#lib/headingLinks.svelte';
+  import { renderDocument } from '#lib/utils/markdown';
   import type { RepositoryLinkTargets } from '#lib/repoReadme';
   import { formatLineHash, parseLineHash, selectLine, type LineRange } from '#lib/lineAnchors';
 
@@ -94,7 +95,13 @@
   // Relative links and images lead from the file's own directory, as on
   // GitHub and Gitea; without that they resolved against this page's URL.
   let renderedMarkdown = $derived(
-    isMarkdown && isText && blobData?.content ? renderMarkdown(blobData.content, fileLinks()) : '',
+    renderDocument(
+      isMarkdown && isText && blobData?.content ? blobData.content : '', fileLinks(),
+    ),
+  );
+  const headings = headingLinks(
+    () => [owner, repo, filePath, queryRef],
+    () => renderedMarkdown.places,
   );
   // The text the code view shows: an LFS object's own text, or the blob's.
   let sourceText = $derived(
@@ -700,8 +707,8 @@
       {:else if blobData.is_binary}
         <div class="empty-state">{t('repo.blob.binary_file')}</div>
       {:else if isMarkdown && viewMode === 'rendered'}
-        <div class="markdown-body">
-          {@html renderedMarkdown || `<p>${t('repo.blob.empty')}</p>`}
+        <div class="markdown-body" bind:this={headings.content}>
+          {@html renderedMarkdown.html || `<p>${t('repo.blob.empty')}</p>`}
         </div>
       {:else if blobData.content}
         {@render codeTable()}

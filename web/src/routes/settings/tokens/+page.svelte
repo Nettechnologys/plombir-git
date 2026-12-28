@@ -8,6 +8,7 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -49,6 +50,7 @@
   let scopes = $state('repo');
   let expiresAt = $state('');
   const listRequests = new LatestRequestFence<'tokens'>();
+  const focus = focusHold();
 
   $effect(() => {
     if (!isAuthReady()) return;
@@ -77,6 +79,7 @@
 
   function claimToken(id: number): boolean {
     if (busyTokenIds.has(id)) return false;
+    focus.take();
     busyTokenIds = new Set(busyTokenIds).add(id);
     return true;
   }
@@ -85,6 +88,7 @@
     const next = new Set(busyTokenIds);
     next.delete(id);
     busyTokenIds = next;
+    void focus.giveBack();
   }
 
   function expiresAtIso() {
@@ -101,6 +105,7 @@
       return;
     }
 
+    focus.take();
     try {
       creating = true;
       error = '';
@@ -117,6 +122,7 @@
       error = err.message || t('access_tokens.create_failed');
     } finally {
       creating = false;
+      void focus.giveBack();
     }
   }
 
@@ -204,7 +210,7 @@
   <section class="section">
     <h2>{t('access_tokens.existing_title')}</h2>
 
-    {#if loading}
+    {#if loading && tokenList.length === 0}
       <p class="muted">{t('common.loading')}</p>
     {:else if tokenList.length === 0}
       <div class="empty-state">{t('access_tokens.empty')}</div>

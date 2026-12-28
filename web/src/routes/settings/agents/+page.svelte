@@ -9,6 +9,7 @@
   import AgentProfilePanel from '#lib/components/AgentProfilePanel.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
   import { stillStopping } from '#lib/leftAccess';
 
   const t = createT();
@@ -40,6 +41,7 @@
 
   const botRequests = new LatestRequestFence<'bots'>();
   const tokenRequests = new LatestRequestFence<string>();
+  const focus = focusHold();
 
   const mcpEndpoint = typeof window === 'undefined' ? '/api/v1/mcp' : `${window.location.origin}/api/v1/mcp`;
 
@@ -63,6 +65,7 @@
       if (botRequests.owns(claim, 'bots')) error = err.message || t('agents.load_failed');
     } finally {
       if (botRequests.owns(claim, 'bots')) loading = false;
+      void focus.giveBack();
     }
   }
 
@@ -91,6 +94,7 @@
       error = t('agents.username_required');
       return;
     }
+    focus.take();
     try {
       creatingBot = true;
       error = '';
@@ -104,6 +108,7 @@
       error = err.message || t('agents.create_failed');
     } finally {
       creatingBot = false;
+      void focus.giveBack();
     }
   }
 
@@ -115,6 +120,7 @@
     }))) return;
     const username = bot.username;
     if (busyBots.has(username)) return;
+    focus.take();
     busyBots = new Set(busyBots).add(username);
     try {
       error = '';
@@ -129,6 +135,7 @@
       const next = new Set(busyBots);
       next.delete(username);
       busyBots = next;
+      void focus.giveBack();
     }
   }
 
@@ -146,6 +153,7 @@
     selected = bot.username;
     tokenList = [];
     newToken = '';
+    error = '';
     await loadTokens(bot.username);
   }
 
@@ -165,6 +173,7 @@
     }
     const repositories = splitList(tokenRepositories);
     const tools = splitList(tokenTools);
+    focus.take();
     try {
       mintingToken = true;
       error = '';
@@ -187,6 +196,7 @@
       error = err.message || t('agents.token_create_failed');
     } finally {
       mintingToken = false;
+      void focus.giveBack();
     }
   }
 
@@ -200,6 +210,7 @@
     }))) return;
     const tokenId = token.id;
     if (busyTokenIds.has(tokenId)) return;
+    focus.take();
     busyTokenIds = new Set(busyTokenIds).add(tokenId);
     try {
       error = '';
@@ -213,6 +224,7 @@
       const next = new Set(busyTokenIds);
       next.delete(tokenId);
       busyTokenIds = next;
+      void focus.giveBack();
     }
   }
 
@@ -272,7 +284,7 @@
   <section class="section">
     <h2>{t('agents.list_title')}</h2>
 
-    {#if loading}
+    {#if loading && botList.length === 0}
       <p class="muted">{t('common.loading')}</p>
     {:else if botList.length === 0}
       <div class="empty-state">{t('agents.empty')}</div>
@@ -348,7 +360,7 @@
                     </div>
                   </form>
 
-                  {#if tokensLoading}
+                  {#if tokensLoading && tokenList.length === 0}
                     <p class="muted">{t('common.loading')}</p>
                   {:else if tokenList.length === 0}
                     <div class="empty-state">{t('agents.no_tokens', { username: bot.username })}</div>

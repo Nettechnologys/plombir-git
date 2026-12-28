@@ -15,6 +15,7 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -42,6 +43,7 @@
   });
   const listRequests = new LatestRepositoryRequestFence();
   let routeGeneration = 0;
+  const focus = focusHold();
 
   $effect(() => {
     const expectedOwner = owner;
@@ -71,6 +73,7 @@
 
   function claimMutation(key: string): boolean {
     if (isBusy(key)) return false;
+    focus.take();
     busyRows = new Set(busyRows).add(key);
     return true;
   }
@@ -79,6 +82,7 @@
     const next = new Set(busyRows);
     next.delete(key);
     busyRows = next;
+    void focus.giveBack();
   }
 
   function payload(includeBranch: boolean): BranchProtectionPayload {
@@ -374,7 +378,7 @@
   <section class="section">
     <h2>{t('settings.branch_protection.current')}</h2>
 
-    {#if loading}
+    {#if loading && rules.length === 0}
       <div class="loading">{t('common.loading')}</div>
     {:else if rules.length === 0}
       <div class="empty-state">{t('settings.branch_protection.empty')}</div>

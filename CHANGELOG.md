@@ -6,12 +6,115 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Reactions to the comments of issues and pull requests, line comments included:
+  the eight GitHub has, for whoever may comment. In the API they are under
+  `…/issues/comments/{comment_id}/reactions` and
+  `…/pulls/comments/{comment_id}/reactions`, see `docs/api.md` (#118).
+- The timeline of a pull request and the notification of its merge say who merged
+  it. For auto-merge that is whoever turned it on, and for the merge queue
+  whoever put the pull request there. Merges made before the upgrade stay without
+  a name in the timeline.
+- "Sync now" and "Push now" show on the settings page when the pass is over and
+  how it went, without a reload. The page says so when it can no longer ask.
+- Links to headings work in a README and in Markdown files, also under the names
+  GitHub gives them and in any case. So do links to `<a name="…">` and `id="…"`
+  in a README, a Markdown file and a wiki page.
+- A long description of a release is folded in the list of releases, with a button
+  that shows all of it.
+- `with:` of a job that calls a workflow reads `inputs.*`, `vars.*`, `github.*`
+  and expressions over them, and a matrix may be made from an input or a variable:
+  `${{ fromJSON(inputs.targets) }}`, `${{ fromJSON(vars.VERSIONS) }}`.
+- The names of contexts in a workflow are read in any case (`Matrix.os`), and
+  `github['ref_name']` is read in every field, no longer in `if:` alone.
+
+### Changed
+
+- One migration runs on the first start: `m20261227_000001_comment_reactions`
+  creates the table `comment_reactions`. No existing table changes.
+- Update `plombir-git-runner` with the server. The runner protocol is still 10, so
+  a runner of 0.5.0 goes on taking jobs, but what a runner decides stays as it was
+  until it is updated: an unusable cache or artifact in the middle of a job, an
+  unset secret in a service, a variable a step wrote over an input, and the live
+  log after an outage.
+- **Behaviour change (CI):** a job fails when `actions/upload-artifact` or
+  `actions/cache` comes out without a usable name, key or path after an earlier
+  step, or when its `if:` cannot be read there. It used to stay green with nothing
+  published or cached.
+- **Behaviour change (CI):** a `concurrency` group that comes out empty refuses the
+  workflow and names the expression. Unrelated runs used to share that one group.
+  Give it another value, as in `${{ inputs.target || 'none' }}`.
+- **Behaviour change (CI):** a `number` left blank in the form of a manual run has
+  the `default` of its input, and is empty without one. It used to be `0`. An empty
+  one passed on to a `number` of a called workflow fails that call.
+- **Behaviour change (CI):** a `number` or a `boolean` of `workflow_call` keeps its
+  type in a matrix. `matrix.debug == 'true'` is false for a `boolean`, so write
+  `matrix.debug`, and `exclude` has to name `true` or `3`, not `'true'` or `'3'`.
+- **Behaviour change (CI):** `${{ inputs.* }}`, `${{ matrix.* }}` and
+  `${{ secrets.* }}` keep their values after a step writes a variable such as
+  `INPUT_NAME` to `$GITHUB_ENV`. `$INPUT_NAME` in a script and `${{ env.* }}` read
+  what was written, as before.
+- **Behaviour change (CI):** a secret nobody set is empty in the fields of
+  `services:`, no longer the text `${NAME}`. A service whose `image` comes out empty
+  because of it is not started, and an image without a user or a password is pulled
+  without a login.
+- **Behaviour change (CI):** `fromJSON()` reads at most 4 MiB of JSON in one
+  expression. Past that the job or the step fails and says why.
+- **Behaviour change (API):** a package file that the server cannot read from its
+  own storage is answered with `500`, no longer with `400` as a broken package.
+  Deleting an OCI image that is being pushed is answered with `503`, the code
+  `TRY_AGAIN` and `Retry-After`, no longer with `500`.
+- **Behaviour change (notifications):** whoever merges a pull request with the
+  button is not notified of that merge.
+- New fields in the API; the ones there were stay as they are:
+  - comments of issues and pull requests carry `attachments` and `reactions`, so
+    their files need no request of their own;
+  - a mirror has `syncing`, and a push mirror `syncing` and `queued`;
+  - `pull_request` in the `pull_request.merged` webhook has `merged_by`, as on
+    GitHub: `{"id": 7, "login": "alice"}`, or `null`.
+- Lists and settings pages keep their rows, what is typed, the focus and the place
+  on the page while they read their data again.
+- Pages print dark on white from the dark theme too, without the navigation, the
+  forms and the buttons, and long lines of code are broken instead of cut.
+
 ### Fixed
 
 - Importing issues from GitHub works again. GitHub refused the list of issues
   with a `422`, and the import failed (#113).
 - `deploy/docker-compose.release.yml` on `main` names the image of v0.5.0. It
   still named v0.4.4.
+- An artifact `path` that lacks a value of the run, as `${{ inputs.dir }}/out` does
+  on a push, fails its own job and no longer refuses the whole run.
+- `}}` inside a quoted text no longer ends an expression in a workflow.
+- The live log of a job on an external runner goes on after the server was out of
+  reach, and says why it stopped after a restart of the server. The runner has to
+  be updated for this.
+- A job that has finished on an external runner is no longer failed by its timeout
+  while the end of its live log waits for the server. The runner has to be updated
+  for this.
+- A runner that is heard of again just before it is given up keeps its status and
+  its jobs.
+- An auto-merge stays on when the server stops in the middle of it, and is tried
+  again. One that is called off before its merge has begun does not take place.
+- Canceling the pipeline of a merge group moves the merge queue on at once. It
+  waited for up to ten minutes.
+- The default branch that a clone gets and the one the pages show are the same
+  again after a rename, a change of the default branch or a first push was
+  interrupted.
+- A file that is uploaded to a release while the release is deleted no longer stays
+  on disk.
+- The notifications page sends a reader who is not signed in to the login page.
+- The message that something could not be read goes away once it has been read, on
+  the pages of pipelines, logged time and agent tokens.
+
+### Security
+
+- An open page is built anew when its account signs out or another tab signs in to
+  a different one, so nothing it had read for the previous account stays on it.
+- A sign-in with a second factor is recorded only for the account as it was when the
+  code was checked. When the account is locked or changed meanwhile, the sign-in is
+  refused and leaves its failure counter and the time of its last sign-in alone.
 
 ## [0.5.0] - 2026-12-27
 

@@ -24,6 +24,9 @@
   let owner = $derived(page.params.owner!);
   let repo = $derived(page.params.repo!);
   let issueList = $state<any[]>([]);
+  // Which filter and page the rows on the screen are of: they stay there until
+  // the ones that were asked for are read.
+  let listed = '';
   let loading = $state(true);
   let error = $state('');
   let filterState = $derived(filterValue(page.url, 'state', FILTERS));
@@ -142,6 +145,7 @@
       ) {
         if (await leftForLastPage(expectedPage, nextIssues, pageHref)) return;
         issueList = nextIssues.data;
+        listed = shown;
         totalPages = nextIssues.pagination?.total_pages ?? 1;
       }
     } catch (e: any) {
@@ -151,6 +155,7 @@
       ) {
         error = e.message;
         totalPages = null;
+        if (listed !== shown) issueList = [];
       }
     } finally {
       if (
@@ -381,15 +386,15 @@
     <ErrorBanner message={error} />
   {/if}
 
-  {#if loading}
+  {#if loading && issueList.length === 0}
     <p class="text-secondary">{t('common.loading')}</p>
   {:else if issueList.length === 0}
     <div class="empty">
       <p>{filterState === 'all' ? t('issues.empty_all') : t('issues.empty', { state: emptyStateLabel() })}</p>
     </div>
   {:else}
-    <div class="issue-list gh-list">
-      {#each issueList as issue}
+    <div class="issue-list gh-list" aria-busy={loading}>
+      {#each issueList as issue (issue.id)}
         <a href={`/${owner}/${repo}/issues/${issue.number}`} class="issue-item gh-list-item">
           <span class="issue-icon">
             {issue.state === 'closed' ? '✓' : '●'}

@@ -154,12 +154,13 @@ async fn failed_ssh_passwords_lock_the_account() {
 async fn a_password_changed_after_the_check_opens_no_session() {
     let h = harness("ssh_changed").await;
     let before = h.user().await;
-    for change in [
-        "session_version = session_version + 1",
-        "password_hash = 'another'",
+    // Each with a trigger of its own name, for a connection that still knows the last.
+    for (trigger, change) in [
+        ("end_the_sessions", "session_version = session_version + 1"),
+        ("change_password", "password_hash = 'another'"),
     ] {
         h.db.execute_unprepared(&format!(
-            "CREATE TRIGGER change_password BEFORE UPDATE OF login_attempts ON users \
+            "CREATE TRIGGER {trigger} BEFORE UPDATE OF login_attempts ON users \
              BEGIN UPDATE users SET {change} WHERE id = OLD.id; END"
         ))
         .await
@@ -170,7 +171,7 @@ async fn a_password_changed_after_the_check_opens_no_session() {
         );
         assert_eq!(h.user().await.login_attempts, 0, "the password was right");
 
-        h.db.execute_unprepared("DROP TRIGGER change_password")
+        h.db.execute_unprepared(&format!("DROP TRIGGER {trigger}"))
             .await
             .expect("remove the competing change");
         h.db.execute_unprepared(&format!(

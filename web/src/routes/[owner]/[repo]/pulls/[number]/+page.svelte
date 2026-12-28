@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
+  import ReactionBar from '#lib/components/ReactionBar.svelte';
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import AttachmentPanel from '#lib/components/AttachmentPanel.svelte';
   import BotBadge from '#lib/components/BotBadge.svelte';
@@ -296,6 +297,27 @@
         readCommentsAgainIfOwed(route);
       }
     }
+  }
+
+  /**
+   * Announce a change to a part of a comment that has a control of its own, and
+   * return what to call when it is over: with what the change makes of the
+   * comment there is by then, or with nothing after a refusal. Not with the part
+   * itself: another change may have been made to it meanwhile, also from the
+   * same comment shown in another place.
+   */
+  function changeComment(commentId: number) {
+    const route = currentRoute();
+    commentRequests.begin(route.owner, route.repo, route.number);
+    return (update?: (now: any) => Partial<any>) => {
+      if (!isCurrentRoute(route)) return;
+      if (update) {
+        reviewComments = reviewComments.map((candidate) =>
+          candidate.id === commentId ? { ...candidate, ...update(candidate) } : candidate,
+        );
+      }
+      readCommentsAgainIfOwed(route);
+    };
   }
 
   function askDeleteComment(comment: any) {
@@ -1168,7 +1190,7 @@
                     <span>{comment.resolved_at ? t('pulls.threads.resolved') : t('pulls.threads.open')}</span>
                   </header>
                   {@render reviewComment(comment, false)}
-                  <AttachmentPanel {owner} {repo} target="pulls/comments" targetId={comment.id} canWrite={permission.canWrite} />
+                  <AttachmentPanel {owner} {repo} target="pulls/comments" targetId={comment.id} canWrite={permission.canWrite} attached={comment.attachments} change={() => changeComment(comment.id)} />
                   {#if comment.suggestion !== null && comment.suggestion !== undefined}
                     <div class="suggestion-block">
                       {#if !comment.suggestion_applied_at && comment.commit_named && comment.commit_id === pr.head_sha && permission.canWrite}
@@ -1200,7 +1222,7 @@
                   {/if}
                   {#each repliesFor(comment.id) as reply (reply.id)}
                     {@render reviewComment(reply, true)}
-                    <AttachmentPanel {owner} {repo} target="pulls/comments" targetId={reply.id} canWrite={permission.canWrite} />
+                    <AttachmentPanel {owner} {repo} target="pulls/comments" targetId={reply.id} canWrite={permission.canWrite} attached={reply.attachments} change={() => changeComment(reply.id)} />
                   {/each}
                   {#if permission.canWrite}
                     <footer>
@@ -1259,6 +1281,7 @@
                       <div class="inline-thread" class:resolved={Boolean(comment.resolved_at)} data-inline-comment={comment.id}>
                         {@render commentAuthor(comment)}
                         <div class="markdown-body">{@html renderMarkdown(comment.body)}</div>{#if isEdited(comment)}<span class="edited-marker">{t('comments.edited')}</span>{/if}
+                        {@render commentReactions(comment)}
                         {#if comment.suggestion !== null && comment.suggestion !== undefined}
                           <div class="suggestion-block">
                             {#if comment.suggestion === ''}
@@ -1278,7 +1301,7 @@
                           </div>
                         {/if}
                         {#each repliesFor(comment.id) as reply (reply.id)}
-                          <div class="inline-reply" data-inline-comment={reply.id}>{@render commentAuthor(reply)}<div class="markdown-body">{@html renderMarkdown(reply.body)}</div>{#if isEdited(reply)}<span class="edited-marker">{t('comments.edited')}</span>{/if}</div>
+                          <div class="inline-reply" data-inline-comment={reply.id}>{@render commentAuthor(reply)}<div class="markdown-body">{@html renderMarkdown(reply.body)}</div>{#if isEdited(reply)}<span class="edited-marker">{t('comments.edited')}</span>{/if}{@render commentReactions(reply)}</div>
                         {/each}
                         {#if permission.canWrite}
                           <button class="btn-link" disabled={mutationBusy || loading || resolvingCommentId === comment.id} onclick={() => setThreadResolved(comment, !comment.resolved_at)}>
@@ -1403,7 +1426,12 @@
         {/if}
       </div>
     {/if}
+    {@render commentReactions(comment)}
   </div>
+{/snippet}
+
+{#snippet commentReactions(comment: any)}
+  <ReactionBar {owner} {repo} target="pulls/comments" commentId={comment.id} given={comment.reactions ?? []} viewer={viewer?.username ?? null} change={() => changeComment(comment.id)} />
 {/snippet}
 
 {#if pendingCommentDelete}

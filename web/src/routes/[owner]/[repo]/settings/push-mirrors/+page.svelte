@@ -6,6 +6,8 @@
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
+  import { poll } from '#lib/polling';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -14,19 +16,30 @@
 
   let mirrors = $state<PushMirror[]>([]);
   let loading = $state(true);
+  // Whether the list was read. Until then there is nothing to add to.
+  let loaded = $state(false);
   let creating = $state(false);
   /** The id of the mirror a row action is running for. */
   let busyId = $state<number | null>(null);
   let error = $state('');
+  // Why the list could not be read. The next answer takes it back.
+  let readError = $state('');
+  // The server refuses to say how the pushes are getting on.
+  let isLost = $state(false);
   let success = $state('');
+  /** The mirror whose push `success` says has begun, which is untrue once it has ended. */
+  let begunId: number | null = null;
   let url = $state('');
   let username = $state('');
   let password = $state('');
   let syncOnCommit = $state(true);
   let intervalHours = $state(8);
   let force = $state(false);
+  const isUnderWay = (mirror: PushMirror) => !isLost && (mirror.syncing || mirror.queued);
+  const someUnderWay = $derived(mirrors.some(isUnderWay));
   const requests = new LatestRepositoryRequestFence();
   let routeGeneration = 0;
+  const focus = focusHold();
 
   $effect(() => {
     const expectedOwner = owner;
@@ -35,12 +48,43 @@
     mirrors = [];
     resetForm();
     loading = true;
+    loaded = false;
     creating = false;
     busyId = null;
     error = '';
+    readError = '';
+    isLost = false;
     success = '';
+    begunId = null;
     void load(expectedOwner, expectedRepo, routeGeneration);
   });
+
+  $effect(() => {
+    if (!someUnderWay) return;
+    const [expectedOwner, expectedRepo, expectedRoute] = [owner, repo, routeGeneration];
+    return poll(() => readProgress(expectedOwner, expectedRepo, expectedRoute), (cause, isOver) => {
+      readError = (cause as Error)?.message || t('settings.push_mirrors.load_failed');
+      isLost = isOver;
+      if (!isOver) return;
+      success = '';
+      void focus.giveBack();
+    });
+  });
+
+  /** The list as it is now, with a word on the push that ended meanwhile. */
+  function show(next: PushMirror[]) {
+    for (const mirror of next) {
+      const before = mirrors.find((known) => known.id === mirror.id);
+      if (!before || !isUnderWay(before) || isUnderWay(mirror)) continue;
+      // One that was cut short left no word of itself, and is no success.
+      const succeeded = mirror.last_sync_at !== before.last_sync_at && !mirror.last_sync_error;
+      if (succeeded) success = t('settings.push_mirrors.synced', { url: mirror.url });
+      else if (mirror.id === begunId) success = '';
+      else continue;
+      begunId = null;
+    }
+    mirrors = next;
+  }
 
   function resetForm() {
     url = '';
@@ -66,17 +110,38 @@
       loading = true;
       const next = await pushMirrors.list(expectedOwner, expectedRepo);
       if (requests.owns(claim, owner, repo) && isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
-        mirrors = next;
+        readError = '';
+        isLost = false;
+        show(next);
       }
     } catch (err: any) {
       if (requests.owns(claim, owner, repo) && isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
-        error = err.message || t('settings.push_mirrors.load_failed');
+        readError = err.message || t('settings.push_mirrors.load_failed');
       }
     } finally {
       if (requests.owns(claim, owner, repo) && isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) {
         loading = false;
+        loaded = true;
       }
     }
+  }
+
+  /** How the pushes that are under way are getting on. Whatever else the page does goes first. */
+  async function readProgress(expectedOwner: string, expectedRepo: string, expectedRoute: number) {
+    if (isBusy() || loading || !isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
+    const claim = requests.begin(expectedOwner, expectedRepo);
+    let next: PushMirror[] = [];
+    let failure: unknown;
+    try {
+      next = await pushMirrors.list(expectedOwner, expectedRepo);
+    } catch (cause) {
+      failure = cause;
+    }
+    if (!requests.owns(claim, owner, repo) || !isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
+    if (failure) throw failure;
+    readError = '';
+    show(next);
+    void focus.giveBack();
   }
 
   async function addMirror(event: SubmitEvent) {
@@ -90,10 +155,12 @@
     const expectedRepo = repo;
     const expectedRoute = routeGeneration;
     const claim = requests.begin(expectedOwner, expectedRepo);
+    focus.take();
     try {
       creating = true;
       error = '';
       success = '';
+      begunId = null;
       await pushMirrors.create(expectedOwner, expectedRepo, {
         url: url.trim(),
         username: username.trim() || undefined,
@@ -112,6 +179,7 @@
       }
     } finally {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) creating = false;
+      void focus.giveBack();
     }
   }
 
@@ -126,10 +194,12 @@
     const expectedRepo = repo;
     const expectedRoute = routeGeneration;
     const claim = requests.begin(expectedOwner, expectedRepo);
+    focus.take();
     try {
       busyId = mirror.id;
       error = '';
       success = '';
+      begunId = null;
       await action();
       if (!requests.owns(claim, owner, repo) || !isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
       success = done;
@@ -140,6 +210,7 @@
       }
     } finally {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) busyId = null;
+      void focus.giveBack();
     }
   }
 
@@ -147,7 +218,12 @@
     const [o, r] = [owner, repo];
     return rowAction(
       mirror,
-      () => pushMirrors.sync(o, r, mirror.id),
+      async () => {
+        await pushMirrors.sync(o, r, mirror.id);
+        if (owner !== o || repo !== r) return;
+        begunId = mirror.id;
+        mirrors = mirrors.map((known) => (known.id === mirror.id ? { ...known, queued: true } : known));
+      },
       t('settings.push_mirrors.sync_started'),
       t('settings.push_mirrors.sync_failed'),
     );
@@ -197,11 +273,11 @@
     <div class="success-banner" role="status">{success}</div>
   {/if}
 
-  {#if error}
-    <ErrorBanner message={error} />
+  {#if error || readError}
+    <ErrorBanner message={error || readError} />
   {/if}
 
-  {#if loading}
+  {#if loading && !loaded}
     <div class="loading">{t('common.loading')}</div>
   {:else}
     <section class="section">
@@ -214,8 +290,8 @@
               <div class="mirror-head">
                 <code class="mirror-url">{mirror.url}</code>
                 <div class="row-actions">
-                  <button class="btn btn-outline" type="button" onclick={() => syncNow(mirror)} disabled={isBusy() || !mirror.enabled}>
-                    {busyId === mirror.id ? t('common.loading') : t('settings.push_mirrors.sync_now')}
+                  <button class="btn btn-outline" type="button" onclick={() => syncNow(mirror)} disabled={isBusy() || isUnderWay(mirror) || !mirror.enabled}>
+                    {isUnderWay(mirror) ? t('settings.push_mirrors.syncing') : busyId === mirror.id ? t('common.loading') : t('settings.push_mirrors.sync_now')}
                   </button>
                   <button class="btn btn-outline" type="button" onclick={() => toggle(mirror)} disabled={isBusy()}>
                     {mirror.enabled ? t('settings.push_mirrors.disable') : t('settings.push_mirrors.enable')}
@@ -244,8 +320,8 @@
                   </dd>
                 </div>
               </dl>
-              {#if mirror.last_sync_error}
-                <div class="error-detail">{mirror.last_sync_error}</div>
+              {#if mirror.last_sync_error && !isUnderWay(mirror)}
+                <div class="error-detail" role="alert">{mirror.last_sync_error}</div>
               {/if}
             </li>
           {/each}

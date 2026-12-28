@@ -1188,6 +1188,42 @@ async fn a_silent_runner_loses_what_it_started_and_gives_back_what_it_did_not() 
     );
 }
 
+/// card_cfca8288b50e: several runners are given up one after the other. One that
+/// comes back while the job of another is being ended keeps its own running.
+#[tokio::test]
+async fn a_runner_that_comes_back_before_its_turn_keeps_its_job() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let scratch = tempfile::tempdir().unwrap();
+    let state = crate::common::build_test_app_state(db.clone(), scratch.path().to_path_buf());
+    let gone = seed(&base, &db, "turn-gone", "echo deploy").await;
+    let back = seed(&base, &db, "turn-back", "echo deploy").await;
+    assert!(gone.runner_id < back.runner_id, "the first one is first");
+    for seeded in [&gone, &back] {
+        seeded.begin(&base).await;
+        seeded.silent_for(&db, 30).await;
+    }
+    let mut watchdog = Watchdog::new();
+    watchdog.listens_for(&db, 3).await;
+    // What a heartbeat writes, at the moment the first job ends.
+    db.execute_unprepared(&format!(
+        "CREATE TRIGGER comes_back AFTER UPDATE OF status ON pipeline_jobs \
+         WHEN NEW.id = {} AND NEW.status = 'failed' BEGIN \
+         UPDATE pipeline_jobs SET updated_at = datetime('now') WHERE id = {}; \
+         UPDATE runners SET last_seen_at = datetime('now') WHERE id = {}; END",
+        gone.job_id, back.job_id, back.runner_id
+    ))
+    .await
+    .unwrap();
+
+    rg_http::retire_silent_runners(&state, &watchdog.hearing).await;
+
+    assert_eq!(gone.job(&db).await.status, "failed");
+    assert_eq!(gone.runner_status(&db).await, "offline");
+    assert_eq!(back.job(&db).await.status, "running");
+    assert_eq!(back.pipeline_status(&db).await, "running");
+    assert_eq!(back.runner_status(&db).await, "busy");
+}
+
 /// card_cb86a7397c58: while the database takes no heartbeat, every runner looks
 /// silent. That time is not theirs, and one that is there says so once it can.
 /// One that is not loses its job after its whole time.
@@ -1551,4 +1587,147 @@ async fn a_late_finish_does_not_bring_an_offline_runner_back() {
     assert_eq!(seeded.runner_status(&db).await, "offline");
     assert_eq!(seeded.job(&db).await.exit_code, None);
     assert_eq!(answer, StatusCode::CONFLICT);
+}
+
+/// A server that can be stopped and started again at its address: nothing it kept
+/// in memory is there afterwards.
+#[derive(Clone, Default)]
+struct Restarted(Arc<Mutex<Option<axum::Router>>>);
+
+impl Restarted {
+    fn start(&self, db: &rg_db::DatabaseConnection, repo_root: &std::path::Path) {
+        let state = crate::common::build_test_app_state(db.clone(), repo_root.to_owned());
+        *self.0.lock().unwrap() = Some(rg_http::create_router_for_test(state));
+    }
+
+    fn stop(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+async fn whichever_server_runs(
+    axum::extract::State(server): axum::extract::State<Restarted>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use tower::ServiceExt as _;
+    let running = server.0.lock().unwrap().clone();
+    match running {
+        Some(server) => server.oneshot(request).await.unwrap(),
+        None => axum::response::IntoResponse::into_response(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+/// Wait for the live log of the job to hold `text`, the job still running.
+async fn live_log_with(seeded: &Seeded, db: &rg_db::DatabaseConnection, text: &str) -> String {
+    let deadline = tokio::time::Instant::now() + SETTLE;
+    loop {
+        let log = job_log(db, seeded.job_id).await;
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no `{text}` in the live log: {log}"
+        );
+        if log.contains(text) {
+            assert_eq!(seeded.job(db).await.status, "running");
+            return log;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A job that counts twice a second until the file `stop` is there.
+fn counts_until(stop: &std::path::Path) -> String {
+    format!(
+        "PATH=/usr/bin:/bin; i=0; while [ ! -e '{}' ]; do i=$((i+1)); echo \"tick $i.\"; \
+         sleep 0.5; done",
+        stop.display()
+    )
+}
+
+/// card_c9fba9c95ece: the job prints while the server restarts, for longer than the
+/// runner used to try. The new server says why the live log stopped, while the job
+/// goes on; it stopped without a word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_log_says_why_it_stopped_after_a_restart_under_a_job_that_prints() {
+    let (db, dir) = crate::common::setup_test_db().await;
+    let repo_root = dir.path().join("repos");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let server = Restarted::default();
+    server.start(&db, &repo_root);
+    let app = axum::Router::new()
+        .fallback(whichever_server_runs)
+        .with_state(server.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base = format!("http://{addr}");
+
+    let stop = dir.path().join("stop");
+    let seeded = seed(&base, &db, "restarted", &counts_until(&stop)).await;
+    let agent = Agent::start(&base, &seeded);
+    live_log_with(&seeded, &db, "tick 2.").await;
+
+    server.stop();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    server.start(&db, &repo_root);
+    let why = "the live log cannot go on after an interruption";
+    let log = live_log_with(&seeded, &db, why).await;
+    assert_eq!(log.matches(why).count(), 1, "{log}");
+
+    std::fs::write(&stop, "").unwrap();
+    seeded.wait_for_job(&db, "success").await;
+    let log = job_log(&db, seeded.job_id).await;
+    assert!(!log.contains(why) && log.contains("tick 9."), "{log}");
+    agent.stopped().await;
+}
+
+/// The server did not answer for a while and is the same one: the live log goes on,
+/// with nothing left out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_log_goes_on_after_an_outage() {
+    // The first job of its database.
+    let (base, db, _) = spawn_app_with_outage("/jobs/1/log", 5).await;
+    let dir = tempfile::tempdir().unwrap();
+    let stop = dir.path().join("stop");
+    let seeded = seed(&base, &db, "outage", &counts_until(&stop)).await;
+    assert_eq!(seeded.job_id, 1);
+    let agent = Agent::start(&base, &seeded);
+    let log = live_log_with(&seeded, &db, "tick 12.").await;
+    for tick in 1..=12 {
+        assert_eq!(log.matches(&format!("tick {tick}.")).count(), 1, "{log}");
+    }
+    std::fs::write(&stop, "").unwrap();
+    seeded.wait_for_job(&db, "success").await;
+    agent.stopped().await;
+}
+
+/// W20CI-N2: the server takes the first piece of a live log and never answers. The
+/// job has ended well by then, and its timeout is not what ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_log_nobody_answers_does_not_fail_a_job_that_has_ended() {
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
+    let stalled = Arc::new(AtomicUsize::new(0));
+    let seen = stalled.clone();
+    let stall = move |request: axum::extract::Request, next: axum::middleware::Next| {
+        let seen = seen.clone();
+        async move {
+            if request.headers().contains_key("x-job-log-seq") {
+                seen.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            next.run(request).await
+        }
+    };
+    let layer = axum::middleware::from_fn(stall);
+    let (base, db) = spawn_app_behind(|app| app.layer(layer)).await;
+    let script = "PATH=/usr/bin:/bin; echo began; sleep 1; echo ended";
+    let seeded = seed(&base, &db, "unanswered", script).await;
+    let mut row = seeded.job(&db).await.into_active_model();
+    row.timeout_seconds = Set(Some(4));
+    row.update(&db).await.unwrap();
+    let agent = Agent::start(&base, &seeded);
+    seeded.wait_for_job(&db, "success").await;
+    assert_eq!(stalled.load(Ordering::SeqCst), 1);
+    let log = job_log(&db, seeded.job_id).await;
+    assert!(log.contains("began") && log.contains("ended"), "{log}");
+    agent.stopped().await;
 }

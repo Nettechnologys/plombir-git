@@ -497,6 +497,9 @@ struct StagedLegacyAsset {
 #[derive(Debug, Default)]
 struct ReleaseDeletionStaging {
     blob: Option<StagedReleaseBlob>,
+    /// Where the bytes were. A file added while they were moved aside is there
+    /// again, see [`Self::retire`].
+    live: Option<BlobKey>,
     legacy: Vec<StagedLegacyAsset>,
     /// The id the journal entry of this deletion is filed under. Empty only for
     /// the default value nothing ever stages through.
@@ -544,6 +547,7 @@ impl ReleaseDeletionStaging {
 
         let mut staging = Self {
             deletion_id: deletion_id.to_string(),
+            live: Some(blob.live.clone()),
             ..Self::default()
         };
         match storage.move_prefix(&blob.live, &blob.staged).await {
@@ -658,6 +662,13 @@ impl ReleaseDeletionStaging {
         complete
     }
 
+    /// Delete the bytes, now that the row is gone.
+    ///
+    /// An upload does not wait for a deletion: a file stored after the bytes had
+    /// been moved aside, and listed before the row went, lost its row with the
+    /// release and is still where files live. Nobody else can own anything there,
+    /// for the name is made of the row's id, and an upload that has not got its
+    /// row by now gets none and takes its file back.
     async fn retire(
         self,
         storage: &dyn BlobStorage,
@@ -665,6 +676,7 @@ impl ReleaseDeletionStaging {
         item_id: i64,
     ) -> Result<()> {
         let mut cleanup_error = None;
+        let mut is_over = true;
 
         // Before the first removal: this marker is what stops a startup pass
         // from putting these bytes back into a namespace whose metadata is
@@ -727,10 +739,25 @@ impl ReleaseDeletionStaging {
             }
         }
 
-        // Closed only when nothing is left staged — see
+        if let Some(live) = &self.live {
+            if let Err(error) = storage.delete_prefix(live).await {
+                // An upload that is just taking its own file back can be the
+                // reason, so the deletion is not called a failure for it.
+                tracing::warn!(
+                    deletion_kind,
+                    item_id,
+                    live_prefix = %live,
+                    %error,
+                    "release metadata is deleted, but a file added meanwhile remains until recovery removes it"
+                );
+                is_over = false;
+            }
+        }
+
+        // Closed only when nothing is left — see
         // `StagedPackageVersion::retire` for why a failed removal keeps the
         // entry rather than dropping it.
-        if cleanup_error.is_none() {
+        if cleanup_error.is_none() && is_over {
             deletion_recovery::close(storage, &self.deletion_id).await;
         }
 
@@ -882,7 +909,8 @@ pub async fn delete_release(
 /// was still there.
 ///
 /// The assets are read here and not where their bytes are set aside: one may be
-/// added in between, and it goes as well.
+/// added in between, and it goes as well, its bytes with
+/// [`ReleaseDeletionStaging::retire`].
 async fn delete_release_metadata(
     db: &DatabaseConnection,
     id: i64,
@@ -1034,6 +1062,8 @@ async fn store_asset(
         .await?;
         if let Err(error) = storage.put_file(&key, source).await {
             discard_unrecorded_asset(storage, &key, &publication_id).await;
+            // A deletion of the release takes the directory away under the file.
+            get_release(db, release_id).await?;
             return Err(error).context("failed to write release asset");
         }
         let model = AssetActiveModel {

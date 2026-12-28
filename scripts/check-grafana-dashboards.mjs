@@ -27,13 +27,15 @@
 // run the moment somebody bumps it.
 //
 // The container publishes on a random loopback port and is removed on every
-// exit path, so two gates running at once on one host do not collide.
+// exit path, so two gates running at once on one host do not collide. A port that
+// somebody took before docker did is no verdict on a dashboard: another is tried.
 
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runOnFreePort } from './lib/docker-publish.mjs';
 import { dashboardProblems } from './lib/grafana-dashboards.mjs';
 import { parseYamlFile, selectYamlParser } from './lib/yaml-parser.mjs';
 
@@ -134,7 +136,7 @@ function fail(message, { withLogs = true } = {}) {
 // volume compose names is a tmpfs here: nothing has to outlive the check. No
 // `--rm`: Grafana exits on a data source it cannot provision, and its log is
 // the only place that says why — `removeContainer` deletes it afterwards.
-const run = docker([
+const run = runOnFreePort(docker, container, [
   'run', '-d', '--name', container,
   '--read-only', '--tmpfs', '/tmp', '--tmpfs', '/var/lib/grafana:mode=1777',
   '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',

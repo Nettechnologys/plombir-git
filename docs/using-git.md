@@ -29,7 +29,8 @@ git push origin main
 A repository with a pull mirror (**Settings → Mirror**, or
 `POST /api/v1/repos/<owner>/<repo>/mirror`) fetches its upstream on the
 interval it is given, or on **Sync now** (which begins a pass and does not wait
-for it: reload the page to see how it went), and every pass that succeeds
+for it: the settings page shows when it is over and how it went, and until then
+the mirror cannot be deleted), and every pass that succeeds
 publishes the upstream's branches and tags to the repository clients clone.
 The first pass also points the repository's default branch at the upstream's
 when the repository has no branch of that name yet.
@@ -55,6 +56,9 @@ mirrors** (or `POST /api/v1/repos/<owner>/<repo>/push_mirrors` with `url`,
 HTTPS or SSH, a web edit, a merge — its branches and tags are pushed to them.
 Mirrors that do not push on every change go out on their interval
 (`sync_interval_seconds`, up to a year, `0` for none), and **Push now** sends one at once.
+Over the API a mirror is `syncing` while a pass is under way, and a push mirror is
+`queued` when one is about to begin; `last_sync_at` and `last_sync_error` then say
+how the pass went.
 
 The push runs in the background, never on the push that triggered it: a remote
 that is down or refuses the credential does not slow down or fail anything

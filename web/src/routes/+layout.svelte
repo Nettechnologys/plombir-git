@@ -7,7 +7,7 @@
   import SudoPrompt from '#lib/components/SudoPrompt.svelte';
   import Layout from '#lib/components/Layout.svelte';
   import SourceFooter from '#lib/components/SourceFooter.svelte';
-import { fetchUser, isAuthReady, refreshSessionAfterNavigation } from '#lib/stores/auth.svelte';
+import { fetchUser, getAudience, isAuthReady, refreshSessionAfterNavigation } from '#lib/stores/auth.svelte';
 import { registerKeyboardShortcuts } from '#lib/stores/instance.svelte';
 import { t } from '#lib/i18n';
 import { onMount } from 'svelte';
@@ -98,14 +98,19 @@ import { withBackendBase } from '#lib/api/_base';
   <Layout>
     <main>
       {#if isAuthReady()}
-        {@render children()}
+        <!-- A page keeps what it read: for somebody else it starts from nothing. -->
+        {#key getAudience()}
+          {@render children()}
+        {/key}
       {:else}
         <div class="loading">{t('common.loading')}</div>
       {/if}
     </main>
   </Layout>
   <SourceFooter />
-  <SudoPrompt />
+  {#key getAudience()}
+    <SudoPrompt />
+  {/key}
 </div>
 
 <style>

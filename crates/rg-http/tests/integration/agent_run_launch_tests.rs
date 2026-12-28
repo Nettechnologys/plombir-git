@@ -2048,12 +2048,13 @@ async fn a_route_that_takes_access_away_says_that_a_run_is_still_going() {
             f.send(&f.alice, reqwest::Method::POST, &path, body).await;
         }
         let run = f.active_run(f.bot.id, carol_id).await;
-        // The end of a run and nothing else: the removal itself goes through.
-        f.db.execute_unprepared(
-            "CREATE TRIGGER refuse_the_end BEFORE UPDATE ON agent_runs \
+        // The end of a run and nothing else: the removal itself goes through. A name
+        // of its own each time, for a connection that still knows the last one.
+        f.db.execute_unprepared(&format!(
+            "CREATE TRIGGER refuse_the_end_{run} BEFORE UPDATE ON agent_runs \
              WHEN NEW.status = 'cancelled' \
              BEGIN SELECT RAISE(ABORT, 'injected: the run could not be ended'); END",
-        )
+        ))
         .await
         .unwrap();
         let (method, path) = (route.method, route.path);
@@ -2067,7 +2068,7 @@ async fn a_route_that_takes_access_away_says_that_a_run_is_still_going() {
         );
         assert_eq!(f.run_row(run).await.active, Some(true), "{method} {path}");
 
-        f.db.execute_unprepared("DROP TRIGGER refuse_the_end")
+        f.db.execute_unprepared(&format!("DROP TRIGGER refuse_the_end_{run}"))
             .await
             .unwrap();
         assert_eq!(recover().await.ended, 1, "{method} {path}");
@@ -5002,10 +5003,22 @@ async fn a_lost_runner_fails_the_agent_run_instead_of_restarting_it() {
             .unwrap();
     }
 
-    let released = rg_db::ops::runner_ops::retire_unreachable_runner(&f.db, runner.id)
-        .await
-        .unwrap();
-    assert_eq!(released, 1, "only the ordinary job goes back to the queue");
+    let released = rg_db::ops::runner_ops::retire_unreachable_runner(
+        &f.db,
+        runner.id,
+        rg_db::ops::runner_ops::find_by_id(&f.db, runner.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seen_at,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        released,
+        Some(1),
+        "only the ordinary job goes back to the queue"
+    );
     let agent_job = rg_db::ops::pipeline_ops::get_job(&f.db, agent_job.id)
         .await
         .unwrap()

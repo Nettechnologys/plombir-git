@@ -8,6 +8,7 @@
   import ImportReceipt from '#lib/components/ImportReceipt.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
   import { isHttpUrl } from '#lib/utils/url';
 
   const t = createT();
@@ -21,6 +22,7 @@
   let deletingImports = $state<Set<number>>(new Set());
   const listRequests = new LatestRequestFence<string>();
   let accountGeneration = 0;
+  const focus = focusHold();
   let activeAccountIdentity = '';
 
   type ImportPlatform = 'github' | 'gitlab' | 'gitea' | 'git';
@@ -106,6 +108,7 @@
 
   async function loadImports(identity: string) {
     if (!identity) return;
+    focus.take();
     const claim = listRequests.begin(identity);
     loading = true;
     error = '';
@@ -118,6 +121,7 @@
       }
     } finally {
       if (listRequests.owns(claim, activeAccountIdentity)) loading = false;
+      void focus.giveBack();
     }
   }
 
@@ -150,6 +154,7 @@
     if (targetName.trim()) payload.target_name = targetName.trim();
     if (authToken.trim()) payload.auth_token = authToken.trim();
 
+    focus.take();
     submitting = true;
     listRequests.begin(expectedIdentity);
     try {
@@ -167,6 +172,7 @@
       }
     } finally {
       if (isCurrentAccount(expectedIdentity, expectedGeneration)) submitting = false;
+      void focus.giveBack();
     }
   }
 
@@ -179,6 +185,7 @@
     if (!activeAccountIdentity || deletingImports.has(id)) return;
     const expectedIdentity = activeAccountIdentity;
     const expectedGeneration = accountGeneration;
+    focus.take();
     deletingImports = new Set(deletingImports).add(id);
     listRequests.begin(expectedIdentity);
     error = '';
@@ -202,6 +209,7 @@
         const next = new Set(deletingImports);
         next.delete(id);
         deletingImports = next;
+        void focus.giveBack();
       }
     }
   }
@@ -291,7 +299,7 @@
 
   <section class="panel">
     <h2>{t('imports.tasks_title')}</h2>
-    {#if loading}
+    {#if loading && taskList.length === 0}
       <p class="muted">{t('imports.loading')}</p>
     {:else if taskList.length === 0}
       <p class="muted">{t('imports.empty')}</p>
@@ -309,7 +317,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each taskList as task}
+            {#each taskList as task (task.id)}
               <tr>
                 <td>
                   <div class="source">

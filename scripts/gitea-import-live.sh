@@ -23,7 +23,9 @@
 set -euo pipefail
 
 NAME="${GITEA_LIVE_NAME:-plombir-gitea-live}"
-PORT="${GITEA_LIVE_PORT:-33000}"
+# Below 32768: from there on the kernel gives ports to outgoing connections, and
+# one of them may have this one.
+PORT="${GITEA_LIVE_PORT:-13000}"
 BASE="http://127.0.0.1:${PORT}"
 CI_IMAGES="$(dirname "$0")/../ci/images/Dockerfile"
 

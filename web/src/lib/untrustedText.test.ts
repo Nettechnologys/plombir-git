@@ -185,11 +185,11 @@ describe('text somebody else wrote', () => {
 		expect(found).toEqual({
 			'lib/components/FileEditor.svelte': ['highlightedContent', 'renderedPreview'],
 			'lib/components/Markdown.svelte': ['renderMarkdown'],
-			'routes/[owner]/[repo]/+page.svelte': ['renderedReadme'],
-			'routes/[owner]/[repo]/blob/[...path]/+page.svelte': ['highlightedLines', 'renderedMarkdown'],
+			'routes/[owner]/[repo]/+page.svelte': ['renderedReadme.html'],
+			'routes/[owner]/[repo]/blob/[...path]/+page.svelte': ['highlightedLines', 'renderedMarkdown.html'],
 			'routes/[owner]/[repo]/issues/[number]/+page.svelte': ['renderMarkdown'],
 			'routes/[owner]/[repo]/pulls/[number]/+page.svelte': ['renderMarkdown'],
-			'routes/[owner]/[repo]/wiki/[title]/+page.svelte': ['renderedHtml'],
+			'routes/[owner]/[repo]/wiki/[title]/+page.svelte': ['renderedPage.html'],
 			'routes/search/+page.svelte': ['highlightText'],
 			'routes/settings/security/+page.svelte': ['setup.qr_svg'],
 		});

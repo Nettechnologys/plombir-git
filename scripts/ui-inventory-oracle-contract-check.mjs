@@ -887,6 +887,10 @@ for (const [method, url] of [
   // gave it a browser-sweep scenario; the live Rust request is still the one
   // this oracle has to find.
   ['POST', '/api/v1/repos/{owner}/{name}/mirror/sync'],
+  // Rust-only until card_d43b552dfba0: the tests of the files of a comment
+  // drive `attachments.remove`, the one client member behind both rows.
+  ['DELETE', '/api/v1/repos/{owner}/{name}/issues/comments/{comment_id}/assets/{attachment_id}'],
+  ['DELETE', '/api/v1/repos/{owner}/{name}/pulls/{number}/assets/{attachment_id}'],
 ]) {
   const row = inventory.routes.find((candidate) => (
     candidate.method === method && candidate.url === url
@@ -897,7 +901,7 @@ for (const [method, url] of [
   );
 }
 
-// card_b8608f60b29d and follow-ups: all fifteen requests below have live Rust coverage,
+// card_b8608f60b29d and follow-ups: all the requests below have live Rust coverage,
 // but their tests assembled URLs from a root, ids or a loop. The source oracle
 // could not join those fragments, so each route looked wholly untested. The
 // full spellings now drive those same tests (not comments or inventory-only
@@ -908,8 +912,6 @@ for (const [method, url] of [
   ['POST', '/git/{owner}/{repo}/git-receive-pack'],
   ['POST', '/{owner}/{repo}/git-upload-pack'],
   ['POST', '/{owner}/{repo}/git-receive-pack'],
-  ['DELETE', '/api/v1/repos/{owner}/{name}/issues/comments/{comment_id}/assets/{attachment_id}'],
-  ['DELETE', '/api/v1/repos/{owner}/{name}/pulls/{number}/assets/{attachment_id}'],
   ['PATCH', '/api/v1/repos/{owner}/{name}/boards/{id}/columns/{col_id}'],
   ['GET', '/api/v1/repos/{owner}/{name}/releases/assets/{asset_id}'],
   ['HEAD', '/v2/{owner}/{repo}/manifests/{reference}'],

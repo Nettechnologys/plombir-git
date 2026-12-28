@@ -31,6 +31,7 @@ pub mod left_access; // What somebody removed leaves working behind them
 pub mod notification;
 pub mod pull_request;
 pub mod push_hooks; // Transport-neutral post-push hooks (HTTP + SSH both call these)
+pub mod reaction; // Who reacted to a comment, and with what
 pub mod repo;
 pub mod review;
 pub mod time_tracking;

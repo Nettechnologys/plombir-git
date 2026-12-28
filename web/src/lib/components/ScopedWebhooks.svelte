@@ -3,6 +3,7 @@
   import { createT } from '#lib/i18n';
   import Modal from '#lib/components/Modal.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
 
   const t = createT();
 
@@ -20,6 +21,8 @@
   let hooks = $state<RepositoryWebhook[]>([]);
   let deliveries = $state<WebhookDelivery[]>([]);
   let selectedHook = $state<number | null>(null);
+  // The events ticked for a hook and not saved yet. Reading the list again
+  // leaves them alone.
   let drafts = $state<Record<number, string[]>>({});
   let url = $state('');
   let secret = $state('');
@@ -31,12 +34,15 @@
   let success = $state('');
   let deleteTarget = $state<RepositoryWebhook | null>(null);
   let generation = 0;
+  const focus = focusHold();
 
   $effect(() => {
     const expectedScope = scope;
     const expectedName = name;
     const current = ++generation;
     hooks = [];
+    drafts = {};
+    busy = false;
     deliveries = [];
     selectedHook = null;
     deleteTarget = null;
@@ -51,7 +57,6 @@
         : await systemWebhooks.list();
       if (generation !== current) return;
       hooks = next;
-      drafts = Object.fromEntries(next.map((hook) => [hook.id, hook.events.split(',').filter(Boolean)]));
       error = '';
     } catch (cause) {
       if (generation === current) error = message(cause);
@@ -62,6 +67,10 @@
 
   function message(cause: unknown): string {
     return cause instanceof Error ? cause.message : t('errors.load_failed');
+  }
+
+  function eventsOf(hook: RepositoryWebhook): string[] {
+    return drafts[hook.id] ?? hook.events.split(',').filter(Boolean);
   }
 
   function toggle(events: string[], event: string, checked: boolean): string[] {
@@ -75,6 +84,7 @@
       return;
     }
     if (busy) return;
+    focus.take();
     busy = true;
     error = '';
     success = '';
@@ -97,11 +107,13 @@
       if (generation === current) error = message(cause);
     } finally {
       if (generation === current) busy = false;
+      void focus.giveBack();
     }
   }
 
   async function update(hook: RepositoryWebhook, payload: Partial<WebhookPayload>) {
     if (busy) return;
+    focus.take();
     busy = true;
     error = '';
     success = '';
@@ -112,17 +124,24 @@
       if (expectedScope === 'org') await organizationWebhooks.update(expectedName, hook.id, payload);
       else await systemWebhooks.update(hook.id, payload);
       if (generation !== current) return;
+      if (payload.events) {
+        const events = payload.events.join(',');
+        hooks = hooks.map((row) => (row.id === hook.id ? { ...row, events } : row));
+        delete drafts[hook.id];
+      }
       success = t('settings.webhooks.updated');
       await load(expectedScope, expectedName, current);
     } catch (cause) {
       if (generation === current) error = message(cause);
     } finally {
       if (generation === current) busy = false;
+      void focus.giveBack();
     }
   }
 
   async function remove(hook: RepositoryWebhook) {
     if (busy) return;
+    focus.take();
     busy = true;
     error = '';
     success = '';
@@ -141,6 +160,7 @@
       if (generation === current) error = message(cause);
     } finally {
       if (generation === current) busy = false;
+      void focus.giveBack();
     }
   }
 
@@ -160,6 +180,7 @@
 
   async function redeliver(hookId: number, deliveryId: number) {
     if (busy) return;
+    focus.take();
     busy = true;
     const current = generation;
     try {
@@ -173,6 +194,7 @@
       if (generation === current) error = message(cause);
     } finally {
       if (generation === current) busy = false;
+      void focus.giveBack();
     }
   }
 </script>
@@ -213,11 +235,11 @@
         onchange={(input) => void update(hook, { active: input.currentTarget.checked })} />{t('settings.webhooks.active')}</label>
       <fieldset><legend>{t('settings.webhooks.events_for_hook')}</legend>
         {#each eventOptions as event}
-          <label><input type="checkbox" checked={(drafts[hook.id] ?? []).includes(event)} disabled={busy}
-            onchange={(input) => drafts = { ...drafts, [hook.id]: toggle(drafts[hook.id] ?? [], event, input.currentTarget.checked) } } />{event}</label>
+          <label><input type="checkbox" checked={eventsOf(hook).includes(event)} disabled={busy}
+            onchange={(input) => drafts = { ...drafts, [hook.id]: toggle(eventsOf(hook), event, input.currentTarget.checked) } } />{event}</label>
         {/each}
       </fieldset>
-      <button type="button" disabled={busy} onclick={() => void update(hook, { events: drafts[hook.id] ?? [] })}>{t('settings.webhooks.save_events')}</button>
+      <button type="button" disabled={busy} onclick={() => void update(hook, { events: eventsOf(hook) })}>{t('settings.webhooks.save_events')}</button>
       <button type="button" disabled={busy} onclick={() => void showDeliveries(hook.id)}>{t('settings.webhooks.view_deliveries')}</button>
       <button type="button" disabled={busy} onclick={() => deleteTarget = hook}>{t('common.delete')}</button>
       {#if selectedHook === hook.id}

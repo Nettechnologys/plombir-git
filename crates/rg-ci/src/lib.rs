@@ -44,6 +44,7 @@ use crate::budget::Budget;
 use crate::job_row::{JobRow, Start};
 use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
+use rg_process::ci_condition::end_of_expression;
 use rg_process::ci_steps::named;
 use rg_process::step_text::{edit_pieces, is_no_code, TextPiece};
 use sea_orm::TransactionTrait;
@@ -819,6 +820,22 @@ async fn resume_pipeline_with_engine(
     Ok(())
 }
 
+/// Why a group that came out empty is refused, as GitHub refuses it: every
+/// pipeline of the repository with such a group would wait for the others or
+/// cancel them, whatever each of them deploys. There is no one job to fail for
+/// it, and running without a group would drop the order the file asks for.
+fn empty_concurrency_group(written: &str) -> String {
+    let what = if written.trim().is_empty() {
+        "concurrency.group is empty".to_owned()
+    } else {
+        format!("concurrency.group `{written}` is empty in this run")
+    };
+    format!(
+        "{what}, and a group has to have a name. Give the expression another value for such a run, \
+         as in `${{{{ inputs.NAME || 'none' }}}}`, or put a text beside it"
+    )
+}
+
 /// The group this trigger serializes on, refusing one that is not fully
 /// resolved.
 ///
@@ -849,6 +866,11 @@ fn resolved_concurrency_group(
              ${{{{ github.event.inputs.NAME }}}}, ${{{{ vars.NAME }}}} — and ${{{{ ref }}}} / \
              ${{{{ branch }}}} in .plombir-git-ci.yml. Left unresolved it is one literal group shared by every ref of \
              this repository."
+        )));
+    }
+    if group.trim().is_empty() {
+        return Err(rg_core::error::invalid_request(empty_concurrency_group(
+            &concurrency.group,
         )));
     }
     // Checked once resolved: `${{ github.ref }}` grows with the branch name.
@@ -1704,6 +1726,25 @@ struct JobRowContext<'a> {
     base_ref: &'a str,
 }
 
+/// The job of a matrix nobody could make. It does not start, and what it would
+/// start with reads that matrix: `path: ${{ matrix.dir }}/out` is `/out` in it, no
+/// path of an artifact. That is no mistake of the file, and the other jobs run.
+fn without_what_it_runs_with(job_config: &config::JobConfig) -> config::JobConfig {
+    let templates = job_config.action_templates.as_ref();
+    config::JobConfig {
+        image: None,
+        tags: None,
+        environment: None,
+        cache: None,
+        artifacts: None,
+        action_templates: templates.map(|templates| config::ActionJobTemplates {
+            display_name: templates.display_name.clone(),
+            ..Default::default()
+        }),
+        ..job_config.clone()
+    }
+}
+
 /// Write the rows of one job of the graph, one [`JobRow`] per matrix variant.
 /// The pipeline build calls it for every job, and a
 /// matrix decided at run time calls it once its placeholder is taken.
@@ -1723,8 +1764,14 @@ async fn create_variant_jobs(
         trigger_type,
         ..
     } = *rows;
-    let written_for_all = job_config;
     for variant in variants {
+        let of_no_variant;
+        let written_for_all = if variant.refused.is_some() {
+            of_no_variant = without_what_it_runs_with(job_config);
+            &of_no_variant
+        } else {
+            job_config
+        };
         let (of_the_variant, mut built_in_actions) =
             with_actions_of_variant(rows, written_for_all, &variant)?;
         let job_config = of_the_variant.as_ref().unwrap_or(written_for_all);
@@ -1936,12 +1983,21 @@ async fn create_variant_jobs(
             &variant.in_conditions(),
         );
         let mut unanswered = None;
-        let own =
+        // One that reads a matrix nobody could make has no answer.
+        let reads_the_refused_matrix = variant.refused.is_some()
+            && job_config
+                .condition
+                .as_deref()
+                .is_some_and(gitea_actions::reads_matrix);
+        let own = if reads_the_refused_matrix {
+            Some(true)
+        } else {
             condition_when_written(job_config.condition.as_deref(), &needs, &condition_context)
                 .unwrap_or_else(|reason| {
                     unanswered = Some(reason);
                     Some(true)
-                });
+                })
+        };
         let call_context = job_condition_context(rows, &Default::default(), &Default::default());
         let mut should_run = true;
         // What stands behind a call that cannot be made decides nothing.
@@ -1962,7 +2018,12 @@ async fn create_variant_jobs(
             });
         }
         should_run &= call_refused || own != Some(false);
-        refused = unanswered.or(field_refused).or(refused);
+        refused = variant
+            .refused
+            .clone()
+            .or(unanswered)
+            .or(field_refused)
+            .or(refused);
         let must_not_start = call_refused || refused.is_some();
         let start = if should_run && (waits_for_a_job(job_config) || must_not_start) {
             // Held until its stage is reached: then it runs, or is skipped
@@ -3679,12 +3740,6 @@ fn validate_execution_semantics(config: &CiConfig) -> Result<()> {
     Ok(())
 }
 
-/// Largest number of paths one artifact may pack, matching the cache's own cap.
-const ARTIFACT_PATHS_MAX: usize = 64;
-
-/// Longest artifact name the storage layer keeps intact.
-const ARTIFACT_NAME_MAX: usize = 100;
-
 /// The artifact a job publishes, resolved from its declaration and checked
 /// against what the two runners and the storage layer can actually honour.
 ///
@@ -3700,48 +3755,7 @@ pub(crate) fn artifact_spec(
         .name
         .clone()
         .unwrap_or_else(|| job_name.to_owned());
-    // The store strips every other character out of the name instead of
-    // refusing it, so a name written with a space or a slash would be published
-    // under a name the author never wrote and cannot search for. Refusing is
-    // the only answer that keeps the declaration and the artifact the same
-    // thing.
-    if name.is_empty() || name.len() > ARTIFACT_NAME_MAX {
-        return Err(format!(
-            "artifact name must contain 1-{ARTIFACT_NAME_MAX} characters"
-        ));
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        || name.chars().all(|c| c == '.')
-    {
-        return Err(format!(
-            "artifact name '{name}' must use only ASCII letters, digits, '.', '-' and '_'"
-        ));
-    }
-    if artifacts.paths.is_empty() || artifacts.paths.len() > ARTIFACT_PATHS_MAX {
-        return Err(format!("artifacts requires 1-{ARTIFACT_PATHS_MAX} paths"));
-    }
-    for path in &artifacts.paths {
-        if path.is_empty() {
-            return Err("artifact path must not be empty".to_string());
-        }
-        let candidate = std::path::Path::new(path);
-        if candidate.is_absolute()
-            || candidate.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            return Err(format!(
-                "artifact path must stay within the workspace: {path}"
-            ));
-        }
-    }
+    rg_process::kept_files::check_artifact(&name, &artifacts.paths)?;
     Ok((name, artifacts.paths.clone()))
 }
 
@@ -4215,7 +4229,7 @@ fn with_values_written_in(
     let mut rest = run;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
-        let Some(close) = after.find("}}") else {
+        let Some(close) = end_of_expression(after) else {
             break;
         };
         let key = after[..close].trim();
@@ -4457,6 +4471,9 @@ struct MatrixVariant {
     /// The type each coordinate has in the workflow; none in a matrix whose
     /// conditions tell none apart.
     types: std::collections::BTreeMap<String, &'static str>,
+    /// Why there is one variant with no coordinates instead of those of the
+    /// matrix: what this run gives it makes none. The job fails with it.
+    refused: Option<String>,
     /// What the rows of its pipeline may still grow by.
     budget: Budget,
 }
@@ -4777,6 +4794,20 @@ fn resolve_action_job_fields(
                 artifact_refused = Some(unset(field, templates).refusal(&problem));
             }
         }
+        // What is left beside a value that is not there: `${{ inputs.dir }}/out`
+        // is `/out`.
+        if artifact_refused.is_none() {
+            let mut unset_in_it = unset("name", name_template);
+            unset_in_it.0.extend(unset("path", path_templates).0);
+            let left = config::ArtifactsConfig {
+                name: name.cloned(),
+                paths: paths.clone(),
+            };
+            let rule = artifact_spec(&variant.name, &left).err();
+            artifact_refused = rule
+                .filter(|_| !unset_in_it.is_empty())
+                .map(|rule| unset_in_it.refusal(&format!("actions/upload-artifact: {rule}")));
+        }
     }
 
     let display_name = templates
@@ -4857,8 +4888,29 @@ fn expand_matrix(
     let combinations = if of_a_refused_call {
         None
     } else if let Some(spec) = &config.actions_matrix {
-        let matrix = spec.resolve(|_| None).map_err(refused)?;
-        Some(matrix::combinations(&matrix, budget).map_err(refused)?)
+        let made = spec
+            .resolve(|_| None)
+            .and_then(|matrix| matrix::combinations(&matrix, budget))
+            .map_err(refused);
+        if spec.expressions().is_empty() {
+            Some(made?)
+        } else {
+            // What the run gives a matrix is no mistake of the file: only this
+            // job fails for it, as one does for what a needed job left
+            // ([`expand_deferred_matrix`]).
+            let made = made.and_then(|combinations| {
+                matrix_variants(job_name, config, Some(combinations), true, budget)
+            });
+            let reason = match made {
+                Err(reason) if budget.check().is_ok() => reason,
+                made => return made,
+            };
+            let mut variants = matrix_variants(job_name, config, None, true, budget)?;
+            for variant in &mut variants {
+                variant.refused = Some(format!("The matrix could not be expanded: {reason:#}\n"));
+            }
+            return Ok(variants);
+        }
     } else if let Some(matrix) = &config.matrix {
         if matrix.values().any(Vec::is_empty) {
             return Err(refused("has an empty matrix dimension".into()));
@@ -4927,6 +4979,7 @@ fn matrix_variants(
             data: config.input_variables.clone(),
             coordinates: Default::default(),
             types: Default::default(),
+            refused: None,
             budget: budget.clone(),
         }]);
     };
@@ -4988,6 +5041,7 @@ fn matrix_variants(
             data,
             coordinates: combination.into_iter().collect(),
             types,
+            refused: None,
             budget: budget.clone(),
         });
     }
@@ -5655,13 +5709,29 @@ fn try_read_gitea_workflows(
                 rg_core::error::invalid_request(format!("invalid inputs for {dir}/{name}: {e:#}"))
             })?;
         }
+        let written_group = workflow.concurrency.as_ref();
+        let written_group = written_group.map(|concurrency| concurrency.group.clone());
         // Before the reusable workflows are expanded: each of those reads its
         // own `inputs.*` as it is expanded, not this file's.
         workflow.resolve_condition_inputs().map_err(|reason| {
             rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
         })?;
+        let ctx = gitea_actions::WorkflowContext {
+            ref_name: ref_name.to_string(),
+            sha: commit_sha.to_string(),
+            event: invocation.event.to_string(),
+            repo_owner: repository.owner.to_string(),
+            repo_name: repository.name.to_string(),
+            event_schedule: scheduled.map(|run| run.cron.to_string()),
+            head_ref: head_ref.to_string(),
+            base_ref: base_ref.to_string(),
+        };
+        let run = gitea_actions::RunValues {
+            vars: invocation.vars,
+            github: gitea_actions::actions_condition_context(&ctx, &Default::default()),
+        };
         let mut workflow = workflow
-            .expand_local_reusable_workflows(dir, &sources.files)
+            .expand_local_reusable_workflows(dir, &sources.files, &run)
             .map_err(|e| {
                 rg_core::error::invalid_request(format!("failed to expand {dir}/{name}: {e:#}"))
             })?;
@@ -5718,17 +5788,6 @@ fn try_read_gitea_workflows(
 
         tracing::info!("Triggering workflow from {}/{}", dir, name);
 
-        let ctx = gitea_actions::WorkflowContext {
-            ref_name: ref_name.to_string(),
-            sha: commit_sha.to_string(),
-            event: invocation.event.to_string(),
-            repo_owner: repository.owner.to_string(),
-            repo_name: repository.name.to_string(),
-            event_schedule: scheduled.map(|run| run.cron.to_string()),
-            head_ref: head_ref.to_string(),
-            base_ref: base_ref.to_string(),
-        };
-
         let mut wf_config = workflow.to_ci_config(&ctx);
 
         let label = workflow
@@ -5750,6 +5809,13 @@ fn try_read_gitea_workflows(
                 .unwrap_or_else(|| workflow_prefix(&name).to_string());
             concurrency.group =
                 gitea_actions::expand_concurrency_group(&concurrency.group, &ctx, &label, &budget);
+            within_budget()?;
+            if concurrency.group.trim().is_empty() {
+                let reason = empty_concurrency_group(&written_group.unwrap_or_default());
+                return Err(rg_core::error::invalid_request(format!(
+                    "unsupported workflow {dir}/{name}: {reason}"
+                )));
+            }
             declared_concurrency.push((name.clone(), concurrency));
         }
 

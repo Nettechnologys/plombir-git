@@ -69,6 +69,10 @@ pub struct MirrorResponse {
     /// pass failed — the mirror is still scheduled, and `last_sync_error` says
     /// why.
     pub status: String,
+    /// A sync is under way. How it went is in `last_sync_at` and
+    /// `last_sync_error` once this is `false`. Until then the mirror cannot be
+    /// deleted.
+    pub syncing: bool,
     /// The account that configured it; `null` where that was not recorded or
     /// the account is gone.
     pub created_by_id: Option<i64>,
@@ -76,8 +80,8 @@ pub struct MirrorResponse {
     pub updated_at: DateTime<Utc>,
 }
 
-impl From<rg_db::entities::mirror::Model> for MirrorResponse {
-    fn from(m: rg_db::entities::mirror::Model) -> Self {
+impl MirrorResponse {
+    fn new(m: rg_db::entities::mirror::Model, syncing: bool) -> Self {
         Self {
             id: m.id,
             repo_id: m.repo_id,
@@ -89,6 +93,7 @@ impl From<rg_db::entities::mirror::Model> for MirrorResponse {
             last_sync_at: m.last_sync_at,
             last_sync_error: m.last_sync_error,
             status: m.status,
+            syncing,
             created_by_id: m.created_by_id,
             created_at: m.created_at,
             updated_at: m.updated_at,
@@ -209,7 +214,12 @@ pub async fn create_mirror(
                 }),
             )
             .await;
-            (StatusCode::CREATED, Json(MirrorResponse::from(mirror))).into_response()
+            // Nothing is at a mirror that was not there.
+            (
+                StatusCode::CREATED,
+                Json(MirrorResponse::new(mirror, false)),
+            )
+                .into_response()
         }
         Err(e) => AppError::from(e).into_response(),
     }
@@ -241,8 +251,15 @@ pub async fn get_mirror(
     // endpoint lives behind the same door.
     RepoAdmin { repo, .. }: RepoAdmin,
 ) -> impl IntoResponse {
+    // Before the mirror: a pass that ends in between has its outcome on it.
+    let syncing = match rg_core::mirror::service::is_syncing(&state.db, repo.id).await {
+        Ok(syncing) => syncing,
+        Err(e) => return AppError::from(e).into_response(),
+    };
     match rg_core::mirror::service::get_mirror(&state.db, repo.id).await {
-        Ok(Some(mirror)) => (StatusCode::OK, Json(MirrorResponse::from(mirror))).into_response(),
+        Ok(Some(mirror)) => {
+            (StatusCode::OK, Json(MirrorResponse::new(mirror, syncing))).into_response()
+        }
         Ok(None) => AppError::not_found("no mirror configured for this repository").into_response(),
         Err(e) => AppError::from(e).into_response(),
     }
@@ -282,6 +299,10 @@ pub async fn update_mirror(
     // ciphertext differs on every write of the same credential, so comparing
     // before and after says "replaced" even when nothing was.
     let credential = credential_change(body.password.as_ref());
+    let syncing = match rg_core::mirror::service::is_syncing(&state.db, repo.id).await {
+        Ok(syncing) => syncing,
+        Err(e) => return AppError::from(e).into_response(),
+    };
 
     match rg_core::mirror::service::update_mirror(
         &state.db,
@@ -312,7 +333,7 @@ pub async fn update_mirror(
                 }),
             )
             .await;
-            (StatusCode::OK, Json(MirrorResponse::from(mirror))).into_response()
+            (StatusCode::OK, Json(MirrorResponse::new(mirror, syncing))).into_response()
         }
         Err(e) => AppError::from(e).into_response(),
     }
@@ -379,8 +400,9 @@ pub async fn delete_mirror(
 
 /// POST /api/v1/repos/{owner}/{name}/mirror/sync
 ///
-/// Begin a mirror sync and answer at once: it can take hours. `last_sync_at` and
-/// `last_sync_error` of the mirror say how it went once it is over.
+/// Begin a mirror sync and answer at once: it can take hours. The mirror
+/// is `syncing` until it is over; `last_sync_at` and `last_sync_error` then say
+/// how it went.
 #[utoipa::path(
     post,
     path = "/repos/{owner}/{name}/mirror/sync",

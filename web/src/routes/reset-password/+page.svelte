@@ -2,8 +2,7 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { auth } from '#lib/api/client.svelte';
-  import { setToken } from '#lib/api/client.svelte';
-  import { fetchUser } from '#lib/stores/auth.svelte';
+  import { adoptConfirmedSession, fetchUser } from '#lib/stores/auth.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import { createT } from '#lib/i18n';
   import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '#lib/passwordPolicy';
@@ -53,8 +52,8 @@
         goto(`/login?mfa_required=1&username=${encodeURIComponent(res.username)}`);
         return;
       }
-      setToken(res.token);
-      await fetchUser();
+      // The password is changed, also when it cannot be read whose it was.
+      await adoptConfirmedSession(res.token).catch(() => fetchUser());
       success = true;
     } catch (e: any) {
       localError = e.message || t('auth.reset_password.failed');

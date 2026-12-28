@@ -661,9 +661,10 @@ is no name, `needs['a b']`. A string in double quotes is read as one in single
 quotes; GitHub refuses it, so write single ones.
 
 The texts `format` and `join` make in one expression are at most 1 MiB together,
-which is what GitHub gives an expression, and what its names read is at most
-16 MiB. An index behind a filter is asked of every element, as on GitHub:
-`needs.*.result[0]` is an empty list, for a result is a text.
+which is what GitHub gives an expression, and what its names read is at most 16
+MiB. `fromJSON` reads at most 4 MiB of JSON in one expression. An index behind a
+filter is asked of every element, as on GitHub: `needs.*.result[0]` is an empty
+list, for a result is a text.
 
 A step whose `if:` uses any of this needs a `plombir-git-runner` that reads it
 ([External runners](#external-runners-of-an-older-version)).
@@ -691,7 +692,11 @@ for the type of a matrix value alone says so in the job's log, and how to write 
 condition. A pipeline created before matrix values had types ends as it began.
 
 The names of steps, of jobs, of their outputs and of matrix keys are the same in
-any case: `steps.build.outputs.VERSION` reads the `version` a step wrote.
+any case: `steps.build.outputs.VERSION` reads the `version` a step wrote. So are
+the names of the contexts and the keys of `github`, in every field:
+`Matrix.os` is `matrix.os`, and `GitHub.Ref_Name` is `github.ref_name`. An index
+is read in every field too: `${{ github['ref_name'] }}` in a `run:` is
+`${{ github.ref_name }}`.
 
 Contexts are `github.ref`, `github.ref_name`, `github.event_name`, `github.sha`,
 `github.repository`, `github.repository_owner`, `github.event.schedule`,
@@ -711,7 +716,8 @@ inputs.deploy` is false for an unticked box, and `inputs.deploy == true` reads
 as written. A `number` of `workflow_call` is a number, so `if: inputs.count` is
 false for `0`, and for one the caller left out. A `number` of `workflow_dispatch`
 is a text there and here, the one that was typed, and a text is false only when it
-is empty: write `if: inputs.count > 0`. A `string`, a `choice` and an
+is empty: write `if: inputs.count > 0`. One left blank in the form has the `default`
+of the input, and is empty without one. A `string`, a `choice` and an
 `environment` are texts too, `'0'` and `'false'` among them.
 `github.event.inputs.NAME` is the
 `workflow_dispatch` input as the event carries it — always text, so a boolean
@@ -752,9 +758,11 @@ variant alone, and so does `if: env.PLATFORM == 'linux'` with
 `steps.*` or, with a step before it, `env.*` is decided where the action stands,
 after the steps before it: the cache is restored there, and an action whose `if:`
 is false is named in the job's log. The same goes for one whose `with:` reads
-`env.*` (see [Built-in actions](#built-in-actions)). Any other is decided before
-the job starts, and its cache is restored before the first step. Only `secrets.*`
-is refused. Of several caches in a job, the last whose `if:` holds is the one it
+`env.*` (see [Built-in actions](#built-in-actions)); one whose name, key or path
+comes out unusable there, or whose `if:` cannot be read, fails the job;
+`plombir-git-runner` 0.5.0 and older notes it in the log and goes on. Any other
+is decided before the job starts, and its cache is restored before the first
+step. Only `secrets.*` is refused. Of several caches in a job, the last whose `if:` holds is the one it
 has. `plombir-git-runner` decides these conditions from runner protocol 10; for
 an older one see [External runners](#external-runners-of-an-older-version).
 
@@ -1498,17 +1506,23 @@ costs at most the job it stands in:
 | `container`, or its `image` | It fails. GitHub runs it without a container; here that is the host of the runner, which a job written for a container does not reach by an empty value. |
 | `runs-on`, or one label of the list | It fails; it does not wait for a runner. |
 | `continue-on-error` | It fails. |
-| the `name` or the whole `path` of `actions/upload-artifact` | It fails before its first step, where GitHub fails the upload. When what an earlier step does decides the upload, the steps run, nothing is published, and the log says why. |
+| the `name` or the whole `path` of `actions/upload-artifact` | It fails before its first step, where GitHub fails the upload. When what an earlier step does decides the upload, it fails where it stands, as on GitHub: the steps after it are skipped unless they ask for `failure()`, and the log says why. |
+| the `key` or the whole `path` of `actions/cache` | It fails, in the same way. |
 | `fromJSON` of it, in an `if:` | The job, or the step, that asks it fails. |
 
 A service whose `image` comes out empty is not started and the job runs without
 it, so `image: ${{ matrix.database }}` makes a service conditional; an `image`
-written empty in the file is refused. Its `env` and `credentials` read an empty
-text.
+written empty in the file is refused. Its `env` reads an empty text. With an empty
+`username` or `password` its image is pulled without a login.
 
-A part of a value is no value either: `node:${{ inputs.tag }}` and
-`environment: deploy-${{ inputs.target }}` fail the job when what is left names
-no image or no environment of the repository. The log of a job that failed this
+A secret nobody set is empty in the same places, in a service as in a step. In a
+`run:`, an `env:` and a service the runner reads it, so `plombir-git-runner` of
+0.5.0 and before still hands a service the text `${NAME}` for it.
+
+A part of a value is no value either: `node:${{ inputs.tag }}`,
+`environment: deploy-${{ inputs.target }}` and an artifact's
+`path: ${{ inputs.dir }}/out` fail the job when what is left names no image, no
+environment of the repository or no path in the workspace. The log of a job that failed this
 way gives the field and the expressions without a value, and `continue-on-error`
 does not excuse it. A job whose `if:` leaves it out is skipped as usual, so
 `if: github.event_name == 'workflow_dispatch'` keeps one that needs its inputs
@@ -1536,6 +1550,11 @@ from the environment by the shell, but an output — `steps.*`, `needs.*` — an
 somebody else may have shaped belongs in the step's `env:`. A variable an
 earlier step wrote to `$GITHUB_ENV`, read as `${{ env.NAME }}`, is the written
 value, and one no step wrote is what the workflow's `env:` has.
+
+Only `env.*` reads what a step wrote. `${{ inputs.note }}` is the input after an
+`echo INPUT_NOTE=other >> "$GITHUB_ENV"` as before it, as on GitHub, and so are
+`matrix.*` and `secrets.*`; `$INPUT_NOTE` in a later script is `other`. On
+`plombir-git-runner` 0.5.0 and older such a line changes the expression too.
 
 Unlike on GitHub, a written value is read from the environment and is never
 code: a `$(…)` or a `;` in it is printed, and `run: ${{ env.CMD }}` does not run
@@ -1610,8 +1629,8 @@ sets it — in an `env:` of any level or as a matrix key — or reads
 `env.PLOMBIR_GIT_DOLLAR` is refused, and so is one that does either with a name
 that starts with `PLOMBIR_GIT_WRITTEN_`, in which a script reads what a step
 wrote to `$GITHUB_ENV`, or with `PLOMBIR_GIT_GIVEN_`, in which it reads an
-expression whose variable the step's own `env:` covers or shares its name with a
-secret of the job. A new secret or repository variable cannot be called
+expression whose variable the step's own `env:` covers, a step wrote to
+`$GITHUB_ENV`, or shares its name with a secret of the job. A new secret or repository variable cannot be called
 `PLOMBIR_GIT_DOLLAR`, and one stored before the name was reserved does not
 replace it. A new secret cannot have a name with one of the two prefixes either;
 one stored before can still be given a new value, for the native jobs that read
@@ -1904,7 +1923,9 @@ variant's coordinate in `runs-on`, `container.image`, `environment` and the
 job's `if:`, also for a key such as `node-version` that is no variable name.
 
 A value may read `github.*`, `inputs.*`, `github.event.inputs.*` and `vars.*`:
-`ref: ["${{ github.ref_name }}", dev]`. Any other expression — `secrets.*`,
+`ref: ["${{ github.ref_name }}", dev]`. An input with nothing around it keeps its
+type, so a `number` or a `boolean` of `workflow_call` is one in `matrix.NAME`,
+and `exclude` matches it with the number in the file. Any other expression — `secrets.*`,
 `env.*`, `needs.*` outside `fromJSON` — has no value when the variants are made
 and is refused by name.
 
@@ -1942,6 +1963,36 @@ dimension values it would overwrite (values an earlier `include` added may be
 overwritten), and an entry that fits no combination becomes one of its own.
 The 256-variant cap counts what `include` adds. Entries are mappings of
 strings, numbers and booleans.
+
+### A matrix from an input or a variable
+
+```yaml
+name: CI
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        type: string
+        default: '["api", "web"]'
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        package: ${{ fromJSON(inputs.packages) }}
+        node: ${{ fromJSON(vars.NODE_VERSIONS || '[20, 22]') }}
+    steps:
+      - run: make test PACKAGE=${{ matrix.package }} NODE=${{ matrix.node }}
+```
+
+The whole matrix, one dimension, `include` or `exclude` may be an expression over
+`inputs.*`, `github.event.inputs.*`, `vars.*` and `github.*`, with nothing around
+it. A value keeps the type the JSON gives it. What it comes to is checked like a
+matrix in the file, and when it is not one — empty, not JSON, the wrong shape,
+more than 256 variants — that one job fails with the reason in its log and the
+others run. A job whose own `if:` is false is skipped before that, unless the
+`if:` reads the matrix. An expression over anything else, `secrets.*` for one, is
+refused by name when the file is read.
 
 ### A matrix from a needed job's outputs
 
@@ -2061,7 +2112,10 @@ jobs:
 
 A dispatch with `staging` and one with `production` run side by side; of two with
 `staging` the second waits for the first. In a run that was not dispatched the input is
-`''`, as on GitHub, so every push shares the group `deploy-`. An input the
+`''`, as on GitHub, so every push shares the group `deploy-`. A group that comes
+out empty altogether — `group: ${{ inputs.environment }}` on a push — is refused,
+as on GitHub, and so is the workflow: `${{ inputs.environment || 'none' }}` gives
+such a run a group of its own. An input the
 workflow does not declare is refused by name, as in `if:`, and so is an input
 value that holds `${{`. A group may compute its value —
 `deploy-${{ inputs.environment || 'staging' }}` — from these names and the
@@ -2152,7 +2206,16 @@ The rules:
   against `with:` — an undeclared input, a missing required one and a wrong type
   are all refusals. A `workflow_dispatch` input of type `number` may be passed on
   to a `number` as well as to a `string`; GitHub, for which it is a text, refuses
-  the first. An input of any other type is a text here too, whatever it spells.
+  the first. One left blank is no number, and fails the call. An input of any other type is a text here too, whatever it spells.
+- A `with:` reads `inputs.*`, `github.event.inputs.*`, `vars.*` and `github.*`,
+  alone or inside a text: `tag: ${{ vars.CHANNEL }}-${{ github.ref_name }}`. Any
+  other expression, `needs.*` and `secrets.*` among them, is refused by name. An
+  expression with nothing around it keeps its type, so
+  `dry-run: ${{ github.event_name != 'push' }}` is a `boolean`. A variable is a
+  text, and `jobs: ${{ fromJSON(vars.JOBS) }}` is how a `number` or a `boolean` is
+  read out of one. When a value of this run is not what the input takes — a
+  variable nobody set, given to a `number` — every job of that call fails with
+  the reason in its log, and the other jobs are not affected.
 - `with: target: ${{ inputs.target }}` hands on an input of the caller, its name in
   any case, and `${{ github.event.inputs.target }}` one of the dispatch that started
   the run, as text; what was typed for a `number` may be given to a `number` from

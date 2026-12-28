@@ -6,11 +6,12 @@
   import { viewerPermission } from '#lib/viewerPermission.svelte';
   import { LatestRepositoryResourceRequestFence } from '#lib/asyncStateOwnership';
   import { createT, formatDate } from '#lib/i18n';
-  import { reveal, revealHash } from '#lib/htmlUrlTargets';
-  import { findHeading, renderMarkdown, withHeadingIds, type TextHeading } from '#lib/utils/markdown';
+  import { headingLinks } from '#lib/headingLinks.svelte';
+  import { renderDocument } from '#lib/utils/markdown';
   import ConfirmModal from '#lib/components/ConfirmModal.svelte';
   import { createConfirmer } from '#lib/confirm.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -27,11 +28,9 @@
   // The version the edit is made of, and the page as somebody else left it since.
   let editVersion = $state<number | undefined>(undefined);
   let conflict = $state<any>(null);
-  let renderedHtml = $state('');
-  let toc = $state<TextHeading[]>([]);
-  let shownContent = $state<HTMLElement>();
-  // The address names a heading and the text was not there to look in.
-  let linkIsDue = false;
+  let renderedPage = $state.raw(renderDocument(''));
+  let toc = $derived(renderedPage.headings);
+  const headings = headingLinks(() => [owner, repo, title], () => renderedPage.places);
   // History
   let showHistory = $state(false);
   let revisions = $state<any[]>([]);
@@ -48,6 +47,7 @@
   const historyRequests = new LatestRepositoryResourceRequestFence<string>();
   const revisionRequests = new LatestRepositoryResourceRequestFence<string>();
   let routeGeneration = 0;
+  const focus = focusHold();
 
   $effect(() => {
     const expectedOwner = owner;
@@ -64,27 +64,15 @@
     editContent = '';
     editVersion = undefined;
     conflict = null;
-    renderedHtml = '';
-    toc = [];
+    renderedPage = renderDocument('');
     showHistory = false;
     revisions = [];
     historyLoading = false;
     viewingRevision = null;
     requestedRevisionId = null;
     pageMutationBusy = false;
-    linkIsDue = true;
     void loadPage(expectedOwner, expectedRepo, expectedTitle);
   });
-
-  $effect(() => {
-    if (shownContent && linkIsDue) void revealLinkedHeading();
-  });
-
-  /** The heading the address names. The words of a page find nothing outside it. */
-  function revealLinkedHeading() {
-    linkIsDue = !shownContent;
-    return revealHash((id) => findHeading(shownContent, toc, id));
-  }
 
   function isCurrentRoute(
     expectedOwner: string,
@@ -102,7 +90,6 @@
     const claim = pageRequests.begin(expectedOwner, expectedRepo, expectedTitle);
     try {
       loading = true;
-      error = '';
       const [pageData, pages] = await Promise.all([
         wiki.get(expectedOwner, expectedRepo, expectedTitle),
         wiki.list(expectedOwner, expectedRepo),
@@ -119,9 +106,13 @@
   }
 
   function renderContent(content: string) {
-    const { html, headings } = withHeadingIds(renderMarkdown(content));
-    renderedHtml = html;
-    toc = headings;
+    renderedPage = renderDocument(content);
+  }
+
+  /** What was just saved is on the screen while the page is read again. */
+  function showSaved(content: string) {
+    wikiPage = { ...wikiPage, content };
+    renderContent(content);
   }
 
   async function handleSave() {
@@ -132,6 +123,7 @@
     const expectedRoute = routeGeneration;
     const content = editContent;
     const version = editVersion;
+    focus.take();
     pageMutationBusy = true;
     error = '';
     pageRequests.begin(expectedOwner, expectedRepo, expectedTitle);
@@ -140,6 +132,7 @@
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) return;
       editing = false;
       conflict = null;
+      showSaved(content);
       await loadPage(expectedOwner, expectedRepo, expectedTitle);
     } catch (e: any) {
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) return;
@@ -149,8 +142,15 @@
         error = e.message;
       }
     } finally {
-      if (isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) pageMutationBusy = false;
+      if (isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) endMutation();
     }
+  }
+
+  function endMutation() {
+    pageMutationBusy = false;
+    // The change took the place of a read that was under way: it is still owed.
+    if (loading) void loadPage(owner, repo, title);
+    void focus.giveBack();
   }
 
   /** The page changed since the edit began: show what is there, keep what was typed. */
@@ -187,7 +187,9 @@
     const expectedRepo = repo;
     const expectedTitle = title;
     const expectedRoute = routeGeneration;
+    focus.take();
     pageMutationBusy = true;
+    error = '';
     pageRequests.begin(expectedOwner, expectedRepo, expectedTitle);
     try {
       await wiki.remove(expectedOwner, expectedRepo, expectedTitle);
@@ -196,7 +198,7 @@
     } catch (e: any) {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) error = e.message;
     } finally {
-      if (isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) pageMutationBusy = false;
+      if (isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) endMutation();
     }
   }
 
@@ -205,11 +207,6 @@
     editVersion = wikiPage?.version;
     conflict = null;
     editing = true;
-  }
-
-  function scrollToHeading(id: string) {
-    const heading = findHeading(shownContent, toc, id);
-    if (heading) reveal(heading, { behavior: 'smooth' });
   }
 
   async function toggleHistory() {
@@ -281,7 +278,9 @@
     const expectedTitle = title;
     const expectedRoute = routeGeneration;
     const content = viewingRevision?.content ?? rev.content;
+    focus.take();
     pageMutationBusy = true;
+    error = '';
     pageRequests.begin(expectedOwner, expectedRepo, expectedTitle);
     try {
       await wiki.update(expectedOwner, expectedRepo, expectedTitle, content, wikiPage?.version);
@@ -290,6 +289,7 @@
       revisions = [];
       viewingRevision = null;
       requestedRevisionId = null;
+      showSaved(content);
       await loadPage(expectedOwner, expectedRepo, expectedTitle);
     } catch (e: any) {
       if (!isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) return;
@@ -298,12 +298,10 @@
         await showConflict(expectedOwner, expectedRepo, expectedTitle, expectedRoute);
       }
     } finally {
-      if (isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) pageMutationBusy = false;
+      if (isCurrentRoute(expectedOwner, expectedRepo, expectedTitle, expectedRoute)) endMutation();
     }
   }
 </script>
-
-<svelte:window onhashchange={revealLinkedHeading} />
 
 <svelte:head>
   <title>{title} · {t('wiki.repo_wiki', { repo: `${owner}/${repo}` })} · Plombir Git</title>
@@ -316,7 +314,7 @@
     <ErrorBanner message={error} />
   {/if}
 
-  {#if loading}
+  {#if loading && !wikiPage}
     <p class="text-secondary">{t('common.loading')}</p>
   {:else if wikiPage}
     <div class="wiki-layout">
@@ -342,7 +340,7 @@
                 <button
                   class="toc-link"
                   style="padding-left: {heading.level * 12}px"
-                  onclick={() => scrollToHeading(heading.id)}
+                  onclick={() => headings.show(heading.id)}
                 >
                   {heading.text}
                 </button>
@@ -418,8 +416,8 @@
             </div>
           </div>
         {:else}
-          <div class="wiki-content markdown-body" bind:this={shownContent}>
-            {@html renderedHtml}
+          <div class="wiki-content markdown-body" bind:this={headings.content}>
+            {@html renderedPage.html}
           </div>
         {/if}
 

@@ -19,6 +19,8 @@ use sha2::Digest as _;
 /// manifest lets the scheduled collector reclaim the old layer bytes.
 #[tokio::test]
 async fn image_inventory_delete_and_gc_preserve_shared_layers() {
+    use sea_orm::EntityTrait as _;
+
     let (base, db, state) = crate::common::spawn_test_app_with_state().await;
     let client = reqwest::Client::new();
     let (token, _) = register_full(&base, "oci_gc", "oci_gc@example.com").await;
@@ -110,15 +112,32 @@ async fn image_inventory_delete_and_gc_preserve_shared_layers() {
         .unwrap();
     assert_eq!(first_sweep.oci_blobs_deleted, 0, "{first_sweep:?}");
 
-    let deleted = client
-        .delete(format!(
-            "{base}/api/v1/repos/oci_gc/images/packages/oci/images/{}",
-            digests[1]
-        ))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap();
+    // A push that never ended still holds the repository's metadata. Whoever
+    // meets it is told to come back, and then finds the way clear.
+    rg_db::entities::oci_publication_lease::Entity::insert(
+        rg_db::entities::oci_publication_lease::ActiveModel {
+            storage_key: sea_orm::Set(format!("oci/metadata/{}", oci_repo.id)),
+            token: sea_orm::Set("a push that is gone".to_string()),
+            since: sea_orm::Set(chrono::Utc::now() - chrono::Duration::days(1)),
+            ..Default::default()
+        },
+    )
+    .exec(&db)
+    .await
+    .unwrap();
+    let delete_the_last = || {
+        client
+            .delete(format!(
+                "{base}/api/v1/repos/oci_gc/images/packages/oci/images/{}",
+                digests[1]
+            ))
+            .bearer_auth(&token)
+            .send()
+    };
+    let not_now = delete_the_last().await.unwrap();
+    assert_eq!(not_now.status(), 503);
+    assert_eq!(not_now.headers()[reqwest::header::RETRY_AFTER], "60");
+    let deleted = delete_the_last().await.unwrap();
     assert_eq!(deleted.status(), 202, "{}", deleted.text().await.unwrap());
 
     // Both doors are one irreversible operation and must leave the same trace:

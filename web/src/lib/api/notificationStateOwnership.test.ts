@@ -197,4 +197,18 @@ describe('notification async state ownership', () => {
 		expect(rendered.container.textContent).toContain('current result');
 		expect(rendered.container.textContent).not.toContain('stale failure');
 	});
+
+	it('reads the list once it is known whose it is', async () => {
+		await logout();
+		auth.me.mockRejectedValueOnce(new Error('the server is away'));
+		await fetchUser();
+		notifications.list.mockResolvedValue(list(notification(1, 'For alice', false)));
+		notifications.unreadCount.mockResolvedValue(count(1));
+		rendered = await renderComponent(NotificationsPage);
+		await settle();
+		await fetchUser();
+		await settle();
+		expect(rendered.container.textContent).toContain('For alice');
+		expect(notifications.list).toHaveBeenLastCalledWith(1, false, 1);
+	});
 });

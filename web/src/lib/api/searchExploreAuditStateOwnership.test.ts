@@ -195,13 +195,15 @@ describe('search, explore and audit async state ownership', () => {
 
 		staleFailure.reject(new Error('stale audit failure'));
 		await settle();
-		expect(rendered.container.textContent).toContain('Loading');
+		const rows = () => element(rendered!.container, '.table-wrap').getAttribute('aria-busy');
+		expect(rows()).toBe('true');
 		expect(rendered.container.textContent).not.toContain('stale audit failure');
 
 		current.resolve(auditResponse(4, 'current.audit', 4));
 		await settle();
 		oldest.resolve(auditResponse(2, 'stale.audit', 2));
 		await settle();
+		expect(rows()).toBe('false');
 		expect(rendered.container.textContent).toContain('current.audit');
 		expect(rendered.container.textContent).not.toContain('stale.audit');
 	});

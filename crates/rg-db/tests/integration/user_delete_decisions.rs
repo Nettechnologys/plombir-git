@@ -44,6 +44,12 @@ const DECISIONS: &[(&str, &str, &str, &str)] = &[
         "ADR-0001: the bot's own agent configuration and the model key its owner sealed into it",
     ),
     (
+        "comment_reactions",
+        "user_id",
+        "CASCADE",
+        "card_17593f7f902c: a reaction says that this person reacted, and nothing without them",
+    ),
+    (
         "commit_signing_keys",
         "user_id",
         "CASCADE",

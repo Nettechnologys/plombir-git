@@ -23,6 +23,7 @@
 
 use crate::budget::Budget;
 use anyhow::{Context, Result};
+use rg_process::ci_condition::{end_of_expression, whole_expression};
 use rg_process::ci_steps::{is_a_mark, named};
 use rg_process::step_text::{given_in, GIVEN};
 use rg_process::step_text::{EnvReads, TextPiece};
@@ -688,6 +689,66 @@ enum HandedOn {
     /// This input of the caller, which has no value in this run: a `push` of a
     /// workflow that declares it for `workflow_dispatch`.
     Nothing(String),
+    /// Something this run's values make of the expression that the input cannot
+    /// be given, in words that go on from its name.
+    Unusable(String),
+}
+
+/// What the expressions of a `with:` read beside the inputs of its file.
+#[derive(Debug, Default)]
+pub(crate) struct RunValues<'a> {
+    /// `None` where there is no repository behind the reader.
+    pub(crate) vars: Option<&'a BTreeMap<String, String>>,
+    /// `github.*`, by [`actions_condition_context`].
+    pub(crate) github: HashMap<String, String>,
+}
+
+/// Accept an expression the server evaluates as it reads a workflow: one over
+/// `inputs.*`, `github.event.inputs.*`, `vars.*` and `github.*`. `Err` says what
+/// else it reads, or what is wrong with it.
+pub(crate) fn validate_run_expression(expression: &str) -> std::result::Result<(), String> {
+    let known = |name: &str| {
+        crate::condition::GITHUB_CONTEXT_KEYS.contains(&name)
+            || ["inputs", "github.event.inputs", "vars"]
+                .iter()
+                .any(|context| context_member(name, context).is_some())
+    };
+    rg_process::ci_condition::validate_value(expression, known)
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// The value of an expression [`validate_run_expression`] accepts, as a `with:` of
+/// `caller` reads it. The outer `Err` refuses the file, the inner one is what the
+/// values of this run make of it.
+fn evaluate_run_expression(
+    expression: &str,
+    caller: &GiteaWorkflow,
+    root: &GiteaWorkflow,
+    run: &RunValues<'_>,
+) -> std::result::Result<std::result::Result<serde_json::Value, String>, String> {
+    let expression = crate::condition::dotted(expression);
+    validate_run_expression(&expression)?;
+    let budget = &caller.budget;
+    let read = context_in_expression(&expression, "github.event.inputs.", &mut |name| {
+        let value = root
+            .handed_on(name, &["workflow_dispatch"])?
+            .map(|(_, value)| value.as_string());
+        let literal = condition_literal(&value.unwrap_or_default());
+        budget.text(literal.len())?;
+        Ok(literal)
+    })?;
+    let read = context_in_expression(&read, "inputs.", &mut |name| {
+        let value = caller.handed_on(name, &["workflow_dispatch", WORKFLOW_CALL_TRIGGER])?;
+        let literal = input_literal(value.map(|(_, value)| value));
+        budget.text(literal.len())?;
+        Ok(literal)
+    })?;
+    let read = match run.vars {
+        Some(vars) => vars_in_expression(&read, vars, budget)?,
+        None => read,
+    };
+    Ok(rg_process::ci_condition::evaluate_value(&read, &run.github)
+        .map_err(|error| format!("{error:#}")))
 }
 
 /// `value` of a `with:` of `caller`, for an input the called workflow declares
@@ -697,11 +758,15 @@ enum HandedOn {
 /// A `number` typed into the form is a text in the caller's `inputs`. GitHub
 /// refuses to pass that to a `number`; here it is read as the number it spells.
 /// Any other text stays one, which `resolve_declared_inputs` refuses.
+///
+/// Anything but one input and nothing around it is evaluated
+/// ([`evaluated_input`]).
 fn resolve_reusable_input_expression(
     value: &GiteaInputValue,
     caller: &GiteaWorkflow,
     root: &GiteaWorkflow,
     declared: Option<&GiteaInputType>,
+    run: &RunValues<'_>,
 ) -> std::result::Result<HandedOn, String> {
     let GiteaInputValue::String(value) = value else {
         return Ok(HandedOn::Value(value.clone()));
@@ -709,29 +774,16 @@ fn resolve_reusable_input_expression(
     if !value.contains("${{") {
         return Ok(HandedOn::Value(GiteaInputValue::String(value.clone())));
     }
-    let trimmed = value.trim();
-    let key = trimmed
-        .strip_prefix("${{")
-        .and_then(|value| value.strip_suffix("}}"))
-        .map_or("", str::trim);
+    let key = whole_expression(value).unwrap_or_default();
     let of_the_event = context_member(key, "github.event.inputs");
-    let Some(expression) = of_the_event.or_else(|| context_member(key, "inputs")) else {
-        return Err(
-            "only a complete `${{ inputs.<name> }}` or `${{ github.event.inputs.<name> }}` \
-             expression is supported here"
-                .into(),
-        );
+    let Some(name) = of_the_event.or_else(|| context_member(key, "inputs")) else {
+        return evaluated_input(value, caller, root, declared, run);
     };
     let (declares, triggers) = match of_the_event {
         Some(_) => (root, &["workflow_dispatch"][..]),
         None => (caller, &["workflow_dispatch", WORKFLOW_CALL_TRIGGER][..]),
     };
-    let name = declares
-        .declared_input_names(triggers)
-        .into_iter()
-        .find(|name| name.eq_ignore_ascii_case(expression))
-        .ok_or_else(|| format!("references undeclared caller input '{expression}'"))?;
-    let Some((given, value)) = declares.given_input(&name) else {
+    let Some((given, value)) = declares.handed_on(name, triggers)? else {
         return Ok(HandedOn::Nothing(key.to_owned()));
     };
     let text;
@@ -742,6 +794,15 @@ fn resolve_reusable_input_expression(
         value
     };
     let typed_as_number = declares.dispatched_numbers.contains(given);
+    if let (true, GiteaInputValue::String(text), Some(GiteaInputType::Number)) =
+        (typed_as_number, value, declared)
+    {
+        if text.is_empty() {
+            return Ok(HandedOn::Unusable(format!(
+                "is a `number`, and `{key}` is empty in this run"
+            )));
+        }
+    }
     let number = match (value, declared) {
         (GiteaInputValue::String(text), Some(number @ GiteaInputType::Number))
             if typed_as_number =>
@@ -751,6 +812,97 @@ fn resolve_reusable_input_expression(
         _ => None,
     };
     Ok(HandedOn::Value(number.unwrap_or_else(|| value.clone())))
+}
+
+/// `text` of a `with:`, its expressions evaluated: one with nothing around it
+/// keeps the type of its value, and one inside a text is written into it.
+///
+/// What a variable, the name of a branch or a `fromJSON()` comes to is this
+/// run's. When the input cannot be given it, only the call is refused.
+fn evaluated_input(
+    text: &str,
+    caller: &GiteaWorkflow,
+    root: &GiteaWorkflow,
+    declared: Option<&GiteaInputType>,
+    run: &RunValues<'_>,
+) -> std::result::Result<HandedOn, String> {
+    use serde_json::Value;
+    let at = |expression: &str, reason: String| {
+        format!(
+            "`{expression}`: {reason}. The `with:` of a call reads `inputs.*`, \
+             `github.event.inputs.*`, `vars.*` and `github.*`"
+        )
+    };
+    let evaluate = |expression: &str| {
+        evaluate_run_expression(expression, caller, root, run)
+            .map_err(|reason| at(expression, reason))
+    };
+    let unreadable = |expression: &str, reason: String| {
+        HandedOn::Unusable(format!("cannot be read from `{expression}`: {reason}"))
+    };
+    let wanted = declared.map_or("string", GiteaInputType::as_str);
+    let is_a = |expression: &str, what: &str| {
+        HandedOn::Unusable(format!("is a `{wanted}`, and `{expression}` is {what}"))
+    };
+    let (shown, value) = match whole_expression(text) {
+        Some(expression) => match evaluate(expression)? {
+            Ok(value) => (expression, value),
+            Err(reason) => return Ok(unreadable(expression, reason)),
+        },
+        None => {
+            let mut out = String::with_capacity(text.len());
+            let mut rest = text;
+            while let Some(open) = rest.find("${{") {
+                let after = &rest[open + 3..];
+                let Some(close) = end_of_expression(after) else {
+                    return Err("`${{` has no `}}`".into());
+                };
+                let expression = after[..close].trim();
+                out.push_str(&rest[..open]);
+                match evaluate(expression)? {
+                    Ok(Value::Null) => {}
+                    Ok(Value::String(value)) => out.push_str(&value),
+                    Ok(value @ (Value::Bool(_) | Value::Number(_))) => {
+                        out.push_str(&value.to_string());
+                    }
+                    Ok(Value::Array(_) | Value::Object(_)) => {
+                        return Ok(is_a(expression, "a list or a mapping"));
+                    }
+                    Err(reason) => return Ok(unreadable(expression, reason)),
+                }
+                rest = &after[close + 2..];
+            }
+            out.push_str(rest);
+            (text, Value::String(out))
+        }
+    };
+    let value = match value {
+        Value::Null => GiteaInputValue::String(String::new()),
+        Value::String(value) => GiteaInputValue::String(value),
+        Value::Bool(value) => GiteaInputValue::Boolean(value),
+        Value::Number(value) => GiteaInputValue::Number(value),
+        Value::Array(_) | Value::Object(_) => return Ok(is_a(shown, "a list or a mapping")),
+    };
+    if let GiteaInputValue::String(text) = &value {
+        // The called file would read it as an expression of its own: the name
+        // of a branch may spell one.
+        if text.contains("${{") {
+            return Ok(HandedOn::Unusable(format!(
+                "cannot be given what `{shown}` holds: `${{{{` in it would be read as an \
+                 expression and not as text"
+            )));
+        }
+    }
+    if declared.is_none_or(|declared| input_value_matches_type(&value, declared)) {
+        return Ok(HandedOn::Value(value));
+    }
+    let what = match &value {
+        GiteaInputValue::String(text) if text.is_empty() => "empty in this run",
+        GiteaInputValue::String(_) => "a text: `fromJSON()` reads the value out of one",
+        GiteaInputValue::Boolean(_) => "true or false",
+        GiteaInputValue::Number(_) => "a number",
+    };
+    Ok(is_a(shown, what))
 }
 
 /// A Gitea Actions job definition.
@@ -1495,7 +1647,7 @@ fn expression_keys(text: &str) -> Vec<String> {
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
-        let Some(close) = after.find("}}") else {
+        let Some(close) = end_of_expression(after) else {
             break;
         };
         keys.push(after[..close].trim().to_string());
@@ -1670,7 +1822,7 @@ fn workflow_expressions(input: &str) -> Vec<String> {
     let mut rest = input;
     while let Some(open) = rest.find("${{") {
         let after_open = &rest[open + 3..];
-        let Some(close) = after_open.find("}}") else {
+        let Some(close) = end_of_expression(after_open) else {
             expressions.push("<missing closing `}}`>".into());
             break;
         };
@@ -1722,7 +1874,7 @@ pub(crate) fn compile_action_template(input: &str) -> Option<ActionTemplate> {
             parts.push(ActionTemplatePart::Literal(rest[..open].to_owned()));
         }
         let after_open = &rest[open + 3..];
-        let Some(close) = after_open.find("}}") else {
+        let Some(close) = end_of_expression(after_open) else {
             parts.push(ActionTemplatePart::Expression(
                 ActionExpression::Unsupported("<missing closing `}}`>".into()),
             ));
@@ -1948,6 +2100,19 @@ fn expressions_without_a_value(workflow: &GiteaWorkflow) -> Vec<String> {
                 ));
             }
         }
+        for expression in matrix.into_iter().flat_map(|matrix| matrix.expressions()) {
+            // Filled in by now, if there is a repository to have them.
+            let left = names_in_condition(&expression.reading)
+                .into_iter()
+                .filter(|name| context_member(name, "vars").is_some())
+                .collect::<BTreeSet<_>>();
+            if !left.is_empty() {
+                problems.insert(format!(
+                    "{job_name}: strategy.matrix reads {}, which has no value here",
+                    listed(&left)
+                ));
+            }
+        }
         let default_shell = workflow.default_shell(job);
         for (index, step) in job.steps.iter().enumerate() {
             let site = format!("{job_name}: step {}", index + 1);
@@ -2144,6 +2309,13 @@ pub(crate) fn never_runs(condition: &str, event: &HashMap<String, String>) -> bo
             crate::condition::evaluate_step_condition(condition, event, status)
                 .is_ok_and(|runs| !runs)
         })
+}
+
+/// Whether a condition reads a coordinate of the matrix.
+pub(crate) fn reads_matrix(condition: &str) -> bool {
+    names_in_condition(condition)
+        .iter()
+        .any(|name| context_member(name, "matrix").is_some())
 }
 
 /// Whether a condition's name is one only the runner has a value for: what a
@@ -2769,14 +2941,40 @@ fn validate_job_runs_on(raw: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+/// `text` with the names in its expressions spelled one way: `${{ GitHub['Ref_Name'] }}`
+/// is `${{ github.ref_name }}` to everything that looks for what a text reads. What
+/// stands beside the expressions is left alone.
+pub(crate) fn with_names_spelled_one_way(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("${{") {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("${{") {
+        let (before, after) = rest.split_at(open + 3);
+        let Some(end) = end_of_expression(after) else {
+            break;
+        };
+        out.push_str(before);
+        out.push_str(&crate::condition::with_contexts_in_lower_case(
+            &crate::condition::dotted(&after[..end]),
+        ));
+        out.push_str("}}");
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 impl GiteaWorkflow {
     /// Parse a Gitea Actions workflow YAML string.
     pub fn parse(yaml: &str) -> Result<Self> {
-        let raw: serde_json::Value = rg_core::yaml::from_str(yaml)?;
+        let spell = with_names_spelled_one_way;
+        let raw: serde_json::Value = rg_core::yaml::from_str_spelled(yaml, spell)?;
         validate_job_runs_on(&raw)?;
         validate_job_environments(&raw)?;
         validate_job_strategies(&raw)?;
-        let wf: GiteaWorkflow = rg_core::yaml::from_str(yaml)?;
+        let wf: GiteaWorkflow = rg_core::yaml::from_str_spelled(yaml, spell)?;
         Ok(wf)
     }
 
@@ -2910,6 +3108,11 @@ impl GiteaWorkflow {
                 let input_type = definition.input_type.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("workflow_dispatch.inputs.{name}.type is required")
                 })?;
+                // A field left blank is one nobody filled in: it has the `default`
+                // of the input, as on GitHub, and is empty without one.
+                if value.is_empty() && *input_type == GiteaInputType::Number {
+                    continue;
+                }
                 let value = input_type.parses_manual_value(value).ok_or_else(|| {
                     anyhow::anyhow!(
                         "workflow_dispatch input '{name}' must have type {}",
@@ -2921,14 +3124,21 @@ impl GiteaWorkflow {
         }
         let mut resolved = resolve_declared_inputs("workflow_dispatch", definitions, &typed, true)?;
         // GitHub: "Inputs declared as `number` for `workflow_dispatch` are
-        // strings in this context" — the text as it was typed.
+        // strings in this context" — the text as it was typed, and the empty one
+        // when nobody typed any. The 0 its documentation gives a `number` is that
+        // of `workflow_call`.
+        let mut numbers = BTreeSet::new();
         for (name, value) in &mut resolved {
             if let GiteaInputValue::Number(number) = value {
-                self.dispatched_numbers.insert(name.clone());
-                let typed = provided.get(name).cloned();
-                *value = GiteaInputValue::String(typed.unwrap_or_else(|| number.to_string()));
+                let default = definitions.and_then(|inputs| inputs[name].default.as_ref());
+                let default = default.map(|_| number.to_string());
+                let typed = provided.get(name).filter(|text| !text.is_empty());
+                let typed = typed.cloned().or(default);
+                *value = GiteaInputValue::String(typed.unwrap_or_default());
+                numbers.insert(name.clone());
             }
         }
+        self.dispatched_numbers = numbers;
         self.install_inputs(resolved).map_err(anyhow::Error::msg)
     }
 
@@ -2937,16 +3147,18 @@ impl GiteaWorkflow {
     ///
     /// An input the caller has no value for in this run is empty, as GitHub reads
     /// a property a context does not have, and that is a text: a `number` and a
-    /// `boolean` cannot be given it. Those are answered with, each in words. The
-    /// call cannot be made then, and what stands in for them is only there for
-    /// the rest of the file to be read.
+    /// `boolean` cannot be given it. Those are answered with, each in words, and so
+    /// is any other value of the run an input cannot be given. The call cannot be
+    /// made then, and what stands in for them is only there for the rest of the
+    /// file to be read.
     fn resolve_reusable_inputs(
         &mut self,
         job_name: &str,
         provided: &HashMap<String, GiteaInputValue>,
         caller: &GiteaWorkflow,
         root: &GiteaWorkflow,
-    ) -> Result<Vec<String>> {
+        run: &RunValues<'_>,
+    ) -> Result<UngivenInputs> {
         let definitions = self.trigger_input_definitions(WORKFLOW_CALL_TRIGGER);
         let unknown = undeclared_input_names(definitions, provided.keys());
         if !unknown.is_empty() {
@@ -2957,15 +3169,23 @@ impl GiteaWorkflow {
         }
 
         let declared = |name: &str| definitions?.get(name)?.input_type.as_ref();
-        let mut ungiven = Vec::new();
+        let mut ungiven = UngivenInputs::default();
         let mut given = HashMap::new();
         for (name, value) in provided {
             let declared = declared(name);
-            let value = match resolve_reusable_input_expression(value, caller, root, declared) {
+            let value = match resolve_reusable_input_expression(value, caller, root, declared, run)
+            {
                 Ok(HandedOn::Value(value)) => value,
+                Ok(HandedOn::Unusable(reason)) => {
+                    ungiven.reasons.push(format!("its input `{name}` {reason}"));
+                    declared.map_or(GiteaInputValue::String(String::new()), |declared| {
+                        declared.implicit_default(None)
+                    })
+                }
                 Ok(HandedOn::Nothing(empty)) => match declared {
                     Some(typed @ (GiteaInputType::Number | GiteaInputType::Boolean)) => {
-                        ungiven.push(format!(
+                        ungiven.not_dispatched = true;
+                        ungiven.reasons.push(format!(
                             "its input `{name}` is a `{}`, and `{empty}` is empty in this run",
                             typed.as_str()
                         ));
@@ -2977,7 +3197,7 @@ impl GiteaWorkflow {
             };
             given.insert(name.clone(), value);
         }
-        ungiven.sort();
+        ungiven.reasons.sort();
         let resolved = resolve_declared_inputs(WORKFLOW_CALL_TRIGGER, definitions, &given, true)?;
         self.install_inputs(resolved).map_err(anyhow::Error::msg)?;
         Ok(ungiven)
@@ -3012,15 +3232,16 @@ impl GiteaWorkflow {
     /// and the only one a local call may name: the other directory is not
     /// loaded, so a call into it is refused by name rather than reported as a
     /// missing file.
-    pub fn expand_local_reusable_workflows(
+    pub(crate) fn expand_local_reusable_workflows(
         &self,
         workflow_dir: &str,
         sources: &HashMap<String, String>,
+        run: &RunValues<'_>,
     ) -> Result<Self> {
         let mut stack = Vec::new();
         let mut expanded = self.clone();
         (expanded.jobs, _) =
-            expand_reusable_jobs(self, self, workflow_dir, sources, 0, &mut stack)?;
+            expand_reusable_jobs(self, self, workflow_dir, sources, run, 0, &mut stack)?;
         // Every executable job now carries the working-directory default of
         // the workflow file that declared it. Leaving the caller's fallback on
         // the flattened workflow would make jobs from a nested workflow with
@@ -3999,6 +4220,12 @@ impl GiteaWorkflow {
                                     *text = value;
                                 }
                             }
+                            for expression in matrix.expressions_mut() {
+                                expression.settle(
+                                    &actions_condition_context(ctx, &HashMap::new()),
+                                    &self.budget,
+                                );
+                            }
                             matrix
                         }),
                     matrix_strategy: job
@@ -4367,7 +4594,7 @@ impl GiteaWorkflow {
                     },
                     action: Some(action.clone()),
                     reads_env: env
-                        .reads_env(step, None, None)
+                        .reads_env(step, None, None, None)
                         .filter(|_| !steps.is_empty()),
                 });
                 continue;
@@ -4396,7 +4623,7 @@ impl GiteaWorkflow {
                     .or(default_working_directory);
                 // Before the first step nobody wrote anything.
                 let reads_env = env
-                    .reads_env(step, Some(run_cmd), directory)
+                    .reads_env(step, Some(run_cmd), shell.as_deref(), directory)
                     .filter(|_| !steps.is_empty());
                 let working_directory =
                     directory.map(|directory| env.substitute(directory, Some(&step.env), false));
@@ -4667,6 +4894,15 @@ fn runs_on_tags(runs_on: &Option<GiteaRunsOn>) -> Option<Vec<String>> {
     runs_on.as_ref().map(GiteaRunsOn::tags)
 }
 
+/// The inputs a call cannot give in this run.
+#[derive(Debug, Default)]
+struct UngivenInputs {
+    /// Each in words.
+    reasons: Vec<String>,
+    /// One of them is an input nobody typed, for nobody started the run by hand.
+    not_dispatched: bool,
+}
+
 /// What a call takes off the [`Budget`] beside the file it reads: a file with no
 /// jobs is read again for every call of it, too.
 const CALL_COST: usize = 4096;
@@ -4678,6 +4914,7 @@ fn expand_reusable_jobs(
     root: &GiteaWorkflow,
     workflow_dir: &str,
     sources: &HashMap<String, String>,
+    run: &RunValues<'_>,
     depth: usize,
     stack: &mut Vec<String>,
 ) -> Result<(HashMap<String, GiteaJob>, NeededCalls)> {
@@ -4778,13 +5015,19 @@ fn expand_reusable_jobs(
         if !called.is_reusable() {
             anyhow::bail!("workflow {target} is not reusable; declare `on: workflow_call`");
         }
-        let ungiven = called.resolve_reusable_inputs(name, &original.with, workflow, root)?;
-        let refused = (!ungiven.is_empty()).then(|| {
+        let ungiven = called.resolve_reusable_inputs(name, &original.with, workflow, root, run)?;
+        let refused = (!ungiven.reasons.is_empty()).then(|| {
+            let advice = if ungiven.not_dispatched {
+                format!(
+                    " Leave it out of such a run with an `if:` on `{name}`, \
+                     `github.event_name == 'workflow_dispatch'`, or declare the input a `string`."
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "`{name}` cannot call {target}: {}. GitHub refuses such a call too. Leave it out \
-                 of such a run with an `if:` on `{name}`, \
-                 `github.event_name == 'workflow_dispatch'`, or declare the input a `string`.\n",
-                ungiven.join("; ")
+                "`{name}` cannot call {target}: {}. GitHub refuses such a call too.{advice}\n",
+                ungiven.reasons.join("; ")
             )
         });
         called
@@ -4816,7 +5059,7 @@ fn expand_reusable_jobs(
         }
         stack.push(target.to_owned());
         let (called_jobs, inner_calls) =
-            expand_reusable_jobs(&called, root, workflow_dir, sources, depth + 1, stack)?;
+            expand_reusable_jobs(&called, root, workflow_dir, sources, run, depth + 1, stack)?;
         stack.pop();
         let outputs = call_outputs(&called, &inner_calls)
             .map_err(|reason| at(name, format!("{target}: {reason}")))?;
@@ -4990,14 +5233,15 @@ fn call_outputs(
         let mut pieces = Vec::new();
         let mut rest = value.as_str();
         while let Some(open) = rest.find("${{") {
-            let Some(close) = rest[open..].find("}}") else {
+            let after = &rest[open + 3..];
+            let Some(close) = end_of_expression(after) else {
                 return Err(format!("{at}: `${{{{` has no `}}}}`"));
             };
-            let expression = rest[open + 3..open + close].trim();
+            let expression = after[..close].trim();
             if open > 0 {
                 pieces.push(CallText::Text(rest[..open].to_owned()));
             }
-            rest = &rest[open + close + 2..];
+            rest = &after[close + 2..];
             // Spelled as `needs.*`, and of the same shape.
             let key = expression
                 .strip_prefix("jobs.")
@@ -5053,14 +5297,18 @@ fn call_outputs(
     Ok(outputs)
 }
 
-/// An `if:` with the names in it spelled one way: `github['sha']` is
-/// `github.sha` to everything that looks for what a condition reads.
-fn deserialize_condition<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+/// An `if:` with the names in it spelled one way: `github['sha']` and `GitHub.sha`
+/// are `github.sha` to everything that looks for what a condition reads.
+pub(crate) fn deserialize_condition<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let condition = Option::<String>::deserialize(deserializer)?;
-    Ok(condition.map(|condition| crate::condition::dotted(&condition).into_owned()))
+    Ok(condition.map(|condition| {
+        crate::condition::with_contexts_in_lower_case(&crate::condition::dotted(&condition))
+    }))
 }
 
 fn deserialize_optional_string_or_vec<'de, D>(
@@ -5981,7 +6229,7 @@ fn expand_expressions(template: &str, lookup: impl Fn(&str) -> Option<String>) -
     let mut rest = template;
     while let Some(open) = rest.find("${{") {
         let after_open = &rest[open + 3..];
-        let Some(close) = after_open.find("}}") else {
+        let Some(close) = end_of_expression(after_open) else {
             break;
         };
         let key = after_open[..close].trim();
@@ -6070,7 +6318,7 @@ fn map_expression_groups(
     let mut rest = text;
     while let Some(open) = rest.find("${{") {
         let after = &rest[open + 3..];
-        let Some(close) = after.find("}}") else {
+        let Some(close) = end_of_expression(after) else {
             break;
         };
         out.push_str(&rest[..open]);
@@ -6183,6 +6431,9 @@ impl GiteaWorkflow {
             }
             if let Some(name) = &mut job.name {
                 text(name).map_err(at)?;
+            }
+            for expression in matrix_expressions(job) {
+                *expression = vars_in_expression(expression, vars, budget).map_err(at)?;
             }
             for value in job
                 .strategy
@@ -6304,6 +6555,18 @@ impl GiteaWorkflow {
 /// `value` as a string literal of a condition: quoted, a quote doubled.
 fn condition_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
+}
+
+/// An input as a literal of an expression, with the type it has: `''` for one the
+/// run was not given.
+fn input_literal(value: Option<&GiteaInputValue>) -> String {
+    match value {
+        Some(GiteaInputValue::String(value)) => condition_literal(value),
+        Some(value @ (GiteaInputValue::Boolean(_) | GiteaInputValue::Number(_))) => {
+            value.as_string()
+        }
+        None => condition_literal(""),
+    }
 }
 
 /// `expression` with every `<prefix><name>` outside a string literal replaced
@@ -6465,6 +6728,16 @@ fn job_texts(job: &GiteaJob) -> Vec<&String> {
     texts
 }
 
+/// The expressions a matrix of the job is made of, as far as they are read
+/// ([`crate::matrix::MatrixExpression`]).
+fn matrix_expressions(job: &mut GiteaJob) -> impl Iterator<Item = &mut String> {
+    job.strategy
+        .iter_mut()
+        .filter_map(|strategy| strategy.matrix.as_mut())
+        .flat_map(|matrix| matrix.expressions_mut())
+        .map(|expression| &mut expression.reading)
+}
+
 /// What a step without a `name:` is shown under.
 pub(crate) fn unnamed_step(run: &str) -> String {
     format!("Run {}", run.lines().next().unwrap_or_default().trim())
@@ -6514,6 +6787,21 @@ fn input_given<'a>(
 impl GiteaWorkflow {
     fn given_input(&self, name: &str) -> Option<(&String, &GiteaInputValue)> {
         input_given(&self.resolved_inputs, name)
+    }
+
+    /// The value of an input a `with:` hands on, `None` when this run has none.
+    /// `Err` for one that none of `triggers` declares.
+    fn handed_on(
+        &self,
+        name: &str,
+        triggers: &[&str],
+    ) -> std::result::Result<Option<(&String, &GiteaInputValue)>, String> {
+        let declared = self.declared_input_names(triggers);
+        let declared = declared
+            .iter()
+            .find(|declared| declared.eq_ignore_ascii_case(name))
+            .ok_or_else(|| format!("references undeclared caller input '{name}'"))?;
+        Ok(self.given_input(declared))
     }
 
     /// The inputs this workflow declares, under any trigger that has them.
@@ -6657,13 +6945,7 @@ impl GiteaWorkflow {
         let budget = &self.budget;
         let literal = |name: &str| -> std::result::Result<String, String> {
             let declared = find(name).ok_or_else(|| undeclared(name))?;
-            let value = match input_given(values, &declared).map(|(_, value)| value) {
-                Some(GiteaInputValue::String(value)) => condition_literal(value),
-                Some(value @ (GiteaInputValue::Boolean(_) | GiteaInputValue::Number(_))) => {
-                    value.as_string()
-                }
-                None => condition_literal(""),
-            };
+            let value = input_literal(input_given(values, &declared).map(|(_, value)| value));
             budget.text(value.len())?;
             Ok(value)
         };
@@ -6688,6 +6970,26 @@ impl GiteaWorkflow {
             let at = |error: String| format!("jobs.{job_name}: {error}");
             if let Some(condition) = &mut job.condition {
                 *condition = context_in_condition(condition, "inputs.", literal).map_err(at)?;
+            }
+            // A number or a boolean of the call is one in the matrix too, where a
+            // variable of the job would make it a text.
+            for matrix in job
+                .strategy
+                .iter_mut()
+                .filter_map(|strategy| strategy.matrix.as_mut())
+            {
+                matrix.type_values(|text| {
+                    let name = context_member(whole_expression(text)?, "inputs")?;
+                    match input_given(values, &find(name)?)?.1 {
+                        GiteaInputValue::Boolean(value) => Some((*value).into()),
+                        GiteaInputValue::Number(value) => Some(value.clone().into()),
+                        GiteaInputValue::String(_) => None,
+                    }
+                });
+            }
+            for expression in matrix_expressions(job) {
+                *expression = context_in_expression(expression, "inputs.", &mut { literal })
+                    .map_err(|error| at(format!("strategy.matrix {error}")))?;
             }
             for step in &mut job.steps {
                 if let Some(condition) = &mut step.condition {
@@ -6784,6 +7086,11 @@ impl GiteaWorkflow {
             for condition in conditions {
                 *condition =
                     context_in_condition(condition, "github.event.inputs.", literal).map_err(at)?;
+            }
+            for expression in matrix_expressions(job) {
+                *expression =
+                    context_in_expression(expression, "github.event.inputs.", &mut { literal })
+                        .map_err(|error| at(format!("strategy.matrix {error}")))?;
             }
             for name in job_texts(job)
                 .into_iter()
@@ -7058,33 +7365,44 @@ impl<'a> JobEnv<'a> {
     }
 
     /// The fields of `step` that read a variable of the job, for the runner to
-    /// read again after the steps before it. `None` when no field does.
+    /// read again after the steps before it. `None` when no field does. An
+    /// expression of another context is a variable too in a script a shell reads,
+    /// and the runner reads it past what a step wrote under that name; any other
+    /// field has it filled in by the runner, which knows both.
     fn reads_env(
         &self,
         step: &GiteaStep,
         run: Option<&str>,
+        shell: Option<&str>,
         working_directory: Option<&str>,
     ) -> Option<EnvReads> {
-        let pieces = |text: &str, step_env: Option<&HashMap<String, String>>, opened: bool| {
-            // Only a script is read by a process that has the step's `env:`.
-            let pieces = text_pieces(
-                &self.parts_to_read_again(text, step_env, opened),
-                step_env.filter(|_| opened),
-                &self.secrets,
-            );
+        // Only a script is read by a process that has the step's `env:`.
+        let pieces = |text: &str, step_env: Option<&HashMap<String, String>>| {
+            let parts = self.parts_to_read_again(text, step_env, false);
+            let pieces = text_pieces(&parts, None, &self.secrets);
             Some(pieces).filter(|pieces| rg_process::step_text::reads_env(pieces, &|_| true))
         };
+        let script = |run: &str| {
+            let parts = self.parts_to_read_again(run, Some(&step.env), true);
+            text_pieces(&parts, Some(&step.env), &self.secrets)
+        };
+        let may_be_written = |name: &str| !rg_process::ci_steps::reserved_for_the_runner(name);
         let reads = EnvReads {
             run: run
-                .and_then(|run| pieces(run, Some(&step.env), true))
+                .map(script)
+                .filter(|pieces| {
+                    rg_process::step_text::reads_env(pieces, &|_| true)
+                        || (reads_variables(shell)
+                            && rg_process::step_text::reads_variable(pieces, &may_be_written))
+                })
                 .unwrap_or_default(),
             env: step
                 .env
                 .iter()
-                .filter_map(|(name, value)| Some((name.clone(), pieces(value, None, false)?)))
+                .filter_map(|(name, value)| Some((name.clone(), pieces(value, None)?)))
                 .collect(),
             working_directory: working_directory
-                .and_then(|directory| pieces(directory, Some(&step.env), false))
+                .and_then(|directory| pieces(directory, Some(&step.env)))
                 .unwrap_or_default(),
         };
         (!reads.is_empty()).then_some(reads)
@@ -7121,7 +7439,7 @@ impl<'a> JobEnv<'a> {
         let mut rest = text;
         while let Some(open) = rest.find("${{") {
             let after = &rest[open + 3..];
-            let Some(close) = after.find("}}") else {
+            let Some(close) = end_of_expression(after) else {
                 break;
             };
             if open > 0 {
@@ -7691,6 +8009,29 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    /// W20CI-R3: only what is in an expression is spelled another way, and all of it.
+    #[test]
+    fn the_names_in_the_expressions_of_a_text_are_spelled_one_way() {
+        for (written, expected) in [
+            (
+                "a ${{ GitHub['Ref_Name'] }} b ${{Steps.Build['Outputs'].Ver}} Matrix.OS",
+                "a ${{ github.ref_name }} b ${{steps.Build.outputs.Ver}} Matrix.OS",
+            ),
+            (
+                "${{ Inputs.a == '}}' && Inputs.b }} {{ Matrix.OS }}",
+                "${{ inputs.a == '}}' && inputs.b }} {{ Matrix.OS }}",
+            ),
+            (
+                "${{ 'it''s }} Env.A' }}${{ Env.A }}",
+                "${{ 'it''s }} Env.A' }}${{ env.A }}",
+            ),
+            ("echo ${{ Env.A } }", "echo ${{ Env.A } }"),
+            ("no Env.A here }}", "no Env.A here }}"),
+        ] {
+            assert_eq!(with_names_spelled_one_way(written), expected);
+        }
+    }
+
     /// W10E-N5: a status function is one a condition calls, not one it quotes.
     #[test]
     fn a_built_in_action_is_refused_for_a_status_function_it_calls() {
@@ -7803,7 +8144,7 @@ mod tests {
             "on: workflow_call\npermissions:\n  contents: read\n  packages: read\n  id-token: write\njobs:\n  inner:\n    steps:\n      - run: echo\n".to_string(),
         )]);
         let expanded = workflow
-            .expand_local_reusable_workflows(".gitea/workflows", &sources)
+            .expand_local_reusable_workflows(".gitea/workflows", &sources, &RunValues::default())
             .unwrap();
         expanded.validate_supported_actions().unwrap();
         assert_eq!(scopes(&expanded, "plain"), "repo:read");
@@ -8301,7 +8642,11 @@ mod tests {
         workflow
             .resolve_condition_inputs()
             .map_err(anyhow::Error::msg)?;
-        let mut workflow = workflow.expand_local_reusable_workflows(".gitea/workflows", sources)?;
+        let mut workflow = workflow.expand_local_reusable_workflows(
+            ".gitea/workflows",
+            sources,
+            &RunValues::default(),
+        )?;
         crate::actions::expand_actions(&mut workflow, &DocumentedActions(actions))?
             .map_err(anyhow::Error::msg)?;
         workflow
@@ -9691,7 +10036,7 @@ jobs:
             ),
         ]);
         let expanded = caller
-            .expand_local_reusable_workflows(".gitea/workflows", &sources)
+            .expand_local_reusable_workflows(".gitea/workflows", &sources, &RunValues::default())
             .unwrap();
         let config = expanded.to_ci_config(&test_context());
 
@@ -9998,8 +10343,8 @@ jobs:
                 "job 'test' strategy.max-parallel must be a whole number of at least 1",
             ),
             (
-                "      matrix: ${{ fromJSON(inputs.matrix) }}\n",
-                "job 'test' strategy.matrix `${{ fromJSON(inputs.matrix) }}` is not a matrix this engine can read",
+                "      matrix: ${{ fromJSON(secrets.MATRIX) }}\n",
+                "job 'test' strategy.matrix `${{ fromJSON(secrets.MATRIX) }}` is not a matrix this engine can read",
             ),
             (
                 "      matrix:\n        os: ${{ matrix.other }}\n",
@@ -10302,7 +10647,7 @@ jobs:
             .into(),
         )]);
         let expanded = caller
-            .expand_local_reusable_workflows(".gitea/workflows", &sources)
+            .expand_local_reusable_workflows(".gitea/workflows", &sources, &RunValues::default())
             .unwrap();
         assert!(expanded.jobs.contains_key("shared/build"));
         assert_eq!(
@@ -10371,7 +10716,11 @@ jobs:
             ))
             .unwrap();
             let error = caller
-                .expand_local_reusable_workflows(".gitea/workflows", &sources)
+                .expand_local_reusable_workflows(
+                    ".gitea/workflows",
+                    &sources,
+                    &RunValues::default(),
+                )
                 .expect_err("the called workflow schema must judge jobs.<id>.with");
             assert!(format!("{error:#}").contains(expected), "{error:#}");
         }
@@ -10384,7 +10733,11 @@ jobs:
         )
         .unwrap();
         assert!(remote
-            .expand_local_reusable_workflows(".gitea/workflows", &HashMap::new())
+            .expand_local_reusable_workflows(
+                ".gitea/workflows",
+                &HashMap::new(),
+                &RunValues::default()
+            )
             .is_err());
         let caller =
             GiteaWorkflow::parse("on: push\njobs:\n  call:\n    uses: ./.gitea/workflows/a.yml\n")
@@ -10394,7 +10747,7 @@ jobs:
             "on: workflow_call\njobs:\n  again:\n    uses: ./.gitea/workflows/a.yml\n".into(),
         )]);
         assert!(caller
-            .expand_local_reusable_workflows(".gitea/workflows", &sources)
+            .expand_local_reusable_workflows(".gitea/workflows", &sources, &RunValues::default())
             .is_err());
     }
 
@@ -10840,7 +11193,7 @@ jobs:
 "#
             ))
             .unwrap()
-            .expand_local_reusable_workflows(".gitea/workflows", &sources)
+            .expand_local_reusable_workflows(".gitea/workflows", &sources, &RunValues::default())
             .unwrap()
         };
 

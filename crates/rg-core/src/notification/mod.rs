@@ -96,9 +96,10 @@ const WATCH_FANOUT_PAGE: u64 = 500;
 /// One repository event, in the owned form a detached fan-out task takes.
 pub struct WatchEvent {
     pub repo_id: i64,
-    /// Username of the account that caused the event, empty when there isn't
-    /// one (an unauthenticated push, an auto-merge). Used to keep them off
-    /// their own recipient list, so an empty name excludes nobody.
+    /// Username of the account that caused the event and saw it happen. Used
+    /// only to keep them off the recipient list, so an empty name excludes
+    /// nobody: there was no account (an unauthenticated push), or it was not
+    /// there (an auto-merge) and has yet to hear.
     pub author_name: String,
     pub title: String,
     /// `notification.event_type` — `push`, `pull_request`, `milestone`.

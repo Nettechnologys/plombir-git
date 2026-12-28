@@ -247,7 +247,7 @@ impl StoredJobContext {
         let read = steps
             .iter()
             .skip(1)
-            .filter(|step| !step["reads_env"].is_null());
+            .filter(|step| reads_env(&step["reads_env"]));
         let read = read
             .map(|step| step["name"].as_str().unwrap_or_default())
             .collect::<Vec<_>>();
@@ -279,6 +279,15 @@ impl StoredJobContext {
                 .collect::<String>()
         ))
     }
+}
+
+/// Whether the `reads_env` of a step ([`rg_core::ci`] stores it) names an `env.*`:
+/// a script is there for any variable of the job it reads.
+fn reads_env(reads: &serde_json::Value) -> bool {
+    let mut script = reads["run"].as_array().into_iter().flatten();
+    !reads["env"].is_null()
+        || !reads["working_directory"].is_null()
+        || script.any(|piece| piece.get("env").is_some())
 }
 
 /// Whether a job may restore and save a cache: it has one, or its runner may
@@ -772,10 +781,15 @@ async fn settle_jobs_not_held(state: &AppState, runner_id: i64, held: &[rg_core:
     }
 }
 
-/// End what a runner that stopped answering had started. Whether nothing of it
-/// is left running: `false` when a job could not be ended, or was heard of just
-/// now, and the runner is to be looked at again.
-pub(crate) async fn end_jobs_of_silent_runner(state: &AppState, runner_id: i64) -> bool {
+/// End what a runner that stopped answering had started; `last_word` is when it
+/// was last seen. Whether nothing of it is left running: `false` when a job could
+/// not be ended, or it or the runner was heard of since, and the runner is to be
+/// looked at again.
+pub(crate) async fn end_jobs_of_silent_runner(
+    state: &AppState,
+    runner_id: i64,
+    last_word: chrono::DateTime<chrono::Utc>,
+) -> bool {
     let open = match rg_db::ops::pipeline_ops::open_jobs_of_runner(&state.db, runner_id, None).await
     {
         Ok(open) => open,
@@ -786,7 +800,13 @@ pub(crate) async fn end_jobs_of_silent_runner(state: &AppState, runner_id: i64) 
     };
     let mut all = true;
     for job in open.iter().filter(|job| job.status == "running") {
-        all &= end_lost_job(state, job, RUNNER_SILENT_NOTICE).await;
+        let ended = rg_db::ops::pipeline_ops::fail_job_of_silent_runner(
+            &state.db,
+            job,
+            RUNNER_SILENT_NOTICE,
+            last_word,
+        );
+        all &= lost_job_ended(state, job, ended.await).await;
     }
     all
 }
@@ -798,7 +818,18 @@ async fn end_lost_job(
     job: &rg_db::entities::pipeline_job::Model,
     reason: &str,
 ) -> bool {
-    let transition = match rg_db::ops::pipeline_ops::fail_lost_job(&state.db, job, reason).await {
+    let ended = rg_db::ops::pipeline_ops::fail_lost_job(&state.db, job, reason).await;
+    lost_job_ended(state, job, ended).await
+}
+
+/// What follows `ended`, the answer to ending a job its runner lost. Whether it
+/// was ended.
+async fn lost_job_ended(
+    state: &AppState,
+    job: &rg_db::entities::pipeline_job::Model,
+    ended: anyhow::Result<Option<rg_db::ops::pipeline_ops::FinishRunnerJobTransition>>,
+) -> bool {
+    let transition = match ended {
         Ok(Some(transition)) => transition,
         Ok(None) => return false,
         Err(error) => {

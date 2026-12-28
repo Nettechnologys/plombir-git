@@ -1400,3 +1400,50 @@ async fn every_mirror_verb_is_administration_not_write() {
         resp.status()
     );
 }
+
+/// Whoever began a sync finds out from the mirror when it is over: it is
+/// `syncing` for as long as somebody is at it, and no longer than its lease is
+/// good for.
+#[tokio::test]
+async fn a_mirror_says_that_a_pass_is_under_way() {
+    use rg_db::ops::mirror_ops;
+
+    let (base, db) = spawn_test_app_with_db().await;
+    let (token, _user_id) = register_full(&base, "mirror-busy", "mirror-busy@example.com").await;
+    let repo_id = create_repo(&base, &token, "busy").await;
+    let client = reqwest::Client::new();
+    let url = format!("{base}/api/v1/repos/mirror-busy/busy/mirror");
+    let created = client
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"url": REMOTE}))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(created.status(), 201);
+    let created: serde_json::Value = created.json().await.expect("json body");
+    assert_eq!(created["syncing"], false, "{created}");
+    assert_eq!(get_mirror(&client, &url, &token).await["syncing"], false);
+
+    let stale_before = chrono::Utc::now() - mirror_ops::SYNC_LEASE_STALE_AFTER;
+    let bid = mirror_ops::bid_for_sync_lease(&db, repo_id, "a-pass", stale_before)
+        .await
+        .expect("take the lease of a pass");
+    assert_eq!(bid, mirror_ops::SyncLeaseBid::Granted);
+    assert_eq!(get_mirror(&client, &url, &token).await["syncing"], true);
+    let updated = client
+        .patch(&url)
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"sync_interval_seconds": 7200}))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(updated.status(), 200);
+    let updated: serde_json::Value = updated.json().await.expect("json body");
+    assert_eq!(updated["syncing"], true, "{updated}");
+
+    assert!(mirror_ops::release_sync_lease(&db, repo_id, "a-pass")
+        .await
+        .expect("give the lease back"));
+    assert_eq!(get_mirror(&client, &url, &token).await["syncing"], false);
+}

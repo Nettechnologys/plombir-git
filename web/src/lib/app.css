@@ -403,6 +403,11 @@ button {
   color: var(--text-primary);
 }
 
+/* Rows that are still those of the page or the filter that was left. */
+div[aria-busy='true'] {
+  cursor: progress;
+}
+
 .gh-list-item:last-child {
   border-bottom: none;
 }
@@ -622,4 +627,136 @@ main > .reset-page {
 .markdown-body li > input[type='checkbox'],
 .markdown-body li > p:first-child > input[type='checkbox'] {
   margin-left: -20px;
+}
+
+/* A printed page is dark text on white paper, whatever the theme: a browser
+   leaves the backgrounds out and keeps the colours of the text. What is only of
+   use on a screen stays off the sheet. */
+@media print {
+  /* The light palette, line for line (`print.test.ts`). */
+  :root:not([data-theme='light']) {
+    color-scheme: light;
+    --bg-primary: #ffffff;
+    --bg-secondary: #f6f8fa;
+    --bg-tertiary: #eaeef2;
+    --bg-hover: #e6eaef;
+    --border: #d0d7de;
+    --border-light: #d8dee4;
+    --text-primary: #1f2328;
+    --text-secondary: #58626d;
+    --text-muted: #626a74;
+    --accent: #0966d3;
+    --accent-hover: #0550ae;
+    --accent-weak: rgba(9, 105, 218, 0.1);
+    --accent-weak-text: #085ec1;
+    --fill-accent: #0969da;
+    --fill-accent-hover: #0550ae;
+    --fill-green: #1f883d;
+    --fill-red: #a40e26;
+    --fill-red-hover: #cf222e;
+    --fill-orange: #953800;
+    --fill-orange-hover: #762c00;
+    --fill-yellow: #9a6700;
+    --control-border: #818a94;
+    --green: #197935;
+    --green-dim: #1f883d;
+    --red: #cc222d;
+    --red-dim: #a40e26;
+    --yellow: #7d4e00;
+    --yellow-dim: #9a6700;
+    --warning-bg: #fff8e6;
+    --warning-border: #d4a72c;
+    --purple: #7c4cd5;
+    --orange: #953800;
+    --danger-text: #bd202a;
+    --danger-bg: rgba(207, 34, 46, 0.08);
+    --error-bg: rgba(207, 34, 46, 0.08);
+    --success-text: #177031;
+    --success-bg: rgba(26, 127, 55, 0.1);
+    --purple-bg: rgba(130, 80, 223, 0.1);
+    --purple-text: #7346c5;
+    --neutral-bg: rgba(110, 118, 129, 0.1);
+    --syntax-keyword: #c9212d;
+    --syntax-string: #0a3069;
+    --syntax-number: #0550ae;
+    --syntax-comment: #59636e;
+    --syntax-title: #6639ba;
+    --syntax-deletion: #82071e;
+  }
+
+  /* Text that is light in both themes stands on a fill that is not printed. */
+  :root:root {
+    --on-fill: var(--text-primary);
+    --hero-bg: var(--bg-secondary);
+    --hero-text: var(--text-primary);
+    --hero-text-soft: var(--text-secondary);
+    --terminal-bg: var(--bg-secondary);
+    --terminal-text: var(--text-primary);
+    --fill-accent: var(--bg-tertiary);
+    --fill-green: var(--bg-tertiary);
+    --fill-red: var(--bg-tertiary);
+    --fill-orange: var(--bg-tertiary);
+    --fill-yellow: var(--bg-tertiary);
+  }
+
+  /* The navigation, the banners and the footer are around the page. */
+  .app > :not(.page-layout),
+  .sidebar,
+  .wiki-sidebar,
+  .issue-sidebar,
+  .repo-tabs,
+  .blob-go-to-file,
+  .pr-tabs,
+  .repo-actions,
+  .thread-subscription,
+  .comment-form,
+  .inline-comment-form,
+  .review-form,
+  .reviewer-form,
+  .merge-box:has(> .merge-row),
+  .issue-danger,
+  .pr-danger,
+  .upload-button,
+  .asset-upload,
+  a:is(.btn, .btn-primary, .btn-secondary, .btn-outline, .btn-danger),
+  /* These buttons say something the page says nowhere else. */
+  button:not(.ref-trigger, .asset-link, .revision-header, .log-step) {
+    display: none !important;
+  }
+
+  .wiki-layout,
+  :has(> .issue-sidebar) {
+    display: block !important;
+  }
+
+  /* What these say, they say with the colour behind the text. */
+  .label-chip,
+  .diff-line.addition,
+  .diff-line.deletion {
+    print-color-adjust: exact;
+  }
+
+  /* Nothing scrolls on paper: a long line is broken, and a box is as high as
+     what is in it. */
+  pre,
+  pre code,
+  .code-table .line-content,
+  .code-table .hljs-code,
+  .diff-line > code {
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere;
+  }
+
+  .diff-line {
+    grid-template-columns: 28px 48px 48px minmax(0, 1fr) !important;
+  }
+
+  pre,
+  pre code,
+  .file-content,
+  .code-view,
+  .diff-file,
+  .diff-lines {
+    overflow: visible !important;
+  }
 }

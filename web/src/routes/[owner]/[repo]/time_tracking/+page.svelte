@@ -47,6 +47,8 @@
   let mutationBusy = $state(false);
 
   let error = $state('');
+  // Why the entries could not be read. The next answer takes it back.
+  let entriesError = $state('');
   const issueListRequests = new LatestRepositoryRequestFence();
   const entryRequests = new LatestRepositoryResourceRequestFence<string>();
   const totalRequests = new LatestRepositoryResourceRequestFence<number>();
@@ -72,6 +74,7 @@
     durationHours = 1;
     description = '';
     error = '';
+    entriesError = '';
     issueLoading = true;
     entriesLoading = false;
   });
@@ -147,6 +150,7 @@
     totalError = '';
     totalPages = 1;
     error = '';
+    entriesError = '';
     const selection = { ...currentRoute(), issueNumber: issue.number, selection: selectionGeneration };
     await Promise.all([loadEntries(selection, 1), loadTotal(selection)]);
   }
@@ -176,6 +180,7 @@
         isCurrentSelection(selection)
       ) {
         entries = res.data || [];
+        entriesError = '';
         totalPages = res.pagination?.total_pages ?? 1;
       }
     } catch (e: any) {
@@ -183,7 +188,7 @@
         entryRequests.owns(claim, owner, repo, `${selectedIssue?.number}:${currentPage}`) &&
         isCurrentSelection(selection)
       ) {
-        error = e.message;
+        entriesError = e.message;
       }
     } finally {
       if (
@@ -308,8 +313,8 @@
     <h1>{t('time_tracking.title')}</h1>
   </div>
 
-  {#if error}
-    <ErrorBanner message={error} />
+  {#if error || entriesError}
+    <ErrorBanner message={error || entriesError} />
   {/if}
 
   <div class="layout">

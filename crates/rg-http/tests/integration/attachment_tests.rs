@@ -869,3 +869,148 @@ async fn a_tampered_attachment_blob_fails_the_download_instead_of_serving_bad_by
         "a digest mismatch must not deliver the tampered bytes"
     );
 }
+
+/// How many statements the database gets for `GET url`: the fewest of a few
+/// tries, so that nothing the server does beside the request counts.
+async fn statements_for(
+    seen: &std::sync::atomic::AtomicUsize,
+    url: &str,
+    token: &str,
+) -> (usize, Vec<Value>) {
+    use std::sync::atomic::Ordering;
+    let client = reqwest::Client::new();
+    let mut fewest = usize::MAX;
+    let mut listed = Vec::new();
+    for _ in 0..4 {
+        let before = seen.load(Ordering::SeqCst);
+        let response = client.get(url).bearer_auth(token).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        listed = response.json().await.unwrap();
+        fewest = fewest.min(seen.load(Ordering::SeqCst) - before);
+    }
+    (fewest, listed)
+}
+
+async fn attach(base: &str, token: &str, target: &str, name: &str) -> Value {
+    let uploaded = reqwest::Client::new()
+        .post(format!("{base}/api/v1/repos/{target}/assets"))
+        .bearer_auth(token)
+        .multipart(
+            Form::new().part(
+                "attachment",
+                Part::bytes(name.as_bytes().to_vec())
+                    .file_name(name.to_string())
+                    .mime_str("text/plain")
+                    .unwrap(),
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status(), reqwest::StatusCode::CREATED);
+    uploaded.json().await.unwrap()
+}
+
+/// A comment is listed with its files and its reactions, each comment with its
+/// own, and a page of many comments asks the database no more than a page of one
+/// (card_d43b552dfba0, card_17593f7f902c).
+#[tokio::test]
+async fn comments_are_listed_with_their_attachments_in_a_fixed_number_of_queries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let (mut db, _dir) = crate::common::setup_test_db().await;
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    db.set_metric_callback(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let base = crate::common::spawn_test_app_over_db(db.clone()).await;
+    let client = reqwest::Client::new();
+    let owner = "listedfiles";
+    let (token, owner_id) = register_full(&base, owner, "listedfiles@example.com").await;
+    let repo_id = create_repo(&base, &token, "files").await;
+    let (_, issue) = create_issue(&base, &token, owner, "files", "Files").await;
+    crate::common::insert_pull_request(&db, repo_id, owner_id, 1).await;
+
+    let review = serde_json::json!({"path": "a.rs", "line": 1, "side": "RIGHT", "body": "words"});
+    for (thread, comments, body) in [
+        (
+            format!("issues/{issue}/comments"),
+            "issues/comments",
+            serde_json::json!({"body": "words"}),
+        ),
+        ("pulls/1/comments".to_string(), "pulls/comments", review),
+    ] {
+        let url = format!("{base}/api/v1/repos/{owner}/files/{thread}");
+        let mut ids = Vec::new();
+        let mut for_one = 0;
+        for count in 0..12 {
+            let created: Value = client
+                .post(&url)
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(created["attachments"], serde_json::json!([]), "{created}");
+            let id = created["id"].as_i64().unwrap();
+            attach(
+                &base,
+                &token,
+                &format!("{owner}/files/{comments}/{id}"),
+                &format!("{id}.txt"),
+            )
+            .await;
+            let reacted = client
+                .post(format!(
+                    "{base}/api/v1/repos/{owner}/files/{comments}/{id}/reactions"
+                ))
+                .bearer_auth(&token)
+                .json(&serde_json::json!({"content": "eyes"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reacted.status(), reqwest::StatusCode::CREATED);
+            ids.push(id);
+            if count == 0 {
+                for_one = statements_for(&seen, &url, &token).await.0;
+            }
+        }
+        let second = format!("{owner}/files/{comments}/{}", ids[1]);
+        attach(&base, &token, &second, "second.txt").await;
+
+        let (for_twelve, listed) = statements_for(&seen, &url, &token).await;
+        assert_eq!(listed.len(), 12);
+        for (index, comment) in listed.iter().enumerate() {
+            let id = ids[index];
+            assert_eq!(comment["id"], id);
+            let own: Value = client
+                .get(format!(
+                    "{base}/api/v1/repos/{owner}/files/{comments}/{id}/assets"
+                ))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(comment["attachments"], own, "{comments} {id}");
+            assert_eq!(comment["reactions"][0]["count"], 1, "{comments} {id}");
+            assert_eq!(own[0]["name"], format!("{id}.txt"));
+            assert_eq!(
+                own.as_array().unwrap().len(),
+                if index == 1 { 2 } else { 1 }
+            );
+        }
+        assert!(for_one > 0, "the callback counts nothing");
+        assert_eq!(
+            for_twelve, for_one,
+            "{thread}: twelve comments cost more queries than one"
+        );
+    }
+}

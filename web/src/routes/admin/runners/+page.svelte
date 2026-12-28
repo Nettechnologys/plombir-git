@@ -9,6 +9,7 @@
   import { untrack } from 'svelte';
   import Modal from '#lib/components/Modal.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
+  import { focusHold } from '#lib/focusHold';
 
   const t = createT();
 
@@ -32,6 +33,10 @@
     registeredRunner ? `runner_id = ${registeredRunner.id}\ntoken = "${registeredRunner.token}"\n` : '',
   );
   const listRequests = new LatestRequestFence<string>();
+  // Which page the rows on the screen are of: they stay there until the one
+  // that was asked for is read.
+  let listed = '';
+  const focus = focusHold();
 
   $effect(() => {
     if (!isAuthReady()) return;
@@ -62,12 +67,14 @@
       const result = await runners.list(expectedPage, expectedPerPage);
       if (listRequests.owns(claim, pageRequestKey(page, perPage))) {
         runnerList = result.data;
+        listed = identity;
         total = result.pagination?.total ?? runnerList.length;
         totalPages = result.pagination?.total_pages ?? 1;
       }
     } catch (e: any) {
       if (listRequests.owns(claim, pageRequestKey(page, perPage))) {
         error = e.message || t('errors.load_failed');
+        if (listed !== identity) runnerList = [];
       }
     } finally {
       if (listRequests.owns(claim, pageRequestKey(page, perPage))) loading = false;
@@ -80,6 +87,7 @@
     const runnerRepository = newRunnerRepository.trim();
     if (!runnerName || !runnerRepository) return;
     const runnerLabels = [...newRunnerLabels];
+    focus.take();
     saving = true;
     error = '';
     try {
@@ -109,6 +117,7 @@
       error = e.message || t('errors.save_failed');
     } finally {
       saving = false;
+      void focus.giveBack();
     }
   }
 
@@ -256,12 +265,12 @@
     </div>
   </section>
 
-  {#if loading}
+  {#if loading && runnerList.length === 0}
     <p class="loading">{t('common.loading')}</p>
   {:else if runnerList.length === 0}
     <p class="empty">{t('admin.runners.empty')}</p>
   {:else}
-    <div class="table-wrap">
+    <div class="table-wrap" aria-busy={loading}>
       <table class="runners-table">
         <thead>
           <tr>

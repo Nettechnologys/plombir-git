@@ -1113,7 +1113,18 @@ async fn start_all(
         });
     }
 
-    for spec in run.specs {
+    // GitHub does not start a service whose image comes out empty.
+    let (specs, left_out): (Vec<_>, Vec<_>) = run
+        .specs
+        .iter()
+        .partition(|spec| !expand(&spec.image, job_env).trim().is_empty());
+    for spec in left_out {
+        log.push_str(&format!(
+            "[plombir-git-runner] service {} was not started: its image is empty\n",
+            spec.key
+        ));
+    }
+    for spec in &specs {
         if let Err(failed) = start_one(run, spec, job_env, scratch, labels, &network, log).await {
             return Err(ServicesFailed {
                 exit_code: failed.exit_code,
@@ -1122,7 +1133,7 @@ async fn start_all(
         }
     }
     let deadline = tokio::time::Instant::now() + run.health_timeout;
-    for spec in run.specs {
+    for spec in &specs {
         let name = container_name(run.owner, &spec.key);
         let begun = std::time::Instant::now();
         match wait_until_ready(run.program, &name, deadline, run.health_timeout).await {
@@ -1219,11 +1230,16 @@ async fn start_one(
         }
     }
 
-    let resolved = match &spec.credentials {
+    // Without either of the two there is no login, as on GitHub: a run that is
+    // not given the secret can still pull an image that needs none.
+    let login = spec.credentials.as_ref().map(|credentials| {
+        let username = expand(&credentials.username, job_env);
+        (username, expand(&credentials.password, job_env))
+    });
+    let login = login.filter(|(username, password)| !username.is_empty() && !password.is_empty());
+    let resolved = match login {
         None => crate::docker_job::resolve_image(run.program, &image).await,
-        Some(credentials) => {
-            let username = expand(&credentials.username, job_env);
-            let password = expand(&credentials.password, job_env);
+        Some((username, password)) => {
             let login = scratch.join(format!("service-login-{}", spec.key));
             resolve_with_credentials(run.program, &image, &username, &password, &login).await
         }
@@ -1516,6 +1532,94 @@ mod tests {
             expand("$PG_PASSWORD ${MISSING} ${", &env),
             "$PG_PASSWORD ${MISSING} ${"
         );
+    }
+
+    /// card_7a62f35ec17f: a secret nobody set is empty in a service, as it is in
+    /// a step. Both runners start services through `run_job_steps`; the `docker`
+    /// here writes down what it is asked for.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_secret_nobody_set_is_empty_in_a_service() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("docker");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$1 $2" in
+"image inspect") echo sha256:5555555555555555555555555555555555555555555555555555555555555555 ;;
+"--config "*) echo "$@" >> logins ;;
+"create "*)
+    echo "KEY=[$KEY] SET=[$SET] OTHER=[$OTHER]" >> created
+    echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ;;
+"inspect "*) echo "running none" ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let service = |key: &str, image: &str, password: &str| ServiceSpec {
+            key: key.into(),
+            image: image.into(),
+            env: BTreeMap::from([
+                ("KEY".into(), "${NOBODY_SET}".into()),
+                ("SET".into(), "${TOKEN}".into()),
+                ("OTHER".into(), "${NOT_A_SECRET}".into()),
+            ]),
+            ports: Vec::new(),
+            credentials: Some(ServiceCredentials {
+                username: "ci".into(),
+                password: password.into(),
+            }),
+            health: Vec::new(),
+        };
+        let specs = [
+            service("db", "postgres:17", "${NOBODY_SET}"),
+            service("maybe", "${NOBODY_SET}", "${TOKEN}"),
+            service("own", "redis:7", "${TOKEN}"),
+        ];
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let limits = crate::docker_job::JobLimits::default();
+        let env = [
+            ("PATH".to_string(), std::env::var("PATH").unwrap()),
+            ("TOKEN".to_string(), "s3cr3t".to_string()),
+        ];
+        let secrets = BTreeSet::from(["NOBODY_SET".to_string(), "TOKEN".to_string()]);
+        let run = crate::ci_steps::run_job_steps(
+            &[],
+            &env,
+            &workspace,
+            None,
+            Some(ServicesRun {
+                program: program.as_os_str(),
+                owner: "job-1",
+                specs: &specs,
+                limits: &limits,
+                health_timeout: Duration::from_secs(5),
+            }),
+            &crate::log_mask::LogMask::new(&[]),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(&secrets),
+            crate::ci_steps::JobSupport::default(),
+            &mut crate::ci_steps::Silent,
+        )
+        .await;
+
+        assert_eq!(run.exit_code, 0, "{}", run.log);
+        let created = std::fs::read_to_string(root.path().join("created")).unwrap();
+        let expected = "KEY=[] SET=[s3cr3t] OTHER=[${NOT_A_SECRET}]\n";
+        assert_eq!(created, expected.repeat(2), "{}", run.log);
+        let left_out = "service maybe was not started: its image is empty";
+        assert!(run.log.contains(left_out), "{}", run.log);
+        let logins = std::fs::read_to_string(root.path().join("logins")).unwrap();
+        assert!(!logins.contains("postgres"), "{logins}");
+        assert!(logins.contains("redis:7"), "{logins}");
     }
 
     #[test]

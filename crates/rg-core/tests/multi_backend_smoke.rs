@@ -34,6 +34,14 @@ where
     }
 }
 
+/// Retire a runner as the watchdog does that has just read its row.
+async fn retire_as_read(db: &DatabaseConnection, runner_id: i64) -> anyhow::Result<Option<u64>> {
+    let runner = rg_db::ops::runner_ops::find_by_id(db, runner_id)
+        .await?
+        .expect("the runner is there");
+    rg_db::ops::runner_ops::retire_unreachable_runner(db, runner_id, runner.last_seen_at).await
+}
+
 /// Wait until this process has the file at `path` open `times` times: whoever is to
 /// wait for a lock on it has got that far.
 async fn wait_until_open(path: &std::path::Path, times: usize) {
@@ -505,15 +513,19 @@ async fn exercise_login_finalization_contract(db: &DatabaseConnection, suffix: &
             .expect("classify stale reauthentication proof")
             .is_none()
     );
-    assert_eq!(
-        rg_db::ops::user_ops::find_by_id(db, mfa.id)
+    assert!(
+        rg_db::ops::user_ops::record_successful_login_for_proved_account(db, &pending)
             .await
-            .unwrap()
-            .unwrap()
-            .login_attempts,
-        1
+            .expect("classify a stale login proof")
+            .is_none()
     );
-    let completed = rg_db::ops::user_ops::record_successful_login(db, mfa.id)
+    let current = rg_db::ops::user_ops::find_by_id(db, mfa.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.login_attempts, 1);
+    assert_eq!(current.last_login_at, None);
+    let completed = rg_db::ops::user_ops::record_successful_login_for_proved_account(db, &current)
         .await
         .expect("finalize the second factor")
         .expect("the MFA account remains open");
@@ -538,7 +550,7 @@ async fn exercise_login_finalization_contract(db: &DatabaseConnection, suffix: &
             .is_none()
     );
     assert!(
-        rg_db::ops::user_ops::record_successful_login(db, retiring.id)
+        rg_db::ops::user_ops::record_successful_login_for_proved_account(db, &retiring)
             .await
             .expect("retirement is an outcome, not a database error")
             .is_none()
@@ -557,7 +569,7 @@ async fn exercise_login_finalization_contract(db: &DatabaseConnection, suffix: &
         .await
         .expect("delete the login-finalization account"));
     assert!(
-        rg_db::ops::user_ops::record_successful_login(db, deleted.id)
+        rg_db::ops::user_ops::record_successful_login_for_proved_account(db, &deleted)
             .await
             .expect("physical deletion is an outcome, not a database error")
             .is_none()
@@ -913,10 +925,28 @@ async fn exercise_lost_runner_job_contract(db: &DatabaseConnection, repo_id: i64
     assert_eq!(open.len(), 1);
     assert_eq!((open[0].id, open[0].status.as_str()), (job_id, "running"));
 
-    let ended = pipeline_ops::fail_lost_job(db, &open[0], "the runner no longer has it")
+    // The watchdog had read an older word of the runner than its last.
+    let seen = runner_ops::find_by_id(db, runner_id)
         .await
-        .expect("end the lost job")
-        .expect("nothing was heard of the job");
+        .expect("read the runner")
+        .expect("the runner is there")
+        .last_seen_at;
+    assert!(pipeline_ops::fail_job_of_silent_runner(
+        db,
+        &open[0],
+        "too early",
+        seen - chrono::Duration::minutes(2)
+    )
+    .await
+    .expect("leave the job of a runner that is there")
+    .is_none());
+    assert_eq!(read().await.status, "running");
+
+    let ended =
+        pipeline_ops::fail_job_of_silent_runner(db, &open[0], "the runner no longer has it", seen)
+            .await
+            .expect("end the lost job")
+            .expect("nothing was heard of the job");
     assert_eq!(
         ended.completed_pipeline.map(|pipeline| pipeline.status),
         Some("failed".to_string())
@@ -2101,29 +2131,27 @@ async fn exercise_auto_merge_attempt_contract(
         waiting
     };
     assert_eq!(waiting().await, [(pr.id, stored.updated_at)]);
-    assert!(pull_request_ops::claim_auto_merge(db, &enabled)
-        .await
-        .unwrap());
-    assert!(
-        !pull_request_ops::find_by_id(db, pr.id)
+    let stands = || async {
+        pull_request_ops::auto_merge_stands(db, &enabled)
             .await
-            .unwrap()
-            .unwrap()
-            .auto_merge_enabled
-    );
-    assert!(waiting().await.is_empty(), "an attempt holds it");
-    pull_request_ops::restore_auto_merge(db, &enabled)
+            .expect("look whether the auto-merge stands")
+    };
+    assert!(stands().await);
+    let claim = || async {
+        pull_request_ops::claim_merge(db, pr.id, "merge", Some(&enabled))
+            .await
+            .expect("claim the merge of an auto-merge")
+    };
+    assert!(claim().await);
+    pull_request_ops::restore_merge_claim(db, pr.id)
         .await
-        .unwrap();
-    assert!(pull_request_ops::claim_auto_merge(db, &enabled)
-        .await
-        .unwrap());
+        .expect("give the claim back");
     assert!(pull_request_ops::clear_auto_merge_attempt(db, &enabled)
         .await
         .unwrap());
-    pull_request_ops::restore_auto_merge(db, &enabled)
-        .await
-        .unwrap();
+    assert!(!stands().await);
+    assert!(!claim().await, "what was called off is not merged");
+    assert!(waiting().await.is_empty(), "it was called off");
     let cleared = pull_request_ops::find_by_id(db, pr.id)
         .await
         .unwrap()
@@ -5787,6 +5815,7 @@ const FOLDED_UNIQUE_MYSQL_COLUMNS: &[&str] = &[
     "ci_cache_entries.key_hash",
     "ci_secrets.name",
     "ci_variables.name",
+    "comment_reactions.content",
     "commit_statuses.sha",
     "email_confirmations.token_hash",
     "instance_signing_keys.kid",
@@ -10448,9 +10477,9 @@ async fn an_agent_run_and_its_job_are_locked_in_one_order() {
                         .await
                     }
                     "handed back" => pipeline_ops::hand_back_active_job(&db, job_id).await,
-                    _ => runner_ops::retire_unreachable_runner(&db, runner_id)
+                    _ => retire_as_read(&db, runner_id)
                         .await
-                        .map(|handed_back| handed_back > 0),
+                        .map(|handed_back| handed_back > Some(0)),
                 }
             })
         };
@@ -10699,9 +10728,9 @@ async fn a_runner_is_locked_after_its_jobs(db: &rg_db::DatabaseConnection, repo_
                         "deregister" => runner_ops::deregister_runner(&db, runner_id)
                             .await
                             .map(|ended| ended.is_some()),
-                        _ => runner_ops::retire_unreachable_runner(&db, runner_id)
+                        _ => retire_as_read(&db, runner_id)
                             .await
-                            .map(|_| true),
+                            .map(|handed_back| handed_back.is_some()),
                     }
                 })
             };

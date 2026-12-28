@@ -9,7 +9,7 @@
 | Git transport | Smart Protocol V1 & V2 over HTTPS and SSH (`russh`); pkt-line, sideband-64k, packfile encode/decode | [V2 transport](../crates/rg-git/src/protocol/v2.rs) |
 | Repositories | Create / delete / transfer, fork, private & public, collaborators (read/write/admin), file & tree browsing, file editing in the browser (UTF-8 text; a file in another encoding is shown but cannot be saved from there; a new branch for an edit starts from the branch, tag or commit the file was opened at, and is made only once the author confirms it), commit log, branches, tags, pull and push mirrors | [Repository API](../crates/rg-http/src/api/repos.rs) |
 | Auth | User registration & login (argon2 + JWT), SSH public-key auth, Personal Access Tokens, MFA, SSO, remembered browser sessions | [Auth API](../crates/rg-http/src/api/auth.rs) |
-| Issues | Create, view, edit and delete issues and comments; close/reopen, labels, milestones, Gitea-compatible issue templates and chooser ([template reference](issue-templates.md)) | [Issue API](../crates/rg-http/src/api/issues.rs) |
+| Issues | Create, view, edit and delete issues and comments; reactions to the comments of issues and pull requests ([API](api.md#reactions)); close/reopen, labels, milestones, Gitea-compatible issue templates and chooser ([template reference](issue-templates.md)) | [Issue API](../crates/rg-http/src/api/issues.rs) |
 | Pull requests | Diff, three merge strategies (merge / squash / rebase), cross-repo (fork) PRs, code review (approve / request changes / inline comments), branch protection ([reference](branch-protection.md)), repository pull-request template ([reference](issue-templates.md#pull-request-templates)), CODEOWNERS auto-review ([reference](codeowners.md)) | [PR API](../crates/rg-http/src/api/pulls.rs) |
 | Wiki | Markdown page CRUD with revision history stored in the database (no `.wiki.git` repository) | [Wiki API](../crates/rg-http/src/api/wiki.rs) |
 | Git LFS | Batch API, object upload/download, zstd compression; works from both the HTTPS and the SSH clone URL ([details](using-git.md#git-lfs)) | [LFS API](../crates/rg-http/src/api/lfs.rs) |
@@ -181,8 +181,15 @@ new head. If the request to enable auto-merge returns an
 error, its attempt is cleared. A failed background attempt can retry, but cannot
 restore an authorization the user has canceled.
 
-An attempt that ends in an error of the server is made again about every ten
-minutes, without another review or check to wake it. One that was refused, for a
+The timeline says who merged a pull request. For auto-merge that is whoever
+turned it on, and for the merge queue whoever put the pull request there. A merge
+that the server finishes after a restart names no person. The notification of the
+people who watch the repository names the same person, and tells them too unless
+they pressed the button themselves. The `pull_request.merged` webhook has them in
+`pull_request.merged_by`, as GitHub does: `{"id": 7, "login": "alice"}`, or `null`.
+
+An attempt that ends in an error of the server, or with the server itself, is made
+again about every ten minutes, without another review or check to wake it. One that was refused, for a
 conflict for example, is made again when the pull request changes, and otherwise
 about once a day.
 

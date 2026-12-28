@@ -667,7 +667,11 @@ const UNSCOPED_ROW_PRIMITIVES: &[UnscopedRowPrimitives] = &[
 /// the gated repository or organization is the place that is searched.
 /// 168 since card_e574bdc1b5c0: `api::agent_runs::cancel_bot_agent_run` takes
 /// an agent run id, anchored by `run_of_bot`.
-const CENSUS_TOTAL: usize = 168;
+/// 176 since card_17593f7f902c: the six handlers of `api::reactions` take a
+/// comment id, and the two that delete a reaction id beside it, scoped calls all
+/// of them — `rg_core::reaction` receives the gated repository's id, and finds
+/// the comment only in it and the reaction only on the comment.
+const CENSUS_TOTAL: usize = 176;
 
 /// Path parameters that name the gated repository or organisation rather than a
 /// row inside it. A call that carries one of these is carrying the scope.

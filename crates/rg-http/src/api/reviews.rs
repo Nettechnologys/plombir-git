@@ -16,6 +16,7 @@ use crate::AppState;
 use rg_db::entities::{
     merge_queue_entry, pr_event, pr_review, pr_reviewer_request, pull_request, review_comment,
 };
+use rg_db::ops::comment_kind::CommentKind;
 
 // ── Request / Response types ──────────────────────────────────────────
 
@@ -204,26 +205,49 @@ pub struct ReviewCommentResponse {
     /// The comment on its pull request's page, when `external_url` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub html_url: Option<String>,
+    /// The files uploaded into the comment, as its `/assets` lists them.
+    pub attachments: Vec<crate::api::attachments::AttachmentResponse>,
+    /// Who reacted to it, summed up for the caller.
+    pub reactions: Vec<crate::api::reactions::ReactionSummary>,
 }
 
-/// `comments` with their authors, resolved in at most two queries.
-async fn review_comments_with_authors(
+/// `comments` as every answer that carries them shows them: with their authors,
+/// their links, the files uploaded into them and the reactions to them, `reader`
+/// being told their own. What it asks of the database does not grow with the
+/// number of comments.
+async fn review_comment_responses(
     state: &AppState,
     owner: &str,
     repo: &str,
+    repo_id: i64,
     number: i64,
     comments: Vec<review_comment::Model>,
+    reader: Option<i64>,
 ) -> Result<Vec<ReviewCommentResponse>, AppError> {
     let links = crate::html_url::Links::new(state, owner, repo);
     let mut names = super::author_names::AuthorNames::default();
     names
         .prefetch(&state.db, comments.iter().map(|comment| comment.author_id))
         .await?;
+    let ids: Vec<i64> = comments.iter().map(|comment| comment.id).collect();
+    let mut attachments = crate::api::attachments::of_comments(
+        &state.db,
+        owner,
+        repo,
+        repo_id,
+        CommentKind::Review,
+        &ids,
+    )
+    .await?;
+    let mut reactions =
+        crate::api::reactions::of_comments(&state.db, CommentKind::Review, &ids, reader).await?;
     let mut responses = Vec::with_capacity(comments.len());
     for comment in comments {
         let (author, author_bot_owner) = names.author(&state.db, comment.author_id).await?;
         responses.push(ReviewCommentResponse {
+            reactions: reactions.remove(&comment.id).unwrap_or_default(),
             html_url: links.review_comment(number, comment.id),
+            attachments: attachments.remove(&comment.id).unwrap_or_default(),
             comment,
             author,
             author_bot_owner,
@@ -232,15 +256,27 @@ async fn review_comments_with_authors(
     Ok(responses)
 }
 
-/// One comment with its author; see [`review_comments_with_authors`].
-async fn review_comment_with_author(
+/// One comment; see [`review_comment_responses`].
+async fn review_comment_response(
     state: &AppState,
     owner: &str,
     repo: &str,
+    repo_id: i64,
     number: i64,
     comment: review_comment::Model,
+    actor_id: i64,
 ) -> axum::response::Response {
-    match review_comments_with_authors(state, owner, repo, number, vec![comment]).await {
+    match review_comment_responses(
+        state,
+        owner,
+        repo,
+        repo_id,
+        number,
+        vec![comment],
+        Some(actor_id),
+    )
+    .await
+    {
         Ok(mut responses) => Json(responses.remove(0)).into_response(),
         Err(error) => error.into_response(),
     }
@@ -252,14 +288,26 @@ async fn applied_suggestions_response(
     state: &AppState,
     owner: &str,
     repo: &str,
+    repo_id: i64,
     number: i64,
     applied: rg_core::review::service::AppliedSuggestions,
+    actor_id: i64,
 ) -> axum::response::Response {
     let rg_core::review::service::AppliedSuggestions {
         comments,
         commit_sha,
     } = applied;
-    match review_comments_with_authors(state, owner, repo, number, comments).await {
+    match review_comment_responses(
+        state,
+        owner,
+        repo,
+        repo_id,
+        number,
+        comments,
+        Some(actor_id),
+    )
+    .await
+    {
         Ok(comments) => (
             StatusCode::OK,
             Json(serde_json::json!({ "comments": comments, "commit_sha": commit_sha })),
@@ -747,11 +795,23 @@ pub async fn dismiss_review(
 pub async fn list_review_comments(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo: repo_model }: RepoRead,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    let reader = crate::api::auth::extract_user_id(&headers, &state.jwt_secret);
     match rg_core::review::service::list_review_comments(&state.db, &owner, &repo, number).await {
         Ok(comments) => {
-            match review_comments_with_authors(&state, &owner, &repo, number, comments).await {
+            match review_comment_responses(
+                &state,
+                &owner,
+                &repo,
+                repo_model.id,
+                number,
+                comments,
+                reader,
+            )
+            .await
+            {
                 Ok(comments) => (StatusCode::OK, Json(comments)).into_response(),
                 Err(error) => error.into_response(),
             }
@@ -1305,8 +1365,16 @@ pub async fn create_review_comment(
                 &format!("review_comment:{}", comment.id),
             )
             .await;
-            let mut response =
-                review_comment_with_author(&state, &owner, &repo, number, comment).await;
+            let mut response = review_comment_response(
+                &state,
+                &owner,
+                &repo,
+                repo_model.id,
+                number,
+                comment,
+                user_id,
+            )
+            .await;
             if response.status() == StatusCode::OK {
                 *response.status_mut() = StatusCode::CREATED;
             }
@@ -1332,8 +1400,8 @@ pub async fn apply_review_suggestion(
     State(state): State<AppState>,
     Path((owner, repo, number, id)): Path<(String, String, i64, i64)>,
     RepoAuthRead {
+        repo: repo_model,
         actor_id: actor_gate,
-        ..
     }: RepoAuthRead,
     headers: HeaderMap,
     grant: Option<Extension<TokenGrant>>,
@@ -1386,7 +1454,17 @@ pub async fn apply_review_suggestion(
                 comment,
                 commit_sha,
             } = applied;
-            match review_comments_with_authors(&state, &owner, &repo, number, vec![comment]).await {
+            match review_comment_responses(
+                &state,
+                &owner,
+                &repo,
+                repo_model.id,
+                number,
+                vec![comment],
+                Some(actor_id),
+            )
+            .await
+            {
                 Ok(mut comments) => (
                     StatusCode::OK,
                     Json(serde_json::json!({
@@ -1423,8 +1501,8 @@ pub async fn apply_review_suggestions(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
     RepoAuthRead {
+        repo: repo_model,
         actor_id: actor_gate,
-        ..
     }: RepoAuthRead,
     headers: HeaderMap,
     grant: Option<Extension<TokenGrant>>,
@@ -1471,7 +1549,18 @@ pub async fn apply_review_suggestions(
         })
         .await;
     match applied {
-        Ok(applied) => applied_suggestions_response(&state, &owner, &repo, number, applied).await,
+        Ok(applied) => {
+            applied_suggestions_response(
+                &state,
+                &owner,
+                &repo,
+                repo_model.id,
+                number,
+                applied,
+                actor_id,
+            )
+            .await
+        }
         // "Outdated suggestion" and "branch head changed" carry
         // `rg_core::error::Conflict` and still answer 409; the shape checks carry
         // `InvalidRequest` and answer 400. Matching on the rendered message used
@@ -1769,7 +1858,18 @@ pub async fn set_thread_resolution(
     )
     .await
     {
-        Ok(comment) => review_comment_with_author(&state, &owner, &repo, number, comment).await,
+        Ok(comment) => {
+            review_comment_response(
+                &state,
+                &owner,
+                &repo,
+                repo_model.id,
+                number,
+                comment,
+                actor_id,
+            )
+            .await
+        }
         Err(error) => AppError::from(error).into_response(),
     }
 }
@@ -1821,7 +1921,10 @@ pub async fn edit_review_comment(
     .await
     {
         Ok(comment) => {
-            review_comment_with_author(&state, &owner, &repo_name, number, comment).await
+            review_comment_response(
+                &state, &owner, &repo_name, repo.id, number, comment, actor_id,
+            )
+            .await
         }
         Err(e) => AppError::from(e).into_response(),
     }
