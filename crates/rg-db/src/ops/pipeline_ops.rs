@@ -852,6 +852,9 @@ pub(crate) fn without_log(jobs: Select<pipeline_job::Entity>) -> Select<pipeline
 /// claiming that token use edited the job. MySQL may report zero affected rows
 /// for it, so the scoped re-read — not `rows_affected` alone — is the portable
 /// success test.
+///
+/// The job comes without its log: `log` is `None`, whatever the row has
+/// ([`get_job_without_log`]).
 pub async fn finalize_ci_job_token_job(
     db: &DatabaseConnection,
     id: i64,
@@ -2093,6 +2096,9 @@ pub fn decode_job_tags(raw: Option<&str>) -> std::result::Result<Vec<String>, se
 /// A job matches if:
 /// - It has no tags (any runner can pick it up)
 /// - OR every one of its tags matches one of the runner's labels
+///
+/// This and every other pick of a pending job comes without the log of its earlier
+/// attempts: `log` is `None`, whatever the row has ([`get_job_without_log`]).
 pub async fn find_pending_job_matching_labels(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -2154,7 +2160,8 @@ async fn first_pending_job(
 /// that `runner_labels` cover and `accept` takes, in the order of the queue.
 /// `accept` is asked only about jobs that could run now.
 ///
-/// Like every pick this is a candidate: the claim decides who gets it.
+/// Like every pick this is a candidate: the claim decides who gets it. It comes
+/// without its log ([`find_pending_job_matching_labels`]).
 pub async fn next_pending_job(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -2351,7 +2358,8 @@ fn labels_cover(job: &QueuedJob, runner_labels: &[String]) -> bool {
 
 /// The first of the jobs `ids` that `accept` takes; the first one it does not
 /// goes to `declined`, unless there is one already. A job somebody took since
-/// the page was read is passed over.
+/// the page was read is passed over. They come without their logs
+/// ([`get_job_without_log`]).
 async fn first_accepted(
     db: &DatabaseConnection,
     ids: Vec<i64>,
@@ -3044,7 +3052,8 @@ pub async fn touch_held_jobs(
 }
 
 /// The unfinished jobs a runner was given, `silent_since` narrowing them to
-/// those nothing has been heard of since then.
+/// those nothing has been heard of since then. They come without their logs: `log`
+/// is `None`, whatever the row has ([`get_job_without_log`]).
 pub async fn open_jobs_of_runner(
     db: &impl ConnectionTrait,
     runner_id: i64,
@@ -3267,6 +3276,9 @@ async fn set_job_log_length(db: &impl ConnectionTrait, job_id: i64, length: i64)
 /// Close the log of the attempt `job` was on; see [`requeue_job`]. An attempt
 /// that printed nothing leaves nothing, and neither does one whose job has a
 /// kept log at its limit.
+///
+/// `job` is the whole row, as [`get_job`] reads it: of one read without its log, what
+/// the first attempt printed would be lost.
 async fn keep_attempt_log(db: &impl ConnectionTrait, job: &pipeline_job::Model) -> Result<()> {
     let steps = pipeline_job_step::Entity::find()
         .filter(pipeline_job_step::Column::JobId.eq(job.id))
@@ -3449,7 +3461,7 @@ impl<'a> ShownLines<'a> {
 }
 
 /// What the attempt `job` is on has put into the job's log so far: all of it, or
-/// more than `enough` bytes of it.
+/// more than `enough` bytes of it. `job` is the whole row, as for [`keep_attempt_log`].
 async fn own_log_of_attempt(
     db: &impl ConnectionTrait,
     job: &pipeline_job::Model,
@@ -4607,6 +4619,8 @@ pub async fn start_runner_job(
 /// applies it. In between the job may have been handed back and claimed again,
 /// by the same runner after a restart too, and what the report says about the
 /// first attempt must not settle the second.
+///
+/// It comes without its log ([`get_job_without_log`]).
 async fn lock_same_attempt(
     tx: &DatabaseTransaction,
     job: &pipeline_job::Model,

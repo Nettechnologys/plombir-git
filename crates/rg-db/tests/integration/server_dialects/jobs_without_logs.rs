@@ -223,3 +223,20 @@ async fn the_result_of_a_job_that_is_gone_is_an_error_on_every_backend() {
             .expect_err("there is no such job");
     assert_eq!(error.to_string(), format!("job {} not found", i64::MAX));
 }
+
+/// MySQL can count the rows an update changed instead of the rows it found, and the
+/// second of two equal results within a second changes none. The job is there all the
+/// same.
+#[tokio::test]
+async fn the_same_result_twice_is_no_error_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let graph = graph(&fixture).await;
+    let at = Some(chrono::Utc::now().naive_utc());
+    // Two of them fall into one second, wherever in it the first one comes.
+    for _ in 0..3 {
+        pipeline_ops::update_job_result(db, graph.jobs[0], "success", Some(0), None, at, at)
+            .await
+            .expect("write the result");
+    }
+}
