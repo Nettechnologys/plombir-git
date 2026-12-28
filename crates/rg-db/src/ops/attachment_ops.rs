@@ -1,7 +1,7 @@
 //! Database operations for Issue, pull-request and comment attachments.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, SimpleExpr};
 use sea_orm::*;
 
 use crate::entities::attachment::{
@@ -161,51 +161,61 @@ pub async fn list_by_comments(
     Ok(found)
 }
 
-/// The attachments of an issue and of its comments.
-pub fn in_issue(issue_id: i64) -> Condition {
+/// The attachments of an issue, and those of its comments. Two conditions, because
+/// for one that joins them with OR MySQL uses neither index.
+pub fn in_issue(issue_id: i64) -> Vec<SimpleExpr> {
     let comments = sea_query::Query::select()
         .column(issue_comment::Column::Id)
         .from(issue_comment::Entity)
         .and_where(issue_comment::Column::IssueId.eq(issue_id))
         .to_owned();
-    Condition::any()
-        .add(attachment::Column::IssueId.eq(issue_id))
-        .add(attachment::Column::IssueCommentId.in_subquery(comments))
+    vec![
+        attachment::Column::IssueId.eq(issue_id),
+        attachment::Column::IssueCommentId.in_subquery(comments),
+    ]
 }
 
-/// The attachments of a pull request and of its review comments.
-pub fn in_pull_request(pr_id: i64) -> Condition {
+/// The attachments of a pull request, and those of its review comments, as in
+/// [`in_issue`].
+pub fn in_pull_request(pr_id: i64) -> Vec<SimpleExpr> {
     let comments = sea_query::Query::select()
         .column(review_comment::Column::Id)
         .from(review_comment::Entity)
         .and_where(review_comment::Column::PrId.eq(pr_id))
         .to_owned();
-    Condition::any()
-        .add(attachment::Column::PullRequestId.eq(pr_id))
-        .add(attachment::Column::ReviewCommentId.in_subquery(comments))
+    vec![
+        attachment::Column::PullRequestId.eq(pr_id),
+        attachment::Column::ReviewCommentId.in_subquery(comments),
+    ]
 }
 
 /// The attachments of one issue comment.
-pub fn in_issue_comment(comment_id: i64) -> Condition {
-    Condition::all().add(attachment::Column::IssueCommentId.eq(comment_id))
+pub fn in_issue_comment(comment_id: i64) -> Vec<SimpleExpr> {
+    vec![attachment::Column::IssueCommentId.eq(comment_id)]
 }
 
 /// The attachments of one review comment.
-pub fn in_review_comment(comment_id: i64) -> Condition {
-    Condition::all().add(attachment::Column::ReviewCommentId.eq(comment_id))
+pub fn in_review_comment(comment_id: i64) -> Vec<SimpleExpr> {
+    vec![attachment::Column::ReviewCommentId.eq(comment_id)]
 }
 
-/// The keys the files of `these` attachments have in the blob storage.
-pub async fn blob_keys<C: ConnectionTrait>(db: &C, these: Condition) -> Result<Vec<String>> {
-    AttachmentEntity::find()
-        .select_only()
-        .column(attachment::Column::BlobKey)
-        .filter(these)
-        .order_by_asc(attachment::Column::Id)
-        .into_tuple()
-        .all(db)
-        .await
-        .context("db: list the files of attachments")
+/// The keys the files of `these` attachments have in the blob storage. Each of
+/// `these` is asked for on its own.
+pub async fn blob_keys<C: ConnectionTrait>(db: &C, these: Vec<SimpleExpr>) -> Result<Vec<String>> {
+    let mut keys = Vec::new();
+    for these in these {
+        let found: Vec<String> = AttachmentEntity::find()
+            .select_only()
+            .column(attachment::Column::BlobKey)
+            .filter(these)
+            .order_by_asc(attachment::Column::Id)
+            .into_tuple()
+            .all(db)
+            .await
+            .context("db: list the files of attachments")?;
+        keys.extend(found);
+    }
+    Ok(keys)
 }
 
 /// Delete the attachments that hang on `rows`, and return the keys of their files.

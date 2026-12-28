@@ -17,11 +17,12 @@ use rg_db::ops::administration_ops::Asker;
 use rg_db::ops::org_ops::{self, RemoveOrgMemberOutcome};
 use rg_db::ops::repo_ops::{self, MovedKeyPrefix, TransferLeaseBid, TransferOwnerOutcome};
 use rg_db::ops::user_ops;
-use rg_db::ops::{issue_ops, notification_ops};
+use rg_db::ops::{attachment_ops, issue_ops, notification_ops};
 use rg_db::sea_orm::sea_query::Expr;
 use rg_db::sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, NotSet, PaginatorTrait,
-    QueryFilter, QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    EntityTrait, NotSet, PaginatorTrait, QueryFilter, QuerySelect, Set, Statement,
+    TransactionTrait,
 };
 
 /// Long enough for a statement that is not waiting to have finished.
@@ -1181,6 +1182,20 @@ async fn deleting_an_issue_leaves_the_attachments_of_others_alone_on_a_server() 
         .expect("attach")
         .id;
     }
+    let whole = vec![format!("nma{suffix}/0"), format!("nma{suffix}/1")];
+    // One connection, as the server counts what each of them has read.
+    let reader = db.begin().await.unwrap();
+    let before = rows_read(&reader).await;
+    let counting = rows_read(&reader).await - before;
+    let before = rows_read(&reader).await;
+    let listed = attachment_ops::blob_keys(&reader, attachment_ops::in_issue(issues[0]))
+        .await
+        .expect("list the files");
+    let read = rows_read(&reader).await - before - counting;
+    reader.rollback().await.unwrap();
+    assert_eq!(listed, whole);
+    assert!(read < 30, "{read} rows were read to find two attachments");
+
     let holder = db.begin().await.unwrap();
     attachment::Entity::find_by_id(kept)
         .lock_exclusive()
@@ -1196,14 +1211,33 @@ async fn deleting_an_issue_leaves_the_attachments_of_others_alone_on_a_server() 
     let keys = deleted
         .expect("the deletion waited for an attachment of another issue")
         .expect("delete the issue");
-    assert_eq!(
-        keys,
-        Some(vec![format!("nma{suffix}/0"), format!("nma{suffix}/1")])
-    );
+    assert_eq!(keys, Some(whole));
     let left = attachment::Entity::find()
         .filter(attachment::Column::RepoId.eq(repo_id))
         .count(&db)
         .await
         .unwrap();
     assert_eq!(left, 58);
+}
+
+/// How many rows this connection has read so far. MySQL and MariaDB only: it stays
+/// at none elsewhere.
+async fn rows_read(connection: &impl ConnectionTrait) -> i64 {
+    if connection.get_database_backend() != DatabaseBackend::MySql {
+        return 0;
+    }
+    let status = connection
+        .query_all(Statement::from_string(
+            DatabaseBackend::MySql,
+            "SHOW SESSION STATUS LIKE 'Handler_read%'",
+        ))
+        .await
+        .expect("ask the server what it has read");
+    status
+        .iter()
+        .map(|row| {
+            let value: String = row.try_get_by_index(1).expect("a counter");
+            value.parse::<i64>().expect("a number")
+        })
+        .sum()
 }

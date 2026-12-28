@@ -11260,7 +11260,14 @@ async fn a_review_and_the_deletion_of_its_pull_request_do_not_deadlock() {
         });
         match (reviewed, again) {
             // Ended by the database, and then there was no pull request any more.
-            (Err(error), _) => run_again.push(format!("{error:#}")),
+            (Err(error), _)
+                if error
+                    .downcast_ref::<rg_core::error::NotFound>()
+                    .is_some_and(|missing| missing.resource == "pull request") =>
+            {
+                run_again.push(format!("{error:#}"));
+            }
+            (Err(error), _) => panic!("the review: {error:#}"),
             (Ok(_), Some(line)) => run_again.push(line.to_string()),
             (Ok(_), None) => break,
         }
