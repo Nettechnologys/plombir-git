@@ -429,6 +429,7 @@ async fn an_auto_merge_does_not_come_back_with_a_reopened_pull_request() {
             None,
             Some(state.to_string()),
             None,
+            None,
             fixture.owner.id,
             None,
         )

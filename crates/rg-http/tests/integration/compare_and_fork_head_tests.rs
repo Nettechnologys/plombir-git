@@ -6,6 +6,8 @@
 //! * A fork is a repository of its own. Reading its parent is no licence to see
 //!   a private fork: the fork list, the comparison and the creation of a pull
 //!   request all ask the fork's own read gate (card_bb2ef2307588).
+//! * A fork's branch may be called as the base is, `main` into `main`: the two
+//!   are told apart by their repositories (card_b7989368eeee).
 //! * "Delete head branch after merge" removes the merged branch, and keeps one
 //!   another open pull request still reads (card_2060696224ff).
 
@@ -87,7 +89,7 @@ fn git_ok(cwd: &Path, who: &str, args: &[&str]) -> String {
     output.stdout_str().trim().to_string()
 }
 
-/// Clone `owner/repo` as `who`, commit `files` on a new `branch` and push it.
+/// Clone `owner/repo` as `who`, commit `files` on `branch`, new or not, and push it.
 #[allow(clippy::too_many_arguments)]
 async fn push_branch(
     root: PathBuf,
@@ -105,7 +107,7 @@ async fn push_branch(
         let dir = format!("{who}-{owner}-{repo}-{}", branch.replace('/', "-"));
         git_ok(&root, who, &["clone", "-q", &url, &dir]);
         let work = root.join(dir);
-        git_ok(&work, who, &["checkout", "-q", "-b", branch]);
+        git_ok(&work, who, &["checkout", "-q", "-B", branch]);
         for file in files {
             std::fs::write(work.join(file), format!("{file}\n")).unwrap();
             git_ok(&work, who, &["add", file]);
@@ -346,6 +348,27 @@ async fn a_private_fork_stays_private_to_readers_of_its_parent() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    // Who reads the pull request is told what fork it is from only if they may
+    // read the fork.
+    let pulls = format!("{base}/api/v1/repos/pf_carol/secret/pulls");
+    let (status, body) = api(
+        reqwest::Method::POST,
+        pulls.clone(),
+        &erin,
+        Some(serde_json::json!({ "title": "t", "head": "pf_erin:hidden", "base": "main" })),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["head_repository"], "pf_erin/secret", "{body}");
+    for (who, named) in [(&erin, Some("pf_erin/secret")), (&dave, None)] {
+        for url in [format!("{pulls}/1"), pulls.clone()] {
+            let (status, body) = api(reqwest::Method::GET, url, who, None).await;
+            assert_eq!(status, 200, "{body}");
+            let shown = body.get("data").map_or(&body, |list| &list[0]);
+            assert_eq!(shown["head_branch"], "hidden", "{body}");
+            assert_eq!(shown["head_repository"].as_str(), named, "{body}");
+        }
+    }
     // The owner's successful comparison now warms the cache. It must not
     // let a reader of the parent see a private fork through that cache.
     let (status, body) = api(
@@ -540,4 +563,191 @@ async fn a_merge_keeps_a_head_branch_that_another_pull_request_goes_into() {
     let (status, body) = merge(2).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["head_branch_deleted"], true, "the control: {body}");
+}
+
+/// card_b7989368eeee: `main` of a fork goes into `main` of what it was forked
+/// from, and each of the two stays what it is: a push to the base does not move
+/// the head, and what is deleted after the merge is the branch of the fork.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_proposes_its_main_for_the_main_it_was_forked_from() {
+    let (base, _db, repo_root) = spawn_test_app_with_db_and_repo_root().await;
+    let (alice, _) = register_full(&base, "mm_alice", "mm_alice@example.com").await;
+    let (bob, _) = register_full(&base, "mm_bob", "mm_bob@example.com").await;
+    let alice_pat = pat_for(&base, &alice).await;
+    let bob_pat = pat_for(&base, &bob).await;
+    create_initialised_repo(&base, &alice, "proj", false).await;
+    let root = tempfile::tempdir().unwrap();
+    let repo = format!("{base}/api/v1/repos/mm_alice/proj");
+    let fork = format!("{base}/api/v1/repos/mm_bob/proj");
+    let post = |url: String, token: &str, body: serde_json::Value| {
+        let token = token.to_string();
+        async move { api(reqwest::Method::POST, url, &token, Some(body)).await }
+    };
+    let get = |url: String| {
+        let alice = alice.clone();
+        async move { api(reqwest::Method::GET, url, &alice, None).await.1 }
+    };
+    let tip = |repo: &str, branch: &str| {
+        let output = rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .unwrap()
+            .run(
+                &[
+                    "rev-parse",
+                    "-q",
+                    "--verify",
+                    &format!("refs/heads/{branch}"),
+                ],
+                Some(&repo_root.join(repo)),
+            )
+            .unwrap();
+        output
+            .success()
+            .then(|| output.stdout_str().trim().to_string())
+    };
+
+    let (status, body) = post(
+        format!("{repo}/collaborators"),
+        &alice,
+        serde_json::json!({ "username": "mm_bob", "permission": "write" }),
+    )
+    .await;
+    assert!(status == 201 || status == 200, "{status}: {body}");
+    let (status, body) = post(format!("{repo}/fork"), &bob, serde_json::json!({})).await;
+    assert!(status == 201 || status == 200, "{status}: {body}");
+    let push = |who: &'static str, branch: &'static str, files: &'static [&'static str]| {
+        let pat = if who == "mm_bob" {
+            &bob_pat
+        } else {
+            &alice_pat
+        };
+        push_branch(
+            root.path().to_path_buf(),
+            base.clone(),
+            who,
+            pat.clone(),
+            who,
+            "proj",
+            branch,
+            files,
+        )
+    };
+    push("mm_bob", "main", &["fork.txt"]).await;
+    push("mm_alice", "watched", &["watched.txt"]).await;
+
+    // Within one repository the two are the same branch, however it is spelt.
+    let pulls = format!("{repo}/pulls");
+    for head in ["main", "mm_alice:main"] {
+        let body = serde_json::json!({ "title": "t", "head": head, "base": "main" });
+        let (status, body) = post(pulls.clone(), &alice, body).await;
+        assert_eq!(status, 400, "{head}: {body}");
+    }
+    for head in ["mm_bob:main", "watched"] {
+        let body = serde_json::json!({ "title": head, "head": head, "base": "main" });
+        let (status, body) = post(pulls.clone(), &bob, body).await;
+        assert_eq!(status, 201, "{head}: {body}");
+    }
+    let opened = get(format!("{pulls}/1")).await;
+    assert_eq!(opened["head_branch"], "main", "{opened}");
+    assert_eq!(opened["head_repository"], "mm_bob/proj", "{opened}");
+    // A token for the base alone does not reach the fork, public as it is.
+    let (status, issued) = post(
+        format!("{base}/api/v1/users/tokens"),
+        &alice,
+        serde_json::json!({
+            "name": "base only", "scopes": "repo", "repositories": ["mm_alice/proj"],
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{issued}");
+    let confined = issued["token"].as_str().unwrap();
+    let (status, shown) = api(reqwest::Method::GET, format!("{pulls}/1"), confined, None).await;
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown["head_branch"], "main", "{shown}");
+    assert_eq!(shown["head_repository"].as_str(), None, "{shown}");
+    let head = tip("mm_bob/proj.git", "main").unwrap();
+    assert_eq!(opened["head_sha"], head.as_str(), "{opened}");
+    let diff = get(format!("{pulls}/1/diff")).await;
+    assert_eq!(diff["stats"]["files_changed"], 1, "{diff}");
+    assert_eq!(diff["files_changed"][0]["path"], "fork.txt", "{diff}");
+
+    let head_becomes = |number: i64, wanted: String| {
+        let url = format!("{pulls}/{number}");
+        let get = &get;
+        async move {
+            for _ in 0..600 {
+                if get(url.clone()).await["head_sha"] == wanted.as_str() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("the head of #{number} never became {wanted}");
+        }
+    };
+    // One push of both: what follows it goes through its branches in turn, so
+    // that once #2 has its new head, `main` has been seen to.
+    let work = root.path().join("mm_alice-mm_alice-proj-watched");
+    git_ok(&work, "mm_alice", &["checkout", "-q", "main"]);
+    std::fs::write(work.join("base.txt"), "base\n").unwrap();
+    git_ok(&work, "mm_alice", &["add", "base.txt"]);
+    git_ok(&work, "mm_alice", &["commit", "-q", "-m", "base"]);
+    git_ok(&work, "mm_alice", &["checkout", "-q", "watched"]);
+    git_ok(
+        &work,
+        "mm_alice",
+        &["commit", "-q", "--allow-empty", "-m", "more"],
+    );
+    git_ok(
+        &work,
+        "mm_alice",
+        &["push", "-q", "origin", "main", "watched"],
+    );
+    head_becomes(2, tip("mm_alice/proj.git", "watched").unwrap()).await;
+    let after_push = get(format!("{pulls}/1")).await;
+    assert_eq!(after_push["head_sha"], head.as_str(), "{after_push}");
+    assert_eq!(after_push["state"], "open", "{after_push}");
+    let diff = get(format!("{pulls}/1/diff")).await;
+    assert_eq!(diff["files_changed"][0]["path"], "fork.txt", "{diff}");
+    assert_eq!(diff["stats"]["files_changed"], 1, "{diff}");
+
+    // The fork's own `main` is what moves it.
+    let fork_work = root.path().join("mm_bob-mm_bob-proj-main");
+    std::fs::write(fork_work.join("more.txt"), "more\n").unwrap();
+    git_ok(&fork_work, "mm_bob", &["add", "more.txt"]);
+    git_ok(&fork_work, "mm_bob", &["commit", "-q", "-m", "more"]);
+    git_ok(
+        &fork_work,
+        "mm_bob",
+        &["push", "-q", "origin", "main", "main:refs/heads/dev"],
+    );
+    let head = tip("mm_bob/proj.git", "main").unwrap();
+    head_becomes(1, head.clone()).await;
+
+    // Another branch is what the fork opens with, so that its `main` may go.
+    let (status, body) = api(
+        reqwest::Method::PATCH,
+        fork,
+        &bob,
+        Some(serde_json::json!({ "default_branch": "dev" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let base_tip = tip("mm_alice/proj.git", "main").unwrap();
+    let (status, merged) = post(
+        format!("{pulls}/1/merge"),
+        &bob,
+        serde_json::json!({ "strategy": "merge", "head_sha": head, "delete_head_branch": true }),
+    )
+    .await;
+    assert_eq!(status, 200, "{merged}");
+    assert_eq!(merged["head_branch_deleted"], true, "{merged}");
+    assert_eq!(tip("mm_bob/proj.git", "main"), None);
+    assert_eq!(tip("mm_bob/proj.git", "dev"), Some(head.clone()));
+    let merge_commit = tip("mm_alice/proj.git", "main").expect("the base keeps its main");
+    let parents = git_ok(
+        &repo_root.join("mm_alice/proj.git"),
+        "mm_alice",
+        &["show", "-s", "--format=%P", &merge_commit],
+    );
+    assert_eq!(parents, format!("{base_tip} {head}"));
 }

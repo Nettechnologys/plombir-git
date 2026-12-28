@@ -1001,6 +1001,8 @@
     "meta": "#{number} 由 {author} 于 {date} 创建",
     "draft": "草稿",
     "mark_ready": "标记为可审查",
+    "branch_of_a_fork": "{branch}（来自复刻）",
+    "milestones_unavailable": "无法加载里程碑。",
     "convert_draft": "转为草稿",
     "state": {
       "open": "⑂ 开放",

@@ -11,6 +11,7 @@
   import ImportedBadge from '#lib/components/ImportedBadge.svelte';
   import ImportedPeople from '#lib/components/ImportedPeople.svelte';
   import Modal from '#lib/components/Modal.svelte';
+  import PullRequestMilestone from '#lib/components/PullRequestMilestone.svelte';
   import ThreadSubscription from '#lib/components/ThreadSubscription.svelte';
   import { pulls, reviews } from '#lib/api/client.svelte';
   import { confirmUser, getUser } from '#lib/stores/auth.svelte';
@@ -25,6 +26,7 @@
   import { createT, formatDate, formatTranslationFallback } from '#lib/i18n';
   import { focusHold } from '#lib/focusHold';
   import { revealHash } from '#lib/htmlUrlTargets';
+  import { headLabel } from '#lib/pullHeadRef';
   import { renderMarkdown } from '#lib/utils/markdown';
 
   const t = createT();
@@ -167,6 +169,7 @@
   // (`agent_written`, ADR-0001 D4). All get the button; the server decides
   // which heads it holds.
   let headIsFork = $derived(pr?.head_repo_id !== null && pr?.head_repo_id !== undefined);
+  let headName = $derived(pr ? headLabel(pr, (branch) => t('pulls.branch_of_a_fork', { branch })) : '');
   let headIsImported = $derived(pr?.head_is_external === true);
   let ciHoldText = $derived(
     headIsFork
@@ -561,10 +564,18 @@
     await runOnWhatIsShown(
       async (route) => {
         const next = await pulls.update(route.owner, route.repo, route.number, { draft: nextDraft });
-        if (isCurrentRoute(route)) pr = next;
+        // It answers with the row, without who wrote it.
+        if (isCurrentRoute(route)) pr = { ...pr, ...next };
       },
       (busy) => updatingDraft = busy,
     );
+  }
+
+  async function setMilestone(milestoneId: number | null) {
+    await runOnWhatIsShown(async (route) => {
+      const next = await pulls.update(route.owner, route.repo, route.number, { milestone_id: milestoneId });
+      if (isCurrentRoute(route)) pr = { ...pr, ...next };
+    });
   }
 
   async function approveForkCi() {
@@ -720,7 +731,7 @@
   async function handleMerge() {
     const strategy = mergeStrategy;
     const deleteBranch = deleteHeadBranch;
-    const branch = pr?.head_branch ?? '';
+    const branch = headName;
     const head = seenHead;
     if (!head) return;
     await runOnWhatIsShown(
@@ -785,7 +796,7 @@
       async (route) => {
         const next = await pulls.disableAutoMerge(route.owner, route.repo, route.number);
         if (!isCurrentRoute(route)) return;
-        pr = next;
+        pr = { ...pr, ...next };
         autoMergeReason = '';
       },
       (busy) => managingAutoMerge = busy,
@@ -921,7 +932,7 @@
             {aroundAuthor(t('pulls.opened_by_author', { date: formatDate(pr.created_at) }))[0]}<strong>{pr.author || t('common.unknown')}</strong><BotBadge owner={pr.author_bot_owner} /><ImportedBadge login={pr.original_author} service={pr.original_service} />{aroundAuthor(t('pulls.opened_by_author', { date: formatDate(pr.created_at) }))[1]}
           </span>
           <span class="branch-pair">
-            <span class="branch-label">{pr.head_branch}</span>
+            <span class="branch-label">{headName}</span>
             →
             <span class="branch-label">{pr.base_branch}</span>
           </span>
@@ -961,6 +972,15 @@
       {#if activeTab === 'conversation'}
         <div class="conversation">
           <ThreadSubscription {owner} {repo} kind="pulls" {number} {reads} />
+          <PullRequestMilestone
+            {owner}
+            {repo}
+            milestoneId={pr.milestone_id ?? null}
+            canWrite={permission.canWrite}
+            disabled={mutationBusy || loading}
+            {reads}
+            choose={setMilestone}
+          />
           <section class="reviewers-box">
             <h3>{t('pulls.reviewers.title')}</h3>
             {#if requestedReviewers.length === 0}
@@ -1101,7 +1121,7 @@
                 </div>
                 <label class="delete-head-option">
                   <input type="checkbox" class="delete-head-branch" bind:checked={deleteHeadBranch} disabled={mutationBusy || merging} />
-                  <span>{t('pulls.merge.delete_head_branch', { branch: pr.head_branch })}</span>
+                  <span>{t('pulls.merge.delete_head_branch', { branch: headName })}</span>
                 </label>
               {/if}
             </div>
