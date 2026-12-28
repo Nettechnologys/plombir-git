@@ -11818,7 +11818,18 @@ mod matrix_tests {
     /// database write.
     #[test]
     fn invalid_gitea_runs_on_forms_fail_before_a_weakened_job_exists() {
-        for runs_on in ["42", "true", "{}", "null", "[]", "[self-hosted, 42]"] {
+        for runs_on in [
+            "42",
+            "true",
+            "{}",
+            "null",
+            "[]",
+            "[self-hosted, 42]",
+            "{ group: large }",
+            "{ group: large, labels: linux }",
+            "{ labels: [] }",
+            "{ labels: { labels: linux } }",
+        ] {
             let workflow = format!(
                 "on: push\njobs:\n  deploy:\n    runs-on: {runs_on}\n    steps:\n      - run: echo deploy\n"
             );
@@ -11852,6 +11863,12 @@ mod matrix_tests {
             ("ubuntu-latest", vec!["ubuntu-latest".to_string()]),
             (
                 "[self-hosted, linux]",
+                vec!["self-hosted".to_string(), "linux".to_string()],
+            ),
+            // card_4d7d0a196b55: the same two in a block.
+            ("{ labels: linux }", vec!["linux".to_string()]),
+            (
+                "{ labels: [self-hosted, linux] }",
                 vec!["self-hosted".to_string(), "linux".to_string()],
             ),
         ] {
@@ -14053,6 +14070,52 @@ mod trigger_filter_tests {
                     .expect("read workflows"),
                 expected,
                 "{ref_name} against `branches: [main]` + `tags: ['v*']`"
+            );
+        }
+    }
+
+    /// card_4d7d0a196b55: GitHub takes a single pattern without a list around it.
+    #[test]
+    fn an_event_filter_may_be_a_single_pattern() {
+        for (filters, runs_on, not_on) in [
+            ("branches: main", "refs/heads/main", "refs/heads/other"),
+            (
+                "branches-ignore: 'wip/*'",
+                "refs/heads/main",
+                "refs/heads/wip/a",
+            ),
+            ("tags: 'v*'", "refs/tags/v1", "refs/tags/nightly"),
+            ("tags-ignore: 'v*-rc*'", "refs/tags/v1", "refs/tags/v1-rc1"),
+        ] {
+            let (temp, sha) = commit_repo(&[(
+                ".gitea/workflows/main.yml",
+                &workflow(&format!("  push:\n    {filters}\n")),
+            )]);
+            for (ref_name, expected) in [(runs_on, true), (not_on, false)] {
+                assert_eq!(
+                    workflow_matches_event_at(temp.path(), &sha, "push", ref_name, None)
+                        .unwrap_or_else(|error| panic!("{filters}: {error:#}")),
+                    expected,
+                    "{ref_name} against `{filters}`"
+                );
+            }
+        }
+        // The commit changes the workflow itself and nothing else.
+        for (filters, expected) in [
+            ("paths: '.gitea/**'", true),
+            ("paths: 'src/**'", false),
+            ("paths-ignore: '.gitea/**'", false),
+            ("paths-ignore: 'src/**'", true),
+        ] {
+            let (temp, sha) = commit_repo(&[(
+                ".gitea/workflows/main.yml",
+                &workflow(&format!("  push:\n    {filters}\n")),
+            )]);
+            assert_eq!(
+                workflow_matches_event_at(temp.path(), &sha, "push", "refs/heads/main", None)
+                    .unwrap_or_else(|error| panic!("{filters}: {error:#}")),
+                expected,
+                "`{filters}`"
             );
         }
     }

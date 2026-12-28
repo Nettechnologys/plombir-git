@@ -18,11 +18,15 @@ use std::collections::BTreeMap;
 /// Every scope GitHub's `permissions:` accepts.
 pub(crate) const KNOWN_SCOPES: &[&str] = &[
     "actions",
+    "artifact-metadata",
     "attestations",
     "checks",
+    "code-quality",
     "contents",
+    "copilot-requests",
     "deployments",
     "discussions",
+    "drives",
     "id-token",
     "issues",
     "models",
@@ -32,6 +36,7 @@ pub(crate) const KNOWN_SCOPES: &[&str] = &[
     "repository-projects",
     "security-events",
     "statuses",
+    "vulnerability-alerts",
 ];
 
 /// One scope's level.
@@ -162,6 +167,17 @@ mod tests {
     fn a_declaration_narrows_the_token_and_a_write_it_cannot_do_is_refused() {
         assert_eq!(parse("contents: read").unwrap().token_scopes(), "repo:read");
         assert_eq!(parse("{}").unwrap().token_scopes(), "");
+        // card_4d7d0a196b55: scopes GitHub has added since.
+        for scope in [
+            "artifact-metadata",
+            "code-quality",
+            "copilot-requests",
+            "drives",
+            "vulnerability-alerts",
+        ] {
+            let declared = parse(&format!("contents: read\n{scope}: none")).unwrap();
+            assert_eq!(declared.token_scopes(), "repo:read", "{scope}");
+        }
         assert_eq!(
             parse("read-all").unwrap().token_scopes(),
             "repo:read packages:read"
@@ -184,6 +200,7 @@ issues: none"
             ("contents: write", "contents: write"),
             ("write-all", ": write"),
             ("pull-requests: write", "pull-requests: write"),
+            ("artifact-metadata: write", "artifact-metadata: write"),
             ("contents: admin", "permissions.contents must be"),
             (
                 "secrets: read",
