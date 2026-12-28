@@ -211,6 +211,7 @@ pub mod m20261226_000020_untouched_sso_providers;
 pub mod m20261226_000021_milestones_that_are_gone;
 pub mod m20261226_000022_live_log_next;
 pub mod m20261227_000001_comment_reactions;
+pub mod m20261228_000001_repository_purges;
 #[cfg(test)]
 mod occupied_names_tests;
 mod resumable;
@@ -548,6 +549,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261226_000021_milestones_that_are_gone::Migration),
             Box::new(m20261226_000022_live_log_next::Migration),
             Box::new(m20261227_000001_comment_reactions::Migration),
+            Box::new(m20261228_000001_repository_purges::Migration),
         ]
     }
 }

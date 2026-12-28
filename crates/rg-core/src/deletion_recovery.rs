@@ -1019,6 +1019,9 @@ pub struct RecoveryReport {
     /// Account and organization deletions that could not be finished: the
     /// namespace is open again, with whatever had not been deleted yet.
     pub reopened_retirements: usize,
+    /// Repositories gone with their account whose issues and pull requests were
+    /// still to be deleted.
+    pub purged_repositories: usize,
     /// Operations that are, or may be, still under way.
     pub retained: usize,
     /// Entries the pass could not read, could not decide, or could not finish.
@@ -1367,7 +1370,53 @@ async fn run_pass(
         );
         report.failed += 1;
     }
+    // Nobody misses these, and there can be many: a start does not wait for them.
+    if !matches!(mode, Mode::Start(_)) {
+        purge_deleted_repositories(db, &storage, &mut pass, &mut report).await;
+    }
     report
+}
+
+/// Go on deleting what the repositories of deleted accounts left
+/// ([`crate::repo::purge`]).
+async fn purge_deleted_repositories(
+    db: &rg_db::DatabaseConnection,
+    storage: &dyn BlobStorage,
+    pass: &mut RecoveryPass<'_>,
+    report: &mut RecoveryReport,
+) {
+    let repositories = match rg_db::ops::repository_purge_ops::pending(db).await {
+        Ok(repositories) => repositories,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "could not list the deleted repositories whose issues and pull requests are still \
+                 to be deleted"
+            );
+            report.failed += 1;
+            return;
+        }
+    };
+    for repo_id in repositories {
+        let key = format!("purge {repo_id}");
+        if pass.is_put_off(&key) {
+            continue;
+        }
+        match crate::repo::purge::purge(db, pass.repo_root, storage, repo_id).await {
+            Ok(true) => report.purged_repositories += 1,
+            Ok(false) => report.retained += 1,
+            Err(error) => {
+                tracing::warn!(
+                    repo_id,
+                    error = %format!("{error:#}"),
+                    "could not delete all that a deleted repository left; a later pass goes on \
+                     with it"
+                );
+                pass.put_off(&key);
+                report.failed += 1;
+            }
+        }
+    }
 }
 
 /// Release what servers that are gone had leased: the publication of LFS objects

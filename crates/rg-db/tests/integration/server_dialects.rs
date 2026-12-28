@@ -2696,3 +2696,165 @@ async fn reactions_go_with_what_they_hang_on_on_every_backend() {
         .expect("delete the account"));
     assert_eq!((left(user_id).await, left(leaves).await), (4, 0));
 }
+
+/// card_ff84ff3e3a40: an account takes the rows of its repositories along, and the
+/// issues and pull requests in them go in portions after it. Whoever goes on with it
+/// needs to know no more than the name the deletion left. The deleted repository of an
+/// account that stays keeps everything.
+#[tokio::test]
+async fn what_the_repositories_of_a_deleted_account_left_goes_in_portions_on_every_backend() {
+    use rg_db::ops::{repo_ops, repository_purge_ops};
+    use rg_db::sea_orm::PaginatorTrait;
+
+    let theirs = fixture().await;
+    let db = &theirs.db;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let name = format!("stays{}", &suffix[..10]);
+    let stays = user_ops::create_user(db, &name, &format!("{name}@example.com"), "", "Stays")
+        .await
+        .expect("create the account that stays")
+        .id;
+    let created_at = chrono::Utc::now();
+    let kept = repo_ops::create(
+        db,
+        repository::ActiveModel {
+            owner_id: Set(stays),
+            name: Set(name),
+            is_private: Set(false),
+            default_branch: Set("main".to_string()),
+            stars_count: Set(0),
+            forks_count: Set(0),
+            created_at: Set(created_at),
+            updated_at: Set(created_at),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create the repository of the account that stays")
+    .id;
+    let mut threads = Vec::new();
+    for (author, repo_id, comments) in [(theirs.user_id, theirs.repo_id, 5), (stays, kept, 1)] {
+        let mut rows = Vec::new();
+        for number in 1..=3 {
+            rows.push(two_comments(db, repo_id, author, number).await);
+        }
+        let now = chrono::Utc::now();
+        for _ in 1..comments {
+            issue_comment::ActiveModel {
+                issue_id: Set(rows[0][0]),
+                author_id: Set(author),
+                body: Set("words".to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("comment on the issue again");
+        }
+        // Somebody else is told of it, and that row does not go with the account.
+        notification::ActiveModel {
+            user_id: Set(stays),
+            event_type: Set("issue".to_string()),
+            title: Set("Reactions".to_string()),
+            repo_id: Set(Some(repo_id)),
+            is_read: Set(false),
+            created_at: Set(now),
+            subject_type: Set(Some("issue".to_string())),
+            subject_id: Set(Some(rows[0][0])),
+            email_pending: Set(false),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("notify the other account");
+        repo_ops::soft_delete_unless_mirror_syncing(db, repo_id, now)
+            .await
+            .expect("delete the repository");
+        threads.push(rows);
+    }
+    let left = |of: usize| {
+        let db = theirs.db.clone();
+        let rows = threads[of].clone();
+        let repo_id = [theirs.repo_id, kept][of];
+        async move {
+            let [issues, _, pulls, remarks] =
+                [0, 1, 2, 3].map(|kind| rows.iter().map(|row| row[kind]).collect::<Vec<_>>());
+            [
+                issue_comment::Entity::find()
+                    .filter(issue_comment::Column::IssueId.is_in(issues.clone()))
+                    .count(&db)
+                    .await,
+                issue::Entity::find()
+                    .filter(issue::Column::Id.is_in(issues))
+                    .count(&db)
+                    .await,
+                review_comment::Entity::find()
+                    .filter(review_comment::Column::Id.is_in(remarks))
+                    .count(&db)
+                    .await,
+                pr_review::Entity::find()
+                    .filter(pr_review::Column::PrId.is_in(pulls.clone()))
+                    .count(&db)
+                    .await,
+                pull_request::Entity::find()
+                    .filter(pull_request::Column::Id.is_in(pulls))
+                    .count(&db)
+                    .await,
+                notification::Entity::find()
+                    .filter(notification::Column::RepoId.eq(repo_id))
+                    .count(&db)
+                    .await,
+            ]
+            .map(|count| count.expect("count what is left"))
+        }
+    };
+
+    assert!(user_ops::delete_by_id(&theirs.db, theirs.user_id)
+        .await
+        .expect("delete the account"));
+    assert!(repo_ops::find_by_id(&theirs.db, theirs.repo_id)
+        .await
+        .expect("read the repository")
+        .is_none());
+    assert_eq!(left(0).await, [7, 3, 3, 3, 3, 1], "nothing has gone yet");
+
+    // Two at a time, and each portion is there before the next one is asked for.
+    let mut seen = Vec::new();
+    while repository_purge_ops::delete_portion(&theirs.db, theirs.repo_id, 2)
+        .await
+        .expect("delete a portion")
+    {
+        assert!(repository_purge_ops::pending(&theirs.db)
+            .await
+            .expect("list what is to be done")
+            .contains(&theirs.repo_id));
+        seen.push(left(0).await);
+        assert!(seen.len() < 20, "it does not come to an end: {seen:?}");
+    }
+    assert_eq!(
+        seen,
+        [
+            [5, 3, 3, 3, 3, 1],
+            [3, 3, 3, 3, 3, 1],
+            [1, 3, 3, 3, 3, 1],
+            [0, 3, 3, 3, 3, 1],
+            [0, 1, 3, 3, 3, 1],
+            [0, 0, 3, 3, 3, 1],
+            [0, 0, 1, 3, 3, 1],
+            [0, 0, 0, 3, 3, 1],
+            [0, 0, 0, 1, 1, 1],
+            [0, 0, 0, 0, 0, 1],
+            [0, 0, 0, 0, 0, 0],
+        ]
+    );
+    repository_purge_ops::finish(&theirs.db, theirs.repo_id)
+        .await
+        .expect("finish");
+    let pending = repository_purge_ops::pending(&theirs.db)
+        .await
+        .expect("list what is to be done");
+    assert!(!pending.contains(&theirs.repo_id) && !pending.contains(&kept));
+    // Three of its own comments, and nothing of it has gone.
+    assert_eq!(left(1).await, [3, 3, 3, 3, 3, 1]);
+}
