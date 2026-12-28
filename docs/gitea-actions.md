@@ -353,7 +353,8 @@ jobs:
 
 ### Event filters
 
-Six keys, on any of the event mappings:
+Six keys, on any of the event mappings, each a list of patterns or a single one
+(`branches: main`):
 
 ```yaml
 on:
@@ -566,7 +567,7 @@ See [Values are text](#values-are-text).
 | Key | Type | Meaning |
 |-----|------|---------|
 | `name` | string | What the job page shows the job under, beside its id — the id still addresses it in `needs:` and everywhere else. May read `matrix.NAME`, `github.*`, `inputs.NAME` and `github.event.inputs.NAME`, resolved for each matrix variant (`Build on ${{ matrix.os }}` → `Build on linux`); any other expression is refused by name, and so is a resolved name past 255 characters. One that resolves empty shows the id. On a job that calls a reusable workflow it must be a literal, and heads each job it brings: `Shared / Deploy`. |
-| `runs-on` | string or non-empty list of strings | Runner labels required to pick the job up. |
+| `runs-on` | string, non-empty list of strings, or `{ labels: … }` with either | Runner labels required to pick the job up. `group` beside `labels` is refused by name: runners have no groups here. |
 | `steps` | list | The job's work. See [Steps](#steps). |
 | `needs` | string or list of strings | Jobs that must finish first. |
 | `if` | string | Condition evaluated before the job is scheduled — for a job with `needs:`, once they have finished. See [`if:`](#if). |

@@ -355,17 +355,33 @@ impl<'de> Deserialize<'de> for GiteaInputValue {
     }
 }
 
-/// Event filter with optional branch/tag/path filtering.
+/// Event filter with optional branch/tag/path filtering, each a list of patterns
+/// or a single one.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct EventFilter {
+    #[serde(default, deserialize_with = "deserialize_optional_string_or_vec")]
     pub branches: Option<Vec<String>>,
-    #[serde(rename = "branches-ignore")]
+    #[serde(
+        rename = "branches-ignore",
+        default,
+        deserialize_with = "deserialize_optional_string_or_vec"
+    )]
     pub branches_ignore: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_string_or_vec")]
     pub tags: Option<Vec<String>>,
-    #[serde(rename = "tags-ignore")]
+    #[serde(
+        rename = "tags-ignore",
+        default,
+        deserialize_with = "deserialize_optional_string_or_vec"
+    )]
     pub tags_ignore: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_string_or_vec")]
     pub paths: Option<Vec<String>>,
-    #[serde(rename = "paths-ignore")]
+    #[serde(
+        rename = "paths-ignore",
+        default,
+        deserialize_with = "deserialize_optional_string_or_vec"
+    )]
     pub paths_ignore: Option<Vec<String>>,
     /// Keys the compatibility layer cannot honour.
     ///
@@ -1179,8 +1195,10 @@ fn keys_a_call_cannot_carry(job: &GiteaJob) -> Vec<&'static str> {
     .collect()
 }
 
-/// The two `runs-on` forms Plombir Git can preserve without weakening runner
+/// The `runs-on` forms Plombir Git can preserve without weakening runner
 /// selection: one label, or a non-empty list in which every entry is a label.
+/// Either may stand under `labels:`, as on GitHub, without the `group:` GitHub
+/// takes beside it: there are no groups of runners here.
 #[derive(Debug, Clone)]
 pub enum GiteaRunsOn {
     Label(String),
@@ -1190,6 +1208,20 @@ pub enum GiteaRunsOn {
 impl GiteaRunsOn {
     fn from_yaml(value: serde_json::Value) -> std::result::Result<Self, String> {
         match value {
+            serde_json::Value::Object(mut block) => {
+                let labels = block.remove("labels");
+                if let Some(key) = block.keys().next() {
+                    return Err(format!(
+                        "runs-on.{key} is not supported: a runner is chosen by its labels alone"
+                    ));
+                }
+                match labels {
+                    Some(labels) if !labels.is_object() => Self::from_yaml(labels),
+                    _ => {
+                        Err("runs-on.labels must be a string or a non-empty list of strings".into())
+                    }
+                }
+            }
             serde_json::Value::String(label) => Ok(Self::Label(label)),
             serde_json::Value::Array(labels) if labels.is_empty() => {
                 Err("runs-on must be a string or a non-empty list of strings".into())
