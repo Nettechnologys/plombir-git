@@ -46,11 +46,13 @@ pub async fn ready_deferred_conditions(
     db: &DatabaseConnection,
     repo_id: i64,
 ) -> Result<Vec<pipeline_job::Model>> {
-    pipeline_ops::active_pending_jobs_query(repo_id)
+    let mut held = pipeline_ops::active_pending_jobs_query(repo_id)
         .filter(pipeline_job::Column::DeferredCondition.is_not_null())
         .all(db)
         .await
-        .context("db: find held jobs")
+        .context("db: find held jobs")?;
+    held.sort_by_key(pipeline_job::Model::place);
+    Ok(held)
 }
 
 /// The repositories with a job the server has yet to decide or expand
@@ -81,13 +83,15 @@ pub async fn deferred_conditions_in_stage(
     db: &impl ConnectionTrait,
     stage_id: i64,
 ) -> Result<Vec<pipeline_job::Model>> {
-    pipeline_job::Entity::find()
+    let mut held = pipeline_job::Entity::find()
         .filter(pipeline_job::Column::StageId.eq(stage_id))
         .filter(pipeline_job::Column::Status.eq("pending"))
         .filter(pipeline_job::Column::DeferredCondition.is_not_null())
         .all(db)
         .await
-        .context("db: find the stage's held jobs")
+        .context("db: find the stage's held jobs")?;
+    held.sort_by_key(pipeline_job::Model::place);
+    Ok(held)
 }
 
 /// What came of [`release_deferred_job`].

@@ -106,7 +106,7 @@ deploy:
 
 | Key | Type | Meaning |
 |-----|------|---------|
-| `stages` | list of strings | Stage names, in execution order. Jobs of one stage run together; the next stage starts when the previous one finishes. Optional — see the note below. |
+| `stages` | list of strings | Stage names, in execution order. Jobs of one stage run together; the next stage starts when the previous one finishes. Jobs of a stage are started and shown in the order of the file. Optional — see the note below. |
 | `concurrency` | block | Serializes or cancels pipelines that share a group. See [Concurrency](#concurrency). |
 | *anything else* | block | A **job**. The key is the job's name and the value is a [job block](#jobs). |
 
@@ -684,6 +684,8 @@ test:
 
 - Each variant is named after the job plus its coordinates, e.g.
   `test [features=default, os=linux]`.
+- The variants run and are shown in the order of the file, the last dimension
+  changing fastest; the names list the coordinates by the alphabet.
 - Each dimension is exported to the script upper-cased and prefixed:
   `MATRIX_OS`, `MATRIX_FEATURES`; a `-` in the key becomes `_`, so
   `node-version` is `MATRIX_NODE_VERSION`. The job's own `variables` are present

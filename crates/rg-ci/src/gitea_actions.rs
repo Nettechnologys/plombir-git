@@ -30,6 +30,8 @@ use rg_process::step_text::{EnvReads, TextPiece};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use indexmap::IndexMap;
+
 use crate::config::{
     ActionExpression, ActionJobTemplates, ActionPlace, ActionTemplate, ActionTemplatePart,
     ArtifactsConfig, AtRunTime, CacheConfig, CiConfig, ConcurrencyConfig, DecidedAction, JobConfig,
@@ -53,8 +55,8 @@ pub struct GiteaWorkflow {
     /// Event triggers.
     pub on: WorkflowTriggers,
 
-    /// Job definitions.
-    pub jobs: HashMap<String, GiteaJob>,
+    /// Job definitions, in the order of the file.
+    pub jobs: IndexMap<String, GiteaJob>,
 
     /// Concurrency control (optional): a mapping, or its group alone.
     #[serde(default, deserialize_with = "deserialize_concurrency")]
@@ -788,6 +790,7 @@ fn evaluate_run_expression(
         None => read,
     };
     Ok(rg_process::ci_condition::evaluate_value(&read, &run.github)
+        .map(|(value, _)| value)
         .map_err(|error| format!("{error:#}")))
 }
 
@@ -1422,8 +1425,8 @@ fn deserialize_matrix<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let raw = serde_json::Value::deserialize(deserializer)?;
-    crate::matrix::MatrixSpec::parse(&raw)
+    crate::matrix::Written::deserialize(deserializer)?
+        .spec()
         .map(Some)
         .map_err(|(at, reason)| serde::de::Error::custom(format!("strategy.matrix{at} {reason}")))
 }
@@ -4415,7 +4418,7 @@ impl GiteaWorkflow {
         let stages: Vec<String> = (0..=max_stage).map(|i| format!("stage-{}", i)).collect();
 
         // Convert each job
-        let mut job_configs: HashMap<String, JobConfig> = HashMap::new();
+        let mut job_configs: IndexMap<String, JobConfig> = IndexMap::new();
         for (name, job) in &self.jobs {
             // The caller refuses the workflow for it.
             if self.budget.check().is_err() {
@@ -5344,7 +5347,7 @@ struct UngivenInputs {
 const CALL_COST: usize = 4096;
 
 /// The jobs of `workflow` with those of every call in the place of the calling
-/// job, and what each of its calls leaves.
+/// job, in the order of the called file, and what each of its calls leaves.
 fn expand_reusable_jobs(
     workflow: &GiteaWorkflow,
     root: &GiteaWorkflow,
@@ -5353,11 +5356,11 @@ fn expand_reusable_jobs(
     run: &RunValues<'_>,
     depth: usize,
     stack: &mut Vec<String>,
-) -> Result<(HashMap<String, GiteaJob>, NeededCalls)> {
+) -> Result<(IndexMap<String, GiteaJob>, NeededCalls)> {
     if depth > 4 {
         anyhow::bail!("reusable workflow nesting exceeds the maximum depth of 4");
     }
-    let mut jobs = HashMap::new();
+    let mut jobs = IndexMap::new();
     let mut expansion: HashMap<String, Vec<String>> = HashMap::new();
     let mut left_by_calls = NeededCalls::new();
     let budget = &workflow.budget;
@@ -10290,7 +10293,11 @@ jobs:
             head_ref: String::new(),
             base_ref: String::new(),
         };
-        let job = workflow.to_ci_config(&ctx).jobs.remove("build").unwrap();
+        let job = workflow
+            .to_ci_config(&ctx)
+            .jobs
+            .swap_remove("build")
+            .unwrap();
         let variables = job.variables.expect("container env must become variables");
         assert_eq!(
             variables.get("RUSTFLAGS").map(String::as_str),

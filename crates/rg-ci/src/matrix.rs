@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -21,6 +22,101 @@ use crate::budget::Budget;
 
 /// GitHub's cap on the variants one matrix job expands to.
 pub(crate) const MAX_MATRIX_VARIANTS: usize = 256;
+
+/// A matrix mapping in the order it is written in. The order of the variants is
+/// made of it, as on GitHub: they go through the values of the last dimension
+/// first.
+pub(crate) type Matrix = IndexMap<String, Value>;
+
+/// What stands where a matrix does, read without losing its order: the mapping of
+/// a [`Value`] is sorted by its keys.
+pub(crate) enum Written {
+    Mapping(Matrix),
+    Other(Value),
+}
+
+impl Written {
+    /// [`MatrixSpec::parse`].
+    pub(crate) fn spec(&self) -> Result<MatrixSpec, (String, String)> {
+        match self {
+            Self::Mapping(entries) => MatrixSpec::of_entries(entries),
+            Self::Other(value) => MatrixSpec::parse(value),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Written {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Read;
+
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = Written;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a matrix")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> Result<Written, A::Error> {
+                let mut matrix = Matrix::new();
+                while let Some((key, value)) = entries.next_entry()? {
+                    matrix.insert(key, value);
+                }
+                Ok(Written::Mapping(matrix))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut items: A,
+            ) -> Result<Written, A::Error> {
+                let mut list = Vec::new();
+                while let Some(item) = items.next_element()? {
+                    list.push(item);
+                }
+                Ok(Written::Other(Value::Array(list)))
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<Written, E> {
+                Ok(Written::Other(text.into()))
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Written, E> {
+                Ok(Written::Other(value.into()))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Written, E> {
+                Ok(Written::Other(value.into()))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Written, E> {
+                Ok(Written::Other(value.into()))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Written, E> {
+                Ok(Written::Other(value.into()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Written, E> {
+                Ok(Written::Other(Value::Null))
+            }
+
+            fn visit_none<E>(self) -> Result<Written, E> {
+                Ok(Written::Other(Value::Null))
+            }
+
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Written, D::Error> {
+                Written::deserialize(deserializer)
+            }
+        }
+
+        deserializer.deserialize_any(Read)
+    }
+}
 
 /// `needs.<job>.outputs.<output>`, as `fromJSON(…)` reads it. `job` is the id
 /// the needing job's own file uses, which `needs_aliases` maps to the job in
@@ -51,6 +147,10 @@ pub(crate) struct MatrixExpression {
     pub(crate) reading: String,
     /// What it came to, or why it came to nothing.
     value: Option<Result<Value, String>>,
+    /// The keys of that value in the order they were written in, if it is a
+    /// mapping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    order: Vec<String>,
 }
 
 impl MatrixExpression {
@@ -64,6 +164,7 @@ impl MatrixExpression {
             reading: written.clone(),
             written,
             value: None,
+            order: Vec::new(),
         })
     }
 
@@ -75,8 +176,9 @@ impl MatrixExpression {
     ) {
         let value = rg_process::ci_condition::evaluate_value(&self.reading, context)
             .map_err(|error| format!("{error:#}"))
-            .and_then(|value| {
+            .and_then(|(value, order)| {
                 budget.text(value.to_string().len())?;
+                self.order = order;
                 Ok(value)
             });
         // Nobody reads it again, and it may hold what `value` holds.
@@ -90,6 +192,20 @@ impl MatrixExpression {
             Some(Err(reason)) => Err(format!("{self}: {reason}")),
             None => Err(format!("{self} has no value")),
         }
+    }
+
+    fn read_in_order(&self) -> Result<Written, String> {
+        Ok(match self.read()? {
+            Value::Object(mut entries) => {
+                let written = self.order.iter();
+                let mut matrix = written
+                    .filter_map(|key| entries.remove_entry(key))
+                    .collect::<Matrix>();
+                matrix.extend(entries);
+                Written::Mapping(matrix)
+            }
+            other => Written::Other(other),
+        })
     }
 }
 
@@ -127,8 +243,8 @@ pub(crate) enum MatrixSpec {
     Whole(NeedsOutput),
     /// `matrix: ${{ fromJSON(inputs.<name>) }}`.
     WholeFromRun(MatrixExpression),
-    /// A mapping, by key.
-    Entries(BTreeMap<String, MatrixEntry>),
+    /// A mapping, in the order of the file.
+    Entries(IndexMap<String, MatrixEntry>),
 }
 
 impl MatrixSpec {
@@ -141,27 +257,31 @@ impl MatrixSpec {
                 Some(MatrixEntry::FromRun(expression)) => Ok(Self::WholeFromRun(expression)),
                 _ => Err((String::new(), from_json_refusal(text))),
             },
-            Value::Object(entries) => {
-                let mut parsed = BTreeMap::new();
-                for (key, value) in entries {
-                    let entry = match value {
-                        Value::String(text) => MatrixEntry::parse(text)
-                            .ok_or_else(|| (format!(".{key}"), from_json_refusal(text)))?,
-                        value => {
-                            check_entry(key, value)
-                                .map_err(|(at, reason)| (format!(".{key}{at}"), reason))?;
-                            MatrixEntry::Value(value.clone())
-                        }
-                    };
-                    parsed.insert(key.clone(), entry);
-                }
-                Ok(Self::Entries(parsed))
-            }
+            Value::Object(entries) => Self::of_entries(entries),
             _ => Err((
                 String::new(),
                 "must be a mapping, or `${{ fromJSON(…) }}`".into(),
             )),
         }
+    }
+
+    fn of_entries<'e>(
+        entries: impl IntoIterator<Item = (&'e String, &'e Value)>,
+    ) -> Result<Self, (String, String)> {
+        let mut parsed = IndexMap::new();
+        for (key, value) in entries {
+            let entry = match value {
+                Value::String(text) => MatrixEntry::parse(text)
+                    .ok_or_else(|| (format!(".{key}"), from_json_refusal(text)))?,
+                value => {
+                    check_entry(key, value)
+                        .map_err(|(at, reason)| (format!(".{key}{at}"), reason))?;
+                    MatrixEntry::Value(value.clone())
+                }
+            };
+            parsed.insert(key.clone(), entry);
+        }
+        Ok(Self::Entries(parsed))
     }
 
     /// The expressions this matrix reads the run with.
@@ -280,14 +400,17 @@ impl MatrixSpec {
         texts
     }
 
-    /// The matrix as one JSON mapping, each `fromJSON` replaced by what
+    /// The matrix as one mapping, each `fromJSON` replaced by what
     /// `outputs` says the needed job left. `Err` names what could not be read.
     pub(crate) fn resolve(
         &self,
         outputs: impl Fn(&NeedsOutput) -> Option<String>,
-    ) -> Result<serde_json::Map<String, Value>, String> {
-        let read = |reference: &NeedsOutput| -> Result<Value, String> {
-            let text = outputs(reference).unwrap_or_default();
+    ) -> Result<Matrix, String> {
+        fn read<T: serde::de::DeserializeOwned>(
+            reference: &NeedsOutput,
+            text: Option<String>,
+        ) -> Result<T, String> {
+            let text = text.unwrap_or_default();
             if text.trim().is_empty() {
                 return Err(format!(
                     "`{reference}` is empty, so `fromJSON` has nothing to read"
@@ -295,33 +418,39 @@ impl MatrixSpec {
             }
             serde_json::from_str(&text)
                 .map_err(|error| format!("`{reference}` is not JSON: {error}"))
-        };
-        let whole = |source: String, value: Value| match value {
-            Value::Object(entries) => {
+        }
+        let whole = |source: String, value: Written| match value {
+            Written::Mapping(entries) => {
                 for (key, value) in &entries {
                     check_entry(key, value)
                         .map_err(|(at, reason)| format!("{source} → {key}{at} {reason}"))?;
                 }
                 Ok(entries)
             }
-            _ => Err(format!(
+            Written::Other(_) => Err(format!(
                 "{source} must be a JSON object of matrix dimensions"
             )),
         };
         match self {
-            Self::Whole(reference) => whole(format!("`{reference}`"), read(reference)?),
-            Self::WholeFromRun(expression) => whole(expression.to_string(), expression.read()?),
+            Self::Whole(reference) => whole(
+                format!("`{reference}`"),
+                read(reference, outputs(reference))?,
+            ),
+            Self::WholeFromRun(expression) => {
+                whole(expression.to_string(), expression.read_in_order()?)
+            }
             Self::Entries(entries) => {
-                let mut resolved = serde_json::Map::new();
+                let mut resolved = Matrix::new();
                 for (key, entry) in entries {
                     let (source, value) = match entry {
                         MatrixEntry::Value(value) => {
                             resolved.insert(key.clone(), value.clone());
                             continue;
                         }
-                        MatrixEntry::FromNeeds(reference) => {
-                            (format!("`{reference}`"), read(reference)?)
-                        }
+                        MatrixEntry::FromNeeds(reference) => (
+                            format!("`{reference}`"),
+                            read(reference, outputs(reference))?,
+                        ),
                         MatrixEntry::FromRun(expression) => {
                             (expression.to_string(), expression.read()?)
                         }
@@ -410,7 +539,9 @@ pub(crate) fn value_string(value: &Value) -> String {
     }
 }
 
-/// One variant: its coordinates in the order the variant is labelled with.
+/// One variant: its coordinates in the order the variant is labelled with, which
+/// is that of the names. A branch may ask for a check of that label, so it does not
+/// follow the file.
 pub(crate) type Combination = Vec<(String, Value)>;
 
 /// The type of a matrix value as a condition is told of it
@@ -425,7 +556,8 @@ pub(crate) fn value_type(value: &Value) -> &'static str {
 
 /// Expand a matrix mapping the way GitHub does.
 ///
-/// - The dimensions (every key but `include` / `exclude`) multiply out.
+/// - The dimensions (every key but `include` / `exclude`) multiply out, the last
+///   one written changing fastest.
 /// - `exclude` drops each combination one of its entries matches — partly is
 ///   enough: every key the entry names has to agree.
 /// - `include` adds each entry's keys to every original combination none of
@@ -435,10 +567,7 @@ pub(crate) fn value_type(value: &Value) -> &'static str {
 ///
 /// `Err` is the reason the matrix has no expansion: a dimension with no
 /// values, nothing left at all, or more than [`MAX_MATRIX_VARIANTS`].
-pub(crate) fn combinations(
-    matrix: &serde_json::Map<String, Value>,
-    budget: &Budget,
-) -> Result<Vec<Combination>, String> {
+pub(crate) fn combinations(matrix: &Matrix, budget: &Budget) -> Result<Vec<Combination>, String> {
     let list = |key: &str| -> Vec<&Value> {
         matrix
             .get(key)
@@ -450,7 +579,7 @@ pub(crate) fn combinations(
         .iter()
         .filter(|(key, _)| !matches!(key.as_str(), "include" | "exclude"))
         .map(|(key, _)| (key.as_str(), list(key)))
-        .collect::<BTreeMap<_, _>>();
+        .collect::<Vec<_>>();
     if let Some((key, _)) = dimensions.iter().find(|(_, values)| values.is_empty()) {
         return Err(format!("matrix dimension `{key}` has no values"));
     }
@@ -480,7 +609,10 @@ pub(crate) fn combinations(
         }
     }
 
-    let original = dimensions.keys().copied().collect::<BTreeSet<_>>();
+    let original = dimensions
+        .iter()
+        .map(|(key, _)| *key)
+        .collect::<BTreeSet<_>>();
     let mut extra = Vec::new();
     for include in list("include") {
         let Some(include) = include.as_object() else {
@@ -575,6 +707,9 @@ where
             })
             .collect();
     }
+    for combination in &mut product {
+        combination.sort_by(|(one, _), (other, _)| one.cmp(other));
+    }
     Ok(product)
 }
 
@@ -602,8 +737,8 @@ mod tests {
     use super::*;
 
     fn expand(yaml: &str) -> Result<Vec<Vec<(String, String)>>, String> {
-        let value: Value = rg_core::yaml::from_str(yaml).unwrap();
-        combinations(value.as_object().unwrap(), &Budget::default()).map(as_text)
+        let matrix: Matrix = rg_core::yaml::from_str(yaml).unwrap();
+        combinations(&matrix, &Budget::default()).map(as_text)
     }
 
     fn as_text(combinations: Vec<Combination>) -> Vec<Vec<(String, String)>> {
@@ -642,13 +777,13 @@ mod tests {
                     ("color", "pink"),
                     ("shape", "circle")
                 ]),
-                pairs(&[("animal", "cat"), ("fruit", "pear"), ("color", "pink")]),
                 pairs(&[
                     ("animal", "dog"),
                     ("fruit", "apple"),
                     ("color", "green"),
                     ("shape", "circle")
                 ]),
+                pairs(&[("animal", "cat"), ("fruit", "pear"), ("color", "pink")]),
                 pairs(&[("animal", "dog"), ("fruit", "pear"), ("color", "green")]),
                 pairs(&[("fruit", "banana")]),
                 pairs(&[("animal", "cat"), ("fruit", "banana")]),
@@ -789,6 +924,36 @@ mod tests {
                 pairs(&[("os", "mac")]),
             ]
         );
+    }
+
+    /// The last dimension written changes fastest, wherever the matrix is written.
+    #[test]
+    fn variants_are_in_the_order_the_matrix_is_written_in() {
+        let json = r#"{"os": ["windows", "linux"], "arch": ["x64", "arm"]}"#;
+        let expected = [
+            pairs(&[("arch", "x64"), ("os", "windows")]),
+            pairs(&[("arch", "arm"), ("os", "windows")]),
+            pairs(&[("arch", "x64"), ("os", "linux")]),
+            pairs(&[("arch", "arm"), ("os", "linux")]),
+        ];
+        let whole = |text: &str| MatrixSpec::parse(&Value::String(text.into())).unwrap();
+        let mut of_the_run = whole("${{ fromJSON(inputs.m) }}");
+        for expression in of_the_run.expressions_mut() {
+            expression.reading = format!("fromJSON('{json}')");
+            expression.settle(&Default::default(), &Budget::default());
+        }
+        let stored = serde_json::to_string(&of_the_run).unwrap();
+        let written: Written = rg_core::yaml::from_str(json).unwrap();
+        for (from, spec) in [
+            ("the file", written.spec().unwrap()),
+            ("a needed job", whole("${{ fromJSON(needs.a.outputs.m) }}")),
+            ("the run", of_the_run),
+            ("the database", serde_json::from_str(&stored).unwrap()),
+        ] {
+            let matrix = spec.resolve(|_| Some(json.into())).unwrap();
+            let made = combinations(&matrix, &Budget::default()).unwrap();
+            assert_eq!(as_text(made), expected, "{from}");
+        }
     }
 
     #[test]

@@ -391,6 +391,7 @@ pub async fn create_job(
         environment_id: Set(None),
         environment_name: Set(None),
         environment_url: Set(None),
+        in_place_of: Set(None),
         image: Set(image.map(|s| s.to_string())),
         status: Set(if when_condition == "manual" {
             "manual".to_string()
@@ -1273,11 +1274,13 @@ pub async fn list_jobs_by_stage(
     db: &impl ConnectionTrait,
     stage_id: i64,
 ) -> Result<Vec<pipeline_job::Model>> {
-    pipeline_job::Entity::find()
+    let mut jobs = pipeline_job::Entity::find()
         .filter(pipeline_job::Column::StageId.eq(stage_id))
         .all(db)
         .await
-        .context("db: list jobs by stage")
+        .context("db: list jobs by stage")?;
+    jobs.sort_by_key(pipeline_job::Model::place);
+    Ok(jobs)
 }
 
 /// Fields used by the frequently polled pipeline detail. The log column is
@@ -1285,6 +1288,7 @@ pub async fn list_jobs_by_stage(
 #[derive(Debug, FromQueryResult)]
 pub struct PipelineJobSummary {
     pub id: i64,
+    pub in_place_of: Option<i64>,
     pub stage_id: i64,
     pub name: String,
     pub display_name: Option<String>,
@@ -1312,13 +1316,14 @@ pub async fn list_job_summaries_by_stage_ids(
     if stage_ids.is_empty() {
         return Ok(Vec::new());
     }
-    job_summaries_query()
+    let mut jobs = job_summaries_query()
         .filter(pipeline_job::Column::StageId.is_in(stage_ids.iter().copied()))
-        .order_by_asc(pipeline_job::Column::Id)
         .into_model::<PipelineJobSummary>()
         .all(db)
         .await
-        .context("db: list pipeline job summaries")
+        .context("db: list pipeline job summaries")?;
+    jobs.sort_by_key(|job| (job.in_place_of.unwrap_or(job.id), job.id));
+    Ok(jobs)
 }
 
 pub async fn get_job_summary(
@@ -1338,6 +1343,7 @@ fn job_summaries_query() -> Select<pipeline_job::Entity> {
         .select_only()
         .columns([
             pipeline_job::Column::Id,
+            pipeline_job::Column::InPlaceOf,
             pipeline_job::Column::StageId,
             pipeline_job::Column::Name,
             pipeline_job::Column::DisplayName,
@@ -1525,11 +1531,13 @@ pub async fn list_jobs_by_pipeline(
         return Ok(Vec::new());
     }
 
-    pipeline_job::Entity::find()
+    let mut jobs = pipeline_job::Entity::find()
         .filter(pipeline_job::Column::StageId.is_in(stage_ids))
         .all(db)
         .await
-        .context("db: list jobs by pipeline")
+        .context("db: list jobs by pipeline")?;
+    jobs.sort_by_key(pipeline_job::Model::place);
+    Ok(jobs)
 }
 
 /// How many jobs a pipeline has, and how many bytes their rows hold of what

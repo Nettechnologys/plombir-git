@@ -77,6 +77,9 @@ pub struct Model {
     /// on the one placeholder row that stands for it until its stage is
     /// reached. Such a row is never handed to a runner.
     pub deferred_matrix: Option<String>,
+    /// Of a job such a placeholder has become: the id the placeholder had, whose
+    /// place it takes among the jobs ([`Model::place`]).
+    pub in_place_of: Option<i64>,
     /// What decides whether an Actions job that lists `needs:` runs at all —
     /// its `if:`, which may read what the needed jobs left, and whether one
     /// of them was skipped — until its stage is reached
@@ -92,6 +95,14 @@ pub struct Model {
     /// what the job is shown under beside [`Self::name`], which stays the id
     /// `needs:` and artifacts address it by. `None` without one.
     pub display_name: Option<String>,
+}
+
+impl Model {
+    /// Where the job stands among others: they are written in the order of their
+    /// file, but for those that only a stage before theirs decides on.
+    pub fn place(&self) -> (i64, i64) {
+        (self.in_place_of.unwrap_or(self.id), self.id)
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -282,6 +282,11 @@ const FOREIGN: &[Occupied] = &[
         by: &["CREATE INDEX idx_pipeline_jobs_environment_url ON pipeline_jobs (id)"],
         named: "idx_pipeline_jobs_environment_url",
     },
+    Occupied {
+        migration: "m20261228_000071_job_in_place_of",
+        by: &["ALTER TABLE pipeline_jobs ADD COLUMN in_place_of VARCHAR(20) NULL"],
+        named: "in_place_of",
+    },
 ];
 
 /// What only MySQL has, or only there gets in the way of a migration.

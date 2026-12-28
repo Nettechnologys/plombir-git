@@ -1994,6 +1994,12 @@ and are documented under [Matrix](ci.md#matrix); `matrix.NAME` reads a
 variant's coordinate in `runs-on`, `container.image`, `environment` and the
 job's `if:`, also for a key such as `node-version` that is no variable name.
 
+The variants are made in GitHub's order: that of the file, the last dimension
+changing fastest, and what `include` adds at the end. Above, with a second dimension
+`os: [linux, mac]` under `features`, that is `default` on `linux`, `default` on
+`mac`, then `all-features`. The name of a variant lists its coordinates by the
+alphabet all the same.
+
 A value may read `github.*`, `inputs.*`, `github.event.inputs.*` and `vars.*`:
 `ref: ["${{ github.ref_name }}", dev]`. An input with nothing around it keeps its
 type, so a `number` or a `boolean` of `workflow_call` is one in `matrix.NAME`,
@@ -2093,7 +2099,8 @@ The whole matrix, one dimension, `include` or `exclude` may be
 around it, naming a job this one lists under `needs:`. Such a job cannot be
 expanded when the workflow is read: until its stage is reached the pipeline
 shows it as one pending job under its own name, which is then replaced by its
-variants. What the needed job left is checked like a matrix in the file; when
+variants, in the same place. An external runner is handed them after the jobs of
+that stage that were there before. What the needed job left is checked like a matrix in the file; when
 it is not one — empty, not JSON, the wrong shape, more than 256 variants — that
 job fails with the reason in its log, and the pipeline fails with it. With
 `if: always()` or `failure()` the variants are made after another job it needs
@@ -2302,6 +2309,9 @@ jobs:
   `secrets.*` are refused by name, as is a job that `needs:` does not list. If the
   group then comes out empty or longer than 255 characters, or `cancel-in-progress`
   gives neither `true` nor `false`, that job fails with the reason in its log.
+- Jobs that could start at the same moment come to their group in the order of the
+  file, those of a called workflow where the call stands, and variants in the order of
+  their matrix.
 - Every variant of a matrix comes to its group by itself. Of four variants of one
   group the first runs, then the last, and the two between them are canceled. A
   `matrix.NAME` in the group lets them all run.

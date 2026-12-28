@@ -38,6 +38,8 @@ pub(crate) struct JobRow {
     /// The steps as the runner takes them, and the name of each.
     pub(crate) steps: Option<(Paid, Vec<Paid>)>,
     pub(crate) start: Start,
+    /// The placeholder this is made of, in whose place it stands among the jobs.
+    pub(crate) in_place_of: Option<i64>,
 }
 
 /// What becomes of a job once its stage is reached.
@@ -85,6 +87,9 @@ impl JobRow {
                 strategy.max_parallel,
             )
             .await?;
+        }
+        if let Some(placeholder) = self.in_place_of {
+            pipeline_matrix_ops::put_in_place_of(tx, job.id, placeholder).await?;
         }
         if let Some(context) = &self.context {
             pipeline_step_ops::set_job_context(tx, job.id, context).await?;
@@ -147,6 +152,7 @@ mod tests {
             "create_job_steps(",
             "set_deferred_condition(",
             "set_deferred_matrix(",
+            "put_in_place_of(",
         ] {
             assert_eq!(
                 written_in(include_str!("job_row.rs"), writer),

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
+use indexmap::IndexMap;
+
 /// Concurrency control for CI/CD workflows.
 ///
 /// Prevents multiple pipelines from running simultaneously for the same group.
@@ -51,8 +53,11 @@ pub struct CiConfig {
 
     /// Map of job name → job config.
     /// Jobs not listed in `stages` will be placed in a "default" stage.
+    ///
+    /// In the order of the file, which the jobs are written, handed out and shown
+    /// in: who comes first into a `concurrency` group is not left to chance.
     #[serde(flatten)]
-    pub jobs: HashMap<String, JobConfig>,
+    pub jobs: IndexMap<String, JobConfig>,
 
     /// Whether this config was translated from a Gitea/GitHub Actions workflow
     /// instead of being written as a native `.plombir-git-ci.yml`.
@@ -136,7 +141,7 @@ pub struct JobConfig {
 
     /// Cartesian-product job matrix. At most 256 variants are allowed.
     #[serde(default)]
-    pub matrix: Option<BTreeMap<String, Vec<String>>>,
+    pub matrix: Option<IndexMap<String, Vec<String>>>,
 
     #[serde(default)]
     pub cache: Option<CacheConfig>,
