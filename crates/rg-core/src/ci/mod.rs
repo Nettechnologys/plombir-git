@@ -967,9 +967,20 @@ async fn write_failure(
     text: FailedPipelineText,
     written_if: WrittenIf,
 ) -> Result<i64> {
-    let ConfigurationFailureParams {
+    rg_db::contention::retry_transaction("publish a failed pipeline", || {
+        write_failure_once(&params, &text, written_if)
+    })
+    .await
+}
+
+async fn write_failure_once(
+    params: &ConfigurationFailureParams<'_>,
+    text: &FailedPipelineText,
+    written_if: WrittenIf,
+) -> Result<i64> {
+    let &ConfigurationFailureParams {
         db,
-        write_pool: _,
+        write_pool,
         notifier: _,
         repo_id,
         commit_sha,
@@ -982,7 +993,8 @@ async fn write_failure(
         schedule,
     } = params;
     let now = chrono::Utc::now().naive_utc();
-    let tx = db
+    let tx = write_pool
+        .unwrap_or(db)
         .begin()
         .await
         .context("db: begin CI configuration failure transaction")?;
@@ -1418,6 +1430,62 @@ mod configuration_failure_tests {
         )
         .await
         .expect("create repository")
+    }
+
+    /// Another writer that is ahead costs the failed pipeline nothing but time, and
+    /// it is written where all writes go, not on the connections of the readers.
+    #[tokio::test]
+    async fn a_failed_pipeline_waits_out_another_writer_on_the_write_pool() {
+        use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::test_support::migrated_file_database(temp.path()).await;
+        let repo = repository(&db).await;
+        let url = format!("sqlite://{}", temp.path().join("test.db").display());
+        let open = || rg_db::connect_with_pool(&url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1);
+        let write_pool = open().await.unwrap();
+        // Refused at once, and not after the seconds a statement may wait.
+        write_pool
+            .execute_unprepared("PRAGMA busy_timeout = 0")
+            .await
+            .unwrap();
+        let readers = open().await.unwrap();
+        readers
+            .execute_unprepared("PRAGMA query_only = ON")
+            .await
+            .unwrap();
+
+        let ahead = db.begin().await.unwrap();
+        ahead
+            .execute_unprepared("UPDATE repositories SET stars_count = stars_count")
+            .await
+            .unwrap();
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            ahead.commit().await.unwrap();
+        };
+        let refusal = crate::error::invalid_request("unsupported key");
+        let params = ConfigurationFailureParams {
+            db: &readers,
+            write_pool: Some(&write_pool),
+            notifier: None,
+            repo_id: repo.id,
+            commit_sha: "0123456789012345678901234567890123456789",
+            ref_name: "refs/heads/main",
+            trigger_type: "push",
+            triggered_by: Some(repo.owner_id),
+            base_branch: None,
+            head_branch: None,
+            previous_sha: None,
+            schedule: None,
+        };
+        let (written, ()) = tokio::join!(publish_configuration_failure(params, &refusal), release);
+        let pipeline_id = written.unwrap().expect("a typed refusal is published");
+        let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&db, pipeline_id)
+            .await
+            .unwrap()
+            .expect("it is written");
+        assert_eq!(pipeline.status, "failed");
     }
 
     #[tokio::test]
