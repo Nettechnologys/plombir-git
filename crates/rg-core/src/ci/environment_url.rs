@@ -48,6 +48,11 @@ fn web_address(written: &str) -> Result<String, String> {
     if written.len() > MAX_ENVIRONMENT_URL_BYTES {
         return Err(too_long);
     }
+    // A URL parser leaves tabs and line breaks out, and what it then makes of the
+    // text is not what was masked.
+    if written.contains(char::is_control) {
+        return Err("it holds a control character, such as a tab or a line break".into());
+    }
     if written.contains(rg_process::log_mask::MASK) {
         return Err("it holds the value of a secret".into());
     }
@@ -128,7 +133,13 @@ mod tests {
         for (written, reason) in [
             ("javascript:alert(1)", "only http://"),
             (" JavaScript:alert(1)", "only http://"),
-            ("java\nscript:alert(1)", "only http://"),
+            ("java\nscript:alert(1)", "a control character"),
+            ("https://exam\nple.org/", "a control character"),
+            ("https://example.org/a\tb", "a control character"),
+            ("https://example.org/a\rb", "a control character"),
+            ("https://example.org/a\u{0}b", "a control character"),
+            ("https://example.org/a\u{7f}b", "a control character"),
+            ("https://example.org/a\u{85}b", "a control character"),
             ("data:text/html,<script>", "only http://"),
             ("ftp://example.org/", "only http://"),
             ("//example.org/", "no absolute address"),
