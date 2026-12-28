@@ -541,6 +541,10 @@ push is written, and it can be repeated.
 What a push starts afterwards, such as pipelines, webhooks and the update of open pull
 requests, goes to the repository it was made to, under the name that one has by then.
 
+What the API reads from the files and commits of a repository is from the one the
+request was let in to. If that is renamed or transferred before the answer is there,
+the answer is `404`, as at any address without a repository.
+
 ## Tech stack
 
 | Layer | Choice | Version |
