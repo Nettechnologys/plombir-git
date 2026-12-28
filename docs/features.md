@@ -547,7 +547,10 @@ requests, goes to the repository it was made to, under the name that one has by 
 
 What the API reads from the files and commits of a repository is from the one the
 request was let in to. If that is renamed or transferred before the answer is there,
-the answer is `404`, as at any address without a repository.
+the answer is the one its old address gives from then on: `308` to the new address for
+whoever may read it there, and `404` for everybody else. If it is the fork of a
+comparison or of a pull request's changes, the answer is `503`, and the same request
+succeeds when it is sent again.
 
 A clone, a fetch, an archive and the download of a large file can take hours, and do not
 keep a repository from being renamed. One that has begun goes on from the repository it
