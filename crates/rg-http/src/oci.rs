@@ -3872,9 +3872,7 @@ async fn append_body(
             }
         }
         if let Some(meter) = &mut meter {
-            if let Err(error) = meter.admit(data.len() as u64).await {
-                return Err(error);
-            }
+            meter.admit(data.len() as u64).await?;
         }
         if let Err(error) = file.write_all(&data).await {
             let error = staged(&error);
