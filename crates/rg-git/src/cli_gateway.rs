@@ -586,6 +586,11 @@ impl Default for GitTimeouts {
 }
 
 impl GitCommandGateway {
+    /// The limits its commands are held to.
+    pub fn timeouts(&self) -> GitTimeouts {
+        self.timeouts
+    }
+
     /// Create a new gateway, validating that `git` is available and at least
     /// [`MIN_GIT_VERSION`].
     pub fn new() -> Result<Self> {
