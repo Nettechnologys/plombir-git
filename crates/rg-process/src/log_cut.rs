@@ -51,34 +51,39 @@ struct Fours {
 
 impl Fours {
     /// A table for the forms of `bytes` of values: 64 bits for each byte, of which
-    /// a form of it takes less than twenty.
+    /// the forms of it take less than forty.
     fn for_values_of(bytes: usize) -> Self {
         let bits = (bytes.max(1) * 64)
             .next_power_of_two()
-            .clamp(1 << 16, 1 << 26);
+            .clamp(1 << 20, 1 << 26);
         Self {
             bits: vec![0; bits / 64],
             shift: 64 - bits.trailing_zeros(),
         }
     }
 
-    fn place(&self, row: &[u8]) -> (usize, u64) {
+    /// The two bits of `row`: what is not in the table seldom finds both set.
+    fn places(&self, row: &[u8]) -> [(usize, u64); 2] {
         let mut key = row.len() as u64;
         for byte in row {
             key = key << 8 | u64::from(*byte);
         }
-        let bit = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift;
-        ((bit / 64) as usize, 1 << (bit % 64))
+        [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F].map(|factor| {
+            let bit = key.wrapping_mul(factor) >> self.shift;
+            ((bit / 64) as usize, 1 << (bit % 64))
+        })
     }
 
     fn insert(&mut self, row: &[u8]) {
-        let (word, bit) = self.place(row);
-        self.bits[word] |= bit;
+        for (word, bit) in self.places(row) {
+            self.bits[word] |= bit;
+        }
     }
 
     fn has(&self, row: &[u8]) -> bool {
-        let (word, bit) = self.place(row);
-        self.bits[word] & bit != 0
+        self.places(row)
+            .iter()
+            .all(|(word, bit)| self.bits[*word] & bit != 0)
     }
 
     fn insert_all_of(&mut self, text: &[u8]) {
@@ -224,12 +229,18 @@ impl Uncut {
             .cloned()
             .collect();
         if values.iter().map(String::len).sum::<usize>() > MAX_GIVEN_BYTES {
-            return Self {
-                values: None,
-                asked: None,
-            };
+            return Self::of_unknown();
         }
         Self::of_secrets(&values)
+    }
+
+    /// Of a job of which it is not known what may be secret: nothing is shown
+    /// beside a cut.
+    pub(crate) fn of_unknown() -> Self {
+        Self {
+            values: None,
+            asked: None,
+        }
     }
 
     /// Of a job all of whose secrets are known.
@@ -279,7 +290,7 @@ impl Uncut {
     }
 
     /// Where to go on showing `text`, at `at` or after it.
-    pub(crate) fn start_at(&self, text: &[u8], at: usize) -> usize {
+    pub fn start_at(&self, text: &[u8], at: usize) -> usize {
         (at..=text.len().min(at + LONGEST_FORM))
             .find(|at| self.goes_through_nothing(text, *at))
             .unwrap_or(text.len())
@@ -400,6 +411,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A place may be taken for occupied that is not, and a log of nothing but lines
+    /// of a secret has two places in each to be cut at. The token of a job is another
+    /// one each time, and must not happen to occupy both.
+    #[test]
+    fn a_log_of_nothing_but_a_secret_is_cut_between_its_lines() {
+        let line = "super-secret-value\n";
+        let text = line.repeat(20);
+        let mut state = 0_u64;
+        let mut hidden = 0;
+        for _ in 0..500 {
+            let token: Vec<u8> = (0..24)
+                .flat_map(|_| {
+                    // SplitMix64: the same tokens in every run.
+                    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut word = state;
+                    word = (word ^ word >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    word = (word ^ word >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    (word ^ word >> 31).to_le_bytes()
+                })
+                .collect();
+            let uncut = Uncut::of_secrets(&[line.trim().to_string(), STANDARD.encode(token)]);
+            let start = uncut.start_of_tail(text.as_bytes());
+            hidden += usize::from(start > 2 * line.len());
+        }
+        assert_eq!(hidden, 0, "of 500 logs");
     }
 
     /// Each place a cut at `at` is moved to, and whether it is on its side.

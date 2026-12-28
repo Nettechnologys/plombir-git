@@ -246,6 +246,81 @@ async fn a_live_log_takes_each_piece_once_while_its_attempt_runs_on_every_backen
     }
 }
 
+/// card_82a14157d5d7: a server of v0.4.6 put a job back in the queue and did not
+/// close the log of its attempt. Whoever takes the job next does, once. What a
+/// job that never started has in its log says why it waits, and is replaced.
+#[tokio::test]
+async fn a_claim_keeps_the_log_an_older_server_left_open_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let (runner, _) =
+        runner_ops::register_runner(db, fixture.repo_id, "takes", "[]", None, None, None)
+            .await
+            .expect("register a runner");
+    let pipeline = pipeline_ops::create_pipeline(
+        db,
+        fixture.repo_id,
+        "1111111111111111111111111111111111111111",
+        "refs/heads/main",
+        "push",
+        None,
+    )
+    .await
+    .expect("create a pipeline");
+    let stage = pipeline_ops::create_stage(db, pipeline.id, "build", 0)
+        .await
+        .expect("create a stage");
+    for started in [true, false] {
+        let id = pipeline_ops::create_job(
+            db, stage.id, "build", "true", None, None, None, None, None, None, false, None, None,
+            None,
+        )
+        .await
+        .expect("create a job")
+        .id;
+        if started {
+            let now = chrono::Utc::now().naive_utc();
+            assert!(pipeline_ops::start_job_if_active(db, id, Some(now))
+                .await
+                .expect("start it"));
+        }
+        pipeline_ops::append_job_log(db, id, "wörld 終\n")
+            .await
+            .expect("write into its log");
+        db.execute_unprepared(&format!(
+            "UPDATE pipeline_jobs SET status = 'pending' WHERE id = {id}"
+        ))
+        .await
+        .expect("put it back as v0.4.6 did");
+
+        assert!(pipeline_ops::assign_job(db, id, runner.id)
+            .await
+            .expect("claim it"));
+        assert!(pipeline_ops::start_job_if_active(db, id, None)
+            .await
+            .expect("start it"));
+        let attempt = pipeline_ops::attempt_of_job(db, id).await.expect("ask");
+        let shown = pipeline_ops::stream_job_log(db, id, attempt, 0, "live\n")
+            .await
+            .expect("show a line");
+        assert_eq!(shown, pipeline_ops::LiveLogPiece::Written);
+        pipeline_ops::update_job_log(db, id, "all of it")
+            .await
+            .expect("store the whole log");
+
+        let log = pipeline_ops::get_job_log_slice(db, id, 0, 10_000)
+            .await
+            .expect("read the log")
+            .expect("the job exists")
+            .content
+            .unwrap_or_default();
+        let kept = "wörld 終\n\n[plombir-git] Attempt 1 was interrupted; the job runs again \
+                    from the start.\n";
+        let expected = format!("{}all of it", if started { kept } else { "" });
+        assert_eq!(log, expected, "started: {started}");
+    }
+}
+
 /// W18E-N8: a variant that is canceled because another one failed keeps what it
 /// has shown, with the reason after it, and shows no more. One that has printed
 /// nothing has the reason alone.
@@ -2392,6 +2467,152 @@ async fn a_mirror_that_a_pass_is_at_is_not_due_on_every_backend() {
         .await
         .expect("release"));
     assert_eq!(due().await, (true, true));
+}
+
+/// card_77dbcc2f4a5c: a job left to stop holds its group for as long as a server has
+/// listened, by the times this server database keeps.
+#[tokio::test]
+async fn a_hold_keeps_what_was_left_of_it_on_every_backend() {
+    use rg_db::entities::{pipeline_job, runner_job_stop};
+    use rg_db::ops::pipeline_concurrency_ops::{forget_overdue_stops, keep_holds, waits_for};
+
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let in_the_group = || async {
+        let new = pipeline_ops::NewPipeline {
+            repo_id: fixture.repo_id,
+            commit_sha: "1111111111111111111111111111111111111111",
+            ref_name: "refs/heads/main",
+            trigger_type: "push",
+            triggered_by: None,
+            concurrency_group: Some("deploy"),
+            dispatch_inputs: None,
+            base_branch: None,
+            head_branch: None,
+            previous_sha: None,
+            schedule: None,
+            run_name: None,
+        };
+        pipeline_ops::create_pipeline_row(db, new)
+            .await
+            .expect("create a pipeline")
+    };
+    let (canceled, next) = (in_the_group().await, in_the_group().await);
+    let stage = pipeline_ops::create_stage(db, canceled.id, "deploy", 0)
+        .await
+        .expect("create a stage");
+    let job = pipeline_ops::create_job(
+        db, stage.id, "deploy", "true", None, None, None, None, None, None, false, None, None, None,
+    )
+    .await
+    .expect("create a job");
+    let (runner, _) =
+        runner_ops::register_runner(db, fixture.repo_id, "holds", "[]", None, None, None)
+            .await
+            .expect("register a runner");
+    pipeline_job::Entity::update_many()
+        .col_expr(pipeline_job::Column::Status, Expr::value("running"))
+        .col_expr(pipeline_job::Column::RunnerId, Expr::value(runner.id))
+        .filter(pipeline_job::Column::Id.eq(job.id))
+        .exec(db)
+        .await
+        .expect("begin the job");
+    assert!(pipeline_ops::cancel_pipeline_chain(db, canceled.id)
+        .await
+        .expect("cancel"));
+
+    let hold = || async {
+        runner_job_stop::Entity::find_by_id(job.id)
+            .one(db)
+            .await
+            .expect("read the hold")
+    };
+    let set = |held_until: i64, heard_at: Option<i64>| async move {
+        let at = |seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds);
+        runner_job_stop::Entity::update_many()
+            .col_expr(
+                runner_job_stop::Column::HeldUntil,
+                Expr::value(at(held_until)),
+            )
+            .col_expr(
+                runner_job_stop::Column::HeardAt,
+                Expr::value(heard_at.map(at)),
+            )
+            .filter(runner_job_stop::Column::JobId.eq(job.id))
+            .exec(db)
+            .await
+            .expect("age the hold");
+    };
+    // What it was, whether it holds and is there, and the time it has once a server
+    // listens again.
+    for (held_until, heard_at, holds, left) in [
+        (120, Some(0), true, 120),
+        (-8 * 60, Some(-10 * 60), true, 120),
+        (3600 + 120, Some(3600), true, 120),
+        (120, None, true, 120),
+        (-60, Some(0), false, 0),
+        (-11 * 60, Some(-10 * 60), false, 0),
+        (-60, None, false, 0),
+    ] {
+        let case = format!("until {held_until}, heard {heard_at:?}");
+        set(held_until, heard_at).await;
+        let holder = || async {
+            let waiting = waits_for(db, std::slice::from_ref(&next)).await;
+            waiting
+                .expect("ask who holds the group")
+                .contains_key(&next.id)
+        };
+        assert_eq!(holder().await, holds, "{case}");
+        for _ in 0..2 {
+            keep_holds(db).await.expect("listen");
+            assert_eq!(holder().await, holds, "{case}");
+        }
+        if holds {
+            forget_overdue_stops(db).await.expect("forget");
+            let hold = hold().await.unwrap_or_else(|| panic!("{case}: it is gone"));
+            let now = (hold.held_until - chrono::Utc::now()).num_seconds();
+            assert!((left - 15..=left + 1).contains(&now), "{case}: {now}");
+        }
+    }
+    forget_overdue_stops(db).await.expect("forget");
+    assert!(hold().await.is_none(), "it is over");
+
+    // It ran out while a server listened, and none does for a while after that.
+    let now = chrono::Utc::now();
+    let ran_out = runner_job_stop::ActiveModel {
+        job_id: Set(job.id),
+        pipeline_id: Set(canceled.id),
+        repo_id: Set(fixture.repo_id),
+        concurrency_key: Set("deploy".to_string()),
+        held_until: Set(now - chrono::Duration::seconds(5)),
+        heard_at: Set(Some(now - chrono::Duration::seconds(10))),
+    };
+    runner_job_stop::Entity::insert(ran_out)
+        .exec_without_returning(db)
+        .await
+        .expect("hold the group");
+    for _ in 0..4 {
+        keep_holds(db).await.expect("listen");
+        let waiting = waits_for(db, std::slice::from_ref(&next)).await;
+        assert!(waiting.expect("ask who holds the group").is_empty());
+        let row = hold().await.expect("the sweep removes it, and nobody else");
+        let earlier = |at: chrono::DateTime<chrono::Utc>| at - chrono::Duration::seconds(40);
+        runner_job_stop::Entity::update_many()
+            .col_expr(
+                runner_job_stop::Column::HeldUntil,
+                Expr::value(earlier(row.held_until)),
+            )
+            .col_expr(
+                runner_job_stop::Column::HeardAt,
+                Expr::value(row.heard_at.map(earlier)),
+            )
+            .filter(runner_job_stop::Column::JobId.eq(job.id))
+            .exec(db)
+            .await
+            .expect("age the hold");
+    }
+    forget_overdue_stops(db).await.expect("forget");
+    assert!(hold().await.is_none(), "it is over, and stays so");
 }
 
 /// card_4b94e789b9f4: an archive that a row names is never cleared away.

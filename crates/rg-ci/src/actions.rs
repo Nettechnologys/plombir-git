@@ -533,9 +533,15 @@ fn parse_manifest(label: &str, manifest: &str) -> Result<ParsedAction, String> {
         }
     };
     for (name, input) in &manifest.inputs {
-        if !crate::gitea_actions::valid_input_name(name) {
+        // The steps of a composite action read it in an expression, a JavaScript
+        // action from its environment.
+        let is_valid = match &runs {
+            ParsedRuns::Composite(_) => crate::gitea_actions::valid_input_name(name),
+            ParsedRuns::Node(_) => rg_process::job_environment::names_a_variable(name),
+        };
+        if !is_valid {
             return Err(format!(
-                "action {label}: input `{name}` is not a valid input name"
+                "action {label}: input {name:?} is not a valid input name"
             ));
         }
         if let Some(default) = &input.default {
@@ -676,6 +682,33 @@ struct NodeUse<'a> {
     granted: std::collections::BTreeSet<String>,
 }
 
+/// The variable a JavaScript action reads its input `name` from, as GitHub's runner
+/// spells it: every letter that has one capital is that, and a space is a `_`.
+fn input_variable(name: &str) -> String {
+    let capitals = name.chars().map(|letter| {
+        let mut capital = letter.to_uppercase();
+        match (letter, capital.next(), capital.next()) {
+            (' ', ..) => '_',
+            (_, Some(one), None) => one,
+            _ => letter,
+        }
+    });
+    format!("INPUT_{}", capitals.collect::<String>())
+}
+
+/// Whether `with:` names an input an action declares, in any case.
+fn is_input(given: &str, declared: &str) -> bool {
+    let same = |a: char, b: char| a == b || a.to_uppercase().eq(b.to_uppercase());
+    let (mut given, mut declared) = (given.chars(), declared.chars());
+    loop {
+        match (given.next(), declared.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if same(a, b) => {}
+            _ => return false,
+        }
+    }
+}
+
 /// A step that runs one file of a JavaScript action.
 fn node_step(
     use_: &NodeUse<'_>,
@@ -761,10 +794,7 @@ impl Expansion<'_> {
     fn node_steps(&mut self, use_: NodeUse<'_>) -> Result<(), StepError> {
         let mut env = use_.caller.env.clone();
         for (name, value) in use_.inputs {
-            env.insert(
-                format!("INPUT_{}", name.to_ascii_uppercase().replace(' ', "_")),
-                value.clone(),
-            );
+            env.insert(input_variable(name), value.clone());
         }
         if let Some(pre) = &use_.runs.pre {
             let pre_if = use_.runs.pre_if.as_deref().unwrap_or("always()");
@@ -1050,13 +1080,9 @@ fn resolve_inputs(
     with: &HashMap<String, String>,
     budget: &Budget,
 ) -> Result<BTreeMap<String, String>, String> {
-    let declared_names = declared
-        .keys()
-        .map(|name| name.to_ascii_lowercase())
-        .collect::<Vec<_>>();
     let mut unknown = with
         .keys()
-        .filter(|key| !declared_names.contains(&key.to_ascii_lowercase()))
+        .filter(|key| !declared.keys().any(|name| is_input(key, name)))
         .cloned()
         .collect::<Vec<_>>();
     if !unknown.is_empty() {
@@ -1075,7 +1101,7 @@ fn resolve_inputs(
     for (name, input) in declared {
         let given = with
             .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .find(|(key, _)| is_input(key, name))
             .map(|(_, value)| value.clone());
         let value = match given {
             Some(value) => value,
@@ -2429,6 +2455,43 @@ mod tests {
     }
 
     const SETUP: &str = "inputs:\n  version:\n    required: true\n  token:\n    default: ${{ github.server_url == 'https://github.com' && github.token || '' }}\n  cache:\n    default: false\noutputs:\n  version:\n    description: what was set up\nruns:\n  using: node20\n  pre: dist/pre.js\n  main: dist/main.js\n  post: dist/post.js\n  post-if: success()\n";
+
+    /// card_3f27f72f562b: as GitHub's runner names them. The steps of a composite
+    /// action read an input in an expression, which knows fewer names.
+    #[test]
+    fn an_input_of_a_javascript_action_may_have_any_name() {
+        let manifest = |runs: &str| {
+            format!("inputs:\n  foo.bar:\n    default: one\n  2nd try:\n  Größe_ß:\n    required: true\nruns:\n{runs}")
+        };
+        let node = manifest("  using: node20\n  main: main.js\n");
+        let workflow = |with: &str| {
+            format!("on: push\njobs:\n  build:\n    steps:\n      - uses: acme/setup@v4\n        with: {{ {with} }}\n")
+        };
+        let expanded = expand(
+            &workflow("Foo.Bar: two, GRÖßE_ß: '3'"),
+            &[("acme/setup@v4", &node)],
+        )
+        .unwrap();
+        let env = &expanded.jobs["build"].steps[1].env;
+        let inputs: std::collections::BTreeMap<_, _> = env.iter().collect();
+        let of = |name: &str| inputs[&name.to_string()].as_str();
+        assert_eq!(inputs.len(), 3, "{inputs:?}");
+        assert_eq!(of("INPUT_FOO.BAR"), "two");
+        assert_eq!(of("INPUT_2ND_TRY"), "");
+        assert_eq!(of("INPUT_GRÖßE_ß"), "3");
+
+        let error = expand(&workflow("foo.baz: 1"), &[("acme/setup@v4", &node)]).unwrap_err();
+        assert!(error.contains("declares no input foo.baz"), "{error}");
+        let composite = manifest("  using: composite\n  steps: []\n");
+        let error = expand(&workflow("foo.bar: 1"), &[("acme/setup@v4", &composite)]).unwrap_err();
+        assert!(error.contains("not a valid input name"), "{error}");
+        let node = node.replace("foo.bar", "foo=bar");
+        let error = expand(&workflow("foo=bar: 1"), &[("acme/setup@v4", &node)]).unwrap_err();
+        assert!(
+            error.contains("\"foo=bar\" is not a valid input name"),
+            "{error}"
+        );
+    }
 
     /// card_a1290adf28fd: a JavaScript action becomes its `pre` and `main` in
     /// place and its `post` after the job's last step, last action first; its

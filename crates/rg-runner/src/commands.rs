@@ -16,8 +16,8 @@ use crate::api::{
     JobEnd, JobLiveness,
 };
 use crate::config::{
-    config_not_persisted_warning, load_config, resolve_auth_token, resolve_runner, save_config,
-    ResolvedRunner, RunnerCliArgs, RunnerIdentity,
+    config_not_persisted_warning, identity_of_start, load_config, resolve_auth_token,
+    resolve_runner, save_config, ResolvedRunner, RunnerCliArgs, RunnerIdentity,
 };
 use crate::executor::{
     artifact_of, job_container_name, job_variables, pack_artifact, resolved_artifacts,
@@ -25,7 +25,8 @@ use crate::executor::{
 };
 use crate::job_mark::{retire_job, stop_abandoned_jobs, JobMark};
 use crate::workspace::{
-    job_artifact_path, sweep_stale_job_entries, MAX_EXTERNAL_JOB_TIMEOUT_SECS, STALE_JOB_ENTRY_AGE,
+    job_artifact_path, keep_sweeping_stale_job_entries, prepare_jobs_directory,
+    sweep_stale_job_entries, Unremoved, MAX_EXTERNAL_JOB_TIMEOUT_SECS, STALE_JOB_ENTRY_AGE,
 };
 
 /// Connect timeout (TCP + TLS handshake only) for the runner's HTTP client.
@@ -495,7 +496,28 @@ pub struct RunCommand {
     pub job_memory: Option<String>,
     pub job_cpus: Option<String>,
     pub job_pids: Option<u64>,
+    /// `--containers-only`: run no job on this host.
+    pub containers_only: bool,
     pub config: String,
+}
+
+/// What the operator allows the jobs of this runner.
+#[derive(Debug, Clone, Default)]
+pub struct JobRules {
+    /// The ceiling of every job container.
+    pub limits: rg_process::docker_job::JobLimits,
+    /// Run no job on this host: one without an `image:` fails, and nothing of it
+    /// is run.
+    pub containers_only: bool,
+}
+
+impl From<rg_process::docker_job::JobLimits> for JobRules {
+    fn from(limits: rg_process::docker_job::JobLimits) -> Self {
+        Self {
+            limits,
+            containers_only: false,
+        }
+    }
 }
 
 pub async fn cmd_run(command: RunCommand) -> Result<()> {
@@ -512,6 +534,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
         job_memory,
         job_cpus,
         job_pids,
+        containers_only,
         config,
     } = command;
     // Resolve config: CLI args > config file > defaults.
@@ -521,6 +544,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
     // degrading to "no config": continuing would re-register the runner under a
     // fresh identity and leave the operator's file quietly ignored.
     let cfg = load_config(&config)?;
+    let (runner_id, token) = identity_of_start(runner_id, token)?;
     let ResolvedRunner {
         server: server_url,
         state_permissions,
@@ -530,6 +554,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
         name: resolved_name,
         labels: resolved_labels,
         job_limits,
+        containers_only,
     } = resolve_runner(
         RunnerCliArgs {
             server,
@@ -543,10 +568,14 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
             job_memory,
             job_cpus,
             job_pids,
+            containers_only,
         },
         cfg.as_ref(),
     )?;
     tracing::info!(%job_limits, "Job containers start under these limits");
+    if containers_only {
+        tracing::info!("This runner runs jobs only in containers: one without an image is refused");
+    }
     if let Some(host) = job_limits.cpus_beyond_this_host() {
         tracing::warn!(
             cpus = job_limits.cpus(),
@@ -559,6 +588,7 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
     // Install before the startup sweep: cache archives, workspaces, artifact
     // spools and every child job process inherit this process-wide policy.
     state_permissions.install();
+    prepare_jobs_directory()?;
     tracing::info!(
         state_permissions = %state_permissions,
         umask = %format!("{:04o}", state_permissions.umask()),
@@ -578,15 +608,8 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
     // this process survives. A previous SIGKILL, OOM kill or container restart
     // ran none of those cleanups, so reclaim entries old enough that no valid
     // externally-run job can still own them before this process takes work.
-    let sweep = sweep_stale_job_entries(STALE_JOB_ENTRY_AGE).await;
-    if sweep != crate::workspace::SweepReport::default() {
-        tracing::info!(
-            removed = sweep.removed,
-            retained = sweep.retained,
-            failed = sweep.failed,
-            "swept runner job files left behind by a previous run"
-        );
-    }
+    let mut unremoved = Unremoved::default();
+    sweep_stale_job_entries(STALE_JOB_ENTRY_AGE, &mut unremoved).await;
     // The same for the Docker side: a steps container is started detached and
     // does nothing on its own, so one a killed runner left keeps its memory
     // and the job's workspace mount until something removes it.
@@ -653,15 +676,21 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
 
     // The poll-and-execute loop is the runner's whole working life; it returns
     // when the operator asks this process to stop.
-    run_jobs_until_shutdown(
+    let jobs = run_jobs_until_shutdown(
         client,
         resolved_server.to_string(),
         resolved_id,
         resolved_token,
-        job_limits,
+        JobRules {
+            limits: job_limits,
+            containers_only,
+        },
         shutdown_requested(),
-    )
-    .await;
+    );
+    tokio::select! {
+        () = jobs => {}
+        () = keep_sweeping_stale_job_entries(unremoved) => {}
+    }
 
     Ok(())
 }
@@ -783,6 +812,13 @@ fn forget_live_container(slot: &LiveContainer) -> Option<String> {
 /// What the log of a job says that a stop of its runner interrupted.
 const INTERRUPTED_NOTICE: &str = "[plombir-git-runner] This job was ended: its runner was stopped \
 while the job ran. How far the job got is unknown, so it is not run again by itself.";
+
+/// What the log of a job without an image says that a runner with
+/// `containers_only` was handed.
+const REFUSED_HOST_JOB: &str = "[plombir-git-runner] This job names no container image, and its \
+runner runs jobs only in containers (containers_only). Nothing of the job was run. Give it an \
+`image:` (`container:` in an Actions workflow), or send it with `tags:` (`runs-on:`) to a runner \
+that runs jobs on its own machine.";
 
 /// How far this runner is with the job it holds.
 enum Progress {
@@ -982,7 +1018,7 @@ pub async fn run_jobs_until_shutdown(
     server: String,
     runner_id: i64,
     token: String,
-    job_limits: rg_process::docker_job::JobLimits,
+    rules: impl Into<JobRules>,
     shutdown: impl std::future::Future<Output = ()>,
 ) {
     run_jobs_until_shutdown_checking_every(
@@ -990,7 +1026,7 @@ pub async fn run_jobs_until_shutdown(
         server,
         runner_id,
         token,
-        job_limits,
+        rules,
         shutdown,
         JOB_LIVENESS_INTERVAL,
     )
@@ -1005,7 +1041,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
     server: String,
     runner_id: i64,
     token: String,
-    job_limits: rg_process::docker_job::JobLimits,
+    rules: impl Into<JobRules>,
     shutdown: impl std::future::Future<Output = ()>,
     liveness_interval: std::time::Duration,
 ) {
@@ -1039,7 +1075,11 @@ pub async fn run_jobs_until_shutdown_checking_every(
     let server = server.as_str();
     let token = token.as_str();
     let live_container = &live_container;
-    let job_limits = &job_limits;
+    let JobRules {
+        limits,
+        containers_only,
+    } = rules.into();
+    let job_limits = &limits;
     let held = &*held;
     let mut shutdown = std::pin::pin!(shutdown);
 
@@ -1065,7 +1105,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
         // by the mark `stop_abandoned_jobs` finds both once the job is over.
         let container_is_gone = AtomicBool::new(true);
         let cycle = async {
-            match poll_job(client, server, runner_id, token).await {
+            match poll_job(client, server, runner_id, token, containers_only).await {
                 Ok(Some(job)) => {
                     let claimed = job.claimed();
                     held.take_on(claimed);
@@ -1080,9 +1120,11 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     // The last two things said about a job.
                     let end_job = |log: &str, end: JobEnd| {
                         let log = log.to_string();
+                        let variables = job.variables.as_ref();
                         async move {
                             held.ended(&end);
-                            upload_log(client, server, runner_id, claimed, token, &log).await;
+                            upload_log(client, server, runner_id, claimed, token, &log, variables)
+                                .await;
                             let taken =
                                 report_end(client, server, runner_id, claimed, token, &end).await;
                             every_end_was_taken.fetch_and(taken, Ordering::Relaxed);
@@ -1100,6 +1142,18 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             "  ✗ the server did not confirm the start of job #{} — skipped",
                             job.job_id
                         );
+                        return;
+                    }
+
+                    // A server that knows the setting never hands such a job out.
+                    // Without an image everything of a job runs on this host:
+                    // its script, its steps and the JavaScript of its actions.
+                    if containers_only && job.image.is_none() {
+                        tracing::warn!(
+                            job_id = job.job_id,
+                            "refused a job without an image: this runner runs jobs only in containers"
+                        );
+                        end_job(REFUSED_HOST_JOB, JobEnd::failed()).await;
                         return;
                     }
 
@@ -1226,7 +1280,9 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             };
                             let tool_cache = crate::workspace::tool_cache_of(
                                 server,
+                                job.repository_id,
                                 job.tool_cache_ref.as_ref(),
+                                job.tool_cache_default_ref.as_deref(),
                                 &variables,
                             )
                             .await;
@@ -1842,6 +1898,7 @@ mod redirect_tests {
                 job_memory: None,
                 job_cpus: None,
                 job_pids: None,
+                containers_only: false,
                 config: config.to_string_lossy().into_owned(),
             }),
         )

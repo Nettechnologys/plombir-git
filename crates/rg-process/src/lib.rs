@@ -39,9 +39,12 @@ mod node_step_tests;
 pub mod printed;
 mod retired_environment;
 mod shell_text;
+pub mod spawn_error;
 pub mod step_text;
 pub mod tar_headers;
 pub mod tool_cache;
+#[cfg(unix)]
+mod tool_cache_seed;
 pub mod work_lock;
 pub mod workspace_archive;
 
@@ -490,9 +493,13 @@ impl CapturedStream {
             let tail: Vec<u8> = self.tail.iter().copied().collect();
             let tail_start = uncut.start_of_tail(&tail);
             let omitted = self.dropped + (self.head.len() - head_end + tail_start) as u64;
+            let kept = if head_end == 0 && tail_start == tail.len() {
+                ""
+            } else {
+                "; the first and the last part of it are kept"
+            };
             return format!(
-                "{}\n[plombir-git-runner] {omitted} bytes of {stream} omitted here; the first \
-                 and the last part of it are kept\n{}",
+                "{}\n[plombir-git-runner] {omitted} bytes of {stream} omitted here{kept}\n{}",
                 String::from_utf8_lossy(&self.head[..head_end]),
                 String::from_utf8_lossy(&tail[tail_start..]),
             );
@@ -513,6 +520,13 @@ pub struct CappedJobOutput {
 impl CappedJobOutput {
     pub fn log(&self) -> String {
         log_of(&self.stdout, &self.stderr, &self.uncut)
+    }
+
+    /// The log of a Docker command that runs nothing of the job's. What it prints
+    /// may hold a login or a variable of the job all the same, and none is known
+    /// here, so of a stream that was cut nothing is shown.
+    pub(crate) fn docker_log(&self) -> String {
+        log_of(&self.stdout, &self.stderr, &log_cut::Uncut::of_unknown())
     }
 }
 
@@ -629,7 +643,8 @@ fn give_input_and_held_files(
 
 /// Read CI process output incrementally with a fixed memory ceiling. This is
 /// used for the Docker commands of both runner binaries that run nothing of the
-/// job's: a cut in the output keeps off none of its values.
+/// job's: a cut in the output keeps off none of its values, so what goes into the
+/// job's log is [`CappedJobOutput::docker_log`].
 /// Dropping this future kills the direct child and its process tree.
 /// Completion is the direct child's exit, not pipe EOF: background processes
 /// in its group are killed, then pipes are drained for at most

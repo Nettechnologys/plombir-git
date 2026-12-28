@@ -739,6 +739,10 @@ with the id from the log, and delete the account or organization once more.
   `plombir-git-runner/tool-cache` in the temporary directory of each external
   runner, once no v0.4.6 runner is left on the machine. `_ci_tool_caches` and
   `tool-caches`, with an `s`, are the ones in use.
+- If you uncommented the `runner` service of a compose file, take `--runner-id` and
+  `--token` out of its `command:` and pass `PLOMBIR_GIT_RUNNER_ID` and
+  `PLOMBIR_GIT_RUNNER_TOKEN` under `environment:`, as the file has it now. The old
+  form still works, but every account of the machine can read the token there.
 - A deletion whose audit entry cannot be written is refused with `500`. If
   deletions fail, look for the cause in the server log first.
 
@@ -763,9 +767,12 @@ running the binary outside the image, check `git --version` — Debian 12 and
 Ubuntu 24.04 are fine, Ubuntu 22.04 (2.34) is not without the `git-core` PPA.
 The runner does not need git at all: it receives workspaces from the server as
 archives. It runs a job without a container image as a shell on its own host, as
-the user it runs as, and has no setting that refuses such a job
-(`ci.allow_host_runner` is about the server's own runner): give it a user and a
-machine that hold nothing the authors of its jobs may not read.
+the user it runs as, unless `containers_only = true` in its `runner.toml` (or
+`--containers-only`) refuses such a job; `ci.allow_host_runner` is about the
+server's own runner. Turn it on for every runner with Docker
+([docs/runner.md](../docs/runner.md#jobs-only-in-containers)). Give a runner
+without it a user and a machine that hold nothing the authors of its jobs may not
+read.
 
 ### SQLite Backup / Restore
 

@@ -7,6 +7,7 @@
 //! to a live job. Keeping the producers and the sweep's recognisers here is
 //! deliberate: a new filename must not silently land outside recovery.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,11 +46,15 @@ pub(crate) const MAX_EXTERNAL_JOB_TIMEOUT_SECS: i64 = 86_400;
 pub(crate) const STALE_JOB_ENTRY_AGE: Duration =
     Duration::from_secs(2 * MAX_EXTERNAL_JOB_TIMEOUT_SECS as u64);
 
-/// What one startup pass did.
+/// How often a running runner tries again what its first pass left.
+const STALE_JOB_ENTRIES_ASKED_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// What one pass did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SweepReport {
     pub(crate) removed: usize,
     pub(crate) retained: usize,
+    /// Could not be removed, and that was not said before.
     pub(crate) failed: usize,
 }
 
@@ -86,22 +91,31 @@ fn tool_cache_ref(told: Option<&Option<String>>, variables: &[(String, String)])
     reference.starts_with("refs/heads/").then_some(reference)
 }
 
-/// The tool cache of the ref a job is for, while the job runs. Those no job used
+/// The tool cache of the ref a job is for, while the job runs. A new one begins
+/// with the tools of `default`, the ref of the default branch. Those no job used
 /// for long are deleted on the way.
 ///
 /// Runners of several repositories, and of several servers, may share the
 /// directory: `server` and the repository tell their refs apart.
 pub(crate) async fn tool_cache_of(
     server: &str,
+    repository_id: Option<i64>,
     told: Option<&Option<String>>,
+    default: Option<&str>,
     variables: &[(String, String)],
 ) -> Option<rg_process::tool_cache::ToolCache> {
     let reference = tool_cache_ref(told, variables)?;
-    let repository = variables
-        .iter()
-        .rev()
-        .find(|(name, _)| name == "CI_REPOSITORY")
-        .map_or("", |(_, value)| value);
+    let default = default.map(str::to_string);
+    // A repository that is made under the name of a deleted one is another one. No
+    // name is like a number: it has a slash.
+    let repository = match repository_id {
+        Some(id) => id.to_string(),
+        None => variables
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "CI_REPOSITORY")
+            .map_or_else(String::new, |(_, value)| value.clone()),
+    };
     let repository = format!("{server}\0{repository}");
     let root = cleanup_root().join(RUNNER_DIRECTORY);
     let opened = tokio::task::spawn_blocking(move || {
@@ -110,6 +124,7 @@ pub(crate) async fn tool_cache_of(
             &root.join(TOOL_CACHES_DIRECTORY),
             &repository,
             &reference,
+            default.as_deref(),
         )
     })
     .await
@@ -242,18 +257,75 @@ fn is_stale(metadata: &std::fs::Metadata, older_than: Duration) -> bool {
         .is_some_and(|age| age >= older_than)
 }
 
+/// Make the directory of the jobs and see that this runner may work in it.
+///
+/// Another account on the machine may have made it, in the `/tmp` they share, and
+/// every job would fail there with a permission error of its own.
+pub(crate) fn prepare_jobs_directory() -> anyhow::Result<()> {
+    prepare_jobs_directory_in(&cleanup_root())
+}
+
+fn prepare_jobs_directory_in(temp_root: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let jobs = jobs_root_in(temp_root);
+    let probe = jobs.join(format!(".{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&jobs)
+        .and_then(|()| std::fs::create_dir(&probe))
+        .and_then(|()| std::fs::remove_dir(&probe))
+        .with_context(|| {
+            format!(
+                "this runner cannot work in `{}`. If a runner of another account on this machine \
+                 made that directory, set TMPDIR to a directory of its own for each of them",
+                jobs.display()
+            )
+        })
+}
+
 /// Where whoever cleans up after another runner looks for its jobs: the root
 /// [`job_workspace_path`] puts them under.
 pub(crate) fn cleanup_root() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// Retire runner-owned job entries left by a process that could not clean up.
-pub(crate) async fn sweep_stale_job_entries(older_than: Duration) -> SweepReport {
-    sweep_stale_job_entries_in(&cleanup_root(), older_than).await
+/// The entries a runner has said it cannot remove. Those are the same ones each
+/// time, such as what a container wrote as root, and are said once.
+#[derive(Default)]
+pub(crate) struct Unremoved(BTreeSet<PathBuf>);
+
+/// Retire runner-owned job entries left by a process that could not clean up, and
+/// those this one could not remove at the end of a job.
+pub(crate) async fn sweep_stale_job_entries(
+    older_than: Duration,
+    unremoved: &mut Unremoved,
+) -> SweepReport {
+    let report = sweep_stale_job_entries_in(&cleanup_root(), older_than, unremoved).await;
+    if report.removed > 0 || report.failed > 0 {
+        tracing::info!(
+            removed = report.removed,
+            retained = report.retained,
+            failed = report.failed,
+            "swept runner job files left behind"
+        );
+    }
+    report
 }
 
-async fn sweep_stale_job_entries_in(temp_root: &Path, older_than: Duration) -> SweepReport {
+/// [`sweep_stale_job_entries`] every few hours, for as long as this is polled: a
+/// runner may go on for months, and nothing else comes back for these files.
+pub(crate) async fn keep_sweeping_stale_job_entries(mut unremoved: Unremoved) {
+    loop {
+        tokio::time::sleep(STALE_JOB_ENTRIES_ASKED_EVERY).await;
+        sweep_stale_job_entries(STALE_JOB_ENTRY_AGE, &mut unremoved).await;
+    }
+}
+
+async fn sweep_stale_job_entries_in(
+    temp_root: &Path,
+    older_than: Duration,
+    unremoved: &mut Unremoved,
+) -> SweepReport {
+    let said = std::mem::take(&mut unremoved.0);
     let jobs_root = jobs_root_in(temp_root);
     let mut report = SweepReport::default();
     let mut entries = match tokio::fs::read_dir(&jobs_root).await {
@@ -329,8 +401,11 @@ async fn sweep_stale_job_entries_in(temp_root: &Path, older_than: Duration) -> S
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "failed to remove abandoned runner job work");
-                report.failed += 1;
+                if !said.contains(&path) {
+                    tracing::warn!(path = %path.display(), %error, "failed to remove abandoned runner job work");
+                    report.failed += 1;
+                }
+                unremoved.0.insert(path);
             }
         }
     }
@@ -343,7 +418,7 @@ mod tests {
     use super::{
         cache_archive_path, cache_download_spool_path, job_artifact_path, job_mark_path,
         job_processes_path, job_workspace_path_in, sweep_stale_job_entries_in, sweep_tool_caches,
-        workspace_download_spool_path, SweepReport, SHARED_TOOL_CACHE_DIRECTORY,
+        workspace_download_spool_path, SweepReport, Unremoved, SHARED_TOOL_CACHE_DIRECTORY,
         STALE_JOB_ENTRY_AGE, TOOL_CACHES_DIRECTORY,
     };
     use std::path::Path;
@@ -381,7 +456,9 @@ mod tests {
 
         tokio::fs::remove_dir_all(&first).await.unwrap();
         assert_eq!(std::fs::read(second.join("checkout")).unwrap(), b"second");
-        let report = sweep_stale_job_entries_in(temp_root.path(), Duration::from_secs(0)).await;
+        let report =
+            sweep_stale_job_entries_in(temp_root.path(), Duration::ZERO, &mut Unremoved::default())
+                .await;
         assert_eq!(report.removed, 1);
         assert!(!second.exists());
     }
@@ -521,7 +598,12 @@ mod tests {
             true,
         );
 
-        let report = sweep_stale_job_entries_in(temp_root.path(), STALE_JOB_ENTRY_AGE).await;
+        let report = sweep_stale_job_entries_in(
+            temp_root.path(),
+            STALE_JOB_ENTRY_AGE,
+            &mut Unremoved::default(),
+        )
+        .await;
 
         assert_eq!(
             report,
@@ -571,17 +653,89 @@ mod tests {
         age(&mark, old, false);
         age(&processes, old, false);
 
-        sweep_stale_job_entries_in(temp_root.path(), STALE_JOB_ENTRY_AGE).await;
+        sweep_stale_job_entries_in(
+            temp_root.path(),
+            STALE_JOB_ENTRY_AGE,
+            &mut Unremoved::default(),
+        )
+        .await;
         for kept in [&mark, &processes, &workspace] {
             assert!(kept.exists(), "{} was removed", kept.display());
         }
 
         // Without the mark the rest is as old as anything else.
         std::fs::remove_file(&mark).expect("remove the mark");
-        sweep_stale_job_entries_in(temp_root.path(), STALE_JOB_ENTRY_AGE).await;
+        sweep_stale_job_entries_in(
+            temp_root.path(),
+            STALE_JOB_ENTRY_AGE,
+            &mut Unremoved::default(),
+        )
+        .await;
         for swept in [&processes, &workspace] {
             assert!(!swept.exists(), "{} was not retired", swept.display());
         }
+    }
+
+    /// card_278a118aff5a: two runners of two accounts share `/tmp`. The one that
+    /// may not work there says so before it takes a job.
+    #[cfg(unix)]
+    #[test]
+    fn a_runner_does_not_start_in_a_directory_of_another_account() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        super::prepare_jobs_directory_in(temp.path()).unwrap();
+        let jobs = super::jobs_root_in(temp.path());
+        assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0);
+
+        let may_write = |mode| {
+            std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        may_write(0o555);
+        if std::fs::write(jobs.join("probe"), "").is_ok() {
+            eprintln!("skipped: this account may write anywhere");
+            return;
+        }
+        let refused = super::prepare_jobs_directory_in(temp.path()).unwrap_err();
+        may_write(0o755);
+        let refused = format!("{refused:#}");
+        assert!(refused.contains(&jobs.display().to_string()), "{refused}");
+        assert!(refused.contains("TMPDIR"), "{refused}");
+    }
+
+    /// card_2db8bb951d6f: what is in the way of a directory goes away while the
+    /// runner runs. Each one is said once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_entry_that_could_not_be_removed_is_tried_again() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp_root = tempfile::tempdir().expect("temporary root");
+        let workspace = job_workspace_path_in(temp_root.path(), 1);
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let jobs = workspace.parent().unwrap().to_path_buf();
+        let may_write = |mode| {
+            std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        may_write(0o500);
+        if std::fs::write(jobs.join("probe"), "").is_ok() {
+            eprintln!("skipped: this account may write anywhere");
+            return;
+        }
+
+        let mut unremoved = Unremoved::default();
+        let mut failed = Vec::new();
+        for _ in 0..2 {
+            let report =
+                sweep_stale_job_entries_in(temp_root.path(), Duration::ZERO, &mut unremoved).await;
+            failed.push(report.failed);
+        }
+        may_write(0o700);
+        assert_eq!(failed, [1, 0]);
+        let report =
+            sweep_stale_job_entries_in(temp_root.path(), Duration::ZERO, &mut unremoved).await;
+        assert_eq!((report.removed, report.failed), (1, 0));
+        assert!(!workspace.exists());
     }
 
     #[test]
@@ -601,6 +755,6 @@ mod tests {
         assert!(api_code.contains("cache_download_spool_path(workspace)"));
         assert!(api_code.contains("cache_archive_path(workspace)"));
         assert!(commands_code.contains("job_artifact_path(workspace)"));
-        assert!(commands_code.contains("sweep_stale_job_entries(STALE_JOB_ENTRY_AGE)"));
+        assert!(commands_code.contains("sweep_stale_job_entries(STALE_JOB_ENTRY_AGE, "));
     }
 }

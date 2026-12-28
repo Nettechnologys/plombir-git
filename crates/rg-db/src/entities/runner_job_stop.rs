@@ -12,9 +12,13 @@ pub struct Model {
     pub repo_id: i64,
     /// The `concurrency_key` of the pipeline.
     pub concurrency_key: String,
-    /// From then on the job holds nothing up, whether its runner has reported
-    /// or not.
+    /// The job holds nothing up once a server has listened then or later, whether
+    /// its runner has reported or not: see `heard_at`.
     pub held_until: DateTimeUtc,
+    /// When a server last listened to the runners. What is left of the term is
+    /// from here to `held_until`; nothing is, for good, once this is not before
+    /// that. `None` on a row of an earlier version.
+    pub heard_at: Option<DateTimeUtc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

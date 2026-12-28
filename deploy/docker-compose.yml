@@ -117,8 +117,10 @@ services:
   #     plombir-git-runner run
   #     --server http://plombir-git:8080
   #     --allow-insecure-http
-  #     --runner-id ${PLOMBIR_GIT_RUNNER_ID:?register the runner first}
-  #     --token ${PLOMBIR_GIT_RUNNER_TOKEN:?register the runner first}
+  #   # Not as flags: every account of the machine can read a command line.
+  #   environment:
+  #     PLOMBIR_GIT_RUNNER_ID: ${PLOMBIR_GIT_RUNNER_ID:?register the runner first}
+  #     PLOMBIR_GIT_RUNNER_TOKEN: ${PLOMBIR_GIT_RUNNER_TOKEN:?register the runner first}
   #   healthcheck:
   #     disable: true
   #   depends_on:
