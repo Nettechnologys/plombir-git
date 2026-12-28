@@ -31,14 +31,39 @@ This project records user-facing changes here. The format follows
 - `concurrency` of a workflow may be the name of the group alone, a filter of an
   event a single pattern (`branches: main`), and `runs-on` a block with `labels`.
   `permissions` knows the scopes GitHub has added since.
+- Merging a pull request into the default branch closes the issues its description
+  names after a closing word, as in `Closes #12, fixes #15`: by hand, by auto-merge
+  and by the merge queue. The issue says "Closed by pull request #45", and the API
+  answers `closed_by_pull_number`. An issue that somebody opens again while the merge
+  is under way stays open.
+- A job of an Actions workflow can have its own `concurrency` group, and
+  `cancel-in-progress` may be an expression. A job of an older commit does not take
+  the place of one of a newer commit. `waits_for` of a job in the API names the pipeline
+  whose turn it is.
+- The logs of finished CI jobs can be deleted after a number of days: "Settings → CI
+  retention" of a repository, or `[ci].log_retention_days` for every repository that
+  has not chosen for itself. Without either they are kept for good, as before. The job
+  stays, and its page and the API (`log_removed_at`) say when its log was deleted.
 
 ### Changed
 
-- Four migrations run on the first start. `m20261228_000001_repository_purges`
+- Seven migrations run on the first start. `m20261228_000001_repository_purges`
   creates a table. `m20261228_000010_mirror_timed_out_passes` adds a column to
   `mirrors` and `push_mirrors`, and `m20261228_000020_pipelines_name_their_sender`
   one to `pipelines`. `m20261228_000030_later_dates_mysql` changes three date columns
-  on MySQL and MariaDB, and nothing elsewhere.
+  on MySQL and MariaDB, and nothing elsewhere. `m20261228_000040_merges_close_issues`
+  adds a column to `pull_requests` and one to `issues`, and
+  `m20261228_000050_ci_log_retention` one to `ci_retention_policies` and one to
+  `pipeline_jobs`, with an index. `m20261228_000060_pipeline_job_turns` creates a
+  table.
+- A job that waits for an approval can be approved as soon as its stage is reached,
+  and runs then, without waiting for the other jobs of the stage.
+- Large requests take a bounded amount of memory together: file edits, image manifests
+  and messages to `/mcp` have 128 MiB, 32 MiB of it for one account, and what runners
+  report has 32 MiB of its own. A request beyond that is answered `503` with
+  `Retry-After`, and one that arrives too slowly `408`.
+- Forms of signing in and up are limited to 64 KiB, and messages of Git LFS to 256 KiB.
+- Closing an issue that is closed already keeps the time it was closed at.
 - An artifact larger than `[ci].archive_max_mb`, or one that the server refuses
   because of a limit or a quota, fails its job. A cache past the limit is not saved,
   and the log of the job says so.
@@ -100,6 +125,10 @@ This project records user-facing changes here. The format follows
   past January 2038.
 - A git process that the system stops during a download is named in the server log with
   its signal.
+- A branch that is deleted and created anew in one push keeps its pipeline, and its
+  `branch.deleted` webhook no longer comes last.
+- On MySQL and MariaDB, a pull request or an issue can be deleted while somebody
+  reviews it, comments on it or puts it in the merge queue, without a deadlock.
 
 ### Security
 
@@ -112,6 +141,14 @@ This project records user-facing changes here. The format follows
   change the repository the request was let in to, even if it is renamed meanwhile.
 - The bots of a private organization are named in the list of what somebody leaves
   behind in a repository only to those who may see its members.
+- The right to create, fork, transfer or import a repository into an organization, and
+  to delete an issue or a pull request, is checked again in the transaction that makes
+  the change. A pull request leaves the merge queue, and its CI is canceled, only once
+  it is deleted.
+- Image manifests, batches and locks of Git LFS, and what a runner sends about a job are
+  read only once the sender is known to be allowed.
+- The audit log says who changed how long CI logs, artifacts and caches are kept, and
+  who had expired ones deleted.
 
 ## [0.5.1] - 2026-12-28
 
