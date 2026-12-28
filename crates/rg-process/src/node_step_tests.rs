@@ -132,6 +132,7 @@ impl Container {
                 network: None,
                 tool_cache: None,
                 proxy: None,
+                home: Default::default(),
             },
         )
         .await;
@@ -166,6 +167,7 @@ impl Container {
                     program: OsStr::new("docker"),
                     container: &self.name,
                     path: self.path.clone(),
+                    home: Default::default(),
                 },
                 mask: &crate::log_mask::LogMask::new(&[]),
                 minute: Duration::from_secs(5),

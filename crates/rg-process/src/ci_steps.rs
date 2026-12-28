@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::ci_condition::{end_of_expression, evaluate_step_condition, StepStatus};
+use crate::docker_job::ContainerHome;
 use crate::job_directory::Directory;
 use crate::job_masks::{mask_log, mask_value};
 use crate::kept_files::{check_artifact, check_cache};
@@ -354,6 +355,52 @@ pub struct JobSupport<'a> {
     /// What no cut in the job's log may go through. `None` when the runner does not
     /// know the secrets among the job's variables: then none of those.
     pub uncut: Option<&'a Uncut>,
+    /// `HOME` in a container, for what the job was handed with. One of the
+    /// `built_in` actions may ask for the workspace too.
+    pub home: ContainerHome,
+}
+
+impl JobSupport<'_> {
+    fn container_home(&self, job_env: &[(String, String)]) -> ContainerHome {
+        let room = Room::new();
+        let of_job = |name: &str| {
+            let found = job_env.iter().rev().find(|(known, _)| known == name);
+            room.admit(
+                name,
+                found.map(|(_, value)| value.clone()).unwrap_or_default(),
+            )
+        };
+        // As far as it is known before the first step: what a step or a needed job
+        // leaves stays an expression.
+        let filled = |text: &str, env: &BTreeMap<String, String>| {
+            let value = |key: &str| {
+                let name = key.strip_prefix("env.")?;
+                let own = env.get(name).map(|value| room.admit(name, value.clone()));
+                Some(own.unwrap_or_else(|| of_job(name)))
+            };
+            fill_in(text, value, |text| replace_placeholders(text, of_job))
+        };
+        let names_home = self.built_in.iter().any(|action| {
+            let paths = match &action.does {
+                BuiltIn::Cache { paths, .. } | BuiltIn::Artifact { paths, .. } => paths,
+                BuiltIn::Decided { .. } => return false,
+            };
+            let none = BTreeMap::new();
+            let env = action.env.iter();
+            let env = env.map(|(name, value)| (name.clone(), filled(value, &none)));
+            let env = env.collect();
+            paths.iter().any(|path| {
+                let path = filled(path, &env);
+                let lines = path.lines().map(|line| line.trim().to_owned());
+                crate::kept_paths::names_home(&lines.collect::<Vec<_>>())
+            })
+        });
+        if names_home {
+            ContainerHome::Workspace
+        } else {
+            self.home
+        }
+    }
 }
 
 /// Where a containerised job sees the runner's tool cache.
@@ -1154,6 +1201,7 @@ pub enum StepBackend<'a> {
         /// The container's own `PATH`, which `$GITHUB_PATH` entries are put in
         /// front of.
         path: String,
+        home: ContainerHome,
     },
 }
 
@@ -2696,7 +2744,10 @@ async fn execute_step(
             }
         }
         StepBackend::Docker {
-            program, container, ..
+            program,
+            container,
+            home,
+            ..
         } => {
             let workdir = start.clone();
             let pid_file = format!("{CONTAINER_TEMP}/step-{number}.pid");
@@ -2721,7 +2772,7 @@ async fn execute_step(
                 wrapped
             };
             let mut command =
-                crate::docker_job::exec_command(program, container, &workdir, env, &command);
+                crate::docker_job::exec_command(program, container, &workdir, *home, env, &command);
             let output = crate::output_ci_step_in_process_tree(&mut command, live);
             match timeout {
                 Some(limit) => match tokio::time::timeout(limit, output).await {
@@ -3264,6 +3315,7 @@ pub async fn run_job_steps(
     let user_notice = user_notice
         .map(|notice| format!("[plombir-git-runner] {notice}\n"))
         .unwrap_or_default();
+    let home = support.container_home(job_env);
     let job = crate::docker_job::JobContainer {
         name: image.name,
         image: image.image,
@@ -3277,6 +3329,7 @@ pub async fn run_job_steps(
         network: network.as_deref(),
         tool_cache: support.tool_cache,
         proxy: None,
+        home,
     };
     let container = match crate::docker_job::start_steps_container(image.program, &job).await {
         Ok(container) => container,
@@ -3317,6 +3370,7 @@ pub async fn run_job_steps(
                 program: image.program,
                 container: image.name,
                 path: container.path,
+                home,
             },
             mask,
             minute: MINUTE,
@@ -4424,6 +4478,68 @@ mod tests {
         assert!(shown.0.contains("timeout-minutes: 1"));
     }
 
+    /// Where a container has its home is decided before the first step, by what the
+    /// paths of the actions say by then: with the variables of the job and of the
+    /// action itself, each line of them, and no variable that they do not name.
+    #[test]
+    fn a_container_has_the_home_its_actions_keep_something_of() {
+        let job_env = [
+            ("KEPT", "dist\n  ~/.npm\n"),
+            ("LEFT_OUT", "dist\n!~/.npm"),
+            ("PLAIN", "dist"),
+            ("HOMELY", "~/.cargo"),
+        ];
+        let job_env = job_env.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        for (path, env, of_workspace) in [
+            ("dist", None, false),
+            ("~/.npm", None, true),
+            ("${{ env.KEPT }}", None, true),
+            ("${KEPT}", None, true),
+            ("${{ env.LEFT_OUT }}", None, true),
+            ("${{ env.PLAIN }}", None, false),
+            ("${{ env.PLAIN }}", Some(("PLAIN", "~/.cache")), true),
+            ("${{ env.HOMELY }}", Some(("HOMELY", "dist")), false),
+            (
+                "${{ env.OWN }}",
+                Some(("OWN", "a\n${{ env.HOMELY }}")),
+                true,
+            ),
+            ("${{ env.OWN }}", Some(("OWN", "${HOMELY}")), true),
+            // What a step says is not known yet.
+            ("${{ steps.one.outputs.path }}", None, false),
+        ] {
+            let env = env.into_iter();
+            let env = env.map(|(name, value)| (name.to_owned(), value.to_owned()));
+            let env: BTreeMap<_, _> = env.collect();
+            let paths = vec![path.to_owned()];
+            let (key, name) = ("deps".to_owned(), "bundle".to_owned());
+            for does in [
+                BuiltIn::Cache {
+                    key,
+                    paths: paths.clone(),
+                },
+                BuiltIn::Artifact { name, paths },
+            ] {
+                let action = BuiltInAction {
+                    after: 0,
+                    id: None,
+                    uses: "actions/cache@v4".to_owned(),
+                    condition: String::new(),
+                    env: env.clone(),
+                    matrix: BTreeMap::new(),
+                    does,
+                    answered_before: false,
+                };
+                let support = JobSupport {
+                    built_in: std::slice::from_ref(&action),
+                    ..JobSupport::default()
+                };
+                let home = support.container_home(&job_env) == ContainerHome::Workspace;
+                assert_eq!(home, of_workspace, "{path} {env:?}");
+            }
+        }
+    }
+
     /// A job stopped from outside has the logs of the steps that ended and what
     /// the one it was stopped in had printed, all of it masked.
     #[tokio::test]
@@ -5112,6 +5228,7 @@ mod tests {
             network: None,
             tool_cache: None,
             proxy: None,
+            home: Default::default(),
         };
         let started = match crate::docker_job::start_steps_container("docker", &job).await {
             Ok(started) => started,
@@ -5152,6 +5269,7 @@ mod tests {
                     program: std::ffi::OsStr::new("docker"),
                     container: &name,
                     path: started.path,
+                    home: Default::default(),
                 },
                 mask: &mask,
                 minute: std::time::Duration::from_secs(2),

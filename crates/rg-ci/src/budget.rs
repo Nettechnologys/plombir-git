@@ -112,6 +112,19 @@ impl Default for Budget {
 }
 
 impl Budget {
+    /// Half of what is left now, as a budget of its own: what the files after one
+    /// that is refused have. Halved, so that many of those together cannot spend
+    /// more than two budgets.
+    pub(crate) fn half(&self) -> Self {
+        let half = |left: &AtomicUsize| AtomicUsize::new(left.load(Relaxed) / 2);
+        Self(Arc::new(Left {
+            jobs: half(&self.0.jobs),
+            bytes: half(&self.0.bytes),
+            place: Mutex::default(),
+            refused: OnceLock::new(),
+        }))
+    }
+
     /// The part of a workflow read from here on, for a reader that cannot
     /// refuse: [`Self::check`] names it.
     pub(crate) fn enter(&self, place: impl Into<String>) {

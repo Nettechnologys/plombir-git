@@ -470,7 +470,7 @@ mod tests {
                     "run",
                 ],
             ),
-            (merge_queue, "cleanup_merge_group_ref", 2, &["run"]),
+            (merge_queue, "delete_merge_group_ref", 2, &["run"]),
             (merge_queue, "base_tip", 1, &["run"]),
             (
                 merge_queue,

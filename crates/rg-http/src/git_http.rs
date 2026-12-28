@@ -160,9 +160,16 @@ impl<'a> Arriving<'a> {
     }
 
     fn start_the_clock(&mut self) {
-        let idle_secs = self.staging.idle_secs;
-        self.pace
-            .get_or_insert_with(|| rg_git::protocol::pace::Pace::from_now(idle_secs));
+        use rg_git::protocol::pace::Pace;
+        let Staging {
+            idle_secs,
+            is_ready,
+            ..
+        } = *self.staging;
+        self.pace.get_or_insert_with(|| match is_ready {
+            true => Pace::of_what_is_ready(),
+            false => Pace::from_now(idle_secs),
+        });
     }
 
     fn take_place(&mut self) -> Result<(), NotStaged> {
@@ -596,6 +603,7 @@ fn missing_git_repository(actor_id: Option<i64>) -> GitRefusal {
 /// Re-read authority after untrusted bytes finish arriving, before Git starts.
 /// This is deliberately independent of the initial middleware check: staging
 /// has an idle timeout, but a slow sender can keep it open across revocation.
+/// The same after a rename was waited for.
 async fn authorize_staged_git_request(
     state: &AppState,
     headers: &axum::http::HeaderMap,
@@ -1453,7 +1461,22 @@ pub(crate) async fn handle_info_refs(
         )
         .await
         {
-            Ok(place) if (&place.owner, &place.name) == (&owner, &repo) => Some(place),
+            Ok(place) if (&place.owner, &place.name) == (&owner, &repo) => {
+                // Whoever pushes may have lost their access while this waited.
+                let allowed = authorize_staged_git_request(
+                    &state,
+                    &headers,
+                    &owner,
+                    &repo,
+                    repository.id,
+                    credential.as_ref(),
+                    require_write,
+                );
+                if let Err(refusal) = allowed.await {
+                    return refusal;
+                }
+                Some(place)
+            }
             // It has another name now.
             Ok(_) => return missing_git_repository(actor_id).into_response(),
             Err(error) => return refused_storage(&error, actor_id),
@@ -2384,7 +2407,7 @@ mod tests {
         let coding = super::RequestCoding::Identity;
         let staged = super::stage_git_body(body, coding, staging).await;
         assert_eq!(refused(staged), StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(started.elapsed().as_secs(), 60 + 30);
+        assert_eq!(started.elapsed().as_secs(), 60);
     }
 
     /// The log has the path that failed; the client does not.

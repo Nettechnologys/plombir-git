@@ -175,7 +175,7 @@ The environment the script starts from:
 | | On the host (no `image`) | In a container (`image`) |
 |---|---|---|
 | Shell | `sh -c` | `sh -c` inside the image |
-| `HOME` | The job's workspace | `/tmp` — a directory every uid can write; the workspace is not mounted under it |
+| `HOME` | The job's workspace | `/tmp` — a directory every uid can write; the workspace is not mounted under it. `/workspace` for a job whose cache or artifact [names `~`](#paths-and-patterns) |
 | `PATH` | The runner's own `PATH` | The image's `PATH` |
 | `LANG`, `LC_*` | The runner's own `LANG` | The image's, which for most images is **unset**: the script runs in the C locale, so `grep`, `sort` and `tr` treat a multi-byte character as several bytes |
 
@@ -184,6 +184,8 @@ reach a container, for the reason given there. A job that needs UTF-8 exports
 the locale on the first line of its script (`export LC_ALL=C.UTF-8`); a check
 that asserts something about `HOME` — "the temporary directory is not inside
 the home directory" — sees `/tmp` as both in a container.
+A job whose cache or artifact names `~` is the exception: its `HOME` is the
+workspace there too.
 
 ### How large the commit may be
 
@@ -390,6 +392,10 @@ An Actions workflow can also say where the job deployed to, with
 
 Between `1` and `86400`. A value outside the range is refused with a message
 naming the job and the bounds. Omit the key to take the instance's default.
+
+The packing of an artifact and of a cache is part of that time, and so it ends when
+the job is canceled. An artifact that is not packed when the time is over fails the
+job. A cache is only not saved, and the job log says so.
 
 ### `tags`
 
@@ -718,7 +724,7 @@ build:
 | Key | Type | Meaning |
 |-----|------|---------|
 | `key` | string | Cache identity. Runs that resolve to the same key share an archive. |
-| `paths` | list of strings | Directories to save, relative to the workspace. |
+| `paths` | list of strings | Files and directories to save, relative to the workspace, or [patterns](#paths-and-patterns). |
 
 - `key` may reference the job's environment as `$NAME` or `${NAME}`, which is
   how you get one cache per branch (`cargo-${CI_REF}`) instead of one shared by
@@ -728,8 +734,57 @@ build:
   references of its own. After substitution the key must be 1–512 bytes.
 - `paths` takes 1–64 entries. Each must stay inside the workspace: an absolute
   path or one containing `..` is refused.
+- A cache with nothing in it is not saved, and the job log says so. One that an
+  earlier version stored counts as a miss.
 - A cache miss, a failed restore or a failed save **never** fails the job — the
   reason is appended to the job log and the run continues without the cache.
+
+### Paths and patterns
+
+An entry of `paths`, of a cache and of an [artifact](#artifacts) alike, is a path
+or a pattern. What it names is taken with everything under it.
+
+| Written | Names |
+|---------|-------|
+| `*` | Any characters of one name, a leading `.` included |
+| `?` | One character of a name |
+| `[a-z]`, `[!a-z]` | One character that is, or is not, one of these |
+| `**` | Any number of directories, none included |
+| `\*` | The character itself |
+| `!path` | Leaves out what the entries before it name. The last entry that names a file decides. |
+| `~/path` | `path` in the job's home, which is its workspace. In a container the `HOME` of such a job is `/workspace` instead of `/tmp`. |
+| `# text` | Nothing: a comment |
+
+```yaml
+stages:
+  - build
+
+build:
+  stage: build
+  script:
+    - make dist
+  artifacts:
+    paths:
+      - dist/*.whl
+      - "**/reports"
+      - "!**/*.tmp"
+```
+
+- A pattern that is the exact path of a file or a directory, such as
+  `app/[slug]`, is that path.
+- A pattern is not looked for through symlinks. A symlink that it names is kept as
+  one.
+- `~` needs the name of a file or a directory after it: `~` alone and `~/*` are
+  refused. It is known before the job starts, so a `~` in a variable that a step
+  sets does not change the `HOME` of a container.
+- A pattern has at most 1024 bytes and 32 names between its `/`. One set of `paths`
+  is held against at most a million files and directories, and against fewer when it
+  has many long patterns. Past that nothing is kept, and the job log says so: name
+  the directory that the files are in.
+- Patterns and `!` need a runner on Linux or another Unix. One on Windows takes paths
+  only: with a pattern among them it keeps nothing, and the job log says why.
+- An external runner has to be of this version or newer. An older one takes a
+  pattern and `~` for the name of a file.
 
 ## Artifacts
 
@@ -756,7 +811,7 @@ build:
 | Key | Type | Meaning |
 |-----|------|---------|
 | `name` | string | Name the archive is stored and downloaded under. Defaults to the job's own name. |
-| `paths` | list of strings | Files and directories to pack, relative to the workspace. |
+| `paths` | list of strings | Files and directories to pack, relative to the workspace, or [patterns](#paths-and-patterns). |
 
 - `name` takes 1–100 characters and only ASCII letters, digits, `.`, `-` and
   `_`. Anything else is refused at trigger time rather than stripped, so the
@@ -768,7 +823,7 @@ build:
 - **Only a job that succeeded publishes.** A failed run's output is a partial
   build, and publishing it under the name a green run uses would hand whoever
   downloads it something broken with nothing saying so.
-- If **none** of the declared paths exist when the job finishes, nothing is
+- If there is **no file** at any of the declared paths when the job finishes, nothing is
   published and the reason is appended to the job log. An empty archive is not
   published: it would show an artifact on the pipeline whose emptiness is only
   discovered by whoever unpacks it.
@@ -776,7 +831,8 @@ build:
   links again. To unpack a single one of the other names, unpack the file it is a link
   to as well: `tar -tvf` shows which one that is.
 - An archive past the limit on [what a job leaves](#how-large-what-a-job-leaves-may-be)
-  fails the job, and neither it nor the job's cache is kept.
+  fails the job, and neither it nor the job's cache is kept. So does one that is not
+  packed before the [time of the job](#timeout_seconds) is over.
 - Any other failed publication does **not** fail the job — the script has already run
   and its exit code is the answer — but, unlike a cache failure, the reason
   always reaches the job log, because a missing artifact is usually the point of

@@ -370,6 +370,15 @@ pub struct WorkflowDispatchSchemaResponse {
     pub commit_sha: String,
     pub inputs: Vec<WorkflowDispatchInputResponse>,
     pub workflows: Vec<WorkflowDispatchWorkflowResponse>,
+    /// The workflow files that name an event this server never emits.
+    pub notes: Vec<WorkflowNoteResponse>,
+}
+
+/// Why a workflow file does not run for all the events it names.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct WorkflowNoteResponse {
+    pub path: String,
+    pub reason: String,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -578,12 +587,17 @@ pub async fn get_workflow_dispatch_schema(
         .into_iter()
         .map(WorkflowDispatchInputResponse::from)
         .collect();
+    let notes = schema.notes.into_iter().map(|note| WorkflowNoteResponse {
+        path: note.path,
+        reason: note.reason,
+    });
 
     Json(WorkflowDispatchSchemaResponse {
         ref_name,
         commit_sha,
         inputs,
         workflows,
+        notes: notes.collect(),
     })
     .into_response()
 }

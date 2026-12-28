@@ -496,3 +496,115 @@ async fn the_server_refuses_to_publish_for_a_canceled_job_and_says_so() {
         .unwrap();
     assert_eq!(foreign.status(), 404);
 }
+
+/// The archives that a runner on this machine has of the job.
+fn archives_of(job_id: i64) -> Vec<std::path::PathBuf> {
+    let jobs = std::env::temp_dir().join("plombir-git-runner/jobs");
+    let entries = std::fs::read_dir(jobs).into_iter().flatten().flatten();
+    entries
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            name.starts_with(&format!("{job_id}-")) && name.ends_with(".tar")
+        })
+        .collect()
+}
+
+/// What a job keeps is packed in the time of the job, and only while it is not
+/// canceled: an artifact that takes longer fails it, and a cache is not saved. The
+/// paths here take a test build ten seconds to match, and keep nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_packing_ends_with_its_job() {
+    let script = format!(
+        "PATH=/usr/bin:/bin; mkdir small slow && echo built > small/a && cd slow && \
+         seq -f '{}%04g' 4000 | xargs touch",
+        "a".repeat(250)
+    );
+    let slow_paths = vec![format!("slow/{}b", "a*".repeat(400)); 64];
+    for (slow, ending) in [
+        ("artifact", "failed"),
+        ("cache", "success"),
+        ("artifact", "canceled"),
+        ("cache", "canceled"),
+    ] {
+        let case = format!("{slow}, {ending}");
+        let (base, db) = spawn_test_app_with_db().await;
+        let owner = "packing-owner";
+        let (repo_id, pipeline_id, job_id) =
+            repo_with_a_publishing_job(&base, &db, owner, &script).await;
+        let paths_of = |what: &str| {
+            if what == slow {
+                serde_json::json!(slow_paths)
+            } else {
+                serde_json::json!(["small"])
+            }
+        };
+        let artifact = serde_json::json!({ "name": "bundle", "paths": paths_of("artifact") });
+        let timeout = if ending == "canceled" { 600 } else { 3 };
+        db.execute_unprepared(&format!(
+            "UPDATE pipeline_jobs SET cache_paths = '{}', artifacts = '{artifact}', \
+             timeout_seconds = {timeout} WHERE id = {job_id}",
+            paths_of("cache")
+        ))
+        .await
+        .unwrap();
+        let (runner, stop, agent) = spawn_runner(&base, &db, repo_id, FAST).await;
+        let suffix = if slow == "cache" {
+            ".cache.tar"
+        } else {
+            ".artifact.tar"
+        };
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        while !archives_of(job_id)
+            .iter()
+            .any(|path| path.to_string_lossy().ends_with(suffix))
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{case}: never packed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if ending == "canceled" {
+            let canceled = rg_db::ops::pipeline_ops::cancel_pipeline_chain(&db, pipeline_id);
+            assert!(canceled.await.unwrap(), "{case}");
+        }
+
+        // The runner is free, and its thread has let go of the archive.
+        let soon = std::time::Duration::from_secs(6);
+        tokio::time::timeout(soon, wait_for_runner_status(&db, runner.id, "online"))
+            .await
+            .unwrap_or_else(|_| panic!("{case}: still packing"));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !archives_of(job_id).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{case}: goes on packing"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.send(()).unwrap();
+        tokio::time::timeout(SETTLE, agent).await.unwrap().unwrap();
+
+        let job = rg_db::ops::pipeline_ops::get_job(&db, job_id);
+        let job = job.await.unwrap().unwrap();
+        let log = job.log.unwrap_or_default();
+        assert_eq!(job.status, ending, "{case}: {log}");
+        let (said, published) = match (slow, ending) {
+            (_, "canceled") => ("", usize::from(slow == "cache")),
+            ("artifact", _) => (
+                "The job failed: its artifact 'bundle' was not packed within the 3 seconds",
+                0,
+            ),
+            _ => (
+                "was not saved; job remains successful: its archive was not packed within the 3",
+                1,
+            ),
+        };
+        assert!(log.contains(said), "{case}: {log}");
+        let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&db, pipeline_id);
+        assert_eq!(artifacts.await.unwrap().len(), published, "{case}");
+        let caches = rg_db::entities::ci_cache_entry::Entity::find().count(&db);
+        assert_eq!(caches.await.unwrap(), 0, "{case}");
+    }
+}

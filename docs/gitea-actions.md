@@ -15,12 +15,29 @@ containers are implemented by the runner itself; see [Steps](#steps),
 [Outputs](#outputs) and [Services](#services).
 
 **Refusals are loud and whole-file.** Every block below carries a closed schema.
-An unknown key, an unrunnable trigger, an action this engine does not implement
-— any one of them fails the trigger with a message naming the file, the job and
+An unknown key, a trigger that is no event, an action this engine does not implement
+— any one of them refuses the file with a message naming it, the job and
 the key. You never get a pipeline that ran a shortened version of your workflow.
-The one thing you must not read into that: a refusal means *no pipeline*, so a
-workflow that has never run is worth checking against this page before assuming
-the event did not fire.
+
+**A refused file refuses nothing else.** Each file is judged on its own, as on
+GitHub. In the pipeline of the event a refused one is a failed job called
+`CI configuration: release.yml`, whose log has the reason; the jobs of the other
+files run as if it were not there, and the pipeline fails.
+
+- A file whose YAML or whose `on:` cannot be read is shown for every push, pull
+  request, merge group and manual run, since what it is for cannot be told. A
+  scheduled run shows no file but its own. Any other refused file is shown for its
+  own events.
+- None of its jobs are in the pipeline, so a
+  [required check](branch-protection.md) with the name of one stays unmet.
+- When no other file has a job for the event, the whole pipeline is the refusal: one
+  failed job called `CI configuration`. A manual run answers with the reasons instead.
+- A file for events that only GitHub has is not refused: see
+  [below](#events-github-has-and-plombir-git-does-not).
+- Files that contradict each other are still refused together: two different
+  `concurrency:` blocks, or two declarations of one `workflow_dispatch` input.
+- Two files that differ in `.yml` and `.yaml` alone have the same job names, so the
+  second one is refused.
 
 **Which directory.** The first of `.forgejo/workflows/`, `.gitea/workflows/` and
 `.github/workflows/` the commit has is read — the order Forgejo uses, and
@@ -41,8 +58,8 @@ unsupported.
 
 **Source budgets.** Plombir Git retains every workflow source from the immutable
 commit while it resolves repository-local reusable workflows. The engine
-therefore refuses a workflow set before loading the file that crosses any of
-these limits; the error names that file:
+therefore refuses a file past the first of these limits, and the whole set before
+loading the file that crosses one of the other two; the error names that file:
 
 <!-- inventory: actions-workflow-source-limits -->
 
@@ -60,8 +77,9 @@ reusable workflows bring and every variant of a matrix. Reading `vars.*`,
 32 MiB, everything a job says counted once for each variant of its matrix. A
 variable, an input, a secret or a name under `needs:` that is copied into a job
 or a step counts as its text and 64 bytes. One
-script has at most 4 MiB once its `env.*` is read. A run past any of them is
-refused with the limit, what the run came to and the job where it did. A matrix
+script has at most 4 MiB once its `env.*` is read. The file in which a run goes past
+any of them is refused with the limit, what the run came to and the job where it did,
+and the files after it have half of what was left before it. A matrix
 that reads the output of a job is counted when that job is done, together with
 the jobs the pipeline has by then, and fails alone.
 
@@ -264,28 +282,59 @@ jobs:
 | `schedule` | A tick of one of its `- cron:` entries. See [Scheduled runs](#scheduled-runs). |
 | `workflow_call` | Nothing — it declares the file *callable* by another workflow. See [Reusable workflows](#reusable-workflows). |
 
-Every other `on:` name is refused by the name you wrote, with that list in the
-message. That includes a name Actions defines and Plombir Git has no producer
-for — `pull_request_target` (it would run the workflow from the base branch,
-which nothing here does):
+A name that is no event at all is refused by the name you wrote, with that list in
+the message:
 
 <!-- example: refused -->
 ```yaml
-name: Review
-on:
-  pull_request_target:
-    branches:
-      - main
+name: Lint
+on: [pusj]
 jobs:
-  audit:
+  lint:
     runs-on: ubuntu-latest
     steps:
-      - run: cargo audit
+      - run: make lint
 ```
 
 Refusing beats accepting here. A workflow declaring an event nobody emits parses
 perfectly and then never runs, and "my CI is silent" is a much worse thing to
 debug than a named error at push time.
+
+### Events GitHub has and Plombir Git does not
+
+GitHub starts a workflow for many more events: `release`, `issues`, `deployment`,
+`workflow_run`, `pull_request_target`, `repository_dispatch` and the others of
+[its list](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows).
+Nothing here emits them, and a file that names one is no mistake:
+
+```yaml
+name: Publish
+on:
+  push:
+    tags:
+      - 'v*'
+  release:
+    types: [published]
+  pull_request_target:
+    branches:
+      - main
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make publish
+```
+
+- A file that names other events too runs for those. What it says of the ones without
+  a source — `types:`, `branches:` — is not read.
+- A file that names no other never runs, and the rest of it is not checked.
+- Either way the pipeline has a skipped job called `CI configuration: publish.yml`,
+  whose log names the events. It does not fail the pipeline. A file that names no other
+  event has it beside the jobs of the other files, whatever started them.
+- Such files alone make no pipeline. The form of a manual run on the pipelines page
+  says of each why it does not run.
+- A [required check](branch-protection.md) with the name of a job that did not run
+  stays unmet.
 
 ### Scheduled runs
 
@@ -1486,7 +1535,10 @@ key
 `path` takes one path per line and, like `actions/upload-artifact`'s, is
 resolved for each matrix variant: `path: target-${{ matrix.os }}` caches
 `target-linux` and `target-mac`. It reads the same expressions and is refused
-the same way as the artifact's `path` below.
+the same way as the artifact's `path` below. Patterns, `!` and `~` are read as
+[a native cache reads them](ci.md#paths-and-patterns): `~/.npm` and
+`**/node_modules` are what they are on GitHub. A cache with nothing in it is not
+saved, so `cache-hit` is not `true` for it in the next run.
 
 `restore-keys` (a miss becomes a fallback hit), `fail-on-cache-miss` (a miss
 becomes a failure) and `lookup-only` (skip the restore) all change the outcome
@@ -1501,7 +1553,10 @@ name
 path
 ```
 
-`path` takes one path per line, exactly as the real action does; `name`
+`path` takes one path or [pattern](ci.md#paths-and-patterns) per line, `!` and `~`
+included, as the real action does. Unlike there, the archive has every file under its path from
+the workspace, not from the directory that the patterns have in common, and hidden
+files are in it. `name`
 defaults to `artifact`, as on GitHub. Both may read `matrix.NAME`, `github.*`,
 `inputs.NAME`, `github.event.inputs.NAME` and `env.NAME` — an `env.NAME` that
 itself reads the matrix included — and are resolved for each matrix variant, so

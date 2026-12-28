@@ -104,7 +104,8 @@ this table covers — their Actions entries are fixes. Plombir Git's side is spe
 | `.forgejo/workflows/`, ahead of `.gitea/workflows/` | ✅ Forgejo's order, never merged | ❌ read by Forgejo, not Gitea |
 | `on:` `push`, `pull_request`, `workflow_dispatch`, `workflow_call` | ✅ | ✅ |
 | `on: schedule` | ✅ cron in UTC or in a time zone, from the default branch; one run per tick, missed ticks not caught up | ✅ |
-| `on:` `pull_request_target`; `on.<event>.types` | ❌ refused by name | ✅ |
+| `on:` `release`, `issues`, `pull_request_target` and the other events of GitHub | ❌ never started; the pipeline says so and does not fail | ✅ the ones it has itself |
+| `on.<event>.types` | ❌ refused by name | ✅ |
 | Branch, tag and path filters, `!` negation | ✅ GitHub globs; `+`, `?` and `[…]` refused rather than read differently | ✅ |
 | `concurrency` (workflow level) | ✅ `group`, `cancel-in-progress`, both also as expressions | ✅ since 1.26 ([notes](https://blog.gitea.com/release-of-1.26.0/)) |
 | `jobs.<id>.concurrency` | ✅ the same names, also `needs.*`, `matrix.*` and `strategy.*`; one job waits, the rest of the pipeline goes on; refused on a job that calls a workflow | ✅ since 1.26 ([change](https://github.com/go-gitea/gitea/pull/32751)) |
@@ -116,6 +117,7 @@ this table covers — their Actions entries are fixes. Plombir Git's side is spe
 | `github.head_ref` / `github.base_ref` | ✅ the pull request's branches, `''` for other events — `${{ github.head_ref \|\| github.ref }}` groups work | ✅ |
 | `github.ref_name` in `run:`, `env:`, `with:` and job fields | ✅ `CI_REF_NAME`: `main`, `v1.2` | ✅ |
 | `actions/upload-artifact` `name:` / `path:` and `actions/cache` `path:` with expressions | ✅ rendered per matrix variant (`dist-${{ matrix.os }}`, `out-${{ matrix.os }}`); `artifact` without a name | ✅ |
+| Patterns, `!` and `~` in the `path:` of `actions/cache` and `actions/upload-artifact` | ✅ `dist/*.whl`, `**/node_modules`, `~/.npm`; the same in the native `paths` | ✅ |
 | `jobs.<id>.name`, step `name:` with expressions | ✅ rendered per matrix variant (`Build on ${{ matrix.os }}`), shown beside the job id | ✅ |
 | `run-name` | ✅ `github.*`, `inputs.*`, `github.event.inputs.*`, rendered when the run starts and shown in the pipeline list; `matrix.*`, `github.actor` refused by name; one event's workflows are one pipeline, named by each in file order | ✅ |
 | `always()` / `failure()` in a job's `if:` | ✅ answer for every job it needs, transitively; the pipeline stays failed; `cancelled()` refused — a canceled pipeline runs nothing more | ✅ |

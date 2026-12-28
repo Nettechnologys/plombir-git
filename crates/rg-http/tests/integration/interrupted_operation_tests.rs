@@ -977,6 +977,7 @@ impl Fixture {
                 Move::Transfer => {
                     rg_core::repo::service::transfer_repo(
                         &state.db,
+                        repo_id,
                         actor_id,
                         OWNER,
                         &name,
@@ -991,6 +992,7 @@ impl Fixture {
                 Move::Rename => {
                     rg_core::repo::service::rename_repo(
                         &state.db,
+                        repo_id,
                         OWNER,
                         &name,
                         &new_name,

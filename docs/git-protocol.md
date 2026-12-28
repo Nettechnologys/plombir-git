@@ -325,14 +325,14 @@ needs a place first (`rg_core::git_sessions::GitBodyRoom`):
 | Pushes on the disk at once, HTTP and SSH together | two for each core, at least 8 |
 | Fetch requests on the disk at once | as many again |
 | Of these for one account, or one address without an account | half |
-| Time to arrive | 60 s, `[timeouts].git_idle_secs` once more, and 1 s for each 16 KiB received |
+| Time to arrive | 60 s, 1 s for each 16 KiB received, and for a push `[timeouts].git_idle_secs` once more, an hour at most |
 
 Without a place nothing is written. Over HTTP the answer is `503` with `Retry-After`,
 before the body is read if it says how long it is; over SSH it is in the report of the
 push. A request over HTTP that arrives too slowly is answered `504`; a push over SSH is
 closed. The time of a push runs from when it has its place, so git may pack its objects
 before; that of a fetch, which is all there before it is sent, runs from the beginning,
-for small ones too. With `git_idle_secs = 0` an hour of silence is allowed for.
+for small ones too. With `git_idle_secs = 0` a push is allowed an hour of silence.
 
 `[timeouts].git_idle_secs` applies besides, to small requests too. A push of more than
 `http.postBuffer` (1 MiB) is sent while git still packs it. If that takes git longer than

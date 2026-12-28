@@ -86,7 +86,7 @@ const CLASSIFIED_MOVERS = new Map(
     // The clone's own HEAD, at the commit the replay ended on.
     ['crates/rg-core/src/pull_request/service.rs', 'replay_rebase', 'git:update-ref', 'scratch_clone'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'ensure_merge_group_ci', 'git:fetch', 'object_transfer_only'],
-    ['crates/rg-core/src/pull_request/merge_queue.rs', 'cleanup_merge_group_ref', 'git:update-ref', 'internal_merge_queue_ref'],
+    ['crates/rg-core/src/pull_request/merge_queue.rs', 'delete_merge_group_ref', 'git:update-ref', 'internal_merge_queue_ref'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'retire_losing_merge_group_pipeline', 'git:update-ref', 'internal_merge_queue_ref'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'publish', 'git:update-ref', 'internal_merge_queue_ref'],
     ['crates/rg-core/src/pull_request/merge_queue.rs', 'drop', 'git:update-ref', 'internal_merge_queue_ref'],
@@ -177,7 +177,7 @@ const OBJECTS_KEPT_BY = new Map([
   ['service.rs:bring_replay_home', [MERGE]],
   ['service.rs:replay_rebase', [MERGE]],
   ['merge_queue.rs:ensure_merge_group_ci', [MERGE_GROUP]],
-  ['merge_queue.rs:cleanup_merge_group_ref', 'deletion'],
+  ['merge_queue.rs:delete_merge_group_ref', 'deletion'],
   ['merge_queue.rs:retire_losing_merge_group_pipeline', [MERGE_GROUP]],
   ['merge_queue.rs:publish', [MERGE_GROUP]],
   ['merge_queue.rs:drop', 'deletion'],

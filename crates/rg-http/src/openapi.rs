@@ -864,6 +864,7 @@ pub(crate) fn stamp_security(
             crate::api::packages::NpmPublishAttachment,
             crate::api::ci::WorkflowDispatchSchemaResponse,
             crate::api::ci::WorkflowDispatchWorkflowResponse,
+            crate::api::ci::WorkflowNoteResponse,
             crate::api::ci::WorkflowDispatchInputResponse,
         )
     ),

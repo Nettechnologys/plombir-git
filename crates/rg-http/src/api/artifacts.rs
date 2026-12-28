@@ -474,6 +474,9 @@ pub async fn upload_artifact(
         }
         return error.into_response();
     }
+    // Closed before it is published: an open one keeps its space on the disk after
+    // it is deleted, and on Windows its name as well.
+    drop(upload.file);
 
     let published = rg_core::artifact::publish_from_file(
         &state.db,

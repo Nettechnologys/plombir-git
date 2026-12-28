@@ -5284,29 +5284,7 @@ pub(super) async fn after_consent_withdrawn(
         );
     }
     if let Some(entry) = withdrawn.queue_entry {
-        let repository = match rg_db::ops::repo_ops::find_by_id(db, pr.repo_id).await {
-            Ok(repository) => repository,
-            Err(error) => {
-                tracing::warn!(
-                    entry_id = entry.id,
-                    pr_id = pr.id,
-                    repo_id = pr.repo_id,
-                    error = %format!("{error:#}"),
-                    "the ref of a canceled merge group stays: its repository could not be read"
-                );
-                None
-            }
-        };
-        super::merge_queue::after_cancel(
-            db,
-            repo_root,
-            repository.as_ref(),
-            pr,
-            &entry,
-            None,
-            cause.details(),
-        )
-        .await;
+        super::merge_queue::after_cancel(db, repo_root, pr, &entry, None, cause.details()).await;
     }
 }
 
@@ -6480,7 +6458,15 @@ async fn merge_claimed_pr(
     // For fork PRs, fetch head branch into target repo
     if let super::fork_source::Source::Available(head_repo) = source {
         // The fork stays where it is as well: whatever is fetched here is merged.
-        let head = keep_storage_in_place(db, repo_root, head_repo.id).await?;
+        let head = keep_storage_in_place(db, repo_root, head_repo.id)
+            .await
+            .map_err(|error| {
+                if operation_lock::is_busy(&error) {
+                    error.context(super::fork_source::ForkIsBusy)
+                } else {
+                    error
+                }
+            })?;
         let head_repo_path = repo_root.join(format!("{}/{}.git", head.owner, head.name));
 
         let fetch_ref = format!("refs/heads/{}", pr.head_branch);

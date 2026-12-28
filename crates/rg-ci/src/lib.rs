@@ -43,6 +43,8 @@ mod matrix;
 mod permissions;
 #[cfg(test)]
 mod publication_tests;
+#[cfg(test)]
+mod refused_workflow_tests;
 pub mod runner;
 
 use crate::budget::Budget;
@@ -1147,27 +1149,29 @@ async fn trigger_pipeline_sent_by_with_engine(
     // other's pipelines. Only pipelines carrying the same group are this
     // trigger's business; a workflow that declared no `concurrency:` block
     // carries `NULL` and is neither waited for nor cancelled.
-    let concurrency_group = resolved_concurrency_group(config.concurrency.as_ref(), ref_name)?;
     // What the caller typed, kept as the caller typed it, so a retry can run
     // this pipeline again with the same values (card_24f475c09a17). Only a
     // manual run has them: every other event reaches this function with
     // `inputs: None`, and an empty map is the documented spelling of "none".
     let dispatch_inputs = persisted_dispatch_inputs(trigger_type, inputs)?;
-    let (config, concurrency_group) = (&config, &concurrency_group);
     let (repo_owner, repo_name) = (&repo_owner, &repo_name);
     let dispatch_inputs = dispatch_inputs.as_deref();
     let mut before_concurrency_lock = before_concurrency_lock;
-    let mut publish_once = |looks_again: bool| {
-        let before_concurrency_lock = before_concurrency_lock.take();
-        async move {
-            let seen = match concurrency_group {
-                Some(group) => late_run::look(db, started_for, group).await?,
-                None => late_run::Seen::default(),
-            };
-            let tx = rg_db::ops::pipeline_concurrency_ops::begin_joining(engine.writes(db))
-                .await
-                .context("db: begin pipeline concurrency/publication transaction")?;
-            let published = match async {
+    let mut files_refused = 0;
+    let published = loop {
+        let concurrency_group = resolved_concurrency_group(config.concurrency.as_ref(), ref_name)?;
+        let (config_of_run, concurrency_group) = (&config, &concurrency_group);
+        let mut publish_once = |looks_again: bool| {
+            let before_concurrency_lock = before_concurrency_lock.take();
+            async move {
+                let seen = match concurrency_group {
+                    Some(group) => late_run::look(db, started_for, group).await?,
+                    None => late_run::Seen::default(),
+                };
+                let tx = rg_db::ops::pipeline_concurrency_ops::begin_joining(engine.writes(db))
+                    .await
+                    .context("db: begin pipeline concurrency/publication transaction")?;
+                let published = match async {
                 let mut late = None;
                 // Who made room in the group for the new one.
                 let mut ended = Vec::new();
@@ -1180,7 +1184,7 @@ async fn trigger_pipeline_sent_by_with_engine(
                     .await?;
                 }
                 if let (Some(concurrency), Some(group)) =
-                    (config.concurrency.as_ref(), concurrency_group)
+                    (config_of_run.concurrency.as_ref(), concurrency_group)
                 {
                     if let Some(barrier) = before_concurrency_lock {
                         barrier.wait().await;
@@ -1268,7 +1272,7 @@ async fn trigger_pipeline_sent_by_with_engine(
                     head_branch: persisted_replay_value(head_branch),
                     previous_sha: persisted_replay_value(previous_sha),
                     schedule,
-                    config,
+                    config: config_of_run,
                 }
                 .create(&tx)
                 .await?;
@@ -1323,23 +1327,40 @@ async fn trigger_pipeline_sent_by_with_engine(
                     return Err(error);
                 }
             };
-            tx.commit()
-                .await
-                .context("db: commit pipeline creation transaction")?;
-            Ok(Some(published))
-        }
-    };
-    // Nobody asks for this pipeline again, so what the database refuses for the
-    // sake of another writer is tried again, and from the beginning: that writer
-    // may have published the pipeline of a newer commit.
-    let mut looks = 0;
-    let published = loop {
-        looks += 1;
-        let tried = rg_db::contention::retry_transaction("publish a pipeline", || {
-            publish_once(looks < late_run::LOOKS)
-        });
-        if let Some(published) = tried.await? {
-            break published;
+                tx.commit()
+                    .await
+                    .context("db: commit pipeline creation transaction")?;
+                Ok(Some(published))
+            }
+        };
+        // Nobody asks for this pipeline again, so what the database refuses for the
+        // sake of another writer is tried again, and from the beginning: that writer
+        // may have published the pipeline of a newer commit.
+        let mut looks = 0;
+        let tried = loop {
+            looks += 1;
+            let tried = rg_db::contention::retry_transaction("publish a pipeline", || {
+                publish_once(looks < late_run::LOOKS)
+            });
+            if let Some(tried) = tried.await.transpose() {
+                break tried;
+            }
+        };
+        match tried {
+            Ok(published) => break published,
+            // Some of a workflow is read only as its jobs are written: the values of a
+            // matrix, the group a job joins. Nothing was written, so the file is taken out,
+            // and the others are published without it.
+            Err(error) => {
+                let refused = error.downcast::<config::RefusedWorkflow>()?;
+                files_refused += 1;
+                config.refuse_workflow(refused);
+                if files_refused == MOST_FILES_REFUSED_LATE || config.is_all_refused() {
+                    return Err(rg_core::error::invalid_request(
+                        config.reasons_refused().join("\n"),
+                    ));
+                }
+            }
         }
     };
     let (pipeline_id, ended) = match published {
@@ -1378,7 +1399,12 @@ async fn trigger_pipeline_sent_by_with_engine(
         engine,
     })
     .await
+    .map_err(|error| error.context(rg_core::ci::PipelineNotStarted { pipeline_id }))
 }
+
+/// How many files of one run may be refused only as their jobs are written, with
+/// everything written anew after each. A run with as many is refused.
+const MOST_FILES_REFUSED_LATE: usize = 8;
 
 /// What became of a trigger once its transaction is through.
 enum Published {
@@ -1722,9 +1748,12 @@ impl PipelineGraph<'_> {
         let mut variants = std::collections::HashMap::new();
         for (job_name, job_config) in &config.jobs {
             if waiting_matrix(job_config).is_some() {
-                budget.jobs(1).map_err(rg_core::error::invalid_request)?;
+                let taken = budget.jobs(1).map_err(rg_core::error::invalid_request);
+                taken.map_err(|error| in_workflow_of(job_config, error))?;
             } else {
-                variants.insert(job_name, expand_matrix(job_name, job_config, &budget)?);
+                let expanded = expand_matrix(job_name, job_config, &budget);
+                let expanded = expanded.map_err(|error| in_workflow_of(job_config, error))?;
+                variants.insert(job_name, expanded);
             }
         }
         for (job_name, job_config) in &config.jobs {
@@ -1747,7 +1776,8 @@ impl PipelineGraph<'_> {
             // the job is one placeholder until its stage is reached.
             if let Some(spec) = waiting_matrix(job_config) {
                 create_deferred_matrix_job(tx, stage_id, job_name, job_config, spec, &budget)
-                    .await?;
+                    .await
+                    .map_err(|error| in_workflow_of(job_config, error))?;
                 continue;
             }
             let (head_ref, base_ref) =
@@ -1771,7 +1801,8 @@ impl PipelineGraph<'_> {
                 job_config,
                 variants.remove(job_name).unwrap_or_default(),
             )
-            .await?;
+            .await
+            .map_err(|error| in_workflow_of(job_config, error))?;
         }
         Ok(())
     }
@@ -2261,7 +2292,9 @@ async fn create_variant_jobs(
             .or(refused);
         let must_not_start = call_refused || refused.is_some();
         let concurrency = job_config.concurrency.clone();
-        let start = if should_run
+        let start = if let Some(reason) = &job_config.not_started {
+            Start::Skipped(Some(paid(format!("{reason}\n"))?))
+        } else if should_run
             && (waits_for_a_job(job_config) || must_not_start || concurrency.is_some())
         {
             // Held until its stage is reached: then it runs, or is skipped
@@ -5395,6 +5428,18 @@ fn resolve_action_job_fields(
 /// Longest `jobs.<id>.name` a job is shown under, after rendering.
 const JOB_DISPLAY_NAME_MAX: usize = 255;
 
+/// What a job is refused for, as the refusal of the workflow file it is of: the jobs
+/// of the other files can do without it.
+fn in_workflow_of(job_config: &config::JobConfig, error: anyhow::Error) -> anyhow::Error {
+    let Some(file) = job_config.workflow_file.clone() else {
+        return error;
+    };
+    match refusal_of(error) {
+        Ok(reason) => anyhow::Error::new(config::RefusedWorkflow { file, reason }),
+        Err(error) => error,
+    }
+}
+
 fn matrix_variable_name(key: &str) -> String {
     format!("MATRIX_{}", key.to_ascii_uppercase().replace('-', "_"))
 }
@@ -5410,6 +5455,16 @@ fn expand_matrix(
     // `anyhow` became a sanitized 500 that named neither the job nor the limit.
     let refused =
         |reason: String| rg_core::error::invalid_request(format!("job '{job_name}' {reason}"));
+    if let Some(reason) = &config.refused {
+        let mut variants = matrix_variants(job_name, config, None, true, budget)?;
+        for variant in &mut variants {
+            variant.refused = Some(format!(
+                "This workflow file was refused, and none of its jobs ran. The other files of this \
+                 event run without it.\n\n{reason}\n"
+            ));
+        }
+        return Ok(variants);
+    }
     let of_a_refused_call =
         waiting_matrix(config).is_none() && config.actions_matrix.as_ref().is_some_and(reads_needs);
     let combinations = if of_a_refused_call {
@@ -5679,11 +5734,11 @@ fn read_ci_config_with_inputs(
     let tree = tree_at_commit(&repo, commit_sha)?;
 
     // Try Gitea Actions format first
-    let untriggered_dir =
+    let (untriggered_dir, notes) =
         match try_read_gitea_workflows(&repo, repository, commit_sha, ref_name, invocation)? {
             GiteaWorkflows::Config(config) => return Ok(config),
-            GiteaWorkflows::NoneTriggered { dir } => Some(dir),
-            GiteaWorkflows::Absent => None,
+            GiteaWorkflows::NoneTriggered { dir, notes } => (Some(dir), notes),
+            GiteaWorkflows::Absent => (None, Vec::new()),
         };
 
     // A tick names one workflow file, and the native format has no `on:` at
@@ -5742,11 +5797,15 @@ fn read_ci_config_with_inputs(
                 Some(dir) => anyhow::Error::new(rg_core::ci::NoMatchingCiJobs::untriggered(
                     ref_name,
                     format!(
-                        "no workflow in {}/ is triggered by event {} on {}, and no native CI config (.plombir-git-ci.yml) at commit {}",
+                        "no workflow in {}/ is triggered by event {} on {}, and no native CI config (.plombir-git-ci.yml) at commit {}{}",
                         dir,
                         invocation.event,
                         ref_name,
-                        commit_sha
+                        commit_sha,
+                        notes
+                            .iter()
+                            .map(|note| format!("\n{}", note.reason))
+                            .collect::<String>()
                     ),
                 )),
                 None => rg_core::error::invalid_request(format!(
@@ -5826,9 +5885,10 @@ fn read_ci_config_with_inputs(
 /// Read the validated `workflow_dispatch` forms committed at `commit_sha`.
 ///
 /// This follows the same source loader, parser, and trigger-schema validator as
-/// [`try_read_gitea_workflows`]. A broken committed workflow is therefore an
-/// `InvalidRequest` naming its file, not an empty form that lets the web send a
-/// request the real trigger will reject a moment later.
+/// [`try_read_gitea_workflows`]. A broken file leaves the forms of the others, and
+/// the run they start shows it. With no form left it is an `InvalidRequest` naming
+/// the file, not an empty form that lets the web send a request the real trigger
+/// will reject a moment later.
 pub fn workflow_dispatch_schema(
     repo_path: &std::path::Path,
     commit_sha: &str,
@@ -5838,8 +5898,24 @@ pub fn workflow_dispatch_schema(
     let Some(sources) = load_workflow_sources(&repo, commit_sha)? else {
         return Ok(rg_core::ci::WorkflowDispatchSchema::default());
     };
-    let workflows = parse_gitea_workflows(&sources)?;
-    Ok(WorkflowDispatchContract::from_workflows(sources.dir, &workflows)?.into_schema())
+    let ParsedWorkflows {
+        mut workflows,
+        mut refused,
+        notes,
+    } = parse_gitea_workflows(&sources);
+    refuse_unreadable_inputs(sources.dir, &mut workflows, &mut refused);
+    let contract = WorkflowDispatchContract::from_workflows(sources.dir, &workflows)?;
+    if contract.workflows.is_empty() && !refused.is_empty() {
+        return Err(all_refused(&refused));
+    }
+    let notes = notes.into_iter().map(|note| rg_core::ci::WorkflowNote {
+        path: format!("{}/{}", sources.dir, note.file),
+        reason: note.reason,
+    });
+    Ok(rg_core::ci::WorkflowDispatchSchema {
+        notes: notes.collect(),
+        ..contract.into_schema()
+    })
 }
 
 /// The `on: schedule` entries committed at `commit_sha`, one item per workflow
@@ -5947,6 +6023,8 @@ struct WorkflowSources {
     dir: &'static str,
     /// File name (no directory) → YAML source.
     files: std::collections::HashMap<String, String>,
+    /// The files that could not be read as text.
+    refused: Vec<config::RefusedWorkflow>,
 }
 
 /// Largest native CI config or individual Actions workflow held for parsing.
@@ -5971,8 +6049,12 @@ const MAX_WORKFLOW_FILE_COUNT: usize = 256;
 enum GiteaWorkflows {
     /// The commit has none of the [`WORKFLOW_DIRS`] at all.
     Absent,
-    /// `dir` is there, but no workflow in it is triggered by this event.
-    NoneTriggered { dir: &'static str },
+    /// `dir` is there, but no workflow in it is triggered by this event. The notes are
+    /// of those that no event triggers.
+    NoneTriggered {
+        dir: &'static str,
+        notes: Vec<config::WorkflowNote>,
+    },
     /// Merged configuration of every workflow triggered by this event.
     Config(CiConfig),
 }
@@ -6060,6 +6142,7 @@ impl WorkflowDispatchContract {
         rg_core::ci::WorkflowDispatchSchema {
             workflows: self.workflows,
             inputs: self.inputs,
+            notes: Vec::new(),
         }
     }
 
@@ -6111,35 +6194,105 @@ impl WorkflowDispatchContract {
     }
 }
 
+/// The workflow files of a commit that can be read, in the order of their names, and
+/// those that cannot.
+struct ParsedWorkflows {
+    workflows: Vec<(String, gitea_actions::GiteaWorkflow)>,
+    refused: Vec<config::RefusedWorkflow>,
+    /// Of each file that names an event GitHub has and this server does not emit. One
+    /// that names no other is in neither list: it is no mistake, and nothing starts it.
+    notes: Vec<config::WorkflowNote>,
+}
+
 /// Parse and validate every committed workflow before event matching.
 ///
 /// A workflow that names a trigger Plombir Git cannot emit will never match, so
 /// validation placed inside the triggered branch would make that declaration
-/// silently unreachable. Both the schema probe and the real trigger go through
-/// this helper to preserve the same fail-loud boundary and file-qualified
-/// diagnostics.
-fn parse_gitea_workflows(
-    sources: &WorkflowSources,
-) -> Result<Vec<(String, gitea_actions::GiteaWorkflow)>> {
+/// silently unreachable. Each file is judged on its own, as GitHub does, and one
+/// that is refused is for the caller to show: whether an event selects it cannot be
+/// told. The schema probe, the event probe and the real trigger all go through this
+/// helper, so they refuse the same files with the same words.
+fn parse_gitea_workflows(sources: &WorkflowSources) -> ParsedWorkflows {
     let dir = sources.dir;
-    let budget = Budget::default();
-    sorted_workflows(&sources.files)
-        .into_iter()
-        .map(|(file_name, yml)| {
-            let mut workflow = gitea_actions::GiteaWorkflow::parse(yml).map_err(|error| {
-                rg_core::error::invalid_request(format!(
-                    "failed to parse {dir}/{file_name}: {error}"
-                ))
-            })?;
-            workflow.validate_supported_triggers().map_err(|error| {
-                rg_core::error::invalid_request(format!(
+    let mut workflows = Vec::new();
+    let mut refused = sources.refused.clone();
+    let mut notes = Vec::new();
+    let mut note = |file: &String, runs: &str, events: Vec<String>| {
+        notes.push(config::WorkflowNote {
+            file: file.clone(),
+            reason: format!(
+                "{dir}/{file} {runs}: Plombir Git never starts a workflow for {}. It does for {}.",
+                events.join(", "),
+                gitea_actions::supported_trigger_list()
+            ),
+        });
+    };
+    for (file_name, yml) in sorted_workflows(&sources.files) {
+        if let Some(events) = gitea_actions::GiteaWorkflow::never_started(yml) {
+            note(file_name, "does not run", events);
+            continue;
+        }
+        let parsed = gitea_actions::GiteaWorkflow::parse(yml)
+            .map_err(|error| format!("failed to parse {dir}/{file_name}: {error}"))
+            .and_then(|workflow| match workflow.validate_supported_triggers() {
+                Ok(()) => Ok(workflow),
+                Err(error) => Err(format!(
                     "unsupported trigger in {dir}/{file_name}: {error:#}"
-                ))
-            })?;
-            workflow.budget = budget.clone();
-            Ok((file_name.clone(), workflow))
-        })
-        .collect()
+                )),
+            });
+        match parsed {
+            Ok(workflow) => {
+                let events = workflow.events_without_a_source();
+                if !events.is_empty() {
+                    note(file_name, "does not run for all of its events", events);
+                }
+                workflows.push((file_name.clone(), workflow));
+            }
+            Err(reason) => refused.push(config::RefusedWorkflow {
+                file: file_name.clone(),
+                reason,
+            }),
+        }
+    }
+    refused.sort_by(|a, b| a.file.cmp(&b.file));
+    ParsedWorkflows {
+        workflows,
+        refused,
+        notes,
+    }
+}
+
+/// Take the files whose `workflow_dispatch` inputs cannot be read out of
+/// `workflows`.
+fn refuse_unreadable_inputs(
+    dir: &str,
+    workflows: &mut Vec<(String, gitea_actions::GiteaWorkflow)>,
+    refused: &mut Vec<config::RefusedWorkflow>,
+) {
+    workflows.retain(|(file, workflow)| {
+        let Err(error) = workflow.workflow_dispatch_input_schema() else {
+            return true;
+        };
+        refused.push(config::RefusedWorkflow {
+            file: file.clone(),
+            reason: format!("invalid inputs for {dir}/{file}: {error:#}"),
+        });
+        false
+    });
+}
+
+/// The answer when no file is left to run beside the `refused` ones.
+fn all_refused(refused: &[config::RefusedWorkflow]) -> anyhow::Error {
+    let reasons: Vec<&str> = refused.iter().map(|file| file.reason.as_str()).collect();
+    rg_core::error::invalid_request(reasons.join("\n"))
+}
+
+/// What is wrong with a workflow file, or the error itself when that is not about
+/// the file.
+fn refusal_of(error: anyhow::Error) -> Result<String> {
+    error
+        .downcast::<rg_core::error::InvalidRequest>()
+        .map(|refusal| refusal.message)
 }
 
 /// Try to find and parse the Actions workflow files of the first of
@@ -6175,7 +6328,24 @@ fn try_read_gitea_workflows(
         commit_sha,
     );
 
-    let workflows = parse_gitea_workflows(&sources)?;
+    // A tick is for one `- cron:` entry of one file, and nothing else runs for
+    // it — not the other workflows that also declare `schedule`, not a second
+    // file that happens to spell the same cron.
+    let scheduled = invocation
+        .schedule
+        .filter(|_| invocation.event == rg_core::ci::SCHEDULE_EVENT);
+    let ParsedWorkflows {
+        mut workflows,
+        mut refused,
+        mut notes,
+    } = parse_gitea_workflows(&sources);
+    if invocation.event == rg_core::ci::WORKFLOW_DISPATCH_EVENT {
+        refuse_unreadable_inputs(dir, &mut workflows, &mut refused);
+    }
+    if let Some(run) = scheduled {
+        refused.retain(|file| file.file == run.workflow);
+        notes.retain(|note| note.file == run.workflow);
+    }
     let dispatch_contract = if invocation.event == rg_core::ci::WORKFLOW_DISPATCH_EVENT {
         let contract = WorkflowDispatchContract::from_workflows(dir, &workflows)?;
         if contract.workflows.is_empty() {
@@ -6187,34 +6357,45 @@ fn try_read_gitea_workflows(
                         .inputs
                         .unwrap_or(&std::collections::HashMap::new()),
                 )
-                .map_err(|error| rg_core::error::invalid_request(format!("{error:#}")))?;
+                .map_err(|error| {
+                    // One of the refused files may be the one that declares them.
+                    let mut reason = format!("{error:#}");
+                    for file in &refused {
+                        reason.push('\n');
+                        reason.push_str(&file.reason);
+                    }
+                    rg_core::error::invalid_request(reason)
+                })?;
             Some(contract)
         }
     } else {
         None
     };
 
-    let mut all_jobs: indexmap::IndexMap<String, config::JobConfig> = indexmap::IndexMap::new();
-    let mut all_stages: Vec<String> = Vec::new();
-    // `(workflow file, resolved concurrency)` for every triggered workflow that
-    // declared a `concurrency:` block. See `merge_concurrency` for why the list
-    // is kept rather than folded as it goes.
-    let mut declared_concurrency: Vec<(String, config::ConcurrencyConfig)> = Vec::new();
-    // `(rendered run-name, label)` of every triggered workflow, in file order.
-    // See below for why a pipeline of several workflows is named by all of them.
-    let mut run_titles: Vec<(Option<String>, String)> = Vec::new();
-
-    // A tick is for one `- cron:` entry of one file, and nothing else runs for
-    // it — not the other workflows that also declare `schedule`, not a second
-    // file that happens to spell the same cron.
-    let scheduled = invocation
-        .schedule
-        .filter(|_| invocation.event == rg_core::ci::SCHEDULE_EVENT);
+    let mut config = CiConfig {
+        stages: Some(Vec::new()),
+        concurrency: None,
+        jobs: indexmap::IndexMap::new(),
+        actions_workflow: true,
+        run_name: None,
+        workflows: Vec::new(),
+    };
     let (head_ref, base_ref) = rg_core::ci::pull_request_refs(
         invocation.event,
         invocation.head_branch,
         invocation.base_branch,
     );
+    let ctx = gitea_actions::WorkflowContext {
+        ref_name: ref_name.to_string(),
+        sha: commit_sha.to_string(),
+        event: invocation.event.to_string(),
+        repo_owner: repository.owner.to_string(),
+        repo_name: repository.name.to_string(),
+        event_schedule: scheduled.map(|run| run.cron.to_string()),
+        head_ref: head_ref.to_string(),
+        base_ref: base_ref.to_string(),
+    };
+    let mut budget = Budget::default();
     for (name, mut workflow) in workflows {
         // Check if this workflow should be triggered
         let triggered = match scheduled {
@@ -6222,6 +6403,7 @@ fn try_read_gitea_workflows(
             None => workflow.matches_event(invocation.event, ref_name, &match_branch, &changed),
         };
         if !triggered {
+            notes.retain(|note| note.file != name);
             continue;
         }
         if let Some(contract) = &dispatch_contract {
@@ -6235,204 +6417,236 @@ fn try_read_gitea_workflows(
                 rg_core::error::invalid_request(format!("invalid inputs for {dir}/{name}: {e:#}"))
             })?;
         }
-        let written_group = workflow.concurrency.as_ref();
-        let written_group = written_group.map(|concurrency| concurrency.group.clone());
-        // Before the reusable workflows are expanded: each of those reads its
-        // own `inputs.*` as it is expanded, not this file's.
-        workflow.resolve_condition_inputs().map_err(|reason| {
-            rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
-        })?;
-        let ctx = gitea_actions::WorkflowContext {
-            ref_name: ref_name.to_string(),
-            sha: commit_sha.to_string(),
-            event: invocation.event.to_string(),
-            repo_owner: repository.owner.to_string(),
-            repo_name: repository.name.to_string(),
-            event_schedule: scheduled.map(|run| run.cron.to_string()),
-            head_ref: head_ref.to_string(),
-            base_ref: base_ref.to_string(),
-        };
-        let run = gitea_actions::RunValues {
-            vars: invocation.vars,
-            github: gitea_actions::actions_condition_context(&ctx, &Default::default()),
-        };
-        let mut workflow = workflow
-            .expand_local_reusable_workflows(dir, &sources.files, &run)
-            .map_err(|e| {
-                rg_core::error::invalid_request(format!("failed to expand {dir}/{name}: {e:#}"))
-            })?;
-        // After the reusable workflows, so the jobs they bring load their
-        // actions too; before the check, so what it judges is the steps that
-        // will run rather than the `uses:` that named them.
-        if let Some(loader) = invocation.actions {
-            actions::expand_actions(&mut workflow, loader)?.map_err(|reason| {
-                rg_core::error::invalid_request(format!(
-                    "cannot load the actions of {dir}/{name}: {reason}"
-                ))
-            })?;
-        }
-        // After the expansions, so a job a reusable workflow or an action
-        // brings reads the event of this run too.
-        workflow
-            .resolve_event_inputs(invocation.event)
-            .map_err(|reason| {
-                rg_core::error::invalid_request(format!(
-                    "unsupported workflow {dir}/{name}: {reason}"
-                ))
-            })?;
-        // After the actions, so a step an action brings reads them too; before
-        // the check, which refuses any `vars.*` still standing.
-        if let Some(vars) = invocation.vars {
-            workflow.resolve_vars(vars).map_err(|reason| {
-                rg_core::error::invalid_request(format!(
-                    "cannot read the variables of {dir}/{name}: {reason}"
-                ))
-            })?;
-        }
-        // A workflow with a text left out is refused for that and nothing else.
-        let budget = workflow.budget.clone();
-        let within_budget = || {
-            budget.check().map_err(|reason| {
-                rg_core::error::invalid_request(format!("cannot read {dir}/{name}: {reason}"))
-            })
-        };
-        let supported = workflow.validate_supported_actions();
-        within_budget()?;
-        supported.map_err(|e| {
-            rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {e:#}"))
-        })?;
-        // After the expansion, not before it: the stage pass reads the
-        // prefixed, flattened job names, and a `needs:` entry naming a job that
-        // does not exist among *those* is dropped rather than refused — the job
-        // then runs in stage 0, next to whatever it declared it was waiting for
-        // (card_85ba100789a8).
-        workflow.validate_job_dependencies().map_err(|e| {
-            rg_core::error::invalid_request(format!(
-                "invalid job dependencies in {dir}/{name}: {e:#}"
-            ))
-        })?;
-
-        tracing::info!("Triggering workflow from {}/{}", dir, name);
-
-        let label = workflow
-            .name
-            .clone()
-            .unwrap_or_else(|| workflow_prefix(&name).to_string());
-        workflow
-            .resolve_cancel_in_progress(&ctx, &label)
-            .map_err(|reason| {
-                rg_core::error::invalid_request(format!(
-                    "unsupported workflow {dir}/{name}: {reason}"
-                ))
-            })?;
-
-        let mut wf_config = workflow.ci_config(&ctx).map_err(|reason| {
-            rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
-        })?;
-
-        let run_name = workflow.render_run_name(&ctx).map_err(|reason| {
-            rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
-        })?;
-        run_titles.push((run_name, label.clone()));
-
-        // `concurrency.group` is expanded here rather than at trigger time: it
-        // is built from `${{ github.* }}`, and only this loop still holds the
-        // workflow that `github.workflow` names.
-        if let Some(mut concurrency) = wf_config.concurrency.take() {
-            concurrency.group =
-                gitea_actions::expand_concurrency_group(&concurrency.group, &ctx, &label, &budget);
-            within_budget()?;
-            if concurrency.group.trim().is_empty() {
-                let reason = empty_concurrency_group(&written_group.unwrap_or_default());
-                return Err(rg_core::error::invalid_request(format!(
-                    "unsupported workflow {dir}/{name}: {reason}"
-                )));
-            }
-            declared_concurrency.push((name.clone(), concurrency));
-        }
-
-        within_budget()?;
-
-        // Prefix job names with workflow filename to avoid collisions
-        let wf_prefix = workflow_prefix(&name);
-        let after_other_workflows = !all_jobs.is_empty();
-        let mut renamed_jobs = indexmap::IndexMap::new();
-        for (job_name, mut job) in wf_config.jobs {
-            let new_name = format!("{}/{}", wf_prefix, job_name);
-            job.after_other_workflows = after_other_workflows;
-            if let Some(concurrency) = &mut job.concurrency {
-                concurrency.workflow.clone_from(&label);
-            }
-            // The jobs a job needs are renamed with it, so the names its steps
-            // resolve `needs.*` against are the names the pipeline carries.
-            if let Some(context) = job.job_context.as_mut() {
-                for needed in context.needs.values_mut() {
-                    *needed = format!("{wf_prefix}/{needed}");
-                }
-                context
-                    .needed_calls
-                    .rename_jobs(|job| format!("{wf_prefix}/{job}"));
-            }
-            for call in &mut job.calls {
-                call.job = format!("{wf_prefix}/{}", call.job);
-                for needed in call.needs.values_mut() {
-                    *needed = format!("{wf_prefix}/{needed}");
-                }
-                call.needed_calls
-                    .rename_jobs(|job| format!("{wf_prefix}/{job}"));
-            }
-            // Prefix stage names too
-            if let Some(ref stage) = job.stage {
-                job.stage = Some(format!("{}/{}", wf_prefix, stage));
-            }
-            renamed_jobs.insert(new_name, job);
-        }
-        wf_config.jobs = renamed_jobs;
-
-        // Add stages
-        if let Some(ref stages) = wf_config.stages {
-            for stage in stages {
-                all_stages.push(format!("{}/{}", wf_prefix, stage));
+        let half = budget.half();
+        workflow.budget = budget.clone();
+        let read = jobs_of_workflow(&sources, &name, workflow, &ctx, &invocation, &config);
+        match read {
+            Ok(part) => config.add_workflow(part),
+            Err(error) => {
+                refused.push(config::RefusedWorkflow {
+                    reason: refusal_of(error)?,
+                    file: name,
+                });
+                budget = half;
             }
         }
-
-        // Merge jobs
-        all_jobs.extend(wf_config.jobs);
     }
 
-    if all_jobs.is_empty() {
+    if config.jobs.is_empty() {
+        if !refused.is_empty() {
+            return Err(all_refused(&refused));
+        }
         tracing::debug!(
             "No workflow in {}/ is triggered by event {} on {}; trying the native CI config",
             dir,
             invocation.event,
             ref_name
         );
-        return Ok(GiteaWorkflows::NoneTriggered { dir });
+        return Ok(GiteaWorkflows::NoneTriggered { dir, notes });
     }
 
-    // GitHub shows each workflow's run under its own `run-name:`; here every
-    // workflow one event triggers is one pipeline, so its name is theirs in file
-    // order — `Deploy staging · CI` — with a workflow that has no `run-name:`
-    // standing under its `name:`. A pipeline none of them names keeps no name,
-    // and is shown as before.
-    let run_name = run_titles
-        .iter()
-        .any(|(run_name, _)| run_name.is_some())
-        .then(|| {
-            run_titles
-                .into_iter()
-                .map(|(run_name, label)| run_name.unwrap_or(label))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        });
+    config.concurrency = merge_concurrency(dir, &config.workflows)?;
+    config.name_run();
+    notes.retain(|note| refused.iter().all(|file| file.file != note.file));
+    for note in notes {
+        config.note_workflow(note);
+    }
+    for file in refused {
+        config.refuse_workflow(file);
+    }
+    Ok(GiteaWorkflows::Config(config))
+}
 
-    Ok(GiteaWorkflows::Config(CiConfig {
-        stages: Some(all_stages),
-        concurrency: merge_concurrency(dir, declared_concurrency)?,
-        jobs: all_jobs,
+/// The jobs of one workflow file that the event selected, beside those of the files
+/// before it in `others`. What the file gets wrong is an
+/// [`rg_core::error::InvalidRequest`] naming it.
+fn jobs_of_workflow(
+    sources: &WorkflowSources,
+    name: &str,
+    mut workflow: gitea_actions::GiteaWorkflow,
+    ctx: &gitea_actions::WorkflowContext,
+    invocation: &WorkflowInvocation<'_>,
+    others: &CiConfig,
+) -> Result<config::WorkflowPart> {
+    let dir = sources.dir;
+    let written_group = workflow.concurrency.as_ref();
+    let written_group = written_group.map(|concurrency| concurrency.group.clone());
+    // Before the reusable workflows are expanded: each of those reads its
+    // own `inputs.*` as it is expanded, not this file's.
+    workflow.resolve_condition_inputs().map_err(|reason| {
+        rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
+    })?;
+    let run = gitea_actions::RunValues {
+        vars: invocation.vars,
+        github: gitea_actions::actions_condition_context(ctx, &Default::default()),
+    };
+    let mut workflow = workflow
+        .expand_local_reusable_workflows(dir, &sources.files, &run)
+        .map_err(|e| {
+            rg_core::error::invalid_request(format!("failed to expand {dir}/{name}: {e:#}"))
+        })?;
+    // After the reusable workflows, so the jobs they bring load their
+    // actions too; before the check, so what it judges is the steps that
+    // will run rather than the `uses:` that named them.
+    if let Some(loader) = invocation.actions {
+        actions::expand_actions(&mut workflow, loader)?.map_err(|reason| {
+            rg_core::error::invalid_request(format!(
+                "cannot load the actions of {dir}/{name}: {reason}"
+            ))
+        })?;
+    }
+    // After the expansions, so a job a reusable workflow or an action
+    // brings reads the event of this run too.
+    workflow
+        .resolve_event_inputs(&ctx.event)
+        .map_err(|reason| {
+            rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
+        })?;
+    // After the actions, so a step an action brings reads them too; before
+    // the check, which refuses any `vars.*` still standing.
+    if let Some(vars) = invocation.vars {
+        workflow.resolve_vars(vars).map_err(|reason| {
+            rg_core::error::invalid_request(format!(
+                "cannot read the variables of {dir}/{name}: {reason}"
+            ))
+        })?;
+    }
+    // A workflow with a text left out is refused for that and nothing else.
+    let budget = workflow.budget.clone();
+    let within_budget = || {
+        budget.check().map_err(|reason| {
+            rg_core::error::invalid_request(format!("cannot read {dir}/{name}: {reason}"))
+        })
+    };
+    let supported = workflow.validate_supported_actions();
+    within_budget()?;
+    supported.map_err(|e| {
+        rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {e:#}"))
+    })?;
+    // After the expansion, not before it: the stage pass reads the
+    // prefixed, flattened job names, and a `needs:` entry naming a job that
+    // does not exist among *those* is dropped rather than refused — the job
+    // then runs in stage 0, next to whatever it declared it was waiting for
+    // (card_85ba100789a8).
+    workflow.validate_job_dependencies().map_err(|e| {
+        rg_core::error::invalid_request(format!("invalid job dependencies in {dir}/{name}: {e:#}"))
+    })?;
+
+    tracing::info!("Triggering workflow from {}/{}", dir, name);
+
+    let label = workflow
+        .name
+        .clone()
+        .unwrap_or_else(|| workflow_prefix(name).to_string());
+    workflow
+        .resolve_cancel_in_progress(ctx, &label)
+        .map_err(|reason| {
+            rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
+        })?;
+
+    let mut wf_config = workflow.ci_config(ctx).map_err(|reason| {
+        rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
+    })?;
+
+    let run_name = workflow.render_run_name(ctx).map_err(|reason| {
+        rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
+    })?;
+
+    let in_file = |error| match refusal_of(error) {
+        Ok(reason) => {
+            rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
+        }
+        Err(error) => error,
+    };
+    // `concurrency.group` is expanded here rather than at trigger time: it
+    // is built from `${{ github.* }}`, and only this loop still holds the
+    // workflow that `github.workflow` names.
+    let mut declared_concurrency = None;
+    if let Some(mut concurrency) = wf_config.concurrency.take() {
+        concurrency.group =
+            gitea_actions::expand_concurrency_group(&concurrency.group, ctx, &label, &budget);
+        within_budget()?;
+        if concurrency.group.trim().is_empty() {
+            let reason = empty_concurrency_group(&written_group.unwrap_or_default());
+            return Err(rg_core::error::invalid_request(format!(
+                "unsupported workflow {dir}/{name}: {reason}"
+            )));
+        }
+        resolved_concurrency_group(Some(&concurrency), &ctx.ref_name).map_err(in_file)?;
+        declared_concurrency = Some(concurrency);
+    }
+
+    within_budget()?;
+
+    // Prefix job names with workflow filename to avoid collisions
+    let wf_prefix = workflow_prefix(name);
+    let mut jobs = indexmap::IndexMap::new();
+    for (job_name, mut job) in wf_config.jobs {
+        let new_name = format!("{wf_prefix}/{job_name}");
+        job.workflow_file = Some(name.to_owned());
+        job.after_other_workflows = !others.jobs.is_empty();
+        if let Some(concurrency) = &mut job.concurrency {
+            concurrency.workflow.clone_from(&label);
+        }
+        // The jobs a job needs are renamed with it, so the names its steps
+        // resolve `needs.*` against are the names the pipeline carries.
+        if let Some(context) = job.job_context.as_mut() {
+            for needed in context.needs.values_mut() {
+                *needed = format!("{wf_prefix}/{needed}");
+            }
+            context
+                .needed_calls
+                .rename_jobs(|job| format!("{wf_prefix}/{job}"));
+        }
+        for call in &mut job.calls {
+            call.job = format!("{wf_prefix}/{}", call.job);
+            for needed in call.needs.values_mut() {
+                *needed = format!("{wf_prefix}/{needed}");
+            }
+            call.needed_calls
+                .rename_jobs(|job| format!("{wf_prefix}/{job}"));
+        }
+        // Prefix stage names too
+        if let Some(ref stage) = job.stage {
+            job.stage = Some(format!("{wf_prefix}/{stage}"));
+        }
+        jobs.insert(new_name, job);
+    }
+    let stages = wf_config.stages.iter().flatten();
+    let stages: Vec<String> = stages.map(|stage| format!("{wf_prefix}/{stage}")).collect();
+    // `ci.yml` beside `ci.yaml`: one of two jobs of one name would be left out.
+    let taken = |job: &&config::JobConfig| {
+        let file = job.workflow_file.as_deref();
+        file.is_some_and(|file| workflow_prefix(file) == wf_prefix)
+    };
+    if let Some(other) = others.jobs.values().find(taken) {
+        let other = other.workflow_file.as_deref().unwrap_or_default();
+        return Err(rg_core::error::invalid_request(format!(
+            "unsupported workflow {dir}/{name}: its jobs have the names of those of {dir}/{other}; \
+             rename one of the files"
+        )));
+    }
+    let part = CiConfig {
+        stages: Some(stages),
+        concurrency: None,
+        jobs,
         actions_workflow: true,
-        run_name,
-    }))
+        run_name: None,
+        workflows: Vec::new(),
+    };
+    if !part.jobs.is_empty() {
+        validate_execution_semantics(&part).map_err(in_file)?;
+    }
+    Ok(config::WorkflowPart {
+        run: config::WorkflowRun {
+            file: name.to_owned(),
+            label,
+            run_name,
+            concurrency: declared_concurrency,
+        },
+        stages: part.stages.unwrap_or_default(),
+        jobs: part.jobs,
+    })
 }
 
 /// The one `concurrency:` the merged pipeline can carry, or an error naming the
@@ -6454,9 +6668,11 @@ fn try_read_gitea_workflows(
 /// an unsupported action.
 fn merge_concurrency(
     dir: &str,
-    declared: Vec<(String, config::ConcurrencyConfig)>,
+    workflows: &[config::WorkflowRun],
 ) -> Result<Option<config::ConcurrencyConfig>> {
-    let mut declared = declared.into_iter();
+    let mut declared = workflows
+        .iter()
+        .filter_map(|run| Some((&run.file, run.concurrency.as_ref()?)));
     let Some((first_file, first)) = declared.next() else {
         return Ok(None);
     };
@@ -6475,7 +6691,7 @@ fn merge_concurrency(
         }
     }
 
-    Ok(Some(first))
+    Ok(Some(first.clone()))
 }
 
 /// Read every `*.yml` / `*.yaml` blob under the first of [`WORKFLOW_DIRS`]
@@ -6557,6 +6773,7 @@ fn load_workflow_sources_with_limits(
     })?;
 
     let mut workflow_sources = std::collections::HashMap::new();
+    let mut refused = Vec::new();
     let mut workflow_file_count = 0usize;
     let mut workflow_total_bytes = 0u64;
     for entry in tree.iter() {
@@ -6584,19 +6801,25 @@ fn load_workflow_sources_with_limits(
                 ))
             })?;
 
+        let mut refuse = |reason: String| {
+            refused.push(config::RefusedWorkflow {
+                file: name.clone(),
+                reason,
+            });
+        };
         let header = repo
             .find_header(entry.oid())
             .with_context(|| format!("failed to read object header for {workflow_path}"))?;
         if header.kind() != gix::object::Kind::Blob {
-            return Err(rg_core::error::invalid_request(format!(
-                "{workflow_path} is not a file"
-            )));
+            refuse(format!("{workflow_path} is not a file"));
+            continue;
         }
         let blob_size = header.size();
         if blob_size > MAX_CI_CONFIG_BYTES {
-            return Err(rg_core::error::invalid_request(format!(
+            refuse(format!(
                 "{workflow_path} is larger than {MAX_CI_CONFIG_BYTES} bytes"
-            )));
+            ));
+            continue;
         }
         workflow_total_bytes = workflow_total_bytes
             .checked_add(blob_size)
@@ -6610,17 +6833,20 @@ fn load_workflow_sources_with_limits(
         let entry_object = repo.find_object(entry.oid()).with_context(|| {
             format!("failed to read {dir}/{name} from the object database, at commit {commit_sha}")
         })?;
-        let blob = entry_object
-            .try_into_blob()
-            .map_err(|_| rg_core::error::invalid_request(format!("{dir}/{name} is not a file")))?;
-        let yml = String::from_utf8(blob.data.to_vec()).map_err(|_| {
-            rg_core::error::invalid_request(format!("{dir}/{name} is not valid UTF-8"))
-        })?;
+        let Ok(mut blob) = entry_object.try_into_blob() else {
+            refuse(format!("{dir}/{name} is not a file"));
+            continue;
+        };
+        let Ok(yml) = String::from_utf8(blob.take_data()) else {
+            refuse(format!("{dir}/{name} is not valid UTF-8"));
+            continue;
+        };
         workflow_sources.insert(name, yml);
     }
     Ok(Some(WorkflowSources {
         dir,
         files: workflow_sources,
+        refused,
     }))
 }
 
@@ -6694,8 +6920,9 @@ fn event_match_branch(repo: &gix::Repository, base_branch: Option<&str>) -> Resu
 ///
 /// Cheaper and narrower than [`read_ci_config`]: it only asks the `on:` block,
 /// so a workflow that this event does not select is never expanded or job-validated.
-/// A file that fails to parse or declares an unsupported trigger cannot answer,
-/// so the checked caller receives a typed configuration refusal. The legacy
+/// A file that fails to parse or declares an unsupported trigger cannot answer.
+/// Beside one that the event selects it is shown in the pipeline of that one; with
+/// none, the checked caller receives a typed configuration refusal. The legacy
 /// bool probe still logs that error and returns `false`; automatic PR producers
 /// use the checked form so the refusal can become a durable failed pipeline.
 /// The event query in the shape the tests ask it. Push-like events have no
@@ -6742,21 +6969,18 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
         commit_sha,
     );
 
-    let dir = sources.dir;
-    for (name, yml) in sorted_workflows(&sources.files) {
-        let workflow = gitea_actions::GiteaWorkflow::parse(yml).map_err(|error| {
-            rg_core::error::invalid_request(format!(
-                "failed to parse {dir}/{name} while matching event {event}: {error}"
-            ))
-        })?;
-        workflow.validate_supported_triggers().map_err(|error| {
-            rg_core::error::invalid_request(format!(
-                "unsupported trigger in {dir}/{name}: {error:#}"
-            ))
-        })?;
-        if workflow.matches_event(event, ref_name, &match_branch, &changed) {
-            return Ok(true);
-        }
+    let ParsedWorkflows {
+        workflows, refused, ..
+    } = parse_gitea_workflows(&sources);
+    let selects = |(_, workflow): &(String, gitea_actions::GiteaWorkflow)| {
+        workflow.matches_event(event, ref_name, &match_branch, &changed)
+    };
+    if workflows.iter().any(selects) {
+        return Ok(true);
+    }
+    // Whether one of these would have been selected cannot be told.
+    if !refused.is_empty() {
+        return Err(all_refused(&refused));
     }
     Ok(false)
 }
@@ -7198,6 +7422,9 @@ mod matrix_tests {
             input_variables: Default::default(),
             actions_matrix: None,
             matrix_strategy: None,
+            workflow_file: None,
+            refused: None,
+            not_started: None,
         }
     }
 
@@ -9061,6 +9288,43 @@ mod matrix_tests {
                     .0;
             assert_eq!(started.len(), pipelines, "{workflow}");
         }
+    }
+
+    /// Whoever asked for it would otherwise ask again, and have two.
+    #[tokio::test]
+    async fn an_error_after_the_pipeline_is_recorded_says_so() {
+        use sea_orm::ConnectionTrait as _;
+
+        let (temp, sha, db, user, repo) = concurrency_fixture(
+            b"build:\n  when: manual\n  script: [echo one]\n",
+            "recorded.db",
+        )
+        .await;
+        db.execute_unprepared(
+            "CREATE TRIGGER refuse_stage BEFORE UPDATE ON pipeline_stages \
+             BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END",
+        )
+        .await
+        .unwrap();
+        let error = trigger_pipeline(
+            concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push"),
+            &CiNotifications::default(),
+        )
+        .await
+        .expect_err("the storage refused it");
+        let recorded =
+            rg_db::ops::pipeline_ops::list_pipelines_by_repo_paginated(&db, repo.id, 0, 100)
+                .await
+                .unwrap()
+                .0;
+        assert_eq!(recorded.len(), 1, "{error:#}");
+        let not_started = error.downcast_ref::<rg_core::ci::PipelineNotStarted>();
+        assert_eq!(
+            not_started.map(|it| it.pipeline_id),
+            Some(recorded[0].id),
+            "{error:#}"
+        );
+        assert!(format!("{error:#}").contains("injected storage failure"));
     }
 
     /// The embedded runner waits as well: nothing of the pipeline runs while
@@ -12020,6 +12284,7 @@ mod matrix_tests {
                 jobs: indexmap::IndexMap::from([("deploy".into(), job)]),
                 actions_workflow: false,
                 run_name: None,
+                workflows: Vec::new(),
             }
         };
 
@@ -12089,6 +12354,7 @@ mod matrix_tests {
             jobs: indexmap::IndexMap::new(),
             actions_workflow: false,
             run_name: None,
+            workflows: Vec::new(),
         };
         assert!(
             validate_execution_semantics(&jobless).is_err(),
@@ -12106,6 +12372,7 @@ mod matrix_tests {
             jobs: indexmap::IndexMap::from([("deploy".into(), job.clone())]),
             actions_workflow: false,
             run_name: None,
+            workflows: Vec::new(),
         };
         validate_execution_semantics(&config).unwrap();
         job.when = Some("delayed".into());
@@ -12115,6 +12382,7 @@ mod matrix_tests {
             jobs: indexmap::IndexMap::from([("deploy".into(), job.clone())]),
             actions_workflow: false,
             run_name: None,
+            workflows: Vec::new(),
         };
         assert!(validate_execution_semantics(&invalid_when).is_err());
         job.when = None;
@@ -12125,6 +12393,7 @@ mod matrix_tests {
             jobs: indexmap::IndexMap::from([("deploy".into(), job)]),
             actions_workflow: false,
             run_name: None,
+            workflows: Vec::new(),
         };
         assert!(validate_execution_semantics(&config).is_err());
     }
@@ -12145,6 +12414,7 @@ mod matrix_tests {
                 jobs: indexmap::IndexMap::from([("deploy".into(), job)]),
                 actions_workflow,
                 run_name: None,
+                workflows: Vec::new(),
             }
         };
 
@@ -12205,6 +12475,7 @@ mod matrix_tests {
             jobs: indexmap::IndexMap::from([("deploy".into(), job)]),
             actions_workflow: true,
             run_name: None,
+            workflows: Vec::new(),
         };
 
         validate_runner_routing(&translated, false, &rg_core::ci::default_runner_labels())
@@ -12222,6 +12493,7 @@ mod matrix_tests {
             jobs: indexmap::IndexMap::from([("deploy".into(), elsewhere)]),
             actions_workflow: true,
             run_name: None,
+            workflows: Vec::new(),
         };
         validate_runner_routing(&translated, false, &rg_core::ci::default_runner_labels()).expect(
             "an unhonourable `runs-on:` is the runner's refusal to give, not the trigger's",
@@ -12237,6 +12509,7 @@ mod matrix_tests {
             jobs: indexmap::IndexMap::from([("deploy".into(), job)]),
             actions_workflow: false,
             run_name: None,
+            workflows: Vec::new(),
         }
     }
 
@@ -15002,15 +15275,11 @@ mod artifact_publication_tests {
         db: &rg_db::DatabaseConnection,
         pipeline_id: i64,
     ) -> rg_db::entities::pipeline_job::Model {
-        let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(db, pipeline_id)
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(db, pipeline_id)
             .await
             .unwrap();
-        assert_eq!(stages.len(), 1, "the fixture workflow declares one job");
-        rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(db, stages[0].id)
-            .await
-            .unwrap()
-            .pop()
-            .expect("the workflow's job must reach the pipeline")
+        let [job] = <[_; 1]>::try_from(jobs).expect("the fixture workflow declares one job");
+        job
     }
 
     /// card_a6f59b3d45f5: a trigger reads `vars.*` from the database — the
@@ -16014,13 +16283,7 @@ mod step_model_tests {
 
     async fn run_workflow(workflow: &str) -> (rg_db::DatabaseConnection, i64, tempfile::TempDir) {
         let (db, pipeline_id, temp) = run_pipeline(workflow).await;
-        let job = rg_db::ops::pipeline_ops::list_stages_by_pipeline(&db, pipeline_id)
-            .await
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        let job = rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&db, job.id)
+        let job = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
             .await
             .unwrap()
             .remove(0);
@@ -16037,18 +16300,12 @@ mod step_model_tests {
         tempfile::TempDir,
     ) {
         let (db, pipeline_id, temp) = run_pipeline(workflow).await;
-        let mut jobs = std::collections::HashMap::new();
-        for stage in rg_db::ops::pipeline_ops::list_stages_by_pipeline(&db, pipeline_id)
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
             .await
             .unwrap()
-        {
-            for job in rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&db, stage.id)
-                .await
-                .unwrap()
-            {
-                jobs.insert(job.name.clone(), job);
-            }
-        }
+            .into_iter()
+            .map(|job| (job.name.clone(), job))
+            .collect();
         (db, jobs, temp)
     }
 
@@ -16120,7 +16377,7 @@ mod step_model_tests {
 
         /// Pull request #1, from `head` into `base`, as
         /// `rg_core::pull_request::ci` triggers it.
-        fn pull_request(head: &'a str, base: &'a str) -> Self {
+        pub(super) fn pull_request(head: &'a str, base: &'a str) -> Self {
             Self {
                 event: rg_core::pull_request::PULL_REQUEST_EVENT,
                 ref_name: "refs/pull/1/head",
@@ -24689,6 +24946,7 @@ mod javascript_action_tests {
                     tool_cache: Some(&tool_cache),
                     live: None,
                     uncut: None,
+                    home: Default::default(),
                 },
                 &mut rg_process::ci_steps::Silent,
             )

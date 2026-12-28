@@ -37,7 +37,8 @@ use std::marker::PhantomData;
 
 use axum::extract::{FromRequest, FromRequestParts, Path, Request};
 use axum::http::request::Parts;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use rg_db::ops::administration_ops::NotAdministrator;
 use rg_db::ops::repo_redirect_ops::{self, Namespace};
 
@@ -64,6 +65,41 @@ pub(crate) async fn path_repository(
     let repo = resolve_repo(state, &owner, &name).await?;
     parts.extensions.insert(FoundRepository(repo.clone()));
     Ok(repo)
+}
+
+/// Answer from the repository the request was let in to, or that there is none.
+///
+/// Layered on the routes that read a git directory, which is found by the name in
+/// the path. The name can pass to another repository after access was decided, and
+/// then the directory is that one's. The row loses the name before another
+/// repository can have it, so a row that is still what it was says whose directory
+/// has been read.
+///
+/// Not seen: a name that went and came back meanwhile, and what a streamed body
+/// opens after the answer has begun.
+pub(crate) async fn answer_in_place(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let (mut parts, body) = request.into_parts();
+    // Whatever is wrong here, the gate meets it too, and has the words for it.
+    let found = path_repository(&mut parts, &state).await.ok();
+    let response = next.run(Request::from_parts(parts, body)).await;
+    let Some(found) = found else {
+        return response;
+    };
+    if matches!(
+        response.status(),
+        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+    ) {
+        return response;
+    }
+    match rg_db::ops::repo_ops::is_where_it_was(&state.db, &found).await {
+        Ok(true) => response,
+        Ok(false) => AppError::not_found("repository not found").into_response(),
+        Err(error) => AppError::from(error).into_response(),
+    }
 }
 
 /// Resolve a repository from its route owner/name pair. A request that has its

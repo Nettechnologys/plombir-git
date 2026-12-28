@@ -3581,7 +3581,8 @@ async fn every_table_of_a_repository_has_a_foreign_key_or_is_purged() {
         ("webhooks", "goes when the repository is deleted"),
         ("wiki_pages", "purged"),
     ];
-    let db = fixture().await.db;
+    let fixture = fixture().await;
+    let db = &fixture.db;
     let sql = "SELECT t.name AS name FROM sqlite_master t JOIN pragma_table_info(t.name) c \
                WHERE t.type = 'table' AND c.name IN ('repo_id', 'repository_id') \
                AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_list(t.name) k \

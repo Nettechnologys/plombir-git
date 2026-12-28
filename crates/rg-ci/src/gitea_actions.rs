@@ -104,6 +104,57 @@ pub enum WorkflowTriggers {
     Array(Vec<String>),
 }
 
+impl WorkflowTriggers {
+    /// The trigger names this workflow declares, whichever shape `on:` took.
+    ///
+    /// The `Single` arm destructures exhaustively on purpose: a trigger field
+    /// added to [`WorkflowTriggerSingle`] without a line here stops compiling,
+    /// which is the whole mechanism that keeps a parsed-but-unrunnable trigger
+    /// from going unnoticed a fourth time.
+    fn declared(&self) -> Vec<String> {
+        match self {
+            Self::Simple(name) => vec![name.clone()],
+            Self::Array(names) => names.clone(),
+            Self::Single(trigger) => {
+                let WorkflowTriggerSingle {
+                    push,
+                    pull_request,
+                    pull_request_target,
+                    merge_group,
+                    schedule,
+                    workflow_dispatch,
+                    workflow_call,
+                    other,
+                } = trigger.as_ref();
+                [
+                    push.is_some().then_some("push"),
+                    pull_request.is_some().then_some(PULL_REQUEST_TRIGGER),
+                    pull_request_target
+                        .is_some()
+                        .then_some(PULL_REQUEST_TARGET_TRIGGER),
+                    merge_group.is_some().then_some(MERGE_GROUP_TRIGGER),
+                    schedule.is_some().then_some(SCHEDULE_TRIGGER),
+                    workflow_dispatch
+                        .is_some()
+                        .then_some(rg_core::ci::WORKFLOW_DISPATCH_EVENT),
+                    workflow_call.is_some().then_some(WORKFLOW_CALL_TRIGGER),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::to_string)
+                // Sorted so the refusal below reads the same on every run —
+                // `HashMap` iteration order is not stable across processes.
+                .chain({
+                    let mut rest = other.keys().cloned().collect::<Vec<_>>();
+                    rest.sort();
+                    rest
+                })
+                .collect()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkflowTriggerSingle {
     /// `on:\n  push:` — a trigger with no filters — is the same declaration as
@@ -515,9 +566,51 @@ fn is_runnable_trigger(name: &str) -> bool {
     rg_core::ci::PIPELINE_EVENTS.contains(&name) || name == WORKFLOW_CALL_TRIGGER
 }
 
+/// The events that GitHub starts a workflow for and nothing emits here: the
+/// `on-mapping-strict` of its own workflow schema (`actions/languageservices`,
+/// `workflow-v1.0.json`) without those of [`is_runnable_trigger`]. A repository
+/// brought over from there has files for them. Any other name is a mistake.
+const EVENTS_WITHOUT_A_SOURCE: [&str; 31] = [
+    "branch_protection_rule",
+    "check_run",
+    "check_suite",
+    "create",
+    "delete",
+    "deployment",
+    "deployment_status",
+    "discussion",
+    "discussion_comment",
+    "fork",
+    "gollum",
+    "image_version",
+    "issue_comment",
+    "issues",
+    "label",
+    "milestone",
+    "page_build",
+    "project",
+    "project_card",
+    "project_column",
+    "public",
+    "pull_request_comment",
+    "pull_request_review",
+    "pull_request_review_comment",
+    PULL_REQUEST_TARGET_TRIGGER,
+    "registry_package",
+    "release",
+    "repository_dispatch",
+    "status",
+    "watch",
+    "workflow_run",
+];
+
+fn is_without_a_source(name: &str) -> bool {
+    EVENTS_WITHOUT_A_SOURCE.contains(&name)
+}
+
 /// The supported `on:` names, for an error message that tells the author what
 /// to write instead.
-fn supported_trigger_list() -> String {
+pub(crate) fn supported_trigger_list() -> String {
     rg_core::ci::PIPELINE_EVENTS
         .iter()
         .copied()
@@ -3679,58 +3772,29 @@ impl GiteaWorkflow {
         }
     }
 
-    /// The trigger names this workflow declares, whichever shape `on:` took.
+    /// Its events that GitHub has and nothing emits here, as they are written.
+    pub(crate) fn events_without_a_source(&self) -> Vec<String> {
+        let mut events = self.on.declared();
+        events.retain(|event| is_without_a_source(event));
+        events
+    }
+
+    /// The events of a workflow file that has none but those without a source.
     ///
-    /// The `Single` arm destructures exhaustively on purpose: a trigger field
-    /// added to [`WorkflowTriggerSingle`] without a line here stops compiling,
-    /// which is the whole mechanism that keeps a parsed-but-unrunnable trigger
-    /// from going unnoticed a fourth time.
-    fn declared_triggers(&self) -> Vec<String> {
-        match &self.on {
-            WorkflowTriggers::Simple(name) => vec![name.clone()],
-            WorkflowTriggers::Array(names) => names.clone(),
-            WorkflowTriggers::Single(trigger) => {
-                let WorkflowTriggerSingle {
-                    push,
-                    pull_request,
-                    pull_request_target,
-                    merge_group,
-                    schedule,
-                    workflow_dispatch,
-                    workflow_call,
-                    other,
-                } = trigger.as_ref();
-                [
-                    push.is_some().then_some("push"),
-                    pull_request.is_some().then_some(PULL_REQUEST_TRIGGER),
-                    pull_request_target
-                        .is_some()
-                        .then_some(PULL_REQUEST_TARGET_TRIGGER),
-                    merge_group.is_some().then_some(MERGE_GROUP_TRIGGER),
-                    schedule.is_some().then_some(SCHEDULE_TRIGGER),
-                    workflow_dispatch
-                        .is_some()
-                        .then_some(rg_core::ci::WORKFLOW_DISPATCH_EVENT),
-                    workflow_call.is_some().then_some(WORKFLOW_CALL_TRIGGER),
-                ]
-                .into_iter()
-                .flatten()
-                .map(str::to_string)
-                // Sorted so the refusal below reads the same on every run —
-                // `HashMap` iteration order is not stable across processes.
-                .chain({
-                    let mut rest = other.keys().cloned().collect::<Vec<_>>();
-                    rest.sort();
-                    rest
-                })
-                .collect()
-            }
-        }
+    /// Whatever else is in the file, right or wrong: GitHub would not run it for
+    /// anything that happens here, so it is no mistake.
+    pub(crate) fn never_started(yaml: &str) -> Option<Vec<String>> {
+        let file: serde_json::Value =
+            rg_core::yaml::from_str_spelled(yaml, with_names_spelled_one_way).ok()?;
+        let on: WorkflowTriggers = serde_json::from_value(file.get("on")?.clone()).ok()?;
+        let events = on.declared();
+        let is_idle = !events.is_empty() && events.iter().all(|event| is_without_a_source(event));
+        is_idle.then_some(events)
     }
 
     /// The `(trigger, filter)` pairs this workflow declares.
     ///
-    /// The destructuring is exhaustive for the reason [`Self::declared_triggers`]
+    /// The destructuring is exhaustive for the reason [`WorkflowTriggers::declared`]
     /// gives: a filter-carrying trigger added to [`WorkflowTriggerSingle`]
     /// without a line here would be validated by nobody.
     fn event_filters(&self) -> Vec<(&'static str, &EventFilter)> {
@@ -3740,7 +3804,8 @@ impl GiteaWorkflow {
         let WorkflowTriggerSingle {
             push,
             pull_request,
-            pull_request_target,
+            // Nothing emits it, so its filters select nothing.
+            pull_request_target: _,
             merge_group,
             schedule: _,
             workflow_dispatch: _,
@@ -3751,7 +3816,6 @@ impl GiteaWorkflow {
         [
             ("push", push.as_ref()),
             (PULL_REQUEST_TRIGGER, pull_request.as_ref()),
-            (PULL_REQUEST_TARGET_TRIGGER, pull_request_target.as_ref()),
             (MERGE_GROUP_TRIGGER, merge_group.as_ref()),
         ]
         .into_iter()
@@ -3881,22 +3945,14 @@ impl GiteaWorkflow {
         defects
     }
 
-    /// Reject a workflow whose `on:` clause names something nothing here emits.
+    /// Reject a workflow whose `on:` clause names no event, or cannot be honoured.
     ///
-    /// `on: pull_request_target` and `on: release` both parse, and neither ever
-    /// ran: no producer in this tree emits them. The file was accepted,
-    /// reported as valid, and never produced a pipeline — the author's only
-    /// evidence being that nothing happened (card_c8f24edaee89). `schedule` was
-    /// the third until `rg_core::ci::schedule` became its producer; what is
-    /// still refused about it is a declaration that cannot say when to run
-    /// ([`Self::validate_schedule`]).
-    ///
-    /// So the declaration is refused where the file is read, rather than
-    /// half-honoured at match time. That is the same answer this module already
-    /// gives to a step it cannot run (see [`validate_supported_actions`]) and to
-    /// a workflow that does not parse: a repository whose CI cannot do what its
-    /// file asks for finds out at the next push, not after a week of wondering
-    /// why the nightly build never fired.
+    /// `on: pusj` parses, and nothing would ever run it: the author's only evidence
+    /// would be that nothing happened (card_c8f24edaee89). So the declaration is
+    /// refused where the file is read. That is the same answer this module already
+    /// gives to a step it cannot run (see [`validate_supported_actions`]) and to a
+    /// workflow that does not parse. An event that GitHub has and nothing emits here
+    /// is no mistake, and is only told of ([`Self::events_without_a_source`]).
     ///
     /// The supported set is [`rg_core::ci::PIPELINE_EVENTS`] — the events
     /// producers actually create pipelines under — plus `workflow_call`, which
@@ -3925,7 +3981,7 @@ impl GiteaWorkflow {
             );
         }
 
-        let declared = self.declared_triggers();
+        let declared = self.on.declared();
         if declared.is_empty() {
             anyhow::bail!(
                 "its `on:` clause declares no trigger at all, so nothing can ever run it. \
@@ -3935,15 +3991,14 @@ impl GiteaWorkflow {
         }
         let unrunnable = declared
             .iter()
-            .filter(|name| !is_runnable_trigger(name))
+            .filter(|name| !is_runnable_trigger(name) && !is_without_a_source(name))
             .cloned()
             .collect::<Vec<_>>();
         if unrunnable.is_empty() {
             return Ok(());
         }
         anyhow::bail!(
-            "no producer emits trigger(s): {}. A workflow declaring one is accepted and never runs. \
-             Supported: {}",
+            "unknown trigger(s): {}. A workflow declaring one would never run. Supported: {}",
             unrunnable.join(", "),
             supported_trigger_list()
         )
@@ -4338,9 +4393,7 @@ impl GiteaWorkflow {
             WorkflowTriggers::Simple(name) => declares(name),
             WorkflowTriggers::Array(names) => names.iter().any(|name| declares(name)),
             WorkflowTriggers::Single(trigger) => {
-                // `pull_request_target` has no producer, and
-                // `validate_supported_triggers` — run where the file is read,
-                // before this — refuses a workflow that declares it outright.
+                // `pull_request_target` has no producer.
                 // `workflow_call` marks a reusable file that is expanded into
                 // its caller rather than triggered on its own. `schedule` does
                 // have a producer, but a tick belongs to one `- cron:` entry
@@ -4660,6 +4713,10 @@ impl GiteaWorkflow {
                         .filter(|strategy| strategy.matrix.is_some())
                         .map(GiteaStrategy::matrix_strategy),
                     concurrency: job.concurrency.as_ref().map(GiteaConcurrency::of_job),
+                    // Known where the files of one event are put together.
+                    workflow_file: None,
+                    refused: None,
+                    not_started: None,
                 },
             );
         }
@@ -4681,6 +4738,7 @@ impl GiteaWorkflow {
             jobs: job_configs,
             actions_workflow: true,
             run_name: None,
+            workflows: Vec::new(),
         })
     }
 
@@ -11520,44 +11578,63 @@ jobs:
             .expect("push and pull_request both have producers");
     }
 
-    /// card_c8f24edaee89 — the three triggers that parsed and never ran.
+    /// card_c8f24edaee89 — a trigger that parses and never runs.
     ///
     /// Asserting the refusal *and* the message: "this workflow never fires" is
     /// exactly the state the author could already observe, so a bare `is_err()`
     /// would be satisfied by a refusal that says nothing about which trigger is
     /// the problem or what to write instead.
     #[test]
-    fn a_trigger_no_producer_emits_is_refused_by_name() {
-        for (label, on) in [
-            ("pull_request_target", "on:\n  pull_request_target:\n"),
-            ("an event this engine has never heard of", "on: release\n"),
+    fn a_trigger_that_is_no_event_is_refused_by_name() {
+        for on in [
+            "on: pusj\n",
+            "on: [push, pusj]\n",
+            "on: [release, pusj]\n",
             // Serde drops unknown fields, so before `other` this shape declared
-            // *nothing* and the refusal could not have named `release`.
-            (
-                "an unknown event in the mapped shape",
-                "on:\n  release:\n    types: [published]\n",
-            ),
+            // *nothing* and the refusal could not have named it.
+            "on:\n  pusj:\n    types: [published]\n",
         ] {
             let yml = format!("{on}jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n");
-            let workflow =
-                GiteaWorkflow::parse(&yml).unwrap_or_else(|e| panic!("{label} must parse: {e}"));
+            assert_eq!(GiteaWorkflow::never_started(&yml), None, "{on}");
+            let workflow = GiteaWorkflow::parse(&yml).unwrap_or_else(|e| panic!("{on}: {e}"));
             let error = workflow
                 .validate_supported_triggers()
-                .expect_err(&format!("{label} must be refused, not silently accepted"))
+                .expect_err(on)
                 .to_string();
-            let named = if on.contains("pull_request_target") {
-                "pull_request_target"
-            } else {
-                "release"
-            };
-            assert!(
-                error.contains(named),
-                "{label}: the refusal must name the offending trigger, got: {error}"
-            );
+            assert!(error.contains("unknown trigger(s): pusj."), "{on}: {error}");
             assert!(
                 error.contains("workflow_dispatch"),
-                "{label}: the refusal must list what IS supported, got: {error}"
+                "{on}: the refusal must list what IS supported, got: {error}"
             );
+        }
+    }
+
+    /// An event that GitHub has and nothing emits here is no mistake of the file.
+    #[test]
+    fn an_event_without_a_source_is_told_of_and_not_refused() {
+        let body =
+            "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n";
+        for event in EVENTS_WITHOUT_A_SOURCE {
+            assert!(!is_runnable_trigger(event), "{event} has a source");
+            for on in [
+                format!("on: {event}\n"),
+                format!("on: [{event}]\n"),
+                format!("on:\n  {event}:\n    types: [published]\n"),
+            ] {
+                // Whatever else is wrong with it.
+                for body in [body, "jobs: {}\nsome-key: 1\n"] {
+                    let events = GiteaWorkflow::never_started(&format!("{on}{body}"));
+                    assert_eq!(events, Some(vec![event.to_owned()]), "{on}{body}");
+                }
+            }
+            let mixed = format!("on:\n  push:\n  {event}:\n    types: [published]\n{body}");
+            assert_eq!(GiteaWorkflow::never_started(&mixed), None, "{event}");
+            let workflow = GiteaWorkflow::parse(&mixed).unwrap();
+            workflow.validate_supported_triggers().unwrap();
+            assert_eq!(workflow.events_without_a_source(), [event]);
+        }
+        for on in ["on: workflow_call\n", "on: push\n", "on: []\n", ""] {
+            assert_eq!(GiteaWorkflow::never_started(&format!("{on}{body}")), None);
         }
     }
 

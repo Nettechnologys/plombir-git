@@ -9,6 +9,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use rg_core::operation_lock::{take, take_if_free, Subject};
 use tokio::io::AsyncWriteExt;
 
@@ -68,8 +69,12 @@ impl Names {
             None,
         );
         let nobody = rg_core::audit::AuditActor::none();
+        let db = &self.fixture.db;
+        let repository = rg_core::repo::service::find_repo_by_owner_name(db, "owner", from).await?;
+        let repository = repository.context("nothing has this name")?;
         rg_core::repo::service::rename_repo(
-            &self.fixture.db,
+            db,
+            repository.id,
             "owner",
             from,
             to,

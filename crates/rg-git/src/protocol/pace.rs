@@ -15,8 +15,8 @@ use tokio::time::{Instant, Sleep};
 const FIRST: Duration = Duration::from_secs(60);
 const BYTES_A_SECOND: u64 = 16 * 1024;
 
-/// The silence that is allowed for where an idle client is not cut off: what a client
-/// of a large repository may need to pack it.
+/// The longest silence that is allowed for, also where an idle client is not cut off:
+/// what a client of a large repository may need to pack it.
 const LONGEST_SILENCE: Duration = Duration::from_secs(60 * 60);
 
 /// The clock of a request, which runs from when it has its place.
@@ -35,12 +35,22 @@ pub struct Pace {
 impl Pace {
     /// `idle_secs` is how long nothing may come, 0 for as long as the client likes.
     pub fn from_now(idle_secs: u64) -> Self {
+        let silence = match idle_secs {
+            0 => LONGEST_SILENCE,
+            secs => Duration::from_secs(secs).min(LONGEST_SILENCE),
+        };
+        Self {
+            silence,
+            ..Self::of_what_is_ready()
+        }
+    }
+
+    /// Of a request that its client has nothing left to work out for: no silence is
+    /// allowed for.
+    pub fn of_what_is_ready() -> Self {
         Self {
             started: Instant::now(),
-            silence: match idle_secs {
-                0 => LONGEST_SILENCE,
-                secs => Duration::from_secs(secs),
-            },
+            silence: Duration::ZERO,
             received: 0,
         }
     }
@@ -128,6 +138,14 @@ mod tests {
             }
             sent.await.unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_silence_is_allowed_for_beyond_an_hour() {
+        for idle_secs in [0, 60 * 60, 7200, u64::MAX] {
+            assert_eq!(Pace::from_now(idle_secs).left(), FIRST + LONGEST_SILENCE);
+        }
+        assert_eq!(Pace::of_what_is_ready().left(), FIRST);
     }
 
     /// How long a client may be silent is for the idle limit to say, also when that is
