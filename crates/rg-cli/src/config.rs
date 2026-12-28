@@ -636,7 +636,8 @@ pub(crate) struct TimeoutConfig {
     pub(crate) git_idle_secs: u64,
     /// Seconds one clone, fetch or push between this server and a remote may
     /// take: an import, a mirror pass (default: 18000 = 5 hours). Below the time
-    /// after which a mirror's lease counts as abandoned.
+    /// after which a mirror's lease counts as abandoned. The LFS objects of a
+    /// mirror pass get as long again.
     #[serde(default = "default_remote_transfer_timeout")]
     pub(crate) remote_transfer_secs: u64,
     /// Seconds such a transfer may go without moving anything (default: 300).
