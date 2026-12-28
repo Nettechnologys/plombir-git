@@ -115,8 +115,8 @@ const BUFFERING = [
  * The extractor inside `Result<T, SomeRejection>`, or the type itself.
  *
  * Taking the body as a `Result` is how a handler keeps its own error envelope
- * on a rejection instead of Axum's plain text — `oci::put_manifest` does it, and
- * it is the *same* buffered `String`, inheriting the same default. Reading the
+ * on a rejection instead of Axum's plain text — `oci::put_manifest` did it, and
+ * it was the *same* buffered `String`, inheriting the same default. Reading the
  * outer type only exempted the very route the OCI half of this class was found
  * on (card_6cbde71c452d); the mutation stand is what caught that, by refusing to
  * go red when that route's wrapper was taken away.
@@ -245,6 +245,13 @@ function bufferingExtractors(source, fn) {
     const type = unwrapRejection(declared.replace(/\s+/g, ''));
     for (const extractor of BUFFERING) {
       if (extractor.matches(type)) kinds.add(extractor.kind);
+    }
+  }
+  // A handler that asks who is there before it reads the body takes the `Request`,
+  // and has the same extractor read it.
+  for (const [, read] of (block?.body ?? '').matchAll(/\bbody_room::read_as::<([^(]+)>\s*\(/g)) {
+    for (const extractor of BUFFERING) {
+      if (extractor.matches(read.replace(/\s+/g, ''))) kinds.add(extractor.kind);
     }
   }
   return [...kinds];

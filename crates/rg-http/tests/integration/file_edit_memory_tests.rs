@@ -138,11 +138,66 @@ async fn large_edits_take_a_bounded_amount_of_memory_and_small_ones_go_through()
     let mut all = Vec::new();
     while all.len() < FIT {
         assert!(Instant::now() < give_up, "{} of {FIT} have room", all.len());
-        let mut socket = begin(&base, &token, "editor/files", "again", large.len()).await;
+        let socket = begin(&base, &token, "editor/files", "again", large.len()).await;
         let mut byte = [0];
         match tokio::time::timeout(Duration::from_millis(200), socket.peek(&mut byte)).await {
             Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
             Err(_) => all.push(socket),
         }
     }
+}
+
+/// The manifest of an image is read once its sender may push it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_is_not_waited_for_when_nobody_may_push_it() {
+    let (base, _db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "editor", "editor@example.com").await;
+    create_repo(&base, &token, "files").await;
+    let authority = base.strip_prefix("http://").unwrap();
+    let put = |who: String, length: usize| async move {
+        let mut socket = TcpStream::connect(authority).await.unwrap();
+        let head = format!(
+            "PUT /v2/editor/files/manifests/latest HTTP/1.1\r\nHost: {authority}\r\n{who}\
+             Content-Type: application/vnd.oci.image.manifest.v1+json\r\n\
+             Content-Length: {length}\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket
+    };
+    let unread = Duration::from_secs(5);
+
+    let mut anonymous = put(String::new(), 4 * MIB).await;
+    let refused = tokio::time::timeout(unread, answer(&mut anonymous)).await;
+    let refused = refused.expect("the body was waited for");
+    assert!(refused.starts_with("HTTP/1.1 401 "), "{refused}");
+    assert!(refused.contains("UNAUTHORIZED"), "{refused}");
+
+    // Who may push has room for 16 of the largest, and hears so in the words of the
+    // registry when there is none.
+    let bearer = || format!("Authorization: Bearer {token}\r\n");
+    let mut open = Vec::new();
+    for _ in 0..16 {
+        open.push(put(bearer(), 4 * MIB).await);
+    }
+    let give_up = Instant::now() + Duration::from_secs(10);
+    let busy = loop {
+        assert!(Instant::now() < give_up, "there is room for one more");
+        let mut more = put(bearer(), 4 * MIB).await;
+        let soon = Duration::from_millis(300);
+        if let Ok(busy) = tokio::time::timeout(soon, answer(&mut more)).await {
+            break busy;
+        }
+    };
+    assert!(busy.starts_with("HTTP/1.1 503 "), "{busy}");
+    assert!(
+        busy.to_lowercase().contains("\r\nretry-after: 5\r\n"),
+        "{busy}"
+    );
+    assert!(busy.contains("\"errors\""), "{busy}");
+
+    // An ordinary one is read meanwhile, and answered for what it says.
+    let mut small = put(bearer(), 2).await;
+    small.write_all(b"{}").await.unwrap();
+    let small = answer(&mut small).await;
+    assert!(small.contains("MANIFEST_INVALID"), "{small}");
 }

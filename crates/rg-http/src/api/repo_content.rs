@@ -2345,7 +2345,7 @@ pub async fn create_or_update_file(
 ) -> impl IntoResponse {
     // The room is kept until the file is committed.
     let (req, _room) =
-        match super::edit_body::read::<CreateOrUpdateFileRequest>(request, actor_id).await {
+        match super::body_room::read_edit::<CreateOrUpdateFileRequest>(request, actor_id).await {
             Ok(read) => read,
             Err(answer) => return answer,
         };

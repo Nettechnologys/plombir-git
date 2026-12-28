@@ -263,6 +263,7 @@ it is committed, so the server takes 128 MiB of such requests at a time, 64 MiB 
 them from one account. One over that answers `503` with the code `SERVER_BUSY` and
 `Retry-After`, and nothing of it was stored. Requests of up to 64 KiB are not
 counted. One that takes longer than 5 minutes to arrive is refused with `400`.
+Manifests pushed to the container registry share these limits.
 
 A personal or bot token with an `expires_at` in the past, and a webhook with no
 events, are refused with `400`: neither would ever have worked.

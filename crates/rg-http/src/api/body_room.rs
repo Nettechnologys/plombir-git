@@ -1,16 +1,18 @@
-//! The body of a file edit, read within what all of them may take together.
+//! Large bodies that are in memory whole, read within what all of them may take
+//! together: file edits and the manifests of container images.
 //!
-//! An edit is a JSON document that is in memory whole, as the file in it is until
-//! it is committed: some 12 MB for a file of 5 MB, and edits of one repository wait
-//! for each other. Nothing said how many there may be (card_2ef646d5da5c).
+//! An edit is a JSON document that is in memory until the file in it is committed:
+//! some 12 MB for a file of 5 MB, and edits of one repository wait for each other.
+//! Nothing said how many there may be (card_2ef646d5da5c).
 //!
 //! The bound is a [`GitSessionLimiter`], as for clones and archives, with bytes for
-//! its places. It is asked before the body is read, by the account that edits, and
+//! its places. It is asked before the body is read, by the account that sends it, and
 //! there is no queue: who finds no room is told to come again.
 
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
@@ -23,7 +25,7 @@ use serde::de::DeserializeOwned;
 use super::repo_content::CONTENT_EDIT_JSON_MAX_BYTES;
 use crate::error::AppError;
 
-/// The bodies of all edits at a time. In memory an edit takes up to three times as
+/// All the bodies at a time. In memory an edit takes up to three times as
 /// much: the body, the text out of it, and that of the file.
 const ALL_BYTES: usize = 128 * 1024 * 1024;
 
@@ -46,54 +48,85 @@ fn room() -> &'static GitSessionLimiter {
     ROOM.get_or_init(|| GitSessionLimiter::new(ALL_BYTES, ACCOUNT_BYTES))
 }
 
+/// Why a body was not read.
+pub(crate) enum NotRead<R> {
+    /// What to tell a client that is to come again.
+    NoRoom(&'static str),
+    /// It did not arrive within [`ARRIVES_WITHIN`].
+    TooSlow,
+    Refused(R),
+}
+
 /// What is said in `request`, an edit by `actor_id`, and the room it takes: keep that
 /// for as long as the text is in memory. An error is the answer to the client.
-pub(crate) async fn read<T: DeserializeOwned>(
+pub(crate) async fn read_edit<T: DeserializeOwned>(
     request: Request,
     actor_id: i64,
 ) -> Result<(T, Option<GitSessionPermit>), Response> {
-    read_within(room(), ARRIVES_WITHIN, request, actor_id).await
+    let read = read_as::<Json<T>>(request, Some(actor_id), CONTENT_EDIT_JSON_MAX_BYTES).await;
+    match read {
+        Ok((Json(edit), room)) => Ok((edit, room)),
+        Err(not_read) => Err(edit_refusal(not_read)),
+    }
 }
 
-async fn read_within<T: DeserializeOwned>(
+fn edit_refusal(not_read: NotRead<JsonRejection>) -> Response {
+    match not_read {
+        NotRead::NoRoom(why) => AppError::Busy(why.to_string()).into_response(),
+        NotRead::TooSlow => {
+            AppError::bad_request("the file took too long to arrive; send it with git instead")
+                .into_response()
+        }
+        NotRead::Refused(rejection) => rejection.into_response(),
+    }
+}
+
+/// The body of `request` as an `E`, on a route that takes at most `longest` bytes, and
+/// the room it takes. Ask who is there first: nobody waits for a body to be refused.
+pub(crate) async fn read_as<E: FromRequest<()>>(
+    request: Request,
+    actor_id: Option<i64>,
+    longest: usize,
+) -> Result<(E, Option<GitSessionPermit>), NotRead<E::Rejection>> {
+    read_within(room(), ARRIVES_WITHIN, request, actor_id, longest).await
+}
+
+async fn read_within<E: FromRequest<()>>(
     room: &GitSessionLimiter,
     arrives_within: Duration,
     request: Request,
-    actor_id: i64,
-) -> Result<(T, Option<GitSessionPermit>), Response> {
+    actor_id: Option<i64>,
+    longest: usize,
+) -> Result<(E, Option<GitSessionPermit>), NotRead<E::Rejection>> {
     // One that does not say how long it is may be as long as the route allows.
     let bytes = request
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|length| length.to_str().ok()?.parse().ok())
-        .unwrap_or(CONTENT_EDIT_JSON_MAX_BYTES);
+        .unwrap_or(longest);
     let taken = if bytes <= UNCOUNTED_BYTES {
         None
     } else {
-        let taken = room
-            .try_acquire_many(Some(SessionSource::Account(actor_id)), bytes)
-            .map_err(|saturated| {
-                tracing::warn!(
-                    actor_id,
-                    bytes,
-                    ?saturated,
-                    "file edit refused: no room for it"
-                );
-                AppError::Busy(refusal(saturated).to_string()).into_response()
-            })?;
+        let source = actor_id.map(SessionSource::Account);
+        let taken = room.try_acquire_many(source, bytes).map_err(|saturated| {
+            tracing::warn!(
+                ?actor_id,
+                bytes,
+                ?saturated,
+                "a body was refused: no room for it"
+            );
+            NotRead::NoRoom(no_room(saturated))
+        })?;
         Some(taken)
     };
-    match tokio::time::timeout(arrives_within, Json::<T>::from_request(request, &())).await {
-        Ok(Ok(Json(edit))) => Ok((edit, taken)),
-        Ok(Err(rejection)) => Err(rejection.into_response()),
-        Err(_elapsed) => Err(AppError::bad_request(
-            "the file took too long to arrive; send it with git instead",
-        )
-        .into_response()),
+    match tokio::time::timeout(arrives_within, E::from_request(request, &())).await {
+        Ok(Ok(body)) => Ok((body, taken)),
+        Ok(Err(rejection)) => Err(NotRead::Refused(rejection)),
+        Err(_elapsed) => Err(NotRead::TooSlow),
     }
 }
 
-fn refusal(saturated: GitSessionsSaturated) -> &'static str {
+fn no_room(saturated: GitSessionsSaturated) -> &'static str {
     match saturated {
         GitSessionsSaturated::Server => {
             "the server is saving as many large files as it can; try again shortly"
@@ -131,10 +164,21 @@ mod tests {
         Body::from(format!("\"{}\"", "a".repeat(bytes - 2)))
     }
 
+    async fn read(
+        room: &GitSessionLimiter,
+        arrives_within: Duration,
+        request: Request,
+    ) -> Result<Option<GitSessionPermit>, StatusCode> {
+        read_within::<Json<String>>(room, arrives_within, request, Some(7), ROOM)
+            .await
+            .map(|(_, taken)| taken)
+            .map_err(|not_read| edit_refusal(not_read).status())
+    }
+
     async fn status(room: &GitSessionLimiter, length: Option<usize>, body: Body) -> StatusCode {
-        match read_within::<String>(room, ARRIVES_WITHIN, request(length, body), 7).await {
+        match read(room, ARRIVES_WITHIN, request(length, body)).await {
             Ok(_) => StatusCode::OK,
-            Err(answer) => answer.status(),
+            Err(status) => status,
         }
     }
 
@@ -142,10 +186,9 @@ mod tests {
     async fn a_large_edit_needs_room_and_a_small_one_does_not() {
         let room = small_room();
         let large = ROOM - UNCOUNTED_BYTES;
-        let (_, held) =
-            read_within::<String>(&room, ARRIVES_WITHIN, request(Some(large), text(large)), 7)
-                .await
-                .unwrap();
+        let held = read(&room, ARRIVES_WITHIN, request(Some(large), text(large)))
+            .await
+            .unwrap();
         assert!(held.is_some());
 
         let busy = StatusCode::SERVICE_UNAVAILABLE;
@@ -165,15 +208,8 @@ mod tests {
     async fn an_edit_that_does_not_arrive_gives_its_room_back() {
         let room = small_room();
         let never = Body::from_stream(futures::stream::pending::<std::io::Result<Bytes>>());
-        let answer = read_within::<String>(
-            &room,
-            Duration::from_millis(20),
-            request(Some(ROOM), never),
-            7,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+        let answer = read(&room, Duration::from_millis(20), request(Some(ROOM), never)).await;
+        assert_eq!(answer.unwrap_err(), StatusCode::BAD_REQUEST);
 
         // Nor does one that is not JSON keep it.
         let refused = status(&room, Some(ROOM), Body::from("no JSON")).await;
