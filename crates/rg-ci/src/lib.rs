@@ -7950,7 +7950,7 @@ mod matrix_tests {
             "the stage the docs promise a stageless job has to exist for it to run in"
         );
 
-        let mut jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, stages[0].id)
+        let mut jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&db, stages[0].id)
             .await
             .unwrap()
             .into_iter()
@@ -8340,7 +8340,7 @@ mod matrix_tests {
         let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(&db, pipeline_id)
             .await
             .unwrap();
-        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, stages[0].id)
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&db, stages[0].id)
             .await
             .unwrap();
         assert_eq!(jobs.len(), 1, "the file declares exactly one job");
@@ -8630,7 +8630,7 @@ mod matrix_tests {
                 .await
                 .unwrap();
             assert_eq!(stages.len(), 1, "a published pipeline has its stage");
-            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, stages[0].id)
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&db, stages[0].id)
                 .await
                 .unwrap();
             assert_eq!(jobs.len(), 1, "a published pipeline has its job");
@@ -9178,7 +9178,7 @@ mod matrix_tests {
         assert_eq!(canceled_stages.len(), 1);
         assert_eq!(canceled_stages[0].status, "canceled");
         let canceled_jobs =
-            rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, canceled_stages[0].id)
+            rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&db, canceled_stages[0].id)
                 .await
                 .unwrap();
         assert_eq!(canceled_jobs.len(), 1);
@@ -15006,7 +15006,7 @@ mod artifact_publication_tests {
             .await
             .unwrap();
         assert_eq!(stages.len(), 1, "the fixture workflow declares one job");
-        rg_db::ops::pipeline_ops::list_jobs_by_stage(db, stages[0].id)
+        rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(db, stages[0].id)
             .await
             .unwrap()
             .pop()
@@ -15416,9 +15416,10 @@ jobs:
                 .await
                 .unwrap()
             {
-                for job in rg_db::ops::pipeline_ops::list_jobs_by_stage(&self.db, stage.id)
-                    .await
-                    .unwrap()
+                for job in
+                    rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&self.db, stage.id)
+                        .await
+                        .unwrap()
                 {
                     names.push(job.name);
                 }
@@ -16019,7 +16020,7 @@ mod step_model_tests {
             .into_iter()
             .next()
             .unwrap();
-        let job = rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, job.id)
+        let job = rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&db, job.id)
             .await
             .unwrap()
             .remove(0);
@@ -16041,7 +16042,7 @@ mod step_model_tests {
             .await
             .unwrap()
         {
-            for job in rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, stage.id)
+            for job in rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&db, stage.id)
                 .await
                 .unwrap()
             {
@@ -23805,9 +23806,10 @@ jobs:
                 .unwrap();
         assert!(finished.is_none());
 
-        let variants = rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, placeholder.stage_id)
-            .await
-            .unwrap();
+        let variants =
+            rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&db, placeholder.stage_id)
+                .await
+                .unwrap();
         assert_eq!(
             variants
                 .iter()
@@ -23869,10 +23871,13 @@ jobs:
                 .await
                 .unwrap()
                 .is_none()
-                && rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, placeholder.stage_id)
-                    .await
-                    .unwrap()
-                    .len()
+                && rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(
+                    &db,
+                    placeholder.stage_id
+                )
+                .await
+                .unwrap()
+                .len()
                     == 2,
             "a second expansion of the same placeholder writes nothing"
         );
@@ -24275,11 +24280,7 @@ mod composite_action_tests {
         runner.set_repo_id(fixture.repo_id);
         runner.set_allow_host_runner(true);
         runner.run().await.unwrap();
-        let stage = rg_db::ops::pipeline_ops::list_stages_by_pipeline(&fixture.db, pipeline_id)
-            .await
-            .unwrap()
-            .remove(0);
-        let job = rg_db::ops::pipeline_ops::list_jobs_by_stage(&fixture.db, stage.id)
+        let job = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, pipeline_id)
             .await
             .unwrap()
             .remove(0);

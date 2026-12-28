@@ -1596,7 +1596,7 @@ mod configuration_failure_tests {
         let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(&db, pipeline_id)
             .await
             .expect("read stages");
-        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, stages[0].id)
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
             .await
             .expect("read jobs");
 

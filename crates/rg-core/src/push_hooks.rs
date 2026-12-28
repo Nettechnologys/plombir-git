@@ -3059,10 +3059,7 @@ mod tests {
             pipelines[0].base_branch, None,
             "a push targets no branch other than the one it moves, and the row must not invent one"
         );
-        let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(&db, pipelines[0].id)
-            .await
-            .expect("list diagnostic stages");
-        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, stages[0].id)
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipelines[0].id)
             .await
             .expect("list diagnostic jobs");
         let log = jobs[0].log.as_deref().expect("diagnostic log");
@@ -3209,10 +3206,7 @@ mod tests {
         assert_eq!(record.status, "failed");
         let first_left_out = format!("refs/heads/b{}", MAX - 2);
         assert_eq!(record.ref_name, first_left_out);
-        let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(&db, record.id)
-            .await
-            .unwrap();
-        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&db, stages[0].id)
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, record.id)
             .await
             .unwrap();
         let log = jobs[0].log.as_deref().unwrap();

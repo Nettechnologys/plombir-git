@@ -1321,21 +1321,7 @@ async fn append_job_log_in_transaction(
     Ok(())
 }
 
-/// List jobs for a stage.
-pub async fn list_jobs_by_stage(
-    db: &impl ConnectionTrait,
-    stage_id: i64,
-) -> Result<Vec<pipeline_job::Model>> {
-    let mut jobs = pipeline_job::Entity::find()
-        .filter(pipeline_job::Column::StageId.eq(stage_id))
-        .all(db)
-        .await
-        .context("db: list jobs by stage")?;
-    jobs.sort_by_key(pipeline_job::Model::place);
-    Ok(jobs)
-}
-
-/// [`list_jobs_by_stage`] without what the jobs logged ([`get_job_without_log`]).
+/// List jobs for a stage without what they logged ([`get_job_without_log`]).
 pub async fn list_jobs_by_stage_without_logs(
     db: &impl ConnectionTrait,
     stage_id: i64,

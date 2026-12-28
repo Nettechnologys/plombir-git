@@ -833,7 +833,7 @@ async fn a_manual_run_published_after_ref_deletion_cancels_its_exact_graph() {
         .expect("read compensated stages");
     assert_eq!(stages.len(), 1);
     assert_eq!(stages[0].status, "canceled");
-    let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage(&h.db, stages[0].id)
+    let jobs = rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&h.db, stages[0].id)
         .await
         .expect("read compensated jobs");
     assert_eq!(jobs.len(), 1);
