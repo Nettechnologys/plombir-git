@@ -212,12 +212,40 @@ fn cpu_hundredths(value: &str) -> Option<u64> {
         .checked_add(fraction)
 }
 
-/// `HOME` a job sees inside its container: a directory every uid can write.
+/// `HOME` a job sees inside its container.
 ///
-/// The host's `HOME` is the runner's workspace, which does not exist inside the
-/// container, and the Docker CLI's own `HOME` holds the client's registry
-/// credentials, which must not be forwarded either.
-const CONTAINER_HOME: &str = "HOME=/tmp";
+/// The host's `HOME` is the runner's workspace by its path there, which does not
+/// exist inside the container, and the Docker CLI's own `HOME` holds the client's
+/// registry credentials, which must not be forwarded either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContainerHome {
+    /// `/tmp`: a directory every uid can write.
+    #[default]
+    Temporary,
+    /// The workspace, as on the host: for a job that keeps something of its home
+    /// ([`crate::kept_paths::names_home`]). The runner cannot reach the rest of a
+    /// container.
+    Workspace,
+}
+
+impl ContainerHome {
+    /// The home of a job that keeps `paths` in a cache or in an artifact.
+    pub fn of_a_job_that_keeps<'a>(paths: impl IntoIterator<Item = &'a String>) -> Self {
+        if crate::kept_paths::names_home(paths) {
+            Self::Workspace
+        } else {
+            Self::Temporary
+        }
+    }
+
+    fn variable(self) -> String {
+        let path = match self {
+            Self::Temporary => "/tmp",
+            Self::Workspace => crate::ci_steps::CONTAINER_WORKSPACE,
+        };
+        format!("HOME={path}")
+    }
+}
 
 /// Why a job container's `docker create` was not built.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +311,7 @@ pub struct JobContainer<'a> {
     /// client's proxy; the URL is no secret. A job's own variable of such a
     /// name never reaches a container ([`crate::job_environment`]).
     pub proxy: Option<&'a str>,
+    pub home: ContainerHome,
 }
 
 /// What a steps container runs until the runner `docker exec`s the job's steps
@@ -437,7 +466,7 @@ fn container_args(
     }
     args.extend([
         "-e".to_string(),
-        CONTAINER_HOME.to_string(),
+        job.home.variable(),
         "--".to_string(),
         image_id.to_string(),
         "sh".to_string(),
@@ -834,11 +863,12 @@ pub fn exec_command(
     program: impl AsRef<std::ffi::OsStr>,
     container: &str,
     workdir: &str,
+    home: ContainerHome,
     env: &[(String, String)],
     argv: &[String],
 ) -> tokio::process::Command {
     let mut command = client(program);
-    command.args(["exec", "-w", workdir, "-e", CONTAINER_HOME]);
+    command.args(["exec", "-w", workdir, "-e", &home.variable()]);
     for (name, value) in env {
         if name == "PATH" {
             command.args(["-e".to_string(), format!("PATH={value}")]);
@@ -1105,6 +1135,7 @@ mod tests {
             network: None,
             tool_cache: None,
             proxy: None,
+            home: ContainerHome::default(),
         }
     }
 
@@ -1361,7 +1392,26 @@ mod tests {
             "{args:?}"
         );
         assert!(!args.iter().any(|arg| arg == "HOME"), "{args:?}");
-        assert!(has_pair(&args, "-e", CONTAINER_HOME), "{args:?}");
+        assert!(has_pair(&args, "-e", "HOME=/tmp"), "{args:?}");
+    }
+
+    /// card_b9abee3bf0a9: `~/.npm` in the `path:` of a cache was looked for on the
+    /// runner, and the job had written it to a directory of its container.
+    #[test]
+    fn a_job_that_keeps_of_its_home_has_the_workspace_as_one() {
+        let paths = |path: &str| [path.to_string()];
+        for (path, home) in [("~/.npm", "HOME=/workspace"), (".npm", "HOME=/tmp")] {
+            let home_of_job = ContainerHome::of_a_job_that_keeps(&paths(path));
+            let mut job = job(Path::new("/srv/repo"), &[]);
+            job.home = home_of_job;
+            let args = run_args(&job, IMAGE_ID).unwrap();
+            assert!(has_pair(&args, "-e", home), "{path}: {args:?}");
+
+            let step = exec_command("docker", "job", "/workspace", home_of_job, &[], &[]);
+            let args = step.as_std().get_args().map(|arg| arg.to_str().unwrap());
+            let args: Vec<String> = args.map(str::to_owned).collect();
+            assert!(has_pair(&args, "-e", home), "{path}: {args:?}");
+        }
     }
 
     #[test]

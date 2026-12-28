@@ -1486,7 +1486,10 @@ key
 `path` takes one path per line and, like `actions/upload-artifact`'s, is
 resolved for each matrix variant: `path: target-${{ matrix.os }}` caches
 `target-linux` and `target-mac`. It reads the same expressions and is refused
-the same way as the artifact's `path` below.
+the same way as the artifact's `path` below. Patterns, `!` and `~` are read as
+[a native cache reads them](ci.md#paths-and-patterns): `~/.npm` and
+`**/node_modules` are what they are on GitHub. A cache with nothing in it is not
+saved, so `cache-hit` is not `true` for it in the next run.
 
 `restore-keys` (a miss becomes a fallback hit), `fail-on-cache-miss` (a miss
 becomes a failure) and `lookup-only` (skip the restore) all change the outcome
@@ -1501,7 +1504,10 @@ name
 path
 ```
 
-`path` takes one path per line, exactly as the real action does; `name`
+`path` takes one path or [pattern](ci.md#paths-and-patterns) per line, `!` and `~`
+included, as the real action does. Unlike there, the archive has every file under its path from
+the workspace, not from the directory that the patterns have in common, and hidden
+files are in it. `name`
 defaults to `artifact`, as on GitHub. Both may read `matrix.NAME`, `github.*`,
 `inputs.NAME`, `github.event.inputs.NAME` and `env.NAME` — an `env.NAME` that
 itself reads the matrix included — and are resolved for each matrix variant, so

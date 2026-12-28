@@ -1314,10 +1314,11 @@ fn pack_cache_archive(
         .with_context(|| format!("failed to create the cache archive `{}`", archive.display()))?;
     let file = rg_process::archive_limit::Limited::new(file, most);
     let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?;
-    for path in paths {
-        builder
-            .append_declared(path)
-            .with_context(|| format!("failed to add `{path}` to the cache archive"))?;
+    let kept = builder
+        .append_declared(paths)
+        .context("failed to add to the cache archive")?;
+    if let Some(why) = kept.is_no_cache(paths) {
+        anyhow::bail!(why);
     }
     let mut file = builder.finish()?;
     use std::io::Write;

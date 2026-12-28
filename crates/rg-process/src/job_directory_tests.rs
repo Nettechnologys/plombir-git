@@ -748,7 +748,7 @@ fn an_archive_holds_only_the_workspace_while_that_changes() {
     while begun.elapsed() < FOR {
         for declared in ["out", "out/deep", "out/deep/marker"] {
             let mut archive = WorkspaceArchive::new(&machine.workspace, Vec::new()).unwrap();
-            archive.append_declared(declared).ok();
+            archive.append_declared(&[declared.to_owned()]).ok();
             let bytes = archive.finish().unwrap();
             assert!(
                 !bytes

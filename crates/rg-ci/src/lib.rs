@@ -24685,6 +24685,7 @@ mod javascript_action_tests {
                     tool_cache: Some(&tool_cache),
                     live: None,
                     uncut: None,
+                    home: Default::default(),
                 },
                 &mut rg_process::ci_steps::Silent,
             )

@@ -2,8 +2,6 @@
 //! and the paths of either. One rule for the server, which reads the workflow,
 //! and for both runners, which may only learn a name between two steps.
 
-use std::path::{Component, Path};
-
 /// The longest name an artifact is stored under whole.
 const MAX_NAME_BYTES: usize = 100;
 /// The longest key a cache is found by.
@@ -42,22 +40,14 @@ fn check_paths(what: &str, paths: &[String]) -> Result<(), String> {
     if paths.is_empty() || paths.len() > MAX_PATHS {
         return Err(format!("{what} requires 1-{MAX_PATHS} paths"));
     }
+    let mut keeps = false;
     for path in paths {
-        if path.is_empty() {
-            return Err(format!("{what} path must not be empty"));
-        }
-        let leaves = |component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        };
-        let path_value = Path::new(path);
-        if path_value.is_absolute() || path_value.components().any(leaves) {
-            return Err(format!(
-                "{what} path must stay within the workspace: {path}"
-            ));
-        }
+        keeps |= crate::kept_paths::check_line(path).map_err(|why| format!("{what} {why}"))?;
+    }
+    if !keeps {
+        return Err(format!(
+            "{what} requires a path that is not left out with `!`"
+        ));
     }
     Ok(())
 }

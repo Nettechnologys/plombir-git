@@ -3662,6 +3662,9 @@ pub async fn download_cache(
             expired_seen = true;
             continue;
         }
+        if rg_core::ci_cache::holds_nothing(&entry) {
+            continue;
+        }
         live = Some((entry, path));
         break;
     }
@@ -3911,6 +3914,16 @@ pub async fn upload_cache(
         return error.into_response();
     }
     let size = len as i64;
+    // From a runner that does not look itself. It has done what it could, and an
+    // entry the key has already is worth more.
+    if rg_core::ci_cache::is_empty_archive(size) {
+        tracing::debug!(
+            runner_id,
+            job_id,
+            "a cache with nothing in it was not stored"
+        );
+        return StatusCode::NO_CONTENT.into_response();
+    }
     if let Err(error) = rg_core::ci_cache::publish_from_spool(
         &state.db,
         &state.repo_root,

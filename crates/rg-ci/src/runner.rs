@@ -2377,6 +2377,9 @@ impl PipelineRunner {
             tracing::warn!(job_id, "{}", msg);
             return Err(anyhow::anyhow!("{}", msg));
         }
+        let kept = artifact_spec(artifacts).ok().flatten();
+        let kept = cache.iter().chain(&kept).flat_map(|(_, paths)| paths);
+        let home = rg_process::docker_job::ContainerHome::of_a_job_that_keeps(kept);
         // What the job's own actions took between its steps.
         let taken = std::sync::Mutex::new(rg_process::ci_steps::TakenActions::default());
         // The live view of what the job prints (card_e925c7cedd46): masked with
@@ -2407,6 +2410,7 @@ impl PipelineRunner {
                     cache_was_there,
                     &taken,
                     live,
+                    home,
                 ))
                 .await
             } else if let Some(img) = image {
@@ -2418,6 +2422,7 @@ impl PipelineRunner {
                     &secret_values,
                     live,
                     egress.as_ref(),
+                    home,
                 ))
                 .await
             } else {
@@ -2631,7 +2636,7 @@ impl PipelineRunner {
                     None => format!("{error:#}"),
                 };
                 cache_notices.push(format!(
-                    "CI cache save failed; job remains successful: {why}"
+                    "CI cache '{key}' was not saved; job remains successful: {why}"
                 ));
             }
         }
@@ -2663,6 +2668,7 @@ impl PipelineRunner {
         cache_was_there: bool,
         taken: &std::sync::Mutex<rg_process::ci_steps::TakenActions>,
         live: rg_process::live_log::LiveOutput,
+        home: rg_process::docker_job::ContainerHome,
     ) -> Result<(i32, String)> {
         // What the jobs it needs left — they ran in earlier stages, so their
         // rows are settled by now.
@@ -2751,6 +2757,7 @@ impl PipelineRunner {
                 tool_cache: tool_cache.as_ref().map(|cache| cache.path()),
                 live: Some(&live),
                 uncut: Some(&uncut),
+                home,
             },
             &mut reporter,
         );
@@ -2888,6 +2895,7 @@ impl PipelineRunner {
         secret_values: &[String],
         live: rg_process::live_log::LiveOutput,
         egress: Option<&rg_process::egress::EgressPolicy>,
+        home: rg_process::docker_job::ContainerHome,
     ) -> Result<(i32, String)> {
         let workspace_path = self.workspace_path();
 
@@ -2962,6 +2970,7 @@ impl PipelineRunner {
                 network: network.as_deref(),
                 tool_cache: None,
                 proxy: proxy.as_deref(),
+                home,
             },
         )
         .await
@@ -3340,6 +3349,9 @@ impl PipelineRunner {
             }
             return Ok(false);
         }
+        if rg_core::ci_cache::holds_nothing(&entry) {
+            return Ok(false);
+        }
         let workspace = self.workspace_path();
         let expected = entry.sha256.clone();
         let restored = run_blocking_archive_work("restoring CI cache archive", move || {
@@ -3445,13 +3457,14 @@ impl PipelineRunner {
             .map_err(|error| cache_path_error("CI cache archive", temporary, &error))?;
         let file = Limited::new(file, most);
         let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?;
-        for path in paths {
-            builder.append_declared(path).with_context(|| {
-                format!(
-                    "failed to add `{path}` to CI cache archive `{}`",
-                    temporary.display()
-                )
-            })?;
+        let kept = builder.append_declared(paths).with_context(|| {
+            format!(
+                "failed to add to CI cache archive `{}`",
+                temporary.display()
+            )
+        })?;
+        if let Some(why) = kept.is_no_cache(paths) {
+            anyhow::bail!(why);
         }
         builder.finish().with_context(|| {
             format!(
@@ -3765,15 +3778,9 @@ fn pack_archive_from(
         .map_err(|error| artifact_path_error("CI artifact archive", archive, &error))?;
     let file = Limited::new(file, most);
     let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?;
-    let mut packed = 0usize;
-    for path in paths {
-        if builder
-            .append_declared(path)
-            .with_context(|| format!("failed to add `{path}` to CI artifact archive"))?
-        {
-            packed += 1;
-        }
-    }
+    let kept = builder
+        .append_declared(paths)
+        .context("failed to add to the CI artifact archive")?;
     builder
         .finish()
         .context("failed to finalize CI artifact archive")?;
@@ -3781,11 +3788,8 @@ fn pack_archive_from(
     // an empty archive hides it behind a downloadable file: the pipeline shows
     // an artifact, and only whoever unpacks it finds out the build produced no
     // such path.
-    if packed == 0 {
-        anyhow::bail!(
-            "none of the declared artifact paths exist in the workspace: {}",
-            paths.join(", ")
-        );
+    if let Some(why) = kept.is_no_artifact(paths) {
+        anyhow::bail!(why);
     }
     Ok(())
 }
@@ -4643,6 +4647,7 @@ mod tests {
                 &[],
                 rg_process::live_log::LiveOutput::channel().0,
                 Some(&policy),
+                Default::default(),
             )
             .await;
         let _removed = std::process::Command::new("docker")
@@ -5350,6 +5355,7 @@ mod tests {
                 false,
                 &std::sync::Mutex::default(),
                 rg_process::live_log::LiveOutput::channel().0,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -5660,6 +5666,48 @@ mod tests {
                 .as_deref(),
             Some("built on main")
         );
+    }
+
+    /// card_b9abee3bf0a9: an earlier version stored an archive of paths that were not
+    /// there, and the next job was told that its cache was.
+    #[tokio::test]
+    async fn an_archive_with_nothing_in_it_is_no_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let main = cache_runner(temp.path()).await;
+        let on = |ref_name| cache_runner_on(main.db.clone(), temp.path(), main.repo_id, ref_name);
+        let feature = on("refs/heads/feature").await;
+        save_workspace_cache(&main, "deps", "built on main")
+            .await
+            .unwrap();
+        save_workspace_cache(&feature, "deps", "built on it")
+            .await
+            .unwrap();
+        assert!(feature.restore_cache("deps").await.unwrap());
+
+        let empty = tar::Builder::new(Vec::new()).into_inner().unwrap();
+        for (runner, name) in [(&feature, "feature"), (&main, "main")] {
+            let ref_name = format!("refs/heads/{name}");
+            let hash = rg_core::ci_cache::CacheScope::for_pipeline(&ref_name, "main");
+            let hash = hash.save_hash("deps");
+            let find = rg_db::ops::ci_retention_ops::find_cache_entry;
+            let stored = find(&main.db, main.repo_id, &hash).await.unwrap().unwrap();
+            std::fs::write(&stored.file_path, &empty).unwrap();
+            let mut stored = sea_orm::IntoActiveModel::into_active_model(stored);
+            stored.size = Set(empty.len() as i64);
+            stored.sha256 = Set(None);
+            sea_orm::ActiveModelTrait::update(stored, &main.db)
+                .await
+                .unwrap();
+            // The branch falls back to the entry of the default one, and that has
+            // nothing to fall back to.
+            let there = restored_cache_content(runner, "deps").await;
+            let expected = (name == "feature").then_some("built on main");
+            assert_eq!(there.as_deref(), expected, "{name}");
+            assert_eq!(
+                runner.restore_cache("deps").await.unwrap(),
+                expected.is_some()
+            );
+        }
     }
 
     /// The lock a pipeline is worked on under, taken as another server that
@@ -9264,8 +9312,9 @@ esac
         let script = "mkdir -p small large && echo built > small/a && \
                       head -c 1000000 /dev/zero > large/a";
         let past = "is larger than `[ci].archive_max_mb` of the server allows: 0 MiB (65536 bytes)";
-        let cache_past =
-            format!("CI cache save failed; job remains successful: its archive {past}");
+        let cache_past = format!(
+            "CI cache 'deploy-cache' was not saved; job remains successful: its archive {past}"
+        );
         let artifact_past = format!("The job failed: the archive of its artifact 'bundle' {past}");
         for (slug, cache, artifact, said, cached, published) in [
             ("neither-too-large", "small", "small", None, 1, 1),

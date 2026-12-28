@@ -70,6 +70,7 @@ mod shared_docker_daemon_tests {
                 &rg_process::docker_job::JobLimits::default(),
                 rg_process::live_log::LiveOutput::channel().0,
                 None,
+                Default::default(),
             )
             .await
         });
@@ -85,6 +86,7 @@ mod shared_docker_daemon_tests {
                 &rg_process::docker_job::JobLimits::default(),
                 rg_process::live_log::LiveOutput::channel().0,
                 None,
+                Default::default(),
             )
             .await
         });
@@ -140,6 +142,7 @@ mod shared_docker_daemon_tests {
             &rg_process::docker_job::JobLimits::default(),
             rg_process::live_log::LiveOutput::channel().0,
             None,
+            Default::default(),
         )
         .await;
         remove_job_container(&name, CONTAINER_REMOVAL_TIMEOUT).await;
@@ -1232,6 +1235,10 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             return;
                         }
                     };
+                    let kept = [&job.cache_paths, &job.artifact_paths];
+                    let home = rg_process::docker_job::ContainerHome::of_a_job_that_keeps(
+                        kept.into_iter().flatten().flatten(),
+                    );
                     let mut cache_was_there = false;
                     if let Some((key, _)) = &cache {
                         match restore_cache(
@@ -1376,6 +1383,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     // The server masks with the secrets among
                                     // the variables; which they are is not said.
                                     uncut: None,
+                                    home,
                                 },
                                 &mut reporter,
                             ))
@@ -1397,6 +1405,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     job_limits,
                                     live,
                                     job.egress.as_ref(),
+                                    home,
                                 ))
                                 .await
                             } else {

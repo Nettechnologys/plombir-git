@@ -31,6 +31,7 @@ mod job_directory_tests;
 pub mod job_environment;
 mod job_masks;
 pub mod kept_files;
+pub mod kept_paths;
 pub mod leftover;
 pub mod live_log;
 pub mod log_cut;

@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::ci_condition::{end_of_expression, evaluate_step_condition, StepStatus};
+use crate::docker_job::ContainerHome;
 use crate::job_directory::Directory;
 use crate::job_masks::{mask_log, mask_value};
 use crate::kept_files::{check_artifact, check_cache};
@@ -354,6 +355,26 @@ pub struct JobSupport<'a> {
     /// What no cut in the job's log may go through. `None` when the runner does not
     /// know the secrets among the job's variables: then none of those.
     pub uncut: Option<&'a Uncut>,
+    /// `HOME` in a container, for what the job was handed with. One of the
+    /// `built_in` actions may ask for the workspace too.
+    pub home: ContainerHome,
+}
+
+impl JobSupport<'_> {
+    fn container_home(&self, job_env: &[(String, String)]) -> ContainerHome {
+        let paths = self.built_in.iter().flat_map(|action| match &action.does {
+            BuiltIn::Cache { paths, .. } | BuiltIn::Artifact { paths, .. } => paths.as_slice(),
+            BuiltIn::Decided { .. } => &[],
+        });
+        // A path may be that of a variable, and which one is not known yet.
+        let variables = paths.clone().any(|path| path.contains("${{"));
+        let variables = job_env.iter().filter(|_| variables);
+        let paths = paths.chain(variables.map(|(_, value)| value));
+        match ContainerHome::of_a_job_that_keeps(paths) {
+            ContainerHome::Temporary => self.home,
+            ContainerHome::Workspace => ContainerHome::Workspace,
+        }
+    }
 }
 
 /// Where a containerised job sees the runner's tool cache.
@@ -1154,6 +1175,7 @@ pub enum StepBackend<'a> {
         /// The container's own `PATH`, which `$GITHUB_PATH` entries are put in
         /// front of.
         path: String,
+        home: ContainerHome,
     },
 }
 
@@ -2696,7 +2718,10 @@ async fn execute_step(
             }
         }
         StepBackend::Docker {
-            program, container, ..
+            program,
+            container,
+            home,
+            ..
         } => {
             let workdir = start.clone();
             let pid_file = format!("{CONTAINER_TEMP}/step-{number}.pid");
@@ -2721,7 +2746,7 @@ async fn execute_step(
                 wrapped
             };
             let mut command =
-                crate::docker_job::exec_command(program, container, &workdir, env, &command);
+                crate::docker_job::exec_command(program, container, &workdir, *home, env, &command);
             let output = crate::output_ci_step_in_process_tree(&mut command, live);
             match timeout {
                 Some(limit) => match tokio::time::timeout(limit, output).await {
@@ -3264,6 +3289,7 @@ pub async fn run_job_steps(
     let user_notice = user_notice
         .map(|notice| format!("[plombir-git-runner] {notice}\n"))
         .unwrap_or_default();
+    let home = support.container_home(job_env);
     let job = crate::docker_job::JobContainer {
         name: image.name,
         image: image.image,
@@ -3277,6 +3303,7 @@ pub async fn run_job_steps(
         network: network.as_deref(),
         tool_cache: support.tool_cache,
         proxy: None,
+        home,
     };
     let container = match crate::docker_job::start_steps_container(image.program, &job).await {
         Ok(container) => container,
@@ -3317,6 +3344,7 @@ pub async fn run_job_steps(
                 program: image.program,
                 container: image.name,
                 path: container.path,
+                home,
             },
             mask,
             minute: MINUTE,
@@ -5112,6 +5140,7 @@ mod tests {
             network: None,
             tool_cache: None,
             proxy: None,
+            home: Default::default(),
         };
         let started = match crate::docker_job::start_steps_container("docker", &job).await {
             Ok(started) => started,
@@ -5152,6 +5181,7 @@ mod tests {
                     program: std::ffi::OsStr::new("docker"),
                     container: &name,
                     path: started.path,
+                    home: Default::default(),
                 },
                 mask: &mask,
                 minute: std::time::Duration::from_secs(2),
