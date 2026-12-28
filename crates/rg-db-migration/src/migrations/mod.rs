@@ -214,6 +214,7 @@ pub mod m20261227_000001_comment_reactions;
 pub mod m20261227_000010_runner_job_stops_heard_at;
 pub mod m20261228_000010_mirror_timed_out_passes;
 pub mod m20261228_000030_later_dates_mysql;
+pub mod m20261228_000060_pipeline_job_turns;
 #[cfg(test)]
 mod occupied_names_tests;
 mod resumable;
@@ -554,6 +555,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261227_000010_runner_job_stops_heard_at::Migration),
             Box::new(m20261228_000010_mirror_timed_out_passes::Migration),
             Box::new(m20261228_000030_later_dates_mysql::Migration),
+            Box::new(m20261228_000060_pipeline_job_turns::Migration),
         ]
     }
 }

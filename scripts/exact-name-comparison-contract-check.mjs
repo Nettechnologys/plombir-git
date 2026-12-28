@@ -75,6 +75,7 @@ const COMPARED_AS_IT_IS = [
       oci_upload: ['uuid'],
       password_reset_token: ['token_hash'],
       pipeline: ['concurrency_key'],
+      pipeline_job_turn: ['concurrency_key'],
       push_mirror: ['lease_token'],
       repository_transfer_lease: ['token'],
       runner: ['token_hash'],

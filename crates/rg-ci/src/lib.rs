@@ -44,6 +44,7 @@ use crate::budget::Budget;
 use crate::job_row::{JobRow, Start};
 use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
+use rg_db::ops::pipeline_concurrency_ops::EndedPipeline;
 use rg_process::ci_condition::end_of_expression;
 use rg_process::ci_steps::named;
 use rg_process::step_text::{edit_pieces, is_no_code, TextPiece};
@@ -385,13 +386,8 @@ impl rg_core::ci::CiTrigger for CiEngine {
         &'a self,
         db: &'a sea_orm::DatabaseConnection,
         job: &'a rg_db::entities::pipeline_job::Model,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Option<rg_db::entities::pipeline::Model>>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<EndedPipeline>>> + Send + 'a>>
+    {
         Box::pin(decide_deferred_condition(db, job))
     }
 
@@ -1089,11 +1085,11 @@ async fn trigger_pipeline_with_barrier_and_engine(
     // manual run has them: every other event reaches this function with
     // `inputs: None`, and an empty map is the documented spelling of "none".
     let dispatch_inputs = persisted_dispatch_inputs(trigger_type, inputs)?;
-    let tx = db
-        .begin()
+    let tx = rg_db::ops::pipeline_concurrency_ops::begin_joining(db)
         .await
         .context("db: begin pipeline concurrency/publication transaction")?;
-    let pipeline_id = match async {
+    let (pipeline_id, ended) = match async {
+        let mut ended = Vec::new();
         // Before the group's lock, like every claim: two requests for one push
         // meet here and nowhere else.
         if withheld_push {
@@ -1114,48 +1110,30 @@ async fn trigger_pipeline_with_barrier_and_engine(
             // process-global mutex.
             rg_db::ops::pipeline_ops::acquire_pipeline_concurrency_lock(&tx, repo_id, group)
                 .await?;
-            if concurrency.cancel_in_progress {
-                let active =
-                    rg_db::ops::pipeline_ops::find_active_pipelines_by_group(&tx, repo_id, group)
-                        .await?;
-                if !active.is_empty() {
-                    tracing::info!(
-                        concurrency_group = %group,
-                        "Cancelling {} in-progress pipeline(s) for concurrency group",
-                        active.len()
-                    );
-                    // Cancellation and replacement share this transaction. A
-                    // refused child update rolls the old graph back to active;
-                    // a failed replacement cannot commit a canceled predecessor
-                    // without the graph that was supposed to take its place.
-                    for pipeline in &active {
-                        rg_db::ops::pipeline_ops::cancel_pipeline_chain_in_transaction(
-                            &tx,
-                            pipeline.id,
-                        )
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "ci: cancel in-progress pipeline {} of concurrency group '{}' — \
-                                 the replacement pipeline was not started",
-                                pipeline.id, group
-                            )
-                        })?;
-                    }
-                }
-            } else {
-                // The new pipeline waits behind the one that holds the group,
-                // in the place of any that waited before it.
-                let replaced =
-                    rg_db::ops::pipeline_concurrency_ops::take_place_in_queue(&tx, repo_id, group)
-                        .await?;
-                if !replaced.is_empty() {
-                    tracing::info!(
-                        concurrency_group = %group,
-                        ?replaced,
-                        "a newer pipeline took the place of those waiting for the group"
-                    );
-                }
+            // The new pipeline waits behind the one that holds the group, in the
+            // place of any that waited before it, or in the place of them all.
+            // Cancellation and replacement share this transaction. A refused
+            // child update rolls the old graph back to active; a failed
+            // replacement cannot commit a canceled predecessor without the graph
+            // that was supposed to take its place.
+            ended = rg_db::ops::pipeline_concurrency_ops::make_room_for_a_pipeline(
+                &tx,
+                repo_id,
+                rg_db::ops::pipeline_concurrency_ops::Joining {
+                    group,
+                    cancel_in_progress: concurrency.cancel_in_progress,
+                    // The embedded runner walks its pipelines to their end.
+                    roll_up: external_runners,
+                },
+            )
+            .await
+            .context("ci: the replacement pipeline was not started")?;
+            if !ended.is_empty() {
+                tracing::info!(
+                    concurrency_group = %group,
+                    ended = ?ended.iter().map(|ended| ended.pipeline.id).collect::<Vec<_>>(),
+                    "a newer pipeline took the place of others in its concurrency group"
+                );
             }
         }
 
@@ -1193,11 +1171,11 @@ async fn trigger_pipeline_with_barrier_and_engine(
             )
             .await?;
         }
-        Ok::<i64, anyhow::Error>(pipeline_id)
+        Ok::<_, anyhow::Error>((pipeline_id, ended))
     }
     .await
     {
-        Ok(pipeline_id) => pipeline_id,
+        Ok(published) => published,
         Err(error) => {
             // The caller only ever sees the error that triggered the rollback,
             // so a rollback that fails can only be reported here.
@@ -1216,6 +1194,20 @@ async fn trigger_pipeline_with_barrier_and_engine(
     tx.commit()
         .await
         .context("db: commit pipeline creation transaction")?;
+    follow_the_ended(
+        post_push_context(
+            repo_root,
+            docker_enabled,
+            external_runners,
+            allow_host_runner,
+            jwt_secret,
+            encryption_key,
+            external_url,
+            engine,
+        ),
+        db,
+        ended,
+    );
 
     start_published_pipeline(PublishedPipeline {
         db,
@@ -3147,15 +3139,26 @@ async fn decide_scope(
 /// A condition with no answer, or an environment that is gone, is the
 /// workflow's to fix: the job fails with the reason in its log, rather than the
 /// error surfacing as this server's and the job staying held for good. A job
-/// another caller already decided is left alone. `Some(pipeline)` when the job's
-/// verdict finished the pipeline, for the caller's completion hooks.
+/// another caller already decided is left alone. Answers the pipelines that ended
+/// by it, for the caller's completion hooks: the job's own when the verdict
+/// finished it.
 pub async fn decide_deferred_condition(
     db: &sea_orm::DatabaseConnection,
     job: &rg_db::entities::pipeline_job::Model,
-) -> Result<Option<rg_db::entities::pipeline::Model>> {
-    use rg_db::ops::pipeline_condition_ops;
+) -> Result<Vec<EndedPipeline>> {
+    use rg_db::ops::pipeline_condition_ops::{self, Release};
+    let settle = |outcome: &'static str, log: String| async move {
+        let ended = pipeline_condition_ops::settle_held_job(db, job, outcome, &log).await?;
+        Ok(ended
+            .map(|pipeline| EndedPipeline {
+                pipeline,
+                by_its_last_job: true,
+            })
+            .into_iter()
+            .collect())
+    };
     let Some(stored) = job.deferred_condition.as_deref() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let held: HeldJob =
         serde_json::from_str(stored).context("a held job's stored form is unreadable")?;
@@ -3174,13 +3177,13 @@ pub async fn decide_deferred_condition(
             ScopeVerdict::Skip(log) => ("skipped", log),
             ScopeVerdict::Fail(log) => ("failed", log),
         };
-        return pipeline_condition_ops::settle_held_job(db, job, settled, &log).await;
+        return settle(settled, log).await;
     }
-    if let Some(reason) = &held.refused {
-        return pipeline_condition_ops::settle_held_job(db, job, "failed", reason).await;
+    if let Some(reason) = held.refused {
+        return settle("failed", reason).await;
     }
     let environment = held.environment.as_deref();
-    let released = pipeline_condition_ops::release_deferred_job(db, job, |tx| async move {
+    let released = pipeline_condition_ops::release_deferred_job(db, job, None, |tx| async move {
         let attached = async {
             if let Some(name) = environment {
                 let found = resolve_job_environment(&tx, pipeline.repo_id, &job.name, name).await?;
@@ -3193,14 +3196,25 @@ pub async fn decide_deferred_condition(
     })
     .await;
     match released {
-        Ok(_) => Ok(None),
+        Ok(Release::Released(ended)) => Ok(ended),
+        Ok(Release::Gone) => Ok(Vec::new()),
+        Ok(Release::Never(reason)) => {
+            settle(
+                "failed",
+                format!("The job could not be started: {reason}.\n"),
+            )
+            .await
+        }
         Err(error)
             if error
                 .downcast_ref::<rg_core::error::InvalidRequest>()
                 .is_some() =>
         {
-            let log = format!("The job could not be started: {error:#}\n");
-            pipeline_condition_ops::settle_held_job(db, job, "failed", &log).await
+            settle(
+                "failed",
+                format!("The job could not be started: {error:#}\n"),
+            )
+            .await
         }
         Err(error) => Err(error),
     }
@@ -3271,6 +3285,57 @@ async fn evaluate_initial_success(
     )
     .evaluate_merges_and_spawn_hooks(db, repo_id, commit_sha, None)
     .await;
+}
+
+/// Do what follows the end of the pipelines that `ended` because somebody joined
+/// a concurrency group. Detached: whoever joined waits for no merge, and may be
+/// in the middle of a pass of the merge queue.
+pub(crate) fn follow_the_ended(
+    context: rg_core::push_hooks::PostPushContext,
+    db: &sea_orm::DatabaseConnection,
+    ended: Vec<EndedPipeline>,
+) {
+    if ended.is_empty() {
+        return;
+    }
+    let (tracker, db) = (context.delivery_tracker.clone(), db.clone());
+    tracker.spawn(async move {
+        for EndedPipeline {
+            pipeline,
+            by_its_last_job,
+        } in ended
+        {
+            if by_its_last_job {
+                let write_pool = context.write_pool.clone().unwrap_or_else(|| db.clone());
+                let pools = rg_core::db::Db::new(db.clone(), write_pool)
+                    .with_notifier(context.notifier.clone());
+                rg_core::metrics_hook::record_ci_pipeline_finished(&pipeline.status);
+                if let Err(error) = rg_core::webhook::service::trigger_ci_status(
+                    &pools,
+                    pipeline.repo_id,
+                    pipeline.id,
+                    &pipeline.status,
+                )
+                .await
+                {
+                    tracing::warn!(pipeline_id = pipeline.id, error = %format!("{error:#}"), "failed to trigger CI webhook");
+                }
+                if pipeline.status == "failed" {
+                    rg_core::notification::thread::notify_ci_failed(&pools, pipeline.id);
+                }
+            }
+            if rg_core::ci::moves_waiting_merges(&pipeline) {
+                context
+                    .evaluate_merges_and_spawn_hooks(
+                        &db,
+                        pipeline.repo_id,
+                        &pipeline.commit_sha,
+                        None,
+                    )
+                    .await;
+            }
+        }
+    });
 }
 
 /// This crate's post-push wiring, for the merges a finished pipeline unblocks.
@@ -8654,15 +8719,8 @@ mod matrix_tests {
         assert_eq!(canceled_jobs.len(), 1);
         assert_eq!(canceled_jobs[0].status, "canceled");
         assert_eq!(
-            rg_db::ops::pipeline_ops::find_active_pipelines_by_group(
-                &db,
-                repo.id,
-                "deploy-production",
-            )
-            .await
-            .unwrap()
-            .len(),
-            1
+            active[0].concurrency_group.as_deref(),
+            Some("deploy-production")
         );
     }
 
@@ -19159,7 +19217,9 @@ jobs:
             rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &ready[0])
                 .await
                 .unwrap()
-                .expect("the pipeline has nothing left to run");
+                .pop()
+                .expect("the pipeline has nothing left to run")
+                .pipeline;
         assert_eq!(
             (finished.id, finished.status.as_str()),
             (pipeline_id, "failed")
@@ -21431,7 +21491,9 @@ jobs:
                                     job,
                                 )
                                 .await
-                                .unwrap(),
+                                .unwrap()
+                                .into_iter()
+                                .map(|ended| ended.pipeline),
                             );
                         }
                         if matrices.is_empty() && held.is_empty() {
@@ -21808,7 +21870,7 @@ jobs:
                 rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, held)
                     .await
                     .unwrap()
-                    .is_none()
+                    .is_empty()
             );
         }
         let reread = |id: i64| {
@@ -22925,7 +22987,7 @@ jobs:
             )
             .await
             .unwrap()
-            .is_none());
+            .is_empty());
         }
         let picked = rg_db::ops::pipeline_ops::find_pending_job_for_runner(&db, repo_id, &[], true)
             .await

@@ -139,6 +139,7 @@ probed_entities!(
     pipeline_concurrency_lock,
     pipeline_job,
     pipeline_job_step,
+    pipeline_job_turn,
     pipeline_stage,
     pr_event,
     pr_review,

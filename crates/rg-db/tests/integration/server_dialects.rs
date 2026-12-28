@@ -33,6 +33,8 @@ use rg_db::sea_orm::{
     EntityTrait, NotSet, QueryFilter, Set, Statement, TransactionTrait,
 };
 
+mod job_turns;
+
 struct Fixture {
     db: DatabaseConnection,
     user_id: i64,
@@ -835,19 +837,6 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
             .len();
         if found != expected {
             mixed.push(format!("{found} pipelines on {ref_name}, not {expected}"));
-        }
-    }
-    // Its concurrency group is the exception: as on GitHub, the case of that name
-    // does not count, on any of the databases (card_e7e839ab9027).
-    for (group, expected) in [("deploy", 1), ("Deploy", 1), ("deploys", 0)] {
-        let found = pipeline_ops::find_active_pipelines_by_group(db, repo_id, group)
-            .await
-            .expect("find the pipelines of a group")
-            .len();
-        if found != expected {
-            mixed.push(format!(
-                "{found} pipelines in group {group}, not {expected}"
-            ));
         }
     }
 

@@ -1027,9 +1027,9 @@ impl PipelineRunner {
         if !pipeline_ops::is_runnable_pipeline(&pipeline.status) {
             return Ok(Ahead::Nothing(Turn::Over));
         }
-        if pipeline.concurrency_key.is_none() {
+        let Some(key) = pipeline.concurrency_key.as_deref() else {
             return Ok(Ahead::Nothing(Turn::Come));
-        }
+        };
         let ahead = pipeline_concurrency_ops::waits_for(&self.db, std::slice::from_ref(&pipeline))
             .await?
             .remove(&pipeline.id);
@@ -1043,8 +1043,14 @@ impl PipelineRunner {
             .await?
             .context("failed to list the CI workspaces of the repository")?;
         at_work.retain(|id| !stopped.contains(id));
-        let finished =
-            pipeline_concurrency_ops::finished_ahead_of(&self.db, &pipeline, at_work).await?;
+        let finished = pipeline_concurrency_ops::finished_ahead_of(
+            &self.db,
+            pipeline.repo_id,
+            key,
+            pipeline.id - 1,
+            at_work,
+        )
+        .await?;
         for earlier in finished {
             if let Err(left) = self.stop_leftovers_of(earlier).await {
                 return Ok(Ahead::Unstopped(earlier, left));

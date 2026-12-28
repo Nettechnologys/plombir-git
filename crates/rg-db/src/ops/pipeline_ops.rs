@@ -66,8 +66,8 @@ pub struct NewPipeline<'a> {
     pub ref_name: &'a str,
     pub trigger_type: &'a str,
     pub triggered_by: Option<i64>,
-    /// The resolved `concurrency.group` this pipeline joins — the value
-    /// [`find_active_pipelines_by_group`] matches on. `None` is the honest
+    /// The resolved `concurrency.group` this pipeline joins, compared by its
+    /// [`concurrency_key`]. `None` is the honest
     /// answer for a workflow with no `concurrency:` block: it neither waits for
     /// a group nor is cancelled by one.
     pub concurrency_group: Option<&'a str>,
@@ -592,6 +592,8 @@ pub async fn release_approved_job_and_resume_approval_chain(
 /// Every transaction that locks more than one of these rows locks them in this
 /// order, and leaves out the ones it does not need:
 ///
+/// 0. the concurrency group somebody joins, and then the pipelines in it by id
+///    (`pipeline_concurrency_ops`);
 /// 1. the agent run ([`lock_run`](super::agent_run_ops::lock_run)); the tokens
 ///    of its attempts are written under that lock, wherever they come;
 /// 2. the pipeline, here;
@@ -1678,18 +1680,56 @@ impl std::error::Error for MergeGroupOver {}
 // After a job finishes, check if its stage is done; if so, update stage status.
 // After a stage finishes, check if all stages in the pipeline are done; if so, update pipeline status.
 
-/// Check if all jobs in a stage are finished.
-/// Returns (all_done, any_failure).
-pub async fn check_stage_jobs(db: &impl ConnectionTrait, stage_id: i64) -> Result<(bool, bool)> {
-    let jobs = list_jobs_by_stage(db, stage_id).await?;
-    if jobs.is_empty() {
-        return Ok((true, false));
+/// What a stage or a pipeline made of `parts`, the statuses of its jobs or
+/// stages, comes to, or `None` while one of them is unfinished.
+///
+/// It is `canceled` when a part was canceled and none has failed: nothing in it
+/// is broken, and it is no success either, because something of it did not run.
+fn outcome_of<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+    let mut outcome = "success";
+    for part in parts {
+        match part {
+            part if is_active_pipeline_work(part) => return None,
+            "canceled" if outcome == "success" => outcome = "canceled",
+            "failure" | "failed" | "error" => outcome = "failed",
+            _ => {}
+        }
     }
-    let all_done = jobs.iter().all(|j| is_finished_pipeline_work(&j.status));
-    let any_failure = jobs
-        .iter()
-        .any(|j| is_unsuccessful_outcome(&j.status) && !j.allow_failure);
-    Ok((all_done, any_failure))
+    Some(outcome)
+}
+
+/// What the jobs of a stage come to ([`outcome_of`]). One that failed and was
+/// allowed to counts as a success. One that was canceled never does.
+pub async fn outcome_of_stage(
+    db: &impl ConnectionTrait,
+    stage_id: i64,
+) -> Result<Option<&'static str>> {
+    let statuses = statuses_in_stage(db, stage_id).await?;
+    Ok(outcome_of(statuses.iter().map(
+        |(status, allow_failure)| match status.as_str() {
+            "failure" | "failed" | "error" if *allow_failure => "success",
+            status => status,
+        },
+    )))
+}
+
+/// Every status some job of the stage has, with its `allow_failure`, once each. A
+/// stage has a thousand jobs at most, and this is asked as each of them goes on:
+/// their rows hold their scripts.
+async fn statuses_in_stage(
+    db: &impl ConnectionTrait,
+    stage_id: i64,
+) -> Result<Vec<(String, bool)>> {
+    pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Status)
+        .column(pipeline_job::Column::AllowFailure)
+        .distinct()
+        .filter(pipeline_job::Column::StageId.eq(stage_id))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: read the statuses of the jobs of a stage")
 }
 
 /// If every non-manual job in a stage has finished and a manual job remains,
@@ -1699,18 +1739,19 @@ pub async fn check_stage_jobs(db: &impl ConnectionTrait, stage_id: i64) -> Resul
 /// person is given to no runner, and what is ahead would never run. The end of
 /// the last job ahead comes back for the gate ([`pause_at_reached_gate`]).
 pub async fn try_pause_stage_at_manual(db: &impl ConnectionTrait, stage_id: i64) -> Result<bool> {
-    let jobs = list_jobs_by_stage(db, stage_id).await?;
-    let gate_status = if jobs.iter().any(|job| job.status == "waiting_approval") {
+    let statuses = statuses_in_stage(db, stage_id).await?;
+    let statuses: Vec<&str> = statuses.iter().map(|(status, _)| status.as_str()).collect();
+    let gate_status = if statuses.contains(&"waiting_approval") {
         Some("waiting_approval")
-    } else if jobs.iter().any(|job| job.status == "manual") {
+    } else if statuses.contains(&"manual") {
         Some("manual")
     } else {
         None
     };
-    let automatic_done = jobs
+    let automatic_done = statuses
         .iter()
-        .filter(|job| !matches!(job.status.as_str(), "manual" | "waiting_approval"))
-        .all(|job| is_finished_pipeline_work(&job.status));
+        .filter(|status| !GATE_STATUSES.contains(status))
+        .all(|status| is_finished_pipeline_work(status));
     let Some(gate_status) = gate_status else {
         return Ok(false);
     };
@@ -1761,16 +1802,14 @@ pub async fn try_update_stage(db: &impl ConnectionTrait, stage_id: i64) -> Resul
     if try_pause_stage_at_manual(db, stage_id).await? {
         return Ok(Some("manual".to_string()));
     }
-    let (all_done, any_failure) = check_stage_jobs(db, stage_id).await?;
-    if !all_done {
+    let Some(new_status) = outcome_of_stage(db, stage_id).await? else {
         return Ok(None);
-    }
-    let new_status = if any_failure { "failed" } else { "success" };
+    };
     let now = Some(chrono::Utc::now().naive_utc());
     if !settle_stage_if_active(db, stage_id, new_status, None, now).await? {
         return Ok(None);
     }
-    if any_failure {
+    if new_status != "success" {
         skip_downstream_stages(db, stage_id).await?;
     }
     Ok(Some(new_status.to_string()))
@@ -1824,43 +1863,23 @@ pub async fn stage_runs_after_failure(db: &impl ConnectionTrait, stage_id: i64) 
     }))
 }
 
-/// Check if all stages in a pipeline are done.
-/// Returns (all_done, any_failure).
-pub async fn check_pipeline_stages(
-    db: &impl ConnectionTrait,
-    pipeline_id: i64,
-) -> Result<(bool, bool)> {
-    let stages = list_stages_by_pipeline(db, pipeline_id).await?;
-    if stages.is_empty() {
-        return Ok((true, false));
-    }
-    let all_done = stages
-        .iter()
-        .all(|stage| is_finished_pipeline_work(&stage.status));
-    let any_failure = stages
-        .iter()
-        .any(|stage| is_unsuccessful_outcome(&stage.status));
-    Ok((all_done, any_failure))
-}
-
-/// After a stage finishes, update pipeline status if all stages are done.
+/// After a stage finishes, update pipeline status if all stages are done
+/// ([`outcome_of`]).
 ///
-/// A canceled pipeline stays canceled: `check_pipeline_stages` counts a
-/// `canceled` stage as done, so without the guard the last late job would roll
-/// the pipeline up out of `canceled` and contradict the answer the cancellation
-/// already gave. The guard is what holds that, not the roll-up verdict — but
-/// the verdict is `failed` rather than `success` for the same reason, so the
-/// day this is reached by some path the guard does not cover, the success hooks
-/// still do not fire.
+/// A pipeline that was canceled as a whole stays as it is, and is not answered as
+/// one that ended: a late job of it finds every stage done too.
 pub async fn try_update_pipeline(
     db: &impl ConnectionTrait,
     pipeline_id: i64,
 ) -> Result<Option<String>> {
-    let (all_done, any_failure) = check_pipeline_stages(db, pipeline_id).await?;
-    if !all_done {
+    let stages = list_stages_by_pipeline(db, pipeline_id).await?;
+    let Some(new_status) = outcome_of(stages.iter().map(|stage| stage.status.as_str())) else {
+        return Ok(None);
+    };
+    // Writing `canceled` over `canceled` would answer that it ended just now.
+    if new_status == "canceled" && !pipeline_is_active(db, pipeline_id).await? {
         return Ok(None);
     }
-    let new_status = if any_failure { "failed" } else { "success" };
     let now = Some(chrono::Utc::now().naive_utc());
     if !settle_pipeline_if_active(db, pipeline_id, new_status, None, now).await? {
         return Ok(None);
@@ -2210,9 +2229,11 @@ async fn first_accepted(
 /// A placeholder for a matrix decided at run time is not among them: it is
 /// replaced by its variants, never run (see `pipeline_matrix_ops`). Nor is a
 /// job held until the jobs it needs have finished: it is released or skipped
-/// first (see `pipeline_condition_ops`).
+/// first (see `pipeline_condition_ops`). A job that joined a concurrency group of
+/// its own waits for its turn there as a pipeline does.
 pub(crate) fn pending_jobs_query(repo_id: i64) -> Select<pipeline_job::Entity> {
     active_pending_jobs_query(repo_id)
+        .filter(pipeline_concurrency_ops::job_has_its_turn())
         .filter(pipeline_job::Column::DeferredMatrix.is_null())
         .filter(pipeline_job::Column::DeferredCondition.is_null())
 }
@@ -3562,7 +3583,7 @@ async fn settle_runner_work(
             (runner_goes, pipelines.get(&read.pipeline_id))
         {
             // It is told at its next request, and cannot report the end.
-            pipeline_concurrency_ops::await_stop(tx, pipeline, &[job.id]).await?;
+            pipeline_concurrency_ops::await_stop(tx, pipeline, &[(job.id, job.runner_id)]).await?;
         }
         let now = chrono::Utc::now().naive_utc();
         let transition = settle_and_roll_up(tx, &job, "failed", None, None, Some(now)).await?;
@@ -3786,11 +3807,20 @@ pub async fn acquire_pipeline_concurrency_lock(
     repo_id: i64,
     group: &str,
 ) -> Result<()> {
+    lock_concurrency_key(db, repo_id, &concurrency_key(group)).await
+}
+
+/// [`acquire_pipeline_concurrency_lock`] by the key of the group.
+pub(crate) async fn lock_concurrency_key(
+    db: &impl ConnectionTrait,
+    repo_id: i64,
+    key: &str,
+) -> Result<()> {
     let now = chrono::Utc::now();
     pipeline_concurrency_lock::Entity::insert(pipeline_concurrency_lock::ActiveModel {
         id: NotSet,
         repo_id: Set(repo_id),
-        group_name: Set(concurrency_key(group)),
+        group_name: Set(key.to_owned()),
         touched_at: Set(now),
     })
     .on_conflict(
@@ -3838,42 +3868,6 @@ pub async fn count_active_pipelines(db: &DatabaseConnection, repo_id: i64) -> Re
         .await
         .context("db: count active pipelines")? as usize;
     Ok(count)
-}
-
-/// Find active pipelines belonging to a `concurrency.group`.
-///
-/// This is the question `concurrency:` actually asks, and it is not the same
-/// question as "what else is running on this branch" (card_4c5214698ae9). A
-/// fixed group such as `deploy-production` is shared *across* refs and must
-/// serialize across them; two workflows that declare different groups on one ref
-/// must not touch each other's pipelines.
-///
-/// A `NULL` group can never match: a workflow that declared no `concurrency:`
-/// block is not part of anyone's group, so it is neither waited for nor
-/// cancelled. `Column::ConcurrencyGroup.eq(group)` is already `NULL`-safe in SQL
-/// — `NULL = 'x'` is unknown, not true — but the guarantee is stated here
-/// because it is the half of the fix that prevents *over*-cancelling.
-///
-/// Two spellings of one group have one [`concurrency_key`], which is what is
-/// compared.
-pub async fn find_active_pipelines_by_group(
-    db: &impl ConnectionTrait,
-    repo_id: i64,
-    group: &str,
-) -> Result<Vec<pipeline::Model>> {
-    pipeline::Entity::find()
-        .filter(pipeline::Column::RepoId.eq(repo_id))
-        .filter(pipeline::Column::ConcurrencyKey.eq(concurrency_key(group)))
-        .filter(pipeline::Column::Status.is_in([
-            "pending",
-            "running",
-            "manual",
-            "waiting_approval",
-        ]))
-        .order_by_asc(pipeline::Column::Id)
-        .all(db)
-        .await
-        .context("db: find active pipelines by concurrency group")
 }
 
 /// Whether a push of `commit_sha` to `ref_name` has had its pipeline, whatever
@@ -4126,10 +4120,10 @@ async fn settle_pipeline_chain_in_transaction(
         .all(db)
         .await
         .context("db: lock the jobs of the pipeline to settle")?;
-    let to_stop: Vec<i64> = jobs
+    let to_stop: Vec<(i64, Option<i64>)> = jobs
         .iter()
-        .filter(|(_, status, runner_id)| pipeline_concurrency_ops::is_at_work(status, *runner_id))
-        .map(|(id, _, _)| *id)
+        .filter(|(_, status, _)| pipeline_concurrency_ops::is_at_work(status))
+        .map(|(id, _, runner_id)| (*id, *runner_id))
         .collect();
     let active_jobs: Vec<i64> = jobs
         .into_iter()
@@ -4215,7 +4209,7 @@ pub fn is_runnable_pipeline(status: &str) -> bool {
 /// The complement of [`is_active_pipeline_work`], and deliberately *derived*
 /// from it rather than spelled out a second time. Four roll-up sites used to
 /// carry their own literal list of terminal statuses, and they had already
-/// drifted: `check_stage_jobs` omitted `canceled` while its three neighbours
+/// drifted: one of them omitted `canceled` while its three neighbours
 /// included it, so the same status was "finished" to one reader of a row and
 /// "still running" to another (card_39bf6a755499). A status added to the column
 /// now has exactly one place to be classified.
@@ -4223,17 +4217,11 @@ pub fn is_finished_pipeline_work(status: &str) -> bool {
     !is_active_pipeline_work(status)
 }
 
-/// Whether a finished row finished *without* succeeding.
+/// The statuses of a finished row that did *not* succeed.
 ///
 /// `canceled` counts. It is not a failure in the sense of "the code is broken",
-/// but the roll-up asks a narrower question — may this stage/pipeline be called
-/// a success? — and the answer for work somebody stopped is no. Rolling a
-/// canceled job's stage up green would release exactly what the cancellation
-/// was meant to prevent: the success hooks and auto-merge.
-fn is_unsuccessful_outcome(status: &str) -> bool {
-    UNSUCCESSFUL_OUTCOMES.contains(&status)
-}
-
+/// but the question here is narrower — may this be called a success? — and the
+/// answer for work somebody stopped is no.
 const UNSUCCESSFUL_OUTCOMES: [&str; 4] = ["failure", "failed", "error", "canceled"];
 
 /// Whether the pipeline still owns its own execution.
@@ -5246,15 +5234,16 @@ mod terminal_status_tests {
         let db = setup().await;
         let (_, stage_id) = stage_with_job(&db, "canceled").await;
 
-        let (all_done, any_failure) = check_stage_jobs(&db, stage_id)
+        let outcome = outcome_of_stage(&db, stage_id)
             .await
             .expect("classify stage jobs");
 
-        assert!(all_done, "a canceled job is not work still in flight");
-        assert!(
-            any_failure,
-            "work somebody stopped is not a success: rolling the stage up green \
-             would release the auto-merge the cancellation existed to prevent"
+        assert_eq!(
+            outcome,
+            Some("canceled"),
+            "a canceled job is not work still in flight, and work somebody stopped is not a \
+             success: rolling the stage up green would release the auto-merge the cancellation \
+             existed to prevent"
         );
     }
 
@@ -5268,7 +5257,38 @@ mod terminal_status_tests {
             .await
             .expect("roll the stage up");
 
-        assert_eq!(rolled_up.as_deref(), Some("failed"));
+        assert_eq!(rolled_up.as_deref(), Some("canceled"));
+    }
+
+    /// Whoever is told that a pipeline ended announces it, so one canceled as a whole
+    /// is not told of again by what still reports.
+    #[tokio::test]
+    async fn a_canceled_pipeline_ends_once() {
+        let db = setup().await;
+        let (pipeline_id, stage_id) = stage_with_job(&db, "canceled").await;
+        try_update_stage(&db, stage_id).await.expect("roll up");
+        for ended in [Some("canceled"), None] {
+            let status = try_update_pipeline(&db, pipeline_id)
+                .await
+                .expect("roll the pipeline up");
+            assert_eq!(status.as_deref(), ended);
+        }
+    }
+
+    #[test]
+    fn a_failure_outweighs_a_cancellation_and_neither_is_a_success() {
+        for (parts, outcome) in [
+            (&["success", "skipped"][..], Some("success")),
+            (&[], Some("success")),
+            (&["success", "canceled", "skipped"], Some("canceled")),
+            (&["canceled", "failed", "canceled"], Some("failed")),
+            (&["failure", "canceled"], Some("failed")),
+            (&["error"], Some("failed")),
+            (&["failed", "running"], None),
+            (&["canceled", "waiting_approval"], None),
+        ] {
+            assert_eq!(outcome_of(parts.iter().copied()), outcome, "{parts:?}");
+        }
     }
 
     /// The complement is exactly the complement — a status the active list does
