@@ -1136,6 +1136,9 @@ impl RecoveryWatch {
 /// disk that keeps refusing is not asked, and logged, every minute.
 const PUT_OFF: Duration = Duration::from_secs(60 * 60);
 
+/// What the looking for them is put off as: once in [`PUT_OFF`] is enough.
+const UNPUBLISHED_ARCHIVES: &str = "unpublished archives";
+
 /// What a pass may conclude about an operation without a lock.
 #[derive(Clone, Copy)]
 enum Mode {
@@ -1334,8 +1337,12 @@ async fn run_pass(
         let copies = crate::attachment::settle_deletion_copies(db, repo_root, bound).await;
         report.restored += copies.restored;
         report.failed += copies.failed;
-        // By their age even when nobody else is there: a runner that staged one
-        // before this start may still come to publish it.
+    }
+    // While the server runs too: a pipeline that is canceled leaves what its job
+    // staged. By their age even when nobody else is there: a runner that staged one
+    // before this start may still come to publish it.
+    if !pass.is_put_off(UNPUBLISHED_ARCHIVES) {
+        pass.put_off(UNPUBLISHED_ARCHIVES);
         let age = crate::staging::STALE_SPOOL_AGE;
         report.failed += crate::artifact::discard_unpublished_archives(db, repo_root, age).await;
     }
@@ -4472,10 +4479,20 @@ mod tests {
     }
 
     /// An archive waits in `_artifacts/jobs/<job>/` until its job publishes it. A
-    /// server killed in between leaves a full copy of the artifact there. The rows
-    /// of old versions name files in the same directories.
+    /// server killed in between leaves a full copy of the artifact there, and so does
+    /// a pipeline that is canceled then. The rows of old versions name files in the
+    /// same directories.
     #[tokio::test]
     async fn archives_of_artifacts_that_were_never_published_go_at_the_start() {
+        assert_unpublished_archives_go(false).await;
+    }
+
+    #[tokio::test]
+    async fn archives_of_artifacts_that_were_never_published_go_while_the_server_runs() {
+        assert_unpublished_archives_go(true).await;
+    }
+
+    async fn assert_unpublished_archives_go(is_running: bool) {
         let root = tempfile::tempdir().unwrap();
         let (db, _) = repository_db().await;
         let jobs = root.path().join("_artifacts/jobs");
@@ -4518,7 +4535,11 @@ mod tests {
 
         // Alone or not: a runner that staged its archive before this start may
         // publish it now.
-        let report = recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await;
+        let report = if is_running {
+            RecoveryWatch::default().pass(&db, root.path()).await
+        } else {
+            recover_interrupted_storage_at(&db, root.path(), Duration::ZERO).await
+        };
 
         assert_eq!(report, RecoveryReport::default());
         for path in &left {

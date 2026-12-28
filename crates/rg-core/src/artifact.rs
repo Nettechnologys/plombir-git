@@ -111,7 +111,7 @@ fn staging_root(repo_root: &Path) -> PathBuf {
 
 /// Delete the archives that nobody has written to for `older_than` and no row
 /// names: whoever staged them was killed before they were published. Returns how
-/// many could not be settled and stay for the next start.
+/// many could not be settled and stay for the next time.
 pub(crate) async fn discard_unpublished_archives(
     db: &rg_db::DatabaseConnection,
     repo_root: &Path,
@@ -128,7 +128,7 @@ pub(crate) async fn discard_unpublished_archives(
                     job_id,
                     error = %format!("{error:#}"),
                     "could not find out whether the archives a CI job staged were published; they \
-                     stay there for the next start"
+                     stay there for the next time"
                 );
                 failed += archives.len();
                 continue;
