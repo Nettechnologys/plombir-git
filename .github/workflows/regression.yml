@@ -276,6 +276,14 @@ jobs:
           | test(/^cargo_live_client_tests::/) | test(/^package_live_client_tests::/)
           | test(old_url_clone_with_lfs_checks_out_the_file_content)'
 
+      # What the container tests below start and build from. Left to them, each is
+      # pulled by the first test that needs it, once, and a registry that does not
+      # answer reads as that test failing.
+      - name: Pull the images of the container tests
+        run: >-
+          scripts/docker-pull.sh alpine:3 alpine:3.20 node:22-alpine
+          node:22-bookworm-slim postgres:17-alpine ubuntu:24.04
+
       # The step model's container half against a real daemon: one container
       # per job, `docker exec` per step, and a timed-out step killed together
       # with what it started while the container lives on for the next one
@@ -345,7 +353,11 @@ jobs:
         run: |
           for server in gitea forgejo; do
             echo "::group::${server}"
-            eval "$(bash scripts/gitea-import-live.sh up "${server}")"
+            # Not `eval "$(…)"`: that goes on when the script failed, and the test
+            # then ran against the server of the round before, which is gone.
+            unset PLOMBIR_GIT_TEST_GITEA_URL PLOMBIR_GIT_TEST_GITEA_TOKEN
+            seeded="$(bash scripts/gitea-import-live.sh up "${server}")"
+            eval "${seeded}"
             cargo nextest run -p rg-core --test integration --run-ignored only -E 'test(=import_gitea_live_tests::a_gitea_repository_imports_with_its_history)'
             bash scripts/gitea-import-live.sh down
             echo "::endgroup::"
@@ -1241,6 +1253,13 @@ jobs:
       - name: Image pins and mounted files of the observability stack
         id: images
         run: node scripts/observability-compose-contract-check.mjs >>"${GITHUB_OUTPUT}"
+
+      - name: Pull the images of the observability stack
+        env:
+          PROMETHEUS_IMAGE: ${{ steps.images.outputs.prometheus }}
+          ALERTMANAGER_IMAGE: ${{ steps.images.outputs.alertmanager }}
+          GRAFANA_IMAGE: ${{ steps.images.outputs.grafana }}
+        run: scripts/docker-pull.sh "${PROMETHEUS_IMAGE}" "${ALERTMANAGER_IMAGE}" "${GRAFANA_IMAGE}"
 
       # `check config` resolves `rule_files:` relative to the config file, so the
       # directory is mounted whole and the alert rules get validated here too;

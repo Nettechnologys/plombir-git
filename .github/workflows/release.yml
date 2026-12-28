@@ -116,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           image="${REGISTRY_IMAGE}:${GITHUB_REF_NAME}-${{ matrix.arch }}"
-          docker pull "$image"
+          scripts/docker-pull.sh "$image"
           container="$(docker create "$image")"
           trap 'docker rm "$container" >/dev/null' EXIT
           mkdir -p "dist/plombir-git-linux-${{ matrix.arch }}"

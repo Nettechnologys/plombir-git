@@ -42,6 +42,7 @@ public_url=()
 if [ "${http_port}" != 8080 ]; then
   public_url=(--public-url "http://localhost:${http_port}")
 fi
+"$(dirname "$0")/docker-pull.sh" "${image}"
 docker run -d --name "${name}" \
   -p "${http_port}:8080" -p "${ssh_port}:2222" \
   "${image}" plombir-git trial "${public_url[@]}" >/dev/null
