@@ -1605,3 +1605,50 @@ async fn no_request_of_an_upload_fails_because_another_finished_it() {
         }
     }
 }
+
+/// A registry that was left alone for long has many layers to delete. A push does
+/// not wait for the last of them, and what its image uses stays, though the
+/// collection found it unused when it began.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_is_pushed_in_the_middle_of_a_long_collection() {
+    const UNUSED: usize = 150;
+    let fixture = Fixture::new().await;
+    let db = &fixture.app.db;
+    create_repo(&fixture.app.base, &fixture.token, "app").await;
+    for number in 0..UNUSED {
+        let payload = format!("unused layer {number}");
+        fixture.push_blob("app", payload.as_bytes()).await;
+    }
+    let long_ago = chrono::Utc::now() - chrono::Duration::days(2);
+    rg_db::entities::oci_blob::Entity::update_many()
+        .set(rg_db::entities::oci_blob::ActiveModel {
+            created_at: Set(long_ago),
+            ..Default::default()
+        })
+        .exec(db)
+        .await
+        .unwrap();
+    let registry = rg_db::ops::oci_ops::find_repo_by_id(db, fixture.repo_id("app").await).await;
+    let registry = registry.unwrap().unwrap().id;
+    let unused = rg_db::ops::oci_ops::list_mature_blobs(db, registry, chrono::Utc::now()).await;
+    // The one the collection comes to last.
+    let layer = unused.unwrap().pop().unwrap();
+    let (layer, size) = (layer.digest.as_str(), usize::try_from(layer.size).unwrap());
+
+    let pause = fixture
+        .app
+        .blob_faults
+        .pause(StoreStep::Delete, &format!("oci/{OWNER}/app/"));
+    let collection = fixture.collect("app");
+    pause.reached().await;
+    pause.go_on();
+    assert_eq!(fixture.push_image("app", layer, size).await, 201);
+    assert!(
+        !collection.is_finished(),
+        "the push waited for the whole collection"
+    );
+    let summary = collection.await.unwrap();
+    assert_eq!(fixture.pull("app", layer).await, [200, 200], "{summary}");
+    assert_eq!(summary["oci_blobs_deleted"], UNUSED - 1, "{summary}");
+    assert_eq!(summary["failures"], 0, "{summary}");
+}

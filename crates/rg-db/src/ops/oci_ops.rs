@@ -799,8 +799,16 @@ pub async fn set_blob_storage_path(
         > 0)
 }
 
-pub async fn delete_blob_by_id(db: &DatabaseConnection, id: i64) -> Result<bool, DbErr> {
-    Ok(oci_blob::Entity::delete_by_id(id)
+/// Delete a blob row that is still as old as [`list_mature_blobs`] found it. One
+/// that was renewed since stays, and the answer is `false`.
+pub async fn delete_mature_blob(
+    db: &DatabaseConnection,
+    id: i64,
+    before: DateTimeUtc,
+) -> Result<bool, DbErr> {
+    Ok(oci_blob::Entity::delete_many()
+        .filter(oci_blob::Column::Id.eq(id))
+        .filter(oci_blob::Column::CreatedAt.lt(before))
         .exec(db)
         .await?
         .rows_affected
