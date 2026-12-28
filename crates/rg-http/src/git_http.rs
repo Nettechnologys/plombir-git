@@ -123,6 +123,10 @@ struct Staging<'a> {
     max_bytes: usize,
     /// How long nothing may come; 0 for as long as it likes.
     idle_secs: u64,
+    /// Whether the client has nothing left to work out once it sends, so that all of it
+    /// is held to a rate. One that pushes packs its objects first, with the commands
+    /// already sent, and is held to it from when it has a place.
+    is_ready: bool,
 }
 
 /// What there is of a body.
@@ -131,12 +135,36 @@ struct Arriving<'a> {
     /// All of it while it is small, and then its beginning.
     head: Vec<u8>,
     place: Option<rg_core::git_sessions::GitSessionPermit>,
+    /// Runs once it has a place, or from the beginning if it [is ready](Staging::is_ready).
+    pace: Option<rg_git::protocol::pace::Pace>,
     file: Option<(tokio::fs::File, tempfile::TempPath)>,
     is_disk_full: bool,
     written: usize,
 }
 
-impl Arriving<'_> {
+impl<'a> Arriving<'a> {
+    fn begin(staging: &'a Staging<'a>) -> Self {
+        let mut arriving = Self {
+            staging,
+            head: Vec::new(),
+            place: None,
+            pace: None,
+            file: None,
+            is_disk_full: false,
+            written: 0,
+        };
+        if staging.is_ready {
+            arriving.start_the_clock();
+        }
+        arriving
+    }
+
+    fn start_the_clock(&mut self) {
+        let idle_secs = self.staging.idle_secs;
+        self.pace
+            .get_or_insert_with(|| rg_git::protocol::pace::Pace::from_now(idle_secs));
+    }
+
     fn take_place(&mut self) -> Result<(), NotStaged> {
         if self.place.is_none() {
             let place = self.staging.room.try_acquire(self.staging.source);
@@ -144,6 +172,7 @@ impl Arriving<'_> {
                 tracing::warn!(source = ?self.staging.source, %saturated, "git request refused: no place for it on the disk");
                 NotStaged::NoPlace(saturated)
             })?);
+            self.start_the_clock();
         }
         Ok(())
     }
@@ -204,13 +233,14 @@ impl Arriving<'_> {
     }
 
     /// On a full disk the rest of the request is still read, for its client to listen to
-    /// the answer. What there was of it makes room at once.
+    /// the answer. What there was of it makes room at once, and its place is for others.
     fn file_failed(&mut self, error: &std::io::Error, failed: NotStaged) -> Result<(), NotStaged> {
         use std::io::ErrorKind::{QuotaExceeded, StorageFull};
 
         self.file = None;
         self.is_disk_full = matches!(error.kind(), StorageFull | QuotaExceeded);
         if self.is_disk_full {
+            self.place = None;
             Ok(())
         } else {
             Err(failed)
@@ -257,7 +287,8 @@ impl Arriving<'_> {
 /// `504 Gateway Timeout` — the same status the wall-clock path returns, so a
 /// stalled git upload classifies identically regardless of which watchdog fires.
 /// `idle_secs == 0` disables the idle bound. One that has a place is held to
-/// [`rg_git::protocol::pace`] besides, or a few clients would keep every place for good.
+/// [`rg_git::protocol::pace`] besides, or a few clients would keep every place for good,
+/// and so is all of a request to fetch.
 ///
 /// Errors map to: a stall → 504; over-limit (upstream `LengthLimitError` or
 /// the explicit `max_bytes` backstop) → 413; any other body error → 400; no place →
@@ -278,21 +309,12 @@ async fn stage_git_body(
     use std::io::Write as _;
     use std::time::Duration;
 
-    let mut arriving = Arriving {
-        staging: &staging,
-        head: Vec::new(),
-        place: None,
-        file: None,
-        is_disk_full: false,
-        written: 0,
-    };
+    let mut arriving = Arriving::begin(&staging);
     // One that says how long it is hears of it before it is sent.
     if body.size_hint().lower() > rg_git::protocol::KEPT_IN_MEMORY_BYTES as u64 {
         arriving.take_place()?;
     }
     let idle = (staging.idle_secs > 0).then(|| Duration::from_secs(staging.idle_secs));
-    let started = tokio::time::Instant::now();
-    let mut received = 0_u64;
     // The ceiling counts what git will read — the decoded bytes — so a small
     // compressed body cannot expand past it.
     let mut decoder = match coding {
@@ -307,9 +329,7 @@ async fn stage_git_body(
 
     loop {
         // Await the next frame, bounded by the idle window when enabled.
-        let left = arriving.place.as_ref().map(|_| {
-            rg_git::protocol::pace::time_to_arrive(received).saturating_sub(started.elapsed())
-        });
+        let left = arriving.pace.as_ref().map(|pace| pace.left());
         let framed = match idle.into_iter().chain(left).min() {
             Some(most) => match tokio::time::timeout(most, body.frame()).await {
                 Ok(framed) => framed,
@@ -324,7 +344,9 @@ async fn stage_git_body(
         match framed {
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
-                    received += data.len() as u64;
+                    if let Some(pace) = &mut arriving.pace {
+                        pace.arrived(data.len());
+                    }
                     match decoder.as_mut() {
                         None => arriving.append(&data).await?,
                         // Fed a slice at a time, the decoded output on hand is
@@ -1668,6 +1690,7 @@ pub(crate) async fn handle_git_upload_pack(
         source: git_session_source(credential.as_ref().map(|it| it.user_id), &headers),
         max_bytes: rg_git::protocol::MAX_NEGOTIATION_INPUT_BYTES,
         idle_secs: state.git_idle_timeout_secs,
+        is_ready: true,
     };
     let staged = match stage_git_body(body, coding, staging).await {
         Ok(staged) => staged,
@@ -1855,6 +1878,7 @@ pub(crate) async fn handle_git_receive_pack(
         source: git_session_source(credential.as_ref().map(|it| it.user_id), &headers),
         max_bytes: rg_git::protocol::receive_pack::MAX_PACK_INPUT_BYTES,
         idle_secs: state.git_idle_timeout_secs,
+        is_ready: false,
     };
     let staged = match stage_git_body(body, coding, staging).await {
         Ok(staged) => staged,
@@ -1952,7 +1976,7 @@ pub(crate) async fn handle_git_receive_pack(
 
             let received = match with_git_timeout(
                 state.git_stream_timeout_secs,
-                in_place.scope(
+                in_place.scope_with_steps(
                     rg_git::protocol::receive_pack::handle_receive_pack_http_with_rejections(
                         &repo_path,
                         bytes,
@@ -2166,6 +2190,7 @@ mod tests {
     };
     use axum::body::{Body, Bytes};
     use axum::http::StatusCode;
+    use futures::StreamExt as _;
     use http_body_util::BodyExt;
     use rg_git::protocol::receive_pack::{AppliedRefUpdates, ReceivePackOutcome, RefUpdate};
     use std::sync::{Arc, Mutex};
@@ -2250,6 +2275,7 @@ mod tests {
             source: None,
             max_bytes,
             idle_secs,
+            is_ready: false,
         };
         super::stage_git_body(body, coding, staging).await
     }
@@ -2282,11 +2308,83 @@ mod tests {
             assert_eq!(staged.is_ok(), arrives, "{first}");
             if !arrives {
                 assert_eq!(refused(staged), StatusCode::GATEWAY_TIMEOUT);
-                assert_eq!(started.elapsed().as_secs(), 66);
+                // The place came with the first second, and one silence of ten is allowed.
+                assert_eq!(started.elapsed().as_secs(), 1 + 60 + 10);
                 let area = rg_core::staging::StagingArea::GitRequests.path_in(root.path());
                 assert_eq!(std::fs::read_dir(area).unwrap().count(), 0);
             }
         }
+    }
+
+    /// What git sends of a push that it packs as it goes: the commands, and the pack
+    /// after `silences`, `at` which of its pieces they begin.
+    fn packed_as_it_goes(silences: &'static [(usize, u64)]) -> Body {
+        Body::from_stream(futures::stream::unfold(0, move |piece| async move {
+            if piece == 20 {
+                return None;
+            }
+            if let Some((_, secs)) = silences.iter().find(|(at, _)| *at == piece) {
+                tokio::time::sleep(Duration::from_secs(*secs)).await;
+            }
+            // For the reader to wait for each.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let size = if piece == 0 { 150 } else { 8 * 1024 };
+            Some((
+                Ok::<_, std::io::Error>(Bytes::from(vec![0; size])),
+                piece + 1,
+            ))
+        }))
+    }
+
+    /// The rate is asked of what comes from when there is a place for it. Before that
+    /// git may be packing for as long as it may be idle, and within the pack it may be
+    /// silent as long again.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_may_be_packed_for_as_long_as_it_may_be_idle() {
+        let root = tempfile::tempdir().unwrap();
+        for (idle_secs, silences) in [
+            // Before the pack, by one long silence and by several.
+            (0, &[(1, 70)][..]),
+            (120, &[(1, 119)]),
+            (30, &[(1, 25), (2, 25), (3, 25)]),
+            // Within it.
+            (120, &[(1, 119), (15, 119)]),
+            (0, &[(15, 30 * 60)]),
+        ] {
+            let body = packed_as_it_goes(silences);
+            let coding = super::RequestCoding::Identity;
+            let staged = stage(body, coding, root.path(), 1 << 20, idle_secs).await;
+            let staged = staged.unwrap_or_else(|not| panic!("{idle_secs} {silences:?}: {not:?}"));
+            assert!(staged.kept.is_some());
+        }
+        let body = packed_as_it_goes(&[(15, 121)]);
+        let coding = super::RequestCoding::Identity;
+        let staged = stage(body, coding, root.path(), 1 << 20, 120).await;
+        assert_eq!(refused(staged), StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    /// A request to fetch is all there before its client sends it, so a small one may
+    /// not trickle in either.
+    #[tokio::test(start_paused = true)]
+    async fn a_small_request_to_fetch_has_an_end() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = super::Staging {
+            repo_root: root.path(),
+            room: &rg_core::git_sessions::GitSessionLimiter::new(1, 1),
+            source: None,
+            max_bytes: 1 << 20,
+            idle_secs: 30,
+            is_ready: true,
+        };
+        let body = Body::from_stream(futures::stream::repeat(()).then(|()| async {
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            Ok::<_, std::io::Error>(Bytes::from_static(b"0"))
+        }));
+        let started = tokio::time::Instant::now();
+        let coding = super::RequestCoding::Identity;
+        let staged = super::stage_git_body(body, coding, staging).await;
+        assert_eq!(refused(staged), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(started.elapsed().as_secs(), 60 + 30);
     }
 
     /// The log has the path that failed; the client does not.
@@ -2336,6 +2434,7 @@ mod tests {
             source: None,
             max_bytes: 1 << 20,
             idle_secs: 30,
+            is_ready: false,
         };
         let coding = super::RequestCoding::Identity;
         let staged = super::stage_git_body(Body::new(Announced), coding, staging).await;
@@ -2355,20 +2454,14 @@ mod tests {
             source: None,
             max_bytes: 1 << 20,
             idle_secs: 0,
+            is_ready: false,
         };
         for (kind, is_full) in [
             (StorageFull, true),
             (QuotaExceeded, true),
             (PermissionDenied, false),
         ] {
-            let mut arriving = super::Arriving {
-                staging: &staging,
-                head: Vec::new(),
-                place: None,
-                file: None,
-                is_disk_full: false,
-                written: 0,
-            };
+            let mut arriving = super::Arriving::begin(&staging);
             arriving.append(&[7; 100 * 1024]).await.unwrap();
             assert_eq!(std::fs::read_dir(&area).unwrap().count(), 1);
             let error = std::io::Error::from(kind);
@@ -2376,6 +2469,7 @@ mod tests {
             let told = arriving.file_failed(&error, failed);
             assert_eq!(told.is_ok(), is_full, "{kind}");
             if is_full {
+                assert!(staging.room.try_acquire(None).is_ok(), "nothing is kept");
                 arriving.append(&[8; 100 * 1024]).await.unwrap();
                 assert_eq!(std::fs::read_dir(&area).unwrap().count(), 0);
                 match arriving.all().await {
