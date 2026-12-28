@@ -25,6 +25,7 @@
   import { parseServerTime } from '#lib/serverTime';
   import { personGate, type PersonGate } from '#lib/pipelineGate';
   import { stepOutput } from '#lib/stepOutput';
+  import { hostOf, isHttpUrl } from '#lib/utils/url';
 
   const t = createT();
   const confirmer = createConfirmer();
@@ -862,6 +863,8 @@
   function isRunning(s: string) { return s === 'running' || s === 'pending'; }
 
   function openJobByKey(e: KeyboardEvent, jobId: number) {
+    // A key pressed on a button or a link of the card is theirs.
+    if (e.target !== e.currentTarget) return;
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       viewJobLog(jobId);
@@ -1075,6 +1078,9 @@
                           <span class="job-name">{job.display_name ?? job.name}</span>
                           {#if job.display_name}<span class="job-id">{job.name}</span>{/if}
                           {#if job.environment_name}<span class="environment-name">🚀 {job.environment_name}</span>{/if}
+                          {#if isHttpUrl(job.environment_url)}
+                            <a class="environment-url" href={job.environment_url} target="_blank" rel="noopener noreferrer" title={job.environment_url} onclick={(event) => event.stopPropagation()}>{hostOf(job.environment_url)}</a>
+                          {/if}
                           {#if job.if_condition}
                             <span
                               class="job-condition"
@@ -1397,6 +1403,7 @@
   .job-body { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; }
   .job-name { flex: 1; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .environment-name { color: var(--text-secondary); font-size: 11px; white-space: nowrap; }
+  .environment-url { font-size: 11px; overflow-wrap: anywhere; }
   .job-id { color: var(--text-secondary); font-family: var(--font-mono); font-size: 11px; white-space: nowrap; }
   .job-condition {
     border: 1px solid var(--border);

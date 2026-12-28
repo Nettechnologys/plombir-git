@@ -5,6 +5,8 @@ import { repoPath } from './repoPath';
 export interface CiEnvironment {
   id: number; name: string; protected: boolean; required_approvals: number;
   allowed_approver_ids: number[]; allowed_approvers: AllowedUser[]; created_at: string; updated_at: string;
+  /** Where the last job that succeeded in it says it deployed to: a text of the workflow's author. */
+  url?: string | null;
 }
 
 /**

@@ -3105,7 +3105,25 @@ pub struct JobContext {
     pub settled_actions: Option<SettledActions>,
 }
 
+/// The name the job's `environment.url` has among its outputs: a runner of any
+/// protocol resolves the one as it does the others, and none of them can be called
+/// this. The server takes it out again before it keeps them.
+pub const ENVIRONMENT_URL: &str = "environment.url";
+
 impl JobContext {
+    /// Have the runner resolve the job's `environment.url` with its outputs.
+    /// `read` keeps its `env.*`, `declared` has them as the workflow does.
+    pub fn set_environment_url(&mut self, declared: String, read: String) {
+        self.outputs.insert(ENVIRONMENT_URL.to_owned(), declared);
+        self.env_outputs.insert(ENVIRONMENT_URL.to_owned(), read);
+    }
+
+    /// Forget it. Whether there was one.
+    pub fn drop_environment_url(&mut self) -> bool {
+        self.env_outputs.remove(ENVIRONMENT_URL);
+        self.outputs.remove(ENVIRONMENT_URL).is_some()
+    }
+
     /// The job's `outputs:` as a runner that reads `env.*` in them takes them.
     pub fn outputs_with_env(&self) -> BTreeMap<String, String> {
         let mut outputs = self.outputs.clone();

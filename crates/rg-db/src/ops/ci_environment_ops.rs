@@ -22,6 +22,27 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<ci_en
         .await
         .context("db: find CI environment")
 }
+/// Where the environment was last deployed to: the address of the job that succeeded
+/// in it last, among those that left one.
+pub async fn last_address(
+    db: &impl ConnectionTrait,
+    environment_id: i64,
+) -> Result<Option<String>> {
+    let last = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::EnvironmentUrl)
+        .filter(pipeline_job::Column::EnvironmentId.eq(environment_id))
+        .filter(pipeline_job::Column::EnvironmentUrl.is_not_null())
+        .filter(pipeline_job::Column::FinishedAt.is_not_null())
+        .filter(pipeline_job::Column::Status.eq("success"))
+        .order_by_desc(pipeline_job::Column::FinishedAt)
+        .order_by_desc(pipeline_job::Column::Id)
+        .into_tuple::<Option<String>>()
+        .one(db)
+        .await
+        .context("db: find the last address of an environment")?;
+    Ok(last.flatten())
+}
 /// Connection-agnostic: pipeline creation resolves a job's environment inside
 /// the transaction that writes the job.
 pub async fn find_by_name(

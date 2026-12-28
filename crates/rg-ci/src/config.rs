@@ -314,6 +314,10 @@ pub(crate) struct ActionJobTemplates {
     /// The built-in actions decided for every variant alike.
     #[serde(default)]
     pub(crate) decided_actions: Vec<DecidedAction>,
+    /// `environment.deployment`, with its inputs and variables written in as
+    /// literals: `true`, `false` or an expression that has to come out one of them.
+    #[serde(default)]
+    pub(crate) deployment: Option<String>,
 }
 
 /// An `actions/cache` or `actions/upload-artifact` whose `if:` reads a
@@ -386,6 +390,7 @@ impl ActionJobTemplates {
             && self.empty_vars.is_empty()
             && self.variant_actions.is_empty()
             && self.decided_actions.is_empty()
+            && self.deployment.is_none()
     }
 }
 

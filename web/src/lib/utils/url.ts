@@ -24,3 +24,12 @@ export function isHttpUrl(value: unknown): value is string {
   }
   return parsed.protocol === 'http:' || parsed.protocol === 'https:';
 }
+
+/** The host an address leads to, for the text of its link. */
+export function hostOf(address: string): string {
+  try {
+    return new URL(address).host || address;
+  } catch {
+    return address;
+  }
+}

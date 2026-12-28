@@ -50,6 +50,9 @@ pub struct EnvironmentResponse {
     /// look an id up. See [`AllowedUser`].
     #[schema(value_type = Vec<serde_json::Value>)]
     pub allowed_approvers: Vec<AllowedUser>,
+    /// Where it was last deployed to: the `environment.url` of the job that succeeded
+    /// in it last, among those that left one. `null` when none did.
+    pub url: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -86,6 +89,7 @@ async fn response(
         .map_err(AppError::from)?;
     Ok(EnvironmentResponse {
         id: model.id,
+        url: rg_db::ops::ci_environment_ops::last_address(db, model.id).await?,
         allowed_approver_ids,
         allowed_approvers,
         name: model.name,

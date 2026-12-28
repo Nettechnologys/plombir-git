@@ -2729,9 +2729,17 @@ impl PipelineRunner {
         // A job's outputs are what the jobs after it read, however it ended: one
         // that runs after a failure may ask what the failed job had found out.
         let (mut exit_code, mut log) = (run.exit_code, run.log);
-        if !run.outputs.is_empty() {
-            let outputs =
-                serde_json::to_string(&run.outputs).context("serialize the job's outputs")?;
+        let mut left = run.outputs;
+        let deployed_to = rg_core::ci::environment_url::take(&mut left);
+        if let Some(url) = &deployed_to.address {
+            rg_db::ops::pipeline_step_ops::record_job_environment_url(&self.db_write, job_id, url)
+                .await?;
+        }
+        if let Some(notice) = deployed_to.notice {
+            log.push_str(&format!("\n{notice}\n"));
+        }
+        if !left.is_empty() {
+            let outputs = serde_json::to_string(&left).context("serialize the job's outputs")?;
             let job = rg_db::ops::pipeline_ops::get_job(&self.db_write, job_id)
                 .await?
                 .with_context(|| format!("job {job_id} is gone"))?;

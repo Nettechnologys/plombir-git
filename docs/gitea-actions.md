@@ -577,7 +577,7 @@ See [Values are text](#values-are-text).
 | `services` | map key→string or block | Containers the job's steps talk to, in Docker mode. See [Services](#services). |
 | `defaults` | block | `run:` defaults for this job. See [Defaults](#defaults). |
 | `strategy` | block | `matrix`, `fail-fast` and `max-parallel`. See [Matrix](#matrix). |
-| `environment` | string or `{ name: … }` | A deployment environment **the repository already has**; a protected one holds the job for approval, and only jobs that declare it read its [secrets](ci.md#secrets-and-workload-identity). |
+| `environment` | string or `{ name, url, deployment }` | A deployment environment **the repository already has**; a protected one holds the job for approval, and only jobs that declare it read its [secrets](ci.md#secrets-and-workload-identity). See [`environment:`](#environment). |
 | `timeout-minutes` | integer | Per-job timeout. Converted to seconds, and the result must land in `1`–`86400` — so `1`–`1440` minutes. |
 | `continue-on-error` | bool or expression | A failure of this job does not fail the pipeline. One that could not be started, because its `if:` has no answer, its matrix cannot be made or a field needs a value, still does. An expression is rendered for each matrix variant and must come out `true` or `false`; an empty one [fails the job](#a-value-a-run-does-not-have). See [`fail-fast` and `max-parallel`](#fail-fast-and-max-parallel). |
 | `outputs` | map string→string | What the job leaves for the jobs that need it, read from its steps after the last one. See [Outputs](#outputs). |
@@ -854,6 +854,63 @@ so it has all four status functions, and reads `matrix.*`, `steps.*` and
 `needs.*` ([Outputs](#outputs)). `steps.*` is not available in a
 job's `if:`, which is read before the job's first step runs.
 
+### `environment:`
+
+A name, or a mapping of these keys. Any other key is refused by name.
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `name` | string | An environment the repository already has. Required. |
+| `url` | string | Where the job deployed to: a link on the job and on the environment. |
+| `deployment` | bool or expression | `true` by default. With `false` the job uses the environment and is no deployment to it. |
+
+```yaml
+on: push
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.ship.outputs.page }}
+    steps:
+      - id: ship
+        run: ./deploy.sh && echo "page=https://www.example.org/$CI_SHA" >> "$GITHUB_OUTPUT"
+  check:
+    needs: deploy
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      deployment: false
+    steps:
+      - run: ./check.sh
+```
+
+**`url`** is read once the last step has ended, of a job that failed as well. It
+reads `steps.*`, `needs.*`, `env.*`, `vars.*`, `inputs.*`, `matrix.*` and the `github.*` of
+[Expressions](#expressions), one name in each `${{ … }}`. `secrets.*` is refused
+there, as on GitHub.
+
+- The job's page links to it as soon as the job has ended. The list of environments
+  shows the address of the job that succeeded in the environment last, and the API
+  gives them as `environment_url` of a job and `url` of an environment.
+- Only an absolute `http://` or `https://` address is kept, of at most 2048 bytes,
+  without a user name or a password in it. One that holds the value of a secret is not
+  kept either. The job does not fail for such an address: its log says
+  why there is no link. An empty one is none.
+- A job that is run again starts without an address.
+- A `plombir-git-runner` older than the server gives the address of a job that
+  succeeded. It gives none when the job failed, and `env.*` in it is the
+  workflow's own `env:`, whatever a step wrote to `$GITHUB_ENV`. The job's log says so.
+
+**`deployment`** takes `true`, `false` or one expression over `github.*`, `inputs.*`,
+`vars.*`, `matrix.*`, `strategy.*` and the `needs.*` of the jobs this one needs. An
+expression that comes out anything but `true` or `false` fails the job. GitHub keeps
+a record of every deployment, and `false` is how a job asks for none. Plombir Git
+keeps no such record: what a deployment leaves here is its address, so with `false`
+the `url` is not read and neither the job nor the environment gets a link. All else is
+as without the key: the job waits for the approval of a protected environment and
+reads the environment's secrets.
+
 ## Steps
 
 | Key | Type | Meaning |
@@ -993,7 +1050,8 @@ says, and the job's log then names what was different:
 - `${{ env.NAME }}` in a `run:`, an `env:` and a `working-directory` is the
   workflow's own `env:` too;
 - `steps.<id>.*` of either action is empty, `cache-hit` included;
-- the `outputs:` of a job that failed are empty;
+- the `outputs:` of a job that failed are empty, and it has no `environment.url`; that
+  of another job reads `env.*` as its `outputs:` do;
 - the `if:` of a step may be answered otherwise: `contains`, `startsWith` and
   `endsWith` tell upper case from lower case there, `==` and `!=` take `true` and
   `'true'` for equal, and tell a letter beyond a–z from its capital.
@@ -1492,7 +1550,9 @@ and `actions/cache`'s `path` — only the first six `github.*` above, plus
 `matrix.NAME`, `inputs.NAME` and `github.event.inputs.NAME`; the two actions'
 inputs also read `env.NAME`, as text. `secrets.`, and `env.` in the other
 fields, have no value at that boundary; they are refused there by field and
-expression rather than left in the configuration as literal `${{ … }}`.
+expression rather than left in the configuration as literal `${{ … }}`. Of
+`environment` that is its `name`; what `url` and `deployment` read is said with
+[them](#environment).
 
 ### A value a run does not have
 

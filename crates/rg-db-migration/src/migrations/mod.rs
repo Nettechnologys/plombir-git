@@ -217,6 +217,7 @@ pub mod m20261228_000010_mirror_timed_out_passes;
 pub mod m20261228_000020_pipelines_name_their_sender;
 pub mod m20261228_000030_later_dates_mysql;
 pub mod m20261228_000060_pipeline_job_turns;
+pub mod m20261228_000070_job_environment_url;
 #[cfg(test)]
 mod occupied_names_tests;
 mod resumable;
@@ -560,6 +561,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261228_000020_pipelines_name_their_sender::Migration),
             Box::new(m20261228_000030_later_dates_mysql::Migration),
             Box::new(m20261228_000060_pipeline_job_turns::Migration),
+            Box::new(m20261228_000070_job_environment_url::Migration),
         ]
     }
 }

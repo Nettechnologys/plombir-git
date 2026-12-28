@@ -2,6 +2,7 @@
 
 pub mod cron;
 pub mod embedded_runners;
+pub mod environment_url;
 pub mod log_write_queue;
 mod push_limit;
 pub mod schedule;
@@ -402,8 +403,8 @@ pub async fn needed_jobs(
 pub use rg_process::ci_steps::{
     is_a_mark, reads_too_much_of_needs, takes_an_output, NeededCalls, NeededJob,
     BUILT_IN_CONDITIONS_PROTOCOL, COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER, EGRESS_PROTOCOL,
-    JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER, SCOPED_SECRETS_PROTOCOL,
-    SERVICES_PROTOCOL, STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
+    ENVIRONMENT_URL, JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER,
+    SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL, STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
 };
 
 /// How an external runner names its jobs and their attempts, for the HTTP layer

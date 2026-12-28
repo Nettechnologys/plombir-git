@@ -3143,10 +3143,24 @@ struct Ran {
     db: rg_db::DatabaseConnection,
     pipeline: rg_db::entities::pipeline::Model,
     jobs: std::collections::BTreeMap<String, rg_db::entities::pipeline_job::Model>,
+    base: String,
+    token: String,
     _dir: tempfile::TempDir,
 }
 
 impl Ran {
+    /// What the API answers the owner of the repository for `path` in it.
+    async fn get(&self, path: &str) -> serde_json::Value {
+        let answered = reqwest::Client::new()
+            .get(format!("{}/api/v1/repos/ran/ci{path}", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answered.status(), StatusCode::OK, "{path}");
+        answered.json().await.unwrap()
+    }
+
     fn log(&self, job: &str) -> String {
         let Some(job) = self.jobs.get(job) else {
             // A workflow that is refused has one job, whose log says why.
@@ -3192,6 +3206,9 @@ const LIKE_A_REFERENCE: &str = "5$ ${MATRIX_DB} ${CI_REF_NAME} ${OTHER}";
 /// More variables of the repository, for `fromJSON()` to read.
 const OF_JSON: [(&str, &str); 2] = [("TARGETS", r#"["eu", "us"]"#), ("COUNT", "3")];
 
+/// Environments of the repository that ask for no approval.
+const ENVIRONMENTS: [&str; 2] = ["site", "quiet"];
+
 /// What starts the pipeline of a [`Ran`].
 #[derive(Clone, Copy, PartialEq)]
 enum Started<'a> {
@@ -3208,7 +3225,8 @@ async fn run_on(runner: &str, workflow: &str) -> Ran {
 }
 
 /// [`run_on`] for any event. The repository has the variables `REGION`, `PRICE`
-/// ([`LIKE_A_REFERENCE`]) and [`OF_JSON`], and the secrets [`LIKE_A_VALUE`].
+/// ([`LIKE_A_REFERENCE`]) and [`OF_JSON`], the secrets [`LIKE_A_VALUE`] and the
+/// environments [`ENVIRONMENTS`].
 async fn run_started_by(runner: &str, workflow: &str, started: Started<'_>) -> Ran {
     run_beside_files(runner, &[], workflow, started).await
 }
@@ -3282,6 +3300,27 @@ async fn run_within(
         rg_db::ops::ci_variable_ops::upsert(&db, owner, name, value, user_id)
             .await
             .unwrap();
+    }
+    for name in ENVIRONMENTS {
+        let now = chrono::Utc::now();
+        let environment = rg_db::entities::ci_environment::ActiveModel {
+            id: sea_orm::NotSet,
+            repo_id: sea_orm::Set(repo_id),
+            name: sea_orm::Set(name.to_owned()),
+            protected: sea_orm::Set(false),
+            required_approvals: sea_orm::Set(1),
+            allowed_approver_ids: sea_orm::Set(None),
+            created_at: sea_orm::Set(now),
+            updated_at: sea_orm::Set(now),
+        };
+        rg_db::ops::ci_environment_ops::create_with_approvers(
+            &db,
+            Some(user_id),
+            environment,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
     }
     for (name, value) in LIKE_A_VALUE {
         let stored = reqwest::Client::new()
@@ -3404,6 +3443,8 @@ async fn run_within(
             .into_iter()
             .map(|job| (job.name.trim_start_matches("ci/").to_owned(), job))
             .collect(),
+        base,
+        token,
         _dir: dir,
     }
 }
@@ -6273,5 +6314,312 @@ jobs:
             "{runner}: {log}"
         );
         assert_eq!(ran.jobs["long"].status, "failed", "{runner}: {log}");
+    }
+}
+
+/// card_1896cfed00da: a job's `environment.url` is read once its last step has ended,
+/// however the job ended, and becomes a link on the page of the pipeline and in the
+/// list of environments. What is no ordinary web address does not, and neither fails
+/// the job nor goes unsaid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_says_where_it_deployed_to() {
+    let workflow = r#"
+on: push
+env:
+  STAGE: before
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    outputs:
+      host: ${{ steps.ship.outputs.host }}
+    environment:
+      name: site
+      url: https://${{ steps.ship.outputs.host }}/${{ github.ref_name }}/${{ env.STAGE }}?region=${{ vars.REGION }}&price=${{ vars.PRICE }}
+    steps:
+      - id: ship
+        run: |
+          echo host=ship.example.org >> "$GITHUB_OUTPUT"
+          echo STAGE=after >> "$GITHUB_ENV"
+  each:
+    runs-on: ubuntu-latest
+    needs: deploy
+    strategy:
+      matrix:
+        os: [linux, mac]
+    environment:
+      name: quiet
+      url: http://${{ needs.deploy.outputs.host }}/${{ matrix.os }}
+    steps:
+      - run: "true"
+  failed:
+    runs-on: ubuntu-latest
+    environment:
+      name: quiet
+      url: https://example.org/${{ steps.half.outputs.done }}
+    steps:
+      - id: half
+        run: echo done=half >> "$GITHUB_OUTPUT"
+      - run: exit 1
+  script:
+    runs-on: ubuntu-latest
+    environment:
+      name: quiet
+      url: ${{ steps.say.outputs.url }}
+    steps:
+      - id: say
+        run: echo "url=javascript:alert(1)" >> "$GITHUB_OUTPUT"
+  secret:
+    runs-on: ubuntu-latest
+    environment:
+      name: quiet
+      url: https://example.org/?key=${{ steps.say.outputs.key }}
+    steps:
+      - id: say
+        env:
+          KEY: ${{ secrets.MATRIX_DB }}
+        run: echo "key=$KEY" >> "$GITHUB_OUTPUT"
+  empty:
+    runs-on: ubuntu-latest
+    environment:
+      name: quiet
+      url: ${{ steps.say.outputs.url }}
+    steps:
+      - id: say
+        run: "true"
+  only-secrets:
+    runs-on: ubuntu-latest
+    environment:
+      name: quiet
+      url: https://example.org/none
+      deployment: ${{ github.ref_name != 'main' }}
+    steps:
+      - run: "true"
+  after-a-deploy:
+    runs-on: ubuntu-latest
+    needs: deploy
+    environment:
+      name: quiet
+      url: https://example.org/none
+      deployment: ${{ needs.deploy.result != 'success' && matrix.os != 'none' }}
+    steps:
+      - run: "true"
+  undecided:
+    runs-on: ubuntu-latest
+    needs: deploy
+    environment:
+      name: quiet
+      deployment: ${{ needs.deploy.outputs.host }}
+    steps:
+      - run: echo it ran
+"#;
+    for runner in RUNNERS {
+        let ran = run_on(runner, workflow).await;
+        let id = ran.pipeline.id;
+        let detail = ran.get(&format!("/pipelines/{id}")).await;
+        let shown = detail["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|stage| stage["jobs"].as_array().unwrap())
+            .map(|job| {
+                (
+                    job["name"].as_str().unwrap().trim_start_matches("ci/"),
+                    (
+                        job["status"].as_str().unwrap(),
+                        job["environment_url"].as_str(),
+                    ),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let deployed = "https://ship.example.org/main/after?region=eu-west&price=\
+                        5$%20${MATRIX_DB}%20${CI_REF_NAME}%20${OTHER}";
+        let expected = [
+            ("deploy", ("success", Some(deployed))),
+            (
+                "each [os=linux]",
+                ("success", Some("http://ship.example.org/linux")),
+            ),
+            (
+                "each [os=mac]",
+                ("success", Some("http://ship.example.org/mac")),
+            ),
+            ("failed", ("failed", Some("https://example.org/half"))),
+            ("script", ("success", None)),
+            ("secret", ("success", None)),
+            ("empty", ("success", None)),
+            ("only-secrets", ("success", None)),
+            ("after-a-deploy", ("success", None)),
+            ("undecided", ("failed", None)),
+        ];
+        assert_eq!(shown, expected.into(), "{runner}");
+        for (job, said) in [
+            (
+                "script",
+                Some("environment.url was not kept: only http:// and https://"),
+            ),
+            (
+                "secret",
+                Some("environment.url was not kept: it holds the value of a secret"),
+            ),
+            (
+                "undecided",
+                Some(
+                    "environment.deployment must be true or false, and \
+                     `${{ needs.deploy.outputs.host }}` gives `ship.example.org`",
+                ),
+            ),
+            ("deploy", None),
+            ("empty", None),
+            ("only-secrets", None),
+        ] {
+            let log = log_of(&ran.db, ran.jobs[job].id).await;
+            match said {
+                Some(said) => assert!(log.contains(said), "{runner}: {job}: {log}"),
+                None => assert!(!log.contains("environment."), "{runner}: {job}: {log}"),
+            }
+            assert!(!log.contains("s3cr3t") && !log.contains("it ran"), "{log}");
+        }
+        // It is no output of the job, and the job's outputs are what they were.
+        let outputs = |job: &str| ran.jobs[job].outputs.clone();
+        assert_eq!(
+            outputs("deploy").as_deref(),
+            Some(r#"{"host":"ship.example.org"}"#),
+            "{runner}"
+        );
+        for job in ["failed", "script", "secret", "only-secrets"] {
+            assert_eq!(outputs(job), None, "{runner}: {job}");
+        }
+        // The failed job ended last or not: it deployed nothing.
+        let environments = ran.get("/actions/environments").await;
+        let url = |name: &str| {
+            let mut all = environments.as_array().unwrap().iter();
+            let found = all.find(|environment| environment["name"] == name);
+            found.unwrap()["url"].as_str().map(str::to_owned)
+        };
+        assert_eq!(url("site").as_deref(), Some(deployed), "{runner}");
+        let of_the_variants = url("quiet").unwrap();
+        assert!(
+            of_the_variants.starts_with("http://ship.example.org/"),
+            "{runner}: {of_the_variants}"
+        );
+    }
+}
+
+/// The inputs of a run in `environment.url`, and in `environment.deployment`, where a
+/// boolean one is a boolean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_environment_reads_the_inputs_of_the_run() {
+    let workflow = r#"
+on:
+  workflow_dispatch:
+    inputs:
+      where:
+        type: string
+      record:
+        type: boolean
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: site
+      url: https://${{ inputs.where }}.example.org/${{ github.event.inputs.where }}
+      deployment: ${{ inputs.record }}
+    steps:
+      - run: "true"
+"#;
+    let address = "https://staging.example.org/staging";
+    for (runner, record, expected) in [
+        ("embedded", "true", Some(address)),
+        ("external", "true", Some(address)),
+        ("embedded", "false", None),
+    ] {
+        let inputs = [("where", "staging"), ("record", record)];
+        let ran = run_started_by(runner, workflow, Started::Dispatch(&inputs)).await;
+        let job = &ran.jobs["deploy"];
+        assert_eq!(job.status, "success", "{runner}: {:?}", job.log);
+        assert_eq!(
+            job.environment_url.as_deref(),
+            expected,
+            "{runner} {record}"
+        );
+        assert_eq!(job.environment_name.as_deref(), Some("site"));
+    }
+}
+
+/// An address an old runner gives is kept as any other, and the log says what such a
+/// runner does not do. A job that is run again starts without one.
+#[tokio::test]
+async fn an_old_runner_gives_the_address_of_a_job_that_succeeded() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "address").await;
+    let context = serde_json::json!({
+        "outputs": { "environment.url": "https://example.org/${STAGE}" },
+        "env_outputs": { "environment.url": "https://example.org/${{ env.STAGE }}" },
+    });
+    let mut jobs = Vec::new();
+    for name in ["first", "second"] {
+        let job_id = job(&db, seeded.stage_id, name, &["Deploy"]).await;
+        rg_db::ops::pipeline_step_ops::set_job_context(&db, job_id, &context.to_string())
+            .await
+            .unwrap();
+        jobs.push(job_id);
+    }
+    for (job_id, protocol, is_old) in [(jobs[0], "9", true), (jobs[1], "10", false)] {
+        let handed = poll(&base, &seeded, Some(protocol)).await;
+        let handed = handed.json::<serde_json::Value>().await.unwrap();
+        let of_env = if is_old { "outputs" } else { "env_outputs" };
+        assert_eq!(handed["outputs"], context[of_env], "protocol {protocol}");
+        let started = reqwest::Client::new()
+            .post(format!(
+                "{base}/api/v1/runners/{}/jobs/{job_id}/start",
+                seeded.runner_id
+            ))
+            .bearer_auth(&seeded.runner_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(started.status(), StatusCode::OK);
+        let finished = reqwest::Client::new()
+            .post(format!(
+                "{base}/api/v1/runners/{}/jobs/{job_id}/finish",
+                seeded.runner_id
+            ))
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, protocol)
+            .json(&serde_json::json!({
+                "status": "success",
+                "exit_code": 0,
+                "outputs": { "environment.url": "https://example.org/after" },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(finished.status(), StatusCode::OK);
+        let read = || async {
+            let job = rg_db::ops::pipeline_ops::get_job(&db, job_id)
+                .await
+                .unwrap();
+            job.unwrap()
+        };
+        let ended = read().await;
+        assert_eq!(
+            ended.environment_url.as_deref(),
+            Some("https://example.org/after"),
+            "protocol {protocol}"
+        );
+        assert_eq!(ended.outputs, None);
+        let log = log_of(&db, job_id).await;
+        for said in [
+            "environment.url read the variables of the workflow's own env:",
+            "if the job failed, it has no environment.url",
+        ] {
+            assert_eq!(log.contains(said), is_old, "protocol {protocol}: {log}");
+        }
+        assert!(!log.contains("outputs:"), "{log}");
+
+        rg_db::ops::pipeline_step_ops::reset_job_steps(&db, job_id)
+            .await
+            .unwrap();
+        assert_eq!(read().await.environment_url, None);
     }
 }

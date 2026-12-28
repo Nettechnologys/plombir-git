@@ -39,6 +39,9 @@ pub struct Model {
     pub if_condition: Option<String>,
     pub environment_id: Option<i64>,
     pub environment_name: Option<String>,
+    /// Where an Actions job says it deployed to, its `environment.url`: an http(s)
+    /// address, once its last step ran. `None` for a job without one.
+    pub environment_url: Option<String>,
     pub status: String, // pending, running, success, failed, skipped
     pub exit_code: Option<i32>,
     pub log: Option<String>,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { isHttpUrl } from './url';
+import { hostOf, isHttpUrl } from './url';
 
 describe('isHttpUrl', () => {
 	it('accepts absolute http and https URLs', () => {
@@ -33,5 +33,13 @@ describe('isHttpUrl', () => {
 		expect(isHttpUrl(null)).toBe(false);
 		expect(isHttpUrl(42)).toBe(false);
 		expect(isHttpUrl('')).toBe(false);
+	});
+});
+
+describe('hostOf', () => {
+	it('names the host and not what the address says before or after it', () => {
+		expect(hostOf('https://example.org:8443/github.com?a=b')).toBe('example.org:8443');
+		expect(hostOf('https://github.com@example.org/')).toBe('example.org');
+		expect(hostOf('no address')).toBe('no address');
 	});
 });

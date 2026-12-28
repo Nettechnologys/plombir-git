@@ -383,6 +383,9 @@ alternative is worse than a failed run: a mistyped `producton` would resolve to
 no environment, find no protection there, and send the deploy its author gated
 behind `production` straight to a runner.
 
+An Actions workflow can also say where the job deployed to, with
+[`environment.url`](gitea-actions.md#environment). This format has no key for it.
+
 ### `timeout_seconds`
 
 Between `1` and `86400`. A value outside the range is refused with a message

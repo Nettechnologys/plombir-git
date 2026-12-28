@@ -390,6 +390,7 @@ pub async fn create_job(
         if_condition: Set(if_condition.map(str::to_string)),
         environment_id: Set(None),
         environment_name: Set(None),
+        environment_url: Set(None),
         image: Set(image.map(|s| s.to_string())),
         status: Set(if when_condition == "manual" {
             "manual".to_string()
@@ -1295,6 +1296,7 @@ pub struct PipelineJobSummary {
     pub timeout_seconds: Option<i64>,
     pub environment_id: Option<i64>,
     pub environment_name: Option<String>,
+    pub environment_url: Option<String>,
     pub status: String,
     pub exit_code: Option<i32>,
     pub has_log: bool,
@@ -1347,6 +1349,7 @@ fn job_summaries_query() -> Select<pipeline_job::Entity> {
             pipeline_job::Column::TimeoutSeconds,
             pipeline_job::Column::EnvironmentId,
             pipeline_job::Column::EnvironmentName,
+            pipeline_job::Column::EnvironmentUrl,
             pipeline_job::Column::Status,
             pipeline_job::Column::ExitCode,
             pipeline_job::Column::StartedAt,

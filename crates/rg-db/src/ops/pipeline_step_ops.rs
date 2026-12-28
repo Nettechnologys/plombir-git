@@ -15,6 +15,7 @@ use sea_orm::{
     QueryOrder, QuerySelect, Set,
 };
 
+use crate::entities::pipeline_job::Column;
 use crate::entities::{pipeline_job, pipeline_job_step, pipeline_stage};
 
 /// The statuses a step row can carry. `pending` and `running` are the
@@ -87,7 +88,7 @@ pub async fn record_job_outputs(
     job_id: i64,
     outputs_json: &str,
 ) -> Result<bool> {
-    record_outputs(db, this_job(job_id), outputs_json).await
+    record(db, this_job(job_id), Column::Outputs, outputs_json).await
 }
 
 /// [`record_job_outputs`] for an external runner: only while the job is still
@@ -98,7 +99,27 @@ pub async fn record_runner_job_outputs(
     outputs_json: &str,
 ) -> Result<bool> {
     let attempt = this_job(job.id).add(super::pipeline_ops::same_attempt(job));
-    record_outputs(db, attempt, outputs_json).await
+    record(db, attempt, Column::Outputs, outputs_json).await
+}
+
+/// Record where the job says it deployed to, only while it runs.
+pub async fn record_job_environment_url(
+    db: &impl ConnectionTrait,
+    job_id: i64,
+    url: &str,
+) -> Result<bool> {
+    record(db, this_job(job_id), Column::EnvironmentUrl, url).await
+}
+
+/// [`record_job_environment_url`] for an external runner, as
+/// [`record_runner_job_outputs`] is for the outputs.
+pub async fn record_runner_job_environment_url(
+    db: &impl ConnectionTrait,
+    job: &pipeline_job::Model,
+    url: &str,
+) -> Result<bool> {
+    let attempt = this_job(job.id).add(super::pipeline_ops::same_attempt(job));
+    record(db, attempt, Column::EnvironmentUrl, url).await
 }
 
 /// The most the jobs of one run may leave together, as on GitHub: a job that
@@ -152,18 +173,19 @@ fn this_job(job_id: i64) -> Condition {
     Condition::all().add(pipeline_job::Column::Id.eq(job_id))
 }
 
-async fn record_outputs(
+async fn record(
     db: &impl ConnectionTrait,
     job: Condition,
-    outputs_json: &str,
+    column: Column,
+    left: &str,
 ) -> Result<bool> {
     Ok(pipeline_job::Entity::update_many()
         .filter(job)
         .filter(pipeline_job::Column::Status.eq("running"))
-        .col_expr(pipeline_job::Column::Outputs, Expr::value(outputs_json))
+        .col_expr(column, Expr::value(left))
         .exec(db)
         .await
-        .context("db: record job outputs")?
+        .context("db: record what a job left")?
         .rows_affected
         == 1)
 }
@@ -372,12 +394,16 @@ fn job_result(rows: &[&JobRow]) -> &'static str {
 
 /// Put every step of a job back to `pending`, for the run that is about to
 /// start: what the previous run of the same job reported is not this run's —
-/// and neither are the outputs it left.
+/// and neither are the outputs it left, or where it deployed to.
 pub async fn reset_job_steps(db: &impl ConnectionTrait, job_id: i64) -> Result<()> {
     pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(job_id))
         .col_expr(
             pipeline_job::Column::Outputs,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            pipeline_job::Column::EnvironmentUrl,
             Expr::value(Option::<String>::None),
         )
         .exec(db)

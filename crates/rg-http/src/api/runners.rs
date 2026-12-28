@@ -251,16 +251,28 @@ impl StoredJobContext {
                 }
             }
         }
-        if !self.env_outputs.is_empty() {
-            let names = self.env_outputs.keys().cloned().collect::<Vec<_>>();
+        let is_the_url = |name: &str| name == rg_core::ci::ENVIRONMENT_URL;
+        let env_outputs = self.env_outputs.keys().filter(|name| !is_the_url(name));
+        let env_outputs = env_outputs.cloned().collect::<Vec<_>>();
+        if !env_outputs.is_empty() {
             done.push(format!(
                 "outputs: {} read the variables of the workflow's own env:, whatever a step \
                  wrote to $GITHUB_ENV",
-                names.join(", ")
+                env_outputs.join(", ")
             ));
         }
-        if !self.outputs.is_empty() || !self.env_outputs.is_empty() {
+        if self.outputs.keys().any(|name| !is_the_url(name)) || !env_outputs.is_empty() {
             done.push("if the job failed, its outputs: are empty".to_owned());
+        }
+        if let Some(url) = self.env_outputs.get(rg_core::ci::ENVIRONMENT_URL) {
+            if url.contains("${{ env.") {
+                done.push(
+                    "environment.url read the variables of the workflow's own env:, whatever a \
+                     step wrote to $GITHUB_ENV"
+                        .to_owned(),
+                );
+            }
+            done.push("if the job failed, it has no environment.url".to_owned());
         }
         // The first step has only what the workflow declares.
         let read = steps
@@ -4085,7 +4097,8 @@ pub async fn finish_job(
         Err(error) => return AppError::from(error).into_response(),
     };
     let mut exit_code = req.exit_code;
-    let mut not_kept = None;
+    // What the log says of what the job left and is not kept.
+    let mut notices = Vec::new();
 
     let job = match reported_job(&state, runner_id, job_id, &headers).await {
         Ok(job) => job,
@@ -4114,31 +4127,47 @@ pub async fn finish_job(
             Ok(mask) => mask,
             Err(response) => return response,
         };
-        let masked: std::collections::BTreeMap<_, _> = req
+        let mut masked: std::collections::BTreeMap<_, _> = req
             .outputs
             .iter()
-            .map(|(name, value)| (name, mask.mask(value)))
+            .map(|(name, value)| (name.clone(), mask.mask(value)))
             .collect();
-        let json = match serde_json::to_string(&masked) {
-            Ok(json) => json,
-            Err(error) => return AppError::internal(error.to_string()).into_response(),
-        };
-        let left = json.len();
-        not_kept =
-            match rg_db::ops::pipeline_step_ops::run_outputs_refusal(&state.db, &job, left).await {
-                Ok(reason) => reason,
-                Err(error) => return AppError::from(error).into_response(),
-            };
-        if not_kept.is_some() {
-            // As a job whose own outputs pass the limit of a job.
-            if exit_code == 0 {
-                exit_code = -1;
+        let deployed_to = rg_core::ci::environment_url::take(&mut masked);
+        notices.extend(deployed_to.notice);
+        if let Some(url) = &deployed_to.address {
+            let recorded = rg_db::ops::pipeline_step_ops::record_runner_job_environment_url(
+                &state.db, &job, url,
+            );
+            if let Err(error) = recorded.await {
+                return AppError::from(error).into_response();
             }
-            reported = rg_core::ci::JobStatus::Failed;
-        } else if let Err(error) =
-            rg_db::ops::pipeline_step_ops::record_runner_job_outputs(&state.db, &job, &json).await
-        {
-            return AppError::from(error).into_response();
+        }
+        if !masked.is_empty() {
+            let json = match serde_json::to_string(&masked) {
+                Ok(json) => json,
+                Err(error) => return AppError::internal(error.to_string()).into_response(),
+            };
+            let left = json.len();
+            let not_kept =
+                match rg_db::ops::pipeline_step_ops::run_outputs_refusal(&state.db, &job, left)
+                    .await
+                {
+                    Ok(reason) => reason,
+                    Err(error) => return AppError::from(error).into_response(),
+                };
+            if let Some(reason) = not_kept {
+                notices.push(reason);
+                // As a job whose own outputs pass the limit of a job.
+                if exit_code == 0 {
+                    exit_code = -1;
+                }
+                reported = rg_core::ci::JobStatus::Failed;
+            } else if let Err(error) =
+                rg_db::ops::pipeline_step_ops::record_runner_job_outputs(&state.db, &job, &json)
+                    .await
+            {
+                return AppError::from(error).into_response();
+            }
         }
     }
 
@@ -4182,14 +4211,14 @@ pub async fn finish_job(
         .into_response();
     }
 
-    if let Some(reason) = not_kept.filter(|_| transition.job_completed_now) {
-        let line = format!("\n{reason}\n");
+    if !notices.is_empty() && transition.job_completed_now {
+        let line = format!("\n{}\n", notices.join("\n"));
         match state.log_write_queue.write(job.id, &line).await {
             Ok(()) => crate::ws::push_job_log(&state.notification_hub, job.id, &line).await,
             Err(error) => tracing::warn!(
                 job_id,
                 error = %format!("{error:#}"),
-                "failed to say in a job's log why its outputs were not kept"
+                "failed to say in a job's log what of it was not kept"
             ),
         }
     }
