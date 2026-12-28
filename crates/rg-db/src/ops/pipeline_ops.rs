@@ -869,6 +869,7 @@ pub async fn update_job_log(db: &DatabaseConnection, id: i64, log: &str) -> Resu
     // twice within one timestamp tick must still be acknowledged as success.
     let locked = pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(id))
+        .filter(pipeline_job::Column::LogRemovedAt.is_null())
         .col_expr(
             pipeline_job::Column::LogLength,
             Expr::col(pipeline_job::Column::LogLength).add(1),
@@ -881,7 +882,7 @@ pub async fn update_job_log(db: &DatabaseConnection, id: i64, log: &str) -> Resu
         .await
         .context("db: lock job for log replacement")?;
     if locked.rows_affected != 1 {
-        anyhow::bail!("job {id} not found");
+        return Err(no_log_to_write(&tx, id).await);
     }
     replace_attempt_log(&tx, id, log).await?;
     tx.commit()
@@ -927,17 +928,33 @@ async fn replace_attempt_log(db: &impl ConnectionTrait, id: i64, log: &str) -> R
             pipeline_job::Column::LiveLogNext,
             Expr::value(LIVE_LOG_IS_OVER),
         )
-        .col_expr(pipeline_job::Column::LogRemovedAt, log_is_there())
         .exec(db)
         .await
         .context("db: replace job log")?;
     Ok(())
 }
 
-/// [`pipeline_job::Model::log_removed_at`] of a job that something was logged for
-/// after its log had been deleted: it has one again, and that one is due in turn.
-fn log_is_there() -> SimpleExpr {
-    Expr::value(Option::<chrono::NaiveDateTime>::None)
+/// The log of the job was deleted, being older than its repository keeps logs. What
+/// a runner sends after that is not stored: the job would seem to have logged only
+/// that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the log of the job was deleted")]
+pub struct LogIsDeleted;
+
+/// Why the row of job `id` was not there to be locked for writing into its log.
+async fn no_log_to_write(db: &impl ConnectionTrait, id: i64) -> anyhow::Error {
+    let job = pipeline_job::Entity::find_by_id(id)
+        .select_only()
+        .column(pipeline_job::Column::Id)
+        .into_tuple::<i64>()
+        .one(db)
+        .await
+        .context("db: look for a job whose log is written");
+    match job {
+        Ok(Some(_)) => LogIsDeleted.into(),
+        Ok(None) => anyhow::anyhow!("job {id} not found"),
+        Err(error) => error,
+    }
 }
 
 /// Store `text` as the job's log from the character `offset` on; the offset it
@@ -1210,6 +1227,7 @@ async fn append_job_log_in_transaction(
     let now = chrono::Utc::now().naive_utc();
     let updated = pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(id))
+        .filter(pipeline_job::Column::LogRemovedAt.is_null())
         .col_expr(
             pipeline_job::Column::LogLength,
             Expr::col(pipeline_job::Column::LogLength).add(1),
@@ -1219,7 +1237,7 @@ async fn append_job_log_in_transaction(
         .await
         .context("db: lock job for log append")?;
     if updated.rows_affected != 1 {
-        anyhow::bail!("job {id} not found");
+        return Err(no_log_to_write(db, id).await);
     }
     let old_length = pipeline_job::Entity::find_by_id(id)
         .select_only()
@@ -1242,7 +1260,6 @@ async fn append_job_log_in_transaction(
     pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(id))
         .col_expr(pipeline_job::Column::LogLength, Expr::value(end_offset))
-        .col_expr(pipeline_job::Column::LogRemovedAt, log_is_there())
         .exec(db)
         .await
         .context("db: advance job log length")?;

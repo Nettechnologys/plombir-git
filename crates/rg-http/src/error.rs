@@ -426,6 +426,10 @@ impl From<anyhow::Error> for AppError {
         {
             return Self::Forbidden(refusal.to_string());
         }
+        // What a runner sends for a job whose log is not kept any more.
+        if let Some(refusal) = e.downcast_ref::<rg_db::ops::pipeline_ops::LogIsDeleted>() {
+            return Self::Conflict(refusal.to_string());
+        }
 
         // Many `rg_db::ops` helpers return `anyhow::Result`, wrapping the
         // underlying `sea_orm::DbErr` with `.context("db: ...")`. A database

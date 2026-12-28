@@ -798,6 +798,10 @@ The page of the job says when its log was deleted, and the API answers
 `log_removed_at` with the job, its log and the logs of its steps. A job that never
 had a log has no such field.
 
+What a runner sends for a job after its log was deleted is refused with `409`. Each
+change of the setting is in the audit log as `repo.set_ci_retention`, with what it was
+before, and each press of the button as `repo.clean_ci_storage`, with what it deleted.
+
 The first time there can be many logs to delete, and that takes minutes. If the page
 stops waiting for the button, or the server is restarted, the next hourly pass goes
 on with what is left. A database does not give the space back to the disk at once: it

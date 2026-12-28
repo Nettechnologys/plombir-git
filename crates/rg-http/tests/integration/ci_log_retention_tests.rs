@@ -48,8 +48,12 @@ impl Forge {
 
     /// A job in `status` with a log and a step, which finished `days` ago.
     async fn job(&self, status: &str, days: i64) -> i64 {
+        self.job_in(self.stage, status, days).await
+    }
+
+    async fn job_in(&self, stage: i64, status: &str, days: i64) -> i64 {
         let job = pipeline_ops::create_job(
-            &self.db, self.stage, "build", "true", None, None, None, None, None, None, false, None,
+            &self.db, stage, "build", "true", None, None, None, None, None, None, false, None,
             None, None,
         )
         .await
@@ -119,6 +123,54 @@ impl Forge {
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["failures"], 0, "{body}");
         body
+    }
+
+    /// An old job of a repository that has chosen nothing.
+    async fn job_of_another_repository(&self) -> i64 {
+        let base = self.url.split("/api/").next().unwrap();
+        let repo_id = create_private_repo(base, &self.owner, "other").await;
+        let sha = "b".repeat(40);
+        let main = "refs/heads/main";
+        let pipeline = pipeline_ops::create_pipeline(&self.db, repo_id, &sha, main, "push", None)
+            .await
+            .unwrap()
+            .id;
+        let stage = pipeline_ops::create_stage(&self.db, pipeline, "build", 0)
+            .await
+            .unwrap()
+            .id;
+        self.job_in(stage, "success", 40).await
+    }
+
+    async fn repository_of(&self, job: i64) -> Option<i64> {
+        let job = pipeline_ops::get_job(&self.db, job).await.unwrap();
+        job.expect("the job stays").repo_id
+    }
+
+    /// The details of the entries about `action`, the last one first, each of which is
+    /// about this repository and names its owner.
+    async fn audited(&self, action: &str) -> Vec<Value> {
+        let (entries, _) = rg_db::ops::audit_log_ops::list_paginated(
+            &self.db,
+            0,
+            10,
+            None,
+            Some(action),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        entries
+            .into_iter()
+            .map(|entry| {
+                assert_eq!(entry.username.as_deref(), Some("owner"));
+                assert_eq!(entry.resource_id, Some(self.repo_id));
+                assert_eq!(entry.resource_name.as_deref(), Some("owner/app"));
+                serde_json::from_str(entry.details.as_deref().expect("details")).unwrap()
+            })
+            .collect()
     }
 
     /// The log of the job, that of its step and the job as its pipeline lists it.
@@ -293,6 +345,78 @@ async fn the_server_says_it_for_the_repositories_that_do_not() {
         .unwrap();
     assert_eq!(policy["log_retention_days"], 10);
     assert_eq!(policy["default_log_retention_days"], 30);
+}
+
+/// What finished before `pipeline_jobs` had a repository is found by the button as well,
+/// whether or not a pass over the whole server has been there. The jobs of the
+/// repositories nobody has said anything about are left alone.
+#[tokio::test]
+async fn the_button_finds_the_jobs_from_before_they_named_their_repository() {
+    let forge = Forge::new().await;
+    let old = forge.job("success", 40).await;
+    let elsewhere = forge.job_of_another_repository().await;
+    let forget = "UPDATE pipeline_jobs SET repo_id = NULL";
+    forge.db.execute_unprepared(forget).await.unwrap();
+    forge.save(json!(30)).await;
+
+    assert_eq!(forge.clean().await["logs_deleted"], 1);
+    forge.log_is_deleted(old, "success").await;
+    assert_eq!(forge.repository_of(elsewhere).await, None);
+
+    // Nor does the pass of a server that says nothing itself look at them.
+    let another = forge.job("success", 40).await;
+    forge.db.execute_unprepared(forget).await.unwrap();
+    let pass = cleanup_expired_storage(&forge.state, None).await.unwrap();
+    assert_eq!((pass.logs_deleted, pass.failures), (1, 0));
+    forge.log_is_deleted(another, "success").await;
+    assert_eq!(forge.repository_of(elsewhere).await, None);
+}
+
+/// Who shortened the time, from what to what, and who had the old logs deleted.
+#[tokio::test]
+async fn the_setting_and_the_button_are_in_the_audit_log() {
+    let forge = Forge::new().await;
+    forge.job("success", 40).await;
+    assert_eq!(forge.save(json!(0)).await.0, 400);
+    forge.save(json!(90)).await;
+    forge.save(json!(30)).await;
+    forge.clean().await;
+
+    let days = |logs: Value| {
+        json!({
+            "artifact_retention_days": 30, "cache_retention_days": 7, "log_retention_days": logs
+        })
+    };
+    let said = forge.audited("repo.set_ci_retention").await;
+    assert_eq!(
+        said,
+        [
+            json!({ "from": days(json!(90)), "to": days(json!(30)) }),
+            json!({ "from": days(Value::Null), "to": days(json!(90)) }),
+        ]
+    );
+    let said = forge.audited("repo.clean_ci_storage").await;
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0]["logs_deleted"], 1);
+    assert_eq!(said[0]["failures"], 0);
+}
+
+/// A server that is told to stop does not go through all the old logs first.
+#[tokio::test]
+async fn a_server_that_stops_leaves_the_rest_to_the_next_pass() {
+    let forge = Forge::new().await;
+    let old = forge.job("success", 40).await;
+    forge.save(json!(30)).await;
+    let mut stopping = forge.state.clone();
+    stopping.stopping = Default::default();
+    stopping.stopping.cancel();
+
+    let pass = cleanup_expired_storage(&stopping, None).await.unwrap();
+    assert_eq!((pass.logs_deleted, pass.failures), (0, 0));
+    forge.has_its_log(old).await;
+
+    let pass = cleanup_expired_storage(&forge.state, None).await.unwrap();
+    assert_eq!((pass.logs_deleted, pass.failures), (1, 0));
 }
 
 /// One log that cannot be deleted is counted, keeps none of the others, and does not

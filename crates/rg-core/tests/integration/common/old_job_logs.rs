@@ -161,7 +161,7 @@ async fn a_repository_chooses_how_long_it_keeps_logs(db: &DatabaseConnection) {
     let repo = Repository::new(db).await;
     let save = |days: Option<Option<i32>>| async move {
         let policy = ci_retention_ops::upsert_policy(db, None, repo.id, 30, 7, days).await;
-        policy.unwrap().expect("a policy").log_retention_days
+        policy.unwrap().expect("a policy").is.log_retention_days
     };
     let chosen = || async { chosen_days(db).await.unwrap().get(&repo.id).copied() };
 
@@ -214,9 +214,9 @@ async fn a_deleted_log_leaves_the_job(db: &DatabaseConnection) {
     let neighbour = repo.logged("failed", 40).await;
 
     // Not that old.
-    assert!(!remove_log(db, job, ago(50)).await.unwrap());
+    assert!(!remove_log(db, job, ago(50), || false).await.unwrap());
     assert_eq!(repo.content(job).await, "one\ntwo");
-    assert!(remove_log(db, job, ago(30)).await.unwrap());
+    assert!(remove_log(db, job, ago(30), || false).await.unwrap());
 
     let row = repo.row(job).await;
     assert_eq!(row.status, "failed");
@@ -244,14 +244,22 @@ async fn a_deleted_log_leaves_the_job(db: &DatabaseConnection) {
     assert_eq!(repo.content(neighbour).await, "one\ntwo");
 
     // Two servers at once: one of them did it.
-    assert!(!remove_log(db, job, ago(30)).await.unwrap());
+    assert!(!remove_log(db, job, ago(30), || false).await.unwrap());
     assert_eq!(repo.due().await, [neighbour]);
 
-    // Something is logged after all: there is a log again, and it is due again.
-    pipeline_ops::append_job_log(db, job, "late").await.unwrap();
-    assert_eq!(repo.content(job).await, "late");
-    assert_eq!(repo.row(job).await.log_removed_at, None);
-    assert_eq!(repo.due().await.len(), 2);
+    // What comes for it now is late, and the log stays deleted.
+    for text in ["late", ""] {
+        let appended = pipeline_ops::append_job_log(db, job, text).await;
+        let replaced = pipeline_ops::update_job_log(db, job, text).await;
+        for refusal in [appended.unwrap_err(), replaced.unwrap_err()] {
+            assert!(refusal.is::<pipeline_ops::LogIsDeleted>(), "{refusal:#}");
+        }
+    }
+    let after = repo.row(job).await;
+    assert_eq!(after.log_removed_at, row.log_removed_at);
+    assert_eq!((after.log, after.log_length), (None, 0));
+    assert_eq!(repo.pieces(job).await, 0);
+    assert_eq!(repo.due().await, [neighbour]);
 }
 
 /// Whatever was true when the job was listed: it is asked again when its log goes.
@@ -259,7 +267,10 @@ async fn a_job_at_work_keeps_its_log(db: &DatabaseConnection) {
     let repo = Repository::new(db).await;
     for status in pipeline_ops::ACTIVE_WORK_STATUSES {
         let job = repo.logged(status, 400).await;
-        assert!(!remove_log(db, job, ago(30)).await.unwrap(), "{status}");
+        assert!(
+            !remove_log(db, job, ago(30), || false).await.unwrap(),
+            "{status}"
+        );
         assert_eq!(repo.content(job).await, "one\ntwo", "{status}");
         assert_eq!(repo.row(job).await.log_removed_at, None, "{status}");
     }
@@ -287,7 +298,19 @@ async fn a_log_of_many_pieces_goes_altogether(db: &DatabaseConnection) {
             .await
             .unwrap();
 
-        assert!(remove_log(db, job, ago(30)).await.unwrap(), "{pieces}");
+        // A server that is told to stop leaves a shorter log, which is due again.
+        if pieces == 650 {
+            assert!(!remove_log(db, job, ago(30), || true).await.unwrap());
+            let row = repo.row(job).await;
+            assert_eq!((row.log_length, row.log_removed_at), (450, None));
+            assert_eq!(repo.pieces(job).await, 450);
+            assert_eq!(repo.due().await, [job]);
+        }
+
+        assert!(
+            remove_log(db, job, ago(30), || false).await.unwrap(),
+            "{pieces}"
+        );
         assert_eq!(repo.pieces(job).await, 0, "{pieces}");
         assert_eq!(repo.row(job).await.log_length, 0, "{pieces}");
     }
@@ -318,6 +341,12 @@ async fn jobs_are_found_by_repository(db: &DatabaseConnection) {
         .await
         .unwrap();
     assert!(first.due().await.is_empty());
-    name_repositories(db).await.unwrap();
+    name_repositories(db, Some(second.id), || false)
+        .await
+        .unwrap();
+    assert!(first.due().await.is_empty());
+    name_repositories(db, Some(first.id), || false)
+        .await
+        .unwrap();
     assert_eq!(first.due().await, [old]);
 }

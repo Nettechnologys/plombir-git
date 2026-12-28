@@ -452,7 +452,7 @@ async fn a_deletion_cut_short_leaves_a_shorter_log_and_is_finished_later() {
     let repo = pipeline_ops::get_job(&db, id).await.unwrap().unwrap();
     let repo = repo.repo_id.expect("a new job names its repository");
 
-    assert!(retention::remove_log(&db, id, now).await.is_err());
+    assert!(retention::remove_log(&db, id, now, || false).await.is_err());
 
     let slice = pipeline_ops::get_job_log_slice(&db, id, 0, 1000)
         .await
@@ -466,7 +466,7 @@ async fn a_deletion_cut_short_leaves_a_shorter_log_and_is_finished_later() {
     assert_eq!(due.len(), 1, "it is still to be deleted");
 
     db.execute_unprepared("DROP TRIGGER cut").await.unwrap();
-    assert!(retention::remove_log(&db, id, now).await.unwrap());
+    assert!(retention::remove_log(&db, id, now, || false).await.unwrap());
     let left = job_log_chunk::Entity::find().count(&db).await.unwrap();
     assert_eq!(left, 0);
 }

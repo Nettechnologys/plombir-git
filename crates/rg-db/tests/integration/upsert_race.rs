@@ -377,7 +377,7 @@ async fn repository_cascade_after_retention_policy_read_is_typed_absence() {
             "CREATE TRIGGER delete_policy_repository_before_update \
              BEFORE UPDATE ON ci_retention_policies WHEN OLD.repo_id = {} \
              BEGIN DELETE FROM repositories WHERE id = OLD.repo_id; END",
-            created.repo_id
+            created.is.repo_id
         ),
     ))
     .await

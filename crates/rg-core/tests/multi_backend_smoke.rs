@@ -1753,7 +1753,8 @@ async fn exercise_retention_watch_parent_delete_contract(
         rg_db::ops::ci_retention_ops::upsert_policy(db, None, deleted_repo_id, 30, 7, None)
             .await
             .expect("create the portable retention policy")
-            .expect("the portable policy repository exists");
+            .expect("the portable policy repository exists")
+            .is;
     let policy = rg_db::ops::ci_retention_ops::apply_policy(db, policy, 30, 7, None)
         .await
         .expect("repeat an unchanged portable policy update")

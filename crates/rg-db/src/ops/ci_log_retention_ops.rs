@@ -56,21 +56,30 @@ pub async fn next_repository(db: &DatabaseConnection, repo_id: i64) -> Result<Op
 }
 
 /// Write down the repository of the jobs that do not name theirs: those that had
-/// finished before `m20261226_000015_queue_of_a_repository`. Once there are none
-/// left this is one probe of an index.
-pub async fn name_repositories(db: &DatabaseConnection) -> Result<()> {
+/// finished before `m20261226_000015_queue_of_a_repository`. Only the jobs of
+/// `repo_id`, if there is one. Once there are none left this is one probe of an
+/// index. It ends early, between two portions, once `stopped` says so.
+pub async fn name_repositories(
+    db: &DatabaseConnection,
+    repo_id: Option<i64>,
+    stopped: impl Fn() -> bool,
+) -> Result<()> {
+    let mut nameless = Condition::all().add(pipeline_job::Column::RepoId.is_null());
+    if let Some(repo_id) = repo_id {
+        nameless = nameless.add(pipeline_job::Column::StageId.in_subquery(stages_of(repo_id)));
+    }
     let mut before = Vec::new();
     loop {
         let jobs: Vec<i64> = pipeline_job::Entity::find()
             .select_only()
             .column(pipeline_job::Column::Id)
-            .filter(pipeline_job::Column::RepoId.is_null())
+            .filter(nameless.clone())
             .limit(JOBS_AT_ONCE)
             .into_tuple()
             .all(db)
             .await
             .context("db: list the jobs that name no repository")?;
-        if jobs.is_empty() {
+        if jobs.is_empty() || stopped() {
             return Ok(());
         }
         anyhow::ensure!(
@@ -90,6 +99,19 @@ pub async fn name_repositories(db: &DatabaseConnection) -> Result<()> {
         .await?;
         before = jobs;
     }
+}
+
+fn stages_of(repo_id: i64) -> SelectStatement {
+    Query::select()
+        .column((pipeline_stage::Entity, pipeline_stage::Column::Id))
+        .from(pipeline_stage::Entity)
+        .inner_join(
+            pipeline::Entity,
+            Expr::col((pipeline::Entity, pipeline::Column::Id))
+                .equals((pipeline_stage::Entity, pipeline_stage::Column::PipelineId)),
+        )
+        .and_where(Expr::col((pipeline::Entity, pipeline::Column::RepoId)).eq(repo_id))
+        .to_owned()
 }
 
 fn repository_of_the_job() -> SimpleExpr {
@@ -198,8 +220,14 @@ enum Removal {
 ///
 /// A long log goes in several transactions, its end first. After each one what is
 /// left is a whole log, only shorter, so that one which is cut off there is due
-/// again and is finished by the next pass.
-pub async fn remove_log(db: &DatabaseConnection, id: i64, before: NaiveDateTime) -> Result<bool> {
+/// again and is finished by the next pass. That is also how it is left once `stopped`
+/// says so.
+pub async fn remove_log(
+    db: &DatabaseConnection,
+    id: i64,
+    before: NaiveDateTime,
+    stopped: impl Fn() -> bool,
+) -> Result<bool> {
     loop {
         let removal = crate::contention::retry_transaction("delete an old job log", || async {
             let transaction = db.begin().await.context("db: begin deleting a job log")?;
@@ -213,6 +241,7 @@ pub async fn remove_log(db: &DatabaseConnection, id: i64, before: NaiveDateTime)
         .await?;
         match removal {
             Removal::NotDue => return Ok(false),
+            Removal::Shorter if stopped() => return Ok(false),
             Removal::Shorter => {}
             Removal::Done => return Ok(true),
         }

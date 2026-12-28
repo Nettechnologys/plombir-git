@@ -18,13 +18,25 @@ pub async fn get_policy(
         .one(db)
         .await
         .context("db: get CI retention policy")?
-        .unwrap_or(ci_retention_policy::Model {
-            repo_id,
-            artifact_retention_days: DEFAULT_ARTIFACT_RETENTION_DAYS,
-            cache_retention_days: DEFAULT_CACHE_RETENTION_DAYS,
-            log_retention_days: None,
-            updated_at: Utc::now(),
-        }))
+        .unwrap_or_else(|| default_policy(repo_id)))
+}
+
+/// What holds for a repository that has chosen nothing.
+fn default_policy(repo_id: i64) -> ci_retention_policy::Model {
+    ci_retention_policy::Model {
+        repo_id,
+        artifact_retention_days: DEFAULT_ARTIFACT_RETENTION_DAYS,
+        cache_retention_days: DEFAULT_CACHE_RETENTION_DAYS,
+        log_retention_days: None,
+        updated_at: Utc::now(),
+    }
+}
+
+/// What a repository's retention policy was before it was saved, and what it is.
+#[derive(Debug)]
+pub struct SavedPolicy {
+    pub was: ci_retention_policy::Model,
+    pub is: ci_retention_policy::Model,
 }
 
 /// Save how long `repo_id` keeps its artifacts, caches and logs, for `by`, an
@@ -40,14 +52,15 @@ pub async fn upsert_policy(
     artifact_days: i32,
     cache_days: i32,
     log_days: Option<Option<i32>>,
-) -> Result<Option<ci_retention_policy::Model>> {
+) -> Result<Option<SavedPolicy>> {
     crate::contention::retry_transaction("save a CI retention policy", || async {
         let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
         super::administration_ops::lock_repository(&transaction, repo_id).await?;
         let policy = ci_retention_policy::Entity::find_by_id(repo_id)
             .one(&transaction)
             .await?;
-        let saved = match policy {
+        let was = policy.clone().unwrap_or_else(|| default_policy(repo_id));
+        let is = match policy {
             Some(policy) => {
                 apply_policy(&transaction, policy, artifact_days, cache_days, log_days).await?
             }
@@ -65,7 +78,7 @@ pub async fn upsert_policy(
             ),
         };
         transaction.commit().await?;
-        Ok(saved)
+        Ok(is.map(|is| SavedPolicy { was, is }))
     })
     .await
 }
