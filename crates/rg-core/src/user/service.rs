@@ -1252,7 +1252,11 @@ pub async fn delete_user(
         deletion_request::keep(repo_root, subject, audit).await?;
         claim_and_delete_user(db, repo_root, blob_storage, oci_storage, user_id, audit).await
     })
-    .await
+    .await?;
+    // Here and not where the row goes: a recovery pass that finishes a deletion
+    // purges what it left itself.
+    crate::repo::purge::purge_in_background(db, repo_root);
+    Ok(())
 }
 
 async fn claim_and_delete_user(
@@ -1342,7 +1346,6 @@ async fn finish_claimed_user_deletion(
         Ok(deleted) => {
             deletion_request::forget(repo_root, Subject::Account(user_id)).await;
             if deleted {
-                crate::repo::purge::purge_pending(db, repo_root, blob_storage).await;
                 Ok(())
             } else {
                 Err(crate::error::not_found("user"))
@@ -3387,12 +3390,26 @@ mod account_retirement_race_tests {
         assert!(late.exists());
         db.execute_unprepared("DROP TRIGGER stop").await.unwrap();
 
-        // It goes, and what it left goes as far as the first pull request.
+        // It goes, and what it left goes after it, in each repository as far as the
+        // first pull request: that one does not go does not keep the others back.
         db.execute_unprepared(&stop("pull_requests")).await.unwrap();
         delete().await.expect("the account is deleted all the same");
         assert!(user_ops::find_by_id(&db, owner_id).await.unwrap().is_none());
-        assert_eq!(threads_left(&db).await, (vec![live, kept], all));
+        let stopped = (vec![kept], all);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while threads_left(&db).await != stopped {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the issues of both repositories go in the background");
         assert!(late.exists());
+        // Until the last of them is let go, it is in use.
+        let locks = [before, live].map(|id| (id, Subject::Repository(id)));
+        for (id, repository) in locks {
+            let lock = operation_lock::wait(&repo_root, repository).await;
+            drop(lock.unwrap_or_else(|error| panic!("the purge of {id} ends: {error:#}")));
+        }
         db.execute_unprepared("DROP TRIGGER stop").await.unwrap();
 
         let recovered = || async {

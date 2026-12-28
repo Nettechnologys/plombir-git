@@ -1471,6 +1471,13 @@ impl Fixture {
                 // The deleted repository of an organization keeps its row, which
                 // names whoever owned the organization, and what is in it.
                 let kept = u64::from(doomed.how.is_organization());
+                // It goes after the answer.
+                for _ in 0..3000 {
+                    if self.issues_in(doomed.repo_id).await == kept {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
                 assert_eq!(self.issues_in(doomed.repo_id).await, kept, "{at}");
                 self.take_name(doomed.how, &doomed.name).await;
                 true
@@ -1668,6 +1675,7 @@ async fn a_retirement_finished_by_the_next_start_is_in_the_audit_log() {
             RecoveryReport {
                 restored: 1,
                 finished_retirements: 1,
+                purged_repositories: usize::from(!how.is_organization()),
                 ..RecoveryReport::default()
             },
             "{name}"
