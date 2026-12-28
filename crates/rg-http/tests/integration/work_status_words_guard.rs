@@ -5,9 +5,12 @@
 //! equal, and nothing says so: the notice that a pipeline has started went out for a
 //! canceled one.
 //!
-//! Read here is what is compared where it is named: `job.status == "…"`, a `match` or
-//! `matches!` of it, and a filter on `pipeline_job::Column::Status`. A status that was
-//! put into a variable of another name first is not seen.
+//! Read here is what is compared where it is named: `job.status == "…"` either way round,
+//! a `match` or `matches!` of it, a list that `contains` it, and a filter on
+//! `pipeline_job::Column::Status`; and what is written to it, in an `ActiveModel` or a
+//! column. Whose it is says the type a variable was declared with, and else its name. Not
+//! seen is a status that was put into a variable of another name first, or handed to a
+//! function.
 
 use std::ops::Range;
 
@@ -33,16 +36,101 @@ const DELIVERY: [&str; 6] = [
     "unavailable",
 ];
 
-/// The words the status of `of` can be, by the name of the variable or the entity.
+/// What becomes of the run of an agent.
+const RUN: [&str; 6] = [
+    "queued",
+    "running",
+    "succeeded",
+    "failed",
+    "timed_out",
+    "cancelled",
+];
+
+/// The words the status of `of` can be, by the name of the variable or the entity:
+/// `job`, `next_job`, or the `j` of a closure.
 fn words(of: &str) -> Option<Vec<&'static str>> {
-    match of {
-        "pipeline" | "stage" | "job" | "pipeline_stage" | "pipeline_job" => {
+    match of.rsplit('_').next().unwrap() {
+        "pipeline" | "stage" | "job" | "p" | "s" | "j" => {
             Some([&ACTIVE_WORK_STATUSES[..], &ENDED].concat())
         }
-        "step" | "pipeline_job_step" => Some(STEP_STATUSES.to_vec()),
+        "step" => Some(STEP_STATUSES.to_vec()),
         "delivery" => Some(DELIVERY.to_vec()),
+        "run" => Some(RUN.to_vec()),
         _ => None,
     }
+}
+
+/// The entity a variable `of` is a row of at `at`, if the function says so: with its type,
+/// or by naming the rows of no other entity.
+fn declared<'a>(code: &'a str, at: usize, of: &str) -> Option<&'a str> {
+    let function = code[..at].rfind("fn ").unwrap_or(0);
+    let mut named: Vec<&str> = ["::ActiveModel", "::Model"]
+        .iter()
+        .flat_map(|rows| code[function..at].match_indices(rows))
+        .map(|(i, _)| path_before(code, function + i).rsplit("::").next().unwrap())
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    let only = (named.len() == 1 && words(of).is_none()).then(|| named[0]);
+    let it = format!("{of}:");
+    let declared = code[function..at].rmatch_indices(&it).find_map(|(i, _)| {
+        let start = function + i;
+        if code[..start].ends_with(is_ident_char) || code[start + it.len()..].starts_with(':') {
+            return None;
+        }
+        let mut rest = code[start + it.len()..at].trim_start();
+        for before in ["&", "mut "] {
+            rest = rest.strip_prefix(before).unwrap_or(rest);
+        }
+        let end = rest.find(|c: char| !is_ident_char(c) && c != ':')?;
+        Some(&rest[..end])
+    });
+    declared.and_then(entity).or(only)
+}
+
+/// `pipeline` for `entities::pipeline::Model`.
+fn entity(path: &str) -> Option<&str> {
+    let of = ["::ActiveModel", "::Model"]
+        .iter()
+        .find_map(|it| path.strip_suffix(it))?;
+    of.rsplit("::").next()
+}
+
+/// The path that ends where `at` is.
+fn path_before(code: &str, at: usize) -> &str {
+    let code = code[..at].trim_end();
+    let start = code.rfind(|c: char| !is_ident_char(c) && c != ':');
+    &code[start.map_or(0, |before| before + 1)..]
+}
+
+/// The bracket that the one at `close` closes.
+fn opening(code: &str, close: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (at, c) in code[..=close].char_indices().rev() {
+        match c {
+            ')' | ']' | '}' => depth += 1,
+            '(' | '[' | '{' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The brace that `at` is in.
+fn around(code: &str, at: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (at, c) in code[..at].char_indices().rev() {
+        match c {
+            ')' | ']' | '}' => depth += 1,
+            '(' | '[' | '{' if depth == 0 => return (c == '{').then_some(at),
+            '(' | '[' | '{' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The text between the bracket at `open` and the one that closes it.
@@ -90,8 +178,19 @@ fn patterns(code: &str, block: Range<usize>) -> Vec<Range<usize>> {
 
 /// The literals in `part` of `source`; `code` is `source` without them.
 fn literals(source: &str, part: Range<usize>) -> Vec<String> {
-    let between = source[part].split('"').skip(1).step_by(2);
-    between.map(str::to_string).collect()
+    let (mut found, mut open, mut escaped) = (Vec::new(), None::<String>, false);
+    for c in source[part].chars() {
+        match &mut open {
+            None if c == '"' => open = Some(String::new()),
+            None => {}
+            Some(_) if c == '"' && !escaped => found.extend(open.take()),
+            Some(word) => {
+                word.push(c);
+                escaped = c == '\\' && !escaped;
+            }
+        }
+    }
+    found
 }
 
 fn skip_blank(code: &str, at: usize) -> usize {
@@ -116,6 +215,7 @@ fn compared(source: &str) -> Vec<(usize, String, Vec<String>)> {
             .rfind(|c: char| !is_ident_char(c) && c != '.')
             .map_or(0, |before| before + 1);
         let of = code[start..at].rsplit('.').next().unwrap();
+        let of = declared(&code, at, of).unwrap_or(of);
         let before = code[..start].trim_end_matches(|c: char| c == '&' || c.is_whitespace());
         let mut next = skip_blank(&code, end);
         for call in [".as_str()", ".as_ref()"] {
@@ -130,6 +230,21 @@ fn compared(source: &str) -> Vec<(usize, String, Vec<String>)> {
                 let ends = source[value + 1..].find('"').unwrap();
                 add(at, of, literals(source, value..value + ends + 2));
             }
+        } else if code[next..].starts_with("= Set(") {
+            let open = next + "= Set".len();
+            add(at, of, literals(source, inside(&code, open)));
+        } else if before.ends_with("==") || before.ends_with("!=") {
+            let value = source[..before.len() - 2].trim_end();
+            if let Some(word) = value.strip_suffix('"') {
+                let word = &word[word.rfind('"').unwrap() + 1..];
+                add(at, of, vec![word.to_string()]);
+            }
+        } else if let Some(list) = before.strip_suffix(".contains(") {
+            let list = list.trim_end();
+            let open = list.ends_with(']').then(|| opening(&code, list.len() - 1));
+            if let Some(open) = open.flatten() {
+                add(at, of, literals(source, open..list.len()));
+            }
         } else if code[next..].starts_with('{') && before.ends_with("match") {
             for pattern in patterns(&code, inside(&code, next)) {
                 add(pattern.start, of, literals(source, pattern));
@@ -137,6 +252,13 @@ fn compared(source: &str) -> Vec<(usize, String, Vec<String>)> {
         } else if code[next..].starts_with(',') && before.ends_with("matches!(") {
             let all = inside(&code, before.len() - 1);
             add(at, of, literals(source, next..all.end));
+        }
+    }
+    // `pipeline::ActiveModel { status: Set("…".into()), .. }`
+    for (at, name) in code.match_indices("status: Set(") {
+        let of = around(&code, at).and_then(|brace| entity(path_before(&code, brace)));
+        if let Some(of) = of.filter(|_| !code[..at].ends_with(is_ident_char)) {
+            add(at, of, literals(source, inside(&code, at + name.len() - 1)));
         }
     }
     for (at, name) in code.match_indices("::Column::Status") {
@@ -222,6 +344,18 @@ fn a_word_of_another_table_is_seen_in_each_form() {
         r#"q.filter(pipeline_job::Column::Status.is_in(["running", "cancelled"]))"#,
         r#"q.filter(pipeline::Column::Status.ne("cancelled"))"#,
         r#"q.col_expr(pipeline_stage::Column::Status, Expr::value("cancelled"))"#,
+        r#"if "cancelled" == pipeline.status {}"#,
+        r#"if ["failed", "cancelled"].contains(&pipeline.status.as_str()) {}"#,
+        r#"if current_pipeline.status == "cancelled" {}"#,
+        r#"rows.iter().any(|p| p.status == "cancelled")"#,
+        r#"if run.status == "canceled" {}"#,
+        r#"q.filter(agent_run::Column::Status.eq("canceled"))"#,
+        r#"q.filter(notification_delivery::Column::Status.eq("canceled"))"#,
+        r#"pipeline::ActiveModel { id: Set(1), status: Set("cancelled".into()) }"#,
+        r#"let mut row: delivery::ActiveModel = it.into(); row.status = Set("canceled".into());"#,
+        r#"let row: &entities::pipeline_job::Model = it; if row.status == "cancelled" {}"#,
+        r#"let job: &pipeline_job_step::Model = it; if job.status == "canceled" {}"#,
+        r#"let rows: Vec<delivery::ActiveModel> = it; for mut row in rows { row.status = Set("canceled".into()); }"#,
         // Whose it is has to be known for these two words.
         r#"if row.status == "canceled" {}"#,
     ] {
@@ -233,8 +367,14 @@ fn a_word_of_another_table_is_seen_in_each_form() {
         r#"// job.status == "cancelled""#,
         r#"let said = "job.status == cancelled";"#,
         r#"if delivery.status == "queued" {}"#,
+        r#"if run.status == "cancelled" || "timed_out" == agent_run.status {}"#,
+        r#"let row: agent_run::ActiveModel = it; row.status = Set("cancelled".into());"#,
+        r#"if ["canceled", "skipped"].contains(&next_pipeline.status.as_str()) {}"#,
+        r#"notification_delivery::ActiveModel { status: Set("cancelled".into()) }"#,
         r#"match job.status.as_str() { "failed" => if x { 1 } else { say("no") }, _ => 2 }"#,
     ] {
         assert_eq!(wrong_of(code), 0, "{code}: {:?}", wrong(code));
     }
+    let list = r#""a \" b" | "c""#;
+    assert_eq!(literals(list, 0..list.len()), [r#"a \" b"#, "c"]);
 }

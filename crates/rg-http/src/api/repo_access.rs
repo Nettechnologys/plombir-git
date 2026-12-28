@@ -73,7 +73,8 @@ pub(crate) async fn path_repository(
 /// the path. The name can pass to another repository after access was decided, and
 /// then the directory is that one's. The row loses the name before another
 /// repository can have it, so a row that is still what it was says whose directory
-/// has been read.
+/// has been read. The directory loses it first, so a request that comes in between waits
+/// for the rename a little.
 ///
 /// Not seen: a name that went and came back meanwhile, and what a streamed body
 /// opens after the answer has begun.
@@ -85,6 +86,14 @@ pub(crate) async fn answer_in_place(
     let (mut parts, body) = request.into_parts();
     // Whatever is wrong here, the gate meets it too, and has the words for it.
     let found = path_repository(&mut parts, &state).await.ok();
+    if let (Some(found), Ok((owner, name))) = (&found, route_repo(&mut parts).await) {
+        let directory = state.repo_root.join(owner).join(format!("{name}.git"));
+        let there =
+            rg_core::repo::reading::wait_until_it_is_there(&state.repo_root, &directory, found.id);
+        if let Err(error) = there.await {
+            return AppError::from(error).into_response();
+        }
+    }
     let response = next.run(Request::from_parts(parts, body)).await;
     let Some(found) = found else {
         return response;

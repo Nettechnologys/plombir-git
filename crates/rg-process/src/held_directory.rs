@@ -7,12 +7,24 @@ use std::path::{Path, PathBuf};
 /// meanwhile, for this process and for those it starts, until this is dropped.
 ///
 /// Only Linux has such a path. Elsewhere it is the one that was opened, and so it is
-/// where `/proc` cannot be read.
+/// where `/proc` cannot be read. The log says so once.
 #[derive(Debug)]
 pub struct HeldDirectory {
     path: PathBuf,
     #[cfg(target_os = "linux")]
     _held: std::os::fd::OwnedFd,
+}
+
+fn by_name(name: &Path) -> PathBuf {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            "this process has no path of its own to a directory it holds open (Linux with a \
+             readable /proc has one), so repositories are read by their name: what is read \
+             while one is renamed can be of the repository that gets the name next"
+        );
+    });
+    name.to_path_buf()
 }
 
 impl HeldDirectory {
@@ -31,7 +43,7 @@ impl HeldDirectory {
         };
         let path = match stat(by_number.as_str()) {
             Ok(there) if is_held(there) => by_number.into(),
-            _ => name.to_path_buf(),
+            _ => by_name(name),
         };
         Ok(Self { path, _held: held })
     }
@@ -40,7 +52,7 @@ impl HeldDirectory {
     pub fn open(name: &Path) -> io::Result<Self> {
         if std::fs::metadata(name)?.is_dir() {
             Ok(Self {
-                path: name.to_path_buf(),
+                path: by_name(name),
             })
         } else {
             Err(io::ErrorKind::NotADirectory.into())

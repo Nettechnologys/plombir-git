@@ -180,6 +180,51 @@ async fn a_clone_is_of_the_repository_the_request_was_let_in_to() {
     }
 }
 
+/// A rename moves the directory first and says so in the row last. Between the two a read
+/// finds nothing, and is asked to come again: nothing is wrong with the storage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_waits_for_a_rename_under_way() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let server = Server::new().await;
+    let get = |path: &str| {
+        reqwest::Client::new()
+            .get(format!("{}{path}", server.base))
+            .bearer_auth(&server.session)
+    };
+    let ls_refs = format!("{}00010000", line("command=ls-refs"));
+    let requests = || {
+        [
+            get("/git/alice/app.git/info/refs?service=git-upload-pack"),
+            server.upload_pack(2, &ls_refs),
+            get("/api/v1/repos/alice/app/raw/file"),
+            get("/api/v1/repos/alice/app/archive/HEAD.zip"),
+            get("/api/v1/repos/alice/app/branches"),
+        ]
+        .map(|request| tokio::spawn(request.send()))
+    };
+    let rename = take(&server.root, Subject::Repository(server.ours));
+    let rename = rename.await.unwrap();
+    std::fs::rename(server.at("app"), server.at("gone")).unwrap();
+    for asked in requests() {
+        let answer = asked.await.unwrap().unwrap();
+        let url = answer.url().clone();
+        assert_eq!(answer.status(), 503, "{url}");
+        assert!(answer.headers().contains_key("retry-after"), "{url}");
+        let said = answer.text().await.unwrap();
+        assert!(said.contains("try again"), "{url}: {said}");
+    }
+
+    let asked = requests();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    call_it(&server.db, server.ours, "gone").await;
+    drop(rename);
+    for asked in asked {
+        let answer = asked.await.unwrap().unwrap();
+        assert_eq!(answer.status(), 404, "{}", answer.url());
+    }
+}
+
 /// What is left to read of an archive is read from where its beginning was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_archive_goes_on_when_its_repository_is_renamed() {

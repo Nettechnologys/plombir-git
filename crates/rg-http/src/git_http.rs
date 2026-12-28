@@ -1487,7 +1487,8 @@ pub(crate) async fn handle_info_refs(
     } else {
         None
     };
-    let directory = match hold_directory(&state.db, &repo_path, &repository).await {
+    let directory = match hold_directory(&state.db, &state.repo_root, &repo_path, &repository).await
+    {
         Ok(directory) => directory,
         Err(error) => return refused_storage(&error, actor_id),
     };
@@ -1679,13 +1680,10 @@ pub(crate) async fn handle_git_upload_pack(
             Err(refusal) => return refusal.into_response(),
         };
 
-    if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [(header::CONTENT_TYPE, "application/x-git-upload-pack-result")],
-            Body::from(git_failure_body("open repository", &e)),
-        )
-            .into_response();
+    // Before the body is taken: there may be nothing to answer it from.
+    let there = hold_directory(&state.db, &state.repo_root, &repo_path, &initial_repository);
+    if let Err(error) = there.await {
+        return refused_storage(&error, actor_id);
     }
 
     // Record fetch/clone/pull duration + count across every return path below.
@@ -1717,10 +1715,7 @@ pub(crate) async fn handle_git_upload_pack(
         Ok(staged) => staged,
         Err(not_staged) => return not_staged.answer(false).await,
     };
-    // Opened before the address is looked up again: if that still leads to the same
-    // repository, this is its directory, and stays it whatever is called so later.
-    let directory = crate::error::hold_repository_storage(&repo_path);
-    if let Err(response) = authorize_staged_git_request(
+    let repository = match authorize_staged_git_request(
         &state,
         &headers,
         &owner,
@@ -1731,9 +1726,11 @@ pub(crate) async fn handle_git_upload_pack(
     )
     .await
     {
-        return response;
-    }
-    let directory = match directory {
+        Ok((_, repository)) => repository,
+        Err(response) => return response,
+    };
+    let directory = hold_directory(&state.db, &state.repo_root, &repo_path, &repository);
+    let directory = match directory.await {
         Ok(directory) => directory,
         Err(error) => return refused_storage(&error, actor_id),
     };
