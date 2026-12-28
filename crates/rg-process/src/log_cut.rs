@@ -51,34 +51,39 @@ struct Fours {
 
 impl Fours {
     /// A table for the forms of `bytes` of values: 64 bits for each byte, of which
-    /// a form of it takes less than twenty.
+    /// the forms of it take less than forty.
     fn for_values_of(bytes: usize) -> Self {
         let bits = (bytes.max(1) * 64)
             .next_power_of_two()
-            .clamp(1 << 16, 1 << 26);
+            .clamp(1 << 20, 1 << 26);
         Self {
             bits: vec![0; bits / 64],
             shift: 64 - bits.trailing_zeros(),
         }
     }
 
-    fn place(&self, row: &[u8]) -> (usize, u64) {
+    /// The two bits of `row`: what is not in the table seldom finds both set.
+    fn places(&self, row: &[u8]) -> [(usize, u64); 2] {
         let mut key = row.len() as u64;
         for byte in row {
             key = key << 8 | u64::from(*byte);
         }
-        let bit = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift;
-        ((bit / 64) as usize, 1 << (bit % 64))
+        [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F].map(|factor| {
+            let bit = key.wrapping_mul(factor) >> self.shift;
+            ((bit / 64) as usize, 1 << (bit % 64))
+        })
     }
 
     fn insert(&mut self, row: &[u8]) {
-        let (word, bit) = self.place(row);
-        self.bits[word] |= bit;
+        for (word, bit) in self.places(row) {
+            self.bits[word] |= bit;
+        }
     }
 
     fn has(&self, row: &[u8]) -> bool {
-        let (word, bit) = self.place(row);
-        self.bits[word] & bit != 0
+        self.places(row)
+            .iter()
+            .all(|(word, bit)| self.bits[*word] & bit != 0)
     }
 
     fn insert_all_of(&mut self, text: &[u8]) {
