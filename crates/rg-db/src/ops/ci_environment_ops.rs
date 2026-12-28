@@ -5,8 +5,9 @@ use crate::entities::{
 use crate::exact;
 use crate::user_grants::{self, Target};
 use anyhow::{Context, Result};
-use sea_orm::sea_query::{Expr, Query};
+use sea_orm::sea_query::{Expr, Query, SimpleExpr};
 use sea_orm::*;
+use std::collections::HashMap;
 
 pub async fn list(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<ci_environment::Model>> {
     ci_environment::Entity::find()
@@ -22,26 +23,46 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<ci_en
         .await
         .context("db: find CI environment")
 }
-/// Where the environment was last deployed to: the address of the job that succeeded
-/// in it last, among those that left one.
-pub async fn last_address(
+/// Where each of the environments was last deployed to: the address of the job that
+/// succeeded in it last, among those that left one. An environment without such a job
+/// is not in the answer.
+///
+/// One statement that looks into the index once for each environment. Ranking their
+/// jobs would read all of them.
+pub async fn last_addresses(
     db: &impl ConnectionTrait,
-    environment_id: i64,
-) -> Result<Option<String>> {
-    let last = pipeline_job::Entity::find()
+    environment_ids: &[i64],
+) -> Result<HashMap<i64, String>> {
+    if environment_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let job = |column: pipeline_job::Column| (pipeline_job::Entity, column);
+    let of_environment = (ci_environment::Entity, ci_environment::Column::Id);
+    let last = Query::select()
+        .column(job(pipeline_job::Column::EnvironmentUrl))
+        .from(pipeline_job::Entity)
+        .and_where(Expr::col(job(pipeline_job::Column::EnvironmentId)).equals(of_environment))
+        .and_where(Expr::col(job(pipeline_job::Column::EnvironmentUrl)).is_not_null())
+        .and_where(Expr::col(job(pipeline_job::Column::FinishedAt)).is_not_null())
+        .and_where(Expr::col(job(pipeline_job::Column::Status)).eq("success"))
+        .order_by(job(pipeline_job::Column::FinishedAt), Order::Desc)
+        .order_by(job(pipeline_job::Column::Id), Order::Desc)
+        .limit(1)
+        .to_owned();
+    let last = SimpleExpr::SubQuery(None, Box::new(last.into_sub_query_statement()));
+    let found = ci_environment::Entity::find()
         .select_only()
-        .column(pipeline_job::Column::EnvironmentUrl)
-        .filter(pipeline_job::Column::EnvironmentId.eq(environment_id))
-        .filter(pipeline_job::Column::EnvironmentUrl.is_not_null())
-        .filter(pipeline_job::Column::FinishedAt.is_not_null())
-        .filter(pipeline_job::Column::Status.eq("success"))
-        .order_by_desc(pipeline_job::Column::FinishedAt)
-        .order_by_desc(pipeline_job::Column::Id)
-        .into_tuple::<Option<String>>()
-        .one(db)
+        .column(ci_environment::Column::Id)
+        .column_as(last, "address")
+        .filter(ci_environment::Column::Id.is_in(environment_ids.iter().copied()))
+        .into_tuple::<(i64, Option<String>)>()
+        .all(db)
         .await
-        .context("db: find the last address of an environment")?;
-    Ok(last.flatten())
+        .context("db: find the last addresses of environments")?;
+    let found = found.into_iter();
+    Ok(found
+        .filter_map(|(id, address)| Some((id, address?)))
+        .collect())
 }
 /// Connection-agnostic: pipeline creation resolves a job's environment inside
 /// the transaction that writes the job.

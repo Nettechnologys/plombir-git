@@ -9,8 +9,8 @@
 use rg_db::entities::{
     access_token, audit_log, ci_environment, comment_reaction, commit_status, issue, issue_comment,
     known_browser, lfs_object, milestone, mirror, mirror_sync_lease, notification, oauth_account,
-    oci_publication_lease, pr_review, protected_branch, protected_tag, pull_request, push_mirror,
-    release, repository, review_comment, wiki_page,
+    oci_publication_lease, pipeline_job, pr_review, protected_branch, protected_tag, pull_request,
+    push_mirror, release, repository, review_comment, wiki_page,
 };
 use rg_db::ops::ci_schedule_ops::{self, TickClaim};
 use rg_db::ops::comment_kind::CommentKind;
@@ -113,6 +113,79 @@ async fn fixture() -> Fixture {
         repo_id: repo.id,
         _dir: dir,
     }
+}
+
+/// The addresses of all environments of a list come in one statement: of each the one
+/// of the job that succeeded last, not of the last one that ended.
+#[tokio::test]
+async fn every_environment_has_the_address_of_its_last_success_on_every_backend() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let now = chrono::Utc::now();
+    let pipeline =
+        pipeline_ops::create_pipeline(db, fixture.repo_id, "a1", "refs/heads/main", "push", None)
+            .await
+            .expect("create a pipeline");
+    let stage = pipeline_ops::create_stage(db, pipeline.id, "build", 0)
+        .await
+        .expect("create a stage");
+    let mut ids = Vec::new();
+    for name in ["site", "docs", "never", "of a failure"] {
+        let environment = ci_environment::ActiveModel {
+            repo_id: Set(fixture.repo_id),
+            name: Set(name.to_string()),
+            protected: Set(false),
+            required_approvals: Set(0),
+            allowed_approver_ids: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        let made = ci_environment_ops::create_with_approvers(db, None, environment, Vec::new());
+        ids.push(made.await.expect("create an environment").id);
+    }
+    // The minute it ended in, how it ended and what it left.
+    for (environment, minute, status, address) in [
+        (0, Some(3), "success", Some("https://site/3")),
+        (0, Some(1), "success", Some("https://site/1")),
+        (0, Some(5), "failed", Some("https://site/5")),
+        (0, Some(6), "success", None),
+        (0, None, "running", Some("https://site/now")),
+        (1, Some(2), "success", Some("https://docs/first")),
+        (1, Some(2), "success", Some("https://docs/second")),
+        (3, Some(1), "failed", Some("https://failed/1")),
+    ] {
+        let job = pipeline_ops::create_job(
+            db, stage.id, "build", "true", None, None, None, None, None, None, false, None, None,
+            None,
+        )
+        .await
+        .expect("create a job");
+        let ended = minute.map(|minute| {
+            let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+            day.and_hms_opt(0, minute, 0).unwrap()
+        });
+        pipeline_job::ActiveModel {
+            id: Set(job.id),
+            environment_id: Set(Some(ids[environment])),
+            status: Set(status.to_string()),
+            finished_at: Set(ended),
+            environment_url: Set(address.map(str::to_owned)),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .expect("write how the job ended");
+    }
+
+    let found = ci_environment_ops::last_addresses(db, &ids).await;
+    let expected = [(ids[0], "https://site/3"), (ids[1], "https://docs/second")];
+    assert_eq!(
+        found.expect("find the addresses"),
+        expected.map(|(id, url)| (id, url.to_owned())).into()
+    );
+    let none = ci_environment_ops::last_addresses(db, &[]).await;
+    assert!(none.expect("find none").is_empty());
 }
 
 /// W18L-R3: which piece of a live log is written the database decides, for every

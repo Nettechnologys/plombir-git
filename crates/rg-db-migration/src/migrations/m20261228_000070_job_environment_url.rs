@@ -2,8 +2,9 @@
 //! job, as it came out once the last step had ended. `NULL` for a job without one,
 //! which every row is that exists when this runs.
 //!
-//! The index finds the last address of an environment (`ci_environment_ops`). MySQL
-//! has no partial index, so there it holds the jobs without an address as well.
+//! The index finds the last address of an environment (`ci_environment_ops`), past any
+//! number of jobs that failed since. MySQL has no partial index, so there it holds the
+//! jobs without an address as well.
 
 use sea_orm::DatabaseBackend;
 use sea_orm_migration::prelude::*;
@@ -21,6 +22,7 @@ fn index(backend: DatabaseBackend) -> IndexCreateStatement {
     let mut index = Index::create();
     index
         .col(PipelineJobs::EnvironmentId)
+        .col(PipelineJobs::Status)
         .col(PipelineJobs::FinishedAt);
     if backend != DatabaseBackend::MySql {
         index.and_where(Expr::col(PipelineJobs::EnvironmentUrl).is_not_null());
@@ -73,4 +75,5 @@ enum PipelineJobs {
     EnvironmentId,
     EnvironmentUrl,
     FinishedAt,
+    Status,
 }
