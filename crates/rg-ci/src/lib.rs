@@ -5808,7 +5808,9 @@ fn try_read_gitea_workflows(
                 ))
             })?;
 
-        let mut wf_config = workflow.to_ci_config(&ctx);
+        let mut wf_config = workflow.ci_config(&ctx).map_err(|reason| {
+            rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
+        })?;
 
         let run_name = workflow.render_run_name(&ctx).map_err(|reason| {
             rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))

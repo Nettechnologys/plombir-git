@@ -1782,12 +1782,15 @@ fn refuse_status_functions(expression: &str) -> std::result::Result<(), String> 
 }
 
 impl GiteaConcurrency {
-    /// What `cancel-in-progress` says, where the file has it. An expression says
-    /// nothing before [`GiteaWorkflow::resolve_cancel_in_progress`].
-    fn cancels(&self) -> Option<bool> {
-        match self.cancel_in_progress {
-            Some(CancelInProgress::Is(cancels)) => Some(cancels),
-            Some(CancelInProgress::Reads { .. }) | None => None,
+    /// What `cancel-in-progress` says, or what one that is not there means. `Err` for
+    /// an expression before [`GiteaWorkflow::resolve_cancel_in_progress`].
+    fn cancels(&self) -> std::result::Result<bool, String> {
+        match &self.cancel_in_progress {
+            Some(CancelInProgress::Is(cancels)) => Ok(*cancels),
+            Some(CancelInProgress::Reads { written, .. }) => Err(format!(
+                "concurrency.cancel-in-progress `{written}` has no value yet"
+            )),
+            None => Ok(crate::config::DEFAULT_CANCEL_IN_PROGRESS),
         }
     }
 
@@ -4138,7 +4141,10 @@ impl GiteaWorkflow {
     /// - Extracts `run` commands from steps into `script`
     /// - Maps `runs-on` labels to `tags`
     /// - Translates `container.image` to `image`
-    pub fn to_ci_config(&self, ctx: &WorkflowContext) -> CiConfig {
+    ///
+    /// `Err` for a `cancel-in-progress` that is still an expression
+    /// ([`Self::resolve_cancel_in_progress`]): whether others are canceled is not guessed.
+    pub(crate) fn ci_config(&self, ctx: &WorkflowContext) -> std::result::Result<CiConfig, String> {
         let (job_stage, max_stage) = self.compute_job_stages();
 
         // Generate stage names
@@ -4381,20 +4387,26 @@ impl GiteaWorkflow {
             );
         }
 
-        CiConfig {
-            stages: Some(stages),
-            concurrency: self.concurrency.as_ref().map(|c| {
-                let cancel_in_progress = c.cancels();
-                ConcurrencyConfig {
-                    group: c.group.clone(),
-                    cancel_in_progress: cancel_in_progress
-                        .unwrap_or(crate::config::DEFAULT_CANCEL_IN_PROGRESS),
-                }
+        let concurrency = match &self.concurrency {
+            Some(declared) => Some(ConcurrencyConfig {
+                group: declared.group.clone(),
+                cancel_in_progress: declared.cancels()?,
             }),
+            None => None,
+        };
+        Ok(CiConfig {
+            stages: Some(stages),
+            concurrency,
             jobs: job_configs,
             actions_workflow: true,
             run_name: None,
-        }
+        })
+    }
+
+    /// [`Self::ci_config`] of a workflow whose every value is known.
+    #[cfg(test)]
+    pub(crate) fn to_ci_config(&self, ctx: &WorkflowContext) -> CiConfig {
+        self.ci_config(ctx).expect("a workflow with its values")
     }
 
     /// Assign each job to a stage index via a simple BFS topological pass:
@@ -11463,6 +11475,25 @@ jobs:
         let cc = ci.concurrency.as_ref().unwrap();
         assert_eq!(cc.group, "deploy-group");
         assert!(cc.cancel_in_progress);
+    }
+
+    /// W24CI-N3: whoever forgets to give the expression its value is told so, and no run
+    /// waits where it was to cancel.
+    #[test]
+    fn a_cancel_in_progress_without_its_value_makes_no_config() {
+        let mut workflow = GiteaWorkflow::parse(
+            "on: push\nconcurrency:\n  group: deploy\n  cancel-in-progress: ${{ github.ref_name == 'main' }}\njobs:\n  ship:\n    steps:\n      - run: echo ship\n",
+        )
+        .unwrap();
+        let context = test_context();
+        let refused = workflow.ci_config(&context).unwrap_err();
+        assert!(refused.contains("has no value yet"), "{refused}");
+
+        workflow
+            .resolve_cancel_in_progress(&context, "Ship")
+            .unwrap();
+        let config = workflow.ci_config(&context).unwrap();
+        assert!(config.concurrency.is_some());
     }
 
     #[test]
