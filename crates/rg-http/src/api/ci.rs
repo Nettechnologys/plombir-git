@@ -628,15 +628,8 @@ pub async fn get_pipeline(
     if let Err(error) = attach_steps(&state.db, &mut jobs).await {
         return error.into_response();
     }
-    let pending = jobs.iter().filter(|job| job.status == "pending");
-    let pending: Vec<i64> = pending.map(|job| job.id).collect();
-    match rg_db::ops::pipeline_concurrency_ops::jobs_wait_for(&state.db, pending).await {
-        Ok(waits_for) => {
-            for job in &mut jobs {
-                job.waits_for = waits_for.get(&job.id).copied();
-            }
-        }
-        Err(error) => return AppError::from(error).into_response(),
+    if let Err(error) = attach_what_they_wait_for(&state.db, &mut jobs).await {
+        return error.into_response();
     }
     let grant = grant.as_ref().map(|Extension(grant)| grant);
     if let Err(error) = attach_gates(&state, &repo, &pipeline, &headers, grant, &mut jobs).await {
@@ -723,6 +716,23 @@ pub async fn get_pipeline(
     Json(resp).into_response()
 }
 
+/// Say of each job that waits for a concurrency group of its own whom it waits for.
+async fn attach_what_they_wait_for(
+    db: &rg_db::DatabaseConnection,
+    jobs: &mut [JobSummaryResponse],
+) -> Result<(), AppError> {
+    let pending = jobs.iter().filter(|job| job.status == "pending");
+    let pending: Vec<i64> = pending.map(|job| job.id).collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let waits_for = rg_db::ops::pipeline_concurrency_ops::jobs_wait_for(db, pending).await?;
+    for job in jobs {
+        job.waits_for = waits_for.get(&job.id).copied();
+    }
+    Ok(())
+}
+
 /// GET /api/v1/repos/:owner/:name/pipelines/:id/jobs/:job_id
 /// Get job metadata. Read the log through the bounded `/log` endpoint.
 #[utoipa::path(
@@ -763,6 +773,9 @@ pub async fn get_job(
             }
             let mut job = [JobSummaryResponse::from(j)];
             if let Err(error) = attach_steps(&state.db, &mut job).await {
+                return error.into_response();
+            }
+            if let Err(error) = attach_what_they_wait_for(&state.db, &mut job).await {
                 return error.into_response();
             }
             let grant = grant.as_ref().map(|Extension(grant)| grant);

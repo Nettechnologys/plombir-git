@@ -2564,23 +2564,30 @@ impl QueueFixture {
         .expect("nobody looked at the queue")
     }
 
-    /// Each job of a pipeline as its page shows it: name, status, what it waits for.
-    async fn shown(&self, owner: &str, id: i64) -> Vec<(String, String, Option<i64>)> {
-        let page: serde_json::Value = reqwest::Client::new()
-            .get(format!(
-                "{}/api/v1/repos/{owner}/group/pipelines/{id}",
-                self.base
-            ))
+    async fn read(&self, path: &str) -> serde_json::Value {
+        let answer = reqwest::Client::new()
+            .get(format!("{}/api/v1/repos/{path}", self.base))
             .bearer_auth(&self.token)
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        answer.json().await.unwrap()
+    }
+
+    /// Each job of a pipeline as its page shows it: name, status, what it waits for.
+    /// The job itself says the same (W24JG-N2).
+    async fn shown(&self, owner: &str, id: i64) -> Vec<(String, String, Option<i64>)> {
+        let path = format!("{owner}/group/pipelines/{id}");
+        let page = self.read(&path).await;
         let stages = page["stages"].as_array().unwrap().iter();
-        stages
+        let jobs: Vec<_> = stages
             .flat_map(|stage| stage["jobs"].as_array().unwrap())
+            .collect();
+        for job in &jobs {
+            let alone = self.read(&format!("{path}/jobs/{}", job["id"])).await;
+            assert_eq!(alone["waits_for"], job["waits_for"], "{alone}");
+        }
+        jobs.into_iter()
             .map(|job| {
                 let name = job["name"].as_str().unwrap();
                 (
