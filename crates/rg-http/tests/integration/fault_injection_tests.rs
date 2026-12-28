@@ -1397,9 +1397,11 @@ async fn a_publish_that_failed_part_way_keeps_none_of_its_files() {
     let (token, user_id) = register_full(&app.base, "pkg_part", "pkg_part@example.com").await;
     create_repo(&app.base, &token, "half-published").await;
 
+    let repo =
+        rg_core::repo::service::find_repo_by_owner_name(&app.db, "pkg_part", "half-published");
+    let repo_id = repo.await.unwrap().expect("the repository exists").id;
     let info = || rg_core::package_registry::PublishInfo {
-        owner: "pkg_part".to_string(),
-        repo: "half-published".to_string(),
+        repo_id,
         package_type: "maven".to_string(),
         name: "widget".to_string(),
         version: "1.0.0".to_string(),
@@ -2552,13 +2554,13 @@ async fn upload_lfs_object(
     (status, oid)
 }
 
-/// Everything the upload staged in the repository's LFS root, sorted.
+/// Everything the uploads left where they are staged, sorted.
 ///
 /// The staging files carry a UUID in their name, so the assertion cannot name
 /// them — it can only insist the directory is empty. That is the right shape
 /// anyway: a leak the test does not know how to name is still a leak.
-fn lfs_staging_leftovers(repo_root: &std::path::Path, owner: &str, repo: &str) -> Vec<String> {
-    let root = repo_root.join(format!("{owner}.lfs")).join(repo);
+fn lfs_staging_leftovers(repo_root: &std::path::Path) -> Vec<String> {
+    let root = rg_core::staging::StagingArea::LfsObjects.path_in(repo_root);
     let Ok(entries) = std::fs::read_dir(&root) else {
         return Vec::new();
     };
@@ -2589,7 +2591,7 @@ fn lfs_blob_path(
 /// The handler streams the request body to `.tmp_<oid>` — the full size of the
 /// object — before the service ever looks at the database. Every exit between
 /// that write and the blob store used to keep it: no row points at the file, so
-/// retention never comes back for it and the LFS root grows by one full upload
+/// retention never comes back for it and the staging grows by one full upload
 /// per failed push, with nothing in the log tying the two together.
 #[tokio::test]
 async fn an_lfs_upload_whose_row_was_never_written_leaves_no_staging_file() {
@@ -2613,7 +2615,7 @@ async fn an_lfs_upload_whose_row_was_never_written_leaves_no_staging_file() {
     fault.clear().await;
 
     assert_eq!(
-        lfs_staging_leftovers(&app.repo_root, "lfs_row", "lost-lfs-row"),
+        lfs_staging_leftovers(&app.repo_root),
         Vec::<String>::new(),
         "the failed upload kept its staging files"
     );
@@ -2676,7 +2678,7 @@ async fn an_lfs_object_the_blob_store_refused_leaves_no_staging_file() {
     app.blob_faults.heal();
 
     assert_eq!(
-        lfs_staging_leftovers(&app.repo_root, "lfs_put", "refused-lfs"),
+        lfs_staging_leftovers(&app.repo_root),
         Vec::<String>::new(),
         "the refused upload kept its staging files"
     );
@@ -2716,7 +2718,7 @@ async fn an_lfs_object_that_was_never_marked_uploaded_leaves_no_blob() {
         blob.display()
     );
     assert_eq!(
-        lfs_staging_leftovers(&app.repo_root, "lfs_mark", "unmarked-lfs"),
+        lfs_staging_leftovers(&app.repo_root),
         Vec::<String>::new(),
         "the failed upload kept its staging files"
     );

@@ -467,15 +467,12 @@ impl<'a> LfsFetcher<'a> {
     }
 
     fn spool_path(&self, oid: &str) -> std::path::PathBuf {
-        crate::lfs::service::lfs_root(
-            self.repo_root,
-            self.destination.owner,
-            self.destination.name,
-        )
-        .join(crate::staging::lfs_object_fetch_spool_name(
-            oid,
-            uuid::Uuid::new_v4(),
-        ))
+        crate::staging::StagingArea::LfsObjects
+            .path_in(self.repo_root)
+            .join(crate::staging::lfs_object_fetch_spool_name(
+                oid,
+                uuid::Uuid::new_v4(),
+            ))
     }
 }
 
@@ -1259,17 +1256,15 @@ mod tests {
         }
     }
 
-    /// Spools are named `.fetch_<oid>.<id>` beside the objects; a fetch that
-    /// finished, however it finished, leaves none of them.
+    /// A fetch that finished, however it finished, leaves none of its spools.
     fn leftover_spools(repo_root: &std::path::Path) -> Vec<String> {
-        let root = crate::lfs::service::lfs_root(repo_root, OWNER, REPO);
+        let root = crate::staging::StagingArea::LfsObjects.path_in(repo_root);
         let Ok(entries) = std::fs::read_dir(&root) else {
             return Vec::new();
         };
         entries
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".fetch_"))
             .collect()
     }
 
@@ -1546,6 +1541,10 @@ mod tests {
                 .unwrap(),
             "the object is listed, and its bytes are under a name the repository no longer has"
         );
+        // card_cd66e248dc01: nor was it received there. The next repository can
+        // have that directory.
+        let old_place = crate::lfs::service::lfs_root(dir.path(), OWNER, REPO);
+        assert!(!old_place.exists(), "a directory under the name it had");
     }
 
     #[test]

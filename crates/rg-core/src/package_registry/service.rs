@@ -57,8 +57,9 @@ pub mod package_types {
 
 /// Info needed to publish a package.
 pub struct PublishInfo {
-    pub owner: String,
-    pub repo: String,
+    /// Not by its name: an upload takes as long as it takes, and the repository
+    /// can have another one by the time it is here.
+    pub repo_id: i64,
     pub package_type: String,
     pub name: String,
     pub version: String,
@@ -85,6 +86,9 @@ pub struct PublishResult {
     pub package_id: i64,
     pub version_id: i64,
     pub existing: bool,
+    /// The `<owner>/<name>` the repository had when the files were stored.
+    #[serde(default)]
+    pub repository: String,
     /// The files this request put into a version that was already published;
     /// empty when it created the version. The version row's `author_id` names
     /// whoever published first, so these are the files nobody else answers
@@ -501,7 +505,7 @@ pub async fn publish(
     db: &DatabaseConnection,
     storage: &PackageStorage,
     repo_root: &std::path::Path,
-    mut info: PublishInfo,
+    info: PublishInfo,
     limits: &crate::storage_quota::StorageLimits,
 ) -> Result<PublishResult> {
     refuse_reserved_package_name(&info.package_type, &info.name)?;
@@ -569,37 +573,32 @@ pub async fn publish(
     let protocol_version_key =
         protocol_version_key(&info.package_type, &info.version, &protocol_variant_key);
 
-    // 1. Find or create the package registry for this repo+type
-    let repo = crate::repo::service::find_repo_by_owner_name(db, &info.owner, &info.repo)
-        .await?
-        .ok_or_else(|| not_found("repository"))?;
-    let place = crate::repo::service::keep_storage_for_upload(db, repo_root, repo.id).await?;
-    // MySQL finds it in any case. The files go where a transfer or a deletion of
-    // the repository looks for them: under the name its row has.
-    info.owner = place.owner;
-    info.repo = place.name;
+    // The files go where a transfer or a deletion of the repository looks for
+    // them: under the name its row has.
+    let place = crate::repo::service::keep_storage_for_upload(db, repo_root, info.repo_id).await?;
     let published = publish_in_place(
         db,
         storage,
         info,
         limits,
-        repo.id,
+        (&place.owner, &place.name),
         protocol_version_key,
         protocol_variant_key,
     );
     place.lock.scope(published).await
 }
 
-/// The rest of [`publish`], while the repository stays where `info` names it.
+/// The rest of [`publish`], while the repository stays at `owner` and `repo`.
 async fn publish_in_place(
     db: &DatabaseConnection,
     storage: &PackageStorage,
     mut info: PublishInfo,
     limits: &crate::storage_quota::StorageLimits,
-    repo_id: i64,
+    (owner, repo): (&str, &str),
     protocol_version_key: Option<String>,
     protocol_variant_key: String,
 ) -> Result<PublishResult> {
+    let repo_id = info.repo_id;
     if limits.repo_quota_bytes.is_some() {
         let incoming =
             bytes_the_publish_adds(db, repo_id, &info, protocol_version_key.as_deref()).await?;
@@ -608,6 +607,7 @@ async fn publish_in_place(
             .map_err(crate::storage_quota::QuotaError::into_service_error)?;
     }
 
+    // 1. Find or create the package registry for this repo+type
     let registry =
         rg_db::ops::package_registry_ops::find_or_create(db, repo_id, &info.package_type).await?;
 
@@ -660,7 +660,8 @@ async fn publish_in_place(
         // beside a wheel; NuGet pushes a symbols package next to the main one),
         // and every request after the first left no trace in storage or the
         // database.
-        added_files = add_files_to_version(db, storage, &registry, &mut info, &v).await?;
+        added_files =
+            add_files_to_version(db, storage, &registry, &mut info, (owner, repo), &v).await?;
         v
     } else {
         // 4. Store files
@@ -670,8 +671,8 @@ async fn publish_in_place(
         for (filename, artifact) in std::mem::take(&mut info.files) {
             let sf = match storage
                 .store_file(
-                    &info.owner,
-                    &info.repo,
+                    owner,
+                    repo,
                     &info.package_type,
                     &info.name,
                     &info.version,
@@ -874,6 +875,7 @@ async fn publish_in_place(
         package_id: version.package_id,
         version_id: version.id,
         existing: existing_version,
+        repository: format!("{owner}/{repo}"),
         added_files,
     })
 }
@@ -967,7 +969,7 @@ async fn rollback_publish_transaction(
 ) {
     if let Err(cleanup_error) = transaction.rollback().await {
         tracing::warn!(
-            package = %format!("{}/{}", info.owner, info.repo),
+            repo_id = info.repo_id,
             package_type = %info.package_type,
             name = %info.name,
             version = %info.version,
@@ -997,7 +999,7 @@ async fn discard_stored_files(
     for file in stored_files {
         if let Err(cleanup_error) = storage.discard_uncommitted_file(file).await {
             tracing::warn!(
-                package = %format!("{}/{}", info.owner, info.repo),
+                repo_id = info.repo_id,
                 package_type = %info.package_type,
                 name = %info.name,
                 version = %info.version,
@@ -1033,6 +1035,7 @@ async fn add_files_to_version(
     storage: &PackageStorage,
     registry: &rg_db::entities::package_registry::Model,
     info: &mut PublishInfo,
+    (owner, repo): (&str, &str),
     version: &rg_db::entities::package_version::Model,
 ) -> Result<Vec<AddedFile>> {
     let published = rg_db::ops::package_file_ops::list_by_version(db, version.id).await?;
@@ -1053,8 +1056,8 @@ async fn add_files_to_version(
     for (filename, artifact) in std::mem::take(&mut info.files) {
         let stored = match storage
             .store_file(
-                &info.owner,
-                &info.repo,
+                owner,
+                repo,
                 &info.package_type,
                 &info.name,
                 &info.version,

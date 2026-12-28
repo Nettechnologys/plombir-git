@@ -622,9 +622,10 @@ fn resolve_publish_info(
 pub async fn publish(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
-    Path((owner, name, pkg_type)): Path<(String, String, String)>,
+    Path((_, _, pkg_type)): Path<(String, String, String)>,
     Query(query): Query<PublishPackageQuery>,
     headers: axum::http::HeaderMap,
     body: Body,
@@ -635,7 +636,14 @@ pub async fn publish(
         Err(response) => return response,
     };
     publish_package(
-        state, user_id, &headers, owner, name, pkg_type, query, filename, body,
+        state,
+        user_id,
+        &headers,
+        repository.id,
+        pkg_type,
+        query,
+        filename,
+        body,
     )
     .await
 }
@@ -697,7 +705,8 @@ fn package_multipart_error(
 pub async fn pypi_legacy_upload(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
     Path((owner, name)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
@@ -801,8 +810,7 @@ pub async fn pypi_legacy_upload(
         state,
         user_id,
         &headers,
-        owner,
-        name,
+        repository.id,
         "pypi".to_string(),
         query,
         filename,
@@ -823,8 +831,7 @@ async fn publish_package(
     state: AppState,
     user_id: i64,
     headers: &axum::http::HeaderMap,
-    owner: String,
-    name: String,
+    repo_id: i64,
     pkg_type: String,
     query: PublishPackageQuery,
     filename: String,
@@ -834,8 +841,7 @@ async fn publish_package(
         state,
         user_id,
         headers,
-        owner,
-        name,
+        repo_id,
         pkg_type,
         query,
         filename,
@@ -859,8 +865,7 @@ async fn publish_package_with_extra_files(
     state: AppState,
     user_id: i64,
     headers: &axum::http::HeaderMap,
-    owner: String,
-    name: String,
+    repo_id: i64,
     pkg_type: String,
     query: PublishPackageQuery,
     filename: String,
@@ -954,8 +959,7 @@ async fn publish_package_with_extra_files(
         state,
         user_id,
         headers,
-        owner,
-        name,
+        repo_id,
         pkg_type,
         query,
         files,
@@ -970,8 +974,7 @@ async fn persist_package(
     state: AppState,
     user_id: i64,
     headers: &axum::http::HeaderMap,
-    owner: String,
-    name: String,
+    repo_id: i64,
     pkg_type: String,
     query: PublishPackageQuery,
     files: Vec<(String, PackageArtifact)>,
@@ -993,15 +996,13 @@ async fn persist_package(
         rg_core::package_registry::PackageStorage::from_backend(state.blob_storage.clone());
 
     // Kept for the journal: `info` moves into the publish below.
-    let coordinates = PublishedCoordinates {
-        repo: format!("{owner}/{name}"),
-        pkg_type: pkg_type.clone(),
-        pkg_name: resolved.name.clone(),
-        version: resolved.version.clone(),
-    };
+    let (published_type, pkg_name, version) = (
+        pkg_type.clone(),
+        resolved.name.clone(),
+        resolved.version.clone(),
+    );
     let info = rg_core::package_registry::PublishInfo {
-        owner,
-        repo: name,
+        repo_id,
         package_type: pkg_type,
         name: resolved.name,
         version: resolved.version,
@@ -1026,6 +1027,12 @@ async fn persist_package(
     {
         Ok(result) => {
             if !result.added_files.is_empty() {
+                let coordinates = PublishedCoordinates {
+                    repo: result.repository,
+                    pkg_type: published_type,
+                    pkg_name,
+                    version,
+                };
                 record_added_package_files(
                     &state,
                     user_id,
@@ -1144,9 +1151,9 @@ async fn record_added_package_files(
 pub async fn publish_npm(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
-    Path((owner, name)): Path<(String, String)>,
     Query(query): Query<PublishPackageQuery>,
     headers: axum::http::HeaderMap,
     body: Body,
@@ -1160,8 +1167,7 @@ pub async fn publish_npm(
         state,
         user_id,
         &headers,
-        owner,
-        name,
+        repository.id,
         "npm".to_string(),
         query,
         filename,
@@ -1336,8 +1342,7 @@ pub async fn publish_npm_packument(
         state,
         user_id,
         &headers,
-        owner,
-        repo,
+        repository.id,
         "npm".to_string(),
         query,
         files,

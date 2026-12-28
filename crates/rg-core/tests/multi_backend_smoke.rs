@@ -6502,8 +6502,7 @@ async fn npm_package_changes_are_serialized_and_whole() {
     let storage = PackageStorage::new(directory.path());
     let publish = |version: &str| {
         let info = PublishInfo {
-            owner: owner_name.clone(),
-            repo: repo_name.clone(),
+            repo_id: repo.id,
             package_type: "npm".into(),
             name: "smoke".into(),
             version: version.into(),

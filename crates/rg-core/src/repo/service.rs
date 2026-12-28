@@ -464,6 +464,21 @@ pub async fn repository_identity(
     Ok((owner, repository.name))
 }
 
+/// Under which `<owner>/<name>` repository `repo_id` is now, and `None` when it is
+/// deleted. For whoever works on it longer than one request takes: it may be
+/// renamed meanwhile, and the next repository can take the name.
+pub async fn current_address(
+    db: &DatabaseConnection,
+    repo_id: i64,
+) -> Result<Option<(String, String)>> {
+    let repository = repo_ops::find_by_id(db, repo_id).await?;
+    let Some(repository) = repository.filter(|repository| repository.deleted_at.is_none()) else {
+        return Ok(None);
+    };
+    let owner = repository_namespace_name(db, repository.owner_id, repository.org_id).await?;
+    Ok(Some((owner, repository.name)))
+}
+
 /// Where a repository keeps what it stores, for as long as this is held.
 pub struct StorageInPlace {
     /// Shared with others who work on what the repository stores. Whoever wants
@@ -9146,8 +9161,7 @@ mod repository_deletion_tests {
             &package_storage,
             &repo_root,
             crate::package_registry::PublishInfo {
-                owner: "transfer-source".to_string(),
-                repo: "portable".to_string(),
+                repo_id: repository.id,
                 package_type: "generic".to_string(),
                 name: "widget".to_string(),
                 version: "1.0.0".to_string(),

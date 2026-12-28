@@ -243,9 +243,9 @@ pub(crate) async fn split_cargo_publish_frame(
 pub async fn cargo_publish_new(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
-    Path((owner, name)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
     body: Body,
 ) -> axum::response::Response {
@@ -377,8 +377,7 @@ pub async fn cargo_publish_new(
         state,
         user_id,
         &headers,
-        owner,
-        name,
+        repository.id,
         "cargo".to_string(),
         query,
         vec![(filename, archive)],

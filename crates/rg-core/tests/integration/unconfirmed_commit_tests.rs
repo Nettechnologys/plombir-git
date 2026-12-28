@@ -547,9 +547,8 @@ async fn a_package_keeps_its_files_until_its_commit_is_known() {
     use rg_core::package_registry::service::{publish, PublishInfo};
     use rg_core::package_registry::storage::PackageStorage;
 
-    let info = |author_id: i64, filename: &str| PublishInfo {
-        owner: OWNER.to_string(),
-        repo: REPO.to_string(),
+    let info = |repo_id: i64, author_id: i64, filename: &str| PublishInfo {
+        repo_id,
         package_type: "generic".to_string(),
         name: "tool".to_string(),
         version: "1.0.0".to_string(),
@@ -571,7 +570,7 @@ async fn a_package_keeps_its_files_until_its_commit_is_known() {
                 &instance.db,
                 &packages,
                 &instance.root,
-                info(instance.owner_id, "first.bin"),
+                info(instance.repo_id, instance.owner_id, "first.bin"),
                 &limits,
             )
             .await
@@ -586,7 +585,7 @@ async fn a_package_keeps_its_files_until_its_commit_is_known() {
             &instance.db,
             &packages,
             &instance.root,
-            info(instance.owner_id, "tool.bin"),
+            info(instance.repo_id, instance.owner_id, "tool.bin"),
             &limits,
         )
         .await
@@ -711,8 +710,7 @@ async fn a_deletion_that_did_not_commit_puts_the_bytes_back() {
         &packages,
         &instance.root,
         PublishInfo {
-            owner: OWNER.to_string(),
-            repo: REPO.to_string(),
+            repo_id: instance.repo_id,
             package_type: "generic".to_string(),
             name: "tool".to_string(),
             version: "1.0.0".to_string(),
@@ -955,8 +953,7 @@ async fn a_running_server_settles_what_a_lost_commit_left() {
                     &PackageStorage::new(&instance.root),
                     &instance.root,
                     PublishInfo {
-                        owner: OWNER.to_string(),
-                        repo: REPO.to_string(),
+                        repo_id: instance.repo_id,
                         package_type: "generic".to_string(),
                         name: "tool".to_string(),
                         version: "1.0.0".to_string(),

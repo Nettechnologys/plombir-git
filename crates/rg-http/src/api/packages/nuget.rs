@@ -46,9 +46,9 @@ pub(crate) async fn decode_nuget_push(
 pub async fn nuget_publish(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
-    Path((owner, name)): Path<(String, String)>,
     Query(query): Query<PublishPackageQuery>,
     request: axum::extract::Request,
 ) -> axum::response::Response {
@@ -93,8 +93,7 @@ pub async fn nuget_publish(
         state,
         user_id,
         &headers,
-        owner,
-        name,
+        repository.id,
         "nuget".to_string(),
         query,
         filename,

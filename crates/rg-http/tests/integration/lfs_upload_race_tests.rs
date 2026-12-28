@@ -45,7 +45,7 @@ async fn upload_href(base: &str, token: &str, payload: &[u8]) -> String {
         .to_string()
 }
 
-/// Every upload spool in the repository's LFS directory, with its size.
+/// Every upload spool in the directory they are in, with its size.
 fn spools(lfs_dir: &std::path::Path) -> Vec<(String, u64)> {
     let Ok(entries) = std::fs::read_dir(lfs_dir) else {
         return Vec::new();
@@ -78,7 +78,7 @@ async fn a_failing_concurrent_upload_cannot_corrupt_or_delete_the_good_one() {
     let href = upload_href(&base, &owner, &good).await;
     let url = reqwest::Url::parse(&href).unwrap();
     let path_and_query = format!("{}?{}", url.path(), url.query().unwrap());
-    let lfs_dir = repo_root.join(format!("{OWNER}.lfs")).join(REPO);
+    let lfs_dir = rg_core::staging::StagingArea::LfsObjects.path_in(&repo_root);
 
     // A: the good upload, sent by hand so it can stop half-way.
     let address = base.trim_start_matches("http://").to_string();

@@ -13,7 +13,10 @@
 use std::path::Path;
 
 use rg_core::deletion_recovery::RecoveryWatch;
-use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, Set};
+use sea_orm::{
+    ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait as _, EntityTrait as _,
+    QueryFilter as _, Set,
+};
 use sha2::Digest as _;
 
 use crate::common::{
@@ -838,6 +841,7 @@ async fn arrives_under(spool: &Path) {
 const PAYLOAD: &[u8] = b"stored beside a rename";
 /// Where the test server keeps the layers that are arriving, from its repositories.
 const ARRIVING_LAYERS: &str = "../oci-storage/oci-uploads";
+const ARRIVING_LFS_OBJECTS: &str = ".tmp/lfs-objects";
 
 fn layer_digest() -> String {
     format!("sha256:{}", hex::encode(sha2::Sha256::digest(PAYLOAD)))
@@ -1013,7 +1017,233 @@ async fn renamed_while_arriving(what: Uploaded, spool: &str) {
 
 #[tokio::test]
 async fn a_repository_is_renamed_while_an_lfs_object_is_still_arriving() {
-    renamed_while_arriving(Uploaded::LfsObject, &format!("{OWNER}.lfs")).await;
+    renamed_while_arriving(Uploaded::LfsObject, ARRIVING_LFS_OBJECTS).await;
+}
+
+/// card_cd66e248dc01: it was looked for by the name it had come with, once it was
+/// here, and the answer was a 404.
+#[tokio::test]
+async fn a_repository_is_renamed_while_a_package_is_still_arriving() {
+    renamed_while_arriving(Uploaded::Package, ".tmp/package-uploads").await;
+}
+
+/// The journal names the repository a file was added to as it is called then.
+#[tokio::test]
+async fn a_package_file_added_across_a_rename_is_journalled_under_the_new_name() {
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let publish = |file: &str| {
+        let path = "app/packages/generic/publish?name=sample&version=1.0.0";
+        let disposition = format!("attachment; filename=\"{file}\"");
+        fixture
+            .api(reqwest::Method::POST, path)
+            .header(reqwest::header::CONTENT_DISPOSITION, disposition)
+    };
+    let first = publish("first.bin").body("first").send().await.unwrap();
+    assert_eq!(first.status(), 201);
+    let (sender, body) = SlowBody::new();
+    let second = publish("second.bin").body(body);
+    let second = tokio::spawn(async move { second.send().await.unwrap() });
+    sender.send(b"sec");
+    arrives_under(&fixture.app.repo_root.join(".tmp/package-uploads")).await;
+    assert_eq!(fixture.rename("app", "moved").await, 200);
+    sender.send(b"ond");
+    drop(sender);
+    assert_eq!(second.await.unwrap().status(), 200);
+
+    let added = rg_db::entities::audit_log::Entity::find()
+        .filter(rg_db::entities::audit_log::Column::Action.eq("package.file.add"))
+        .all(&fixture.app.db)
+        .await
+        .unwrap();
+    let named: Vec<_> = added
+        .iter()
+        .map(|row| row.resource_name.as_deref())
+        .collect();
+    assert_eq!(named, [Some("mover/moved/sample@1.0.0")]);
+}
+
+/// card_cd66e248dc01: a client that gives up after a rename. What had arrived was
+/// deleted where it no longer was, and stayed until the next start.
+#[tokio::test]
+async fn an_lfs_object_that_never_arrived_leaves_nothing_after_a_rename() {
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let (sender, body) = SlowBody::new();
+    let address = fixture.lfs_address("app", "upload", PAYLOAD).await;
+    let upload = fixture.client.put(address).body(body);
+    let upload = tokio::spawn(async move { upload.send().await });
+    sender.send(&PAYLOAD[..7]);
+    let spools = || files_named(&fixture.app.repo_root, ".tmp_");
+    let arrived = eventually(|| !spools().is_empty()).await;
+    assert!(arrived, "the server never began to take the body");
+    assert_eq!(fixture.rename("app", "moved").await, 200);
+
+    let broken = std::io::Error::other("the client gives up");
+    sender.0.send(Err(broken)).unwrap();
+    assert!(upload.await.unwrap().is_err());
+    let gone = eventually(|| spools().is_empty()).await;
+    assert!(gone, "left behind: {:?}", spools());
+}
+
+async fn eventually(mut is_so: impl FnMut() -> bool) -> bool {
+    let wait = async {
+        while !is_so() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let limit = std::time::Duration::from_secs(20);
+    tokio::time::timeout(limit, wait).await.is_ok()
+}
+
+/// The files under `root` whose names begin with `prefix`.
+fn files_named(root: &Path, prefix: &str) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let paths = entries.filter_map(|entry| Some(entry.ok()?.path()));
+    paths
+        .flat_map(
+            |path| match path.file_name().and_then(|name| name.to_str()) {
+                _ if path.is_dir() => files_named(&path, prefix),
+                Some(name) if name.starts_with(prefix) => vec![path],
+                _ => Vec::new(),
+            },
+        )
+        .collect()
+}
+
+impl Fixture {
+    /// Begin to upload a layer to `app`, and answer with the id of the session.
+    async fn begin_a_layer(&self) -> String {
+        let started = self
+            .client
+            .post(format!("{}/v2/{OWNER}/app/blobs/uploads/", self.app.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(started.status(), 202);
+        let location = started.headers()[reqwest::header::LOCATION].to_str();
+        let (_, session) = location.unwrap().rsplit_once('/').unwrap();
+        session.to_string()
+    }
+
+    fn session(
+        &self,
+        method: reqwest::Method,
+        repo: &str,
+        session: &str,
+    ) -> reqwest::RequestBuilder {
+        let base = &self.app.base;
+        self.client
+            .request(
+                method,
+                format!("{base}/v2/{OWNER}/{repo}/blobs/uploads/{session}"),
+            )
+            .bearer_auth(&self.token)
+    }
+
+    fn staging_of(&self, repo: &str, session: &str) -> std::path::PathBuf {
+        let layers = self.app.repo_root.join(ARRIVING_LAYERS);
+        layers.join(OWNER).join(repo).join(session).join("data")
+    }
+}
+
+/// How often this process, the server in it included, has `path` open.
+#[cfg(target_os = "linux")]
+fn times_open(path: &Path) -> usize {
+    let path = path.canonicalize().unwrap();
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|open| *open == path)
+        .count()
+}
+
+/// card_cd66e248dc01: a request that waits for the one before it has the staging
+/// file open. A rename meanwhile takes both along.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_chunk_that_waited_across_a_rename_is_taken() {
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let session = fixture.begin_a_layer().await;
+    let staging = fixture.staging_of("app", &session);
+    let before = std::fs::File::open(&staging).unwrap();
+    before.lock().unwrap();
+    let chunk = fixture
+        .session(reqwest::Method::PATCH, "app", &session)
+        .body(PAYLOAD);
+    let chunk = tokio::spawn(async move { chunk.send().await.unwrap() });
+    let waits = eventually(|| times_open(&staging) == 2).await;
+    assert!(waits, "the server never opened the staging file");
+
+    assert_eq!(fixture.rename("app", "moved").await, 200);
+    drop(before);
+    let chunk = chunk.await.unwrap();
+    let status = chunk.status();
+    assert_eq!(status, 202, "{}", chunk.text().await.unwrap());
+    let finished = fixture
+        .session(reqwest::Method::PUT, "moved", &session)
+        .query(&[("digest", layer_digest())])
+        .send()
+        .await
+        .unwrap();
+    Uploaded::Layer.assert_moved_along(&fixture, finished).await;
+}
+
+/// The same without an order: whatever a request finds between two renames, the
+/// staging file is there, or the name is not. Neither is a failure of the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_request_of_an_upload_fails_because_of_a_rename() {
+    let fixture = Fixture::new().await;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let session = fixture.begin_a_layer().await;
+    let first = fixture
+        .session(reqwest::Method::PATCH, "app", &session)
+        .body(PAYLOAD);
+    assert_eq!(first.send().await.unwrap().status(), 202);
+
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let ask = |again: bool| {
+        let (fixture, session, over) = (&fixture, &session, &over);
+        async move {
+            let mut taken = 0;
+            while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                for repo in ["app", "moved"] {
+                    let request = if again {
+                        fixture
+                            .session(reqwest::Method::PATCH, repo, session)
+                            .header(reqwest::header::CONTENT_RANGE, "0-6")
+                            .body(&PAYLOAD[..7])
+                    } else {
+                        fixture.session(reqwest::Method::GET, repo, session)
+                    };
+                    let answer = request.send().await.unwrap();
+                    let status = answer.status().as_u16();
+                    let said = answer.text().await.unwrap();
+                    // The last two are the answers to a name nobody has.
+                    assert!(matches!(status, 202 | 204 | 401 | 404), "{status} {said}");
+                    taken += usize::from(status < 300);
+                }
+            }
+            taken
+        }
+    };
+    let renames = async {
+        for round in 0..40 {
+            let (from, to) = [("app", "moved"), ("moved", "app")][round % 2];
+            // Refused while a request that opens the file keeps it in place.
+            let renamed = async { while fixture.rename(from, to).await != 200 {} };
+            let limit = std::time::Duration::from_secs(20);
+            let renamed = tokio::time::timeout(limit, renamed).await;
+            renamed.expect("the repository was never renamed");
+        }
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+    };
+    let (_, a, b, c, d) = tokio::join!(renames, ask(false), ask(true), ask(false), ask(true));
+    assert!(a + b + c + d > 0, "no request found the session");
 }
 
 #[tokio::test]

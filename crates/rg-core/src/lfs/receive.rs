@@ -10,7 +10,8 @@
 //!    the one the batch registered, the repository's storage budget, and hands
 //!    the file to [`store_object_in_place`] — or retires it.
 //!
-//! The repository can be renamed while an object arrives. What has arrived is
+//! The repository can be renamed while an object arrives. The spool is not in a
+//! directory of the repository, so it stays where it is. What has arrived is
 //! stored where the repository is by then, and keeps it there meanwhile.
 //!
 //! Both tell [`UploadActivity`] that the repository is being uploaded to: a push
@@ -22,13 +23,15 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use sea_orm::DatabaseConnection;
 use sha2::{Digest, Sha256};
+use tempfile::TempPath;
 use tokio::io::AsyncWriteExt;
 
 use crate::blob_storage::BlobStorage;
 use crate::lfs::activity::UploadActivity;
-use crate::lfs::service::{spool_in_place, store_object_in_place};
+use crate::lfs::service::store_object_in_place;
 use crate::platform::fs::{discard_file_async, path_error, LFS_STORAGE_HINT};
 use crate::repo::service::{keep_objects_for_upload, StorageInPlace};
+use crate::staging::{lfs_object_spool_name, StagingArea};
 
 /// An upload longer than the ceiling its spool was opened with.
 #[derive(Debug, thiserror::Error)]
@@ -37,34 +40,32 @@ pub struct LfsObjectTooLarge {
     pub max_bytes: usize,
 }
 
-/// Where one upload of `oid` is spooled: a name of its own under the
-/// repository's LFS root, so two uploads of the same object never write — or
-/// delete — each other's file.
-pub fn spool_path(lfs_root: &Path, oid: &str) -> PathBuf {
-    lfs_root.join(crate::staging::lfs_object_spool_name(
-        oid,
-        uuid::Uuid::new_v4(),
-    ))
+/// Where one upload of `oid` is spooled: a name of its own, so two uploads of the
+/// same object never write — or delete — each other's file.
+pub fn spool_path(repo_root: &Path, oid: &str) -> PathBuf {
+    StagingArea::LfsObjects
+        .path_in(repo_root)
+        .join(lfs_object_spool_name(oid, uuid::Uuid::new_v4()))
 }
 
 /// An upload being written to its spool, measured and hashed as it goes.
 ///
-/// A spool that fails or is abandoned must be [`discard`](Self::discard)ed:
-/// the file is this upload's alone, and nothing else will remove it before
-/// the startup sweep.
+/// The file is this upload's alone, and goes with it. [`discard`](Self::discard)
+/// says so when that does not work; an upload whose request is dropped cannot.
 pub struct ObjectSpool {
     file: tokio::fs::File,
-    path: PathBuf,
+    path: TempPath,
     written: usize,
     max_bytes: usize,
     hasher: Sha256,
     activity: Arc<UploadActivity>,
 }
 
-/// A complete spool: the file, its length and the SHA-256 of its bytes.
+/// A complete spool: the file, its length and the SHA-256 of its bytes. The file
+/// goes with this.
 #[derive(Debug)]
 pub struct SpooledObject {
-    pub path: PathBuf,
+    pub path: TempPath,
     pub written: usize,
     pub sha256: String,
 }
@@ -81,6 +82,7 @@ impl ObjectSpool {
             .open(&path)
             .await
             .map_err(|error| staging_error(&path, &error))?;
+        let path = TempPath::try_from_path(&path).map_err(|error| staging_error(&path, &error))?;
         Ok(Self {
             file,
             path,
@@ -171,7 +173,7 @@ pub async fn accept_spooled(
     storage: &dyn BlobStorage,
     limits: &crate::storage_quota::StorageLimits,
     target: UploadTarget<'_>,
-    mut spooled: SpooledObject,
+    spooled: SpooledObject,
 ) -> Result<()> {
     let UploadTarget {
         repo_root, repo_id, ..
@@ -184,7 +186,6 @@ pub async fn accept_spooled(
             return Err(error);
         }
     };
-    spooled.path = spool_in_place(repo_root, &place, &spooled.path).await;
     let accepted = accept_in_place(db, storage, limits, target, &place, spooled);
     place.lock.scope(accepted).await
 }
@@ -276,6 +277,24 @@ mod tests {
         assert!(error.downcast_ref::<LfsObjectTooLarge>().is_some());
         spool.discard().await;
         assert!(!path.exists(), "a refused spool was left behind");
+    }
+
+    /// A client that goes away drops its request wherever that is.
+    #[tokio::test]
+    async fn a_spool_goes_with_the_request_that_was_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("spool");
+        for finished in [false, true] {
+            let mut spool = ObjectSpool::create(path.clone(), 4, 1).await.unwrap();
+            spool.write(b"123").await.unwrap();
+            assert!(path.exists());
+            if finished {
+                drop(spool.finish().await.unwrap());
+            } else {
+                drop(spool);
+            }
+            assert!(!path.exists(), "left behind, finished: {finished}");
+        }
     }
 
     #[tokio::test]

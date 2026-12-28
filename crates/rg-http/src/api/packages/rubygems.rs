@@ -744,9 +744,9 @@ fn binary_document(document: Vec<u8>) -> Response {
 pub async fn rubygems_push(
     State(state): State<AppState>,
     RepoWrite {
-        actor_id: user_id, ..
+        actor_id: user_id,
+        repo: repository,
     }: RepoWrite,
-    Path((owner, name)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
     body: Body,
 ) -> axum::response::Response {
@@ -801,8 +801,7 @@ pub async fn rubygems_push(
         state,
         user_id,
         &headers,
-        owner,
-        name,
+        repository.id,
         "rubygems".to_string(),
         PublishPackageQuery {
             name: Some(gem_name.clone()),
