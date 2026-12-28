@@ -959,7 +959,7 @@ async fn a_pull_request_from_a_branch_left_out_of_its_push_can_have_it_run() {
         None,
         None,
         h.repo_id,
-        started.triggered_by,
+        started.triggered_by.into(),
         &left_out,
     )
     .await
