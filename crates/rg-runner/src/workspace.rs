@@ -282,18 +282,22 @@ pub(crate) fn prepare_directories(
     prepare_directories_in(&cleanup_root(), state_permissions)
 }
 
+/// [`prepare_directories`] while the runner runs. Whatever clears a `/tmp` of what
+/// is old may have deleted them since, and then anybody may make them.
+pub(crate) async fn see_directories(
+    state_permissions: rg_process::StateCreationPermissions,
+) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || prepare_directories(state_permissions)).await?
+}
+
 fn prepare_directories_in(
     temp_root: &Path,
     state_permissions: rg_process::StateCreationPermissions,
 ) -> anyhow::Result<()> {
-    let own = Path::new(RUNNER_DIRECTORY);
     crate::own_directory::make_own(
         temp_root,
-        &[
-            own,
-            &own.join(JOBS_DIRECTORY),
-            &own.join(TOOL_CACHES_DIRECTORY),
-        ],
+        RUNNER_DIRECTORY,
+        &[JOBS_DIRECTORY, TOOL_CACHES_DIRECTORY],
         state_permissions == rg_process::StateCreationPermissions::GroupWritable,
     )
 }
@@ -330,9 +334,17 @@ pub(crate) async fn sweep_stale_job_entries(
 /// [`sweep_stale_job_entries`] every few hours, for as long as this is polled: a
 /// runner may go on for months, and nothing else comes back for these files. The
 /// tool caches too, which otherwise wait for a job that uses one.
-pub(crate) async fn keep_sweeping(mut unremoved: Unremoved, most: Option<u64>) {
+pub(crate) async fn keep_sweeping(
+    mut unremoved: Unremoved,
+    state_permissions: rg_process::StateCreationPermissions,
+    most: Option<u64>,
+) {
     loop {
         tokio::time::sleep(STALE_JOB_ENTRIES_ASKED_EVERY).await;
+        if let Err(error) = see_directories(state_permissions).await {
+            tracing::warn!(error = %format!("{error:#}"), "nothing left behind is deleted");
+            continue;
+        }
         sweep_stale_job_entries(STALE_JOB_ENTRY_AGE, &mut unremoved).await;
         let root = cleanup_root().join(RUNNER_DIRECTORY);
         let swept = tokio::task::spawn_blocking(move || {

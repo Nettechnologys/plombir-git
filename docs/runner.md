@@ -214,6 +214,8 @@ Runners of several accounts on one machine need a `TMPDIR` of their own each. A
 runner starts only where `plombir-git-runner` in it, and `jobs` and `tool-caches`
 in that, belong to its own account and not everybody may write to them: whoever
 writes there decides what its jobs run. Otherwise it names the directory and ends.
+It looks again before each job, because something may clear `/tmp` meanwhile: a job
+for which they are not its own fails, and its log says which one is not.
 Where the group may write, as an account with the umask `002` leaves it, the group
 loses that right and the runner starts, unless
 [`state_permissions`](#runnertoml) is `"group-writable"`: then it keeps it. A runner in a container

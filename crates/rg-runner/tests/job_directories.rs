@@ -347,6 +347,25 @@ fn a_new_branch_begins_with_the_tools_of_the_default_one() {
     assert_eq!(found, ["20\n", "20 22\n", "20\n"]);
 }
 
+/// card_1bb5154673ff: what the runner saw when it started may be another directory a
+/// week later. It looks before each job, and goes on once they are its own again.
+#[test]
+fn a_job_does_not_run_where_everybody_may_write_by_now() {
+    let root = tempfile::tempdir().unwrap();
+    let main = "refs/heads/main";
+    let own = "$ROOT/tmp/plombir-git-runner";
+    let jobs = [
+        format!(r#"echo first >> "$ROOT/ran"; chmod 777 "{own}""#),
+        r#"echo second >> "$ROOT/ran""#.to_string(),
+    ]
+    .map(|script| job(main, "push", &[&script]));
+    let (ends, logs) = done(root.path(), jobs.into());
+    assert_eq!(ends, ["success", "failed"], "{logs}");
+    assert!(logs.contains("every account of this machine"), "{logs}");
+    let ran = std::fs::read_to_string(root.path().join("ran")).unwrap();
+    assert_eq!(ran, "first\n");
+}
+
 /// card_5e618eeab68f: the caches of all branches have one limit. The branch no job
 /// was for lately loses its tools, and the default one keeps them.
 #[test]

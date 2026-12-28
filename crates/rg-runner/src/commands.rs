@@ -515,6 +515,8 @@ pub struct JobRules {
     /// What the tool caches of all refs may take on this machine together; `None`
     /// is no limit.
     pub tool_caches_max_bytes: Option<u64>,
+    /// Whether the group may write to the directories of this runner.
+    pub state_permissions: rg_process::StateCreationPermissions,
 }
 
 impl From<rg_process::docker_job::JobLimits> for JobRules {
@@ -694,12 +696,13 @@ pub async fn cmd_run(command: RunCommand) -> Result<()> {
             limits: job_limits,
             containers_only,
             tool_caches_max_bytes,
+            state_permissions,
         },
         shutdown_requested(),
     );
     tokio::select! {
         () = jobs => {}
-        () = keep_sweeping(unremoved, tool_caches_max_bytes) => {}
+        () = keep_sweeping(unremoved, state_permissions, tool_caches_max_bytes) => {}
     }
 
     Ok(())
@@ -1089,6 +1092,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
         limits,
         containers_only,
         tool_caches_max_bytes,
+        state_permissions,
     } = rules.into();
     let job_limits = &limits;
     let held = &*held;
@@ -1168,15 +1172,18 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         return;
                     }
 
-                    let workspace =
-                        match download_workspace(client, server, runner_id, claimed, token).await {
-                            Ok(workspace) => workspace,
-                            Err(error) => {
-                                let log = format!("Failed to prepare job workspace: {error}");
-                                end_job(&log, JobEnd::failed()).await;
-                                return;
-                            }
-                        };
+                    let workspace = async {
+                        crate::workspace::see_directories(state_permissions).await?;
+                        download_workspace(client, server, runner_id, claimed, token).await
+                    };
+                    let workspace = match workspace.await {
+                        Ok(workspace) => workspace,
+                        Err(error) => {
+                            let log = format!("Failed to prepare job workspace: {error}");
+                            end_job(&log, JobEnd::failed()).await;
+                            return;
+                        }
+                    };
 
                     // Execute in the exact commit snapshot assigned by the server.
                     let script_str = job.script.join("\n");
