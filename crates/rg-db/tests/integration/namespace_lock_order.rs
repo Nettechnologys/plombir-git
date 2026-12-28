@@ -226,6 +226,15 @@ impl Transfer {
         .await
     }
 
+    /// [`Self::commit`] as the server calls it: begun again when the database ends
+    /// it in favour of another transaction, of whichever test that may be.
+    async fn commit_as_served(
+        &self,
+        db: &DatabaseConnection,
+    ) -> anyhow::Result<TransferOwnerOutcome> {
+        rg_db::contention::retry_transaction("transfer a repository", || self.commit(db)).await
+    }
+
     /// Whether `step` was admitted.
     async fn run(&self, db: &DatabaseConnection, step: Step) -> anyhow::Result<bool> {
         Ok(match step {
@@ -718,7 +727,7 @@ async fn a_transfer_into_an_organization_names_its_current_owner() {
         RemoveOrgMemberOutcome::Removed
     );
 
-    let outcome = transfer.commit(&db).await.unwrap();
+    let outcome = transfer.commit_as_served(&db).await.unwrap();
     let TransferOwnerOutcome::Transferred(moved) = outcome else {
         panic!("a transfer into an open organization was refused: {outcome:?}");
     };
@@ -772,7 +781,7 @@ async fn a_transfer_into_an_organization_outlives_its_former_owner() {
     assert!(user_ops::delete_by_id(&db, fixture.recorded).await.unwrap());
 
     let outcome = transfer
-        .commit(&db)
+        .commit_as_served(&db)
         .await
         .expect("the organization is open, whoever used to own it");
     assert!(
