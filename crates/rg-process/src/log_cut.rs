@@ -408,6 +408,33 @@ mod tests {
         }
     }
 
+    /// A place may be taken for occupied that is not, and a log of nothing but lines
+    /// of a secret has two places in each to be cut at. The token of a job is another
+    /// one each time, and must not happen to occupy both.
+    #[test]
+    fn a_log_of_nothing_but_a_secret_is_cut_between_its_lines() {
+        let line = "super-secret-value\n";
+        let text = line.repeat(20);
+        let mut state = 0_u64;
+        let mut hidden = 0;
+        for _ in 0..500 {
+            let token: Vec<u8> = (0..24)
+                .flat_map(|_| {
+                    // SplitMix64: the same tokens in every run.
+                    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut word = state;
+                    word = (word ^ word >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    word = (word ^ word >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    (word ^ word >> 31).to_le_bytes()
+                })
+                .collect();
+            let uncut = Uncut::of_secrets(&[line.trim().to_string(), STANDARD.encode(token)]);
+            let start = uncut.start_of_tail(text.as_bytes());
+            hidden += usize::from(start > 2 * line.len());
+        }
+        assert_eq!(hidden, 0, "of 500 logs");
+    }
+
     /// Each place a cut at `at` is moved to, and whether it is on its side.
     fn all_cuts(uncut: &Uncut, text: &[u8], at: usize) -> [(usize, bool); 4] {
         let (end, start) = (uncut.end_at(text, at), uncut.start_at(text, at));
