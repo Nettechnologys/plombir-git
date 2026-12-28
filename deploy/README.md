@@ -337,7 +337,7 @@ it through the service's `environment:` block; placing it only in the Compose
 `.env` file does not pass it into the container. The server
 gives memory it is done with back to the system when it has little to do and
 there is much of it, as a rule within half a minute; there is nothing to
-set.
+set. This needs glibc 2.33 or newer, to build the server and to run it.
 
 ### Password checks under load
 
