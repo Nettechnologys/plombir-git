@@ -835,6 +835,12 @@ pub async fn post_push_hooks(params: &PostPushParams<'_>, ref_updates: &[RefUpda
     run_ref_move_hooks(params, ref_updates, RefMoveOrigin::Push).await;
 }
 
+/// Whether `sha` stands for no commit: a ref that is not there yet, or no longer. The
+/// hooks have always taken an empty one for the same.
+fn is_no_commit(sha: &str) -> bool {
+    sha.bytes().all(|digit| digit == b'0')
+}
+
 async fn run_ref_move_hooks(
     params: &PostPushParams<'_>,
     ref_updates: &[RefUpdate],
@@ -923,7 +929,7 @@ async fn run_ref_move_hooks(
     // As the refs were written: a branch that was deleted and created anew in one push
     // is there, and its deletion must not come last and cancel its pipelines.
     let mut ref_updates = ref_updates.to_vec();
-    ref_updates.sort_by_key(|update| !update.new_sha.bytes().all(|digit| digit == b'0'));
+    ref_updates.sort_by_key(|update| !is_no_commit(&update.new_sha));
     if let Some(ordered) = in_order_of_pipelines(params, &seed, &ref_updates).await {
         ref_updates = ordered;
     }
@@ -1375,7 +1381,7 @@ async fn adopt_unborn_head(
             let created: Vec<&str> = updates
                 .iter()
                 .filter(|update| update.status == "ok")
-                .filter(|update| !update.new_sha.chars().all(|c| c == '0'))
+                .filter(|update| !is_no_commit(&update.new_sha))
                 .filter_map(|update| update.refname.strip_prefix("refs/heads/"))
                 .filter(|branch| {
                     advertisement
@@ -1460,7 +1466,7 @@ fn refresh_code_index_for_push(
     // snapshot in place is the same answer `index_repository` gives for a
     // failed traversal, and the repository is in a state where every other
     // read of it is empty too.
-    if update.new_sha.chars().all(|c| c == '0') {
+    if is_no_commit(&update.new_sha) {
         return;
     }
 
@@ -1911,8 +1917,7 @@ async fn synchronize_pull_requests(
                     .open_prs
                     .retain(|pr| moved.contains_key(&pr.id));
             }
-            let protocol_head = (!update.new_sha.chars().all(|character| character == '0'))
-                .then_some(update.new_sha.as_str());
+            let protocol_head = (!is_no_commit(&update.new_sha)).then_some(update.new_sha.as_str());
             if protocol_head != synchronized.head_sha.as_deref() {
                 tracing::warn!(
                     repo_id = target.repo_id,
@@ -2490,8 +2495,7 @@ async fn trigger_push_webhooks(
 
     // 3. Trigger branch/tag-specific webhooks
     if let Some(branch_name) = update.refname.strip_prefix("refs/heads/") {
-        if update.old_sha.is_empty() || update.old_sha == "0000000000000000000000000000000000000000"
-        {
+        if is_no_commit(&update.old_sha) {
             // New branch created
             let payload = serde_json::json!({
                 "event": "branch.created",
@@ -2513,9 +2517,7 @@ async fn trigger_push_webhooks(
                     branch_name
                 );
             }
-        } else if update.new_sha.is_empty()
-            || update.new_sha == "0000000000000000000000000000000000000000"
-        {
+        } else if is_no_commit(&update.new_sha) {
             // Branch deleted
             cancel_deleted_ref_pipelines(params.db, repo_id, &update.refname, "branch").await;
             let payload = serde_json::json!({
@@ -2540,8 +2542,7 @@ async fn trigger_push_webhooks(
             }
         }
     } else if let Some(tag_name) = update.refname.strip_prefix("refs/tags/") {
-        if update.old_sha.is_empty() || update.old_sha == "0000000000000000000000000000000000000000"
-        {
+        if is_no_commit(&update.old_sha) {
             // New tag created
             let payload = serde_json::json!({
                 "event": "tag.created",
@@ -2563,9 +2564,7 @@ async fn trigger_push_webhooks(
                     tag_name
                 );
             }
-        } else if update.new_sha.is_empty()
-            || update.new_sha == "0000000000000000000000000000000000000000"
-        {
+        } else if is_no_commit(&update.new_sha) {
             // Tag deletion is the same lifecycle boundary as branch deletion:
             // active work against the full ref has lost its subject.
             cancel_deleted_ref_pipelines(params.db, repo_id, &update.refname, "tag").await;

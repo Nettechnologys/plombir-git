@@ -4,7 +4,8 @@
 
 use anyhow::Context as _;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -411,6 +412,36 @@ fn signed_actor(
     }
 }
 
+/// The most a batch or a word about a lock may have. A batch names at most a
+/// thousand objects, at some hundred bytes each.
+pub(crate) const LFS_MESSAGE_MAX_BYTES: usize = 256 * 1024;
+
+/// The repository in the path, for somebody who may read it. What a batch is for is
+/// in its body, and a body is read of nobody who may not even do that.
+pub struct BatchRepository(rg_db::entities::repository::Model);
+
+impl FromRequestParts<AppState> for BatchRepository {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let (owner, name) = repo_access::route_repo(parts, state).await?;
+        let headers = &parts.headers;
+        let repo = resolve_repository(state, headers, &owner, &name, false).await?;
+        match ssh_grant(state, headers, &repo, |_| true).await {
+            Some(granted) => {
+                granted?;
+            }
+            None => repo_access::check_read_for(state, &repo, actor_id(headers, state))
+                .await
+                .map_err(|error| repository_refusal(state, headers, error))?,
+        }
+        Ok(Self(repo))
+    }
+}
+
 /// LFS batch API: POST /repos/:owner/:name/lfs/objects/batch
 #[utoipa::path(
     post,
@@ -431,6 +462,7 @@ fn signed_actor(
 pub async fn batch(
     State(state): State<AppState>,
     Path((owner, repo)): Path<(String, String)>,
+    BatchRepository(repo_model): BatchRepository,
     headers: HeaderMap,
     Json(req): Json<rg_core::lfs::service::LfsBatchRequest>,
 ) -> impl IntoResponse {
@@ -448,12 +480,6 @@ pub async fn batch(
     {
         return crate::middleware::maintenance_response();
     }
-
-    // LFS client sends Accept: application/vnd.git-lfs+json
-    let repo_model = match resolve_repository(&state, &headers, &owner, &repo, false).await {
-        Ok(repo) => repo,
-        Err(error) => return error.into_response(),
-    };
 
     // Upload actions always require repository write access, including for
     // public repositories; a download requires whatever reading the repository

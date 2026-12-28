@@ -41,11 +41,12 @@ fn path_of(fact: &RouteFact) -> String {
     path + rest
 }
 
-/// Whether `fact` answers a request of `token` that says it has a large body, of
-/// which nothing arrives.
-async fn answers(
+/// The status that answers a request which says it has a large body, of which nothing
+/// arrives; `None` if the body is waited for.
+async fn status_without_body(
     base: &str,
-    fact: &RouteFact,
+    method: &str,
+    path: &str,
     token: Option<&str>,
     content_type: &str,
 ) -> Option<String> {
@@ -57,16 +58,15 @@ async fn answers(
     let head = format!(
         "{} {} HTTP/1.1\r\nHost: {authority}\r\n{who}Content-Type: {content_type}\r\n\
          Content-Length: {SAID}\r\nConnection: close\r\n\r\n",
-        fact.method,
-        path_of(fact),
+        method, path,
     );
     socket.write_all(head.as_bytes()).await.unwrap();
-    let mut line = [0; 12];
+    let mut line = [0; "HTTP/1.1 200".len()];
     tokio::time::timeout(PATIENCE, socket.read_exact(&mut line))
         .await
         .ok()?
         .expect("an answer");
-    Some(String::from_utf8_lossy(&line).into_owned())
+    Some(String::from_utf8_lossy(&line[9..]).into_owned())
 }
 
 /// The routes among `facts` that wait for the body of `token`.
@@ -78,9 +78,9 @@ async fn waiting(
 ) -> Vec<String> {
     let mut waiting = Vec::new();
     for some in facts.chunks(TOGETHER) {
-        let asked = some
-            .iter()
-            .map(|fact| answers(base, fact, token, content_type));
+        let asked = some.iter().map(|fact| async move {
+            status_without_body(base, fact.method, &path_of(fact), token, content_type).await
+        });
         let answered = futures::future::join_all(asked).await;
         for (fact, answer) in some.iter().zip(answered) {
             if answer.is_none() {
@@ -141,4 +141,59 @@ async fn no_route_waits_for_a_large_body_of_somebody_who_may_not_send_it() {
         found.len(),
         found.join("\n")
     );
+}
+
+/// A runner's credential is for its own jobs. One that counts no attempts names the
+/// job in the path alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_is_not_waited_for_about_the_job_of_another() {
+    use rg_db::ops::{pipeline_ops, runner_ops};
+
+    let (base, _facts, db) = spawn_test_app_with_routes_and_db().await;
+    let (token, _) = register_full(&base, "editor", "editor@example.com").await;
+    let repo = crate::common::create_repo(&base, &token, "files").await;
+    let register = |name: &'static str| {
+        runner_ops::register_runner(&db, None, repo, name, "", None, None, None)
+    };
+    let (holder, holder_token) = register("holder").await.unwrap();
+    let (other, other_token) = register("other").await.unwrap();
+    let commit = "1".repeat(40);
+    let pipeline =
+        pipeline_ops::create_pipeline(&db, repo, &commit, "refs/heads/main", "manual", None)
+            .await
+            .unwrap();
+    let stage = pipeline_ops::create_stage(&db, pipeline.id, "build", 0)
+        .await
+        .unwrap();
+    let job = pipeline_ops::create_job(
+        &db, stage.id, "job", "true", None, None, None, None, None, None, false, None, None, None,
+    )
+    .await
+    .unwrap();
+    let key = rg_core::auth::encryption::derive_key(crate::common::TEST_ENCRYPTION_KEY);
+    let mask = rg_core::auth::encryption::encrypt("[]", &key).unwrap();
+    runner_ops::mark_polling_runner_online(&db, holder.id)
+        .await
+        .unwrap();
+    pipeline_ops::assign_job_with_mask_snapshot(&db, job.id, holder.id, &mask, None)
+        .await
+        .unwrap();
+
+    for (what, kind) in [
+        ("log", "text/plain"),
+        ("steps/1", "application/json"),
+        ("finish", "application/json"),
+    ] {
+        let status = |runner: i64, token: &str| {
+            let path = format!("/api/v1/runners/{runner}/jobs/{}/{what}", job.id);
+            let (base, token) = (base.clone(), token.to_string());
+            async move { status_without_body(&base, "POST", &path, Some(&token), kind).await }
+        };
+        let (others, own) = tokio::join!(
+            status(other.id, &other_token),
+            status(holder.id, &holder_token)
+        );
+        assert_eq!(others.as_deref(), Some("404"), "{what} of another's job");
+        assert_eq!(own, None, "{what} of its own job is waited for");
+    }
 }

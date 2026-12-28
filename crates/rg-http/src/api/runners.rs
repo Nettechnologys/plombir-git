@@ -4564,6 +4564,17 @@ pub async fn authenticate_runner(
             if let Some(held) = &held {
                 settle_jobs_not_held(&state, runner_id, held).await;
             }
+            if reported.is_none() {
+                // A runner that counts no attempts: what it sends of a job that is
+                // another's is not read either.
+                if let Some(job_id) = extract_job_id_from_path(request.uri().path()) {
+                    match rg_db::ops::pipeline_ops::get_job(&state.db, job_id).await {
+                        Ok(Some(job)) if job.runner_id == Some(runner_id) => {}
+                        Ok(_) => return AppError::not_found("job not found").into_response(),
+                        Err(error) => return AppError::from(error).into_response(),
+                    }
+                }
+            }
             request.extensions_mut().insert(refresh);
             next.run(request).await
         }

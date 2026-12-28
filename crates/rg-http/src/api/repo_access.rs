@@ -762,7 +762,10 @@ fn address_still_followed() -> AppError {
 /// Extracting `Path` here does not consume it: axum reads the captures out of
 /// the request extensions, so the handler can still take its own `Path<...>`
 /// for the segments it actually needs.
-async fn route_repo(parts: &mut Parts, state: &AppState) -> Result<(String, String), AppError> {
+pub(crate) async fn route_repo(
+    parts: &mut Parts,
+    state: &AppState,
+) -> Result<(String, String), AppError> {
     let Path(params) = Path::<HashMap<String, String>>::from_request_parts(parts, state)
         .await
         .map_err(|_| AppError::internal("route carries no path parameters to authorize against"))?;
