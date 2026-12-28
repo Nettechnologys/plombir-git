@@ -1001,6 +1001,7 @@
     "meta": "№{number} · {author} · {date}",
     "draft": "Черновик",
     "mark_ready": "Отметить как готовый к проверке",
+    "branch_of_a_fork": "{branch} (из форка)",
     "milestones_unavailable": "Не удалось загрузить этапы.",
     "convert_draft": "Преобразовать в черновик",
     "state": {

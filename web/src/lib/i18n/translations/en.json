@@ -1001,6 +1001,7 @@
     "meta": "#{number} opened {date} by {author}",
     "draft": "Draft",
     "mark_ready": "Mark ready for review",
+    "branch_of_a_fork": "{branch} (from a fork)",
     "milestones_unavailable": "The milestones could not be loaded.",
     "convert_draft": "Convert to draft",
     "state": {
