@@ -507,13 +507,15 @@ pub async fn keep_storage_in_place(
 /// as [`RepositoryInUse`](operation_lock::RepositoryInUse).
 ///
 /// Whoever works under the repository's lock already, as an import does, stores
-/// under that one: asking for another would refuse it because of itself.
+/// under that one, and whatever else it holds: asking for another would refuse it
+/// because of itself.
 pub async fn keep_storage_for_upload(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
     repo_id: i64,
 ) -> Result<StorageInPlace> {
-    let lock = match operation_lock::held_on(Subject::Repository(repo_id)) {
+    let held = operation_lock::held_on(Subject::Repository(repo_id));
+    let lock = match held.and_then(|_| operation_lock::held()) {
         Some(lock) => lock,
         None => operation_lock::share_for_upload(repo_root, repo_id).await?,
     };
@@ -524,12 +526,19 @@ pub async fn keep_storage_for_upload(
 /// image. None of the repository is deleted either while this is held
 /// ([`super::objects`]): what is stored may be there already, and about to go as
 /// unused. Waited for a while, and refused as [`crate::error::TryAgain`].
+///
+/// A merge keeps the objects already when it takes over those of a fork. They are
+/// not asked for twice.
 pub async fn keep_objects_for_upload(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
     repo_id: i64,
 ) -> Result<StorageInPlace> {
     let mut place = keep_storage_for_upload(db, repo_root, repo_id).await?;
+    if operation_lock::held_on(Subject::Objects(repo_id)).is_some() {
+        // `place.lock` was taken under it, or is it.
+        return Ok(place);
+    }
     let objects = super::objects::keep(repo_root, repo_id);
     // Taken under the first, which it holds along.
     place.lock = place.lock.scope(objects).await?;
