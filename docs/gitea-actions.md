@@ -2175,7 +2175,9 @@ It has to give `true` or `false`, as a boolean or as the text `vars.NAME` and
 `github.event.inputs.NAME` are, in lower case, in capitals or as `True` and `False`;
 anything else refuses the workflow, naming the key. That includes nothing at all: a
 boolean input is `''` in a run that was not dispatched, and
-`${{ inputs.cancel || false }}` gives such a run a value.
+`${{ inputs.cancel || false }}` gives such a run a value. `success()` and the other
+functions that ask how jobs have ended belong to an `if:`, and are refused here and in
+`group`.
 
 A group that still contains an unresolved expression after substitution is
 refused: left alone it would be one literal group shared by every ref of the

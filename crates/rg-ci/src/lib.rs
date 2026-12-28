@@ -16291,6 +16291,16 @@ jobs:
             ("1", push, "got `1`"),
             ("tRUE", push, "got `tRUE`"),
             ("${{ 'tRUE' }}", push, "gives `tRUE`"),
+            (
+                "${{ success() }}",
+                push,
+                "success() has a meaning only in an `if:`",
+            ),
+            (
+                "${{ always() }}",
+                push,
+                "always() has a meaning only in an `if:`",
+            ),
             ("inputs.cancel", push, "got `inputs.cancel`"),
             ("tr${{ 'ue' }}", push, "got `tr${{ 'ue' }}`"),
             ("${{ github.ref_name }}", push, "gives `main`"),
@@ -16411,6 +16421,12 @@ jobs:
                 "deploy-${{ inputs.fallback }}",
                 &[("fallback", "${{ github.sha }}")][..],
                 "workflow_dispatch input 'fallback' holds `${{`",
+            ),
+            // Nobody's end is asked about here, so it has no answer.
+            (
+                "deploy-${{ success() && 'green' }}",
+                &[][..],
+                "still contains an expression",
             ),
         ] {
             let error =

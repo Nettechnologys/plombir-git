@@ -1772,6 +1772,15 @@ fn boolean(text: &str) -> Option<bool> {
     }
 }
 
+/// Refuse `expression` if it asks how jobs have ended. That is for an `if:` alone, as on
+/// GitHub: nobody whose end it could be is there when a group is joined.
+fn refuse_status_functions(expression: &str) -> std::result::Result<(), String> {
+    match crate::condition::status_functions(expression).first() {
+        Some(name) => Err(format!("{name}() has a meaning only in an `if:`")),
+        None => Ok(()),
+    }
+}
+
 impl GiteaConcurrency {
     /// What `cancel-in-progress` says, where the file has it. An expression says
     /// nothing before [`GiteaWorkflow::resolve_cancel_in_progress`].
@@ -6352,6 +6361,7 @@ pub(crate) fn expand_concurrency_group(
     budget.enter("concurrency.group");
     expand_expressions(template, |key| {
         budget.check().ok()?;
+        refuse_status_functions(key).ok()?;
         let value = context
             .get(key)
             .cloned()
@@ -7072,6 +7082,8 @@ impl GiteaWorkflow {
             return Ok(());
         };
         let context = concurrency_context(ctx, workflow_label);
+        refuse_status_functions(expression)
+            .map_err(|reason| format!("concurrency.cancel-in-progress `{written}`: {reason}"))?;
         let value = crate::condition::evaluate_text(expression, &context).map_err(|error| {
             format!(
                 "concurrency.cancel-in-progress `{written}`: {error:#}. It may read `github.*`, \
