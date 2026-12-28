@@ -224,7 +224,7 @@ Which issues those are is settled when the merge begins. A later change of the
 description closes no others. An issue that was closed already stays as it was, and one
 that somebody opens after the merge has begun stays open.
 
-The page of the issue says "Closed in #45", and the API answers
+The page of the issue says "Closed by pull request #45", and the API answers
 `closed_by_pull_number` with the issue until it is opened again. The `issue.closed`
 webhook is sent as when somebody closes it by hand, and its `sender` is whose merge it
 was. A server that stops just after it has closed the issue may not send it.

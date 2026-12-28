@@ -874,7 +874,7 @@
     "empty_all": "暂无问题。",
     "meta": "#{number} 由 {author} 于 {date} 创建",
     "opened_by": "由 {author} 于 {date} 创建",
-    "closed_in": "关闭于",
+    "closed_in": "关闭于拉取请求",
     "commented": "{author} 于 {date} 评论",
     "state_label": {
       "open": "开放",
