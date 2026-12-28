@@ -299,8 +299,7 @@ async fn every_writer_waits_for_a_deletion() {
                 "its merge" => merge_pr(
                     &db,
                     &root,
-                    namespace,
-                    "proj",
+                    id,
                     1,
                     owner.id,
                     MergeStrategy::Merge,
@@ -413,8 +412,7 @@ async fn a_fork_and_a_comparison_with_one_wait_for_a_deletion() {
         .await
         .unwrap();
     let deletion = operation_lock::take(&f.root, f.objects()).await.unwrap();
-    let owner = f.owner.username.as_str();
-    let diff = compute_diff(&f.db, &f.root, owner, "proj", pr.number);
+    let diff = compute_diff(&f.db, &f.root, id, pr.number);
     let diff = tokio::time::timeout(Duration::from_secs(20), diff).await;
     diff.expect("a settled diff waits for a deletion").unwrap();
     drop(deletion);

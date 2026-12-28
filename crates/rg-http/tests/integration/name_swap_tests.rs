@@ -5,7 +5,7 @@ use sea_orm::{ActiveModelTrait as _, EntityTrait as _, Set};
 
 use crate::common::{
     create_initialised_repo, insert_pull_request,
-    name_swap::{assert_never_theirs, OURS, THEIRS},
+    name_swap::{assert_never_theirs, swap_names, OURS, THEIRS},
     register_full, spawn_test_app_with_db,
 };
 
@@ -240,4 +240,106 @@ async fn a_review_is_one_of_the_repository_the_request_was_let_in_to() {
         ("the comments on lines", f.get("pulls/1/comments")),
     ];
     assert_never_theirs(&f.db, f.ids, own, Vec::new()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_protection_rule_is_one_of_the_repository_the_request_was_let_in_to() {
+    let f = Fixture::new().await;
+    let mut rules = Vec::new();
+    for (repo, mark) in Fixture::marked() {
+        let rule = f
+            .make(
+                &format!("repos/alice/{repo}/branches/protection"),
+                serde_json::json!({ "branch_name": mark }),
+            )
+            .await;
+        rules.push(rule["id"].as_i64().unwrap());
+    }
+
+    let rule = |id: i64| f.get(&format!("branches/protection/{id}"));
+    let own = vec![
+        ("the rules", f.get("branches/protection")),
+        ("a rule", rule(rules[0])),
+    ];
+    let foreign = vec![("their rule", rule(rules[1]))];
+    assert_never_theirs(&f.db, f.ids, own, foreign).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_collaborator_is_one_of_the_repository_the_request_was_let_in_to() {
+    let f = Fixture::new().await;
+    for (repo, mark) in Fixture::marked() {
+        register_full(&f.base, mark, &format!("{mark}@example.com")).await;
+        f.make(
+            &format!("repos/alice/{repo}/collaborators"),
+            serde_json::json!({ "username": mark, "permission": "read" }),
+        )
+        .await;
+    }
+
+    let own = vec![("the collaborators", f.get("collaborators"))];
+    assert_never_theirs(&f.db, f.ids, own, Vec::new()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_is_one_of_the_repository_the_request_was_let_in_to() {
+    use rg_db::entities::{pr_review, pull_request};
+
+    let f = Fixture::new().await;
+    let (_, bob_id) = register_full(&f.base, "bob", "bob@example.com").await;
+    let mut pulls = Vec::new();
+    for ((repo_id, author_id), (_, mark)) in f
+        .ids
+        .into_iter()
+        .zip([f.alice_id, bob_id])
+        .zip(Fixture::marked())
+    {
+        let id = insert_pull_request(&f.db, repo_id, author_id, 1).await;
+        let titled = pull_request::ActiveModel {
+            id: Set(id),
+            title: Set(mark.to_string()),
+            ..Default::default()
+        };
+        titled.update(&f.db).await.unwrap();
+        pulls.push(id);
+    }
+
+    let for_an_agent = reqwest::Client::new()
+        .get(format!("{}/api/v1/ai/repos/alice/app/prs", f.base))
+        .bearer_auth(&f.token);
+    let own = vec![
+        ("the pull requests", f.get("pulls")),
+        ("the pull requests for an agent", for_an_agent),
+        ("a pull request", f.get("pulls/1")),
+        (
+            "an edit",
+            f.ask(reqwest::Method::PATCH, "pulls/1")
+                .json(&serde_json::json!({ "body": "edited" })),
+        ),
+    ];
+    assert_never_theirs(&f.db, f.ids, own, Vec::new()).await;
+    let theirs = pull_request::Entity::find_by_id(pulls[1])
+        .one(&f.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        theirs.body, None,
+        "the pull request of the other was edited"
+    );
+
+    // Nobody approves their own pull request. That of the other is not Alice's.
+    let swapping = tokio::spawn(swap_names(f.db.clone(), f.ids[0], f.ids[1]));
+    let approve = f
+        .ask(reqwest::Method::POST, "pulls/1/reviews")
+        .json(&serde_json::json!({ "action": "approve" }));
+    let mut answers = std::collections::BTreeMap::<u16, usize>::new();
+    for _ in 0..80 {
+        let answer = approve.try_clone().unwrap().send().await.unwrap();
+        *answers.entry(answer.status().as_u16()).or_default() += 1;
+    }
+    swapping.abort();
+    let reviews = pr_review::Entity::find().all(&f.db).await.unwrap();
+    assert!(reviews.is_empty(), "{answers:?}: {reviews:?}");
+    assert_eq!(answers.into_keys().collect::<Vec<_>>(), [400, 404]);
 }

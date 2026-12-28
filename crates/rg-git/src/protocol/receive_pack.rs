@@ -1035,7 +1035,7 @@ where
         None
     } else {
         let quarantine_repo = repo_path.to_path_buf();
-        let incoming = tokio::task::spawn_blocking(move || IncomingObjects::new(&quarantine_repo))
+        let incoming = run_blocking(move || IncomingObjects::new(&quarantine_repo))
             .await
             .context("receive-pack quarantine setup did not complete")??;
         // Receive the incoming pack and index it into the repository.

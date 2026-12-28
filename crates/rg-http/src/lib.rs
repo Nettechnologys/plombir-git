@@ -478,15 +478,9 @@ impl AppState {
     /// credential that made it, or [`rg_core::push_hooks::PushOrigin::of_current_credential`]
     /// inside the request — and an agent's write never becomes a person's on
     /// the way here.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the push itself, who made it and on whose behalf"
-    )]
     pub fn spawn_post_push_hooks(
         &self,
-        repo_path: PathBuf,
-        owner: String,
-        repo_name: String,
+        repo_id: i64,
         pusher_id: Option<i64>,
         origin: rg_core::push_hooks::PushOrigin,
         ref_updates: Vec<rg_git::protocol::receive_pack::RefUpdate>,
@@ -500,15 +494,7 @@ impl AppState {
 
         self.delivery_tracker.spawn(async move {
             context
-                .run_with_origin(
-                    &db,
-                    &repo_path,
-                    &owner,
-                    &repo_name,
-                    pusher_id,
-                    origin,
-                    &ref_updates,
-                )
+                .run_with_origin(&db, repo_id, pusher_id, origin, &ref_updates)
                 .await;
         });
     }
@@ -569,9 +555,7 @@ impl AppState {
 
     pub(crate) async fn run_ref_change<F>(
         &self,
-        repo_path: PathBuf,
-        owner: String,
-        repo_name: String,
+        repo_id: i64,
         pusher_id: i64,
         operation: F,
     ) -> Result<rg_git::protocol::receive_pack::RefUpdate>
@@ -585,14 +569,7 @@ impl AppState {
         let origin = rg_core::push_hooks::PushOrigin::of_current_credential();
         self.tracked_ref_operation(async move {
             let update = operation.await?;
-            state.spawn_post_push_hooks(
-                repo_path,
-                owner,
-                repo_name,
-                Some(pusher_id),
-                origin,
-                vec![update.clone()],
-            );
+            state.spawn_post_push_hooks(repo_id, Some(pusher_id), origin, vec![update.clone()]);
             Ok(update)
         })
         .await

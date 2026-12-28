@@ -14,6 +14,7 @@ use crate::db::DbPools;
 use crate::error::NotFound;
 use crate::lfs::service::LfsRepository;
 use crate::operation_lock::{self, OperationLock, Subject};
+use crate::repo::service::{keep_storage_in_place, StorageInPlace};
 use rg_git::attribute_files::AttributeFiles;
 use rg_git::protocol::receive_pack::RefUpdate;
 use rg_git::tree_walk::{changed_entries, for_each_changed_file, is_submodule_change};
@@ -308,7 +309,6 @@ pub async fn create_pr(
         &pools,
         delivery_tracker,
         repo_id,
-        &target_repo.name,
         Some(Actor::Present(author_id)),
         pr.number,
         &pr.title,
@@ -656,13 +656,18 @@ impl From<i64> for Actor {
 async fn notify_watchers_pr(
     db: &impl crate::db::DbPools,
     repo_id: i64,
-    repo_name: &str,
     actor_name: Option<&str>,
     tell_actor: bool,
     pr_number: i64,
     pr_title: &str,
     action: &str,
 ) -> Result<()> {
+    // As it is called now: this runs after whoever asked for the change was answered.
+    let Some((_, repo_name)) =
+        crate::repo::service::current_address(db.owned().read(), repo_id).await?
+    else {
+        return Ok(());
+    };
     let body = match actor_name {
         Some(actor) => format!("{} {}: {}", actor, action, pr_title),
         None => format!("PR #{} {}: {}", pr_number, action, pr_title),
@@ -712,7 +717,6 @@ fn announce_pr_to_watchers(
     db: &impl crate::db::DbPools,
     tracker: Option<&crate::task_tracker::TaskTracker>,
     repo_id: i64,
-    repo_name: &str,
     actor: Option<Actor>,
     pr_number: i64,
     pr_title: &str,
@@ -720,7 +724,6 @@ fn announce_pr_to_watchers(
 ) {
     let tracker = tracker.unwrap_or_else(|| crate::task_tracker::delivery_tracker());
     let db = db.owned();
-    let repo_name = repo_name.to_string();
     let pr_title = pr_title.to_string();
     let action = action.to_string();
     tracker.spawn(async move {
@@ -728,18 +731,16 @@ fn announce_pr_to_watchers(
             Some(actor) => watch_actor_name(db.read(), repo_id, actor.id()).await,
             None => None,
         };
-        if let Err(e) = notify_watchers_pr(
+        let announced = notify_watchers_pr(
             &db,
             repo_id,
-            &repo_name,
             actor_name.as_deref(),
             matches!(actor, Some(Actor::Away(_))),
             pr_number,
             &pr_title,
             &action,
-        )
-        .await
-        {
+        );
+        if let Err(e) = announced.await {
             tracing::warn!(error = %format!("{e:#}"), action, "failed to notify watchers about PR");
         }
     });
@@ -753,31 +754,22 @@ fn announce_pr_to_watchers(
 /// maximum (card_c386beea2fe0).
 pub async fn list_prs_paginated(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     state: Option<&str>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<PullRequest>, i64)> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
-    pull_request_ops::list_by_repo_paginated(db, repo.id, state, offset, limit).await
+    pull_request_ops::list_by_repo_paginated(db, repo_id, state, offset, limit).await
 }
 
 /// Get a single PR.
 ///
-/// The three "genuinely absent" outcomes — unknown owner, unknown repository,
-/// unknown PR number — are reported as [`NotFound`], so a caller can tell them
+/// One that is not there is reported as [`NotFound`], so a caller can tell it
 /// apart from a failed query. Every HTTP handler on this path used to answer
 /// `404` to *any* error here, which made a database outage indistinguishable
 /// from a deleted PR; see the type's docs.
-pub async fn get_pr(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-    number: i64,
-) -> Result<PullRequest> {
-    let repo = resolve_repo(db, owner, repo_name).await?;
-    pull_request_ops::find_by_repo_and_number(db, repo.id, number)
+pub async fn get_pr(db: &DatabaseConnection, repo_id: i64, number: i64) -> Result<PullRequest> {
+    pull_request_ops::find_by_repo_and_number(db, repo_id, number)
         .await?
         .ok_or_else(|| NotFound::new("pull request").into())
 }
@@ -822,8 +814,7 @@ async fn hold_base(
 pub async fn update_pr(
     db: &impl crate::db::DbPools,
     repo_root: &std::path::Path,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     number: i64,
     title: Option<String>,
     body: Option<String>,
@@ -844,7 +835,7 @@ pub async fn update_pr(
     )?;
     let pools = db.owned();
     let db = pools.read();
-    let pr = get_pr(db, owner, repo_name, number).await?;
+    let pr = get_pr(db, repo_id, number).await?;
     // Only what was asked for: everything else may have changed since.
     let mut changes = pull_request::ActiveModel {
         updated_at: Set(Utc::now()),
@@ -1035,7 +1026,6 @@ pub async fn update_pr(
             &pools,
             delivery_tracker,
             updated.repo_id,
-            repo_name,
             Some(Actor::Present(actor_id)),
             updated.number,
             &updated.title,
@@ -1187,12 +1177,14 @@ fn pr_diff_cache() -> &'static Mutex<BoundedGitReadCache<PrDiff>> {
 pub async fn compute_diff(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     number: i64,
 ) -> Result<PrDiff> {
-    let pr = get_pr(db, owner, repo_name, number).await?;
-    let base_repo_path = repo_root.join(format!("{}/{}.git", owner, repo_name));
+    let pr = get_pr(db, repo_id, number).await?;
+    let (owner, repo_name) = crate::repo::service::current_address(db, repo_id)
+        .await?
+        .ok_or_else(|| NotFound::new("repository"))?;
+    let base_repo_path = repo_root.join(format!("{owner}/{repo_name}.git"));
     let source = super::fork_source::resolve(db, &pr).await?;
     let frozen = matches!(source, super::fork_source::Source::Unavailable);
     let (head_repo_path, head_namespace) =
@@ -5073,14 +5065,13 @@ pub(super) fn check_same_head(
 /// `actor_id` looked at ([`check_same_head`]).
 pub async fn enable_auto_merge(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     number: i64,
     strategy: MergeStrategy,
     actor_id: i64,
     seen_head: Option<&str>,
 ) -> Result<PullRequest> {
-    let pr = get_pr(db, owner, repo_name, number).await?;
+    let pr = get_pr(db, repo_id, number).await?;
     let updated = rg_db::contention::retry_transaction(
         "handoff PR from merge queue to auto-merge",
         || async {
@@ -5181,12 +5172,11 @@ pub async fn enable_auto_merge(
 
 pub async fn disable_auto_merge(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     number: i64,
     actor_id: i64,
 ) -> Result<PullRequest> {
-    let pr = get_pr(db, owner, repo_name, number).await?;
+    let pr = get_pr(db, repo_id, number).await?;
     let was_enabled = pr.auto_merge_enabled;
     let mut active: pull_request::ActiveModel = pr.into();
     active.auto_merge_enabled = Set(false);
@@ -5459,14 +5449,13 @@ const AUTO_MERGE_ATTEMPTS: u32 = 5;
 pub async fn try_auto_merge(
     db: &impl crate::db::DbPools,
     repo_root: &std::path::Path,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     number: i64,
     storage_limits: &crate::storage_quota::StorageLimits,
 ) -> Result<AutoMergeOutcome> {
     let pools = db.owned();
     let db = pools.read();
-    let pr = get_pr(db, owner, repo_name, number).await?;
+    let pr = get_pr(db, repo_id, number).await?;
     if !pr.auto_merge_enabled {
         return Ok(AutoMergeOutcome {
             status: "disabled".into(),
@@ -5585,8 +5574,7 @@ pub async fn try_auto_merge(
         let error = match merge_pr_holding(
             &pools,
             repo_root,
-            owner,
-            repo_name,
+            repo_id,
             number,
             actor_id,
             strategy,
@@ -5697,22 +5685,7 @@ async fn attempt_auto_merge_of(
     pr: &PullRequest,
     storage_limits: &crate::storage_quota::StorageLimits,
 ) -> Result<AutoMergeOutcome> {
-    let db = pools.read();
-    let repository = repo_entity::Entity::find_by_id(pr.repo_id)
-        .one(db)
-        .await
-        .context("db: read the target repository of an auto-merge")?
-        .ok_or_else(|| crate::error::not_found("repository"))?;
-    let namespace = repository_namespace(db, &repository).await?;
-    try_auto_merge(
-        pools,
-        repo_root,
-        &namespace,
-        &repository.name,
-        pr.number,
-        storage_limits,
-    )
-    .await
+    try_auto_merge(pools, repo_root, pr.repo_id, pr.number, storage_limits).await
 }
 
 /// A base-branch move a merge made, named together with the repository whose
@@ -5730,10 +5703,6 @@ async fn attempt_auto_merge_of(
 pub struct MergedRef {
     /// The repository whose base branch moved (the PR's *base* repository).
     pub repo_id: i64,
-    /// Namespace of that repository — the user or organization name, i.e. the
-    /// `<owner>` of `<owner>/<repo>.git` under the repo root.
-    pub owner: String,
-    pub repo_name: String,
     pub update: RefUpdate,
     /// Whose merge it is, as in the `pull_request.merged` webhook: who asked for
     /// it, not who pushed the commit it was waiting for.
@@ -5798,15 +5767,18 @@ fn base_ref_update(base_branch: &str, before: &str, after: &str) -> Option<RefUp
 /// owner does, which the read of the account asks too.
 pub(super) async fn refuse_who_may_not_merge(
     db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     actor_id: i64,
 ) -> Result<()> {
     let actor = rg_db::ops::user_ops::finalize_standing_credential_owner(db, actor_id).await?;
     if actor.is_none_or(|actor| !actor.is_usable()) {
         return Err(crate::error::forbidden(NEEDS_ACTIVE_ACCOUNT));
     }
-    if !crate::repo::service::can_write(db, owner, repo_name, Some(actor_id)).await? {
+    let repository = rg_db::ops::repo_ops::find_by_id(db, repo_id)
+        .await?
+        .filter(|repository| repository.deleted_at.is_none())
+        .ok_or_else(|| NotFound::new("repository"))?;
+    if !crate::repo::service::can_write_repo(db, &repository, Some(actor_id)).await? {
         return Err(crate::error::forbidden(
             "write access denied for pull request merge",
         ));
@@ -5840,8 +5812,7 @@ pub(super) async fn refuse_who_may_not_merge(
 pub async fn merge_pr(
     db: &impl crate::db::DbPools,
     repo_root: &std::path::Path,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     number: i64,
     merger: impl Into<Actor>,
     strategy: MergeStrategy,
@@ -5851,19 +5822,18 @@ pub async fn merge_pr(
 ) -> Result<MergeResult> {
     let merger = merger.into();
     let db = db.owned();
-    let pr = get_pr(db.read(), owner, repo_name, number).await?;
+    let pr = get_pr(db.read(), repo_id, number).await?;
 
-    refuse_who_may_not_merge(db.read(), owner, repo_name, merger.id()).await?;
+    refuse_who_may_not_merge(db.read(), repo_id, merger.id()).await?;
 
     // Held from before the claim until the row is settled, by the thread that
     // moves the branch too: a merge is somebody else's to look after only when
     // nobody holds this.
     let lock = operation_lock::take(repo_root, Subject::Merge(pr.id)).await?;
-    lock.scope(merge_under_lock(
+    lock.scope(merge_in_place(
         &db,
         repo_root,
-        owner,
-        repo_name,
+        repo_id,
         number,
         merger,
         strategy,
@@ -5885,8 +5855,7 @@ pub async fn merge_pr(
 pub(super) async fn merge_pr_holding(
     db: &crate::db::Db,
     repo_root: &std::path::Path,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
     number: i64,
     actor_id: i64,
     strategy: MergeStrategy,
@@ -5895,12 +5864,11 @@ pub(super) async fn merge_pr_holding(
     storage_limits: &crate::storage_quota::StorageLimits,
     lock: &OperationLock,
 ) -> Result<MergeResult> {
-    refuse_who_may_not_merge(db.read(), owner, repo_name, actor_id).await?;
-    lock.scope(merge_under_lock(
+    refuse_who_may_not_merge(db.read(), repo_id, actor_id).await?;
+    lock.scope(merge_in_place(
         db,
         repo_root,
-        owner,
-        repo_name,
+        repo_id,
         number,
         Actor::Away(actor_id),
         strategy,
@@ -5913,13 +5881,48 @@ pub(super) async fn merge_pr_holding(
     .await
 }
 
-/// [`merge_pr`] for somebody who may merge, in the scope of `lock`.
+/// [`merge_pr`] for somebody who may merge, in the scope of `lock`. The repository
+/// is not moved or deleted meanwhile, and a merge is refused as a conflict while it
+/// is: the path of its directory would lead to another one that got its name.
+#[allow(clippy::too_many_arguments)]
+async fn merge_in_place(
+    pools: &crate::db::Db,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+    number: i64,
+    merger: Actor,
+    strategy: MergeStrategy,
+    expected_head_sha: Option<&str>,
+    auto_merge: Option<&PullRequest>,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+    storage_limits: &crate::storage_quota::StorageLimits,
+    lock: &OperationLock,
+) -> Result<MergeResult> {
+    let place = keep_storage_in_place(pools.read(), repo_root, repo_id).await?;
+    let merge = merge_under_lock(
+        pools,
+        repo_root,
+        repo_id,
+        &place,
+        number,
+        merger,
+        strategy,
+        expected_head_sha,
+        auto_merge,
+        delivery_tracker,
+        storage_limits,
+        lock,
+    );
+    place.lock.scope(merge).await
+}
+
+/// The merge itself, in the scope of `lock` and of the one that `place` holds.
 #[allow(clippy::too_many_arguments)]
 async fn merge_under_lock(
     pools: &crate::db::Db,
     repo_root: &std::path::Path,
-    owner: &str,
-    repo_name: &str,
+    repo_id: i64,
+    place: &StorageInPlace,
     number: i64,
     merger: Actor,
     strategy: MergeStrategy,
@@ -5930,28 +5933,19 @@ async fn merge_under_lock(
     lock: &OperationLock,
 ) -> Result<MergeResult> {
     let db = pools.read();
+    let repo_path = repo_root.join(format!("{}/{}.git", place.owner, place.name));
     // Whoever held the lock before may have changed the row.
-    let mut pr = get_pr(db, owner, repo_name, number).await?;
+    let mut pr = get_pr(db, repo_id, number).await?;
     if pr.state == "merging" {
-        match settle_interrupted_merge(
-            pools,
-            repo_root,
-            owner,
-            repo_name,
-            &pr,
-            delivery_tracker,
-            lock,
-        )
-        .await?
-        {
+        match settle_interrupted_merge(pools, &repo_path, &pr, delivery_tracker, lock).await? {
             Interrupted::Merged(merged) => return Ok(*merged),
             Interrupted::Unsaved(error) => return Err(error),
             Interrupted::Unknown => return Err(crate::error::conflict(UNKNOWN_MERGE)),
-            Interrupted::Reopened => pr = get_pr(db, owner, repo_name, number).await?,
+            Interrupted::Reopened => pr = get_pr(db, repo_id, number).await?,
         }
     }
     if restore_merged(db, &pr).await? {
-        pr = get_pr(db, owner, repo_name, number).await?;
+        pr = get_pr(db, repo_id, number).await?;
     }
 
     // These three are states, not bad requests: the caller asked for a merge
@@ -5985,7 +5979,6 @@ async fn merge_under_lock(
     let pinned_head =
         reconcile_pinned_head(&pr, expected_head_sha, verdict.judged_head_sha.as_deref())?;
 
-    let repo_path = repo_root.join(format!("{owner}/{repo_name}.git"));
     super::held_commits::forget_merge_attempts(&repo_path, pr.id)
         .await
         .context("forget what an earlier attempt to merge left")?;
@@ -6010,8 +6003,7 @@ async fn merge_under_lock(
     let merge = merge_claimed_pr(
         pools,
         repo_root,
-        owner,
-        repo_name,
+        place,
         pr.clone(),
         &marks,
         merger,
@@ -6051,17 +6043,7 @@ async fn merge_under_lock(
                     error = %format!("{error:#}"),
                     "a merge failed after its commit had reached the base branch; finishing it"
                 );
-                update_pr_merged(
-                    pools,
-                    owner,
-                    repo_name,
-                    pr,
-                    merger,
-                    landed,
-                    strategy,
-                    delivery_tracker,
-                )
-                .await?
+                update_pr_merged(pools, pr, merger, landed, strategy, delivery_tracker).await?
             }
             Err(unknown) => {
                 tracing::error!(
@@ -6102,20 +6084,19 @@ enum Interrupted {
 /// Settle the merge of a `merging` pull request, left by a server that died or
 /// by a row that could not be written.
 ///
-/// Holding `_lock` is what says that nobody is at work on it. If the merge took
+/// Holding `_lock` is what says that nobody is at work on it. `repo_path` is where
+/// the caller keeps the repository: in another one the merge would seem not to have
+/// taken place. If the merge took
 /// place, only its row is missing and is written now: merging again would put the
 /// same work on the branch twice.
 async fn settle_interrupted_merge(
     pools: &crate::db::Db,
-    repo_root: &std::path::Path,
-    owner: &str,
-    repo_name: &str,
+    repo_path: &std::path::Path,
     pr: &PullRequest,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
     _lock: &OperationLock,
 ) -> Result<Interrupted> {
-    let repo_path = repo_root.join(format!("{owner}/{repo_name}.git"));
-    let landed = match claimed_merge_outcome(&repo_path, pr).await? {
+    let landed = match claimed_merge_outcome(repo_path, pr).await? {
         MergeOutcome::Landed(landed) => landed,
         MergeOutcome::NotPublished => {
             pull_request_ops::restore_merge_claim(pools.read(), pr.id).await?;
@@ -6150,8 +6131,6 @@ async fn settle_interrupted_merge(
     };
     let mut merged = announce_merged(
         pools,
-        owner,
-        repo_name,
         completed,
         // Nothing written down says whose merge it was.
         None,
@@ -6267,6 +6246,10 @@ pub async fn settle_stale_merges(
         .await;
         match settled {
             Ok(update) => moved.extend(update),
+            Err(error) if operation_lock::is_busy(&error) => tracing::debug!(
+                pr_id,
+                "the repository of an interrupted merge is in use; the merge is settled later"
+            ),
             Err(error) => tracing::error!(
                 pr_id,
                 error = %format!("{error:#}"),
@@ -6337,21 +6320,15 @@ async fn settle_under_lock(
         }
         return Ok(None);
     }
-    let Some(repository) = rg_db::ops::repo_ops::find_by_id(db, pr.repo_id).await? else {
+    let place = match keep_storage_in_place(db, repo_root, pr.repo_id).await {
+        Ok(place) => place,
         // Deleted: its refs are not where they were.
-        return Ok(Some(Interrupted::Unknown));
+        Err(error) if error.is::<NotFound>() => return Ok(Some(Interrupted::Unknown)),
+        Err(error) => return Err(error),
     };
-    let owner = repository_namespace(db, &repository).await?;
-    let settled = settle_interrupted_merge(
-        pools,
-        repo_root,
-        &owner,
-        &repository.name,
-        &pr,
-        delivery_tracker,
-        lock,
-    )
-    .await?;
+    let repo_path = repo_root.join(format!("{}/{}.git", place.owner, place.name));
+    let settle = settle_interrupted_merge(pools, &repo_path, &pr, delivery_tracker, lock);
+    let settled = place.lock.scope(settle).await?;
     if matches!(settled, Interrupted::Reopened | Interrupted::Unknown)
         && restore_merged(db, &pr).await?
     {
@@ -6364,6 +6341,8 @@ async fn settle_under_lock(
 pub(super) enum QueuedMerge {
     /// Somebody else is merging it.
     AtWork,
+    /// Its repository is being moved or deleted; what is said of that.
+    InUse(Option<String>),
     /// The row says by now what became of it.
     Settled(Option<MergedRef>),
     /// It is merged, and the row cannot be made to say so for now.
@@ -6395,7 +6374,15 @@ pub(super) async fn settle_queued_merge_under(
 ) -> Result<QueuedMerge> {
     let settled = lock
         .scope(settle_under_lock(pools, repo_root, pr_id, None, lock))
-        .await?;
+        .await;
+    let settled = match settled {
+        Err(error) if operation_lock::is_busy(&error) => {
+            return Ok(QueuedMerge::InUse(crate::error::client_facing_message(
+                &error,
+            )));
+        }
+        settled => settled?,
+    };
     Ok(match settled {
         Some(Interrupted::Merged(merged)) => QueuedMerge::Settled(merged.base_ref_update),
         Some(Interrupted::Unsaved(error)) => {
@@ -6465,8 +6452,7 @@ async fn reopen_unmerged(db: &DatabaseConnection, pr_id: i64) {
 async fn merge_claimed_pr(
     db: &impl crate::db::DbPools,
     repo_root: &std::path::Path,
-    owner: &str,
-    repo_name: &str,
+    place: &StorageInPlace,
     pr: PullRequest,
     marks: &MergeMarks,
     merger: Actor,
@@ -6477,7 +6463,7 @@ async fn merge_claimed_pr(
 ) -> Result<MergeResult> {
     let pools = db.owned();
     let db = pools.read();
-    let repo_path = repo_root.join(format!("{}/{}.git", owner, repo_name));
+    let repo_path = repo_root.join(format!("{}/{}.git", place.owner, place.name));
     let source = super::fork_source::resolve(db, &pr).await?;
     if matches!(source, super::fork_source::Source::Unavailable) {
         return Err(super::fork_source::unavailable());
@@ -6493,15 +6479,16 @@ async fn merge_claimed_pr(
 
     // For fork PRs, fetch head branch into target repo
     if let super::fork_source::Source::Available(head_repo) = source {
-        let head_namespace = repository_namespace(db, &head_repo).await?;
-        let head_repo_path = repo_root.join(format!("{}/{}.git", head_namespace, head_repo.name));
+        // The fork stays where it is as well: whatever is fetched here is merged.
+        let head = keep_storage_in_place(db, repo_root, head_repo.id).await?;
+        let head_repo_path = repo_root.join(format!("{}/{}.git", head.owner, head.name));
 
         let fetch_ref = format!("refs/heads/{}", pr.head_branch);
-        let legacy_ref = legacy_fork_ref(&head_namespace, &pr.head_branch);
+        let legacy_ref = legacy_fork_ref(&head.owner, &pr.head_branch);
         let expected_head_sha = expected_head_sha.map(str::to_owned);
         let repo_path_for_git = repo_path.clone();
         let pr_for_git = pr.clone();
-        let (head_sha, lfs_oids) = crate::blocking::change_repository(
+        let fetch = crate::blocking::change_repository(
             "fetching a fork pull request",
             move || -> Result<(String, Vec<String>)> {
                 // A deleted head is stale PR state, while an unreadable fork
@@ -6545,8 +6532,8 @@ async fn merge_claimed_pr(
                 .context("hold the head that is about to be merged")?;
                 Ok((head_sha, lfs_oids))
             },
-        )
-        .await?;
+        );
+        let (head_sha, lfs_oids) = head.lock.scope(fetch).await?;
 
         // The fork's commits were held to the fork's locks when they were
         // pushed, if to any; landing in the base they are new there, and the
@@ -6563,13 +6550,13 @@ async fn merge_claimed_pr(
             &pr,
             LfsRepository {
                 id: head_repo.id,
-                owner: &head_namespace,
-                name: &head_repo.name,
+                owner: &head.owner,
+                name: &head.name,
             },
             LfsRepository {
                 id: pr.repo_id,
-                owner,
-                name: repo_name,
+                owner: &place.owner,
+                name: &place.name,
             },
             &lfs_oids,
             storage_limits,
@@ -6594,17 +6581,7 @@ async fn merge_claimed_pr(
         })
         .await?;
 
-        return update_pr_merged(
-            &pools,
-            owner,
-            repo_name,
-            pr,
-            merger,
-            merged,
-            strategy,
-            delivery_tracker,
-        )
-        .await;
+        return update_pr_merged(&pools, pr, merger, merged, strategy, delivery_tracker).await;
     }
 
     require_pull_request_branch(&repo_path, "head", &pr.head_branch)?;
@@ -6629,17 +6606,7 @@ async fn merge_claimed_pr(
         .await?
     };
 
-    update_pr_merged(
-        &pools,
-        owner,
-        repo_name,
-        pr,
-        merger,
-        merged,
-        strategy,
-        delivery_tracker,
-    )
-    .await
+    update_pr_merged(&pools, pr, merger, merged, strategy, delivery_tracker).await
 }
 
 /// Refuse a merge whose head brings the base repository a change to a path
@@ -7050,8 +7017,6 @@ async fn save_merged_row(db: &DatabaseConnection, merged: &PullRequest) -> Resul
 #[allow(clippy::too_many_arguments)]
 async fn update_pr_merged(
     db: &impl crate::db::DbPools,
-    owner: &str,
-    repo_name: &str,
     pr: PullRequest,
     merged_by: Actor,
     landed: LandedMerge,
@@ -7087,8 +7052,6 @@ async fn update_pr_merged(
     };
     Ok(announce_merged(
         &pools,
-        owner,
-        repo_name,
         completed,
         Some(merged_by),
         landed.merge,
@@ -7108,8 +7071,6 @@ async fn update_pr_merged(
 #[allow(clippy::too_many_arguments)]
 async fn announce_merged(
     pools: &crate::db::Db,
-    owner: &str,
-    repo_name: &str,
     completed: Completed,
     merged_by: Option<Actor>,
     merge_commit_sha: String,
@@ -7190,7 +7151,6 @@ async fn announce_merged(
         pools,
         delivery_tracker,
         merged_pr.repo_id,
-        repo_name,
         merged_by,
         merged_pr.number,
         &merged_pr.title,
@@ -7207,8 +7167,6 @@ async fn announce_merged(
             .and_then(|before| base_ref_update(&merged_pr.base_branch, before, &merge_commit_sha))
             .map(|update| MergedRef {
                 repo_id: merged_pr.repo_id,
-                owner: owner.to_string(),
-                repo_name: repo_name.to_string(),
                 update,
                 merged_by: merged_by.map(Actor::id),
             }),
@@ -8302,18 +8260,6 @@ fn gix_merge_commits_to_tree<'repo>(
             )))
         }
     }
-}
-
-// ── Helpers ─────────────────────────────────────────────────────────────
-
-async fn resolve_repo(
-    db: &DatabaseConnection,
-    owner: &str,
-    repo_name: &str,
-) -> Result<rg_db::entities::repository::Model> {
-    crate::repo::service::find_repo_by_owner_name(db, owner, repo_name)
-        .await?
-        .ok_or_else(|| NotFound::new("repository").into())
 }
 
 #[cfg(test)]

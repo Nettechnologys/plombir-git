@@ -56,12 +56,10 @@ async fn issue_row(f: &Fixture, id: i64) -> issue::Model {
 }
 
 async fn merge(f: &Fixture) {
-    let (owner, repo) = (&f.owner.username, &f.repo.name);
     let merged = merge_pr(
         &f.db,
         &f.repo_root,
-        owner,
-        repo,
+        f.repo.id,
         1,
         f.owner.id,
         MergeStrategy::Merge,
@@ -231,13 +229,11 @@ async fn a_pull_request_closed_by_hand_forgets_its_issues() {
         .await
         .unwrap());
 
-    let (owner, repo) = (&f.owner.username, &f.repo.name);
     let state = Some("closed".to_string());
     rg_core::pull_request::update_pr(
         &f.db,
         &f.repo_root,
-        owner,
-        repo,
+        f.repo.id,
         1,
         None,
         None,

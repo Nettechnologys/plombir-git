@@ -253,6 +253,7 @@ mod pull_request_ci_tests;
 mod pull_request_head_namespace_tests;
 mod pull_request_held_commit_tests;
 mod push_hook_drain_tests;
+mod push_hook_rename_tests;
 mod push_policy_tests;
 mod pypi_simple_index_tests;
 mod rate_limit_mounted_tests;

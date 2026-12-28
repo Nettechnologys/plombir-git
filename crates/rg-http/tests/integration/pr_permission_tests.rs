@@ -1044,7 +1044,7 @@ async fn creating_pr_requests_matching_codeowner_user() {
     let applied_sha = applied["commit_sha"].as_str().unwrap().to_string();
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            let current = rg_core::pull_request::get_pr(&db, "owners-owner", "owned-code", 2)
+            let current = rg_core::pull_request::get_pr(&db, repo_id, 2)
                 .await
                 .expect("read PR after suggestion push");
             if current.head_sha.as_deref() == Some(applied_sha.as_str()) {
@@ -1158,7 +1158,7 @@ async fn creating_pr_requests_matching_codeowner_user() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     };
-    let queue_pr = rg_core::pull_request::get_pr(&db, "owners-owner", "owned-code", 2)
+    let queue_pr = rg_core::pull_request::get_pr(&db, repo_id, 2)
         .await
         .unwrap();
     let queue_entry = rg_db::ops::merge_queue_ops::find_by_pr(&db, queue_pr.id)

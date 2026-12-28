@@ -27,17 +27,24 @@ const LOOKUPS: &[&str] = &[
     "find_repo_and_namespace_by_owner_name",
     "find_repo_and_namespace_for_registry",
     "find_personal_by_owner_and_name",
+    "find_by_org_and_name",
+    "find_decided_in_namespace",
     "find_in_namespace_by_name_key",
     "find_in_namespace_in_any_case",
 ];
 
+/// Directories, and files of their own.
 const SCANNED: &[&str] = &[
     "rg-http/src",
     "rg-ssh/src",
+    "rg-core/src/branch_protection",
+    "rg-core/src/collaborator",
     "rg-core/src/issue",
     "rg-core/src/label",
     "rg-core/src/lfs",
     "rg-core/src/package_registry",
+    "rg-core/src/pull_request",
+    "rg-core/src/push_hooks.rs",
     "rg-core/src/review",
 ];
 
@@ -122,6 +129,12 @@ const MAY_LOOK_UP: &[(&str, &str, usize, &str)] = &[
         "the gate of git over SSH",
     ),
     (
+        "rg-core/src/pull_request/service.rs",
+        "resolve_head_ref",
+        1,
+        "the fork a head is named by, which has to be a fork of the repository it already has",
+    ),
+    (
         "rg-core/src/package_registry/oci/namespace.rs",
         "is_own_spelling",
         2,
@@ -156,10 +169,15 @@ fn lookups(text: &str) -> BTreeMap<String, usize> {
 fn a_repository_is_looked_up_by_name_only_where_access_is_decided() {
     let crates = workspace_crates();
     let mut found = BTreeMap::new();
-    for dir in SCANNED {
+    for scanned in SCANNED {
+        let path = crates.join(scanned);
         let mut files = Vec::new();
-        rust_files(&crates.join(dir), &mut files);
-        assert!(!files.is_empty(), "nothing to read under {dir}");
+        if path.is_file() {
+            files.push(path);
+        } else {
+            rust_files(&path, &mut files);
+        }
+        assert!(!files.is_empty(), "nothing to read under {scanned}");
         for file in files {
             let text = std::fs::read_to_string(&file).expect("read source file");
             for (function, times) in lookups(&text) {

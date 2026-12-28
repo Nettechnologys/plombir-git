@@ -538,6 +538,9 @@ import into the repository, waits up to ten seconds and is then refused: over HT
 with `503`, over SSH with the reason in the answer git prints. Nothing of a refused
 push is written, and it can be repeated.
 
+What a push starts afterwards, such as pipelines, webhooks and the update of open pull
+requests, goes to the repository it was made to, under the name that one has by then.
+
 ## Tech stack
 
 | Layer | Choice | Version |
@@ -682,6 +685,13 @@ then close the pull request, or open it again to merge it. In the API that is
 `GET /api/v1/repos/{owner}/{name}/pulls/{number}`, and `PATCH` of the same address
 with `{"state": "closed"}` or `{"state": "open"}`. While a merge is under way that
 request is refused with HTTP 409 too.
+
+A repository is not renamed, transferred or deleted while one of its pull requests is
+being merged, and neither is the fork the pull request comes from while its commits
+are fetched: the request answers `409` and can be repeated once the merge is made.
+The other way round, a merge answers `409` while the repository is being moved,
+deleted or imported into. Auto-merge and the merge queue come back to it by
+themselves.
 
 Of two merges into one branch at the same moment, whatever their strategy, one may
 find that the branch has moved. It returns HTTP 409, nothing is merged, and the

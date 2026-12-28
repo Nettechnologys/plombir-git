@@ -19,13 +19,11 @@ use crate::AppState;
 async fn changed_paths_of(
     state: &AppState,
     repo_path: &std::path::Path,
-    owner: &str,
-    repo: &str,
+    repo_id: i64,
     number: i64,
 ) -> anyhow::Result<rg_core::pull_request::ChangedPaths> {
     let diff =
-        rg_core::pull_request::compute_diff(&state.db, &state.repo_root, owner, repo, number)
-            .await?;
+        rg_core::pull_request::compute_diff(&state.db, &state.repo_root, repo_id, number).await?;
     if !diff.completeness.files_complete {
         return rg_core::pull_request::changed_paths(repo_path, &diff.base_sha, &diff.head_sha)
             .await;
@@ -234,7 +232,7 @@ pub struct ListQuery {
 )]
 pub async fn list_prs(
     State(state): State<AppState>,
-    RepoRead { .. }: RepoRead,
+    RepoRead { repo: repository }: RepoRead,
     Path((owner, repo)): Path<(String, String)>,
     Query(params): Query<ListQuery>,
 ) -> impl IntoResponse {
@@ -249,8 +247,7 @@ pub async fn list_prs(
     let pagination = params.pagination.clamp();
     match rg_core::pull_request::list_prs_paginated(
         &state.db,
-        &owner,
-        &repo,
+        repository.id,
         state_filter,
         pagination.offset(),
         pagination.limit(),
@@ -294,7 +291,7 @@ pub async fn get_pr(
     Path((owner, repo, number)): Path<(String, String, i64)>,
     RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
-    match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    match rg_core::pull_request::get_pr(&state.db, repository.id, number).await {
         Ok(pr) => {
             // Asked of the row as stored: the masking below replaces a head
             // branch the run may not read, and this answer reads that branch.
@@ -448,7 +445,7 @@ pub async fn create_pr(
                     // CODEOWNERS is advisory: a malformed/missing file or an
                     // unavailable diff must not prevent PR creation.
                     let repo_path = state.repo_root.join(format!("{owner}/{repo}.git"));
-                    match changed_paths_of(&state, &repo_path, &owner, &repo, pr.number).await {
+                    match changed_paths_of(&state, &repo_path, repo_model.id, pr.number).await {
                         Ok(paths) => {
                             match rg_core::review::codeowners::request_codeowners(
                                 &state.db_pools(),
@@ -602,14 +599,14 @@ pub async fn delete_pr(
 )]
 pub async fn update_pr(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
+    Path((_, _, number)): Path<(String, String, i64)>,
     RepoAuthRead {
         repo: repo_model,
         actor_id,
     }: RepoAuthRead,
     Json(req): Json<UpdatePrRequest>,
 ) -> impl IntoResponse {
-    let existing = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let existing = match rg_core::pull_request::get_pr(&state.db, repo_model.id, number).await {
         Ok(pr) => pr,
         Err(e) => return AppError::from(e).into_response(),
     };
@@ -655,8 +652,7 @@ pub async fn update_pr(
     match rg_core::pull_request::update_pr(
         &state.db_pools(),
         &state.repo_root,
-        &owner,
-        &repo,
+        repo_model.id,
         number,
         req.title,
         req.body,
@@ -704,15 +700,15 @@ pub async fn update_pr(
 )]
 pub async fn get_diff(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
-    RepoRead { .. }: RepoRead,
+    Path((_, _, number)): Path<(String, String, i64)>,
+    RepoRead { repo: repository }: RepoRead,
     headers: HeaderMap,
     grant: Option<Extension<TokenGrant>>,
 ) -> impl IntoResponse {
     // The diff reads the head repository's objects, which for a fork PR is a
     // repository the route layer never judged.
     if let Some(Extension(grant)) = grant.filter(|Extension(grant)| grant.is_repo_restricted()) {
-        let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+        let pr = match rg_core::pull_request::get_pr(&state.db, repository.id, number).await {
             Ok(pr) => pr,
             Err(error) => return AppError::from(error).into_response(),
         };
@@ -727,7 +723,7 @@ pub async fn get_diff(
             return error.into_response();
         }
     }
-    match rg_core::pull_request::compute_diff(&state.db, &state.repo_root, &owner, &repo, number)
+    match rg_core::pull_request::compute_diff(&state.db, &state.repo_root, repository.id, number)
         .await
     {
         Ok(diff) => (StatusCode::OK, Json(diff)).into_response(),
@@ -828,7 +824,7 @@ pub async fn compare(
 )]
 pub async fn merge_pr(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
+    Path((_, _, number)): Path<(String, String, i64)>,
     RepoWrite {
         repo: repo_model,
         actor_id,
@@ -849,7 +845,7 @@ pub async fn merge_pr(
     // cannot bypass protection and a rule change between these two reads fails
     // closed. The lookup may still not be `if let Ok(pr)`: a failed read is our
     // error, not permission to continue to the core call.
-    let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let pr = match rg_core::pull_request::get_pr(&state.db, repo_model.id, number).await {
         Ok(pr) => pr,
         Err(e) => return AppError::from(e).into_response(),
     };
@@ -932,8 +928,7 @@ pub async fn merge_pr(
             let result = rg_core::pull_request::merge_pr(
                 &state.db_pools(),
                 &state.repo_root,
-                &owner,
-                &repo,
+                repo_model.id,
                 number,
                 actor_id,
                 strategy,
@@ -994,18 +989,15 @@ async fn delete_head_branch_of_merged(
     let owned_state = state.clone();
     let deleted = state
         .tracked_ref_operation(async move {
-            let (head_owner, head_repo, head_path, update) =
-                rg_core::repo::refs::delete_merged_head_branch(
-                    &owned_state.db,
-                    &owned_state.repo_root,
-                    &pr,
-                    actor_id,
-                )
-                .await?;
+            let (head_repo_id, update) = rg_core::repo::refs::delete_merged_head_branch(
+                &owned_state.db,
+                &owned_state.repo_root,
+                &pr,
+                actor_id,
+            )
+            .await?;
             owned_state.spawn_post_push_hooks(
-                head_path,
-                head_owner,
-                head_repo,
+                head_repo_id,
                 Some(actor_id),
                 rg_core::push_hooks::PushOrigin::of_current_credential(),
                 vec![update],
@@ -1051,7 +1043,7 @@ async fn delete_head_branch_of_merged(
 )]
 pub async fn enable_auto_merge(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
+    Path((_, _, number)): Path<(String, String, i64)>,
     RepoWrite {
         repo: repo_model,
         actor_id,
@@ -1068,7 +1060,7 @@ pub async fn enable_auto_merge(
     // credential: a token kept off protected branches has to be refused when
     // it *schedules* the merge, because nothing will ask it again
     // (card_60a80311d512).
-    let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let pr = match rg_core::pull_request::get_pr(&state.db, repo_model.id, number).await {
         Ok(pr) => pr,
         Err(error) => return AppError::from(error).into_response(),
     };
@@ -1113,8 +1105,7 @@ pub async fn enable_auto_merge(
             // them is ours.
             let enabled = rg_core::pull_request::enable_auto_merge(
                 &state.db,
-                &owner,
-                &repo,
+                repo_model.id,
                 number,
                 strategy,
                 actor_id,
@@ -1124,8 +1115,7 @@ pub async fn enable_auto_merge(
             match rg_core::pull_request::try_auto_merge(
                 &state.db_pools(),
                 &state.repo_root,
-                &owner,
-                &repo,
+                repo_model.id,
                 number,
                 &state.storage_limits,
             )
@@ -1184,10 +1174,13 @@ pub async fn enable_auto_merge(
 )]
 pub async fn disable_auto_merge(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
-    RepoWrite { actor_id, .. }: RepoWrite,
+    Path((_, _, number)): Path<(String, String, i64)>,
+    RepoWrite {
+        repo: repository,
+        actor_id,
+    }: RepoWrite,
 ) -> impl IntoResponse {
-    match rg_core::pull_request::disable_auto_merge(&state.db, &owner, &repo, number, actor_id)
+    match rg_core::pull_request::disable_auto_merge(&state.db, repository.id, number, actor_id)
         .await
     {
         Ok(pr) => (StatusCode::OK, Json(pr)).into_response(),
@@ -1230,7 +1223,7 @@ pub async fn disable_auto_merge(
 /// reads is not approved in place of what they read.
 pub async fn approve_pr_ci(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
+    Path((_, _, number)): Path<(String, String, i64)>,
     RepoWrite {
         repo: repository,
         actor_id,
@@ -1257,7 +1250,7 @@ pub async fn approve_pr_ci(
             .await
             .into_response();
     }
-    let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let pr = match rg_core::pull_request::get_pr(&state.db, repository.id, number).await {
         Ok(pr) => pr,
         Err(error) => return AppError::from(error).into_response(),
     };
@@ -1352,7 +1345,7 @@ pub async fn list_merge_queue(
 )]
 pub async fn enqueue_merge_queue(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
+    Path((_, _, number)): Path<(String, String, i64)>,
     RepoWrite {
         repo: repository,
         actor_id,
@@ -1361,7 +1354,7 @@ pub async fn enqueue_merge_queue(
     grant: Option<Extension<TokenGrant>>,
     Json(req): Json<EnableAutoMergeRequest>,
 ) -> impl IntoResponse {
-    let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let pr = match rg_core::pull_request::get_pr(&state.db, repository.id, number).await {
         Ok(pr) => pr,
         Err(error) => return AppError::from(error).into_response(),
     };
@@ -1486,13 +1479,13 @@ pub async fn enqueue_merge_queue(
 )]
 pub async fn cancel_merge_queue(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, i64)>,
+    Path((_, _, number)): Path<(String, String, i64)>,
     RepoWrite {
         repo: repository,
         actor_id,
     }: RepoWrite,
 ) -> impl IntoResponse {
-    let pr = match rg_core::pull_request::get_pr(&state.db, &owner, &repo, number).await {
+    let pr = match rg_core::pull_request::get_pr(&state.db, repository.id, number).await {
         Ok(pr) => pr,
         Err(error) => return AppError::from(error).into_response(),
     };

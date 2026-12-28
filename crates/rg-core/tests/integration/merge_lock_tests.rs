@@ -131,13 +131,12 @@ async fn go_away_at(
 ) {
     let merge = tokio::spawn({
         let (db, repo_root) = (f.db.clone(), f.repo_root.clone());
-        let (owner, repo, actor) = (f.owner.username.clone(), f.repo.name.clone(), f.owner.id);
+        let (repo, actor) = (f.repo.id, f.owner.id);
         async move {
             rg_core::pull_request::merge_pr(
                 &db,
                 &repo_root,
-                &owner,
-                &repo,
+                repo,
                 1,
                 actor,
                 MergeStrategy::Merge,
@@ -217,6 +216,55 @@ async fn a_merge_nobody_waits_for_keeps_its_lock_while_it_holds_the_head() {
     );
 }
 
+/// card_1e8e51a9cbe8: a merge goes by the path of the repository, which another one
+/// may have after a rename. So neither begins while the other is under way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_stays_where_it_is_while_a_merge_is_made() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let f = fixture("stayshere").await;
+    let bare = bare(&f);
+    keep_reflogs(&bare);
+    let merge = || {
+        let (db, repo_root) = (f.db.clone(), f.repo_root.clone());
+        let (repo, actor) = (f.repo.id, f.owner.id);
+        tokio::spawn(async move {
+            let limits = Default::default();
+            let strategy = MergeStrategy::Merge;
+            rg_core::pull_request::merge_pr(
+                &db, &repo_root, repo, 1, actor, strategy, None, None, &limits,
+            )
+            .await
+        })
+    };
+    let alone = || take(&f.repo_root, Subject::Repository(f.repo.id));
+
+    let moving = alone().await.unwrap();
+    let refused = merge().await.unwrap().unwrap_err();
+    assert!(
+        refused
+            .downcast_ref::<rg_core::error::Conflict>()
+            .is_some_and(|conflict| conflict.to_string().contains("being moved")),
+        "{refused:#}"
+    );
+    assert_eq!(pull_request(&f).await.state, "open");
+    drop(moving);
+
+    let head = format!("refs/plombir/pr/{}/head", pull_request(&f).await.id);
+    let lock = bare.join(format!("{head}.lock"));
+    let mut gate = Gate::before_writing(bare.join("logs").join(&head));
+    let merging = merge();
+    eventually("the merge at its gate", || {
+        assert!(!merging.is_finished(), "the merge passed by the gate");
+        lock.exists()
+    })
+    .await;
+    assert!(alone().await.is_err(), "it can be moved during a merge");
+    gate.open();
+    merging.await.unwrap().expect("the merge is made");
+    alone().await.expect("and is in nobody's way after it");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_merge_nobody_waits_for_keeps_its_lock_while_it_fetches_the_fork() {
     let f = fixture("lockfork").await;
@@ -277,8 +325,7 @@ async fn an_auto_merge_that_was_cut_short_is_made_after_all() {
     let pr = pull_request(&f).await;
     rg_core::pull_request::enable_auto_merge(
         &f.db,
-        &f.owner.username,
-        &f.repo.name,
+        f.repo.id,
         1,
         MergeStrategy::Merge,
         f.owner.id,
@@ -348,8 +395,7 @@ async fn an_auto_merge_called_off_before_its_merge_is_claimed_does_not_take_plac
     let pr = pull_request(&f).await;
     rg_core::pull_request::enable_auto_merge(
         &f.db,
-        &f.owner.username,
-        &f.repo.name,
+        f.repo.id,
         1,
         MergeStrategy::Merge,
         f.owner.id,
@@ -376,15 +422,9 @@ async fn an_auto_merge_called_off_before_its_merge_is_claimed_does_not_take_plac
     // It asks again and again for the objects, with everything read by then.
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!attempt.is_finished(), "nothing was waited for");
-    rg_core::pull_request::disable_auto_merge(
-        &f.db,
-        &f.owner.username,
-        &f.repo.name,
-        1,
-        f.owner.id,
-    )
-    .await
-    .expect("call the auto-merge off");
+    rg_core::pull_request::disable_auto_merge(&f.db, f.repo.id, 1, f.owner.id)
+        .await
+        .expect("call the auto-merge off");
     drop(objects);
 
     if let Ok(outcome) = attempt.await.unwrap() {

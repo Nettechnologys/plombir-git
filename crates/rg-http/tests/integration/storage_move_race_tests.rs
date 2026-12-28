@@ -2245,3 +2245,54 @@ async fn a_push_waits_for_a_rename_under_way() {
     assert!(pushed, "{said}");
     assert!(fixture.has_arrived("app").await);
 }
+
+/// The same while the directory has its new name already and the row does not say
+/// so: a push finds no directory then, which is no failure of the server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_waits_for_a_rename_that_has_moved_the_directory() {
+    use rg_core::operation_lock::{take, Subject};
+
+    let fixture = Fixture::new().await;
+    let root = &fixture.app.repo_root;
+    create_initialised_repo(&fixture.app.base, &fixture.token, "app").await;
+    let app = fixture.repo_id("app").await;
+    let address = format!("{}/{OWNER}/app.git", fixture.app.base);
+    let ask = |request: reqwest::RequestBuilder| {
+        let request = request.basic_auth(OWNER, Some(&fixture.token));
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    // How a push begins, and the end of it.
+    let begin = || {
+        ask(fixture
+            .client
+            .get(format!("{address}/info/refs?service=git-receive-pack")))
+    };
+    let send = || {
+        ask(fixture
+            .client
+            .post(format!("{address}/git-receive-pack"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-git-receive-pack-request",
+            )
+            .body("0000"))
+    };
+
+    let renaming = take(root, Subject::Repository(app)).await.unwrap();
+    let directory = |name: &str| root.join(OWNER).join(format!("{name}.git"));
+    std::fs::rename(directory("app"), directory("moved")).unwrap();
+    assert_eq!(tokio::join!(begin(), send()), (503, 503));
+
+    let done = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let renamed = rg_db::entities::repository::ActiveModel {
+            id: Set(app),
+            name: Set("moved".to_string()),
+            ..Default::default()
+        };
+        renamed.update(&fixture.app.db).await.unwrap();
+        drop(renaming);
+    };
+    let (begun, sent, ()) = tokio::join!(begin(), send(), done);
+    assert_eq!((begun, sent), (404, 404));
+}

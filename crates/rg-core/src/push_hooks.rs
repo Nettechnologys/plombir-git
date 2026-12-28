@@ -93,12 +93,12 @@ impl PushOrigin {
 /// Borrowed parameters for one post-push hook run.
 pub struct PostPushParams<'a> {
     pub db: &'a DatabaseConnection,
-    /// Path to the bare repository that received the push.
-    pub repo_path: &'a Path,
-    /// Root under which all repositories live (merge-queue / auto-merge need it).
+    /// Root under which all repositories live.
     pub repo_root: &'a Path,
-    pub owner: &'a str,
-    pub repo_name: &'a str,
+    /// The repository that received the push. Its id and not its name: the hooks
+    /// run after the push was answered, and it may be renamed or transferred
+    /// before they do, or while they do.
+    pub repo_id: i64,
     /// The account that pushed, when the transport authenticated one.
     ///
     /// The watch fan-out names the pusher in the notification and uses this to
@@ -226,36 +226,20 @@ impl PostPushContext {
     pub async fn run(
         &self,
         db: &DatabaseConnection,
-        repo_path: &Path,
-        owner: &str,
-        repo_name: &str,
+        repo_id: i64,
         pusher_id: Option<i64>,
         ref_updates: &[RefUpdate],
     ) {
-        self.run_with_origin(
-            db,
-            repo_path,
-            owner,
-            repo_name,
-            pusher_id,
-            PushOrigin::default(),
-            ref_updates,
-        )
-        .await;
+        self.run_with_origin(db, repo_id, pusher_id, PushOrigin::default(), ref_updates)
+            .await;
     }
 
     /// [`Self::run`] for moves whose [`PushOrigin`] the caller knows — every
     /// path a token can write through.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the per-push arguments of `run` plus the origin of the moves"
-    )]
     pub async fn run_with_origin(
         &self,
         db: &DatabaseConnection,
-        repo_path: &Path,
-        owner: &str,
-        repo_name: &str,
+        repo_id: i64,
         pusher_id: Option<i64>,
         origin: PushOrigin,
         ref_updates: &[RefUpdate],
@@ -263,10 +247,8 @@ impl PostPushContext {
         post_push_hooks(
             &PostPushParams {
                 db,
-                repo_path,
                 repo_root: &self.repo_root,
-                owner,
-                repo_name,
+                repo_id,
                 pusher_id,
                 origin,
                 docker_enabled: self.docker_enabled,
@@ -293,11 +275,10 @@ impl PostPushContext {
     pub fn spawn_for_mirror_pass(
         &self,
         db: &DatabaseConnection,
-        owner: String,
-        repo_name: String,
+        repo_id: i64,
         ref_updates: Vec<RefUpdate>,
     ) {
-        self.spawn_unpushed_moves(db, owner, repo_name, ref_updates, RefMoveOrigin::MirrorPass);
+        self.spawn_unpushed_moves(db, repo_id, ref_updates, RefMoveOrigin::MirrorPass);
     }
 
     /// Bring the open pull requests of `repository` whose recorded head is not
@@ -334,8 +315,7 @@ impl PostPushContext {
             );
             self.spawn_unpushed_moves(
                 db,
-                head.owner,
-                head.repo_name,
+                head.source_id,
                 vec![RefUpdate {
                     old_sha: head.recorded.unwrap_or_else(|| "0".repeat(40)),
                     new_sha: head.tip,
@@ -352,8 +332,7 @@ impl PostPushContext {
     fn spawn_unpushed_moves(
         &self,
         db: &DatabaseConnection,
-        owner: String,
-        repo_name: String,
+        repo_id: i64,
         ref_updates: Vec<RefUpdate>,
         moves: RefMoveOrigin,
     ) {
@@ -363,14 +342,11 @@ impl PostPushContext {
         let context = self.clone();
         let db = db.clone();
         self.delivery_tracker.spawn(async move {
-            let repo_path = context.repo_root.join(format!("{owner}/{repo_name}.git"));
             run_ref_move_hooks(
                 &PostPushParams {
                     db: &db,
-                    repo_path: &repo_path,
                     repo_root: &context.repo_root,
-                    owner: &owner,
-                    repo_name: &repo_name,
+                    repo_id,
                     pusher_id: None,
                     origin: PushOrigin::default(),
                     docker_enabled: context.docker_enabled,
@@ -507,15 +483,10 @@ impl PostPushContext {
         let db = db.clone();
         self.delivery_tracker.spawn(async move {
             for merged_ref in merged {
-                let repo_path = context
-                    .repo_root
-                    .join(format!("{}/{}.git", merged_ref.owner, merged_ref.repo_name));
                 context
                     .run_with_origin(
                         &db,
-                        &repo_path,
-                        &merged_ref.owner,
-                        &merged_ref.repo_name,
+                        merged_ref.repo_id,
                         actor_id,
                         PushOrigin {
                             merge: Some(MergeFor(merged_ref.merged_by)),
@@ -633,14 +604,16 @@ struct RefUpdateCascade {
 
 /// One ref move on the work list of a [`RefUpdateCascade`].
 struct Move {
-    target: Arc<HookTarget>,
+    /// Where it is, and under which name, is looked up when its turn comes: what
+    /// is ahead of it can take minutes.
+    repo_id: i64,
     update: RefUpdate,
     depth: usize,
     /// Whose doing it is, as webhooks are told.
     sender_id: Option<i64>,
 }
 
-/// The repository a queued ref move belongs to.
+/// The repository a ref move belongs to, as it is now ([`resolve_hook_target`]).
 ///
 /// A cascade item is a ref move *plus* its repository, not a bare [`RefUpdate`]:
 /// the merges the hooks run are evaluated by head commit, and a fork PR's base
@@ -674,12 +647,12 @@ fn personal_owner(repo: &rg_db::entities::repository::Model) -> Option<i64> {
 
 impl RefUpdateCascade {
     /// Seed the work list with the updates the transport actually received.
-    fn new(target: Arc<HookTarget>, initial: &[RefUpdate], sender_id: Option<i64>) -> Self {
+    fn new(repo_id: i64, initial: &[RefUpdate], sender_id: Option<i64>) -> Self {
         let mut cascade = Self {
             pending: VecDeque::new(),
             seen: HashSet::new(),
         };
-        cascade.extend(target, initial.iter().cloned(), 0, sender_id);
+        cascade.extend(repo_id, initial.iter().cloned(), 0, sender_id);
         cascade
     }
 
@@ -687,7 +660,7 @@ impl RefUpdateCascade {
     /// break either bound.
     fn extend(
         &mut self,
-        target: Arc<HookTarget>,
+        repo_id: i64,
         updates: impl IntoIterator<Item = RefUpdate>,
         depth: usize,
         sender_id: Option<i64>,
@@ -702,13 +675,12 @@ impl RefUpdateCascade {
                 );
                 continue;
             }
-            if !self.seen.insert((
-                target.repo_id,
-                update.refname.clone(),
-                update.new_sha.clone(),
-            )) {
+            if !self
+                .seen
+                .insert((repo_id, update.refname.clone(), update.new_sha.clone()))
+            {
                 tracing::debug!(
-                    repo_id = target.repo_id,
+                    repo_id,
                     refname = %update.refname,
                     new_sha = %update.new_sha,
                     "post-push cascade skipped a ref move it had already handled in this run"
@@ -716,7 +688,7 @@ impl RefUpdateCascade {
                 continue;
             }
             self.pending.push_back(Move {
-                target: target.clone(),
+                repo_id,
                 update,
                 depth,
                 sender_id,
@@ -730,41 +702,63 @@ impl RefUpdateCascade {
     }
 }
 
-/// Look up the repository a merge moved a branch in, so its ref move can be
-/// processed under its own identity instead of the pusher's repository.
+/// Where repository `repo_id` is and what it is called, for the hooks of a ref
+/// move in it. `None` when it was deleted since, or that cannot be found out: the
+/// push is already accepted, so the log is the only place an operator learns that
+/// its CI, webhooks, PR maintenance and watch fan-out were all skipped, and which
+/// of the two it was.
 async fn resolve_hook_target(
     db: &DatabaseConnection,
     repo_root: &Path,
-    owner: &str,
-    name: &str,
+    repo_id: i64,
 ) -> Option<HookTarget> {
-    match crate::repo::service::find_repo_by_owner_name(db, owner, name).await {
-        Ok(Some(repo)) => Some(HookTarget {
-            repo_id: repo.id,
-            personal_owner_id: personal_owner(&repo),
-            owner: owner.to_string(),
-            name: name.to_string(),
-            path: repo_root.join(format!("{owner}/{name}.git")),
-            default_branch: repo.default_branch,
-        }),
+    let mut found = read_hook_target(db, repo_root, repo_id).await;
+    // A rename moves the directory before the row says so. Whoever does that has
+    // the repository to itself, so to get a share of it is to see it finished.
+    // One that takes longer, or a directory that is missing for another reason, is
+    // what the hooks themselves have to report.
+    if matches!(&found, Ok(Some(target)) if !target.path.exists()) {
+        let moved = crate::operation_lock::share_for_upload(repo_root, repo_id).await;
+        if moved.is_ok() {
+            found = read_hook_target(db, repo_root, repo_id).await;
+        }
+    }
+    match found {
+        Ok(Some(target)) => Some(target),
         Ok(None) => {
-            tracing::warn!(
-                owner,
-                repo = name,
-                "Post-push: repo not found in DB, skipping hooks"
-            );
+            tracing::warn!(repo_id, "Post-push: repo not found in DB, skipping hooks");
             None
         }
         Err(error) => {
             tracing::warn!(
-                owner,
-                repo = name,
+                repo_id,
                 error = %format!("{error:#}"),
                 "Post-push: repo lookup failed, skipping hooks"
             );
             None
         }
     }
+}
+
+async fn read_hook_target(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repo_id: i64,
+) -> anyhow::Result<Option<HookTarget>> {
+    let repo = rg_db::ops::repo_ops::find_by_id(db, repo_id).await?;
+    let Some(repo) = repo.filter(|repo| repo.deleted_at.is_none()) else {
+        return Ok(None);
+    };
+    let owner =
+        crate::repo::service::repository_namespace_name(db, repo.owner_id, repo.org_id).await?;
+    Ok(Some(HookTarget {
+        repo_id,
+        personal_owner_id: personal_owner(&repo),
+        path: repo_root.join(format!("{owner}/{}.git", repo.name)),
+        owner,
+        name: repo.name,
+        default_branch: repo.default_branch,
+    }))
 }
 
 /// Who moved the refs a hook run starts from.
@@ -820,7 +814,7 @@ enum HeadMover {
 /// Pull requests left at their old head because the new one could not be kept or
 /// they were being merged, with what the move owes them once that is over.
 struct UnheldHeads {
-    target: Arc<HookTarget>,
+    repo_id: i64,
     branch: String,
     update: RefUpdate,
     depth: usize,
@@ -846,47 +840,9 @@ async fn run_ref_move_hooks(
     ref_updates: &[RefUpdate],
     origin: RefMoveOrigin,
 ) {
-    // Find repo_id from DB. The pushed repository keeps the path the transport
-    // handed us; only repositories the cascade discovers get one derived from
-    // the repo root.
-    let mut seed = match crate::repo::service::find_repo_by_owner_name(
-        params.db,
-        params.owner,
-        params.repo_name,
-    )
-    .await
-    {
-        Ok(Some(repo)) => HookTarget {
-            repo_id: repo.id,
-            personal_owner_id: personal_owner(&repo),
-            owner: params.owner.to_string(),
-            name: params.repo_name.to_string(),
-            path: params.repo_path.to_path_buf(),
-            default_branch: repo.default_branch,
-        },
-        Ok(None) => {
-            tracing::warn!(
-                owner = %params.owner,
-                repo = %params.repo_name,
-                "Post-push: repo not found in DB, skipping hooks"
-            );
-            return;
-        }
-        // A lookup that could not run is not a missing repository. The push is
-        // already accepted, so the only way an operator learns that CI, the
-        // webhooks, PR maintenance and the watch fan-out were all skipped is
-        // this line — and "repo not found" would send them looking for a
-        // deleted repository instead of at the database. `resolve_hook_target`
-        // above splits the same two outcomes.
-        Err(error) => {
-            tracing::warn!(
-                owner = %params.owner,
-                repo = %params.repo_name,
-                error = %format!("{error:#}"),
-                "Post-push: repo lookup failed, skipping hooks"
-            );
-            return;
-        }
+    let repo_id = params.repo_id;
+    let Some(mut seed) = resolve_hook_target(params.db, params.repo_root, repo_id).await else {
+        return;
     };
 
     // Before anything reads the repository: a first push that landed on a
@@ -924,7 +880,6 @@ async fn run_ref_move_hooks(
     // mirrors. Collected rather than marked per ref: a tag push carries dozens.
     let mut moved_repositories = std::collections::BTreeSet::new();
 
-    let repo_id = seed.repo_id;
     let began = chrono::Utc::now();
     // As the refs were written: a branch that was deleted and created anew in one push
     // is there, and its deletion must not come last and cancel its pipelines.
@@ -939,12 +894,12 @@ async fn run_ref_move_hooks(
         Some(MergeFor(asked_by)) => asked_by,
         None => params.pusher_id,
     };
-    let mut cascade = RefUpdateCascade::new(Arc::new(seed), &ref_updates, sender_id);
+    let mut cascade = RefUpdateCascade::new(repo_id, &ref_updates, sender_id);
     let mut unheld: Vec<UnheldHeads> = Vec::new();
     let mut retries = UNHELD_HEAD_RETRIES.iter();
     loop {
         let Some(Move {
-            target,
+            repo_id,
             update,
             depth,
             sender_id,
@@ -960,9 +915,13 @@ async fn run_ref_move_hooks(
             };
             tokio::time::sleep(*delay).await;
             for mut heads in std::mem::take(&mut unheld) {
+                let target = resolve_hook_target(params.db, params.repo_root, heads.repo_id).await;
+                let Some(target) = target else {
+                    continue;
+                };
                 let synchronized = synchronize_pull_requests(
                     params,
-                    &heads.target,
+                    &target,
                     &heads.branch,
                     &heads.update,
                     heads.sender_id,
@@ -976,14 +935,7 @@ async fn run_ref_move_hooks(
                     Some(&heads.pull_requests),
                 )
                 .await;
-                queue_merged_refs(
-                    params,
-                    &mut cascade,
-                    &heads.target,
-                    synchronized.merged,
-                    heads.depth + 1,
-                )
-                .await;
+                queue_merged_refs(&mut cascade, synchronized.merged, heads.depth + 1);
                 if !synchronized.unheld.is_empty() {
                     heads.pull_requests = synchronized.unheld;
                     unheld.push(heads);
@@ -994,8 +946,12 @@ async fn run_ref_move_hooks(
         if update.status != "ok" {
             continue;
         }
+        let Some(mut target) = resolve_hook_target(params.db, params.repo_root, repo_id).await
+        else {
+            continue;
+        };
         if update.refname.starts_with("refs/heads/") || update.refname.starts_with("refs/tags/") {
-            moved_repositories.insert(target.repo_id);
+            moved_repositories.insert(repo_id);
         }
 
         tracing::info!(
@@ -1038,17 +994,10 @@ async fn run_ref_move_hooks(
                 mover,
             )
             .await;
-            queue_merged_refs(
-                params,
-                &mut cascade,
-                &target,
-                synchronized.merged,
-                depth + 1,
-            )
-            .await;
+            queue_merged_refs(&mut cascade, synchronized.merged, depth + 1);
             if !synchronized.unheld.is_empty() {
                 unheld.push(UnheldHeads {
-                    target: target.clone(),
+                    repo_id,
                     branch: branch_name.to_string(),
                     update: update.clone(),
                     depth,
@@ -1057,6 +1006,11 @@ async fn run_ref_move_hooks(
                     mover,
                     pull_requests: synchronized.unheld,
                 });
+            }
+            // Merges and pipelines of pull requests can have been made there.
+            match resolve_hook_target(params.db, params.repo_root, repo_id).await {
+                Some(now) => target = now,
+                None => continue,
             }
         }
 
@@ -1141,20 +1095,23 @@ async fn run_ref_move_hooks(
                 "Post-push: the push was to start more pipelines than one push may; recorded which it left out"
             );
             let wiring = params.pipeline_ci();
-            let looked_at = crate::pull_request::ci::fail_branches_left_out_meanwhile(
-                params.db,
-                params.repo_path,
-                repo_id,
-                began,
-                params.pusher_id,
-                &wiring,
-            );
-            if let Err(error) = looked_at.await {
-                tracing::error!(
+            let target = resolve_hook_target(params.db, params.repo_root, repo_id).await;
+            if let Some(target) = target {
+                let looked_at = crate::pull_request::ci::fail_branches_left_out_meanwhile(
+                    params.db,
+                    &target.path,
                     repo_id,
-                    error = %format!("{error:#}"),
-                    "Post-push: the pull requests opened during the push were not looked at"
+                    began,
+                    params.pusher_id,
+                    &wiring,
                 );
+                if let Err(error) = looked_at.await {
+                    tracing::error!(
+                        repo_id,
+                        error = %format!("{error:#}"),
+                        "Post-push: the pull requests opened during the push were not looked at"
+                    );
+                }
             }
         }
         Err(error) => tracing::warn!(
@@ -1285,29 +1242,18 @@ impl PipelineRanks {
 /// Queue the hooks of base branches that merges just moved — under the
 /// repository whose branch moved, which for a fork pull request is not the one
 /// that received the push.
-async fn queue_merged_refs(
-    params: &PostPushParams<'_>,
+fn queue_merged_refs(
     cascade: &mut RefUpdateCascade,
-    from: &Arc<HookTarget>,
     merged: Vec<crate::pull_request::MergedRef>,
     depth: usize,
 ) {
     for merged_ref in merged {
-        let next = if merged_ref.repo_id == from.repo_id {
-            Some(from.clone())
-        } else {
-            resolve_hook_target(
-                params.db,
-                params.repo_root,
-                &merged_ref.owner,
-                &merged_ref.repo_name,
-            )
-            .await
-            .map(Arc::new)
-        };
-        if let Some(next) = next {
-            cascade.extend(next, [merged_ref.update], depth, merged_ref.merged_by);
-        }
+        cascade.extend(
+            merged_ref.repo_id,
+            [merged_ref.update],
+            depth,
+            merged_ref.merged_by,
+        );
     }
 }
 
@@ -1472,14 +1418,17 @@ fn refresh_code_index_for_push(
 
     let db = params.db.clone();
     let db_write = params.write_pool.unwrap_or(params.db).clone();
+    let repo_root = params.repo_root.to_path_buf();
     let repo_id = target.repo_id;
-    let repo_path = target.path.clone();
     let ref_name = target.default_branch.clone();
 
     params.delivery_tracker.spawn(async move {
+        let Some(target) = resolve_hook_target(&db, &repo_root, repo_id).await else {
+            return;
+        };
         let indexer = crate::search::code_indexer::CodeIndexer::new(db).with_write_pool(db_write);
         match indexer
-            .refresh_repository(repo_id, &repo_path, &ref_name)
+            .refresh_repository(repo_id, &target.path, &ref_name)
             .await
         {
             // Never indexed — see "refresh, not build" above.
@@ -2636,17 +2585,6 @@ mod tests {
         }
     }
 
-    fn target(repo_id: i64) -> Arc<HookTarget> {
-        Arc::new(HookTarget {
-            repo_id,
-            personal_owner_id: Some(1),
-            owner: "owner".to_string(),
-            name: format!("repo-{repo_id}"),
-            path: PathBuf::from(format!("/repos/owner/repo-{repo_id}.git")),
-            default_branch: "main".to_string(),
-        })
-    }
-
     struct RecordingPrCi {
         checked_commits: Mutex<Vec<String>>,
     }
@@ -2846,6 +2784,38 @@ mod tests {
         (sandbox, target)
     }
 
+    /// A rename moves the directory first and says so in the row last.
+    #[tokio::test]
+    async fn a_repository_on_the_move_is_found_where_it_arrives() {
+        use crate::operation_lock::{take, Subject};
+
+        let (db, _sandbox, target) = deletion_target("on-the-move").await;
+        let repo_root = target.path.parent().and_then(Path::parent).unwrap();
+        let moving = take(repo_root, Subject::Repository(target.repo_id))
+            .await
+            .expect("have the repository alone");
+        let arrives_at = target.path.with_file_name("moved.git");
+        std::fs::rename(&target.path, &arrives_at).expect("move the directory");
+
+        let (found, ()) =
+            tokio::join!(resolve_hook_target(&db, repo_root, target.repo_id), async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                rg_db::entities::repository::Entity::update_many()
+                    .col_expr(
+                        rg_db::entities::repository::Column::Name,
+                        sea_orm::sea_query::Expr::value("moved"),
+                    )
+                    .filter(rg_db::entities::repository::Column::Id.eq(target.repo_id))
+                    .exec(&db)
+                    .await
+                    .expect("say so in the row");
+                drop(moving);
+            });
+
+        let found = found.expect("it is there");
+        assert_eq!((found.name.as_str(), found.path), ("moved", arrives_at));
+    }
+
     async fn active_ref_graph(
         db: &DatabaseConnection,
         repo_id: i64,
@@ -2884,10 +2854,8 @@ mod tests {
             .expect("target path is rooted under owner/repository");
         let params = PostPushParams {
             db,
-            repo_path: &target.path,
             repo_root,
-            owner: &target.owner,
-            repo_name: &target.name,
+            repo_id: target.repo_id,
             pusher_id: None,
             origin: PushOrigin::default(),
             docker_enabled: false,
@@ -2999,10 +2967,8 @@ mod tests {
             let repo_root = target.path.parent().and_then(Path::parent).unwrap();
             let params = PostPushParams {
                 db: &db,
-                repo_path: &target.path,
                 repo_root,
-                owner: &target.owner,
-                repo_name: &target.name,
+                repo_id: target.repo_id,
                 pusher_id: None,
                 origin: PushOrigin::default(),
                 docker_enabled: false,
@@ -3048,10 +3014,8 @@ mod tests {
             .expect("target path is rooted under owner/repository");
         let params = PostPushParams {
             db: &db,
-            repo_path: &target.path,
             repo_root,
-            owner: &target.owner,
-            repo_name: &target.name,
+            repo_id: target.repo_id,
             pusher_id: target.personal_owner_id,
             origin: PushOrigin::default(),
             docker_enabled: false,
@@ -3168,8 +3132,7 @@ mod tests {
         crate::branch_protection::service::create_protection(
             &db,
             None,
-            &target.owner,
-            &target.name,
+            target.repo_id,
             "release/*".to_string(),
             false,
             false,
@@ -3203,10 +3166,8 @@ mod tests {
         let repo_root = target.path.parent().and_then(Path::parent).unwrap();
         let params = PostPushParams {
             db: &db,
-            repo_path: &target.path,
             repo_root,
-            owner: &target.owner,
-            repo_name: &target.name,
+            repo_id: target.repo_id,
             pusher_id: target.personal_owner_id,
             origin: PushOrigin::default(),
             docker_enabled: false,
@@ -3391,10 +3352,8 @@ mod tests {
         let tracker = crate::task_tracker::TaskTracker::new();
         let params = PostPushParams {
             db,
-            repo_path: &target.path,
             repo_root: target.path.parent().and_then(Path::parent).unwrap(),
-            owner: &target.owner,
-            repo_name: &target.name,
+            repo_id: target.repo_id,
             pusher_id: target.personal_owner_id,
             origin: PushOrigin::default(),
             docker_enabled: false,
@@ -3506,8 +3465,7 @@ mod tests {
             crate::branch_protection::service::create_protection(
                 &db,
                 None,
-                &target.owner,
-                &target.name,
+                target.repo_id,
                 pattern.to_string(),
                 require_status_check,
                 require_status_check,
@@ -3608,8 +3566,7 @@ mod tests {
         crate::branch_protection::service::create_protection(
             &db,
             None,
-            &target.owner,
-            &target.name,
+            target.repo_id,
             "main".to_string(),
             true,
             true,
@@ -3721,8 +3678,7 @@ mod tests {
         crate::branch_protection::service::create_protection(
             &db,
             None,
-            &target.owner,
-            &target.name,
+            target.repo_id,
             "main".to_string(),
             true,
             true,
@@ -3988,14 +3944,7 @@ mod tests {
         let old_target = target.clone();
         tracker.spawn(async move {
             old_context
-                .run(
-                    &old_db,
-                    &old_target.path,
-                    &old_target.owner,
-                    &old_target.name,
-                    None,
-                    &[delayed_update],
-                )
+                .run(&old_db, old_target.repo_id, None, &[delayed_update])
                 .await;
         });
         tokio::time::timeout(Duration::from_secs(10), entered)
@@ -4009,9 +3958,7 @@ mod tests {
         context
             .run(
                 &db,
-                &target.path,
-                &target.owner,
-                &target.name,
+                target.repo_id,
                 None,
                 &[RefUpdate {
                     old_sha: delayed.clone(),
@@ -4068,9 +4015,7 @@ mod tests {
         context
             .run(
                 &db,
-                &target.path,
-                &target.owner,
-                &target.name,
+                target.repo_id,
                 None,
                 &[RefUpdate {
                     old_sha: "0".repeat(40),
@@ -4088,9 +4033,7 @@ mod tests {
         context
             .run(
                 &db,
-                &target.path,
-                &target.owner,
-                &target.name,
+                target.repo_id,
                 None,
                 &[RefUpdate {
                     old_sha: recreated.clone(),
@@ -4228,10 +4171,8 @@ mod tests {
         let tracker = crate::task_tracker::TaskTracker::new();
         let params = PostPushParams {
             db: &db,
-            repo_path: &repo_path,
             repo_root: &repo_root,
-            owner: "headsync",
-            repo_name: "head-sync",
+            repo_id: repo.id,
             pusher_id: Some(owner.id),
             origin: PushOrigin::default(),
             docker_enabled: false,
@@ -4468,10 +4409,8 @@ mod tests {
         fn params<'a>(&'a self, server: &'a PostPushContext) -> PostPushParams<'a> {
             PostPushParams {
                 db: &self.db,
-                repo_path: &self.target.path,
                 repo_root: &server.repo_root,
-                owner: &self.target.owner,
-                repo_name: &self.target.name,
+                repo_id: self.target.repo_id,
                 pusher_id: None,
                 origin: PushOrigin::default(),
                 docker_enabled: false,
@@ -4492,8 +4431,7 @@ mod tests {
         fn catch_up(&self, server: &PostPushContext, from: &str, to: &str) {
             server.spawn_unpushed_moves(
                 &self.db,
-                self.target.owner.clone(),
-                self.target.name.clone(),
+                self.target.repo_id,
                 vec![branch_move(from, to)],
                 RefMoveOrigin::HeadCatchUp,
             );
@@ -4504,9 +4442,7 @@ mod tests {
             self.server()
                 .run(
                     &self.db,
-                    &self.target.path,
-                    &self.target.owner,
-                    &self.target.name,
+                    self.target.repo_id,
                     self.target.personal_owner_id,
                     &[branch_move(from, to)],
                 )
@@ -5051,8 +4987,7 @@ mod tests {
                     .expect("open the pull requests from a fork");
                 crate::collaborator::service::add_collaborator(
                     &lag.db,
-                    "base-owner",
-                    "base",
+                    base.id,
                     pusher,
                     "write".to_string(),
                     None,
@@ -5152,11 +5087,10 @@ mod tests {
     /// would have had no bound.
     #[test]
     fn a_self_feeding_cascade_stops_at_the_depth_limit() {
-        let mut cascade =
-            RefUpdateCascade::new(target(1), &[moved("refs/heads/main", "commit-0")], None);
+        let mut cascade = RefUpdateCascade::new(1, &[moved("refs/heads/main", "commit-0")], None);
         let mut processed = 0usize;
 
-        while let Some(Move { target, depth, .. }) = cascade.next() {
+        while let Some(Move { repo_id, depth, .. }) = cascade.next() {
             processed += 1;
             assert!(
                 processed <= MAX_MERGE_CASCADE_DEPTH + 1,
@@ -5166,7 +5100,7 @@ mod tests {
             // Each round mints a fresh commit, so the seen-set cannot stop it:
             // only the depth limit can.
             cascade.extend(
-                target,
+                repo_id,
                 [moved("refs/heads/main", &format!("commit-{}", depth + 1))],
                 depth + 1,
                 None,
@@ -5187,11 +5121,11 @@ mod tests {
     #[test]
     fn the_same_ref_move_is_never_processed_twice() {
         let mut cascade =
-            RefUpdateCascade::new(target(1), &[moved("refs/heads/main", "merge-commit")], None);
+            RefUpdateCascade::new(1, &[moved("refs/heads/main", "merge-commit")], None);
         let mut processed = 0usize;
 
         while let Some(Move {
-            target,
+            repo_id,
             update,
             depth,
             ..
@@ -5199,7 +5133,7 @@ mod tests {
         {
             processed += 1;
             assert!(processed <= 2, "a repeated ref move must not be re-run");
-            cascade.extend(target, [update], depth + 1, None);
+            cascade.extend(repo_id, [update], depth + 1, None);
         }
 
         assert_eq!(
@@ -5216,17 +5150,12 @@ mod tests {
     #[test]
     fn the_same_ref_name_in_another_repository_is_not_deduplicated() {
         let mut cascade =
-            RefUpdateCascade::new(target(1), &[moved("refs/heads/main", "merge-commit")], None);
-        cascade.extend(
-            target(2),
-            [moved("refs/heads/main", "merge-commit")],
-            1,
-            None,
-        );
+            RefUpdateCascade::new(1, &[moved("refs/heads/main", "merge-commit")], None);
+        cascade.extend(2, [moved("refs/heads/main", "merge-commit")], 1, None);
 
         let mut repos: Vec<i64> = Vec::new();
-        while let Some(Move { target, .. }) = cascade.next() {
-            repos.push(target.repo_id);
+        while let Some(Move { repo_id, .. }) = cascade.next() {
+            repos.push(repo_id);
         }
 
         assert_eq!(
@@ -5321,7 +5250,7 @@ fn spawn_for_merged_refs() {
         let updates: Vec<RefUpdate> = (0..50)
             .map(|index| moved(&format!("refs/tags/v{index}"), &format!("tag-{index}")))
             .collect();
-        let mut cascade = RefUpdateCascade::new(target(1), &updates, None);
+        let mut cascade = RefUpdateCascade::new(1, &updates, None);
 
         let mut processed = 0usize;
         while cascade.next().is_some() {
@@ -5387,10 +5316,8 @@ mod seed_lookup_tests {
         post_push_hooks(
             &PostPushParams {
                 db,
-                repo_path: &repo_root.join("owner/repo.git"),
                 repo_root: &repo_root,
-                owner: "owner",
-                repo_name: "repo",
+                repo_id: 1,
                 pusher_id: None,
                 origin: PushOrigin::default(),
                 docker_enabled: false,
@@ -5420,9 +5347,9 @@ mod seed_lookup_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_seed_lookup_that_could_not_run_names_the_database_failure() {
         let db = migrated_memory_database().await;
-        db.execute_unprepared("PRAGMA foreign_keys = OFF;\nDROP TABLE users;")
+        db.execute_unprepared("PRAGMA foreign_keys = OFF;\nDROP TABLE repositories;")
             .await
-            .expect("break the owner lookup the seed starts from");
+            .expect("break the lookup the seed starts from");
         let (logs, _guard) = CapturedLogs::capture();
 
         // The push itself already succeeded; the hooks must not take the
@@ -5432,9 +5359,8 @@ mod seed_lookup_tests {
         let rendered = logs.rendered();
         for expected in [
             "Post-push: repo lookup failed, skipping hooks",
-            "owner=owner",
-            "repo=repo",
-            "no such table: users",
+            "repo_id=1",
+            "no such table: repositories",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -5457,7 +5383,7 @@ mod seed_lookup_tests {
         let rendered = logs.rendered();
         assert!(
             rendered.contains("Post-push: repo not found in DB, skipping hooks"),
-            "an owner/repo that is simply absent must keep its own message: {rendered}"
+            "a repository that is simply absent must keep its own message: {rendered}"
         );
         assert!(
             !rendered.contains("repo lookup failed"),

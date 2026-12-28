@@ -1312,7 +1312,7 @@ pub(crate) async fn handle_info_refs(
         return refusal;
     }
     let require_write = service == "git-receive-pack";
-    if let Err(refusal) = check_git_access(
+    let repository = match check_git_access(
         &state,
         &headers,
         credential.as_ref(),
@@ -1322,8 +1322,27 @@ pub(crate) async fn handle_info_refs(
     )
     .await
     {
-        return refusal.into_response();
-    }
+        Ok(repository) => repository,
+        Err(refusal) => return refusal.into_response(),
+    };
+    // A push begins here, and waits for a rename under way as its pack does.
+    let _in_place = if require_write {
+        let actor_id = credential.as_ref().map(|credential| credential.user_id);
+        match rg_core::repo::service::keep_storage_for_upload(
+            &state.db,
+            &state.repo_root,
+            repository.id,
+        )
+        .await
+        {
+            Ok(place) if (&place.owner, &place.name) == (&owner, &repo) => Some(place),
+            // It has another name now.
+            Ok(_) => return missing_git_repository(actor_id).into_response(),
+            Err(error) => return refused_storage(&error, actor_id),
+        }
+    } else {
+        None
+    };
 
     if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
         return (
@@ -1707,18 +1726,6 @@ pub(crate) async fn handle_git_receive_pack(
             Err(refusal) => return refusal.into_response(),
         };
 
-    if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [(
-                header::CONTENT_TYPE,
-                "application/x-git-receive-pack-result",
-            )],
-            Body::from(git_failure_body("open repository", &e)),
-        )
-            .into_response();
-    }
-
     // Record push duration + count across every return path below.
     let op_timer = GitOpTimer::new("push");
 
@@ -1796,6 +1803,19 @@ pub(crate) async fn handle_git_receive_pack(
         Ok(current) => current,
         Err(response) => return response,
     };
+    // Not before: a rename moves the directory first and says so in the row last.
+    if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(
+                header::CONTENT_TYPE,
+                "application/x-git-receive-pack-result",
+            )],
+            Body::from(git_failure_body("open repository", &e)),
+        )
+            .into_response();
+    }
+
     let actor_id = credential.as_ref().map(|credential| credential.user_id);
     // Whether an agent run's token is pushing (ADR-0001 D4): its push starts
     // no pipeline of its own. Read off the credential this request resolved,
@@ -1897,9 +1917,7 @@ pub(crate) async fn handle_git_receive_pack(
                     // report-status died on the wire still moved the branch, and a
                     // retry would only be told `Everything up-to-date`.
                     state.spawn_post_push_hooks(
-                        repo_path.clone(),
-                        owner.clone(),
-                        repo.clone(),
+                        repo_model.id,
                         actor_id,
                         push_origin,
                         ref_updates,
@@ -1952,9 +1970,7 @@ pub(crate) async fn handle_git_receive_pack(
                         )
                         .await;
                         state.spawn_post_push_hooks(
-                            repo_path.clone(),
-                            owner.clone(),
-                            repo.clone(),
+                            repo_model.id,
                             actor_id,
                             push_origin,
                             ref_updates,

@@ -144,8 +144,7 @@ async fn a_push_to_the_default_branch_refreshes_an_existing_code_index() {
     run_post_push_hooks(
         &db,
         &repo_root,
-        "indexowner",
-        "indexrepo",
+        repo.id,
         Some(owner.id),
         &[accepted_push("refs/heads/main", &new_sha)],
     )
@@ -234,8 +233,7 @@ async fn a_push_that_changes_one_file_rewrites_only_that_row() {
     run_post_push_hooks(
         &db,
         &repo_root,
-        "incrementalowner",
-        "incrementalrepo",
+        repo.id,
         Some(owner.id),
         &[accepted_push("refs/heads/main", &new_sha)],
     )
@@ -353,8 +351,7 @@ async fn a_push_does_not_build_an_index_for_a_repository_that_has_none() {
     run_post_push_hooks(
         &db,
         &repo_root,
-        "unindexedowner",
-        "unindexedrepo",
+        repo.id,
         Some(owner.id),
         &[accepted_push("refs/heads/main", &new_sha)],
     )
@@ -403,8 +400,7 @@ async fn a_push_to_another_branch_leaves_the_code_index_alone() {
     run_post_push_hooks(
         &db,
         &repo_root,
-        "sidebranchowner",
-        "sidebranchrepo",
+        repo.id,
         Some(owner.id),
         &[accepted_push("refs/heads/topic", &new_sha)],
     )

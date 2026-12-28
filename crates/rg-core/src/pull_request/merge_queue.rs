@@ -957,7 +957,6 @@ async fn process_repository_into(
     ci: &PipelineCi<'_>,
     result: &mut MergeQueueProcessResult,
 ) -> Result<()> {
-    let namespace = service::repository_namespace(db, repository).await?;
     let mut tried = Tried::default();
     // The entry looked at last, as it was then.
     let mut before = None;
@@ -993,7 +992,7 @@ async fn process_repository_into(
         }
         before = now;
         let step = process_entry(
-            db, repo_root, repository, &namespace, &entry, pr, ci, &mut tried, result,
+            db, repo_root, repository, &entry, pr, ci, &mut tried, result,
         )
         .await;
         match step {
@@ -1084,7 +1083,6 @@ async fn process_entry(
     db: &DatabaseConnection,
     repo_root: &Path,
     repository: &repository::Model,
-    namespace: &str,
     entry: &merge_queue_entry::Model,
     pr: Option<pull_request::Model>,
     ci: &PipelineCi<'_>,
@@ -1127,6 +1125,10 @@ async fn process_entry(
                     Some("another merge of the pull request is under way".into());
                 return Ok(Step::Stop);
             }
+            service::QueuedMerge::InUse(reason) => {
+                result.waiting_reason = reason;
+                return Ok(Step::Stop);
+            }
             service::QueuedMerge::Settled(moved) => result.merged_ref_updates.extend(moved),
             service::QueuedMerge::Unsaved => {
                 result.waiting_reason = Some(UNSAVED_MERGE_REASON.into());
@@ -1158,8 +1160,7 @@ async fn process_entry(
     // Whoever queued it may not be allowed to merge it any more. The merge asks
     // again, but the merge group before it runs CI in their name.
     if let Err(error) =
-        service::refuse_who_may_not_merge(db, namespace, &repository.name, entry.enqueued_by_id)
-            .await
+        service::refuse_who_may_not_merge(db, repository.id, entry.enqueued_by_id).await
     {
         let Some(reason) = crate::error::client_facing_message(&error) else {
             return Err(error.context("merge queue: who queued the entry could not be checked"));
@@ -1247,8 +1248,7 @@ async fn process_entry(
     match service::merge_pr_holding(
         &crate::db::Db::new(db.clone(), ci.write_pool.unwrap_or(db).clone()),
         repo_root,
-        namespace,
-        &repository.name,
+        repository.id,
         pr.number,
         entry.enqueued_by_id,
         strategy,
@@ -1376,6 +1376,10 @@ async fn settle_running_entry(
     let mut failure = None;
     match service::settle_queued_merge_under(&pools, repo_root, entry.pr_id, &lock).await? {
         service::QueuedMerge::Settled(moved) => result.merged_ref_updates.extend(moved),
+        service::QueuedMerge::InUse(reason) => {
+            result.waiting_reason = reason;
+            return Ok(Step::Stop);
+        }
         // Nobody is at work: the lock is held here.
         service::QueuedMerge::Unsaved | service::QueuedMerge::AtWork => {
             result.waiting_reason = Some(UNSAVED_MERGE_REASON.into());
@@ -4582,8 +4586,7 @@ mod branch_protection_check_failure_tests {
         crate::branch_protection::service::create_protection(
             &fixture.db,
             None,
-            &fixture.owner.username,
-            &fixture.repository.name,
+            fixture.repository.id,
             "main".to_string(),
             true,
             false,
@@ -4914,8 +4917,7 @@ mod unsaved_merge_tests {
         service::merge_pr(
             &fixture.db,
             &fixture.repo_root,
-            &fixture.owner.username,
-            &fixture.repository.name,
+            fixture.repository.id,
             pr.number,
             fixture.owner.id,
             MergeStrategy::Merge,
@@ -6309,15 +6311,9 @@ mod fork_merge_group_approval_tests {
             .unwrap();
         assert_eq!(refreshed.open_prs.len(), 1);
         assert_eq!(refreshed.open_prs[0].head_sha.as_deref(), Some(h2.as_str()));
-        let before = service::compute_diff(
-            &f.db,
-            &f.repo_root,
-            &f.owner.username,
-            &f.repository.name,
-            f.pr.number,
-        )
-        .await
-        .unwrap();
+        let before = service::compute_diff(&f.db, &f.repo_root, f.repository.id, f.pr.number)
+            .await
+            .unwrap();
         assert!(!before.head_source_unavailable);
         assert!(base_holds(&f, &h2));
         approve(&f, f.owner.id).await;
@@ -6368,15 +6364,9 @@ mod fork_merge_group_approval_tests {
             .unwrap()
             .unwrap();
         assert_eq!(frozen.head_sha.as_deref(), Some(h2.as_str()));
-        let diff = service::compute_diff(
-            &f.db,
-            &f.repo_root,
-            &f.owner.username,
-            &f.repository.name,
-            f.pr.number,
-        )
-        .await
-        .unwrap();
+        let diff = service::compute_diff(&f.db, &f.repo_root, f.repository.id, f.pr.number)
+            .await
+            .unwrap();
         assert!(diff.head_source_unavailable);
         assert_eq!(
             serde_json::to_value(&diff.files_changed).unwrap(),
@@ -6385,8 +6375,7 @@ mod fork_merge_group_approval_tests {
         let merge = service::merge_pr(
             &f.db,
             &f.repo_root,
-            &f.owner.username,
-            &f.repository.name,
+            f.repository.id,
             f.pr.number,
             f.owner.id,
             MergeStrategy::Merge,
@@ -6415,16 +6404,10 @@ mod fork_merge_group_approval_tests {
             .unwrap();
         assert_eq!(refreshed.open_prs[0].head_sha.as_deref(), Some(h3.as_str()));
         assert!(
-            !service::compute_diff(
-                &f.db,
-                &f.repo_root,
-                &f.owner.username,
-                &f.repository.name,
-                f.pr.number
-            )
-            .await
-            .unwrap()
-            .head_source_unavailable
+            !service::compute_diff(&f.db, &f.repo_root, f.repository.id, f.pr.number)
+                .await
+                .unwrap()
+                .head_source_unavailable
         );
         assert!(base_holds(&f, &h3));
     }
@@ -6495,15 +6478,9 @@ mod fork_merge_group_approval_tests {
             }
             // Even a broken/missing source directory must not be accessed here.
             std::fs::rename(&source_path, source_path.with_extension("withdrawn")).unwrap();
-            let error = service::compute_diff(
-                &f.db,
-                &f.repo_root,
-                &f.owner.username,
-                &f.repository.name,
-                f.pr.number,
-            )
-            .await
-            .unwrap_err();
+            let error = service::compute_diff(&f.db, &f.repo_root, f.repository.id, f.pr.number)
+                .await
+                .unwrap_err();
             assert!(
                 error.is::<crate::error::HeadSourceUnavailable>(),
                 "{change}: {error:#}"
@@ -6841,8 +6818,7 @@ mod stuck_entry_tests {
             crate::branch_protection::service::create_protection(
                 &fixture.db,
                 None,
-                &fixture.owner.username,
-                &fixture.repository.name,
+                fixture.repository.id,
                 "protected".to_string(),
                 true,
                 false,
@@ -6954,8 +6930,7 @@ mod stuck_entry_tests {
         crate::branch_protection::service::create_protection(
             &fixture.db,
             None,
-            &fixture.owner.username,
-            &fixture.repository.name,
+            fixture.repository.id,
             "main".to_string(),
             true,
             false,
@@ -7451,8 +7426,7 @@ mod cut_short_merge_tests {
         service::merge_pr(
             &fixture.db,
             &fixture.repo_root,
-            &fixture.owner.username,
-            &fixture.repository.name,
+            fixture.repository.id,
             fixture.pr.number,
             fixture.owner.id,
             MergeStrategy::Merge,
