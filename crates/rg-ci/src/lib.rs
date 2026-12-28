@@ -35,6 +35,8 @@ mod budget;
 pub mod condition;
 pub mod config;
 pub mod gitea_actions;
+#[cfg(test)]
+mod job_group_tests;
 mod job_row;
 mod late_run;
 mod matrix;
@@ -47,6 +49,7 @@ use crate::budget::Budget;
 use crate::job_row::{JobRow, Start};
 use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
+use rg_db::ops::pipeline_concurrency_ops::{EndedPipeline, JobJoining, Joining};
 use rg_process::ci_condition::end_of_expression;
 use rg_process::ci_steps::named;
 use rg_process::step_text::{edit_pieces, is_no_code, TextPiece};
@@ -396,15 +399,11 @@ impl rg_core::ci::CiTrigger for CiEngine {
     fn decide_deferred_condition<'a>(
         &'a self,
         db: &'a sea_orm::DatabaseConnection,
+        repo_path: &'a std::path::Path,
         job: &'a rg_db::entities::pipeline_job::Model,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Option<rg_db::entities::pipeline::Model>>>
-                + Send
-                + 'a,
-        >,
-    > {
-        Box::pin(decide_deferred_condition(db, job))
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<EndedPipeline>>> + Send + 'a>>
+    {
+        Box::pin(decide_deferred_condition(db, repo_path, job, true))
     }
 
     fn trigger_pipeline<'a>(
@@ -1011,7 +1010,7 @@ async fn trigger_pipeline_sent_by_with_engine(
 ) -> Result<i64> {
     let started_for = &params;
     let TriggerPipelineParams {
-        by_hand: _,
+        by_hand,
         db,
         repo_root,
         repo_path,
@@ -1124,6 +1123,11 @@ async fn trigger_pipeline_sent_by_with_engine(
     validate_execution_semantics(&config)?;
     validate_runner_routing(&config, external_runners, engine.runner_labels())?;
     select_jobs_for_ref(&mut config, ref_name)?;
+    for job in config.jobs.values_mut() {
+        if let Some(group) = &mut job.concurrency {
+            group.by_hand = by_hand;
+        }
+    }
     // Held until every verdict about the client's file has been given, and still
     // before the first write.
     let (repo_owner, repo_name) = identity?;
@@ -1157,15 +1161,13 @@ async fn trigger_pipeline_sent_by_with_engine(
                 Some(group) => late_run::look(db, started_for, group).await?,
                 None => late_run::Seen::default(),
             };
-            let tx = engine
-                .writes(db)
-                .begin()
+            let tx = rg_db::ops::pipeline_concurrency_ops::begin_joining(engine.writes(db))
                 .await
                 .context("db: begin pipeline concurrency/publication transaction")?;
             let published = match async {
                 let mut late = None;
-                // Whose place in the group the new one takes.
-                let mut canceled = Vec::new();
+                // Who made room in the group for the new one.
+                let mut ended = Vec::new();
                 // Before the group's lock, like every claim: two requests for one push
                 // meet here and nowhere else.
                 if withheld_push {
@@ -1212,52 +1214,31 @@ async fn trigger_pipeline_sent_by_with_engine(
                         }
                         late_run::Arrival::Late(reason) => late = Some((group, reason)),
                     }
-                    if late.is_some() {
-                        // It is written down for people to see, and leaves the others alone.
-                    } else if concurrency.cancel_in_progress {
-                        let active = rg_db::ops::pipeline_ops::find_active_pipelines_by_group(
-                            &tx, repo_id, group,
+                    // One that is late is written down for people to see, and leaves the
+                    // others alone. Any other waits behind the one that holds the group,
+                    // in the place of any that waited before it, or in the place of them
+                    // all. Cancellation and replacement share this transaction. A refused
+                    // child update rolls the old graph back to active; a failed
+                    // replacement cannot commit a canceled predecessor without the graph
+                    // that was supposed to take its place.
+                    if late.is_none() {
+                        ended = rg_db::ops::pipeline_concurrency_ops::make_room_for_a_pipeline(
+                            &tx,
+                            repo_id,
+                            Joining {
+                                group,
+                                cancel_in_progress: concurrency.cancel_in_progress,
+                                // The embedded runner walks its pipelines to their end.
+                                roll_up: external_runners,
+                            },
                         )
-                        .await?;
-                        if !active.is_empty() {
+                        .await
+                        .context("ci: the replacement pipeline was not started")?;
+                        if !ended.is_empty() {
                             tracing::info!(
                                 concurrency_group = %group,
-                                "Cancelling {} in-progress pipeline(s) for concurrency group",
-                                active.len()
-                            );
-                            // Cancellation and replacement share this transaction. A
-                            // refused child update rolls the old graph back to active;
-                            // a failed replacement cannot commit a canceled predecessor
-                            // without the graph that was supposed to take its place.
-                            for pipeline in active {
-                                if rg_db::ops::pipeline_ops::cancel_pipeline_chain_in_transaction(
-                                    &tx,
-                                    pipeline.id,
-                                )
-                                .await
-                                .with_context(|| {
-                                    format!(
-                                "ci: cancel in-progress pipeline {} of concurrency group '{}' — \
-                                 the replacement pipeline was not started",
-                                pipeline.id, group
-                            )
-                                })? {
-                                    canceled.push(pipeline);
-                                }
-                            }
-                        }
-                    } else {
-                        // The new pipeline waits behind the one that holds the group,
-                        // in the place of any that waited before it.
-                        canceled = rg_db::ops::pipeline_concurrency_ops::take_place_in_queue(
-                            &tx, repo_id, group,
-                        )
-                        .await?;
-                        if !canceled.is_empty() {
-                            tracing::info!(
-                                concurrency_group = %group,
-                                replaced = ?canceled.iter().map(|pipeline| pipeline.id).collect::<Vec<_>>(),
-                                "a newer pipeline took the place of those waiting for the group"
+                                ended = ?ended.iter().map(|ended| ended.pipeline.id).collect::<Vec<_>>(),
+                                "a newer pipeline took the place of others in its concurrency group"
                             );
                         }
                     }
@@ -1299,7 +1280,7 @@ async fn trigger_pipeline_sent_by_with_engine(
                     .await?;
                 }
                 let Some((group, reason)) = late else {
-                    return Ok(Some(Published::ToRun(pipeline_id, canceled)));
+                    return Ok(Some(Published::ToRun(pipeline_id, ended)));
                 };
                 rg_db::ops::pipeline_concurrency_ops::give_way(&tx, pipeline_id, group, &reason)
                     .await?;
@@ -1358,13 +1339,13 @@ async fn trigger_pipeline_sent_by_with_engine(
             break published;
         }
     };
-    let (pipeline_id, canceled) = match published {
-        Published::ToRun(pipeline_id, canceled) => (pipeline_id, canceled),
+    let (pipeline_id, ended) = match published {
+        Published::ToRun(pipeline_id, ended) => (pipeline_id, ended),
         Published::Late(pipeline_id) | Published::ByAnother(pipeline_id) => return Ok(pipeline_id),
     };
 
-    if !canceled.is_empty() {
-        let context = post_push_context(
+    follow_the_ended(
+        post_push_context(
             repo_root,
             docker_enabled,
             external_runners,
@@ -1373,11 +1354,10 @@ async fn trigger_pipeline_sent_by_with_engine(
             encryption_key,
             external_url,
             engine,
-        );
-        for pipeline in &canceled {
-            context.spawn_queue_after_cancel(db, pipeline);
-        }
-    }
+        ),
+        db,
+        ended,
+    );
 
     start_published_pipeline(PublishedPipeline {
         db,
@@ -1399,8 +1379,8 @@ async fn trigger_pipeline_sent_by_with_engine(
 
 /// What became of a trigger once its transaction is through.
 enum Published {
-    /// Its pipeline is there and is to be started. Beside it those it canceled.
-    ToRun(i64, Vec<rg_db::entities::pipeline::Model>),
+    /// Its pipeline is there and is to be started. Beside it those that ended by it.
+    ToRun(i64, Vec<EndedPipeline>),
     /// Its pipeline is there, canceled: see [`late_run`].
     Late(i64),
     /// Another request had started this one before.
@@ -1946,7 +1926,8 @@ async fn create_variant_jobs(
         trigger_type,
         ..
     } = *rows;
-    for variant in variants {
+    let number_of_variants = variants.len();
+    for (variant_index, variant) in variants.into_iter().enumerate() {
         let of_no_variant;
         let written_for_all = if variant.refused.is_some() {
             of_no_variant = without_what_it_runs_with(job_config);
@@ -2207,28 +2188,48 @@ async fn create_variant_jobs(
             .or(field_refused)
             .or(refused);
         let must_not_start = call_refused || refused.is_some();
-        let start = if should_run && (waits_for_a_job(job_config) || must_not_start) {
+        let concurrency = job_config.concurrency.clone();
+        let start = if should_run
+            && (waits_for_a_job(job_config) || must_not_start || concurrency.is_some())
+        {
             // Held until its stage is reached: then it runs, or is skipped
             // because its condition is false or a job it depends on failed or was
             // skipped, or fails for a value its script, or the call that brings
-            // it, cannot be given.
+            // it, cannot be given. It joins its concurrency group only then, too.
             // Its environment is attached only if it runs, so a job that is
             // skipped never asks anyone for an approval.
             let condition = job_config.condition.clone().filter(|_| own.is_none());
             let reads_context =
                 condition.is_some() || calls.iter().any(|call| call.condition.is_some());
+            let mut context = std::collections::BTreeMap::new();
+            if reads_context || concurrency.is_some() {
+                context.extend(condition_context);
+            }
+            if !reads_context {
+                // No group reads one.
+                context.retain(|name, _| !name.starts_with("env."));
+            }
+            if concurrency.is_some() {
+                let strategy = job_config.matrix_strategy.unwrap_or_default();
+                let at_once = strategy.max_parallel.map(|most| most as usize);
+                let values = [
+                    strategy.fail_fast.to_string(),
+                    variant_index.to_string(),
+                    number_of_variants.to_string(),
+                    at_once.unwrap_or(number_of_variants).to_string(),
+                ];
+                let names = gitea_actions::STRATEGY_KEYS.map(str::to_owned);
+                context.extend(names.into_iter().zip(values));
+            }
             let held = HeldJob {
                 condition,
                 needed_calls: condition_calls(job_config),
                 needs,
                 calls,
-                context: if reads_context {
-                    condition_context.into_iter().collect()
-                } else {
-                    Default::default()
-                },
+                context,
                 environment: environment.map(|(name, _)| name.into()),
                 refused,
+                concurrency,
             };
             Start::Held(paid(
                 serde_json::to_string(&held).context("serialize a held job")?,
@@ -2678,6 +2679,8 @@ struct DeferredMatrixJob {
     /// a pipeline written before there were types: it ends as it began.
     #[serde(default)]
     typed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    concurrency: Option<config::JobGroup>,
 }
 
 impl DeferredMatrixJob {
@@ -2694,6 +2697,7 @@ impl DeferredMatrixJob {
             matrix: spec.clone(),
             strategy: job_config.matrix_strategy,
             typed: true,
+            concurrency: job_config.concurrency.clone(),
         }
     }
 
@@ -2708,6 +2712,7 @@ impl DeferredMatrixJob {
             input_variables: self.input_variables,
             actions_matrix: Some(self.matrix),
             matrix_strategy: self.strategy,
+            concurrency: self.concurrency,
             ..self.config
         }
     }
@@ -3109,6 +3114,9 @@ struct HeldJob {
     /// ([`value_refused`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<String>,
+    /// The group the job joins once nothing skips it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    concurrency: Option<config::JobGroup>,
 }
 
 /// One of the conditions a held job waits for: its own, or that of a call it
@@ -3244,6 +3252,78 @@ fn unmet_need(
     Some(format!("Skipped: `{name}`, a job {who} needs, {how}.\n"))
 }
 
+/// Add what the jobs `needs` names left to the `context` that reads `needs.*`. The
+/// inner `Err` is why it cannot be read.
+async fn add_needed_jobs(
+    db: &sea_orm::DatabaseConnection,
+    pipeline_id: i64,
+    needs: &std::collections::BTreeMap<String, String>,
+    needed_calls: &rg_process::ci_steps::NeededCalls,
+    context: &mut std::collections::HashMap<String, String>,
+) -> Result<std::result::Result<(), String>> {
+    let needed = match rg_core::ci::needed_jobs(db, pipeline_id, needs, needed_calls).await? {
+        Ok(needed) => needed,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    for (alias, needed_job) in needed {
+        for (name, value) in needed_job.outputs {
+            context.insert(format!("needs.{alias}.outputs.{name}"), value);
+        }
+        context.insert(format!("needs.{alias}.result"), needed_job.result);
+    }
+    Ok(Ok(()))
+}
+
+/// The name of the group a held job joins, and whether it cancels who is at work in
+/// it. The inner `Err` is why it can join none: the job fails for it.
+async fn group_to_join(
+    db: &sea_orm::DatabaseConnection,
+    pipeline_id: i64,
+    held: &HeldJob,
+    concurrency: &config::JobGroup,
+) -> Result<std::result::Result<(String, bool), String>> {
+    let mut context = held.context.clone().into_iter().collect();
+    let read = add_needed_jobs(
+        db,
+        pipeline_id,
+        &held.needs,
+        &held.needed_calls,
+        &mut context,
+    );
+    if let Err(reason) = read.await? {
+        return Ok(Err(format!("concurrency: {reason}")));
+    }
+    context.insert("github.workflow".into(), concurrency.workflow.clone());
+    Ok(named_group(concurrency, &context))
+}
+
+/// [`group_to_join`] in a `context` that holds all it may read.
+fn named_group(
+    concurrency: &config::JobGroup,
+    context: &std::collections::HashMap<String, String>,
+) -> std::result::Result<(String, bool), String> {
+    let group = gitea_actions::expand_for_job(&concurrency.group, context)
+        .map_err(|reason| format!("concurrency.group {reason}"))?;
+    if group.trim().is_empty() {
+        return Err(empty_concurrency_group(&concurrency.group));
+    }
+    check_stored_name("concurrency.group", &group).map_err(|error| format!("{error:#}"))?;
+    let written = &concurrency.cancel_in_progress;
+    let cancels = gitea_actions::expand_for_job(written, context)
+        .map_err(|reason| format!("concurrency.cancel-in-progress {reason}"))?;
+    match gitea_actions::boolean(&cancels) {
+        Some(cancels) => Ok((group, cancels)),
+        None if cancels.trim().is_empty() => Err(format!(
+            "concurrency.cancel-in-progress `{written}` is empty in this run, and must be true or \
+             false"
+        )),
+        None => Err(format!(
+            "concurrency.cancel-in-progress must be true or false, and `{written}` gives `{}`",
+            cancels.trim()
+        )),
+    }
+}
+
 /// Answer one condition of a held job, now that the jobs it asks about have
 /// finished.
 async fn decide_scope(
@@ -3270,26 +3350,23 @@ async fn decide_scope(
     let whose = scope.call.map_or_else(String::new, |call| {
         format!(" of `{call}`, the job that calls this workflow,")
     });
-    let needed =
-        match rg_core::ci::needed_jobs(db, pipeline_id, scope.needs, scope.needed_calls).await? {
-            Ok(needed) => needed,
-            Err(reason) => {
-                return Ok(ScopeVerdict::Fail(format!(
-                    "`if: {condition}`{whose} could not be evaluated: {reason}\n"
-                )))
-            }
-        };
     // A call's condition reads the event and nothing of the job it brings.
     let mut context = context
         .iter()
         .filter(|(name, _)| scope.call.is_none() || name.starts_with("github."))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<std::collections::HashMap<_, _>>();
-    for (alias, needed_job) in &needed {
-        context.insert(format!("needs.{alias}.result"), needed_job.result.clone());
-        for (name, value) in &needed_job.outputs {
-            context.insert(format!("needs.{alias}.outputs.{name}"), value.clone());
-        }
+    let read = add_needed_jobs(
+        db,
+        pipeline_id,
+        scope.needs,
+        scope.needed_calls,
+        &mut context,
+    );
+    if let Err(reason) = read.await? {
+        return Ok(ScopeVerdict::Fail(format!(
+            "`if: {condition}`{whose} could not be evaluated: {reason}\n"
+        )));
     }
     let status = names_status.then(|| condition::JobStatus {
         any_failed: ancestors.values().any(|result| result == "failure"),
@@ -3322,15 +3399,32 @@ async fn decide_scope(
 /// A condition with no answer, or an environment that is gone, is the
 /// workflow's to fix: the job fails with the reason in its log, rather than the
 /// error surfacing as this server's and the job staying held for good. A job
-/// another caller already decided is left alone. `Some(pipeline)` when the job's
-/// verdict finished the pipeline, for the caller's completion hooks.
+/// another caller already decided is left alone. Answers the pipelines that ended
+/// by it, for the caller's completion hooks: the job's own when the verdict
+/// finished it, and those of the others in the concurrency group the job joins.
+///
+/// A job that finds somebody in its group for a newer commit is canceled, and leaves
+/// them alone ([`late_run`]). `repo_path` is where that is read.
+/// `roll_up` is [`Joining::roll_up`], for those.
 pub async fn decide_deferred_condition(
     db: &sea_orm::DatabaseConnection,
+    repo_path: &std::path::Path,
     job: &rg_db::entities::pipeline_job::Model,
-) -> Result<Option<rg_db::entities::pipeline::Model>> {
-    use rg_db::ops::pipeline_condition_ops;
+    roll_up: bool,
+) -> Result<Vec<EndedPipeline>> {
+    use rg_db::ops::pipeline_condition_ops::{self, Release};
+    let settle = |outcome: &'static str, log: String| async move {
+        let ended = pipeline_condition_ops::settle_held_job(db, job, outcome, &log).await?;
+        Ok(ended
+            .map(|pipeline| EndedPipeline {
+                pipeline,
+                by_its_last_job: true,
+            })
+            .into_iter()
+            .collect())
+    };
     let Some(stored) = job.deferred_condition.as_deref() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let held: HeldJob =
         serde_json::from_str(stored).context("a held job's stored form is unreadable")?;
@@ -3349,33 +3443,80 @@ pub async fn decide_deferred_condition(
             ScopeVerdict::Skip(log) => ("skipped", log),
             ScopeVerdict::Fail(log) => ("failed", log),
         };
-        return pipeline_condition_ops::settle_held_job(db, job, settled, &log).await;
+        return settle(settled, log).await;
     }
-    if let Some(reason) = &held.refused {
-        return pipeline_condition_ops::settle_held_job(db, job, "failed", reason).await;
+    if let Some(reason) = held.refused.clone() {
+        return settle("failed", reason).await;
     }
+    let not_started = |reason: String| format!("The job could not be started: {reason}\n");
+    let group = match &held.concurrency {
+        Some(concurrency) => match group_to_join(db, pipeline.id, &held, concurrency).await? {
+            Ok(group) => Some(group),
+            Err(reason) => return settle("failed", not_started(reason)).await,
+        },
+        None => None,
+    };
+    let by_hand = held.concurrency.as_ref().is_some_and(|group| group.by_hand);
     let environment = held.environment.as_deref();
-    let released = pipeline_condition_ops::release_deferred_job(db, job, |tx| async move {
-        let attached = async {
-            if let Some(name) = environment {
-                let found = resolve_job_environment(&tx, pipeline.repo_id, &job.name, name).await?;
-                rg_db::ops::ci_environment_ops::attach_job(&tx, job.id, Some(&found), name).await?;
+    let pipeline = &pipeline;
+    let mut looks = 0;
+    let released = loop {
+        looks += 1;
+        let seen = match &group {
+            Some((group, _)) if !by_hand => {
+                Some(late_run::look_for_job(db, repo_path, pipeline, group).await?)
             }
-            Ok(())
+            _ => None,
+        };
+        let joining = group
+            .as_ref()
+            .map(|(group, cancel_in_progress)| JobJoining {
+                joining: Joining {
+                    group,
+                    cancel_in_progress: *cancel_in_progress,
+                    roll_up,
+                },
+                seen: seen.as_ref(),
+                looks_again: looks < late_run::LOOKS,
+            });
+        let tried =
+            pipeline_condition_ops::release_deferred_job(db, job, joining, |tx| async move {
+                let attached = async {
+                    if let Some(name) = environment {
+                        let found =
+                            resolve_job_environment(&tx, pipeline.repo_id, &job.name, name).await?;
+                        rg_db::ops::ci_environment_ops::attach_job(&tx, job.id, Some(&found), name)
+                            .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                (tx, attached)
+            })
+            .await;
+        if !matches!(tried, Ok(Release::Unseen)) {
+            break tried;
         }
-        .await;
-        (tx, attached)
-    })
-    .await;
+    };
     match released {
-        Ok(_) => Ok(None),
+        Ok(Release::Released(ended)) => Ok(ended),
+        // The last look joins whoever has come, so there is no other than `Gone`.
+        Ok(Release::Gone | Release::Unseen) => Ok(Vec::new()),
+        Ok(Release::Late(newer)) => {
+            let group = group.as_ref().map_or("", |(group, _)| group);
+            settle(
+                "canceled",
+                late_run::job_came_late(group, newer, &pipeline.ref_name),
+            )
+            .await
+        }
+        Ok(Release::Never(reason)) => settle("failed", not_started(format!("{reason}."))).await,
         Err(error)
             if error
                 .downcast_ref::<rg_core::error::InvalidRequest>()
                 .is_some() =>
         {
-            let log = format!("The job could not be started: {error:#}\n");
-            pipeline_condition_ops::settle_held_job(db, job, "failed", &log).await
+            settle("failed", not_started(format!("{error:#}"))).await
         }
         Err(error) => Err(error),
     }
@@ -3446,6 +3587,88 @@ async fn evaluate_initial_success(
     )
     .evaluate_merges_and_spawn_hooks(db, repo_id, commit_sha, None)
     .await;
+}
+
+/// Do what follows the end of the pipelines that `ended` because somebody joined
+/// a concurrency group. Detached: whoever joined waits for no merge, and may be
+/// in the middle of a pass of the merge queue. One of them that is still active goes
+/// on, and is given a runner.
+pub(crate) fn follow_the_ended(
+    context: rg_core::push_hooks::PostPushContext,
+    db: &sea_orm::DatabaseConnection,
+    ended: Vec<EndedPipeline>,
+) {
+    if ended.is_empty() {
+        return;
+    }
+    let (tracker, db) = (context.delivery_tracker.clone(), db.clone());
+    tracker.spawn(async move {
+        for EndedPipeline {
+            pipeline,
+            by_its_last_job,
+        } in ended
+        {
+            if rg_db::ops::pipeline_ops::is_active_pipeline_work(&pipeline.status) {
+                if let Err(error) = go_on(&context, &db, &pipeline).await {
+                    tracing::error!(pipeline_id = pipeline.id, error = %format!("{error:#}"), "a pipeline that waits for nobody any more was given no runner; recovery will retry");
+                }
+                continue;
+            }
+            if by_its_last_job {
+                let write_pool = context.write_pool.clone().unwrap_or_else(|| db.clone());
+                let pools = rg_core::db::Db::new(db.clone(), write_pool)
+                    .with_notifier(context.notifier.clone());
+                rg_core::metrics_hook::record_ci_pipeline_finished(&pipeline.status);
+                if let Err(error) = rg_core::webhook::service::trigger_ci_status(
+                    &pools,
+                    pipeline.repo_id,
+                    pipeline.id,
+                    &pipeline.status,
+                )
+                .await
+                {
+                    tracing::warn!(pipeline_id = pipeline.id, error = %format!("{error:#}"), "failed to trigger CI webhook");
+                }
+                if pipeline.status == "failed" {
+                    rg_core::notification::thread::notify_ci_failed(&pools, pipeline.id);
+                }
+            }
+            if rg_core::ci::moves_waiting_merges(&pipeline) {
+                context
+                    .evaluate_merges_and_spawn_hooks(
+                        &db,
+                        pipeline.repo_id,
+                        &pipeline.commit_sha,
+                        None,
+                    )
+                    .await;
+            }
+        }
+    });
+}
+
+/// Bring a runner to `pipeline`, which waited for a person and does no more.
+async fn go_on(
+    context: &rg_core::push_hooks::PostPushContext,
+    db: &sea_orm::DatabaseConnection,
+    pipeline: &rg_db::entities::pipeline::Model,
+) -> Result<()> {
+    let (owner, name) = rg_core::repo::service::repository_identity(db, pipeline.repo_id).await?;
+    let repo_path = context.repo_root.join(format!("{owner}/{name}.git"));
+    let resumed = context.ci_engine.resume_pipeline(ResumePipelineParams {
+        db,
+        repo_root: &context.repo_root,
+        repo_path: &repo_path,
+        repo_id: pipeline.repo_id,
+        pipeline_id: pipeline.id,
+        docker_enabled: context.docker_enabled,
+        external_runners: context.external_runners,
+        allow_host_runner: context.allow_host_runner,
+        jwt_secret: context.jwt_secret.as_deref(),
+        encryption_key: context.encryption_key.as_deref(),
+        external_url: context.external_url.as_deref(),
+    });
+    resumed.await
 }
 
 /// This crate's post-push wiring, for the merges a finished pipeline unblocks.
@@ -5971,25 +6194,31 @@ fn try_read_gitea_workflows(
 
         tracing::info!("Triggering workflow from {}/{}", dir, name);
 
-        let mut wf_config = workflow.to_ci_config(&ctx);
-
         let label = workflow
             .name
             .clone()
             .unwrap_or_else(|| workflow_prefix(&name).to_string());
+        workflow
+            .resolve_cancel_in_progress(&ctx, &label)
+            .map_err(|reason| {
+                rg_core::error::invalid_request(format!(
+                    "unsupported workflow {dir}/{name}: {reason}"
+                ))
+            })?;
+
+        let mut wf_config = workflow.ci_config(&ctx).map_err(|reason| {
+            rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
+        })?;
+
         let run_name = workflow.render_run_name(&ctx).map_err(|reason| {
             rg_core::error::invalid_request(format!("unsupported workflow {dir}/{name}: {reason}"))
         })?;
-        run_titles.push((run_name, label));
+        run_titles.push((run_name, label.clone()));
 
         // `concurrency.group` is expanded here rather than at trigger time: it
         // is built from `${{ github.* }}`, and only this loop still holds the
         // workflow that `github.workflow` names.
         if let Some(mut concurrency) = wf_config.concurrency.take() {
-            let label = workflow
-                .name
-                .clone()
-                .unwrap_or_else(|| workflow_prefix(&name).to_string());
             concurrency.group =
                 gitea_actions::expand_concurrency_group(&concurrency.group, &ctx, &label, &budget);
             within_budget()?;
@@ -6011,6 +6240,9 @@ fn try_read_gitea_workflows(
         for (job_name, mut job) in wf_config.jobs {
             let new_name = format!("{}/{}", wf_prefix, job_name);
             job.after_other_workflows = after_other_workflows;
+            if let Some(concurrency) = &mut job.concurrency {
+                concurrency.workflow.clone_from(&label);
+            }
             // The jobs a job needs are renamed with it, so the names its steps
             // resolve `needs.*` against are the names the pipeline carries.
             if let Some(context) = job.job_context.as_mut() {
@@ -6832,6 +7064,7 @@ mod matrix_tests {
             environment: None,
             allow_failure: None,
             timeout_seconds: None,
+            concurrency: None,
             tags: None,
             matrix: Some(matrix),
             cache: None,
@@ -8830,15 +9063,8 @@ mod matrix_tests {
         assert_eq!(canceled_jobs.len(), 1);
         assert_eq!(canceled_jobs[0].status, "canceled");
         assert_eq!(
-            rg_db::ops::pipeline_ops::find_active_pipelines_by_group(
-                &db,
-                repo.id,
-                "deploy-production",
-            )
-            .await
-            .unwrap()
-            .len(),
-            1
+            active[0].concurrency_group.as_deref(),
+            Some("deploy-production")
         );
     }
 
@@ -11214,26 +11440,6 @@ mod matrix_tests {
             read_ci_config_for_test(temp.path(), &sha, "refs/heads/main", "push", None, None);
         let concurrency = config.unwrap().concurrency.expect("a group is declared");
         assert!(!concurrency.cancel_in_progress);
-    }
-
-    /// A job has no group of its own here, however it is written: the workflow is
-    /// refused by the key, not run without the serialization it asks for.
-    #[test]
-    fn the_concurrency_of_a_job_is_refused_by_name() {
-        for written in ["deploy", "{ group: deploy }"] {
-            let workflow = format!(
-                "on: push\njobs:\n  ship:\n    concurrency: {written}\n    steps:\n      - run: echo ship\n"
-            );
-            let (temp, sha) = commit_repo(&[(".gitea/workflows/deploy.yml", workflow.as_bytes())]);
-            let error =
-                read_ci_config_for_test(temp.path(), &sha, "refs/heads/main", "push", None, None)
-                    .expect_err("the job would run without its group");
-            let message = format!("{error:#}");
-            assert!(
-                message.contains("deploy.yml") && message.contains("unknown field `concurrency`"),
-                "{message}"
-            );
-        }
     }
 
     /// Agreement is the case the merge can represent: two workflows asking for
@@ -15701,18 +15907,18 @@ mod step_model_tests {
     /// The event a test pipeline is published for: `event` on `refs/heads/main`
     /// ([`TestEvent::on`]), or a pull request ([`TestEvent::pull_request`]).
     #[derive(Clone, Copy, Debug)]
-    struct TestEvent<'a> {
+    pub(super) struct TestEvent<'a> {
         event: &'a str,
         ref_name: &'a str,
         base_branch: Option<&'a str>,
         head_branch: Option<&'a str>,
         inputs: Option<&'a [(&'a str, &'a str)]>,
         /// The repository's `vars.*`, set before the event.
-        vars: &'a [(&'a str, &'a str)],
+        pub(super) vars: &'a [(&'a str, &'a str)],
     }
 
     impl<'a> TestEvent<'a> {
-        fn on(event: &'a str, inputs: Option<&'a [(&'a str, &'a str)]>) -> Self {
+        pub(super) fn on(event: &'a str, inputs: Option<&'a [(&'a str, &'a str)]>) -> Self {
             Self {
                 event,
                 ref_name: "refs/heads/main",
@@ -15746,7 +15952,7 @@ mod step_model_tests {
     }
 
     /// [`publish_pipeline_for`] over several files of `.gitea/workflows`.
-    async fn publish_workflows_for(
+    pub(super) async fn publish_workflows_for(
         workflows: &[(&str, &str)],
         environments: &[(&str, bool)],
         event: TestEvent<'_>,
@@ -16367,6 +16573,172 @@ jobs:
         }
     }
 
+    /// card_5938062699b0: `cancel-in-progress` may be an expression, over what the
+    /// group reads. Of two runs of one group the second cancels the first where it
+    /// gives `true` and waits where it gives `false`.
+    #[tokio::test]
+    async fn cancel_in_progress_may_be_an_expression() {
+        // GitHub's own example.
+        const NOT_A_RELEASE: &str = "${{ !contains(github.ref, 'release/') }}";
+        let dispatch = rg_core::ci::WORKFLOW_DISPATCH_EVENT;
+        let push = TestEvent::on("push", None);
+        let ticked = TestEvent::on(dispatch, Some(&[("cancel", "true")]));
+        let unticked = TestEvent::on(dispatch, Some(&[("cancel", "false")]));
+        let set = TestEvent {
+            vars: &[("CANCEL", "true")],
+            ..push
+        };
+        let shouted = TestEvent {
+            vars: &[("CANCEL", " TRUE ")],
+            ..push
+        };
+        let release = TestEvent {
+            ref_name: "refs/heads/release/1",
+            ..push
+        };
+        for (written, event, cancels) in [
+            ("true", push, true),
+            ("false", push, false),
+            // Text of the same spellings is read alike in the file and from a variable.
+            ("' TRUE '", push, true),
+            ("'False'", push, false),
+            ("${{ vars.CANCEL }}", shouted, true),
+            (NOT_A_RELEASE, push, true),
+            (NOT_A_RELEASE, release, false),
+            ("${{ github.event_name == 'pull_request' }}", push, false),
+            (
+                "${{ github.event_name == 'pull_request' }}",
+                TestEvent::pull_request("feature", "main"),
+                true,
+            ),
+            ("${{ github.workflow == 'Ship' }}", push, true),
+            ("${{ GitHub['Ref_Name'] == 'main' }}", push, true),
+            ("${{ inputs.cancel }}", ticked, true),
+            ("${{ inputs.cancel }}", unticked, false),
+            ("${{ !inputs.cancel }}", unticked, true),
+            ("${{ inputs.cancel || false }}", push, false),
+            ("${{ github.event.inputs.cancel }}", ticked, true),
+            ("${{ github.event.inputs.cancel }}", unticked, false),
+            ("${{ vars.CANCEL }}", set, true),
+            ("${{ vars.CANCEL == 'true' }}", push, false),
+        ] {
+            let canceled = second_run_cancels_the_first(written, event)
+                .await
+                .unwrap_or_else(|error| panic!("{written} on {event:?}: {error:#}"));
+            assert_eq!(canceled, cancels, "{written} on {event:?}");
+        }
+    }
+
+    fn cancel_in_progress_workflow(written: &str) -> String {
+        format!(
+            "name: Ship\non:\n  push:\n  pull_request:\n  workflow_dispatch:\n    inputs:\n      \
+             cancel:\n        type: boolean\n      note:\n        type: string\nconcurrency:\n  \
+             group: deploy\n  cancel-in-progress: {written}\njobs:\n  ship:\n    steps:\n      \
+             - run: echo ship\n"
+        )
+    }
+
+    /// Whether a second run for `event` of the workflow with this
+    /// `cancel-in-progress` cancels the first, or waits for it.
+    async fn second_run_cancels_the_first(written: &str, event: TestEvent<'_>) -> Result<bool> {
+        let workflow = cancel_in_progress_workflow(written);
+        let (db, first, _, temp) = publish_pipeline_for(&workflow, &[], event).await?;
+        let pipeline = |id| rg_db::ops::pipeline_ops::get_pipeline(&db, id);
+        let row = pipeline(first).await?.expect("it was published");
+        assert_eq!(row.status, "pending");
+        let inputs = event.inputs.map(|inputs| {
+            let inputs = inputs.iter();
+            inputs
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
+        });
+        let repo_path = temp.path().join("step-owner/steps");
+        let user = row.triggered_by.expect("a person started it");
+        let second = trigger_pipeline(
+            TriggerPipelineParams {
+                ref_name: event.ref_name,
+                base_branch: event.base_branch,
+                head_branch: event.head_branch,
+                inputs: inputs.as_ref(),
+                ..super::matrix_tests::concurrency_trigger(
+                    &db,
+                    &repo_path,
+                    row.repo_id,
+                    &row.commit_sha,
+                    user,
+                    event.event,
+                )
+            },
+            &CiNotifications::default(),
+        )
+        .await?;
+        assert_eq!(pipeline(second).await?.unwrap().status, "pending");
+        match pipeline(first).await?.unwrap().status.as_str() {
+            "canceled" => Ok(true),
+            "pending" => Ok(false),
+            other => panic!("the first run is {other}"),
+        }
+    }
+
+    /// card_5938062699b0: a `cancel-in-progress` that is neither `true` nor
+    /// `false` is refused by its key, whatever keeps it from being one.
+    #[tokio::test]
+    async fn cancel_in_progress_is_refused_by_its_key() {
+        let push = TestEvent::on("push", None);
+        let noted = TestEvent::on(
+            rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+            Some(&[("note", "' || true || '")]),
+        );
+        for (written, event, named) in [
+            ("sometimes", push, "got `sometimes`"),
+            ("1", push, "got `1`"),
+            ("'tRUE'", push, "got `tRUE`"),
+            ("${{ 'tRUE' }}", push, "gives `tRUE`"),
+            (
+                "${{ success() }}",
+                push,
+                "success() has a meaning only in an `if:`",
+            ),
+            (
+                "${{ always() }}",
+                push,
+                "always() has a meaning only in an `if:`",
+            ),
+            ("inputs.cancel", push, "got `inputs.cancel`"),
+            ("tr${{ 'ue' }}", push, "got `tr${{ 'ue' }}`"),
+            ("${{ github.ref_name }}", push, "gives `main`"),
+            ("${{ 1 }}", push, "gives `1`"),
+            ("${{ inputs.note }}", noted, "gives `' || true || '`"),
+            ("${{ inputs.cancel }}", push, "is empty in this run"),
+            ("${{ vars.NOBODY_SET }}", push, "is empty in this run"),
+            ("${{ inputs.typo }}", push, "reads inputs.typo"),
+            (
+                "${{ github.event.inputs.typo }}",
+                push,
+                "reads github.event.inputs.typo",
+            ),
+            ("${{ github.actor == 'me' }}", push, "github.actor"),
+            ("${{ secrets.CANCEL }}", push, "secrets.CANCEL"),
+            ("${{ github.ref == }}", push, "`${{ github.ref == }}`"),
+        ] {
+            let workflow = cancel_in_progress_workflow(written);
+            let Err(error) = publish_pipeline_for(&workflow, &[], event).await else {
+                panic!("{written} on {event:?} started a pipeline");
+            };
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("build.yml")
+                    && message.contains("concurrency.cancel-in-progress")
+                    && message.contains(named),
+                "{written} on {event:?}: {message}"
+            );
+            assert!(
+                error.is::<rg_core::error::InvalidRequest>(),
+                "the workflow's mistake, not the server's: {message}"
+            );
+        }
+    }
+
     /// card_b06309f3cefb: one deploy per environment. Two dispatches with
     /// different inputs get different groups and the same input the same one;
     /// a push reads the input as `''`, as on GitHub; `github.event.inputs.*`, a
@@ -16452,6 +16824,12 @@ jobs:
                 "deploy-${{ inputs.fallback }}",
                 &[("fallback", "${{ github.sha }}")][..],
                 "workflow_dispatch input 'fallback' holds `${{`",
+            ),
+            // Nobody's end is asked about here, so it has no answer.
+            (
+                "deploy-${{ success() && 'green' }}",
+                &[][..],
+                "still contains an expression",
             ),
         ] {
             let error =
@@ -18368,9 +18746,14 @@ jobs:
             .await
             .unwrap()
         {
-            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
-                .await
-                .unwrap();
+            rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                &held,
+            )
+            .await
+            .unwrap();
         }
         assert_eq!(pick().await.map(|job| job.name), None);
         for job in rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
@@ -19206,11 +19589,17 @@ jobs:
             .await
             .unwrap();
         assert_eq!(ready.len(), 1);
-        let finished =
-            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &ready[0])
-                .await
-                .unwrap()
-                .expect("the pipeline has nothing left to run");
+        let finished = rg_core::ci::CiTrigger::decide_deferred_condition(
+            &CiEngine::new(),
+            &db,
+            std::path::Path::new(""),
+            &ready[0],
+        )
+        .await
+        .unwrap()
+        .pop()
+        .expect("the pipeline has nothing left to run")
+        .pipeline;
         assert_eq!(
             (finished.id, finished.status.as_str()),
             (pipeline_id, "failed")
@@ -21184,9 +21573,14 @@ jobs:
                 .await
                 .unwrap()
             {
-                rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
-                    .await
-                    .unwrap();
+                rg_core::ci::CiTrigger::decide_deferred_condition(
+                    &CiEngine::new(),
+                    &db,
+                    std::path::Path::new(""),
+                    &held,
+                )
+                .await
+                .unwrap();
             }
             assert_eq!(pick().await.as_deref(), Some(name));
             let row = job(name).await;
@@ -21221,9 +21615,14 @@ jobs:
             .await
             .unwrap()
         {
-            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
-                .await
-                .unwrap();
+            rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                &held,
+            )
+            .await
+            .unwrap();
         }
         let report = job("build/report").await;
         assert_eq!(report.status, "skipped", "{:?}", report.log);
@@ -21479,10 +21878,13 @@ jobs:
                                 rg_core::ci::CiTrigger::decide_deferred_condition(
                                     &CiEngine::new(),
                                     &db,
+                                    std::path::Path::new(""),
                                     job,
                                 )
                                 .await
-                                .unwrap(),
+                                .unwrap()
+                                .into_iter()
+                                .map(|ended| ended.pipeline),
                             );
                         }
                         if matrices.is_empty() && held.is_empty() {
@@ -21559,9 +21961,14 @@ jobs:
                         .await
                         .unwrap()
                 {
-                    rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
-                        .await
-                        .unwrap();
+                    rg_core::ci::CiTrigger::decide_deferred_condition(
+                        &CiEngine::new(),
+                        &db,
+                        std::path::Path::new(""),
+                        &held,
+                    )
+                    .await
+                    .unwrap();
                 }
             };
             let status = || async {
@@ -21688,9 +22095,14 @@ jobs:
             .await
             .unwrap()
         {
-            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, &held)
-                .await
-                .unwrap();
+            rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                &held,
+            )
+            .await
+            .unwrap();
         }
         let pipeline = rg_db::ops::pipeline_ops::get_pipeline(&db, pipeline_id)
             .await
@@ -21855,12 +22267,15 @@ jobs:
         held_ids.sort_unstable();
         assert_eq!(ready_ids, held_ids);
         for held in &ready {
-            assert!(
-                rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, held)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                held
+            )
+            .await
+            .unwrap()
+            .is_empty());
         }
         let reread = |id: i64| {
             let db = db.clone();
@@ -21884,9 +22299,14 @@ jobs:
 
         // Deciding again changes nothing.
         for held in &ready {
-            rg_core::ci::CiTrigger::decide_deferred_condition(&CiEngine::new(), &db, held)
-                .await
-                .unwrap();
+            rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                held,
+            )
+            .await
+            .unwrap();
         }
         assert_eq!(reread(deploy.id).await.status, "waiting_approval");
         assert_eq!(reread(preview.id).await.status, "skipped");
@@ -22695,6 +23115,7 @@ jobs:
                 condition: _,
                 environment: _,
                 strategy: _,
+                concurrency: _,
                 outputs: _,
                 // Names of other jobs, no longer than a name may be.
                 needs: _,
@@ -22794,6 +23215,16 @@ jobs:
             ),
             ("if: after another job", after_another, MANY),
             ("environment:", of_the_job("    environment: TEXT\n"), "invalid environment name"),
+            (
+                "concurrency:",
+                of_the_job("    concurrency: ${{ 'TEXT' == matrix.n }}\n"),
+                MANY,
+            ),
+            (
+                "concurrency.cancel-in-progress",
+                of_the_job("    concurrency:\n      group: a\n      cancel-in-progress: ${{ 'TEXT' == matrix.n }}\n"),
+                MANY,
+            ),
             ("outputs:", of_the_job("    outputs:\n      o: TEXT\n"), MANY),
             ("step: name:", step("      - name: TEXT\n        run: echo ok\n"), MANY),
             ("step: run:", step("      - run: echo TEXT\n"), MANY),
@@ -22972,11 +23403,12 @@ jobs:
             assert!(rg_core::ci::CiTrigger::decide_deferred_condition(
                 &CiEngine::new(),
                 &db,
+                std::path::Path::new(""),
                 &held
             )
             .await
             .unwrap()
-            .is_none());
+            .is_empty());
         }
         let picked = rg_db::ops::pipeline_ops::find_pending_job_for_runner(&db, repo_id, &[], true)
             .await

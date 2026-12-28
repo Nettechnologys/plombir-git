@@ -370,7 +370,9 @@ The name of an environment **the repository already has**, 1–255 characters, n
 control characters. If that environment is marked protected, the job waits for
 an approval instead of running. The approval can be given once the stages before
 it have finished; until then the pipeline page says what the job waits for, and
-the API answers `409`. The job reads that environment's
+the API answers `409`. It waits for nothing else of its stage: the job can be
+approved while others there run or wait, and runs once it has its own approval,
+whatever other approvals the pipeline still waits for. The job reads that environment's
 [secrets](#secrets-and-workload-identity), and its OIDC token names the
 environment instead of the ref.
 
@@ -814,13 +816,16 @@ deploy:
   is created and waits, `pending`, until the one before it has finished. Its page
   names the pipeline it waits for. One pipeline waits at most: a newer one takes
   the place of the one that waited, which is `canceled` with the reason in the
-  log of its jobs.
+  log of its jobs. A job of an Actions workflow may be
+  [in a group by itself](gitea-actions.md#the-group-of-a-job), and the names are the
+  same ones.
 - Newer is the commit, not the moment. If the server comes to an older commit of a
   branch, a tag or a pull request only when the pipeline of a newer one is in the group,
   that pipeline stays, and the one of the older commit is `canceled` with the reason in
   the log of its jobs. Only a pipeline of the same event counts: a push does not make up
   for a scheduled run, nor does another entry of the schedule. A run that a person starts
-  or retries takes its place whatever its commit is.
+  or retries takes its place whatever its commit is. The same goes for a job that is in a
+  group by itself, when its turn to join comes.
 - A group is also busy while a registered runner stops a job of a canceled
   pipeline, or one that `fail-fast` canceled. The runner hears of it within
   fifteen seconds and reports when the job has stopped; a job in Docker has when
@@ -834,7 +839,8 @@ deploy:
   process behind. Containers it stops itself. The first waiting job says in its
   log what it waits for; [A job that is interrupted](#a-job-that-is-interrupted)
   says what to do about it.
-- A pipeline that stopped at a `manual` job or an approval still holds its group.
+- A pipeline that stopped at a `manual` job or an approval still holds its group, and
+  so does a job of an Actions workflow that waits for an approval in a group of its own.
   Run the job, or cancel the pipeline, to let the next one start.
 
 ## How many pipelines one push starts

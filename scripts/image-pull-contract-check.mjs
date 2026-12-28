@@ -154,7 +154,7 @@ const liveSteps = [];
 if (!parser) {
   failures.push(`no YAML parser available (tried ${missing.join(', ')}) — the workflows cannot be read as documents`);
 } else {
-  const EVALUATED = /\beval\s+"?(\$\(|`)/;
+  const EVALUATED = /\beval\b[^\n;#|&]*(\$\(|`)/;
   const CURE = 'take the output into a variable first (`out="$(…)"`, then `eval "${out}"`): `eval "$(…)"` goes on when the command failed';
   let read = 0;
   const workflows = '.github/workflows';
@@ -174,11 +174,14 @@ if (!parser) {
     }
   }
   expect(read >= 20, `only ${read} workflow steps read — the reader is broken, not the steps`);
-  for (const name of readdirSync(join(root, 'scripts')).filter((file) => file.endsWith('.sh'))) {
+  for (const name of readdirSync(join(root, 'scripts'), { recursive: true }).filter((file) => file.endsWith('.sh'))) {
     const code = shellCodeOnly(readFileSync(join(root, 'scripts', name), 'utf8'));
     if (EVALUATED.test(code)) failures.push(`scripts/${name} — ${CURE}`);
   }
-  expect(EVALUATED.test('eval "$(some command)"'), 'the reader of `eval "$(…)"` no longer knows it');
+  for (const known of ['eval "$(some command)"', 'eval -- "$(some command)"', 'eval "export A=$(some command)"']) {
+    expect(EVALUATED.test(known), `the reader of \`eval "$(…)"\` does not know \`${known}\``);
+  }
+  expect(!EVALUATED.test('eval "${seeded}"; out="$(some command)"'), 'the reader of `eval "$(…)"` takes a safe `eval` for one');
   expect(liveSteps.length === 1, `${liveSteps.length} workflow steps start scripts/gitea-import-live.sh; this check knows one`);
 }
 

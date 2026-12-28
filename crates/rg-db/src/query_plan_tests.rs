@@ -221,6 +221,11 @@ async fn runner_poll_starts_from_the_pending_jobs() {
                 .any(|step| step.contains("idx_runner_job_stops_group")),
             "the poll reads every job ever left to stop — {plan:#?}"
         );
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_pipeline_job_turns_group")),
+            "the poll reads every job that ever joined a group — {plan:#?}"
+        );
     }
 }
 

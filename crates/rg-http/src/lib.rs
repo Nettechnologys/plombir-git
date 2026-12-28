@@ -1764,7 +1764,8 @@ async fn keep_pull_request_commits(state: &AppState) {
 /// seconds later.
 ///
 /// The concurrency groups that waited for a runner to stop its job, longer than
-/// they do, are forgotten on the way.
+/// they do, are forgotten on the way, and so are the places of ended jobs in the
+/// groups of their own.
 ///
 /// A job the embedded runner had begun may have a container that is still at
 /// work, so it is a runner that puts it back, once there is none
@@ -1776,6 +1777,10 @@ pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
     live_job_log::forget_ended(state).await;
     if let Err(e) = rg_db::ops::pipeline_concurrency_ops::forget_overdue_stops(&state.db).await {
         tracing::warn!(error = %format!("{e:#}"), "Runner watchdog: overdue holds of concurrency groups stay for the next tick");
+    }
+    // As many places in a tick as a pipeline has jobs at most.
+    if let Err(e) = rg_db::ops::pipeline_concurrency_ops::forget_ended_jobs(&state.db, 1024).await {
+        tracing::warn!(error = %format!("{e:#}"), "Runner watchdog: the places of ended jobs in concurrency groups stay for the next tick");
     }
     let mut stuck = Vec::new();
     for (job_id, word) in heard.silent_jobs(hearing::JOB_SILENCE) {

@@ -1461,6 +1461,17 @@ async fn exercise_embedded_ci_graph_transitions(
     )
     .await
     .expect("create embedded deploy job");
+    rg_db::ops::pipeline_ops::update_job_result(
+        db,
+        deploy_job.id,
+        "manual",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("leave the embedded deploy job to a person");
     rg_db::ops::pipeline_ops::update_pipeline_status(db, pipeline.id, "running", None, None)
         .await
         .expect("start embedded pipeline");
@@ -1529,6 +1540,7 @@ async fn exercise_embedded_ci_graph_transitions(
         rg_db::ops::pipeline_ops::skip_embedded_stage(db, pipeline.id, second_stage.id)
             .await
             .expect("skip the embedded deploy stage")
+            .stage_settled
     );
     assert_eq!(
         rg_db::ops::pipeline_ops::get_job(db, deploy_job.id)
@@ -1558,7 +1570,8 @@ async fn exercise_embedded_ci_graph_transitions(
             Some(chrono::Utc::now().naive_utc()),
         )
         .await
-        .expect("a refused stage verdict is an answer, not an error"),
+        .expect("a refused stage verdict is an answer, not an error")
+        .stage_settled,
         "a settled stage must not be rewritten by a late runner verdict"
     );
 }
@@ -7128,10 +7141,18 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
         .await
         .expect("lock the queue");
     assert!(
-        rg_db::ops::pipeline_concurrency_ops::take_place_in_queue(&tx, other_repo.id, "queue")
-            .await
-            .expect("take a place")
-            .is_empty(),
+        rg_db::ops::pipeline_concurrency_ops::make_room_for_a_pipeline(
+            &tx,
+            other_repo.id,
+            rg_db::ops::pipeline_concurrency_ops::Joining {
+                group: "queue",
+                cancel_in_progress: false,
+                roll_up: true,
+            },
+        )
+        .await
+        .expect("take a place")
+        .is_empty(),
         "the one that holds the group was cancelled"
     );
     // While the place is taken the holder cannot finish, so nobody that waits
@@ -9718,12 +9739,16 @@ async fn held_jobs_are_portable() {
     let to_release = ready.iter().find(|job| job.id == released).unwrap();
     for expected in [true, false] {
         let taken =
-            pipeline_condition_ops::release_deferred_job(&db, to_release, |tx| async move {
+            pipeline_condition_ops::release_deferred_job(&db, to_release, None, |tx| async move {
                 (tx, Ok(()))
             })
             .await
             .unwrap();
-        assert_eq!(taken, expected, "one caller releases the job");
+        assert_eq!(
+            matches!(taken, pipeline_condition_ops::Release::Released(_)),
+            expected,
+            "one caller releases the job"
+        );
     }
     let to_skip = ready.iter().find(|job| job.id == skipped).unwrap();
     assert!(
@@ -11287,8 +11312,8 @@ async fn a_gate_opens_only_where_the_pipeline_stands() {
     assert!(release("manual", pipeline_id, second.0, second.1[0]).await);
 
     // At once, over connections of their own. A play leaves the stage to the
-    // runner, so one goes through; an approval leaves the pipeline where it is
-    // until the last one, so all do.
+    // runner, so one goes through; an approval waits for no other job of its stage,
+    // so all do.
     for (gate, through) in [("manual", 1), ("waiting_approval", AT_ONCE)] {
         for _ in 0..5 {
             let (pipeline_id, stages) = gated(gate, AT_ONCE).await;

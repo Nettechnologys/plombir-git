@@ -1036,6 +1036,13 @@ async fn soft_delete_unless_mirror_syncing_once(
         .exec(&transaction)
         .await
         .context("db: retire the record of repository pushes")?;
+    // Nothing joins a concurrency group of this repository any more, and it is
+    // whoever joins that clears the places of jobs that have ended.
+    crate::entities::pipeline_job_turn::Entity::delete_many()
+        .filter(crate::entities::pipeline_job_turn::Column::RepoId.eq(id))
+        .exec(&transaction)
+        .await
+        .context("db: retire the places of jobs in concurrency groups")?;
 
     // A soft delete cannot cascade to runners. Settle any jobs still owned by
     // one before removing its credential; both writes must roll back with the

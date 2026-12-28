@@ -834,11 +834,14 @@ impl rg_core::ci::CiTrigger for SkippingEngine {
     fn decide_deferred_condition<'a>(
         &'a self,
         db: &'a rg_db::DatabaseConnection,
+        _repo_path: &'a std::path::Path,
         job: &'a rg_db::entities::pipeline_job::Model,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = anyhow::Result<Option<rg_db::entities::pipeline::Model>>,
+                    Output = anyhow::Result<
+                        Vec<rg_db::ops::pipeline_concurrency_ops::EndedPipeline>,
+                    >,
                 > + Send
                 + 'a,
         >,
@@ -856,8 +859,20 @@ impl rg_core::ci::CiTrigger for SkippingEngine {
                 }
                 anyhow::bail!("the condition cannot be read");
             }
-            rg_db::ops::pipeline_condition_ops::settle_held_job(db, job, "skipped", "Skipped\n")
-                .await
+            let ended = rg_db::ops::pipeline_condition_ops::settle_held_job(
+                db,
+                job,
+                "skipped",
+                "Skipped\n",
+            )
+            .await?;
+            let ended = ended.map(
+                |pipeline| rg_db::ops::pipeline_concurrency_ops::EndedPipeline {
+                    pipeline,
+                    by_its_last_job: true,
+                },
+            );
+            Ok(ended.into_iter().collect())
         })
     }
 

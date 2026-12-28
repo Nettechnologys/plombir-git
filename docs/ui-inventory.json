@@ -15010,7 +15010,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.artifact_downloading",
-          "line": 1133,
+          "line": 1135,
           "via": null,
           "href": null,
           "handler": "() => downloadArtifact(artifact)",
@@ -15035,7 +15035,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.artifact_deleting",
-          "line": 1139,
+          "line": 1141,
           "via": null,
           "href": null,
           "handler": "() => deleteArtifact(artifact)",
@@ -15060,7 +15060,7 @@
         {
           "tag": "button",
           "label": "✕",
-          "line": 1177,
+          "line": 1179,
           "via": null,
           "href": null,
           "handler": "closeLog",
@@ -15070,7 +15070,7 @@
         {
           "tag": "button",
           "label": "i18n:pipeline.log.all_steps",
-          "line": 1187,
+          "line": 1189,
           "via": null,
           "href": null,
           "handler": "() => showStep(null)",
@@ -15095,7 +15095,7 @@
         {
           "tag": "button",
           "label": ".",
-          "line": 1195,
+          "line": 1197,
           "via": null,
           "href": null,
           "handler": "() => showStep(step.number)",
