@@ -104,7 +104,8 @@ this table covers — their Actions entries are fixes. Plombir Git's side is spe
 | `.forgejo/workflows/`, ahead of `.gitea/workflows/` | ✅ Forgejo's order, never merged | ❌ read by Forgejo, not Gitea |
 | `on:` `push`, `pull_request`, `workflow_dispatch`, `workflow_call` | ✅ | ✅ |
 | `on: schedule` | ✅ cron in UTC or in a time zone, from the default branch; one run per tick, missed ticks not caught up | ✅ |
-| `on:` `pull_request_target`; `on.<event>.types` | ❌ refused by name | ✅ |
+| `on:` `release`, `issues`, `pull_request_target` and the other events of GitHub | ❌ never started; the pipeline says so and does not fail | ✅ the ones it has itself |
+| `on.<event>.types` | ❌ refused by name | ✅ |
 | Branch, tag and path filters, `!` negation | ✅ GitHub globs; `+`, `?` and `[…]` refused rather than read differently | ✅ |
 | `concurrency` (workflow level) | ✅ `group`, `cancel-in-progress`, both also as expressions | ✅ since 1.26 ([notes](https://blog.gitea.com/release-of-1.26.0/)) |
 | `jobs.<id>.concurrency` | ✅ the same names, also `needs.*`, `matrix.*` and `strategy.*`; one job waits, the rest of the pipeline goes on; refused on a job that calls a workflow | ✅ since 1.26 ([change](https://github.com/go-gitea/gitea/pull/32751)) |

@@ -2288,7 +2288,9 @@ async fn create_variant_jobs(
             .or(refused);
         let must_not_start = call_refused || refused.is_some();
         let concurrency = job_config.concurrency.clone();
-        let start = if should_run
+        let start = if let Some(reason) = &job_config.not_started {
+            Start::Skipped(Some(paid(format!("{reason}\n"))?))
+        } else if should_run
             && (waits_for_a_job(job_config) || must_not_start || concurrency.is_some())
         {
             // Held until its stage is reached: then it runs, or is skipped
@@ -5728,11 +5730,11 @@ fn read_ci_config_with_inputs(
     let tree = tree_at_commit(&repo, commit_sha)?;
 
     // Try Gitea Actions format first
-    let untriggered_dir =
+    let (untriggered_dir, notes) =
         match try_read_gitea_workflows(&repo, repository, commit_sha, ref_name, invocation)? {
             GiteaWorkflows::Config(config) => return Ok(config),
-            GiteaWorkflows::NoneTriggered { dir } => Some(dir),
-            GiteaWorkflows::Absent => None,
+            GiteaWorkflows::NoneTriggered { dir, notes } => (Some(dir), notes),
+            GiteaWorkflows::Absent => (None, Vec::new()),
         };
 
     // A tick names one workflow file, and the native format has no `on:` at
@@ -5791,11 +5793,15 @@ fn read_ci_config_with_inputs(
                 Some(dir) => anyhow::Error::new(rg_core::ci::NoMatchingCiJobs::untriggered(
                     ref_name,
                     format!(
-                        "no workflow in {}/ is triggered by event {} on {}, and no native CI config (.plombir-git-ci.yml) at commit {}",
+                        "no workflow in {}/ is triggered by event {} on {}, and no native CI config (.plombir-git-ci.yml) at commit {}{}",
                         dir,
                         invocation.event,
                         ref_name,
-                        commit_sha
+                        commit_sha,
+                        notes
+                            .iter()
+                            .map(|note| format!("\n{}", note.reason))
+                            .collect::<String>()
                     ),
                 )),
                 None => rg_core::error::invalid_request(format!(
@@ -5888,13 +5894,24 @@ pub fn workflow_dispatch_schema(
     let Some(sources) = load_workflow_sources(&repo, commit_sha)? else {
         return Ok(rg_core::ci::WorkflowDispatchSchema::default());
     };
-    let (mut workflows, mut refused) = parse_gitea_workflows(&sources);
+    let ParsedWorkflows {
+        mut workflows,
+        mut refused,
+        notes,
+    } = parse_gitea_workflows(&sources);
     refuse_unreadable_inputs(sources.dir, &mut workflows, &mut refused);
     let contract = WorkflowDispatchContract::from_workflows(sources.dir, &workflows)?;
     if contract.workflows.is_empty() && !refused.is_empty() {
         return Err(all_refused(&refused));
     }
-    Ok(contract.into_schema())
+    let notes = notes.into_iter().map(|note| rg_core::ci::WorkflowNote {
+        path: format!("{}/{}", sources.dir, note.file),
+        reason: note.reason,
+    });
+    Ok(rg_core::ci::WorkflowDispatchSchema {
+        notes: notes.collect(),
+        ..contract.into_schema()
+    })
 }
 
 /// The `on: schedule` entries committed at `commit_sha`, one item per workflow
@@ -6028,8 +6045,12 @@ const MAX_WORKFLOW_FILE_COUNT: usize = 256;
 enum GiteaWorkflows {
     /// The commit has none of the [`WORKFLOW_DIRS`] at all.
     Absent,
-    /// `dir` is there, but no workflow in it is triggered by this event.
-    NoneTriggered { dir: &'static str },
+    /// `dir` is there, but no workflow in it is triggered by this event. The notes are
+    /// of those that no event triggers.
+    NoneTriggered {
+        dir: &'static str,
+        notes: Vec<config::WorkflowNote>,
+    },
     /// Merged configuration of every workflow triggered by this event.
     Config(CiConfig),
 }
@@ -6117,6 +6138,7 @@ impl WorkflowDispatchContract {
         rg_core::ci::WorkflowDispatchSchema {
             workflows: self.workflows,
             inputs: self.inputs,
+            notes: Vec::new(),
         }
     }
 
@@ -6170,10 +6192,13 @@ impl WorkflowDispatchContract {
 
 /// The workflow files of a commit that can be read, in the order of their names, and
 /// those that cannot.
-type ParsedWorkflows = (
-    Vec<(String, gitea_actions::GiteaWorkflow)>,
-    Vec<config::RefusedWorkflow>,
-);
+struct ParsedWorkflows {
+    workflows: Vec<(String, gitea_actions::GiteaWorkflow)>,
+    refused: Vec<config::RefusedWorkflow>,
+    /// Of each file that names an event GitHub has and this server does not emit. One
+    /// that names no other is in neither list: it is no mistake, and nothing starts it.
+    notes: Vec<config::WorkflowNote>,
+}
 
 /// Parse and validate every committed workflow before event matching.
 ///
@@ -6187,7 +6212,22 @@ fn parse_gitea_workflows(sources: &WorkflowSources) -> ParsedWorkflows {
     let dir = sources.dir;
     let mut workflows = Vec::new();
     let mut refused = sources.refused.clone();
+    let mut notes = Vec::new();
+    let mut note = |file: &String, runs: &str, events: Vec<String>| {
+        notes.push(config::WorkflowNote {
+            file: file.clone(),
+            reason: format!(
+                "{dir}/{file} {runs}: Plombir Git never starts a workflow for {}. It does for {}.",
+                events.join(", "),
+                gitea_actions::supported_trigger_list()
+            ),
+        });
+    };
     for (file_name, yml) in sorted_workflows(&sources.files) {
+        if let Some(events) = gitea_actions::GiteaWorkflow::never_started(yml) {
+            note(file_name, "does not run", events);
+            continue;
+        }
         let parsed = gitea_actions::GiteaWorkflow::parse(yml)
             .map_err(|error| format!("failed to parse {dir}/{file_name}: {error}"))
             .and_then(|workflow| match workflow.validate_supported_triggers() {
@@ -6197,7 +6237,13 @@ fn parse_gitea_workflows(sources: &WorkflowSources) -> ParsedWorkflows {
                 )),
             });
         match parsed {
-            Ok(workflow) => workflows.push((file_name.clone(), workflow)),
+            Ok(workflow) => {
+                let events = workflow.events_without_a_source();
+                if !events.is_empty() {
+                    note(file_name, "does not run for all of its events", events);
+                }
+                workflows.push((file_name.clone(), workflow));
+            }
             Err(reason) => refused.push(config::RefusedWorkflow {
                 file: file_name.clone(),
                 reason,
@@ -6205,7 +6251,11 @@ fn parse_gitea_workflows(sources: &WorkflowSources) -> ParsedWorkflows {
         }
     }
     refused.sort_by(|a, b| a.file.cmp(&b.file));
-    (workflows, refused)
+    ParsedWorkflows {
+        workflows,
+        refused,
+        notes,
+    }
 }
 
 /// Take the files whose `workflow_dispatch` inputs cannot be read out of
@@ -6280,12 +6330,17 @@ fn try_read_gitea_workflows(
     let scheduled = invocation
         .schedule
         .filter(|_| invocation.event == rg_core::ci::SCHEDULE_EVENT);
-    let (mut workflows, mut refused) = parse_gitea_workflows(&sources);
+    let ParsedWorkflows {
+        mut workflows,
+        mut refused,
+        mut notes,
+    } = parse_gitea_workflows(&sources);
     if invocation.event == rg_core::ci::WORKFLOW_DISPATCH_EVENT {
         refuse_unreadable_inputs(dir, &mut workflows, &mut refused);
     }
     if let Some(run) = scheduled {
         refused.retain(|file| file.file == run.workflow);
+        notes.retain(|note| note.file == run.workflow);
     }
     let dispatch_contract = if invocation.event == rg_core::ci::WORKFLOW_DISPATCH_EVENT {
         let contract = WorkflowDispatchContract::from_workflows(dir, &workflows)?;
@@ -6344,6 +6399,7 @@ fn try_read_gitea_workflows(
             None => workflow.matches_event(invocation.event, ref_name, &match_branch, &changed),
         };
         if !triggered {
+            notes.retain(|note| note.file != name);
             continue;
         }
         if let Some(contract) = &dispatch_contract {
@@ -6382,11 +6438,15 @@ fn try_read_gitea_workflows(
             invocation.event,
             ref_name
         );
-        return Ok(GiteaWorkflows::NoneTriggered { dir });
+        return Ok(GiteaWorkflows::NoneTriggered { dir, notes });
     }
 
     config.concurrency = merge_concurrency(dir, &config.workflows)?;
     config.name_run();
+    notes.retain(|note| refused.iter().all(|file| file.file != note.file));
+    for note in notes {
+        config.note_workflow(note);
+    }
     for file in refused {
         config.refuse_workflow(file);
     }
@@ -6905,7 +6965,9 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
         commit_sha,
     );
 
-    let (workflows, refused) = parse_gitea_workflows(&sources);
+    let ParsedWorkflows {
+        workflows, refused, ..
+    } = parse_gitea_workflows(&sources);
     let selects = |(_, workflow): &(String, gitea_actions::GiteaWorkflow)| {
         workflow.matches_event(event, ref_name, &match_branch, &changed)
     };
@@ -7358,6 +7420,7 @@ mod matrix_tests {
             matrix_strategy: None,
             workflow_file: None,
             refused: None,
+            not_started: None,
         }
     }
 
