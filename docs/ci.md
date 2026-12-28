@@ -776,6 +776,33 @@ build:
 - One artifact per job. Two jobs may publish under the same `name`; each
   artifact belongs to the job that produced it.
 
+## How long logs are kept
+
+Logs are kept for good unless somebody says otherwise. There are two places to do
+that, with 1 to 3650 days each:
+
+- **Settings → CI retention** of the repository, for whoever administers it, beside
+  the lifetimes of artifacts and caches (`log_retention_days` of
+  `PUT /api/v1/repos/{owner}/{name}/actions/retention`).
+- `log_retention_days` under `[ci]` in the configuration of the server, for every
+  repository that has not chosen for itself. The choice of the repository wins,
+  whether it is shorter or longer.
+
+The days count from the end of the job. Once an hour, and when somebody presses
+**Clean expired storage now**, the logs of the jobs that ended before that are
+deleted together with those of their steps; a new setting holds for the logs that
+are there already. The job, its result and its artifacts stay. A job that runs or
+waits keeps its log however old it is.
+
+The page of the job says when its log was deleted, and the API answers
+`log_removed_at` with the job, its log and the logs of its steps. A job that never
+had a log has no such field.
+
+The first time there can be many logs to delete, and that takes minutes. If the page
+stops waiting for the button, or the server is restarted, the next hourly pass goes
+on with what is left. A database does not give the space back to the disk at once: it
+writes new rows into it.
+
 ## Concurrency
 
 ```yaml

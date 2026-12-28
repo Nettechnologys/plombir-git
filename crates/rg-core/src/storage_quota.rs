@@ -59,6 +59,9 @@ pub struct StorageLimits {
     /// `[ci] archive_max_mb`: the bytes of one archive of a cache or an artifact
     /// that a runner makes, the server's own or an external one.
     pub ci_archive_max_bytes: Option<u64>,
+    /// `[ci] log_retention_days`: for how many days the log of a finished job is kept
+    /// where the repository does not say it. `None` keeps it for good.
+    pub ci_log_retention_days: Option<i32>,
 }
 
 /// What one repository currently holds, per store.
@@ -287,6 +290,7 @@ mod tests {
                 ci_workspace_max_files: None,
                 ci_workspace_max_bytes: None,
                 ci_archive_max_bytes: None,
+                ci_log_retention_days: None,
             }
         );
     }

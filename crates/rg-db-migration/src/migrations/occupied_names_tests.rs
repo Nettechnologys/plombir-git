@@ -268,6 +268,16 @@ const FOREIGN: &[Occupied] = &[
         by: &["ALTER TABLE issues ADD COLUMN closed_by_pull_id VARCHAR(20) NULL"],
         named: "closed_by_pull_id",
     },
+    Occupied {
+        migration: "m20261228_000050_ci_log_retention",
+        by: &["ALTER TABLE pipeline_jobs ADD COLUMN log_removed_at BIGINT NULL"],
+        named: "log_removed_at",
+    },
+    Occupied {
+        migration: "m20261228_000050_ci_log_retention",
+        by: &["CREATE INDEX idx_pipeline_jobs_repo_log_end ON pipeline_jobs (id)"],
+        named: "idx_pipeline_jobs_repo_log_end",
+    },
 ];
 
 /// What only MySQL has, or only there gets in the way of a migration.

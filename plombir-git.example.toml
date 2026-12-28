@@ -221,6 +221,11 @@ allow_host_runner = false
 # fails the job; a cache past it is not saved, and the job's log says so. 0 removes
 # the limit.
 # archive_max_mb = 1024
+# For how many days the log of a finished job is kept, up to 3650, in a repository
+# whose settings do not say it themselves (Settings, CI retention). Older logs are
+# deleted once an hour together with those of the job's steps; the job stays, and its
+# page says that the log was deleted. 0 keeps logs for good.
+# log_retention_days = 0
 
 [releases]
 # Serve the release-asset attestation endpoints: a user with write access signs

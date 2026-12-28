@@ -2652,7 +2652,7 @@ const AFTER: &str = "after";
     /// Built-in defaults with no operator-facing spelling, each with the reason.
     /// The list exists so that a new `DEFAULT_*` nobody documented is a decision
     /// someone made, rather than something that quietly escaped both pages.
-    const NOT_NAMED_IN_HELP: [(&str, &str); 38] = [
+    const NOT_NAMED_IN_HELP: [(&str, &str); 39] = [
         (
             "DEFAULT_LOG_MAX_SIZE_MB",
             "the size cap is inactive until explicitly set; presenting 10 MB as an active default would mislead operators",
@@ -2683,6 +2683,10 @@ const AFTER: &str = "after";
         (
             "DEFAULT_CI_ALLOW_HOST_RUNNER",
             "config-file-only: `--allow-host-runner` is a bare switch, as above",
+        ),
+        (
+            "DEFAULT_CI_LOG_RETENTION_DAYS",
+            "config-file-only: `[ci].log_retention_days` has no CLI flag",
         ),
         (
             "DEFAULT_ATTESTATION_ENABLED",

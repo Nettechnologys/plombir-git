@@ -54,6 +54,8 @@
   let selectedStep = $state<number | null>(null);
   let stepLog = $state('');
   let stepLogError = $state('');
+  // When the logs of the job were deleted for their age, if they were.
+  let logRemovedAt = $state<string | null>(null);
   // A step has a log of its own once it has ended; until then, and when its job
   // was canceled, the job's log is what shows its output.
   let shownLog = $derived(selectedStep === null ? logContent : stepLogError || stepLog || stepOutput(logContent, selectedStep));
@@ -645,6 +647,7 @@
       ) return;
       selectedJob = job;
       logContent = '';
+      logRemovedAt = job.log_removed_at ?? null;
       logOffset = 0;
       selectedStep = null;
       stepLog = '';
@@ -684,7 +687,9 @@
       selectedStep === number && selectedJob?.id === jobId && owner === expectedOwner && repo === expectedRepo;
     try {
       const step = await pipelines.jobStepLog(expectedOwner, expectedRepo, pipelineId, jobId, number);
-      if (isShown()) stepLog = step.content;
+      if (!isShown()) return;
+      stepLog = step.content;
+      logRemovedAt = step.log_removed_at ?? null;
     } catch (e: any) {
       if (isShown()) stepLogError = t('pipeline.log.step_load_failed', { error: e.message });
     }
@@ -789,6 +794,7 @@
             expectedRoute, expectedSelection)) return;
           // Read before the log was replaced: start over.
           if (logResetPending) continue;
+          logRemovedAt = slice.log_removed_at ?? null;
           if (slice.total_length < logOffset) {
             logOffset = 0;
             logContent = '';
@@ -1209,7 +1215,9 @@
         </nav>
       {/if}
       {#key selectedStep}
-        <pre class="log-content" bind:this={logContentEl}><code>{shownLog || t('pipeline.log.empty')}</code></pre>
+        <pre class="log-content" bind:this={logContentEl}><code>{shownLog || (logRemovedAt
+          ? t('pipeline.log.removed', { date: formatDate(logRemovedAt) })
+          : t('pipeline.log.empty'))}</code></pre>
       {/key}
     </div>
   </Modal>

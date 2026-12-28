@@ -77,6 +77,11 @@ struct JobSummaryResponse {
     status: String,
     exit_code: Option<i32>,
     has_log: bool,
+    /// When the log of the job and those of its steps were deleted, because the
+    /// repository keeps logs no longer than that. Absent for a job that has its log
+    /// and for one that never had any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_removed_at: Option<String>,
     started_at: Option<String>,
     finished_at: Option<String>,
     /// The job's steps, in order, for a job that runs as steps; empty for a
@@ -213,6 +218,7 @@ impl From<rg_db::ops::pipeline_ops::PipelineJobSummary> for JobSummaryResponse {
             status: job.status,
             exit_code: job.exit_code,
             has_log: job.has_log,
+            log_removed_at: job.log_removed_at.map(|t| t.to_string()),
             started_at: job.started_at.map(|t| t.to_string()),
             finished_at: job.finished_at.map(|t| t.to_string()),
             steps: Vec::new(),
@@ -311,6 +317,9 @@ struct JobLogResponse {
     offset: u64,
     next_offset: u64,
     total_length: u64,
+    /// When the log was deleted for its age; `content` is empty then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_removed_at: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -825,6 +834,7 @@ pub async fn get_job_log(
         next_offset: offset + content.chars().count() as u64,
         offset,
         total_length: slice.total_length.unwrap_or(0) as u64,
+        log_removed_at: slice.log_removed_at.map(|t| t.to_string()),
         content,
     })
     .into_response()
@@ -836,6 +846,9 @@ struct JobStepLogResponse {
     status: String,
     /// The step's own log, masked like the job's; empty until the step ends.
     content: String,
+    /// When the logs of the job and its steps were deleted for their age.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_removed_at: Option<String>,
 }
 
 /// The log of one step of a job that runs as steps.
@@ -880,6 +893,7 @@ pub async fn get_job_step_log(
             number: step.number,
             status: step.status,
             content: step.log.unwrap_or_default(),
+            log_removed_at: job.log_removed_at.map(|t| t.to_string()),
         })
         .into_response(),
         Ok(None) => AppError::not_found("step not found").into_response(),
@@ -1856,6 +1870,7 @@ mod tests {
             status: text(),
             exit_code: Some(1),
             has_log: true,
+            log_removed_at: None,
             started_at: Some(text()),
             finished_at: Some(text()),
             steps: vec![step],

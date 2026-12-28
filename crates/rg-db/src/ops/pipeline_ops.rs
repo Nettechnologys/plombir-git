@@ -927,10 +927,17 @@ async fn replace_attempt_log(db: &impl ConnectionTrait, id: i64, log: &str) -> R
             pipeline_job::Column::LiveLogNext,
             Expr::value(LIVE_LOG_IS_OVER),
         )
+        .col_expr(pipeline_job::Column::LogRemovedAt, log_is_there())
         .exec(db)
         .await
         .context("db: replace job log")?;
     Ok(())
+}
+
+/// [`pipeline_job::Model::log_removed_at`] of a job that something was logged for
+/// after its log had been deleted: it has one again, and that one is due in turn.
+fn log_is_there() -> SimpleExpr {
+    Expr::value(Option::<chrono::NaiveDateTime>::None)
 }
 
 /// Store `text` as the job's log from the character `offset` on; the offset it
@@ -1235,6 +1242,7 @@ async fn append_job_log_in_transaction(
     pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(id))
         .col_expr(pipeline_job::Column::LogLength, Expr::value(end_offset))
+        .col_expr(pipeline_job::Column::LogRemovedAt, log_is_there())
         .exec(db)
         .await
         .context("db: advance job log length")?;
@@ -1272,6 +1280,7 @@ pub struct PipelineJobSummary {
     pub status: String,
     pub exit_code: Option<i32>,
     pub has_log: bool,
+    pub log_removed_at: Option<chrono::NaiveDateTime>,
     pub started_at: Option<chrono::NaiveDateTime>,
     pub finished_at: Option<chrono::NaiveDateTime>,
 }
@@ -1323,6 +1332,7 @@ fn job_summaries_query() -> Select<pipeline_job::Entity> {
             pipeline_job::Column::EnvironmentName,
             pipeline_job::Column::Status,
             pipeline_job::Column::ExitCode,
+            pipeline_job::Column::LogRemovedAt,
             pipeline_job::Column::StartedAt,
             pipeline_job::Column::FinishedAt,
         ])
@@ -1334,6 +1344,8 @@ pub struct JobLogSlice {
     pub stage_id: i64,
     pub content: Option<String>,
     pub total_length: Option<i64>,
+    /// When it was deleted for its age, if it was.
+    pub log_removed_at: Option<chrono::NaiveDateTime>,
 }
 
 /// `limit` characters of the stored base from the zero-based `offset`.
@@ -1366,6 +1378,7 @@ pub async fn get_job_log_slice(
         stage_id: i64,
         content: Option<String>,
         total_length: i64,
+        log_removed_at: Option<chrono::NaiveDateTime>,
     }
     // The base and the chunks must be one snapshot: a full-log replacement
     // deletes the old chunks while changing the base. PostgreSQL's default
@@ -1382,6 +1395,7 @@ pub async fn get_job_log_slice(
     let Some(base) = pipeline_job::Entity::find_by_id(job_id)
         .select_only()
         .column(pipeline_job::Column::StageId)
+        .column(pipeline_job::Column::LogRemovedAt)
         .column_as(job_log_base_slice(offset, limit), "content")
         .column_as(Expr::col(pipeline_job::Column::LogLength), "total_length")
         .into_model::<BaseSlice>()
@@ -1422,6 +1436,7 @@ pub async fn get_job_log_slice(
         stage_id: base.stage_id,
         content: Some(content),
         total_length: Some(base.total_length),
+        log_removed_at: base.log_removed_at,
     }))
 }
 

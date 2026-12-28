@@ -282,6 +282,11 @@ pub(crate) struct CiConfig {
     /// removes the limit. Absent keeps [`DEFAULT_CI_ARCHIVE_MAX_MB`].
     #[serde(default)]
     pub(crate) archive_max_mb: Option<u64>,
+    /// For how many days the log of a finished job is kept in a repository that
+    /// has not chosen it itself; `0` keeps it for good. Absent keeps
+    /// [`DEFAULT_CI_LOG_RETENTION_DAYS`].
+    #[serde(default)]
+    pub(crate) log_retention_days: Option<u64>,
 }
 
 /// Resolve `[ci]` `actions_*` into the rules the CI engine loads a workflow's
@@ -1096,6 +1101,8 @@ pub(crate) const DEFAULT_CI_WORKSPACE_MAX_FILES: u64 = 2_000_000;
 pub(crate) const DEFAULT_CI_WORKSPACE_MAX_MB: u64 = 20_480;
 /// `[ci]` `archive_max_mb`: what an external runner that is told no limit sends.
 pub(crate) const DEFAULT_CI_ARCHIVE_MAX_MB: u64 = 1024;
+/// `[ci]` `log_retention_days`: logs go only where somebody has asked for it.
+pub(crate) const DEFAULT_CI_LOG_RETENTION_DAYS: u64 = 0;
 
 /// One MiB knob in bytes, `None` for `0`. A value whose byte count
 /// does not fit fails startup rather than wrapping into a small ceiling.
@@ -1108,9 +1115,23 @@ fn limit_bytes(key: &str, mb: u64) -> anyhow::Result<Option<u64>> {
         .ok_or_else(|| anyhow::anyhow!("config `{key}` is too large: {mb} MiB"))
 }
 
-/// Resolve `[limits]` and the limits of `[ci]` on workspaces, tool caches and archives into the ceilings the
-/// upload paths and the CI runners enforce, converting
-/// the MiB knobs once so no handler does arithmetic on a config value.
+/// `[ci]` `log_retention_days` in the range a repository can choose from, `None`
+/// for `0`.
+fn log_retention_days(days: u64) -> anyhow::Result<Option<i32>> {
+    use rg_db::ops::ci_retention_ops::MAX_RETENTION_DAYS;
+    match i32::try_from(days) {
+        Ok(0) => Ok(None),
+        Ok(days) if days <= MAX_RETENTION_DAYS => Ok(Some(days)),
+        _ => anyhow::bail!(
+            "config `ci.log_retention_days` must be between 0 and {MAX_RETENTION_DAYS}: {days}"
+        ),
+    }
+}
+
+/// Resolve `[limits]` and the limits of `[ci]` on workspaces, tool caches, archives
+/// and logs into the ceilings the upload paths, the CI runners and the cleanup
+/// enforce, converting the MiB knobs once so no handler does arithmetic on a config
+/// value.
 pub(crate) fn resolve_storage_limits(
     cfg: Option<&ConfigFile>,
 ) -> anyhow::Result<rg_core::storage_quota::StorageLimits> {
@@ -1155,6 +1176,10 @@ pub(crate) fn resolve_storage_limits(
             "ci.archive_max_mb",
             ci.and_then(|ci| ci.archive_max_mb)
                 .unwrap_or(DEFAULT_CI_ARCHIVE_MAX_MB),
+        )?,
+        ci_log_retention_days: log_retention_days(
+            ci.and_then(|ci| ci.log_retention_days)
+                .unwrap_or(DEFAULT_CI_LOG_RETENTION_DAYS),
         )?,
     })
 }
@@ -2430,6 +2455,12 @@ mod tests {
                 "archive_max_mb",
                 "DEFAULT_CI_ARCHIVE_MAX_MB",
                 super::DEFAULT_CI_ARCHIVE_MAX_MB.to_string(),
+            ),
+            row(
+                "ci",
+                "log_retention_days",
+                "DEFAULT_CI_LOG_RETENTION_DAYS",
+                super::DEFAULT_CI_LOG_RETENTION_DAYS.to_string(),
             ),
             row(
                 "limits",
@@ -4488,7 +4519,7 @@ max_files = 7
             "[limits]\nrepo_quota_mb = 0\noci_blob_max_mb = 0\n\
              ci_cache_max_entries_per_repo = 0\nrelease_assets_max_per_release = 0\n\
              [ci]\nworkspace_max_files = 0\nworkspace_max_mb = 0\n\
-             tool_cache_max_mb = 0\narchive_max_mb = 0\n",
+             tool_cache_max_mb = 0\narchive_max_mb = 0\nlog_retention_days = 0\n",
         )
         .unwrap();
         assert_eq!(
@@ -4500,7 +4531,7 @@ max_files = 7
             "[limits]\nrepo_quota_mb = 2\noci_blob_max_mb = 1\n\
              ci_cache_max_entries_per_repo = 3\nrelease_assets_max_per_release = 4\n\
              [ci]\nworkspace_max_files = 5\nworkspace_max_mb = 6\n\
-             tool_cache_max_mb = 7\narchive_max_mb = 8\n",
+             tool_cache_max_mb = 7\narchive_max_mb = 8\nlog_retention_days = 3650\n",
         )
         .unwrap();
         assert_eq!(
@@ -4514,6 +4545,7 @@ max_files = 7
                 ci_workspace_max_bytes: Some(6 * 1024 * 1024),
                 ci_tool_caches_max_bytes: Some(7 * 1024 * 1024),
                 ci_archive_max_bytes: Some(8 * 1024 * 1024),
+                ci_log_retention_days: Some(3650),
             }
         );
 
@@ -4529,6 +4561,15 @@ max_files = 7
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(&format!("`{table}.{key}`")), "{error}");
+        }
+
+        for days in ["3651", "9223372036854775807"] {
+            let long: ConfigFile =
+                toml::from_str(&format!("[ci]\nlog_retention_days = {days}\n")).unwrap();
+            let error = super::resolve_storage_limits(Some(&long))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("`ci.log_retention_days`"), "{error}");
         }
 
         assert!(

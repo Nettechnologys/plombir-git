@@ -327,8 +327,14 @@ async fn concurrent_first_retention_policy_saves_all_succeed_and_leave_one_coher
     let attempts = (0..ATTEMPTS).map(|i| {
         let db = db.clone();
         async move {
-            rg_db::ops::ci_retention_ops::upsert_policy(&db, repo_id, i as i32, i as i32 + 100)
-                .await
+            rg_db::ops::ci_retention_ops::upsert_policy(
+                &db,
+                repo_id,
+                i as i32,
+                i as i32 + 100,
+                None,
+            )
+            .await
         }
     });
 
@@ -359,7 +365,7 @@ async fn concurrent_first_retention_policy_saves_all_succeed_and_leave_one_coher
 async fn repository_cascade_after_retention_policy_read_is_typed_absence() {
     let (db, _temp) = setup("policy-parent-delete").await;
     let (_user_id, repo_id) = fixture(&db).await;
-    let created = rg_db::ops::ci_retention_ops::upsert_policy(&db, repo_id, 30, 7)
+    let created = rg_db::ops::ci_retention_ops::upsert_policy(&db, repo_id, 30, 7, None)
         .await
         .expect("create the policy the raced save observes")
         .expect("the repository is live");
@@ -376,7 +382,7 @@ async fn repository_cascade_after_retention_policy_read_is_typed_absence() {
     .await
     .expect("install the competing repository delete");
 
-    let raced = rg_db::ops::ci_retention_ops::upsert_policy(&db, repo_id, 90, 14)
+    let raced = rg_db::ops::ci_retention_ops::upsert_policy(&db, repo_id, 90, 14, None)
         .await
         .expect("a winning parent DELETE is an outcome, not a database error");
     assert!(raced.is_none(), "the losing save claimed a deleted policy");
@@ -1032,7 +1038,7 @@ async fn writes_that_fail_on_something_other_than_uniqueness_are_still_errors() 
         "a secret for a repository that does not exist must stay a failure",
     );
     assert!(
-        rg_db::ops::ci_retention_ops::upsert_policy(&db, ORPHAN, 30, 7)
+        rg_db::ops::ci_retention_ops::upsert_policy(&db, ORPHAN, 30, 7, None)
             .await
             .is_err(),
         "a policy for a repository that does not exist must stay a failure",
