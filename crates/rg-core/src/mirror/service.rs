@@ -206,7 +206,7 @@ pub async fn create_mirror(
         username: Set(username),
         password_encrypted: Set(encrypt_password(password.as_deref(), encryption_key)?),
         sync_interval_seconds: Set(sync_interval_seconds),
-        next_sync_at: Set(Some(next_sync)),
+        next_sync_at: Set(Some(next_sync.into())),
         last_sync_at: Set(None),
         last_sync_error: Set(None),
         timed_out_passes: Set(0),
@@ -1066,7 +1066,7 @@ async fn finish_pass(
 
     let mut model: ActiveModel = mirror.clone().into();
     model.last_sync_at = Set(Some(now));
-    model.next_sync_at = Set(Some(next_sync));
+    model.next_sync_at = Set(Some(next_sync.into()));
     model.timed_out_passes = Set(pause.map_or(0, |pause| pause.timed_out));
     model.updated_at = Set(now);
 
@@ -1953,7 +1953,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                let waits = row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
+                let waits = *row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
                 (row.timed_out_passes, waits.num_minutes())
             }
         };

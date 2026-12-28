@@ -294,7 +294,7 @@ pub async fn update_push_mirror(
         model.sync_interval_seconds = Set(seconds);
         let next = match current.pending_since {
             Some(_) => Some(rg_db::ops::push_mirror_ops::due_now()),
-            None => next_scheduled(seconds),
+            None => next_scheduled(seconds).map(Into::into),
         };
         // How often it is pushed says nothing of a remote that ran out of time:
         // it is left alone for as long as before.
@@ -1634,7 +1634,7 @@ mod tests {
                 sync_interval_seconds: Set(DEFAULT_SYNC_INTERVAL_SECONDS),
                 force: Set(false),
                 enabled: Set(true),
-                next_sync_at: Set(Some(now - chrono::Duration::hours(1))),
+                next_sync_at: Set(Some((now - chrono::Duration::hours(1)).into())),
                 pending_revision: Set(0),
                 created_at: Set(now),
                 updated_at: Set(now),
@@ -1690,7 +1690,7 @@ mod tests {
                 sync_interval_seconds: Set(DEFAULT_SYNC_INTERVAL_SECONDS),
                 force: Set(false),
                 enabled: Set(true),
-                next_sync_at: Set(Some(now)),
+                next_sync_at: Set(Some(now.into())),
                 pending_revision: Set(0),
                 created_at: Set(now),
                 updated_at: Set(now),
@@ -1795,7 +1795,7 @@ mod tests {
         };
         let waits = |row: &PushMirror| {
             // The two are written a moment apart.
-            let waits = row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
+            let waits = *row.next_sync_at.unwrap() - row.last_sync_at.unwrap();
             (waits + chrono::Duration::seconds(30)).num_minutes()
         };
 
@@ -1883,7 +1883,7 @@ mod tests {
                 sync_interval_seconds: Set(DEFAULT_SYNC_INTERVAL_SECONDS),
                 force: Set(false),
                 enabled: Set(true),
-                next_sync_at: Set(Some(now)),
+                next_sync_at: Set(Some(now.into())),
                 pending_revision: Set(0),
                 created_at: Set(now),
                 updated_at: Set(now),
@@ -2136,7 +2136,7 @@ mod tests {
                 sync_interval_seconds: Set(DEFAULT_SYNC_INTERVAL_SECONDS),
                 force: Set(false),
                 enabled: Set(true),
-                next_sync_at: Set(Some(now)),
+                next_sync_at: Set(Some(now.into())),
                 pending_since: Set(Some(now)),
                 pending_revision: Set(0),
                 last_sync_at: Set(None),

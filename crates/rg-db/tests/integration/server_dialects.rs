@@ -8,7 +8,7 @@
 
 use rg_db::entities::{
     access_token, audit_log, ci_environment, comment_reaction, commit_status, issue, issue_comment,
-    lfs_object, milestone, mirror, mirror_sync_lease, notification, oauth_account,
+    known_browser, lfs_object, milestone, mirror, mirror_sync_lease, notification, oauth_account,
     oci_publication_lease, pr_review, protected_branch, protected_tag, pull_request, push_mirror,
     release, repository, review_comment, wiki_page,
 };
@@ -2376,7 +2376,7 @@ async fn a_mirror_that_a_pass_is_at_is_not_due_on_every_backend() {
             repo_id: Set(repo_id),
             url: Set("https://upstream.example.invalid/a.git".to_owned()),
             sync_interval_seconds: Set(3600),
-            next_sync_at: Set(Some(now - chrono::Duration::hours(1))),
+            next_sync_at: Set(Some((now - chrono::Duration::hours(1)).into())),
             status: Set(mirror::STATUS_ACTIVE.to_owned()),
             created_at: Set(now),
             updated_at: Set(now),
@@ -2394,7 +2394,7 @@ async fn a_mirror_that_a_pass_is_at_is_not_due_on_every_backend() {
             sync_interval_seconds: Set(3600),
             force: Set(false),
             enabled: Set(true),
-            next_sync_at: Set(Some(now - chrono::Duration::hours(1))),
+            next_sync_at: Set(Some((now - chrono::Duration::hours(1)).into())),
             pending_revision: Set(0),
             created_at: Set(now),
             updated_at: Set(now),
@@ -2916,4 +2916,106 @@ async fn reactions_go_with_what_they_hang_on_on_every_backend() {
         .await
         .expect("delete the account"));
     assert_eq!((left(user_id).await, left(leaves).await), (4, 0));
+}
+
+/// card_13acfa985d25: MySQL's `TIMESTAMP` refuses a date after January 2038, and
+/// MariaDB makes a `NULL` of one that is sent as such.
+#[tokio::test]
+async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
+    let Fixture {
+        db,
+        user_id,
+        repo_id,
+        _dir,
+    } = fixture().await;
+    let now = chrono::Utc::now();
+    let far = |year: i32| -> chrono::DateTime<chrono::Utc> {
+        format!("{year}-03-04T05:06:07.123456Z").parse().unwrap()
+    };
+    let pulled = mirror::ActiveModel {
+        repo_id: Set(repo_id),
+        url: Set("https://upstream.example.invalid/a.git".to_owned()),
+        sync_interval_seconds: Set(3600),
+        next_sync_at: Set(Some(far(2039).into())),
+        status: Set(mirror::STATUS_ACTIVE.to_owned()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let pulled = mirror_ops::create(&db, pulled)
+        .await
+        .expect("create a pull mirror");
+    let pushed = push_mirror::ActiveModel {
+        repo_id: Set(repo_id),
+        url: Set("https://target.example.invalid/a.git".to_owned()),
+        sync_on_commit: Set(true),
+        sync_interval_seconds: Set(3600),
+        force: Set(false),
+        enabled: Set(true),
+        next_sync_at: Set(Some(far(2039).into())),
+        pending_revision: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    let pushed = push_mirror_ops::create(&db, pushed)
+        .await
+        .expect("create a push mirror");
+    let pull = || async {
+        let row = mirror_ops::find_by_id(&db, pulled.id).await.expect("read");
+        row.expect("the pull mirror").next_sync_at
+    };
+    let push = || async {
+        let row = push_mirror_ops::find_for_repo(&db, repo_id, pushed.id).await;
+        row.expect("read").expect("the push mirror").next_sync_at
+    };
+    assert_eq!(
+        (pull().await, push().await),
+        (Some(far(2039).into()), Some(far(2039).into()))
+    );
+
+    // How a pass ended is written by statements of its own.
+    let ended = mirror::ActiveModel {
+        next_sync_at: Set(Some(far(2040).into())),
+        ..Default::default()
+    };
+    assert!(mirror_ops::finish_pass(&db, pulled.id, ended)
+        .await
+        .expect("record the pass of the pull mirror"));
+    assert_eq!(pull().await, Some(far(2040).into()));
+    for (year, fails) in [(2041, true), (2042, false)] {
+        assert!(push_mirror_ops::acquire_lease(&db, pushed.id, "a-pass")
+            .await
+            .expect("take the lease"));
+        let recorded = if fails {
+            push_mirror_ops::record_failure(&db, pushed.id, "a-pass", "no", 0, far(year)).await
+        } else {
+            push_mirror_ops::record_success(&db, pushed.id, "a-pass", 0, Some(far(year))).await
+        };
+        assert!(recorded.expect("record the pass of the push mirror"));
+        assert_eq!(push().await, Some(far(year).into()));
+    }
+    // A push leaves it alone where the mirror waits for its remote.
+    let waits = push_mirror::ActiveModel {
+        id: Set(pushed.id),
+        timed_out_passes: Set(1),
+        ..Default::default()
+    };
+    push_mirror_ops::update(&db, waits)
+        .await
+        .expect("make it wait");
+    push_mirror_ops::mark_ref_moved(&db, repo_id)
+        .await
+        .expect("move a ref");
+    assert_eq!(push().await, Some(far(2042).into()));
+
+    let browser = known_browser::ActiveModel {
+        id: NotSet,
+        user_id: Set(user_id),
+        witness_hash: Set(rg_db::token_digest("a browser of 2039")),
+        created_at: Set(now),
+        expires_at: Set(far(2039).into()),
+    };
+    let browser = browser.insert(&db).await.expect("remember a browser");
+    assert_eq!(browser.expires_at, far(2039));
 }

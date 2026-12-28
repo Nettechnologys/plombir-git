@@ -131,7 +131,7 @@ pub async fn complete(
             user_id: Set(user_id),
             witness_hash: Set(digest),
             created_at: Set(now),
-            expires_at: Set(expires_at),
+            expires_at: Set(expires_at.into()),
         })
         .exec(&txn)
         .await?;

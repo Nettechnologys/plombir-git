@@ -100,7 +100,7 @@ async fn due_mirror(
             username: Set(None),
             password_encrypted: Set(None),
             sync_interval_seconds: Set(3600),
-            next_sync_at: Set(next_sync_at),
+            next_sync_at: Set(next_sync_at.map(Into::into)),
             last_sync_at: Set(None),
             last_sync_error: Set(None),
             timed_out_passes: Set(0),

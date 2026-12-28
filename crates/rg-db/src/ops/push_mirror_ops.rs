@@ -16,6 +16,7 @@ use sea_orm::{
 use super::bounded_sync_error;
 use crate::entities::push_mirror::{ActiveModel, Column, Entity, Model};
 use crate::entities::repository;
+use crate::far_date::FarDate;
 
 /// How long a pass that says nothing may hold a mirror before another may take it
 /// over. One that goes on renews its lease ([`renew_lease`]), so a lease this old
@@ -24,12 +25,11 @@ pub const SYNC_LEASE_STALE_AFTER: chrono::Duration = chrono::Duration::hours(6);
 
 /// The `next_sync_at` that makes a mirror due right away.
 ///
-/// A second in the past, not `now`: MySQL keeps these columns to the second
-/// and *rounds* the fraction, so `now` can be stored up to half a second in
-/// the future — and the wake-up that follows a push then lists nothing and
-/// the push waits for the next tick.
-pub fn due_now() -> chrono::DateTime<Utc> {
-    Utc::now() - chrono::Duration::seconds(1)
+/// A second in the past, not `now`: a server may round a moment up, or its clock
+/// be a little behind that of the next one, and the wake-up that follows a push
+/// then lists nothing and the push waits for the next tick.
+pub fn due_now() -> FarDate {
+    (Utc::now() - chrono::Duration::seconds(1)).into()
 }
 
 pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<Model> {
@@ -332,7 +332,7 @@ pub async fn record_success(
             Column::NextSyncAt,
             Expr::case(
                 caught_up.or(Expr::col(Column::SyncOnCommit).eq(false)),
-                Expr::value(next_sync_at),
+                Expr::value(next_sync_at.map(FarDate::from)),
             )
             .finally(Expr::value(due_now()))
             .into(),
@@ -367,7 +367,7 @@ pub async fn record_failure(
             Expr::value(bounded_sync_error(error)),
         )
         .col_expr(Column::TimedOutPasses, Expr::value(timed_out_passes))
-        .col_expr(Column::NextSyncAt, Expr::value(retry_at))
+        .col_expr(Column::NextSyncAt, Expr::value(FarDate::from(retry_at)))
         .col_expr(Column::LeaseToken, Expr::value(Option::<String>::None))
         .col_expr(
             Column::LeaseAcquiredAt,

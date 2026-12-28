@@ -13,7 +13,7 @@ pub struct Model {
     pub username: Option<String>,
     pub password_encrypted: Option<String>,
     pub sync_interval_seconds: i64,
-    pub next_sync_at: Option<DateTimeUtc>,
+    pub next_sync_at: Option<crate::far_date::FarDate>,
     pub last_sync_at: Option<DateTimeUtc>,
     pub last_sync_error: Option<String>,
     /// One column, two readers — see [`STATUS_INACTIVE`] before adding a third.
