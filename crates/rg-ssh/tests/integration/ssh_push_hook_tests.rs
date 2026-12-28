@@ -630,7 +630,10 @@ async fn the_push_webhook_names_the_account_behind_the_ssh_key() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         assert!(sent.get("sender").is_some(), "{branch}: {sent}");
-        assert_eq!(sent["sender"]["login"].as_str(), sender, "{branch}: {sent}");
+        match sender {
+            Some(login) => assert_eq!(sent["sender"]["login"], login, "{branch}: {sent}"),
+            None => assert!(sent["sender"].is_null(), "{branch}: {sent}"),
+        }
     }
     fixture.server.abort();
 }
