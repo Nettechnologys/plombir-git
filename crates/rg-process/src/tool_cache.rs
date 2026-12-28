@@ -899,8 +899,7 @@ mod tests {
         });
         // Nothing is left of the writing but what one that was killed leaves.
         assert_eq!(names(root.path()).unwrap().len(), 1);
-        std::fs::create_dir_all(root.path().join(&whole[0])).unwrap();
-        note_default(root.path(), "1", branches[0]).unwrap();
+        drop(ToolCache::of(root.path(), "1", branches[0], Some(branches[0])).unwrap());
         std::fs::write(root.path().join(format!("1.0{NOTING}")), "").unwrap();
         sweep(root.path(), |_| false).unwrap();
         let left: Vec<_> = names(root.path())
