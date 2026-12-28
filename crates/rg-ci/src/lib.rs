@@ -15174,15 +15174,11 @@ mod artifact_publication_tests {
         db: &rg_db::DatabaseConnection,
         pipeline_id: i64,
     ) -> rg_db::entities::pipeline_job::Model {
-        let stages = rg_db::ops::pipeline_ops::list_stages_by_pipeline(db, pipeline_id)
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(db, pipeline_id)
             .await
             .unwrap();
-        assert_eq!(stages.len(), 1, "the fixture workflow declares one job");
-        rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(db, stages[0].id)
-            .await
-            .unwrap()
-            .pop()
-            .expect("the workflow's job must reach the pipeline")
+        let [job] = <[_; 1]>::try_from(jobs).expect("the fixture workflow declares one job");
+        job
     }
 
     /// card_a6f59b3d45f5: a trigger reads `vars.*` from the database — the
@@ -16186,13 +16182,7 @@ mod step_model_tests {
 
     async fn run_workflow(workflow: &str) -> (rg_db::DatabaseConnection, i64, tempfile::TempDir) {
         let (db, pipeline_id, temp) = run_pipeline(workflow).await;
-        let job = rg_db::ops::pipeline_ops::list_stages_by_pipeline(&db, pipeline_id)
-            .await
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        let job = rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&db, job.id)
+        let job = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
             .await
             .unwrap()
             .remove(0);
@@ -16209,18 +16199,12 @@ mod step_model_tests {
         tempfile::TempDir,
     ) {
         let (db, pipeline_id, temp) = run_pipeline(workflow).await;
-        let mut jobs = std::collections::HashMap::new();
-        for stage in rg_db::ops::pipeline_ops::list_stages_by_pipeline(&db, pipeline_id)
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
             .await
             .unwrap()
-        {
-            for job in rg_db::ops::pipeline_ops::list_jobs_by_stage_without_logs(&db, stage.id)
-                .await
-                .unwrap()
-            {
-                jobs.insert(job.name.clone(), job);
-            }
-        }
+            .into_iter()
+            .map(|job| (job.name.clone(), job))
+            .collect();
         (db, jobs, temp)
     }
 
