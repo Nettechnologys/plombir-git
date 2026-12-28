@@ -1056,6 +1056,17 @@ enum Step {
     PassOver,
 }
 
+/// What the pass does after a merge that met something busy. A repository that is
+/// moved stops its queue: it may be over before the next entry is looked at, and that
+/// one would be merged first.
+fn after_busy_merge(error: &anyhow::Error) -> Step {
+    if error.is::<super::fork_source::ForkIsBusy>() {
+        Step::PassOver
+    } else {
+        Step::Stop
+    }
+}
+
 /// Bring `entry` as far as it goes now. An error is one that may pass: the entry
 /// is as it was.
 #[allow(clippy::too_many_arguments)]
@@ -1243,12 +1254,11 @@ async fn process_entry(
                 );
             }
         }
-        // The repository or the fork is being moved or deleted. If it is the
-        // repository, the next entry finds that out as well.
+        // The repository or the fork is being moved or deleted.
         Err(error) if operation_lock::is_busy(&error) => {
             if give_back(db, repo_root, &pr, entry, false).await? {
                 result.waiting_reason = crate::error::client_facing_message(&error);
-                return Ok(Step::PassOver);
+                return Ok(after_busy_merge(&error));
             }
         }
         Err(error) => {
@@ -6184,6 +6194,38 @@ mod fork_merge_group_approval_tests {
         let entry = queue_entry(&f).await;
         assert!(entry.merge_group_pipeline_id.is_some());
         assert_eq!(entry.failing_since, None);
+        assert_eq!(rev_parse(&f, "refs/heads/main"), base);
+    }
+
+    /// Otherwise a pull request behind it could be merged first.
+    #[tokio::test]
+    async fn a_merge_that_meets_its_own_repository_busy_stops_the_queue() {
+        let (f, base, _) = fork_fixture("q-busy-merge").await;
+        let fork = f.pr.head_repo_id.unwrap();
+        for (busy, is_passed_over) in [(f.repository.id, false), (fork, true)] {
+            let busy = Subject::Repository(busy);
+            let _busy = operation_lock::take(&f.repo_root, busy).await.unwrap();
+            let merge = Subject::Merge(f.pr.id);
+            let lock = operation_lock::take(&f.repo_root, merge).await.unwrap();
+            let error = service::merge_pr_holding(
+                &crate::db::Db::new(f.db.clone(), f.db.clone()),
+                &f.repo_root,
+                f.repository.id,
+                f.pr.number,
+                f.owner.id,
+                MergeStrategy::Merge,
+                None,
+                None,
+                &Default::default(),
+                &lock,
+            )
+            .await
+            .expect_err("it is not there to be merged");
+            assert!(operation_lock::is_busy(&error), "{error:#}");
+            assert!(crate::error::client_facing_message(&error).is_some());
+            let step = after_busy_merge(&error);
+            assert_eq!(matches!(step, Step::PassOver), is_passed_over, "{error:#}");
+        }
         assert_eq!(rev_parse(&f, "refs/heads/main"), base);
     }
 

@@ -1227,6 +1227,13 @@ pub(crate) fn build_all_routes(
     // entire log when it did.
     let runner_auth_job_log =
         Wrap::runner_auth_with_body_limit(state, api::runners::JOB_LOG_MAX_BYTES);
+    // A route that reads a git directory by the name in its path.
+    let in_place = Wrap::plain(|mr: MethodRouter<AppState>| {
+        mr.layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            api::repo_access::answer_in_place,
+        ))
+    });
     // Raised body limits for the routes that carry an upload. Only the
     // body-carrying method of a resource takes one; a limit on its `GET`
     // sibling never applied to anything.
@@ -1602,25 +1609,29 @@ pub(crate) fn build_all_routes(
             api::labels::delete_label,
         )
         // Issues
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/issue_templates",
             api::issues::list_issue_templates,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/issue_config",
             api::issues::get_issue_config,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/issue_config/validate",
             api::issues::validate_issue_config,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/pull_request_template",
             api::issues::get_pull_request_template,
+            &in_place,
         )
         .get(
             RepoRead,
@@ -1829,15 +1840,17 @@ pub(crate) fn build_all_routes(
             "/repos/{owner}/{name}/pulls/comments/{comment_id}/reactions/{reaction_id}",
             api::reactions::remove_review_comment_reaction,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/compare",
             api::pulls::compare,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/pulls/{number}/diff",
             api::pulls::get_diff,
+            &in_place,
         )
         .post(
             RepoWrite,
@@ -2045,10 +2058,11 @@ pub(crate) fn build_all_routes(
             "/repos/{owner}/{name}/lfs/objects",
             api::lfs_storage::list_objects,
         )
-        .get(
+        .get_with(
             RepoAdmin,
             "/repos/{owner}/{name}/lfs/orphans",
             api::lfs_storage::list_orphans,
+            &in_place,
         )
         .post(
             RepoAdmin,
@@ -2162,25 +2176,28 @@ pub(crate) fn build_all_routes(
             api::webhooks::system_redeliver,
         )
         // ── CI/CD pipelines ────────────────────────────────────────────────
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/pipelines",
             api::ci::list_pipelines,
+            &in_place,
         )
         .post(
             RepoWrite,
             "/repos/{owner}/{name}/pipelines",
             api::ci::trigger_pipeline,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/pipelines/workflow-dispatch",
             api::ci::get_workflow_dispatch_schema,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/pipelines/{id}",
             api::ci::get_pipeline,
+            &in_place,
         )
         .post(
             RepoWrite,
@@ -2301,10 +2318,11 @@ pub(crate) fn build_all_routes(
             api::ci_variables::delete,
         )
         // Repository archive download
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/archive/{archive}",
             api::archive::download_archive,
+            &in_place,
         )
         // ── Branch and tag protection ──────────────────────────────────────
         .get(
@@ -2379,60 +2397,71 @@ pub(crate) fn build_all_routes(
             api::collaborators::collaborator_leftovers,
         )
         // ── Repository content ─────────────────────────────────────────────
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/tree",
             api::repo_content::list_tree,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/tree/commits",
             api::repo_overview::tree_commits,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/commit-count",
             api::repo_overview::commit_count,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/languages",
             api::repo_overview::languages,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/files",
             api::repo_overview::list_files,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/blob/{*path}",
             api::repo_content::get_blob,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/blame/{*path}",
             api::repo_content::get_blame,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/raw/{*path}",
             api::repo_content::get_raw,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/log",
             api::repo_content::get_log,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/branches",
             api::repo_content::list_branches,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/tags",
             api::repo_content::list_tags,
+            &in_place,
         )
         .post(
             RepoWrite,
@@ -2463,15 +2492,17 @@ pub(crate) fn build_all_routes(
             "/repos/{owner}/{name}/tags/protection",
             api::repo_content::delete_tag_named_protection,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/commits/{sha}/signature",
             api::repo_content::get_commit_signature,
+            &in_place,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/repos/{owner}/{name}/commits/{sha}/diff",
             api::repo_content::get_commit_diff,
+            &in_place,
         )
         .post_with(
             RepoWrite,
@@ -3420,10 +3451,11 @@ pub(crate) fn build_all_routes(
             "/ai/repos/{owner}/{name}/prs",
             api::ai::ai_list_prs,
         )
-        .get(
+        .get_with(
             RepoRead,
             "/ai/repos/{owner}/{name}/tree",
             api::ai::ai_repo_tree,
+            &in_place,
         )
         .get(
             RepoRead,
