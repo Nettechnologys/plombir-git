@@ -129,6 +129,10 @@ This project records user-facing changes here. The format follows
   `branch.deleted` webhook no longer comes last.
 - On MySQL and MariaDB, a pull request or an issue can be deleted while somebody
   reviews it, comments on it or puts it in the merge queue, without a deadlock.
+- On MySQL and MariaDB, changing or deleting an administrator no longer locks every
+  account, nor does deleting an issue or a pull request lock every notification.
+- A client that is refused while it is still sending gets the answer, instead of a
+  connection that broke.
 
 ### Security
 
