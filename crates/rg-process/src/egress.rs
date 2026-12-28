@@ -251,7 +251,7 @@ pub async fn serve(listener: TcpListener, allow: AllowList) -> std::io::Result<(
     let allow = Arc::new(allow);
     println!("{READY_LINE} on {}", listener.local_addr()?);
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = accept(&listener).await?;
         let allow = Arc::clone(&allow);
         tokio::spawn(async move {
             if let Err(error) = handle(stream, &allow).await {
@@ -567,6 +567,21 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Pass on what comes as it comes: whoever wrote it decided how much to write at
+/// once, and TCP would hold a small write back until the one before it is
+/// acknowledged.
+fn send_at_once(stream: &TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        eprintln!("plombir-git egress proxy: cannot turn off the delay of small writes: {error}");
+    }
+}
+
+async fn accept(listener: &TcpListener) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    let (stream, peer) = listener.accept().await?;
+    send_at_once(&stream);
+    Ok((stream, peer))
+}
+
 /// Connect to `host:port`, resolving the name here, never trusting what the
 /// client's resolver said.
 async fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
@@ -580,7 +595,10 @@ async fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "the name has no address");
     for address in addresses {
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => {
+                send_at_once(&stream);
+                return Ok(stream);
+            }
             Ok(Err(error)) => last = error,
             Err(_) => last = std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
         }
@@ -1235,6 +1253,16 @@ mod tests {
         let image = args.iter().position(|arg| arg == "sha256:abc").unwrap();
         assert_eq!(args[image - 1], "--");
         assert_eq!(args[image + 1], PROXY_SUBCOMMAND);
+    }
+
+    #[tokio::test]
+    async fn both_sides_of_the_proxy_send_what_is_written_to_them_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = connect("127.0.0.1", port).await.unwrap();
+        let (client, _peer) = accept(&listener).await.unwrap();
+        assert!(upstream.nodelay().unwrap());
+        assert!(client.nodelay().unwrap());
     }
 
     /// The proxy itself, on loopback: an allowed name is tunnelled and

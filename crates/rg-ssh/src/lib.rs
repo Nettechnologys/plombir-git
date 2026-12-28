@@ -732,6 +732,22 @@ const ACCEPT_PAUSE_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 /// for a client without failing.
 const ACCEPT_RECOVERED: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// A connection that sends what is written to it at once: an answer over SSH is
+/// many small writes, and TCP would hold each back until the one before it is
+/// acknowledged.
+///
+/// russh does this for the sockets it accepts itself, if its `nodelay` is set. These
+/// are accepted here.
+async fn accept(
+    listener: &tokio::net::TcpListener,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    let (socket, peer) = listener.accept().await?;
+    if let Err(error) = socket.set_nodelay(true) {
+        tracing::debug!(%peer, %error, "cannot turn off the delay of small writes");
+    }
+    Ok((socket, peer))
+}
+
 /// The next connection from `accept`, through the failures that pass.
 ///
 /// `accept()` fails for reasons that are not the listener's: the client hung up
@@ -1070,7 +1086,7 @@ impl SshServer {
         loop {
             let (socket, peer) = tokio::select! {
                 _ = stop.recv() => return Ok(()),
-                accepted = next_connection(|| listener.accept()) => accepted?,
+                accepted = next_connection(|| accept(listener)) => accepted?,
             };
             let Some(slot) = self.connections.try_open(peer.ip(), self.limits.per_source) else {
                 tracing::warn!(
@@ -4098,6 +4114,16 @@ mod tests {
         ] {
             assert!(!error.is_the_clients_doing(), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_connection_sends_what_is_written_to_it_at_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _peer) = super::accept(&listener).await.unwrap();
+        assert!(socket.nodelay().unwrap());
     }
 
     /// card_fe9146a4f067: which failures of `accept()` pass, how long they are
