@@ -434,8 +434,9 @@ Three things are listed or pointed out and stay:
 - webhooks and mirrors created before their author was recorded. Look through them in
   the settings.
 
-A key, a webhook or a mirror that is being added while the right to add it is taken
-away is refused, and so is a change of who has access: to a collaborator, a member, a
+A setting of a repository, such as a key, a webhook, a mirror or a protection rule, that
+is being added, changed or deleted while the right to do so is taken away is refused, and
+so is a rename, a transfer and a change of who has access: to a collaborator, a member, a
 team or the organization itself. Access goes at once for open connections too: a running
 `git-lfs-transfer` session and an open job log ask for it again. A `git` transfer that
 has begun goes on to its end, and a mirror pass that is running may finish; neither is
@@ -448,8 +449,10 @@ legacy dormant grants are discarded on re-invitation and excluded from team list
 Direct repository collaborator grants remain separate and must be revoked separately.
 
 Repository transfer preserves collaborators, keys, webhooks, mirrors, CI secrets,
-variables, environments and protection rules. Review those integrations when moving
-ownership; old/new owners and collaborators receive security notices according to
+variables, environments and protection rules. Before it is made the page lists the keys,
+webhooks, mirrors and bots of those who lose their access with it, such as members of the
+organization the repository leaves, and offers to take them away in the same step. Review
+the other integrations when moving ownership; old/new owners and collaborators receive security notices according to
 their settings. Revoking repository access cannot retract copies already made,
 including private forks and local clones. A private fork creates a security notice
 for the source owner; it grants no continuing access to new source changes.
@@ -604,6 +607,15 @@ made a second time. A merged pull request can be neither opened again nor closed
 such a `PATCH` returns HTTP 409. In v0.4.6 and older it could be; a pull request
 left open or closed by them although it was merged is not merged again or deleted,
 and within ten minutes it is `merged` again, without new events or webhooks.
+
+A closed pull request stays at the head it had, whatever is pushed to its branch.
+Opened again, it goes to the tip the branch has by then, also when the branch is in a
+fork: its commits, its diff and its CI are those of the new head, and
+`pull_request.synchronize` is sent. Approvals given for the old head do not count for
+the new one, and auto-merge stays off: closing turned it off. If the branch is gone,
+the pull request opens at its old head, cannot be merged, and follows the branch as
+soon as somebody pushes it again. A push that arrives while a merge is under way is
+followed as well if that merge does not take place.
 
 "Delete the branch after merge" keeps the branch if another open pull request
 comes from it or goes into it, and the answer to the merge says which

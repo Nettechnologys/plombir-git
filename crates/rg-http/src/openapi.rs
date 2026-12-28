@@ -363,6 +363,7 @@ pub(crate) fn stamp_security(
         crate::api::repos::fork_repo_handler,
         crate::api::repos::list_forks_handler,
         crate::api::repos::transfer_repo_handler,
+        crate::api::repos::transfer_leftovers,
         crate::api::repos::update_repo_handler,
         crate::api::repos::create_commit_status,
         crate::api::repos::list_commit_statuses,

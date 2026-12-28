@@ -174,7 +174,14 @@ pub async fn delete(
         Ok(actor) => actor,
         Err(error) => return error.into_response(),
     };
-    match ci_variable_ops::delete(&state.db, Owner::Repository(repo.id), &variable_name).await {
+    match ci_variable_ops::delete(
+        &state.db,
+        Some(actor_id),
+        Owner::Repository(repo.id),
+        &variable_name,
+    )
+    .await
+    {
         Ok(true) => {
             record_grant(
                 &state,
@@ -294,7 +301,14 @@ pub async fn org_delete(
         Ok(actor) => actor,
         Err(error) => return error.into_response(),
     };
-    match ci_variable_ops::delete(&state.db, Owner::Organization(org.id), &variable_name).await {
+    match ci_variable_ops::delete(
+        &state.db,
+        Some(actor_id),
+        Owner::Organization(org.id),
+        &variable_name,
+    )
+    .await
+    {
         Ok(true) => {
             record_org_change(
                 &state,

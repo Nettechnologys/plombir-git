@@ -17,6 +17,7 @@ async fn seed_push_grants(db: &rg_db::DatabaseConnection, repo_id: i64, user_id:
     let now = chrono::Utc::now();
     rg_db::ops::protected_branch_ops::create_with_push_grants(
         db,
+        None,
         rg_db::entities::protected_branch::ActiveModel {
             repo_id: Set(repo_id),
             branch_name: Set("main".to_string()),
@@ -38,6 +39,7 @@ async fn seed_push_grants(db: &rg_db::DatabaseConnection, repo_id: i64, user_id:
     .expect("seed branch grant");
     rg_db::ops::protected_tag_ops::create_with_push_grants(
         db,
+        None,
         rg_db::entities::protected_tag::ActiveModel {
             repo_id: Set(repo_id),
             pattern: Set("v*".to_string()),

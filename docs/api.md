@@ -337,7 +337,8 @@ tells of, as in GitHub's and Gitea's.
 It is who acted, not who the issue, the draft or the repository belongs to:
 
 - for `push`, `branch.*`, `tag.*` and `pull_request.synchronize`, whoever pushed or
-  changed the branch in the browser. A bot's token names the bot;
+  changed the branch in the browser. A bot's token names the bot. When a pull request
+  is opened again and its branch has moved, it is whoever opened it;
 - for a merge made by auto-merge or the merge queue, whoever turned auto-merge on or
   put the pull request in the queue, in `pull_request.merged`, in the `push` of the
   base branch and in the `ci.status` of what that push starts alike;
@@ -540,11 +541,12 @@ access away:
 | leaving an organization | `/orgs/{name}/membership/left-access` |
 | removing a team member | `/orgs/{name}/teams/{team_id}/members/{user_id}/left-access` |
 | deleting a team | `/orgs/{name}/teams/{team_id}/left-access`, with `left_by` naming whose each item is |
+| transferring a repository | `/repos/{owner}/{name}/transfer/left-access?new_owner=`, with `left_by` as well |
 
 `left` is what goes on working and gives more than the person still holds; it is empty
 when the change takes nothing from them. `unattributed` is what has no recorded author,
 and stays. Nothing is taken away unasked: `?revoke_left_access=true` on the matching
-`DELETE` or `PATCH` makes the change and removes everything in `left` that is
+`DELETE` or `PATCH`, or on `POST /repos/{owner}/{name}/transfer`, makes the change and removes everything in `left` that is
 `revocable`, in one transaction, and the answer lists it in `revoked`. Not `revocable`
 are:
 
@@ -556,11 +558,16 @@ are:
   leaving. Their own bots and grants they may always take along. Owners and admins find
   the rest under `/orgs/{name}/members/{user_id}/left-access`, also afterwards.
 
-The right to set up a deploy key, a webhook or a mirror, to add, change or remove a
-collaborator, a member or a team member, to create or delete a team, and to change or
-delete an organization is asked for once more in the transaction that writes it. A
-request that was on its way when the right was taken away answers `403`; one that was
-written first is in the list.
+A transfer takes access away from those who had it through the organization the
+repository leaves, and from whoever gives away a repository of their own. A grant on the
+repository itself moves with it, and what such a person set up is not in the list. The
+list is for whoever may make the transfer; the webhooks of the organization stay with it.
+
+The right to change a setting of a repository, a deploy key, a webhook or a mirror of it
+included, to rename, transfer or delete it, to add, change or remove a collaborator, a
+member or a team member, to create or delete a team, and to change or delete an
+organization is asked for once more in the transaction that writes it. A request that was on its way when
+the right was taken away answers `403`; one that was written first is in the list.
 
 Two things that have begun are not cut short. A `git` transfer or a download that was
 let in goes on to its end, and the next request is refused. A pass of a mirror that is

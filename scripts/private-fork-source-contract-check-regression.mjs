@@ -19,6 +19,9 @@ const mutations = [
   [policy, 'let verdict = is_live(', 'let verdict = unchecked('],
   [held, 'fork_source::resolve(db, pr)', 'fork_source::unchecked(db, pr)'],
   [held, 'Source::Unavailable => Err(', 'Source::Unavailable => publish('],
+  // The same for one that is opened again.
+  [held, 'readable_source(db, repo_root, &repository', 'unchecked(db, repo_root, &repository'],
+  [held, 'follow_with(db, repo_root, &pr, &tip).await?', 'follow_with(db, repo_root, &pr, &tip).await.ok()'],
   // A row that is moved before its head is on a ref (card_67ac65da9504).
   [policy, 'hold(pr.clone()).await?', 'hold(pr.clone()).await.unwrap_or(HeadConsent::Stands)'],
 ];
@@ -38,4 +41,4 @@ assert(checkDirectForkFetches(
   new Map([[bypass, 'fn bypass() { git.run(&[       ]); }']]),
   new Map([[bypass, 'fn bypass() { git.run(&["fetch"]); }']]),
 ).length, 'a new direct Git fetch bypass survived');
-console.log('Private fork source regression: 17 mutations rejected');
+console.log('Private fork source regression: 19 mutations rejected');

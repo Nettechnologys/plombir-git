@@ -630,7 +630,7 @@ async fn deleting_a_deploy_key_stops_execs_on_the_connection_it_opened() {
     );
 
     assert!(
-        rg_db::ops::deploy_key_ops::delete_by_id(&h.db, deploy_key.id)
+        rg_db::ops::deploy_key_ops::delete_by_id(&h.db, None, deploy_key.id)
             .await
             .expect("delete the deploy key"),
         "the delete reported no rows — the rest of this test would prove nothing"

@@ -34,6 +34,8 @@ beforeEach(() => {
 		viewer_permission: 'admin',
 	});
 	repos.transfer.mockResolvedValue(undefined);
+	repos.transferWithLeftAccess.mockResolvedValue({ revoked: [] });
+	repos.leftByTransfer.mockResolvedValue({ left: [], unattributed: [] });
 	repos.delete.mockResolvedValue(undefined);
 });
 
@@ -52,7 +54,7 @@ async function renderSettings(): Promise<void> {
 async function transferTo(destinationOwner: string): Promise<void> {
 	await input(element<HTMLInputElement>(rendered!.container, '#new-owner'), destinationOwner);
 	await click(element(rendered!.container, '.transfer-repo'));
-	await click(element(document.body, '.confirm-transfer'));
+	await click(element(document.body, '.confirm-modal-accept'));
 }
 
 describe('repository settings resource lifetime', () => {
@@ -95,8 +97,42 @@ describe('repository settings resource lifetime', () => {
 		)!;
 		await click(cancel);
 
-		expect(document.body.querySelector('.confirm-transfer')).toBeNull();
+		expect(document.body.querySelector('.confirm-modal-accept')).toBeNull();
 		expect(repos.transfer).not.toHaveBeenCalled();
+	});
+
+	it('shows what a transfer leaves behind and takes it unless told otherwise', async () => {
+		repos.leftByTransfer.mockResolvedValue({
+			left: [
+				{
+					kind: 'deploy_key',
+					id: 4,
+					repository: 'alice/demo',
+					name: 'laptop',
+					access: 'write',
+					revocable: true,
+					left_by: 'carol',
+				},
+			],
+			unattributed: [],
+		});
+		await renderSettings();
+		await input(element<HTMLInputElement>(rendered!.container, '#new-owner'), 'bob');
+		await click(element(rendered!.container, '.transfer-repo'));
+
+		expect(repos.leftByTransfer).toHaveBeenCalledWith('alice', 'demo', 'bob');
+		const details = element(document.body, '.confirm-modal-details').textContent;
+		expect(details).toContain('Deploy key laptop');
+		expect(details).toContain('carol');
+		await click(element(document.body, '.confirm-modal-accept'));
+		expect(repos.transferWithLeftAccess).toHaveBeenCalledWith('alice', 'demo', 'bob');
+		expect(repos.transfer).not.toHaveBeenCalled();
+
+		await click(element(rendered!.container, '.transfer-repo'));
+		await click(element(document.body, '.confirm-modal-option input'));
+		await click(element(document.body, '.confirm-modal-accept'));
+		expect(repos.transferWithLeftAccess).toHaveBeenCalledOnce();
+		expect(repos.transfer).toHaveBeenCalledWith('alice', 'demo', 'bob');
 	});
 
 	it('keeps repository deletion redirect immediate', async () => {

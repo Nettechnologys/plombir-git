@@ -226,7 +226,7 @@ pub async fn delete_deploy_key(
     // revocation that lands in between leaves this one deleting nothing, and
     // "revoked" is the most expensive answer to get wrong — so the 204 comes
     // from `rows_affected`, not from the lookup that preceded it.
-    match rg_db::ops::deploy_key_ops::delete_by_id(&state.db, key.id).await {
+    match rg_db::ops::deploy_key_ops::delete_by_id(&state.db, Some(actor_id), key.id).await {
         Ok(true) => {
             record_grant(
                 &state,

@@ -96,7 +96,7 @@ fn scope(environment_id: Option<i64>) -> Condition {
 
 /// One scope's secret by name.
 pub async fn find_by_repo_and_name(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     repo_id: i64,
     environment_id: Option<i64>,
     name: &str,
@@ -111,24 +111,9 @@ pub async fn find_by_repo_and_name(
 }
 /// Store a CI secret under `name` in one scope, creating it on first use.
 ///
-/// `(repo_id, scope, name)` is UNIQUE (`uq_ci_secrets_repo_environment_name`,
-/// over the generated `scope_key`, so the repository-wide `NULL` scope is
-/// covered too), and the lookup
-/// below is a separate statement from the insert that follows it. Two admins
-/// saving the same secret at once — or one impatient double-submit — both read
-/// `None` and both insert; one meets the constraint. That loss says the secret
-/// this call wanted to store now exists, so it is resolved by re-reading the
-/// winner's row and writing this call's value onto it: last writer wins, as it
-/// would have with the two calls a millisecond apart.
-///
-/// `created_by_id` deliberately stays the winner's. The row records who
-/// introduced the secret; the loser is updating an existing one, and the
-/// existing-row branch does not rewrite that field either.
-///
-/// Only a UNIQUE violation is treated this way. A foreign key failure (the
-/// repo, environment or actor does not exist) or a broken connection stays an error — the
-/// secret genuinely was not stored, and reporting success would leave CI
-/// reading a value nobody wrote.
+/// `actor_id` administers the repository. Their right is asked for by the transaction
+/// that writes, which holds the repository's row: two people saving one secret at once
+/// take turns, and the last value stays. `created_by_id` is whoever introduced it.
 pub async fn upsert(
     db: &DatabaseConnection,
     repo_id: i64,
@@ -151,27 +136,28 @@ async fn upsert_once(
     encrypted_value: &str,
     actor_id: i64,
 ) -> Result<Option<Model>> {
+    let transaction =
+        super::administration_ops::begin_in_repository(db, repo_id, Some(actor_id)).await?;
     let now = chrono::Utc::now();
-    if let Some(model) = find_by_repo_and_name(db, repo_id, environment_id, name).await? {
-        return update_existing(db, model.id, model.repo_id, encrypted_value, now).await;
-    }
-
-    let transaction = db.begin().await?;
-    let insert = ActiveModel {
-        id: NotSet,
-        repo_id: Set(repo_id),
-        name: Set(name.to_owned()),
-        encrypted_value: Set(encrypted_value.to_owned()),
-        created_by_id: Set(Some(actor_id)),
-        environment_id: Set(environment_id),
-        created_at: Set(now),
-        updated_at: Set(now),
-    }
-    .insert(&transaction)
-    .await;
-
-    match insert {
-        Ok(created) => {
+    let stored = find_by_repo_and_name(&transaction, repo_id, environment_id, name).await?;
+    let stored = match stored {
+        Some(model) => {
+            update_existing(&transaction, model.id, repo_id, encrypted_value, now).await?
+        }
+        None => {
+            let created = ActiveModel {
+                id: NotSet,
+                repo_id: Set(repo_id),
+                name: Set(name.to_owned()),
+                encrypted_value: Set(encrypted_value.to_owned()),
+                created_by_id: Set(Some(actor_id)),
+                environment_id: Set(environment_id),
+                created_at: Set(now),
+                updated_at: Set(now),
+            }
+            .insert(&transaction)
+            .await
+            .context("db: create CI secret")?;
             super::security_notification_ops::repo_event(
                 &transaction,
                 repo_id,
@@ -180,38 +166,23 @@ async fn upsert_once(
                 &[],
             )
             .await?;
-            transaction.commit().await?;
-            Ok(Some(created))
+            Some(created)
         }
-        Err(error) if crate::is_unique_violation(&error) => {
-            crate::roll_back_failed(transaction, "a CI secret").await;
-            match find_by_repo_and_name(db, repo_id, environment_id, name).await? {
-                Some(model) => {
-                    update_existing(db, model.id, model.repo_id, encrypted_value, now).await
-                }
-                // Not there after all, so the collision was on some other
-                // constraint. Report the original failure.
-                None => Err(error).context("db: create CI secret"),
-            }
-        }
-        Err(error) => Err(error).context("db: create CI secret"),
-    }
+    };
+    transaction.commit().await?;
+    Ok(stored)
 }
 
-/// Write this call's ciphertext onto one already-observed secret row.
-///
-/// The lookup in [`upsert`] is a separate statement, so a concurrent DELETE
-/// can win before this write. `None` reports that ordinary absence without
-/// leaking SeaORM's backend-shaped `RecordNotUpdated`, and this update-only
-/// primitive cannot answer the DELETE by recreating the secret.
+/// Write this call's ciphertext onto one already-observed secret row, as a step of the
+/// caller's transaction. `None` when a DELETE has won: it is not answered by
+/// recreating the secret.
 pub async fn update_existing(
-    db: &DatabaseConnection,
+    transaction: &impl ConnectionTrait,
     id: i64,
     repo_id: i64,
     encrypted_value: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Model>> {
-    let transaction = db.begin().await?;
     Entity::update_many()
         .col_expr(
             ci_secret::Column::UpdatedAt,
@@ -219,9 +190,9 @@ pub async fn update_existing(
         )
         .filter(ci_secret::Column::Id.eq(id))
         .filter(ci_secret::Column::RepoId.eq(repo_id))
-        .exec(&transaction)
+        .exec(transaction)
         .await?;
-    let previous = Entity::find_by_id(id).one(&transaction).await?;
+    let previous = Entity::find_by_id(id).one(transaction).await?;
     let result = Entity::update_many()
         .col_expr(
             ci_secret::Column::EncryptedValue,
@@ -230,7 +201,7 @@ pub async fn update_existing(
         .col_expr(ci_secret::Column::UpdatedAt, Expr::value(now))
         .filter(ci_secret::Column::Id.eq(id))
         .filter(ci_secret::Column::RepoId.eq(repo_id))
-        .exec(&transaction)
+        .exec(transaction)
         .await
         .context("db: update CI secret")?;
     match result.rows_affected {
@@ -246,13 +217,13 @@ pub async fn update_existing(
     let updated = Entity::find()
         .filter(ci_secret::Column::Id.eq(id))
         .filter(ci_secret::Column::RepoId.eq(repo_id))
-        .one(&transaction)
+        .one(transaction)
         .await
         .context("db: find updated CI secret")?;
     if let Some(current) = &updated {
         if previous.is_none_or(|old| old.encrypted_value != current.encrypted_value) {
             super::security_notification_ops::repo_event(
-                &transaction,
+                transaction,
                 repo_id,
                 crate::notification::Event::CiSecurityChanged,
                 "ci_secret_updated",
@@ -261,30 +232,31 @@ pub async fn update_existing(
             .await?;
         }
     }
-    transaction.commit().await?;
     Ok(updated)
 }
-/// Delete one scope's secret by name. The same name in another scope is a
+/// Delete one scope's secret by name, for `by`, an administrator. The same name in another scope is a
 /// different secret and stays.
 pub async fn delete_by_repo_and_name(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     environment_id: Option<i64>,
     name: &str,
 ) -> Result<bool> {
     crate::contention::retry_transaction("delete a CI secret", || {
-        delete_by_repo_and_name_once(db, repo_id, environment_id, name)
+        delete_by_repo_and_name_once(db, by, repo_id, environment_id, name)
     })
     .await
 }
 
 async fn delete_by_repo_and_name_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     environment_id: Option<i64>,
     name: &str,
 ) -> Result<bool> {
-    let transaction = db.begin().await?;
+    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
     let result = Entity::delete_many()
         .filter(ci_secret::Column::RepoId.eq(repo_id))
         .filter(scope(environment_id))

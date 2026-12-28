@@ -19,14 +19,14 @@
 
 | | |
 |---|---|
-| Router routes (with declared `Access`) | 492 |
-| Reachable from the browser | 338 (69%) |
+| Router routes (with declared `Access`) | 493 |
+| Reachable from the browser | 339 (69%) |
 | Layout modules | 3 |
 | Pages | 76 |
 | Interactive controls | 1166 |
 | Controls calling an API | 399 |
-| Controls from shared components | 489 |
-| Browser sweep: scenarios / inventory entries / routes | 55 / 206 / 196 |
+| Controls from shared components | 491 |
+| Browser sweep: scenarios / inventory entries / routes | 55 / 207 / 197 |
 | **UI routes without a web/smoke/browser test** | **9** |
 | UI routes without corpus or browser coverage | 0 |
 
@@ -48,8 +48,8 @@
 | `OrgRead` | 5 | 4 | 0 | 0 |
 | `Foreign:api/lfs_locks.rs` | 4 | 2 | 0 | 0 |
 | `PublicFiltered` | 3 | 3 | 0 | 0 |
+| `RepoOwner` | 3 | 3 | 0 | 0 |
 | `Foreign:api/lfs.rs` | 3 | 0 | 0 | 0 |
-| `RepoOwner` | 2 | 2 | 0 | 0 |
 | `Foreign:ws.rs` | 2 | 2 | 0 | 0 |
 | `Foreign:api/ci_oidc.rs` | 1 | 0 | 0 | 0 |
 
@@ -78,7 +78,7 @@
 | `/[owner]/[repo]/wiki` | 21 | 6 | 13 |
 | `/admin/settings` 🔒 | 21 | 10 | 3 |
 | `/[owner]/[repo]/releases/new` | 20 | 5 | 10 |
-| `/[owner]/[repo]/settings` | 20 | 5 | 4 |
+| `/[owner]/[repo]/settings` | 20 | 5 | 6 |
 | `/dashboard` | 20 | 4 | 2 |
 | `/[owner]/[repo]/network` | 18 | 6 | 10 |
 | `/imports` | 18 | 3 | 3 |
@@ -942,11 +942,13 @@ succeed and which must be denied.
 
 | Control | Source | Call | `Access` | test |
 |---|---|---|---|---|
-| i18n:settings.repository_info.description | :343 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web+browser |
-| i18n:settings.transfer.confirm | :515 | `POST /api/v1/repos/{owner}/{name}/transfer` | `RepoOwner` | rust+web+browser |
-| i18n:settings.delete.confirm_button | :529 | `DELETE /api/v1/repos/{owner}/{name}` | `RepoOwner` | rust+web |
-| i18n:common.saving | :547 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web |
-| i18n:settings.rename.renaming | :564 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web |
+| i18n:settings.repository_info.description | :358 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web+browser |
+| i18n:settings.transfer.confirming | :478 | `GET /api/v1/repos/{owner}/{name}/transfer/left-access` | `RepoOwner` | web+browser |
+| i18n:settings.transfer.confirming | :478 | `POST /api/v1/repos/{owner}/{name}/transfer` | `RepoOwner` | rust+web |
+| i18n:settings.transfer.confirming | :478 | `POST /api/v1/repos/{owner}/{name}/transfer` | `RepoOwner` | rust+web+browser |
+| i18n:settings.delete.confirm_button | :532 | `DELETE /api/v1/repos/{owner}/{name}` | `RepoOwner` | rust+web |
+| i18n:common.saving | :550 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web |
+| i18n:settings.rename.renaming | :567 | `PATCH /api/v1/repos/{owner}/{name}` | `RepoAdmin` | rust+web |
 | _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}` | `RepoRead` | rust+web+smoke |
 | _(page load)_ | — | `GET /api/v1/repos/{owner}/{name}/branches` | `RepoRead` | rust+web |
 

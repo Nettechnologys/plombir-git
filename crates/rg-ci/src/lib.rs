@@ -7900,6 +7900,7 @@ mod matrix_tests {
     async fn seed_environment(db: &rg_db::DatabaseConnection, repo_id: i64, name: &str) {
         rg_db::ops::ci_environment_ops::create_with_approvers(
             db,
+            None,
             rg_db::entities::ci_environment::ActiveModel {
                 id: NotSet,
                 repo_id: Set(repo_id),
@@ -12374,6 +12375,7 @@ mod matrix_tests {
         for name in ["deploy-linux", "deploy-macos", "production"] {
             let environment = rg_db::ops::ci_environment_ops::create_with_approvers(
                 &db,
+                None,
                 rg_db::entities::ci_environment::ActiveModel {
                     id: NotSet,
                     repo_id: Set(repo.id),
@@ -15825,6 +15827,7 @@ mod step_model_tests {
         for (name, protected) in environments {
             rg_db::ops::ci_environment_ops::create_with_approvers(
                 &db,
+                None,
                 rg_db::entities::ci_environment::ActiveModel {
                     id: NotSet,
                     repo_id: Set(repo.id),
@@ -20872,7 +20875,7 @@ jobs:
             .await
             .unwrap();
             rg_db::ops::protected_branch_ops::create_with_push_grants(
-                &db,
+                &db, None,
                 rg_db::entities::protected_branch::ActiveModel {
                     id: NotSet,
                     repo_id: Set(pipeline.repo_id),

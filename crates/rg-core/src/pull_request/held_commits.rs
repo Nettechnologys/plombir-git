@@ -1031,16 +1031,11 @@ pub(crate) async fn lagging_heads(
 ) -> Result<Vec<LaggingHead>> {
     let mut lagging = Vec::new();
     for pr in pull_request_ops::list_open_in_repo(db, repository.id).await? {
-        let fork = match super::fork_source::resolve(db, &pr).await? {
-            super::fork_source::Source::Unavailable => continue,
-            super::fork_source::Source::SameRepository => None,
-            super::fork_source::Source::Available(fork) => Some(fork),
+        let Some(source) = readable_source(db, repo_root, repository, &pr).await? else {
+            continue;
         };
-        let source = fork.as_deref().unwrap_or(repository);
-        let owner = repository_namespace(db, source).await?;
-        let path = repo_root.join(format!("{owner}/{}.git", source.name));
         // One unreadable repository must not hide the others' pull requests.
-        let tip = match branch_tip(&path, &pr.head_branch).await {
+        let tip = match branch_tip(&source.path, &pr.head_branch).await {
             Ok(tip) => tip,
             Err(error) => {
                 tracing::warn!(
@@ -1056,14 +1051,95 @@ pub(crate) async fn lagging_heads(
         };
         lagging.push(LaggingHead {
             pr_id: pr.id,
-            owner,
-            repo_name: source.name.clone(),
+            owner: source.owner,
+            repo_name: source.repo_name,
             branch: pr.head_branch,
             recorded: pr.head_sha,
             tip,
         });
     }
     Ok(lagging)
+}
+
+/// The repository a pull request is opened from.
+struct HeadSource {
+    repo_id: i64,
+    owner: String,
+    repo_name: String,
+    path: PathBuf,
+}
+
+/// `None` when `pr`, one of `repository`, may not read its source any more.
+async fn readable_source(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    repository: &Repository,
+    pr: &PullRequest,
+) -> Result<Option<HeadSource>> {
+    let fork = match super::fork_source::resolve(db, pr).await? {
+        super::fork_source::Source::Unavailable => return Ok(None),
+        super::fork_source::Source::SameRepository => None,
+        super::fork_source::Source::Available(fork) => Some(fork),
+    };
+    let source = fork.as_deref().unwrap_or(repository);
+    let owner = repository_namespace(db, source).await?;
+    Ok(Some(HeadSource {
+        repo_id: source.id,
+        path: repo_root.join(format!("{owner}/{}.git", source.name)),
+        owner,
+        repo_name: source.name.clone(),
+    }))
+}
+
+/// How often a pull request that others move as well is looked at again.
+const FOLLOW_ATTEMPTS: usize = 4;
+
+/// Bring a pull request that was opened again to the tip of its branch, and return
+/// it if this call moved it. The hooks of a push look for the open ones only.
+///
+/// To be called once the row says `open`: a push after the look at the branch finds
+/// it like that. It stays at the head it has where [`lagging_heads`] would leave
+/// it: without its branch, or without the right to read it.
+pub(super) async fn follow_opened(
+    db: &DatabaseConnection,
+    repo_root: &Path,
+    pr_id: i64,
+) -> Result<Option<PullRequest>> {
+    for _ in 0..FOLLOW_ATTEMPTS {
+        let Some(pr) = pull_request_ops::find_by_id(db, pr_id)
+            .await?
+            .filter(|pr| pr.state == "open")
+        else {
+            return Ok(None);
+        };
+        let repository = rg_db::ops::repo_ops::find_by_id(db, pr.repo_id)
+            .await?
+            .context("the pull request's repository is gone")?;
+        let Some(source) = readable_source(db, repo_root, &repository, &pr).await? else {
+            return Ok(None);
+        };
+        let Some(tip) = branch_tip(&source.path, &pr.head_branch)
+            .await?
+            .filter(|tip| pr.head_sha.as_deref() != Some(tip.as_str()))
+        else {
+            return Ok(None);
+        };
+        follow_with(db, repo_root, &pr, &tip).await?;
+        let cause = super::service::recorded_head_move(
+            db,
+            &pr,
+            source.repo_id,
+            &format!("refs/heads/{}", pr.head_branch),
+            &tip,
+            true,
+        )
+        .await;
+        let consent = super::fork_source::HeadConsent::of(cause, repo_root);
+        if super::fork_source::move_head(db, &pr, Some(&tip), consent).await? {
+            return pull_request_ops::find_by_id(db, pr_id).await;
+        }
+    }
+    anyhow::bail!("others kept moving the pull request")
 }
 
 fn pr_of(refname: &str) -> Option<i64> {

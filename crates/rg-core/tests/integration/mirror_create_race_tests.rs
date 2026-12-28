@@ -80,6 +80,7 @@ async fn concurrent_mirror_registrations_leave_one_row_and_one_caller_conflict()
             tokio::spawn(async move {
                 rg_core::mirror::service::create_mirror(
                     &db,
+                    None,
                     repo_id,
                     REMOTE.to_string(),
                     None,
@@ -155,6 +156,7 @@ async fn an_insert_that_fails_for_another_reason_is_not_reported_as_an_existing_
 
     let error = rg_core::mirror::service::create_mirror(
         &db,
+        None,
         repo_id,
         REMOTE.to_string(),
         None,

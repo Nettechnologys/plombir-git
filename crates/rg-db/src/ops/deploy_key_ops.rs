@@ -82,14 +82,18 @@ pub async fn touch_last_used(
     Ok(())
 }
 
-/// Delete a deploy key by id. `Ok(false)` means no such row.
+/// Delete a deploy key by id, for `by`, an administrator of its repository.
+/// `Ok(false)` means no such row.
 ///
 /// The caller's lookup and this `DELETE` are two statements, so a concurrent
 /// revocation can win in between; reporting `rows_affected` is what lets the
 /// route answer 404 instead of confirming a revocation it did not perform.
-pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
+pub async fn delete_by_id(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
     crate::contention::retry_transaction("notification deploy_key_ops delete", || async {
-        let txn = db.begin().await?;
+        let Some(key) = find_by_id(db, id).await? else {
+            return Ok(false);
+        };
+        let txn = super::administration_ops::begin_in_repository(db, key.repo_id, by).await?;
         let deleted = delete_in(&txn, id).await?;
         txn.commit().await?;
         Ok(deleted)

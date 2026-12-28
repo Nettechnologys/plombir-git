@@ -1565,6 +1565,7 @@ async fn retire_account_repositories(
                 oci_storage,
                 repo,
                 &audit,
+                None,
             )
             .await
             {

@@ -369,6 +369,7 @@ async fn force_push_protection_refuses_rewrites_and_admits_fast_forwards_over_ss
     let fixture = fixture().await;
     rg_core::branch_protection::service::create_protection(
         &fixture.db,
+        None,
         "owner",
         "policy",
         "main".to_string(),

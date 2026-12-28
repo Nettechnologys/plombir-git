@@ -171,7 +171,7 @@ impl<'c> HeadConsent<'c> {
 /// Move the row of `pr` to `head_sha`, and withdraw the consent that does not
 /// cover it in the same transaction. `false` is a lost compare-and-swap, or a head
 /// that would have been one.
-async fn move_head(
+pub(super) async fn move_head(
     db: &DatabaseConnection,
     pr: &pull_request::Model,
     head_sha: Option<&str>,

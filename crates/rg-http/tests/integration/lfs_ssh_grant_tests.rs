@@ -578,9 +578,11 @@ async fn a_deploy_key_grant_reads_its_repository_and_writes_only_when_not_read_o
         .unwrap();
     assert_eq!(narrowed.status(), 403);
 
-    assert!(rg_db::ops::deploy_key_ops::delete_by_id(&db, read_only)
-        .await
-        .unwrap());
+    assert!(
+        rg_db::ops::deploy_key_ops::delete_by_id(&db, None, read_only)
+            .await
+            .unwrap()
+    );
     let removed = reqwest::Client::new().get(&href).send().await.unwrap();
     assert_eq!(removed.status(), 401);
 }
