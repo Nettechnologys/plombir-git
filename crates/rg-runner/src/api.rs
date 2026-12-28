@@ -2444,6 +2444,42 @@ mod archive_upload_tests {
         }
     }
 
+    /// The thread that packs is told when nobody waits for it any more, and takes
+    /// what it has written so far with it.
+    #[tokio::test]
+    async fn a_packing_nobody_waits_for_ends_its_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("cache.tar");
+        let limits = super::PackingLimits {
+            deadline: rg_process::packing::Deadline::of_a_job(1),
+            ..Default::default()
+        };
+        let (ended, end) = tokio::sync::oneshot::channel();
+        let client = reqwest::Client::new();
+        let about = (&client, "http://127.0.0.1:9", 4, 7.into(), "token");
+        let late = limits
+            .pack(about, &archive, move |archive, _, stop| {
+                std::fs::write(archive, b"half").unwrap();
+                let started = std::time::Instant::now();
+                while stop.check().is_ok() && started.elapsed().as_secs() < 30 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                ended.send(stop.check().is_err()).unwrap();
+                stop.check().map_err(anyhow::Error::from)
+            })
+            .await
+            .unwrap_err();
+        assert!(late.is::<rg_process::packing::OutOfTime>(), "{late:#}");
+        assert!(end.await.unwrap(), "the thread went on by itself");
+        for _ in 0..500 {
+            if !archive.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("half an archive was left behind");
+    }
+
     /// The archive travels as a length-declared stream off the disk.
     ///
     /// Two things are asserted together on purpose. The body must arrive whole —
