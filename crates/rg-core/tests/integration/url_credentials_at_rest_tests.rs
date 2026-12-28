@@ -176,6 +176,7 @@ async fn changing_the_url_to_one_with_a_credential_splits_it_too() {
 
     rg_core::mirror::service::update_mirror(
         &db,
+        None,
         repo_id,
         Some(format!("https://sync-bot:{TOKEN}@example.com/o/moved.git")),
         None,
@@ -477,6 +478,7 @@ async fn a_webhook_url_may_not_carry_a_credential() {
     // …and the same rule applies to moving an existing hook to such a URL.
     let error = rg_core::webhook::service::update_webhook(
         &db,
+        None,
         &hook,
         &UpdateWebhookRequest {
             url: Some(format!("https://receiver:{TOKEN}@hooks.example.invalid/fk")),

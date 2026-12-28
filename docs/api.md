@@ -557,11 +557,11 @@ are:
   leaving. Their own bots and grants they may always take along. Owners and admins find
   the rest under `/orgs/{name}/members/{user_id}/left-access`, also afterwards.
 
-The right to set up a deploy key, a webhook or a mirror, to add, change or remove a
-collaborator, a member or a team member, to create or delete a team, and to change or
-delete an organization is asked for once more in the transaction that writes it. A
-request that was on its way when the right was taken away answers `403`; one that was
-written first is in the list.
+The right to change a setting of a repository, a deploy key, a webhook or a mirror of it
+included, to rename, transfer or delete it, to add, change or remove a collaborator, a
+member or a team member, to create or delete a team, and to change or delete an
+organization is asked for once more in the transaction that writes it. A request that was on its way when
+the right was taken away answers `403`; one that was written first is in the list.
 
 Two things that have begun are not cut short. A `git` transfer or a download that was
 let in goes on to its end, and the next request is refused. A pass of a mirror that is

@@ -265,6 +265,7 @@ pub async fn is_syncing(db: &DatabaseConnection, repo_id: i64) -> Result<bool> {
 #[allow(clippy::too_many_arguments)]
 pub async fn update_mirror(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     url: Option<String>,
     username: Option<String>,
@@ -276,6 +277,7 @@ pub async fn update_mirror(
 ) -> Result<Mirror> {
     update_mirror_after_read(
         db,
+        by,
         repo_id,
         url,
         username,
@@ -293,6 +295,7 @@ pub async fn update_mirror(
 #[allow(clippy::too_many_arguments)]
 async fn update_mirror_after_read<F, Fut>(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     url: Option<String>,
     username: Option<String>,
@@ -395,6 +398,7 @@ where
     after_read().await?;
     rg_db::ops::mirror_ops::update_settings(
         db,
+        by,
         existing.id,
         updated_url,
         updated_username,
@@ -444,7 +448,12 @@ where
 ///
 /// The lease says nothing of a git whose server was killed: the next server gives
 /// it away. So the clone is taken as well ([`take_clone`]), until it is gone.
-pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Path) -> Result<()> {
+pub async fn delete_mirror(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
+    repo_root: &Path,
+) -> Result<()> {
     use rg_db::ops::mirror_ops::{MirrorRetirement, SYNC_LEASE_STALE_AFTER};
 
     let mirror = rg_db::ops::mirror_ops::find_by_repo_id(db, repo_id)
@@ -503,6 +512,7 @@ pub async fn delete_mirror(db: &DatabaseConnection, repo_id: i64, repo_root: &Pa
 
         let retirement = rg_db::ops::mirror_ops::delete_by_id_unless_syncing(
             db,
+            by,
             mirror.id,
             repo_id,
             Utc::now() - SYNC_LEASE_STALE_AFTER,
@@ -1985,6 +1995,7 @@ mod tests {
             async move {
                 rg_db::ops::mirror_ops::update_settings(
                     &db,
+                    None,
                     mirror_id,
                     url,
                     None,
@@ -3151,6 +3162,7 @@ mod tests {
 
         let error = update_mirror_after_read(
             &db,
+            None,
             repo_id,
             None,
             Some("sync-bot".to_string()),
@@ -3163,6 +3175,7 @@ mod tests {
                 assert_eq!(
                     rg_db::ops::mirror_ops::delete_by_id_unless_syncing(
                         &db,
+                        None,
                         mirror_id,
                         repo_id,
                         Utc::now() - rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER,
@@ -3188,6 +3201,7 @@ mod tests {
     async fn store_remote(db: &DatabaseConnection, mirror_id: i64, url: &str, password: &str) {
         rg_db::ops::mirror_ops::update_settings(
             db,
+            None,
             mirror_id,
             Some(url.to_string()),
             Some(Some("admin".to_string())),
@@ -3209,6 +3223,7 @@ mod tests {
     ) -> Result<Mirror> {
         update_mirror(
             db,
+            None,
             repo_id,
             Some(url.to_string()),
             None,

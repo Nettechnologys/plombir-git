@@ -532,7 +532,7 @@ async fn write_rule(
                 updated_at: Set(now),
                 ..Default::default()
             };
-            protected_branch_ops::create_with_push_grants(db, rule, Some(vec![listed]))
+            protected_branch_ops::create_with_push_grants(db, None, rule, Some(vec![listed]))
                 .await
                 .expect("create a branch rule")
                 .id
@@ -543,7 +543,7 @@ async fn write_rule(
                 .await
                 .unwrap()
                 .unwrap();
-            protected_branch_ops::update_with_push_grants(db, rule, Some(vec![listed]))
+            protected_branch_ops::update_with_push_grants(db, None, rule, Some(vec![listed]))
                 .await
                 .expect("update a branch rule")
                 .expect("the rule is there")
@@ -558,7 +558,7 @@ async fn write_rule(
                 updated_at: Set(now),
                 ..Default::default()
             };
-            protected_tag_ops::create_with_push_grants(db, rule, Some(vec![listed]))
+            protected_tag_ops::create_with_push_grants(db, None, rule, Some(vec![listed]))
                 .await
                 .expect("create a tag rule")
                 .id
@@ -569,7 +569,7 @@ async fn write_rule(
                 .await
                 .unwrap()
                 .unwrap();
-            protected_tag_ops::update_with_push_grants(db, rule, vec![listed])
+            protected_tag_ops::update_with_push_grants(db, None, rule, vec![listed])
                 .await
                 .expect("update a tag rule")
                 .expect("the rule is there")
@@ -586,7 +586,7 @@ async fn write_rule(
                 updated_at: Set(now),
                 ..Default::default()
             };
-            ci_environment_ops::create_with_approvers(db, environment, vec![listed])
+            ci_environment_ops::create_with_approvers(db, None, environment, vec![listed])
                 .await
                 .expect("create an environment")
                 .id
@@ -594,6 +594,7 @@ async fn write_rule(
         (_, Some(id)) => {
             ci_environment_ops::update_with_approvers(
                 db,
+                None,
                 id,
                 repo_id,
                 "production".to_string(),

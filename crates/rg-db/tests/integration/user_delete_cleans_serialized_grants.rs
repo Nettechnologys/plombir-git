@@ -85,6 +85,7 @@ async fn seed_grants(db: &DatabaseConnection, repo_id: i64, victim: i64, host: i
     let now = chrono::Utc::now();
     rg_db::ops::protected_branch_ops::create_with_push_grants(
         db,
+        None,
         rg_db::entities::protected_branch::ActiveModel {
             repo_id: Set(repo_id),
             branch_name: Set("main".to_string()),
@@ -106,6 +107,7 @@ async fn seed_grants(db: &DatabaseConnection, repo_id: i64, victim: i64, host: i
     .expect("seed protected branch grant");
     rg_db::ops::protected_tag_ops::create_with_push_grants(
         db,
+        None,
         rg_db::entities::protected_tag::ActiveModel {
             repo_id: Set(repo_id),
             pattern: Set("v*".to_string()),
@@ -120,6 +122,7 @@ async fn seed_grants(db: &DatabaseConnection, repo_id: i64, victim: i64, host: i
     .expect("seed protected tag grant");
     rg_db::ops::ci_environment_ops::create_with_approvers(
         db,
+        None,
         rg_db::entities::ci_environment::ActiveModel {
             repo_id: Set(repo_id),
             name: Set("production".to_string()),

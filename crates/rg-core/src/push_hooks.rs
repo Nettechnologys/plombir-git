@@ -3173,6 +3173,7 @@ mod tests {
         let (db, _sandbox, target) = deletion_target("many-refs").await;
         crate::branch_protection::service::create_protection(
             &db,
+            None,
             &target.owner,
             &target.name,
             "release/*".to_string(),
@@ -3476,6 +3477,7 @@ mod tests {
         for (pattern, require_status_check) in [("main", true), ("keep/*", false)] {
             crate::branch_protection::service::create_protection(
                 &db,
+                None,
                 &target.owner,
                 &target.name,
                 pattern.to_string(),
@@ -3577,6 +3579,7 @@ mod tests {
         let (db, _sandbox, target) = deletion_target("push-only").await;
         crate::branch_protection::service::create_protection(
             &db,
+            None,
             &target.owner,
             &target.name,
             "main".to_string(),
@@ -3689,6 +3692,7 @@ mod tests {
         let (db, _sandbox, target) = deletion_target("opened-later").await;
         crate::branch_protection::service::create_protection(
             &db,
+            None,
             &target.owner,
             &target.name,
             "main".to_string(),

@@ -1378,6 +1378,7 @@ async fn an_existing_run_of_an_imported_head_goes_on_only_while_it_is_approved()
     let now = chrono::Utc::now();
     let environment = ci_environment_ops::create_with_approvers(
         &fixture.db,
+        None,
         rg_db::entities::ci_environment::ActiveModel {
             id: sea_orm::NotSet,
             repo_id: Set(fixture.repo_id),

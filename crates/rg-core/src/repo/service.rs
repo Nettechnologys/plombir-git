@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rg_db::{
     entities::repository::ActiveModel as RepoActiveModel,
-    ops::{repo_ops, user_ops},
+    ops::{administration_ops::Asker, repo_ops, user_ops},
 };
 
 use super::templates;
@@ -2924,7 +2924,8 @@ pub async fn delete_repo(
 /// The line is written in the transaction that retires the row. So it is there
 /// exactly when the repository is gone, whatever becomes of this process or of
 /// the cleanup afterwards: an error can also mean that only the cleanup failed
-/// (card_cb354009d3a6).
+/// (card_cb354009d3a6). `by` is who asked for it, if it takes a right on the repository:
+/// that transaction asks for the right once more.
 pub async fn delete_repo_with_audit(
     db: &DatabaseConnection,
     repo_root: &std::path::Path,
@@ -2932,8 +2933,10 @@ pub async fn delete_repo_with_audit(
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     repo: &rg_db::entities::repository::Model,
     audit: &AuditEvent,
+    by: Option<Asker>,
 ) -> Result<()> {
-    delete_under_locks(db, repo_root, blob_storage, oci_storage, repo, Some(audit)).await
+    let audit = Some((audit, by));
+    delete_under_locks(db, repo_root, blob_storage, oci_storage, repo, audit).await
 }
 
 async fn delete_under_locks(
@@ -2942,7 +2945,7 @@ async fn delete_under_locks(
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     repo: &rg_db::entities::repository::Model,
-    audit: Option<&AuditEvent>,
+    audit: Option<(&AuditEvent, Option<Asker>)>,
 ) -> Result<()> {
     let lock = match operation_lock::take(repo_root, Subject::Repository(repo.id)).await {
         Ok(lock) => lock,
@@ -2973,7 +2976,7 @@ async fn delete_locked_repository(
     blob_storage: &dyn BlobStorage,
     oci_storage: &crate::package_registry::oci::storage::OciStorage,
     asked_for: &rg_db::entities::repository::Model,
-    audit: Option<&AuditEvent>,
+    audit: Option<(&AuditEvent, Option<Asker>)>,
 ) -> Result<()> {
     // What an earlier operation left aside is brought home first, so that it is
     // deleted along.
@@ -3372,12 +3375,12 @@ fn remove_staged_repository_directory(staged_path: &std::path::Path, repo_id: i6
 async fn retire_repository_row(
     db: &DatabaseConnection,
     repo_id: i64,
-    audit: Option<&AuditEvent>,
+    audit: Option<(&AuditEvent, Option<Asker>)>,
 ) -> RowDeletion {
     let stale_before = Utc::now() - rg_db::ops::mirror_ops::SYNC_LEASE_STALE_AFTER;
     let retired = match audit {
-        Some(audit) => {
-            repo_ops::soft_delete_with_audit(db, repo_id, stale_before, &audit.entry()).await
+        Some((audit, by)) => {
+            repo_ops::soft_delete_with_audit(db, repo_id, stale_before, &audit.entry(), by).await
         }
         None => repo_ops::soft_delete_unless_mirror_syncing(db, repo_id, stale_before).await,
     };
@@ -4039,7 +4042,10 @@ where
         // A transfer keeps the repository's own name, as its row spells it —
         // not as the request happened to (card_3f1936e7d4a7).
         None,
-        &RepoSettingsChange::default(),
+        &RepoSettingsChange {
+            by: Some(Asker::Owner(user_id)),
+            ..Default::default()
+        },
         repo_root,
         blob_storage,
         oci_storage,
@@ -4052,6 +4058,8 @@ where
 /// The settings a repository administrator edits in place.
 #[derive(Debug, Default)]
 pub struct RepoSettingsChange {
+    /// Who asks, see [`repo_ops::SettingsUpdate::by`].
+    pub by: Option<Asker>,
     /// `Some(None)` clears the description.
     pub description: Option<Option<String>>,
     pub is_private: Option<bool>,
@@ -4083,6 +4091,7 @@ impl RepoSettingsChange {
     /// What of it goes into the row, once `HEAD` is at `default_branch`.
     fn in_the_row(&self, default_branch: Option<String>) -> repo_ops::SettingsUpdate {
         repo_ops::SettingsUpdate {
+            by: self.by,
             description: self
                 .description
                 .clone()

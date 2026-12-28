@@ -865,7 +865,9 @@ async fn names_that_differ_in_case_are_different_names_on_every_backend() {
             updated_at: Set(now),
             ..Default::default()
         };
-        if let Err(error) = protected_branch_ops::create_with_push_grants(db, rule, None).await {
+        if let Err(error) =
+            protected_branch_ops::create_with_push_grants(db, None, rule, None).await
+        {
             mixed.push(format!("protecting {branch}: {error:#}"));
         }
     }
@@ -1159,7 +1161,7 @@ async fn write_everything_named(fixture: &Fixture, name: &str, wrong: &mut Vec<S
         updated_at: Set(now),
         ..Default::default()
     };
-    if let Err(error) = protected_branch_ops::create_with_push_grants(db, rule, None).await {
+    if let Err(error) = protected_branch_ops::create_with_push_grants(db, None, rule, None).await {
         refused("branch rule", format!("{error:#}"));
     }
     let rule = protected_tag::ActiveModel {
@@ -1169,7 +1171,7 @@ async fn write_everything_named(fixture: &Fixture, name: &str, wrong: &mut Vec<S
         updated_at: Set(now),
         ..Default::default()
     };
-    if let Err(error) = protected_tag_ops::create_with_push_grants(db, rule, None).await {
+    if let Err(error) = protected_tag_ops::create_with_push_grants(db, None, rule, None).await {
         refused("tag rule", format!("{error:#}"));
     }
     let release = release::ActiveModel {
@@ -1479,7 +1481,7 @@ async fn a_name_a_workflow_or_an_organization_chose_is_answered_only_for_itself_
             updated_at: Set(now),
             ..Default::default()
         };
-        ci_environment_ops::create_with_approvers(db, environment(name), Vec::new())
+        ci_environment_ops::create_with_approvers(db, None, environment(name), Vec::new())
             .await
             .expect("create an environment");
         let found = ci_environment_ops::find_by_name(db, repo_id, double).await;
@@ -1493,7 +1495,7 @@ async fn a_name_a_workflow_or_an_organization_chose_is_answered_only_for_itself_
 
         // They are two names to everybody, so both can be there.
         let created =
-            ci_environment_ops::create_with_approvers(db, environment(double), Vec::new());
+            ci_environment_ops::create_with_approvers(db, None, environment(double), Vec::new());
         same("new environment", created.await.is_err());
         let created = org_ops::create_team(db, org.id, double, None, "read").await;
         same("new team", created.is_err());
@@ -3484,10 +3486,11 @@ async fn a_mirror_may_be_due_after_the_end_of_a_timestamp() {
     // A push leaves it alone where the mirror waits for its remote.
     let waits = push_mirror::ActiveModel {
         id: Set(pushed.id),
+        repo_id: Set(repo_id),
         timed_out_passes: Set(1),
         ..Default::default()
     };
-    push_mirror_ops::update(&db, waits)
+    push_mirror_ops::update(&db, None, waits)
         .await
         .expect("make it wait");
     push_mirror_ops::mark_ref_moved(&db, repo_id)

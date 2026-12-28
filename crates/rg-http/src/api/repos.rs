@@ -34,6 +34,7 @@ use crate::{
     },
     AppState,
 };
+use rg_db::ops::administration_ops::Asker;
 
 /// POST /api/v1/repos
 #[derive(Deserialize, ToSchema)]
@@ -814,6 +815,7 @@ pub async fn delete_repo_handler(
                 operation.oci_storage.as_ref(),
                 &repo,
                 &audit,
+                Some(Asker::Owner(user_id)),
             )
             .await;
             operation.notification_hub.access_changed();
@@ -1208,6 +1210,7 @@ pub async fn update_repo_handler(
     };
     let was_private = repo.is_private;
     let settings = rg_core::repo::service::RepoSettingsChange {
+        by: Some(Asker::Administrator(actor_id)),
         description: body.description,
         is_private: body.is_private,
         default_branch: body.default_branch,

@@ -490,6 +490,7 @@ impl Fixture {
                 state.oci_storage.as_ref(),
                 &repo,
                 &audit,
+                None,
             )
             .await
         }

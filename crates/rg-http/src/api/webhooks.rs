@@ -283,6 +283,7 @@ pub async fn update_webhook(
 
     match rg_core::webhook::service::update_webhook(
         &state.db,
+        Some(actor_id),
         &existing,
         &body,
         &state.encryption_key,
@@ -351,7 +352,7 @@ pub async fn delete_webhook(
         Err(e) => return e.into_response(),
     };
 
-    match rg_core::webhook::service::delete_webhook(&state.db, id).await {
+    match rg_core::webhook::service::delete_webhook(&state.db, Some(actor_id), id).await {
         Ok(true) => {
             // Read off the row before it went: "webhook #4 was removed" tells a
             // review neither where it delivered nor whether a signing key just
@@ -583,6 +584,7 @@ async fn update_scope(
     };
     match rg_core::webhook::service::update_webhook(
         &state.db,
+        Some(actor_id),
         &existing,
         body,
         &state.encryption_key,
@@ -624,7 +626,7 @@ async fn delete_scope(
         Ok(hook) => hook,
         Err(error) => return error.into_response(),
     };
-    match rg_core::webhook::service::delete_webhook(&state.db, hook_id).await {
+    match rg_core::webhook::service::delete_webhook(&state.db, Some(actor_id), hook_id).await {
         Ok(true) => {
             record_scope_change(
                 state,

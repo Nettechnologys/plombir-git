@@ -108,27 +108,28 @@ pub async fn list_rules_by_repo(db: &DatabaseConnection, repo_id: i64) -> Result
     Ok(rules)
 }
 
-/// Create a rule and both allow-list representations in one transaction.
+/// Create a rule and both allow-list representations in one transaction, for `by`, an
+/// administrator of the repository. So are the update and the delete.
 pub async fn create_with_push_grants(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: ActiveModel,
     allowed_push_user_ids: Option<Vec<i64>>,
 ) -> Result<ProtectedBranch> {
     crate::contention::retry_transaction("create a branch rule", || {
-        create_with_push_grants_once(db, model.clone(), allowed_push_user_ids.clone())
+        create_with_push_grants_once(db, by, model.clone(), allowed_push_user_ids.clone())
     })
     .await
 }
 
 async fn create_with_push_grants_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: ActiveModel,
     allowed_push_user_ids: Option<Vec<i64>>,
 ) -> Result<ProtectedBranch> {
-    let transaction = db
-        .begin()
-        .await
-        .context("db: begin protected branch grant write")?;
+    let transaction =
+        super::administration_ops::begin_in_repository(db, *model.repo_id.as_ref(), by).await?;
     let result: Result<ProtectedBranch> = async {
         user_grants::lock_principals(
             &transaction,
@@ -189,26 +190,25 @@ async fn create_with_push_grants_once(
 /// active model.
 pub async fn update_with_push_grants(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: ProtectedBranch,
     allowed_push_user_ids: Option<Vec<i64>>,
 ) -> Result<Option<ProtectedBranch>> {
     crate::contention::retry_transaction("update a branch rule", || {
-        update_with_push_grants_once(db, model.clone(), allowed_push_user_ids.clone())
+        update_with_push_grants_once(db, by, model.clone(), allowed_push_user_ids.clone())
     })
     .await
 }
 
 async fn update_with_push_grants_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: ProtectedBranch,
     allowed_push_user_ids: Option<Vec<i64>>,
 ) -> Result<Option<ProtectedBranch>> {
     let id = model.id;
     let repo_id = model.repo_id;
-    let transaction = db
-        .begin()
-        .await
-        .context("db: begin protected branch grant update")?;
+    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
     user_grants::lock_principals(
         &transaction,
         allowed_push_user_ids.as_deref().unwrap_or_default(),
@@ -349,12 +349,16 @@ async fn update_with_push_grants_once(
 /// The caller's scope lookup and this `DELETE` are two statements: reporting
 /// `rows_affected` is what stops a route from confirming a deletion that a
 /// concurrent request had already performed.
-pub async fn delete_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    crate::contention::retry_transaction("delete a branch rule", || delete_by_id_once(db, id)).await
+pub async fn delete_by_id(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a branch rule", || delete_by_id_once(db, by, id))
+        .await
 }
 
-async fn delete_by_id_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let transaction = db.begin().await?;
+async fn delete_by_id_once(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
+    let Some(rule) = find_by_id(db, id).await? else {
+        return Ok(false);
+    };
+    let transaction = super::administration_ops::begin_in_repository(db, rule.repo_id, by).await?;
     PbEntity::update_many()
         .col_expr(
             protected_branch::Column::UpdatedAt,

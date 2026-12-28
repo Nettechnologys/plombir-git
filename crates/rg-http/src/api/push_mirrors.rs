@@ -311,6 +311,7 @@ pub async fn update_push_mirror(
     let credential = credential_change(body.password.as_ref());
     match rg_core::mirror::push::update_push_mirror(
         &state.db,
+        Some(actor_id),
         repo.id,
         id,
         rg_core::mirror::push::PushMirrorChanges {
@@ -373,7 +374,7 @@ pub async fn delete_push_mirror(
         Ok(None) => return AppError::not_found("push mirror not found").into_response(),
         Err(error) => return AppError::from(error).into_response(),
     };
-    match rg_core::mirror::push::delete_push_mirror(&state.db, repo.id, id).await {
+    match rg_core::mirror::push::delete_push_mirror(&state.db, Some(actor_id), repo.id, id).await {
         Ok(()) => {
             record_grant(
                 &state,

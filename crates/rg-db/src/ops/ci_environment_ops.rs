@@ -57,26 +57,28 @@ pub async fn list_names(db: &impl ConnectionTrait, repo_id: i64) -> Result<Vec<S
         .await
         .context("db: list CI environment names")
 }
+/// Create an environment with its approvers for `by`, an administrator of the
+/// repository. So are the update and the delete.
 pub async fn create_with_approvers(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: ci_environment::ActiveModel,
     allowed_approver_ids: Vec<i64>,
 ) -> Result<ci_environment::Model> {
     crate::contention::retry_transaction("create a CI environment", || {
-        create_with_approvers_once(db, model.clone(), allowed_approver_ids.clone())
+        create_with_approvers_once(db, by, model.clone(), allowed_approver_ids.clone())
     })
     .await
 }
 
 async fn create_with_approvers_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     model: ci_environment::ActiveModel,
     allowed_approver_ids: Vec<i64>,
 ) -> Result<ci_environment::Model> {
-    let transaction = db
-        .begin()
-        .await
-        .context("db: begin CI environment grant write")?;
+    let transaction =
+        super::administration_ops::begin_in_repository(db, *model.repo_id.as_ref(), by).await?;
     let result: Result<ci_environment::Model> = async {
         user_grants::lock_principals(&transaction, &allowed_approver_ids).await?;
         let created = model
@@ -138,6 +140,7 @@ pub async fn update(
 #[allow(clippy::too_many_arguments)]
 pub async fn update_with_approvers(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     repo_id: i64,
     name: String,
@@ -149,6 +152,7 @@ pub async fn update_with_approvers(
     crate::contention::retry_transaction("update a CI environment", || {
         update_with_approvers_once(
             db,
+            by,
             id,
             repo_id,
             name.clone(),
@@ -164,6 +168,7 @@ pub async fn update_with_approvers(
 #[allow(clippy::too_many_arguments)]
 async fn update_with_approvers_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     repo_id: i64,
     name: String,
@@ -172,10 +177,7 @@ async fn update_with_approvers_once(
     updated_at: chrono::DateTime<chrono::Utc>,
     allowed_approver_ids: Vec<i64>,
 ) -> Result<Option<ci_environment::Model>> {
-    let transaction = db
-        .begin()
-        .await
-        .context("db: begin CI environment grant update")?;
+    let transaction = super::administration_ops::begin_in_repository(db, repo_id, by).await?;
     user_grants::lock_principals(&transaction, &allowed_approver_ids).await?;
     ci_environment::Entity::update_many()
         .col_expr(
@@ -295,12 +297,17 @@ pub async fn allowed_approver_ids(
 /// concurrent delete can win in between. `false` means the row was already
 /// gone, which is not the same outcome as "deleted" and must not be answered
 /// as one.
-pub async fn delete(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    crate::contention::retry_transaction("delete a CI environment", || delete_once(db, id)).await
+pub async fn delete(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
+    crate::contention::retry_transaction("delete a CI environment", || delete_once(db, by, id))
+        .await
 }
 
-async fn delete_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let transaction = db.begin().await?;
+async fn delete_once(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Result<bool> {
+    let Some(environment) = find_by_id(db, id).await? else {
+        return Ok(false);
+    };
+    let transaction =
+        super::administration_ops::begin_in_repository(db, environment.repo_id, by).await?;
     ci_environment::Entity::update_many()
         .col_expr(
             ci_environment::Column::UpdatedAt,

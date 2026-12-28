@@ -229,9 +229,10 @@ fn not_found() -> anyhow::Error {
     crate::error::not_found("push mirror")
 }
 
-/// Change a push mirror's settings.
+/// Change a push mirror's settings for `by`, an administrator of the repository.
 pub async fn update_push_mirror(
     db: &DatabaseConnection,
+    by: Option<i64>,
     repo_id: i64,
     id: i64,
     changes: PushMirrorChanges,
@@ -324,7 +325,7 @@ pub async fn update_push_mirror(
         model.next_sync_at = Set(Some(rg_db::ops::push_mirror_ops::due_now()));
     }
     model.updated_at = Set(Utc::now());
-    let updated = rg_db::ops::push_mirror_ops::update(db, model).await?;
+    let updated = rg_db::ops::push_mirror_ops::update(db, by, model).await?;
     wake_scheduler();
     Ok(updated)
 }
@@ -363,8 +364,13 @@ pub async fn push_mirror_activity(
         .collect())
 }
 
-pub async fn delete_push_mirror(db: &DatabaseConnection, repo_id: i64, id: i64) -> Result<()> {
-    if rg_db::ops::push_mirror_ops::delete_for_repo(db, repo_id, id).await? {
+pub async fn delete_push_mirror(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    repo_id: i64,
+    id: i64,
+) -> Result<()> {
+    if rg_db::ops::push_mirror_ops::delete_for_repo(db, by, repo_id, id).await? {
         Ok(())
     } else {
         Err(not_found())
@@ -1428,6 +1434,7 @@ mod tests {
 
         let error = update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             change("https://collector.example/org/repo.git", None),
@@ -1440,6 +1447,7 @@ mod tests {
 
         let moved = update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             change("https://github.example/org/renamed.git", None),
@@ -1452,6 +1460,7 @@ mod tests {
 
         let rehomed = update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             change("https://collector.example/org/repo.git", Some("")),
@@ -1617,6 +1626,7 @@ mod tests {
         // Switched off, a mirror is neither marked nor swept.
         update_push_mirror(
             &db,
+            None,
             repo_id,
             mirror.id,
             PushMirrorChanges {
@@ -1844,7 +1854,7 @@ mod tests {
             sync_interval_seconds: Some(MIN_SYNC_INTERVAL_SECONDS),
             ..Default::default()
         };
-        let kept = update_push_mirror(&db, repo_id, mirror.id, more_often, policy, KEY)
+        let kept = update_push_mirror(&db, None, repo_id, mirror.id, more_often, policy, KEY)
             .await
             .unwrap();
         assert_eq!(kept.sync_interval_seconds, MIN_SYNC_INTERVAL_SECONDS);
@@ -1861,9 +1871,10 @@ mod tests {
             ..Default::default()
         };
         let policy = MirrorTransportPolicy::new(true);
-        let changed = update_push_mirror(&db, repo_id, mirror.id, new_credential, policy, KEY)
-            .await
-            .unwrap();
+        let changed =
+            update_push_mirror(&db, None, repo_id, mirror.id, new_credential, policy, KEY)
+                .await
+                .unwrap();
         assert_eq!(changed.timed_out_passes, 0);
         assert!(changed.next_sync_at.is_some_and(|due| due <= Utc::now()));
         the_remote("exit 1");

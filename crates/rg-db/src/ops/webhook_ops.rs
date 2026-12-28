@@ -228,13 +228,33 @@ pub async fn delete_owned_hooks(
     Ok(())
 }
 
-/// Update a webhook in one conditional statement.
+/// Begin a transaction that changes hook `id` for `by`, an administrator of the
+/// repository or the organization it belongs to. `None` when there is no such hook.
+async fn begin_change(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    id: i64,
+) -> Result<Option<DatabaseTransaction>> {
+    // Whose it is never changes, so it can be read ahead.
+    let Some(hook) = find_by_id(db, id).await? else {
+        return Ok(None);
+    };
+    let transaction = match hook.scope_kind.as_str() {
+        "org" => super::administration_ops::begin_in_organization(db, hook.scope_id, by).await?,
+        "repo" => super::administration_ops::begin_in_repository(db, hook.repo_id, by).await?,
+        _ => db.begin().await.context("db: begin a webhook change")?,
+    };
+    Ok(Some(transaction))
+}
+
+/// Update a webhook in one conditional statement, for `by`, see [`begin_change`].
 ///
 /// The repository-scoped read happens before this call. `None` therefore means
 /// a concurrent delete won, while database failures remain errors.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_webhook(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     url: String,
     content_type: String,
@@ -246,6 +266,7 @@ pub async fn update_webhook(
     crate::contention::retry_transaction("update a webhook", || {
         update_webhook_once(
             db,
+            by,
             id,
             url.clone(),
             content_type.clone(),
@@ -261,6 +282,7 @@ pub async fn update_webhook(
 #[allow(clippy::too_many_arguments)]
 async fn update_webhook_once(
     db: &DatabaseConnection,
+    by: Option<i64>,
     id: i64,
     url: String,
     content_type: String,
@@ -269,7 +291,9 @@ async fn update_webhook_once(
     events: String,
     updated_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Webhook>> {
-    let transaction = db.begin().await?;
+    let Some(transaction) = begin_change(db, by, id).await? else {
+        return Ok(None);
+    };
     WebhookEntity::update_many()
         .col_expr(
             webhook::Column::UpdatedAt,
@@ -327,13 +351,25 @@ async fn update_webhook_once(
 /// network request finishes now either commits before this cleanup or finds
 /// no hook ([`create_delivery`]); on SQLite the first statement is a write,
 /// which takes the single writer slot outright.
-pub async fn delete_webhook_by_id(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    crate::contention::retry_transaction("delete a webhook", || delete_webhook_by_id_once(db, id))
-        .await
+pub async fn delete_webhook_by_id(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    id: i64,
+) -> Result<bool> {
+    crate::contention::retry_transaction("delete a webhook", || {
+        delete_webhook_by_id_once(db, by, id)
+    })
+    .await
 }
 
-async fn delete_webhook_by_id_once(db: &DatabaseConnection, id: i64) -> Result<bool> {
-    let transaction = db.begin().await.context("db: begin webhook delete")?;
+async fn delete_webhook_by_id_once(
+    db: &DatabaseConnection,
+    by: Option<i64>,
+    id: i64,
+) -> Result<bool> {
+    let Some(transaction) = begin_change(db, by, id).await? else {
+        return Ok(false);
+    };
     if !delete_in(&transaction, id).await? {
         transaction
             .rollback()
