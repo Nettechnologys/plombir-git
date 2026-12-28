@@ -788,7 +788,9 @@ deploy:
   is created and waits, `pending`, until the one before it has finished. Its page
   names the pipeline it waits for. One pipeline waits at most: a newer one takes
   the place of the one that waited, which is `canceled` with the reason in the
-  log of its jobs.
+  log of its jobs. A job of an Actions workflow may be
+  [in a group by itself](gitea-actions.md#the-group-of-a-job), and the names are the
+  same ones.
 - A group is also busy while a registered runner stops a job of a canceled
   pipeline, or one that `fail-fast` canceled. The runner hears of it within
   fifteen seconds and reports when the job has stopped; a job in Docker has when

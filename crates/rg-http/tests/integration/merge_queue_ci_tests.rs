@@ -2367,3 +2367,308 @@ async fn a_failed_merge_group_wakes_its_queue() {
         }
     }
 }
+
+/// `ship` has three variants of one group, or of a group each, and what is
+/// published needs all of them.
+const SHIPS: &str = "on:\n  merge_group:\n  workflow_dispatch:\n    inputs:\n      apart:\n        type: string\njobs:\n  ship:\n    strategy:\n      matrix:\n        n: [1, 2, 3]\n    concurrency: ship${{ inputs.apart && matrix.n }}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ship\n  publish:\n    needs: ship\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo publish\n";
+
+/// One job, of a group.
+const DEPLOYS: &str = "on: [merge_group, workflow_dispatch]\njobs:\n  deploy:\n    concurrency: deploy\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo deploy\n";
+
+/// A fixture with the real engine and external runners.
+async fn served_by_runners(owner: &str, workflow: &str) -> QueueFixture {
+    let files = [(".gitea/workflows/ci.yml", workflow)];
+    QueueFixture::build_on(owner, "group", &files, |state| {
+        state.ci_engine = Arc::new(rg_ci::CiEngine::new());
+        state.external_runners = true;
+    })
+    .await
+}
+
+impl QueueFixture {
+    async fn runner(&self, name: &str) -> super::runner_lost_job_tests::Seeded {
+        let (runner, token) = rg_db::ops::runner_ops::register_runner(
+            &self.db,
+            self.repo_id,
+            name,
+            r#"["ubuntu-latest"]"#,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        super::runner_lost_job_tests::Seeded {
+            runner_id: runner.id,
+            token,
+            pipeline_id: 0,
+            job_id: 0,
+        }
+    }
+
+    /// Hand `runner` its next job and start that; what it is called, without its
+    /// workflow.
+    async fn hand_out(
+        &self,
+        runner: &mut super::runner_lost_job_tests::Seeded,
+    ) -> Option<(String, i64)> {
+        let polled = runner.poll(&self.base, "none").await?;
+        runner.job_id = polled["job_id"].as_i64().unwrap();
+        runner.pipeline_id = polled["pipeline_id"].as_i64().unwrap();
+        let attempt = polled["attempt"].as_i64().unwrap();
+        let started = runner
+            .report(&self.base, "start", attempt, serde_json::json!({}))
+            .await;
+        assert_eq!(started, 200);
+        let name = runner.job(&self.db).await.name;
+        Some((name.split_once('/').unwrap().1.to_owned(), attempt))
+    }
+
+    async fn passes(&self, runner: &super::runner_lost_job_tests::Seeded, attempt: i64) {
+        let body = serde_json::json!({ "status": "success", "exit_code": 0 });
+        let finished = runner.report(&self.base, "finish", attempt, body).await;
+        assert_eq!(finished, 200);
+    }
+
+    /// Start the workflow by hand on the pull request's branch.
+    async fn dispatch(&self, owner: &str, inputs: serde_json::Value) -> i64 {
+        let answered = reqwest::Client::new()
+            .post(format!(
+                "{}/api/v1/repos/{owner}/group/pipelines",
+                self.base
+            ))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "ref": "feature", "inputs": inputs }))
+            .send()
+            .await
+            .unwrap();
+        assert!(answered.status().is_success(), "{}", answered.status());
+        let body: serde_json::Value = answered.json().await.unwrap();
+        body["id"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("no pipeline in {body}"))
+    }
+
+    async fn enqueue(&self, owner: &str) -> i64 {
+        let url = self.queue_url(owner, "group");
+        let queued = reqwest::Client::new()
+            .put(&url)
+            .bearer_auth(&self.token)
+            .json(&merge_of(&url, &self.token).await)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(queued.status(), 200, "{}", queued.text().await.unwrap());
+        self.entry()
+            .await
+            .merge_group_pipeline_id
+            .expect("the queued entry has a pipeline")
+    }
+
+    async fn leaves_the_queue(&self) -> rg_db::entities::merge_queue_entry::Model {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let entry = self.entry().await;
+                if entry.status != "queued" {
+                    break entry;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("nobody looked at the queue")
+    }
+
+    /// Each job of a pipeline as its page shows it: name, status, what it waits for.
+    async fn shown(&self, owner: &str, id: i64) -> Vec<(String, String, Option<i64>)> {
+        let page: serde_json::Value = reqwest::Client::new()
+            .get(format!(
+                "{}/api/v1/repos/{owner}/group/pipelines/{id}",
+                self.base
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let stages = page["stages"].as_array().unwrap().iter();
+        stages
+            .flat_map(|stage| stage["jobs"].as_array().unwrap())
+            .map(|job| {
+                let name = job["name"].as_str().unwrap();
+                (
+                    name.split_once('/').unwrap().1.to_owned(),
+                    job["status"].as_str().unwrap().to_owned(),
+                    job["waits_for"].as_i64(),
+                )
+            })
+            .collect()
+    }
+
+    /// Run `ship` of a pipeline to its end with two runners: the variants of one
+    /// group one by one, without the one the last of them replaced.
+    async fn ship_one_by_one(&self, owner: &str, pipeline_id: i64) {
+        let (mut one, mut two) = (self.runner("one").await, self.runner("two").await);
+        let (first, attempt) = self.hand_out(&mut one).await.expect("the first variant");
+        assert_eq!(first, "ship [n=1]");
+        assert_eq!(self.hand_out(&mut two).await, None, "the group is busy");
+        let of =
+            |name: &str, status: &str, waits_for| (name.to_owned(), status.to_owned(), waits_for);
+        assert_eq!(
+            self.shown(owner, pipeline_id).await,
+            [
+                of("ship [n=1]", "running", None),
+                of("ship [n=2]", "canceled", None),
+                of("ship [n=3]", "pending", Some(pipeline_id)),
+                of("publish", "pending", None),
+            ]
+        );
+        self.passes(&one, attempt).await;
+        let (last, attempt) = self.hand_out(&mut two).await.expect("the last variant");
+        assert_eq!(last, "ship [n=3]");
+        self.passes(&two, attempt).await;
+        assert_eq!(self.hand_out(&mut one).await, None, "nothing is published");
+        assert_eq!(
+            self.shown(owner, pipeline_id).await,
+            [
+                of("ship [n=1]", "success", None),
+                of("ship [n=2]", "canceled", None),
+                of("ship [n=3]", "success", None),
+                of("publish", "skipped", None),
+            ]
+        );
+        assert_eq!(self.pipeline_status(pipeline_id).await, "canceled");
+    }
+}
+
+/// card_5938062699b0: a pipeline that lost a job to its concurrency group passed
+/// nothing. It opens no required check, merges nothing by itself, and publishes
+/// nothing that needs the job; the same commit does once every job has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pipeline_with_a_job_its_group_canceled_is_no_success() {
+    let owner = "group-lost-job";
+    let fixture = served_by_runners(owner, SHIPS).await;
+    let account = rg_db::ops::user_ops::find_by_username(&fixture.db, owner)
+        .await
+        .unwrap()
+        .unwrap();
+    rg_core::branch_protection::service::create_protection(
+        &fixture.db,
+        owner,
+        "group",
+        "main".to_string(),
+        true,
+        true,
+        None,
+        false,
+        None,
+        true,
+        false,
+        None,
+    )
+    .await
+    .expect("protect main");
+    let pipeline_id = fixture.dispatch(owner, serde_json::json!({})).await;
+    let head = fixture.pull_request().await.head_sha;
+    rg_core::pull_request::enable_auto_merge(
+        &fixture.db,
+        owner,
+        "group",
+        1,
+        rg_core::pull_request::MergeStrategy::Merge,
+        account.id,
+        head.as_deref(),
+    )
+    .await
+    .expect("enable auto-merge");
+
+    fixture.ship_one_by_one(owner, pipeline_id).await;
+    let repo_root = fixture.bare.parent().unwrap().parent().unwrap();
+    let refused = rg_core::branch_protection::service::check_merge_allowed(
+        &fixture.db,
+        repo_root,
+        fixture.repo_id,
+        "main",
+        fixture.pr_id,
+    )
+    .await
+    .expect_err("a required check");
+    assert!(
+        format!("{refused}").contains(&format!("pipeline #{pipeline_id} is canceled")),
+        "{refused:#}"
+    );
+    let mut refused = Default::default();
+    fixture.state.run_auto_merges(&mut refused).await;
+    let waits = fixture.pull_request().await;
+    assert_eq!(
+        (waits.state.as_str(), waits.auto_merge_enabled),
+        ("open", true)
+    );
+
+    // Each variant in a group of its own.
+    let apart = fixture
+        .dispatch(owner, serde_json::json!({ "apart": "yes" }))
+        .await;
+    let mut runner = fixture.runner("three").await;
+    for name in ["ship [n=1]", "ship [n=2]", "ship [n=3]", "publish"] {
+        let (job, attempt) = fixture.hand_out(&mut runner).await.expect(name);
+        assert_eq!(job, name);
+        fixture.passes(&runner, attempt).await;
+    }
+    assert_eq!(fixture.pipeline_status(apart).await, "success");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while fixture.pull_request().await.state != "merged" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the green pipeline merges it");
+}
+
+/// The same for the merge queue, which hears of it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_group_that_lost_a_job_to_a_concurrency_group_is_not_merged() {
+    let owner = "group-lost-queue";
+    let fixture = served_by_runners(owner, SHIPS).await;
+    let pipeline_id = fixture.enqueue(owner).await;
+    fixture.ship_one_by_one(owner, pipeline_id).await;
+    assert_eq!(fixture.leaves_the_queue().await.status, "failed");
+    assert_eq!(fixture.pull_request().await.state, "open");
+}
+
+/// The only job of a merge group waits for its concurrency group and is replaced:
+/// nobody works on that pipeline, and whoever replaced the job ends it and wakes
+/// the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_group_whose_waiting_job_is_replaced_wakes_its_queue() {
+    let owner = "group-replaced";
+    let fixture = served_by_runners(owner, DEPLOYS).await;
+    let holder = fixture.dispatch(owner, serde_json::json!({})).await;
+    let (mut one, mut two) = (fixture.runner("one").await, fixture.runner("two").await);
+    let (_, attempt) = fixture.hand_out(&mut one).await.expect("the first deploy");
+    assert_eq!(one.pipeline_id, holder);
+
+    let group = fixture.enqueue(owner).await;
+    assert_eq!(fixture.hand_out(&mut two).await, None);
+    assert_eq!(
+        fixture.shown(owner, group).await,
+        [("deploy".to_owned(), "pending".to_owned(), Some(holder))]
+    );
+    assert_eq!(fixture.entry().await.status, "queued");
+
+    let last = fixture.dispatch(owner, serde_json::json!({})).await;
+    assert_eq!(fixture.hand_out(&mut two).await, None);
+    assert_eq!(fixture.leaves_the_queue().await.status, "failed");
+    assert_eq!(fixture.pipeline_status(group).await, "canceled");
+    assert_eq!(fixture.pull_request().await.state, "open");
+
+    fixture.passes(&one, attempt).await;
+    let (_, attempt) = fixture.hand_out(&mut two).await.expect("the last deploy");
+    assert_eq!(two.pipeline_id, last);
+    fixture.passes(&two, attempt).await;
+    for pipeline in [holder, last] {
+        assert_eq!(fixture.pipeline_status(pipeline).await, "success");
+    }
+}
