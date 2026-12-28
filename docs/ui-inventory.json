@@ -2792,6 +2792,7 @@
       "access": "InstanceAdmin",
       "handler": "api::webhooks::system_update",
       "testedIn": [
+        "rust",
         "browser"
       ],
       "reachedFromUi": true,
@@ -2805,6 +2806,7 @@
       "access": "InstanceAdmin",
       "handler": "api::webhooks::system_delete",
       "testedIn": [
+        "rust",
         "browser"
       ],
       "reachedFromUi": true,
@@ -5691,6 +5693,7 @@
       "access": "InstanceAdmin",
       "handler": "api::admin::reset_user_mfa",
       "testedIn": [
+        "rust",
         "web",
         "smoke",
         "browser"
@@ -27671,6 +27674,7 @@
               "handler": "api::webhooks::system_update",
               "matched": true,
               "testedIn": [
+                "rust",
                 "browser"
               ],
               "browserScenarios": [
@@ -27746,7 +27750,9 @@
               "access": "InstanceAdmin",
               "handler": "api::webhooks::system_update",
               "matched": true,
-              "testedIn": []
+              "testedIn": [
+                "rust"
+              ]
             },
             {
               "symbol": "organizationWebhooks.list",
@@ -27916,6 +27922,7 @@
               "handler": "api::webhooks::system_delete",
               "matched": true,
               "testedIn": [
+                "rust",
                 "browser"
               ],
               "browserScenarios": [
@@ -29097,6 +29104,7 @@
               "handler": "api::admin::reset_user_mfa",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "smoke",
                 "browser"
@@ -31615,7 +31623,9 @@
               "access": "InstanceAdmin",
               "handler": "api::webhooks::system_update",
               "matched": true,
-              "testedIn": []
+              "testedIn": [
+                "rust"
+              ]
             },
             {
               "symbol": "organizationWebhooks.list",
@@ -31686,7 +31696,9 @@
               "access": "InstanceAdmin",
               "handler": "api::webhooks::system_update",
               "matched": true,
-              "testedIn": []
+              "testedIn": [
+                "rust"
+              ]
             },
             {
               "symbol": "organizationWebhooks.list",
@@ -31860,7 +31872,9 @@
               "access": "InstanceAdmin",
               "handler": "api::webhooks::system_delete",
               "matched": true,
-              "testedIn": []
+              "testedIn": [
+                "rust"
+              ]
             },
             {
               "symbol": "organizationWebhooks.list",
