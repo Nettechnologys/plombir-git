@@ -1535,6 +1535,15 @@ async fn a_second_answer_cannot_retry_a_continuation_cancelled_while_it_waits() 
     .unwrap();
     f.answer_with("second").await;
     assert_eq!(f.runs_here().await.len(), 2);
+    // Refusing the stale answer rolls back the trigger's change, too.
+    // Keep the cancellation visible to the next, independent request.
+    f.db.execute_unprepared(&format!(
+        "DROP TRIGGER meanwhile; UPDATE agent_runs SET issue_id={} WHERE id={};",
+        first.issue_id.unwrap(),
+        run.id
+    ))
+    .await
+    .unwrap();
     assert_eq!(f.shown(first.id).await["waiting"], true);
     f.answer_with("new reply").await;
     assert_eq!(f.runs_here().await.len(), 3);
