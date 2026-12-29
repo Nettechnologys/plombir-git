@@ -1465,3 +1465,310 @@ mod server_dialect_tests {
         }
     }
 }
+
+// Move the publication between INSERT and the handler that checks the mention.
+// In the second case the same question becomes open again through cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mention_cannot_answer_a_question_that_opens_after_it() {
+    use sea_orm::ConnectionTrait as _;
+    for cancel in [false, true] {
+        let f = fixture().await;
+        let first = f.asked(QUESTION).await;
+        let transition = if cancel {
+            f.answer_with("first").await;
+            "UPDATE agent_runs SET status='cancelled', active=NULL WHERE active"
+        } else {
+            // Keep the text for the attempt, but post its comment only after the mention.
+            f.db.execute_unprepared(
+                "UPDATE agent_runs SET status='running',active=1;
+                UPDATE agent_run_questions SET posted=NULL,comment_id=NULL;",
+            )
+            .await
+            .unwrap();
+            "INSERT INTO issue_comments(issue_id,author_id,body,created_at,updated_at)
+             SELECT NEW.issue_id,bot_id,'New question',NEW.created_at,NEW.updated_at FROM agent_runs;
+             UPDATE agent_run_questions SET comment_id=last_insert_rowid(),posted='New question';
+             UPDATE agent_runs SET status='asked',active=NULL"
+        };
+        let before = f.runs_here().await.len();
+        f.db.execute_unprepared(&format!(
+            "CREATE TRIGGER meanwhile AFTER INSERT ON issue_comments
+            WHEN NEW.body LIKE '%too soon' BEGIN {transition}; END;"
+        ))
+        .await
+        .unwrap();
+        f.answer_with("too soon").await;
+        assert_eq!(f.runs_here().await.len(), before, "cancel={cancel}");
+        assert_eq!(f.shown(first.id).await["waiting"], true);
+        f.answer_with("now").await;
+        assert_eq!(f.runs_here().await.len(), before + 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_before_reserving_an_answer_or_round_stops_it() {
+    use sea_orm::ConnectionTrait as _;
+    for review in [false, true] {
+        for change in [
+            "DELETE FROM agent_profile_repositories",
+            "UPDATE agent_profiles SET enabled=0",
+            "UPDATE agent_profiles SET max_runs_per_day=1",
+            "UPDATE repo_collaborators SET permission='read' WHERE user_id=WRITER",
+            "UPDATE repo_collaborators SET permission='read' WHERE user_id=BOT",
+        ] {
+            let f = fixture().await;
+            let (writer, writer_id) = f.collaborator("dave", "write").await;
+            let pr = if review {
+                Some(f.first_run_opens_a_pull_request(|_| {}).await.number)
+            } else {
+                f.asked(QUESTION).await;
+                None
+            };
+            let change = change
+                .replace("WRITER", &writer_id.to_string())
+                .replace("BOT", &f.bot.id.to_string());
+            f.db.execute_unprepared(&format!(
+                "CREATE TRIGGER meanwhile AFTER UPDATE ON repositories BEGIN {change}; END;"
+            ))
+            .await
+            .unwrap();
+            f.ci.take();
+            if let Some(number) = pr {
+                f.line_comment(&writer, number, "@alice-agent again").await;
+            } else {
+                f.say(&writer, "@alice-agent again").await;
+            }
+            assert_eq!(f.runs_here().await.len(), 1, "{review} {change}");
+            assert!(f.ci.take().is_empty());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_queue_gets_the_current_time_limit_for_answers_and_rounds() {
+    use sea_orm::ConnectionTrait as _;
+    for review in [false, true] {
+        let f = fixture().await;
+        let pr = if review {
+            Some(f.first_run_opens_a_pull_request(|_| {}).await.number)
+        } else {
+            f.asked(QUESTION).await;
+            None
+        };
+        f.ci.take();
+        f.db.execute_unprepared("CREATE TRIGGER meanwhile AFTER UPDATE ON repositories BEGIN UPDATE agent_profiles SET timeout_secs=300; END;").await.unwrap();
+        if let Some(number) = pr {
+            f.line_comment(&f.alice, number, "@alice-agent again").await;
+        } else {
+            f.answer_with("again").await;
+        }
+        let jobs = f.ci.take();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].timeout_secs, 300);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_cannot_take_a_repository_off_the_allow_list_back() {
+    let f = fixture().await;
+    f.asked(QUESTION).await;
+    f.answer_with("yes").await;
+    let pipeline = f
+        .pipeline(
+            f.attempts(f.last_run().await.id).await[0]
+                .pipeline_id
+                .unwrap(),
+        )
+        .await;
+    f.save_profile(|p| p.repository_ids = vec![f.other_repo_id])
+        .await;
+    let offered = rg_core::agent::job::job_credentials(
+        &f.db,
+        true,
+        &f.state.encryption_key,
+        Some(&f.base),
+        &pipeline,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(offered.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recording_the_same_pull_request_again_keeps_it() {
+    use sea_orm::ConnectionTrait as _;
+    let f = fixture().await;
+    f.assign_in_core(f.alice_id).await;
+    let token = f.token_of_last_run().await;
+    // The pair is already committed by the time the caller tries the link again.
+    f.db.execute_unprepared(
+        "CREATE TRIGGER recorded AFTER INSERT ON pull_requests
+         BEGIN UPDATE agent_runs SET result_pull_request_id=NEW.id WHERE active; END;",
+    )
+    .await
+    .unwrap();
+    f.open_from(&token).await;
+    let run = f.last_run().await;
+    let pr = run.result_pull_request_id.unwrap();
+    assert!(
+        rg_db::ops::agent_run_ops::record_opened_pull_request(&f.db, run.id, pr)
+            .await
+            .unwrap()
+    );
+    assert!(rg_db::ops::pull_request_ops::find_by_id(&f.db, pr)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_recorded_before_reading_the_question_is_the_result() {
+    use sea_orm::ConnectionTrait as _;
+    let f = fixture().await;
+    let opened = f.asks_and_opens_unrecorded().await;
+    // Revocation comes after the first read of the run and before the outcome.
+    f.db.execute_unprepared(&format!(
+        "CREATE TRIGGER recorded AFTER DELETE ON access_tokens
+        WHEN OLD.agent_run_attempt_id IS NOT NULL BEGIN
+        UPDATE agent_runs SET result_pull_request_id={opened} WHERE active;
+        DELETE FROM agent_run_questions WHERE posted IS NULL; END;"
+    ))
+    .await
+    .unwrap();
+    let run = f.job_ends("success").await;
+    assert_eq!(run.result_pull_request_id, Some(opened));
+    assert_eq!(run.status, "succeeded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_stands_even_if_the_answering_job_fails_or_is_cancelled() {
+    for cancel in [false, true] {
+        let f = fixture().await;
+        let first = f.asked(QUESTION).await;
+        f.answer_with("yes").await;
+        f.open_from(&f.token_of_last_run().await).await;
+        let run = f.last_run().await;
+        assert!(run.result_pull_request_id.is_some());
+        if cancel {
+            assert_eq!(f.cancel_through_route(&f.alice, run.id).await.status(), 200);
+        } else {
+            f.job_ends("failed").await;
+        }
+        assert_eq!(f.shown(first.id).await["waiting"], false);
+        f.answer_with("again").await;
+        assert_eq!(f.runs_here().await.len(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_bot_does_not_reset_the_answers_on_an_issue() {
+    let f = fixture().await;
+    f.save_profile(|p| p.max_iterations = Some(1)).await;
+    f.asked(QUESTION).await;
+    f.answer_with("yes").await;
+    let previous = f.job_ends("failed").await;
+    // The earlier continuation belongs to another account. Its trigger and
+    // question must count, but its text must not enter this bot's next task.
+    let mut previous: rg_db::entities::agent_run::ActiveModel = previous.into();
+    previous.bot_id = Set(f.bob_id);
+    previous.update(&f.db).await.unwrap();
+    f.assign_issue("app", 1, None).await;
+    f.asked("Which colour?").await;
+    f.answer_with("blue").await;
+    assert_eq!(f.runs_here().await.len(), 3);
+    assert_eq!(f.refusals().await, ["answer_limit"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_page_checks_the_question_as_it_reads_it() {
+    use rg_db::ops::issue_comment_ops::{self, Shown};
+    let f = fixture().await;
+    let run = f.asked(QUESTION).await;
+    let comment = f.question_of(run.id).await.comment_id.unwrap();
+    let shown = Shown {
+        authors: vec![f.alice_id],
+        comments: vec![comment],
+    };
+    let page = || {
+        issue_comment_ops::list_page_by_issue(
+            &f.db,
+            run.issue_id.unwrap(),
+            Some(&shown),
+            Some((0, 1)),
+        )
+    };
+    assert_eq!(page().await.unwrap()[0].id, comment);
+    f.comment_as(f.alice_id, "next", false).await;
+    issue_comment_ops::update_body(&f.db, comment, "changed")
+        .await
+        .unwrap();
+    assert_eq!(page().await.unwrap()[0].body, "next");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_milestone_is_held_before_the_issue_row_on_a_combined_edit() {
+    let (mut db, dir) = setup_test_db().await;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let record = log.clone();
+    db.set_metric_callback(move |info| {
+        record.lock().unwrap().push(info.statement.sql.clone());
+    });
+    let f = fixture_over(db, dir, "").await;
+    let now = chrono::Utc::now();
+    let milestone = rg_db::entities::milestone::ActiveModel {
+        repo_id: Set(f.repo_id),
+        title: Set("one".into()),
+        state: Set("open".into()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(&f.db)
+    .await
+    .unwrap();
+    log.lock().unwrap().clear();
+    assert_eq!(
+        f.save_issue(serde_json::json!({"state":"closed","milestone_id":milestone.id}))
+            .await,
+        200
+    );
+    let log = log.lock().unwrap();
+    let repo = log
+        .iter()
+        .position(|q| q.starts_with("UPDATE \"repositories\""))
+        .unwrap();
+    let first = log[repo + 1..]
+        .iter()
+        .find(|q| q.contains("FROM \"issues\"") || q.starts_with("UPDATE \"milestones\""))
+        .unwrap();
+    assert!(first.starts_with("UPDATE \"milestones\""), "{first}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hidden_repository_hides_its_question_from_the_bot_owner() {
+    let f = fixture().await;
+    f.asked(QUESTION).await;
+    let (dave, id) = register_full(&f.base, "dave", "dave@example.test").await;
+    rg_db::entities::user::ActiveModel {
+        id: sea_orm::ActiveValue::Unchanged(f.bot.id),
+        bot_owner_id: Set(Some(id)),
+        ..Default::default()
+    }
+    .update(&f.db)
+    .await
+    .unwrap();
+    let listed: serde_json::Value = f
+        .http
+        .get(format!("{}/api/v1/users/bots/{BOT}/agent-runs", f.base))
+        .bearer_auth(&dave)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed[0]["status"], "asked");
+    assert!(listed[0]["repository"].is_null());
+    assert!(listed[0]["question"].is_null(), "{listed}");
+}

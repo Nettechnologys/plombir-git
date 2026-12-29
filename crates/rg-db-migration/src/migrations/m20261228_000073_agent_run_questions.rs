@@ -146,3 +146,22 @@ enum IssueComments {
     Table,
     Id,
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_question_rollback_can_resume_after_the_first_column() {
+    use sea_orm::{ConnectionTrait, Database};
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let manager = SchemaManager::new(&db);
+    db.execute_unprepared(
+        "CREATE TABLE agent_runs(id INTEGER PRIMARY KEY, answers_question_id BIGINT)",
+    )
+    .await
+    .unwrap();
+    Migration.down(&manager).await.unwrap();
+    assert!(!manager
+        .has_column("agent_runs", "answers_question_id")
+        .await
+        .unwrap());
+    Migration.down(&manager).await.unwrap();
+}
