@@ -1455,6 +1455,14 @@ mod tests {
         );
         assert!(has_pair(&args, "--pull", "never"), "{args:?}");
         assert!(!args.iter().any(|arg| arg == "alpine:3.20"), "{args:?}");
+
+        let mut steps_job = job(Path::new("/srv/repo"), &variables);
+        steps_job.temp = Some(Path::new("/srv/temp"));
+        let steps_args = steps_run_args(&steps_job, IMAGE_ID).unwrap();
+        assert_eq!(
+            &steps_args[steps_args.len() - 6..],
+            &["--entrypoint", "sh", "--", IMAGE_ID, "-c", STEPS_KEEPALIVE]
+        );
     }
 
     /// The ID comes out of a host process's stdout; anything else in that

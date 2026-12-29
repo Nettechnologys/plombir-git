@@ -463,13 +463,15 @@ mod tests {
             "secret value leaked into argv"
         );
 
-        // The image's ID and the script still terminate the invocation, and
+        // The entrypoint, image's ID and the script still terminate the invocation, and
         // the client that carries the job's variables cannot pull.
         assert_eq!(
-            &args[args.len() - 4..],
+            &args[args.len() - 6..],
             &[
-                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "--entrypoint",
                 "sh",
+                "--",
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                 "-c",
                 "echo hi"
             ]

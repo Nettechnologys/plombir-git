@@ -98,7 +98,7 @@ async fn a_job_runs_in_an_image_with_an_entrypoint() {
     let step = Command::new("docker")
         .args(["exec", &name, "sh", "-c", script])
         .output();
-    docker(&["rm", "-f", &name]);
+    let _removed = Command::new("docker").args(["rm", "-f", &name]).output();
     let started = started.unwrap_or_else(|failed| panic!("{}", failed.log));
     assert_eq!(started.path, "/opt/tool:/usr/bin:/bin");
     assert_eq!(
@@ -122,7 +122,7 @@ async fn an_image_without_a_shell_is_refused_in_words() {
     assert!(notice.contains("no `sh`"), "{notice}");
 
     let started = start_steps_container("docker", &job).await;
-    docker(&["rm", "-f", &name]);
+    let _removed = Command::new("docker").args(["rm", "-f", &name]).output();
     let failed = started.err().expect("nothing runs in it");
     assert_ne!(failed.exit_code, 0, "{}", failed.log);
     assert!(
