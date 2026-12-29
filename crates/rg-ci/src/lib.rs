@@ -15723,6 +15723,9 @@ mod artifact_publication_tests {
         let mut found = Vec::new();
         for entry in archive.entries().unwrap() {
             let mut entry = entry.unwrap();
+            if entry.header().entry_type().is_pax_global_extensions() {
+                continue;
+            }
             let path = entry.path().unwrap().display().to_string();
             let mut content = String::new();
             std::io::Read::read_to_string(&mut entry, &mut content).unwrap();

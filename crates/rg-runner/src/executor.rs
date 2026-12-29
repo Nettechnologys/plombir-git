@@ -737,7 +737,13 @@ mod tests {
         let entries: Vec<String> = unpacked
             .entries()
             .unwrap()
-            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                if entry.header().entry_type().is_pax_global_extensions() {
+                    return None;
+                }
+                Some(entry.path().unwrap().display().to_string())
+            })
             .collect();
         assert_eq!(entries, vec!["out/report.txt".to_string()]);
 

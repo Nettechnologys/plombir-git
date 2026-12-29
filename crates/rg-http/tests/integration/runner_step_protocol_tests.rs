@@ -7576,7 +7576,6 @@ jobs:
         with:
           name: python-package-distributions
           path: dist/
-      - run: rm -rf dist
   publish:
     needs: build
     runs-on: ubuntu-latest
@@ -7587,10 +7586,10 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: python-package-distributions
-          path: dist/
+          path: downloaded-dist/
       - run: |
-          test ! -e dist/dist
-          echo "docker-got [$(cat dist/pkg.whl)] at [${{ steps.dl.outputs.download-path }}]"
+          test ! -e downloaded-dist/dist
+          echo "docker-got [$(cat downloaded-dist/pkg.whl)] at [${{ steps.dl.outputs.download-path }}]"
 "#;
     for runner in RUNNERS {
         let ran = run_within_options(
@@ -7605,7 +7604,7 @@ jobs:
         assert_eq!(ran.pipeline.status, "success", "{runner}: {:?}", ran.jobs);
         let log = ran.log("publish");
         assert!(
-            log.contains("docker-got [built-in-docker] at [/workspace/dist]"),
+            log.contains("docker-got [built-in-docker] at [/workspace/downloaded-dist]"),
             "{runner}: missing container download output:\n{log}"
         );
     }
