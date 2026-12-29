@@ -5105,8 +5105,22 @@ impl GiteaWorkflow {
                 || reads_artifact_id
                 || non_legacy_name
         };
+        let has_step_after_upload = job
+            .steps
+            .iter()
+            .rposition(|step| step.uses.as_deref().is_some_and(is_upload))
+            .is_some_and(|idx| {
+                job.steps[idx + 1..].iter().any(|later| {
+                    later.run.is_some()
+                        || later
+                            .uses
+                            .as_deref()
+                            .is_some_and(|u| !u.starts_with("actions/checkout"))
+                })
+            });
         let use_protocol_11_artifacts = has_download
             || upload_count > 1
+            || has_step_after_upload
             || job
                 .steps
                 .iter()
