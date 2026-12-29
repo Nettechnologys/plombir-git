@@ -4327,7 +4327,6 @@ mod tests {
         let nested = crate::build_internal_runner(
             runner.db.clone(),
             std::path::Path::new("/srv/repos"),
-            std::path::Path::new("/srv/repos/o/r.git"),
             1,
             2,
             false,
@@ -4369,7 +4368,6 @@ mod tests {
         let runner = crate::build_internal_runner(
             db,
             std::path::Path::new("/srv/repos"),
-            std::path::Path::new("/srv/repos/o/r.git"),
             1,
             1,
             false,

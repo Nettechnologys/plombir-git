@@ -7093,7 +7093,6 @@ mod notification_wiring_tests {
         let runner = build_internal_runner(
             db.clone(),
             std::path::Path::new("/srv/repos"),
-            std::path::Path::new("/srv/repos/o/r.git"),
             1,
             1,
             false,
@@ -7114,7 +7113,6 @@ mod notification_wiring_tests {
         let standalone = build_internal_runner(
             db,
             std::path::Path::new("/srv/repos"),
-            std::path::Path::new("/srv/repos/o/r.git"),
             1,
             1,
             false,
