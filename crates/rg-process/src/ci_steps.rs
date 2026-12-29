@@ -4687,6 +4687,7 @@ mod tests {
                     matrix: BTreeMap::new(),
                     does,
                     answered_before: false,
+                    continue_on_error: false,
                 };
                 let support = JobSupport {
                     built_in: std::slice::from_ref(&action),
