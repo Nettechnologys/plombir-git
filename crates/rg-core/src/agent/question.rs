@@ -38,7 +38,8 @@ use rg_db::ops::{
 use super::iteration::{mentions, said_out_loud};
 use super::profile;
 use super::run::{
-    self, AgentRunLauncher, AssignmentOutcome, EndedRun, Place, Refusal, Reservation, Speaker,
+    self, AgentRunLauncher, AssignmentOutcome, EndedRun, Place, Refusal, Reservation, RunTarget,
+    Speaker,
 };
 use crate::db::DbPools as _;
 
@@ -150,8 +151,11 @@ pub(super) enum Asking {
 /// the bot that names whoever started the run.
 ///
 /// The repository is taken first, then the issue, and the run after them, which is the
-/// order of an edit of the issue that stops the run. The run is held before it is ended:
-/// it may be recording a pull request at this moment, and then it asks nothing.
+/// order of an edit of the issue that stops the run. The run may be recording a pull
+/// request at this moment, and then it asks nothing, or rewording its question: what it
+/// asks is read once it is held, or the comment would say something else than the run
+/// asked last. The bot's account is not taken: neither a comment nor a run holds it by a
+/// foreign key, so its deletion and this wait for each other nowhere.
 pub(super) async fn end_asking(
     pools: &crate::db::Db,
     run: &agent_run::Model,
@@ -180,11 +184,15 @@ pub(super) async fn end_asking(
         else {
             return Ok(Asking::NowhereToAsk);
         };
+        let asks = agent_run_ops::lock_run(&txn, run.id)
+            .await?
+            .is_some_and(|run| run.active == Some(true) && run.result_pull_request_id.is_none());
+        if !asks {
+            return Ok(Asking::Overtaken);
+        }
         let Some(question) = agent_run_question_ops::of_attempt(&txn, attempt_id).await? else {
             return Ok(Asking::Overtaken);
         };
-        // Before the run: it names the bot's account, which whoever deletes that
-        // account holds before they end its runs.
         let comment = rg_db::ops::issue_comment_ops::create(
             &txn,
             crate::issue::service::comment_row(
@@ -194,10 +202,7 @@ pub(super) async fn end_asking(
             ),
         )
         .await?;
-        let asks = agent_run_ops::lock_run(&txn, run.id)
-            .await?
-            .is_some_and(|run| run.active == Some(true) && run.result_pull_request_id.is_none());
-        if !asks || !agent_run_question_ops::shown_as(&txn, question.id, &comment).await? {
+        if !agent_run_question_ops::shown_as(&txn, question.id, &comment).await? {
             return Ok(Asking::Overtaken);
         }
         let Some(ended) = run::end_run_in(&txn, run.id, ASKED, "asked a question").await? else {
@@ -211,14 +216,27 @@ pub(super) async fn end_asking(
     .await
 }
 
+/// What ends the words of the server in the comment that shows a question.
+const BEFORE_QUESTION: &str = "that starts my next run.\n\n";
+
 /// The comment that shows `question`. How to answer comes first: a code block the
 /// question leaves open would swallow it.
 fn posted(bot: &str, starter: Option<&str>, question: &str) -> String {
     let whom = starter.map_or_else(String::new, |starter| format!("@{starter}, "));
     format!(
-        "{whom}I need an answer before I can go on. Comment here and mention @{bot}: that starts \
-         my next run.\n\n{question}"
+        "{whom}I need an answer before I can go on. Comment here and mention @{bot}: \
+         {BEFORE_QUESTION}{question}"
     )
+}
+
+/// `question` as its comment asked it, for an agent to read; empty while nobody was
+/// asked. Whoever answered vouches for the words they read, and only for those, so what
+/// the run kept is not looked at.
+pub(super) fn published(question: &agent_run_question::Model) -> &str {
+    let posted = question.posted.as_deref().unwrap_or_default();
+    posted
+        .split_once(BEFORE_QUESTION)
+        .map_or(posted, |(_, asked)| asked)
 }
 
 // ── Whether it still waits ─────────────────────────────────────────────────
@@ -258,6 +276,8 @@ enum LeftOpen {
 
 fn left_open(last: &agent_run::Model) -> LeftOpen {
     match (last.status.as_str(), last.answers_question_id) {
+        // Its pull request is its result, however it came to have one.
+        (ASKED, _) if last.result_pull_request_id.is_some() => LeftOpen::Nothing,
         (ASKED, _) => LeftOpen::ItsQuestion,
         ("failed" | "timed_out" | "cancelled", Some(question)) => LeftOpen::Question(question),
         _ => LeftOpen::Nothing,
@@ -381,7 +401,7 @@ pub(crate) async fn comments_of_this_run(
 pub struct AskedQuestion {
     /// The comment that asks it; `None` once that is deleted.
     pub comment_id: Option<i64>,
-    /// Whether an answer would start the next run.
+    /// Whether an answer is still taken. The limits of the bot may refuse it all the same.
     pub is_waiting: bool,
 }
 
@@ -643,14 +663,19 @@ async fn try_after_issue_comment(
             else {
                 return Ok(Reserved::NotAsked);
             };
+            let mut planned = planned.clone();
             match self::standing(&txn, &issue, bot_id).await? {
                 Standing::Waiting(waiting) if waiting.question.id == question_id => {
                     // Another answer may have been used up since, and the limit lowered.
-                    let limit = agent_profile_ops::find_by_bot(&txn, bot_id)
-                        .await?
-                        .map_or(0, |profile| profile.max_iterations);
+                    let Some(profile) = agent_profile_ops::find_by_bot(&txn, bot_id).await? else {
+                        return Ok(Reserved::Decided(Reservation::Refused(run::no_profile())));
+                    };
+                    let limit = profile.max_iterations;
                     if waiting.answers >= limit {
                         return Ok(Reserved::Decided(Reservation::Refused(answer_limit(limit))));
+                    }
+                    if let RunTarget::Answer { iteration, .. } = &mut planned.target {
+                        *iteration = waiting.iteration;
                     }
                 }
                 // This very answer, whose commit went through and did not say so.
@@ -663,7 +688,7 @@ async fn try_after_issue_comment(
                 }
                 _ => return Ok(Reserved::NotAsked),
             }
-            let reserved = run::reserve_in(&txn, planned, Some(issue.id), trigger_key).await?;
+            let reserved = run::reserve_in(&txn, &planned, Some(issue.id), trigger_key).await?;
             txn.commit()
                 .await
                 .context("db: commit an answered agent run")?;
@@ -690,6 +715,25 @@ mod tests {
         assert!(text.starts_with("@alice, "), "{text}");
         assert!(text.find("@helper").unwrap() < text.find("```").unwrap());
         assert!(posted("helper", None, "Which one?").starts_with("I need"));
+    }
+
+    #[test]
+    fn a_question_is_read_as_it_was_published() {
+        let mut question = agent_run_question::Model {
+            id: 1,
+            run_id: 1,
+            attempt_id: 1,
+            body: "Merge it all?".to_string(),
+            comment_id: Some(7),
+            posted: None,
+        };
+        assert_eq!(published(&question), "");
+        // The words that end the server's part may be in the question too.
+        let asked = format!("Which one?\n\nSay so, {BEFORE_QUESTION}Thanks.");
+        question.posted = Some(posted("helper", Some("alice"), &asked));
+        assert_eq!(published(&question), asked);
+        question.posted = Some("Written in other words. Which one?".to_string());
+        assert_eq!(published(&question), "Written in other words. Which one?");
     }
 
     #[test]

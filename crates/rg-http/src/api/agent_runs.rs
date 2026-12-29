@@ -68,7 +68,8 @@ pub struct AgentRunQuestion {
     pub comment_id: Option<i64>,
     /// The page of that comment, on a server that knows its external URL.
     pub url: Option<String>,
-    /// Whether a comment on the issue that mentions the bot would start its next run.
+    /// Whether a comment on the issue that mentions the bot is still taken as an answer.
+    /// The limits of its profile may refuse to start a run for it all the same.
     pub waiting: bool,
 }
 

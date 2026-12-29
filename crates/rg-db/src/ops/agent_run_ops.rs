@@ -109,7 +109,8 @@ pub async fn write_ref_prefixes(
 /// does not ask any more, whatever becomes of the pull request.
 ///
 /// Conditional on the run having opened none yet, so two pull requests racing
-/// out of one run cannot both claim it; `false` means another one already did.
+/// out of one run cannot both claim it, and on its not having ended with a
+/// question, which a person may be answering; `false` means it has its result.
 pub async fn record_opened_pull_request(
     db: &DatabaseConnection,
     run_id: i64,
@@ -127,6 +128,7 @@ pub async fn record_opened_pull_request(
             )
             .filter(agent_run::Column::Id.eq(run_id))
             .filter(agent_run::Column::ResultPullRequestId.is_null())
+            .filter(agent_run::Column::Status.ne("asked"))
             .exec(&txn)
             .await
             .context("db: record the pull request an agent run opened")?;
@@ -377,6 +379,9 @@ pub async fn last_runs_on_issues(
     db: &impl ConnectionTrait,
     issue_ids: &[i64],
 ) -> Result<Vec<AgentRun>> {
+    if issue_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut last = sea_query::Query::select();
     last.expr(agent_run::Column::Id.max())
         .from(agent_run::Entity)
@@ -397,6 +402,9 @@ pub async fn last_pipelines_of_runs(
     run_ids: &[i64],
 ) -> Result<std::collections::HashMap<i64, i64>> {
     use crate::entities::agent_run_attempt::Column;
+    if run_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
     let attempts: Vec<(i64, Option<i64>)> = AttemptEntity::find()
         .select_only()
         .column(Column::RunId)

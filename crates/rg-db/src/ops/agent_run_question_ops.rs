@@ -71,6 +71,9 @@ pub async fn asked_by_run(db: &impl ConnectionTrait, run_id: i64) -> Result<Opti
 
 /// What each of the runs `run_ids` has asked.
 pub async fn asked_by_runs(db: &impl ConnectionTrait, run_ids: &[i64]) -> Result<Vec<Question>> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     QuestionEntity::find()
         .filter(Column::RunId.is_in(run_ids.iter().copied()))
         .filter(Column::Posted.is_not_null())

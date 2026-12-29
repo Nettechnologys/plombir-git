@@ -564,8 +564,8 @@ async fn end_transaction<T>(txn: DatabaseTransaction, done: Result<T>, what: &st
 ///
 /// Fail-closed: a pull request of an agent that the run does not name would
 /// pass the CI gate as anyone's. If the link cannot be written — another pull
-/// request of the same run won the race, or the write failed — the pull request
-/// is deleted again before anything (its `pull_request` pipeline, its
+/// request of the same run won the race, the run has asked a question instead, or
+/// the write failed — the pull request is deleted again before anything (its `pull_request` pipeline, its
 /// webhook) has seen it, and the caller gets the error.
 async fn link_to_agent_run(
     db: &DatabaseConnection,
@@ -575,7 +575,9 @@ async fn link_to_agent_run(
     let error = match rg_db::ops::agent_run_ops::record_opened_pull_request(db, run_id, pr.id).await
     {
         Ok(true) => return Ok(()),
-        Ok(false) => crate::error::conflict("this agent run already has its pull request"),
+        Ok(false) => crate::error::conflict(
+            "this agent run already has its pull request, or has ended with a question",
+        ),
         Err(error) => error.context("record the pull request an agent run opened"),
     };
     use rg_db::ops::pull_request_ops::PrDeletion;

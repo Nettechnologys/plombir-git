@@ -31,6 +31,9 @@ pub async fn list_by_issue(db: &DatabaseConnection, issue_id: i64) -> Result<Vec
 
 /// The comments `ids`, those that are still there, in no order.
 pub async fn find_by_ids(db: &impl ConnectionTrait, ids: &[i64]) -> Result<Vec<Comment>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     CommentEntity::find()
         .filter(issue_comment::Column::Id.is_in(ids.iter().copied()))
         .all(db)

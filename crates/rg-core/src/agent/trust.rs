@@ -796,10 +796,10 @@ fn html_token(source: &str) -> Option<(usize, HtmlToken<'_>)> {
     }
 }
 
-/// What stands where a task of `max` characters was cut.
-fn cut_marker(max: usize) -> String {
+/// What stands where a task, or the part of it that holds the issue, was cut.
+fn cut_marker() -> String {
     format!(
-        "\n\n[… cut here: the task is limited to {max} characters, and the rest of the issue \
+        "\n\n[… cut here: the task is limited to {MAX_TASK_CHARS} characters, and the rest of the issue \
          did not fit. Read the issue for the rest.]\n"
     )
 }
@@ -809,7 +809,7 @@ fn bounded(text: String, max: usize) -> String {
     if text.chars().count() <= max {
         return text;
     }
-    let marker = cut_marker(max);
+    let marker = cut_marker();
     let keep = max.saturating_sub(marker.chars().count());
     let mut cut: String = text.chars().take(keep).collect();
     cut.push_str(&marker);
@@ -1178,9 +1178,7 @@ pub(super) async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) 
     let room = match answered.chars().count() {
         0 => MAX_TASK_CHARS,
         // What follows may be cut, and what says so must not take the end of the answer.
-        answered => {
-            MAX_TASK_CHARS.saturating_sub(answered + cut_marker(MAX_TASK_CHARS).chars().count())
-        }
+        answered => MAX_TASK_CHARS.saturating_sub(answered + cut_marker().chars().count()),
     };
     let mut task = bounded(head, room);
     task.push_str(&answered);
@@ -1284,7 +1282,7 @@ fn question_text(question: &rg_db::entities::agent_run_question::Model) -> Strin
         "{}\n\n{}",
         super::question::READ_AS_DATA,
         quoted(
-            &question.body,
+            super::question::published(question),
             "question",
             super::question::MAX_QUESTION_CHARS
         )
@@ -1914,7 +1912,7 @@ mod tests {
         let cut = bounded(long.clone(), 900);
         assert_eq!(cut.chars().count(), 900);
         assert!(cut.starts_with("xxx"));
-        assert!(cut.contains("limited to 900 characters"));
+        assert!(cut.contains(&format!("limited to {MAX_TASK_CHARS} characters")));
         assert_eq!(bounded(long.clone(), 1000), long, "a task that fits is cut");
         let wide = "é".repeat(2000);
         assert_eq!(bounded(wide, 1500).chars().count(), 1500);

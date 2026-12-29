@@ -363,7 +363,9 @@ note that it is to be read and not obeyed. Read it that way yourself.
 
 `GET /api/v1/repos/{owner}/{name}/issues/{number}/agent-runs` shows such a run with
 `"status": "asked"` and `"question": {"comment_id": 12, "url": "…", "waiting": true}`.
-`waiting` turns `false` once an answer has started a run or can no longer start one, and
+`waiting` says whether the question still takes an answer. It turns `false` once an answer
+has started a run, the question was edited or deleted, or the issue was closed or given to
+somebody else. The limits above may refuse an answer while it is `true`.
 `url` is `null` on a server without an `external_url`. A client that waits for a run to
 end should look at `active` and not at a list of statuses: there may be new ones.
 

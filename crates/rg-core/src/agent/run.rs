@@ -949,6 +949,15 @@ pub(super) fn runnable_job(
     }))
 }
 
+/// The bot has nothing to run.
+pub(super) fn no_profile() -> Refusal {
+    Refusal::new(
+        "no_profile",
+        "I have no agent profile, so there is nothing for me to run. My owner can set one up \
+         under Settings → Agents.",
+    )
+}
+
 /// Every check of D6, in the order a person would want to hear about them.
 ///
 /// `Ok(Err(..))` is a refusal; `Err(..)` is a check that could not run, which
@@ -1010,10 +1019,7 @@ pub(super) async fn check_launch(
 
     // 4. A profile, switched on.
     let Some(saved) = saved else {
-        return Ok(Err(Refusal::new(
-            "no_profile",
-            "I have no agent profile, so there is nothing for me to run. My owner can set one up under Settings → Agents.",
-        )));
+        return Ok(Err(no_profile()));
     };
     if !saved.profile.enabled {
         return Ok(Err(Refusal::new(
@@ -1775,8 +1781,21 @@ async fn settle(
                     crate::issue::service::announce_comment(pools, &issue, &comment, asked).await;
                     return Ok(true);
                 }
-                // `recover` looks at the run again if it is still active.
-                super::question::Asking::Overtaken => return Ok(false),
+                // Most likely it has recorded a pull request meanwhile. If it is still to
+                // ask, `recover` comes back to it.
+                super::question::Asking::Overtaken => {
+                    let now = agent_run::Entity::find_by_id(run.id)
+                        .one(read)
+                        .await
+                        .context("db: read an agent run again")?;
+                    let Some(run) = now.filter(|run| run.active == Some(true)) else {
+                        return Ok(false);
+                    };
+                    match outcome_of(read, repo_root, &run, attempt.id, &pipeline).await? {
+                        Some(Outcome::Asked) | None => return Ok(false),
+                        Some(outcome) => outcome,
+                    }
+                }
                 super::question::Asking::NowhereToAsk => failed(
                     "the agent had a question, and its issue was closed before it could ask",
                     "",
