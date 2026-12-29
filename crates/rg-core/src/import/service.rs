@@ -2174,11 +2174,92 @@ fn resolve_imported_label_ids(
                 Some(id) => Some(Ok(id)),
                 None if failed() => None,
                 None => Some(Err(anyhow::anyhow!(
-                    "source issue references label {name:?}, but that label was not imported"
+                    "source object references label {name:?}, but that label was not imported"
                 ))),
             }
         })
         .collect()
+}
+
+/// Whether `names` contains any label absent from both `label_map` and
+/// `stats.labels_failed` (meaning the source's label catalog may have gained
+/// it after Step 2, or the name does not exist in the catalog).
+fn has_unknown_imported_label(
+    label_map: &HashMap<String, i64>,
+    names: &[String],
+    stats: &ImportStats,
+) -> bool {
+    names.iter().any(|name| {
+        names::id_of(label_map, name, stats.inventory.listed_labels()).is_none()
+            && !stats
+                .labels_failed
+                .iter()
+                .any(|failure| failure.source == *name)
+    })
+}
+
+/// Re-read GitLab's label catalog at most once when an issue or merge request
+/// references a label name absent from the initial Step 2 snapshot.
+#[allow(clippy::too_many_arguments)]
+async fn refresh_gitlab_labels_once(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    client: &GitLabClient,
+    project_path: &str,
+    importer: Importer,
+    label_map: &mut HashMap<String, i64>,
+    catalog_refreshed: &mut bool,
+    stats: &mut ImportStats,
+) -> Result<()> {
+    if *catalog_refreshed {
+        return Ok(());
+    }
+    *catalog_refreshed = true;
+    let fresh_labels = client.list_labels(project_path).await?;
+    importer_stands(db, importer, Some(repo_id)).await?;
+    let listed = stats.inventory.labels.get_or_insert_default();
+    let mut newly_listed: Vec<GitLabLabel> = Vec::new();
+    for label in fresh_labels {
+        if !listed.contains(&label.name) {
+            listed.push(label.name.clone());
+            newly_listed.push(label);
+        }
+    }
+    if !newly_listed.is_empty() {
+        let imported = import_gitlab_labels(db, repo_id, &newly_listed, stats).await?;
+        stats.labels_imported += imported;
+        *label_map = load_label_map(db, repo_id).await?;
+    }
+    Ok(())
+}
+
+const UNKNOWN_IMPORTED_LABEL: &str =
+    "references a label that is absent from the source label catalog";
+
+fn refuse_unknown_label_issue(iid: i64, error: &anyhow::Error, stats: &mut ImportStats) {
+    tracing::warn!(
+        issue_iid = iid,
+        error = %format!("{error:#}"),
+        "GitLab issue references a label absent from the source label catalog"
+    );
+    stats.issues_failed.push(ImportedObjectFailure {
+        source: format!("issue #{iid}"),
+        reason: UNKNOWN_IMPORTED_LABEL,
+    });
+    stats.inventory.refused_issues.push(iid);
+}
+
+fn refuse_unknown_label_mr(iid: i64, error: &anyhow::Error, stats: &mut ImportStats) {
+    tracing::warn!(
+        mr_iid = iid,
+        error = %format!("{error:#}"),
+        "GitLab merge request references a label absent from the source label catalog"
+    );
+    stats.prs_failed.push(ImportedObjectFailure {
+        source: format!("merge request !{iid}"),
+        reason: UNKNOWN_IMPORTED_LABEL,
+    });
+    stats.inventory.refused_pull_requests.push(iid);
 }
 
 /// The outcome of writing one imported issue or pull request.
@@ -2927,7 +3008,7 @@ async fn run_gitlab_import(
         .await?;
     }
 
-    let label_map = if task.import_labels {
+    let mut label_map = if task.import_labels {
         Some(load_label_map(db, repo_id).await?)
     } else {
         None
@@ -2970,6 +3051,7 @@ async fn run_gitlab_import(
         let here = Brought::read(db, &origin.source(repo_id), ObjectKind::Issue).await?;
         let mut pages = client.list_issues(&project_path);
         let mut listed = Listed::default();
+        let mut issues_catalog_refreshed = false;
         stats.inventory.issues = Some(Vec::new());
         while let Some(mut page) = pages.read_next().await? {
             page.retain(|issue| listed.is_new(issue.iid));
@@ -2979,6 +3061,26 @@ async fn run_gitlab_import(
                 .issues
                 .get_or_insert_default()
                 .extend(numbers);
+
+            if let Some(map) = label_map.as_mut() {
+                let any_unknown = page.iter().any(|issue| {
+                    here.get(&issue.iid.to_string()).is_none()
+                        && has_unknown_imported_label(map, &issue.labels, stats)
+                });
+                if any_unknown {
+                    refresh_gitlab_labels_once(
+                        db,
+                        repo_id,
+                        &client,
+                        &project_path,
+                        importer,
+                        map,
+                        &mut issues_catalog_refreshed,
+                        stats,
+                    )
+                    .await?;
+                }
+            }
 
             for issue in &page {
                 listed.done += 1;
@@ -2990,6 +3092,13 @@ async fn run_gitlab_import(
                     &mut stats.comments_failed,
                 ) {
                     continue;
+                }
+                if let Some(map) = label_map.as_ref() {
+                    if let Err(error) = resolve_imported_label_ids(Some(map), &issue.labels, stats)
+                    {
+                        refuse_unknown_label_issue(issue.iid, &error, stats);
+                        continue;
+                    }
                 }
                 let notes = client.list_issue_notes(&project_path, issue.iid).await?;
                 *stats.inventory.comments.get_or_insert(0) += notes.len();
@@ -3029,6 +3138,7 @@ async fn run_gitlab_import(
         };
         let mut pages = client.list_merge_requests(&project_path);
         let mut listed = Listed::default();
+        let mut mrs_catalog_refreshed = false;
         stats.inventory.pull_requests = Some(Vec::new());
         while let Some(mut page) = pages.read_next().await? {
             page.retain(|mr| listed.is_new(mr.iid));
@@ -3038,13 +3148,37 @@ async fn run_gitlab_import(
                 .pull_requests
                 .get_or_insert_default()
                 .extend(numbers);
+            if let Some(map) = label_map.as_mut() {
+                let any_unknown = page.iter().any(|mr| {
+                    here.get(&mr.iid.to_string()).is_none()
+                        && has_unknown_imported_label(map, &mr.labels, stats)
+                });
+                if any_unknown {
+                    refresh_gitlab_labels_once(
+                        db,
+                        repo_id,
+                        &client,
+                        &project_path,
+                        importer,
+                        map,
+                        &mut mrs_catalog_refreshed,
+                        stats,
+                    )
+                    .await?;
+                }
+            }
             if let Some(clone_url) = &clone_url {
                 bring_new_pull_heads(
                     task,
                     &patience,
                     clone_url,
                     page.iter()
-                        .filter(|mr| here.get(&mr.iid.to_string()).is_none())
+                        .filter(|mr| {
+                            here.get(&mr.iid.to_string()).is_none()
+                                && label_map.as_ref().is_none_or(|map| {
+                                    resolve_imported_label_ids(Some(map), &mr.labels, stats).is_ok()
+                                })
+                        })
                         .map(SourceHead::from)
                         .collect(),
                     &mut heads,
@@ -3067,6 +3201,12 @@ async fn run_gitlab_import(
                     &mut stats.comments_failed,
                 ) {
                     continue;
+                }
+                if let Some(map) = label_map.as_ref() {
+                    if let Err(error) = resolve_imported_label_ids(Some(map), &mr.labels, stats) {
+                        refuse_unknown_label_mr(mr.iid, &error, stats);
+                        continue;
+                    }
                 }
                 let mut discussions = client.list_mr_discussions(&project_path, mr.iid).await?;
                 count_gitlab_mr_threads(&mut stats.inventory, &discussions);
