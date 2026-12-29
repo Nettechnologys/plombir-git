@@ -13443,6 +13443,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let build_actions = &cfg.jobs["build"]
             .action_templates

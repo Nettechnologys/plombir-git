@@ -26079,6 +26079,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let steps = config.jobs["build"].steps.clone().unwrap();
         let path_env = format!(
@@ -26224,6 +26225,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let steps = config.jobs["build"].steps.clone().unwrap();
         let path_env = format!(
@@ -26450,10 +26452,19 @@ jobs:
         };
         let event_ci = event_wf.to_ci_config(&event_ctx);
         let ship = &event_ci.jobs["ship"];
+        let empty_variant = MatrixVariant {
+            name: String::new(),
+            variables: Default::default(),
+            data: Default::default(),
+            coordinates: Default::default(),
+            types: Default::default(),
+            refused: None,
+            budget: Budget::new(),
+        };
         let resolved_ship = resolve_action_job_fields(
             "ship",
             ship,
-            &MatrixVariant::empty(),
+            &empty_variant,
             &event_ctx.ref_name,
             &event_ctx.event,
             &event_ctx.sha,
@@ -26475,9 +26486,12 @@ jobs:
         let rendered_name = render_action_template(
             "ship",
             "artifact name",
-            up_tpl.name.as_ref().expect("templated artifact name"),
+            up_tpl
+                .artifact_name
+                .as_ref()
+                .expect("templated artifact name"),
             &ActionTemplateContext {
-                variant: &MatrixVariant::empty(),
+                variant: &empty_variant,
                 ref_name: &event_ctx.ref_name,
                 event: &event_ctx.event,
                 sha: &event_ctx.sha,
@@ -26648,6 +26662,7 @@ jobs:
                 event_schedule: None,
                 head_ref: String::new(),
                 base_ref: String::new(),
+                event_payload: None,
             })
         };
 
