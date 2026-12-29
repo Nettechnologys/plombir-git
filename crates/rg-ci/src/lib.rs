@@ -25661,6 +25661,7 @@ on: push
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         target: [a, b]
     steps:
@@ -25693,7 +25694,7 @@ jobs:
         let has_line = |log: &str, expected: &str| log.lines().any(|line| line == expected);
         for job in jobs {
             let text = job.log.unwrap_or_default();
-            if job.name.contains("a") {
+            if job.name.contains("target=a") {
                 saw_a = true;
                 assert_eq!(job.status, "failed", "{text}");
                 assert!(has_line(&text, "recovery-ran-a"), "{text}");
