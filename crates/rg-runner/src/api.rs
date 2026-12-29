@@ -1010,7 +1010,6 @@ impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
             self.restore_versioned(&key, &[], paths, false)
                 .await
                 .map(|hit| hit.is_some())
-                .map_err(|error| format!("{error:#}"))
         })
     }
 
@@ -1035,6 +1034,7 @@ impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
                 &version,
                 lookup_only,
                 self.workspace,
+                self.packing.most,
             )
             .await
             .map_err(|error| format!("{error:#}"))
@@ -1370,31 +1370,8 @@ pub async fn restore_cache(
     }
     let spool = cache_download_spool_path(workspace);
     let spool_outcome = spool_response_body(response, &spool, "cache").await;
-    let workspace = workspace.to_path_buf();
     let unpack_outcome = match spool_outcome {
-        Ok(_) => {
-            let spool_path = spool.clone();
-            match tokio::task::spawn_blocking(move || {
-                let file = std::fs::File::open(&spool_path).with_context(|| {
-                    format!(
-                        "failed to open cache download spool `{}`",
-                        spool_path.display()
-                    )
-                })?;
-                rg_process::workspace_archive::unpack_into(
-                    std::io::BufReader::new(file),
-                    &workspace,
-                )
-                .context("unpack job cache")
-            })
-            .await
-            {
-                Ok(inner) => inner,
-                Err(error) => Err(anyhow::anyhow!(
-                    "unpacking the cache archive panicked: {error}"
-                )),
-            }
-        }
+        Ok(_) => unpack_downloaded_cache(&spool, workspace, None).await,
         Err(error) => Err(error),
     };
     remove_download_spool(&spool, job_id, "cache").await;
@@ -1416,6 +1393,7 @@ pub async fn restore_cache_versioned(
     version: &str,
     lookup_only: bool,
     workspace: &std::path::Path,
+    most: Option<u64>,
 ) -> Result<Option<rg_process::ci_steps::CacheRestoreOutcome>> {
     let job = job.into();
     let job_id = job.id;
@@ -1467,31 +1445,8 @@ pub async fn restore_cache_versioned(
         }
         let spool = cache_download_spool_path(workspace);
         let spool_outcome = spool_response_body(response, &spool, "cache").await;
-        let workspace = workspace.to_path_buf();
         let unpack_outcome = match spool_outcome {
-            Ok(_) => {
-                let spool_path = spool.clone();
-                match tokio::task::spawn_blocking(move || {
-                    let file = std::fs::File::open(&spool_path).with_context(|| {
-                        format!(
-                            "failed to open cache download spool `{}`",
-                            spool_path.display()
-                        )
-                    })?;
-                    rg_process::workspace_archive::unpack_into(
-                        std::io::BufReader::new(file),
-                        &workspace,
-                    )
-                    .context("unpack job cache")
-                })
-                .await
-                {
-                    Ok(inner) => inner,
-                    Err(error) => Err(anyhow::anyhow!(
-                        "unpacking the cache archive panicked: {error}"
-                    )),
-                }
-            }
+            Ok(_) => unpack_downloaded_cache(&spool, workspace, most).await,
             Err(error) => Err(error),
         };
         remove_download_spool(&spool, job_id, "cache").await;
@@ -1522,6 +1477,35 @@ pub async fn restore_cache_versioned(
 /// mid-transfer disconnect from a valid short tar: a truncated tar looks like a
 /// short-but-valid one to `unpack`, silently omitting the entries that never
 /// arrived.
+async fn unpack_downloaded_cache(
+    spool: &std::path::Path,
+    workspace: &std::path::Path,
+    most: Option<u64>,
+) -> Result<()> {
+    let stopping = StopOnDrop::default();
+    let stop = stopping.stop();
+    let workspace = workspace.to_path_buf();
+    let spool_path = spool.to_path_buf();
+    rg_process::work_lock::run_blocking(move || {
+        let file = std::fs::File::open(&spool_path).with_context(|| {
+            format!(
+                "failed to open cache download spool {}",
+                spool_path.display()
+            )
+        })?;
+        let mut budget = rg_process::artifact_files::UnpackBudget::for_step(most);
+        rg_process::workspace_archive::unpack_cache(
+            std::io::BufReader::new(file),
+            &workspace,
+            &mut budget,
+            &stop,
+        )
+        .context("unpack job cache")
+    })
+    .await
+    .context("unpacking the cache archive panicked")?
+}
+
 async fn spool_response_body(
     response: reqwest::Response,
     spool: &std::path::Path,
@@ -1619,8 +1603,9 @@ fn pack_cache_archive(
     let file = std::fs::File::create(archive)
         .with_context(|| format!("failed to create the cache archive `{}`", archive.display()))?;
     let file = rg_process::archive_limit::Limited::new(file, most);
-    let mut builder =
-        rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
+    let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?
+        .for_cache()
+        .stopped_by(stop);
     let kept = builder
         .append_declared(paths)
         .context("failed to add to the cache archive")?;

@@ -2072,6 +2072,16 @@ impl BuiltInRun {
             .iter()
             .filter(|action| action.after == done);
         for action in here {
+            if matches!(
+                action.does,
+                BuiltIn::Cache { .. } | BuiltIn::CacheSave { .. } | BuiltIn::CacheRestore { .. }
+            ) && !self.notices.iter().any(|n| n.contains("CI cache excludes"))
+            {
+                self.say(
+                    action,
+                    "WARNING: CI cache excludes the workspace .git directory on save and restore.",
+                );
+            }
             let mut outputs = BTreeMap::new();
             let room = Room::new();
             let runtime = RuntimeContext {
@@ -2602,7 +2612,7 @@ async fn eval_step_condition_async(
     let workspace = workspace.to_path_buf();
     let stopping = crate::packing::StopOnDrop::default();
     let stop = stopping.stop();
-    tokio::task::spawn_blocking(move || {
+    crate::work_lock::run_blocking(move || {
         evaluate_step_condition_with_workspace(
             &condition,
             &context,
@@ -2653,7 +2663,7 @@ async fn eval_cache_inputs(
     let stopping = crate::packing::StopOnDrop::default();
     let stop = stopping.stop();
 
-    let (key, restore_keys, paths) = tokio::task::spawn_blocking(move || {
+    let (key, restore_keys, paths) = crate::work_lock::run_blocking(move || {
         let mut calls_left = crate::hash_files::MAX_HASH_CALLS_PER_STEP;
         let eval_text =
             |tpl: &str, is_key: bool, calls_left: &mut usize| -> Result<String, String> {

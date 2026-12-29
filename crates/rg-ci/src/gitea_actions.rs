@@ -8280,7 +8280,7 @@ impl GiteaWorkflow {
                     for text in step.with.values_mut() {
                         if workflow_expressions(text)
                             .iter()
-                            .any(|expr| !supported_run_expression(expr))
+                            .any(|expr| expr.contains("inputs.") && !supported_run_expression(expr))
                         {
                             *text = context_in_text(text, "inputs.", literal).map_err(at)?;
                         }
@@ -8394,10 +8394,9 @@ impl GiteaWorkflow {
             for step in &mut job.steps {
                 if step.uses.as_deref().is_some_and(is_cache) {
                     for text in step.with.values_mut() {
-                        if workflow_expressions(text)
-                            .iter()
-                            .any(|expr| !supported_run_expression(expr))
-                        {
+                        if workflow_expressions(text).iter().any(|expr| {
+                            expr.contains("github.event.inputs.") && !supported_run_expression(expr)
+                        }) {
                             *text = context_in_text(text, "github.event.inputs.", literal)
                                 .map_err(at)?;
                         }

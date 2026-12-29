@@ -1373,12 +1373,31 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         kept.into_iter().flatten().flatten(),
                     );
                     let mut cache_was_there = false;
-                    if let Some((key, _)) = &cache {
-                        match restore_cache(
-                            client, server, runner_id, claimed, token, key, &workspace,
-                        )
-                        .await
-                        {
+                    if let Some((key, paths)) = &cache {
+                        let restored = if job.steps.is_some() {
+                            let version = rg_process::kept_files::cache_paths_version(paths);
+                            crate::api::restore_cache_versioned(
+                                client,
+                                server,
+                                runner_id,
+                                claimed,
+                                token,
+                                key,
+                                &[],
+                                &version,
+                                false,
+                                &workspace,
+                                job.archive_most(),
+                            )
+                            .await
+                            .map(|hit| hit.is_some())
+                        } else {
+                            restore_cache(
+                                client, server, runner_id, claimed, token, key, &workspace,
+                            )
+                            .await
+                        };
+                        match restored {
                             Ok(found) => cache_was_there = found,
                             Err(error) => tracing::warn!(
                                 job_id = job.job_id,
@@ -1577,12 +1596,12 @@ pub async fn run_jobs_until_shutdown_checking_every(
                             (exit_code, log)
                         }
                     };
-                    let execution = rg_process::work_lock::WorkLock::new(processes.clone(), ())
-                        .scope(rg_process::with_file_held_by_children(
-                            processes,
-                            // On the heap: the whole cycle is one future.
-                            Box::pin(run),
-                        ));
+                    let work = rg_process::work_lock::WorkLock::new(processes.clone(), ());
+                    let execution = work.clone().scope(rg_process::with_file_held_by_children(
+                        processes,
+                        // On the heap: the whole cycle is one future.
+                        Box::pin(run),
+                    ));
                     let bounded = async {
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(timeout_seconds),
@@ -1631,6 +1650,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         job_liveness(client, server, runner_id, claimed, token)
                     })
                     .await;
+                    work.drain().await;
 
                     // It has run, whatever becomes of its cache. When an
                     // end-of-job artifact still has to be published, defer
@@ -1711,6 +1731,9 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         Some(said) => format!("[plombir-git-runner] {said}\n{log}"),
                         None => log,
                     };
+                    if cache.is_some() || !taken.caches.is_empty() {
+                        log.push_str("\nWARNING: CI cache excludes the workspace .git directory on save and restore.\n");
+                    }
                     if exit_code == 0 {
                         if let Some(problem) = &cache_problem {
                             if !log.is_empty() {

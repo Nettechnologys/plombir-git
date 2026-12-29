@@ -92,6 +92,7 @@ impl Kept {
 
 /// A `tar` writer whose entries can only come from inside one workspace.
 pub struct WorkspaceArchive<W: Write> {
+    cache: bool,
     builder: tar::Builder<Stoppable<W>>,
     /// The workspace with every symlink resolved — the prefix a declared
     /// path's own resolution has to stay under.
@@ -143,6 +144,7 @@ impl<W: Write> WorkspaceArchive<W> {
             symlinks: std::collections::HashSet::new(),
             #[cfg(unix)]
             declared: std::collections::HashMap::new(),
+            cache: false,
             include_hidden: true,
             has_files: false,
             skipped_hidden: false,
@@ -150,6 +152,11 @@ impl<W: Write> WorkspaceArchive<W> {
     }
 
     /// Give up, with an error, once `stop` says so.
+    pub fn for_cache(mut self) -> Self {
+        self.cache = true;
+        self
+    }
+
     pub fn stopped_by(mut self, stop: &Stop) -> Self {
         self.builder.get_mut().stop = stop.clone();
         self
@@ -276,6 +283,9 @@ impl<W: Write> WorkspaceArchive<W> {
         relative: &Path,
         sifting: Option<Sifting<'_>>,
     ) -> io::Result<bool> {
+        if self.cache && root_git(relative) {
+            return Ok(false);
+        }
         if !self.include_hidden && crate::kept_paths::has_hidden_component(relative) {
             match self.root.find(relative, &names_of(&self.workspace)) {
                 Ok(held::Found::Directory(_) | held::Found::File(_)) => {
@@ -421,6 +431,9 @@ impl<W: Write> WorkspaceArchive<W> {
                 continue;
             }
             let path = path.join(&name);
+            if self.cache && root_git(&path) {
+                continue;
+            }
             let Ok(stat) = directory.stat(&name) else {
                 continue;
             };
@@ -506,13 +519,16 @@ impl<W: Write> WorkspaceArchive<W> {
                 &format!("a symlink resolves it to `{}`", source.display()),
             ));
         }
+        if self.cache && root_git(relative) {
+            return Ok(false);
+        }
         if !self.include_hidden && crate::kept_paths::has_hidden_component(relative) {
             self.skipped_hidden = true;
             return Ok(false);
         }
         let metadata = std::fs::metadata(&source)?;
         if metadata.is_dir() {
-            if self.include_hidden {
+            if self.include_hidden && !self.cache {
                 self.builder.append_dir_all(relative, &source)?;
                 self.has_files = true;
             } else {
@@ -536,7 +552,10 @@ impl<W: Write> WorkspaceArchive<W> {
             self.builder.get_ref().stop.check()?;
             let entry = entry?;
             let name = entry.file_name();
-            if crate::kept_paths::is_hidden_name(&name) {
+            if self.cache && root_git(&relative.join(&name)) {
+                continue;
+            }
+            if !self.include_hidden && crate::kept_paths::is_hidden_name(&name) {
                 self.skipped_hidden = true;
                 continue;
             }
@@ -627,7 +646,6 @@ pub fn unpack_into<R: Read>(reader: R, destination: &Path) -> io::Result<()> {
 /// Unpack what is in the directory `root` of a downloaded artifact archive into
 /// `into` inside `workspace`, enforcing strict artifact security and resource
 /// limits (`budget`, `stop`, symlink containment, entry type allowlist).
-#[cfg(unix)]
 pub(crate) fn unpack_artifact_part<R: Read>(
     reader: R,
     root: &Path,
@@ -635,6 +653,46 @@ pub(crate) fn unpack_artifact_part<R: Read>(
     into: &Path,
     budget: &mut crate::artifact_files::UnpackBudget,
     stop: &Stop,
+) -> io::Result<()> {
+    unpack_part(reader, root, workspace, into, budget, stop, false)
+}
+
+pub fn unpack_cache<R: Read>(
+    reader: R,
+    workspace: &Path,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+) -> io::Result<()> {
+    std::fs::create_dir_all(workspace)?;
+    unpack_part(
+        reader,
+        Path::new(""),
+        workspace,
+        Path::new(""),
+        budget,
+        stop,
+        true,
+    )
+}
+
+fn root_git(path: &Path) -> bool {
+    path.components()
+        .find_map(|part| match part {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+}
+
+#[cfg(unix)]
+fn unpack_part<R: Read>(
+    reader: R,
+    root: &Path,
+    workspace: &Path,
+    into: &Path,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+    cache: bool,
 ) -> io::Result<()> {
     let workspace = workspace.canonicalize()?;
     let beside = crate::job_directory::unpacked_beside(&workspace);
@@ -646,7 +704,8 @@ pub(crate) fn unpack_artifact_part<R: Read>(
         let (unpacked, moved) = (beside.join("unpacked"), beside.join("moved"));
         std::fs::create_dir(&unpacked)?;
         std::fs::create_dir(&moved)?;
-        let from = unpack_tar_artifact(reader, &unpacked, root, MOST_CLOSED, budget, stop)?;
+        let from = unpack_tar_artifact(reader, &unpacked, root, MOST_CLOSED, budget, stop, cache)?;
+        stop.check()?;
         let laid = if into.as_os_str().is_empty() {
             from
         } else {
@@ -671,15 +730,16 @@ pub(crate) fn unpack_artifact_part<R: Read>(
 }
 
 #[cfg(not(unix))]
-pub(crate) fn unpack_artifact_part<R: Read>(
+fn unpack_part<R: Read>(
     reader: R,
     root: &Path,
     workspace: &Path,
     into: &Path,
     budget: &mut crate::artifact_files::UnpackBudget,
     stop: &Stop,
+    cache: bool,
 ) -> io::Result<()> {
-    unpack_artifact_part_portable(reader, root, workspace, into, budget, stop)
+    unpack_portable(reader, root, workspace, into, budget, stop, cache)
 }
 
 /// Platform-independent artifact unpacker used on non-Unix platforms (and
@@ -690,6 +750,7 @@ pub(crate) fn unpack_artifact_part<R: Read>(
 /// entries straight into `workspace/into` without re-packing via `tar::Builder`,
 /// preserving hard links and enforcing `budget` and `stop` on every entry.
 #[cfg(any(not(unix), test))]
+#[cfg(test)]
 pub(crate) fn unpack_artifact_part_portable<R: Read>(
     reader: R,
     root: &Path,
@@ -698,6 +759,19 @@ pub(crate) fn unpack_artifact_part_portable<R: Read>(
     budget: &mut crate::artifact_files::UnpackBudget,
     stop: &Stop,
 ) -> io::Result<()> {
+    unpack_portable(reader, root, workspace, into, budget, stop, false)
+}
+
+#[cfg(any(not(unix), test))]
+fn unpack_portable<R: Read>(
+    reader: R,
+    root: &Path,
+    workspace: &Path,
+    into: &Path,
+    budget: &mut crate::artifact_files::UnpackBudget,
+    stop: &Stop,
+    cache: bool,
+) -> io::Result<()> {
     let workspace = workspace.canonicalize()?;
     let beside = crate::job_directory::unpacked_beside(&workspace);
     crate::job_directory::remove(&beside)?;
@@ -705,7 +779,8 @@ pub(crate) fn unpack_artifact_part_portable<R: Read>(
     let lay = || {
         let unpacked = beside.join("unpacked");
         std::fs::create_dir(&unpacked)?;
-        let from = unpack_tar_artifact(reader, &unpacked, root, MOST_CLOSED, budget, stop)?;
+        let from = unpack_tar_artifact(reader, &unpacked, root, MOST_CLOSED, budget, stop, cache)?;
+        stop.check()?;
         let (target_dir, created_leaf) = ensure_portable_target_dir(&workspace, into)?;
         let saved_root_perms = if created_leaf && !into.as_os_str().is_empty() {
             temporarily_open_dir(&from)?
@@ -1068,6 +1143,7 @@ fn unpack_tar_artifact(
     most_closed: usize,
     budget: &mut crate::artifact_files::UnpackBudget,
     stop: &Stop,
+    cache: bool,
 ) -> io::Result<PathBuf> {
     const OPEN: u32 = 0o700;
     let reader = StoppableReader {
@@ -1124,6 +1200,10 @@ fn unpack_tar_artifact(
             ));
         }
         let path = plain(&raw_path);
+        if cache && root_git(&path) {
+            tracing::warn!("skipping .git in CI cache archive");
+            continue;
+        }
         #[cfg(windows)]
         for part in path.components() {
             if let Component::Normal(name) = part {
@@ -1140,7 +1220,9 @@ fn unpack_tar_artifact(
         }
         if entry_type.is_symlink() {
             let target = entry.link_name()?.unwrap_or_default().into_owned();
-            check_symlink_target(&path, &target, root)?;
+            if !cache {
+                check_symlink_target(&path, &target, root)?;
+            }
             if entry.unpack_in(destination)? {
                 brought.note(destination, &path);
             }
@@ -2565,5 +2647,133 @@ mod tests {
                 ("dist/inner/z.txt".to_string(), b"beside it".to_vec()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::artifact_files::UnpackBudget;
+
+    #[test]
+    fn cache_does_not_transfer_git_or_exceed_the_download_budget() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        for (dir, bytes) in [(&src, "before"), (&dst, "after")] {
+            std::fs::create_dir(dir.path().join(".git")).unwrap();
+            std::fs::write(dir.path().join(".git/config"), bytes).unwrap();
+        }
+        std::fs::write(src.path().join(".lock"), b"1234").unwrap();
+        let archive = |cache: bool| {
+            let mut out = WorkspaceArchive::new(src.path(), Vec::new()).unwrap();
+            if cache {
+                out = out.for_cache();
+            }
+            out.append_declared(&[".".into()]).unwrap();
+            out.finish().unwrap()
+        };
+        let packed = archive(true);
+        assert!(tar::Archive::new(&packed[..])
+            .entries()
+            .unwrap()
+            .all(|e| !root_git(&e.unwrap().path().unwrap())));
+        let stop = Stop::default();
+        for bytes in [&packed, &archive(false)] {
+            unpack_cache(
+                &bytes[..],
+                dst.path(),
+                &mut UnpackBudget::for_step(None),
+                &stop,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read(dst.path().join(".git/config")).unwrap(),
+                b"after"
+            );
+            assert_eq!(std::fs::read(dst.path().join(".lock")).unwrap(), b"1234");
+        }
+        let mut budget = UnpackBudget::for_step(Some(3));
+        assert!(unpack_cache(&packed[..], dst.path(), &mut budget, &stop)
+            .unwrap_err()
+            .to_string()
+            .contains("size limit"));
+        let mut budget = UnpackBudget::for_step(None);
+        budget.entries_left = 0;
+        assert!(unpack_cache(&packed[..], dst.path(), &mut budget, &stop)
+            .unwrap_err()
+            .to_string()
+            .contains("entries"));
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::Fifo);
+        tar.append_data(&mut header, "pipe", io::empty()).unwrap();
+        let archive = tar.into_inner().unwrap();
+        assert!(unpack_cache(
+            &archive[..],
+            dst.path(),
+            &mut UnpackBudget::for_step(None),
+            &stop
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported"));
+    }
+
+    #[tokio::test]
+    async fn cache_cleanup_waits_for_canceled_unpack() {
+        let workspace = tempfile::tempdir().unwrap();
+        let target = workspace.path().to_owned();
+        let work = crate::work_lock::WorkLock::new(None, ());
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (resume, go) = std::sync::mpsc::channel();
+        let caller = tokio::spawn(work.clone().scope(async move {
+            let stopping = crate::packing::StopOnDrop::default();
+            let stop = stopping.stop();
+            crate::work_lock::run_blocking(move || {
+                let mut tar = tar::Builder::new(Vec::new());
+                let mut header = tar::Header::new_gnu();
+                header.set_mode(0o644);
+                header.set_size(65536);
+                tar.append_data(&mut header, "payload", io::repeat(1).take(65536))
+                    .unwrap();
+                let mut bytes = io::Cursor::new(tar.into_inner().unwrap());
+                let mut entered = Some(entered);
+                let read = move |buf: &mut [u8]| {
+                    if bytes.position() >= 512 {
+                        if let Some(entered) = entered.take() {
+                            let _ = entered.send(());
+                            go.recv().unwrap();
+                        }
+                    }
+                    bytes.read(buf)
+                };
+                struct Reader<F>(F);
+                impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for Reader<F> {
+                    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                        (self.0)(buf)
+                    }
+                }
+                unpack_cache(
+                    Reader(read),
+                    &target,
+                    &mut UnpackBudget::for_step(None),
+                    &stop,
+                )
+            })
+            .await
+        }));
+        started.await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), work.drain())
+                .await
+                .is_err()
+        );
+        resume.send(()).unwrap();
+        work.drain().await;
+        assert!(!workspace.path().join("payload").exists());
     }
 }

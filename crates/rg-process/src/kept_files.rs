@@ -207,35 +207,8 @@ pub fn cache_paths_version(paths: &[String]) -> String {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let (negated, body) = match trimmed.strip_prefix('!') {
-                Some(rest) => {
-                    has_negation = true;
-                    (true, rest.trim())
-                }
-                None => (false, trimmed),
-            };
-            if body.is_empty() {
-                continue;
-            }
-            let mut canonical = body;
-            while let Some(rest) = canonical.strip_prefix("./") {
-                canonical = rest;
-            }
-            let canonical = canonical.trim_end_matches('/');
-            let canonical = if canonical.is_empty() {
-                if body.starts_with('~') {
-                    "~"
-                } else {
-                    "."
-                }
-            } else {
-                canonical
-            };
-            if negated {
-                normalized.push(format!("!{canonical}"));
-            } else {
-                normalized.push(canonical.to_owned());
-            }
+            has_negation |= trimmed.starts_with('!');
+            normalized.push(crate::kept_paths::canonical_cache_line(trimmed));
         }
     }
     if !has_negation {

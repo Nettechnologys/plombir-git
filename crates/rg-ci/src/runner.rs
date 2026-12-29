@@ -2475,6 +2475,12 @@ impl PipelineRunner {
         // is reading the job log, not the server's. Collected here and appended
         // to the job output below.
         let mut cache_notices: Vec<String> = Vec::new();
+        if cache.is_some() {
+            cache_notices.push(
+                "WARNING: CI cache excludes the workspace .git directory on save and restore."
+                    .to_owned(),
+            );
+        }
         // The same goes for a variable the job set and does not get. Refusing
         // the pipeline over `env: CI: true` or `LANG` would break files that are
         // common in the wild (card_a79579f79c29), so the variable is dropped and
@@ -3602,6 +3608,7 @@ impl PipelineRunner {
     }
 
     async fn prepare_workspace(&self) -> Result<()> {
+        rg_process::work_lock::WorkLock::drain_current().await;
         let pipeline = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
             .await?
             .context("pipeline not found while preparing workspace")?;
@@ -3661,6 +3668,7 @@ impl PipelineRunner {
     }
 
     async fn cleanup_workspace(&self) -> Result<()> {
+        rg_process::work_lock::WorkLock::drain_current().await;
         // The repository may be gone, and its pipelines leave a workspace all the same.
         let directory = self.directory().await.ok();
         let workspace = self.workspace_path();
@@ -3733,6 +3741,11 @@ impl PipelineRunner {
         }
         let workspace = self.workspace_path();
         let expected = entry.sha256.clone();
+        let stopping = StopOnDrop::default();
+        let stop = stopping.stop();
+        let mut budget = rg_process::artifact_files::UnpackBudget::for_step(
+            self.storage_limits.ci_archive_max_bytes,
+        );
         let restored = run_blocking_archive_work("restoring CI cache archive", move || {
             if !archive.exists() {
                 return Ok(false);
@@ -3741,7 +3754,7 @@ impl PipelineRunner {
             // it was saved before unpacking it into the workspace — a poisoned or
             // corrupted cache must never inject files into the build. Legacy entries
             // carry no digest and are restored without this guard.
-            let digest = hash_archive(&archive, &Stop::default())
+            let digest = hash_archive(&archive, &stop)
                 .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
             if let Some(expected) = expected.as_deref() {
                 if digest != expected {
@@ -3752,13 +3765,14 @@ impl PipelineRunner {
             }
             let file = std::fs::File::open(&archive)
                 .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
-            rg_process::workspace_archive::unpack_into(file, &workspace).with_context(|| {
-                format!(
-                    "failed to unpack CI cache archive `{}` into workspace `{}`",
-                    archive.display(),
-                    workspace.display()
-                )
-            })?;
+            rg_process::workspace_archive::unpack_cache(file, &workspace, &mut budget, &stop)
+                .with_context(|| {
+                    format!(
+                        "failed to unpack CI cache archive `{}` into workspace `{}`",
+                        archive.display(),
+                        workspace.display()
+                    )
+                })?;
             Ok(true)
         })
         .await?;
@@ -3840,11 +3854,16 @@ impl PipelineRunner {
         if !lookup_only {
             let workspace = self.workspace_path();
             let expected = entry.sha256.clone();
+            let stopping = StopOnDrop::default();
+            let stop = stopping.stop();
+            let mut budget = rg_process::artifact_files::UnpackBudget::for_step(
+                self.storage_limits.ci_archive_max_bytes,
+            );
             let restored = run_blocking_archive_work("restoring CI cache archive", move || {
                 if !archive.exists() {
                     return Ok(false);
                 }
-                let digest = hash_archive(&archive, &Stop::default())
+                let digest = hash_archive(&archive, &stop)
                     .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
                 if let Some(expected) = expected.as_deref() {
                     if digest != expected {
@@ -3856,15 +3875,14 @@ impl PipelineRunner {
                 }
                 let file = std::fs::File::open(&archive)
                     .map_err(|error| cache_path_error("CI cache archive", &archive, &error))?;
-                rg_process::workspace_archive::unpack_into(file, &workspace).with_context(
-                    || {
-                        format!(
-                            "failed to unpack CI cache archive `{}` into workspace `{}`",
-                            archive.display(),
-                            workspace.display()
-                        )
-                    },
-                )?;
+                rg_process::workspace_archive::unpack_cache(file, &workspace, &mut budget, &stop)
+                    .with_context(|| {
+                    format!(
+                        "failed to unpack CI cache archive `{}` into workspace `{}`",
+                        archive.display(),
+                        workspace.display()
+                    )
+                })?;
                 Ok(true)
             })
             .await?;
@@ -3982,8 +4000,9 @@ impl PipelineRunner {
         let file = std::fs::File::create(temporary)
             .map_err(|error| cache_path_error("CI cache archive", temporary, &error))?;
         let file = Limited::new(file, most);
-        let mut builder =
-            rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?.stopped_by(stop);
+        let mut builder = rg_process::workspace_archive::WorkspaceArchive::new(workspace, file)?
+            .for_cache()
+            .stopped_by(stop);
         let kept = builder.append_declared(paths).with_context(|| {
             format!(
                 "failed to add to CI cache archive `{}`",
@@ -4842,7 +4861,7 @@ mod tests {
         for (function, blocking_calls) in [
             (
                 "restore_cache_entry",
-                &["hash_archive", "workspace_archive::unpack_into"] as &[&str],
+                &["hash_archive", "workspace_archive::unpack_cache"] as &[&str],
             ),
             ("pack_cache", &["pack_cache_archive", "hash_archive"]),
             ("pack_artifact", &["pack_archive_from"]),
