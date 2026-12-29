@@ -756,7 +756,7 @@ async fn look_alike_branches(db: &rg_db::DatabaseConnection, dir: &tempfile::Tem
         let repo_id = create_private_repo(base, &token, &project).await;
         let repo = format!("{base}/api/v1/repos/{owner}/{project}");
         // No runner takes the jobs, so every pipeline stays as it was started.
-        commit(
+        let created = commit(
             &repo,
             &token,
             "main",
@@ -801,6 +801,10 @@ async fn look_alike_branches(db: &rg_db::DatabaseConnection, dir: &tempfile::Tem
             }
         };
 
+        // What a push sets off may come after what the next one does.
+        for branch in [name, double] {
+            started(format!("refs/heads/{branch}"), created.clone()).await;
+        }
         let reviewed = commit(&repo, &token, name, "good.txt", "reviewed").await;
         let pull = send(
             &format!("{repo}/pulls"),
