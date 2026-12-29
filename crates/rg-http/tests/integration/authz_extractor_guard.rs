@@ -463,6 +463,13 @@ const WORKSPACE_FUNCTION_SIGNED_OFF: &[(&str, &str, &str)] = &[
          before it builds a merge group",
     ),
     (
+        "rg-core/src/release/service.rs",
+        "require_live_repo_write",
+        "re-verifies that the actor still holds write access to the live repository under the \
+         repository row lock inside the release publication and update transaction (after Git tag \
+         checks complete), where HTTP extractors cannot run",
+    ),
+    (
         "rg-core/src/branch_protection/service.rs",
         "tally_approvals",
         "filters approvals before counting them — the subject is each approver, not the caller — \

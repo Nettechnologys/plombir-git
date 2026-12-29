@@ -1436,3 +1436,245 @@ jobs:
 
     ext_server.abort();
 }
+
+/// M1 + H2:
+/// - Multiple `on: release` workflows with different `types:` (`[created]` vs
+///   bare `on: release`) each receive their own matched `github.event.action`
+///   (`"created"` vs `"published"`), while a non-matching `[prereleased]`
+///   workflow is not triggered.
+/// - Retrying that release pipeline selects the same two workflows with the
+///   same per-workflow `action` values and still skips `[prereleased]`.
+/// - A collaborator with `RepoWrite` who is NOT on a protected tag's allowlist
+///   can still edit text on an already-published release without tag rights,
+///   but cannot publish a draft on that protected tag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_per_workflow_action_retry_and_published_edit_without_tag_permission() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let (db, _db_dir) = setup_test_db().await;
+    let repo_dir = tempfile::tempdir().unwrap();
+    let ci_engine: std::sync::Arc<dyn rg_core::ci::CiTrigger> =
+        std::sync::Arc::new(rg_ci::CiEngine::new());
+    let mut state = crate::common::build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    state.ci_engine = ci_engine;
+    state.external_runners = true;
+    let tracker = state.delivery_tracker.clone();
+
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    crate::common::wait_for_listener(&addr.to_string()).await;
+
+    let (owner_jwt, owner_id) =
+        crate::common::register_full(&base, "relact", "relact@example.com").await;
+    let (collab_jwt, _) =
+        crate::common::register_full(&base, "relcollab", "relcollab@example.com").await;
+    let repo_id = crate::common::create_repo(&base, &owner_jwt, "rel-act-repo").await;
+    let repo_url = format!("{base}/api/v1/repos/relact/rel-act-repo");
+    let client = reqwest::Client::new();
+
+    // Grant collaborator write access to the repo.
+    let add_collab = client
+        .post(format!("{repo_url}/collaborators"))
+        .bearer_auth(&owner_jwt)
+        .json(&serde_json::json!({ "username": "relcollab", "permission": "write" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        add_collab.status().is_success(),
+        "{}",
+        add_collab.text().await.unwrap()
+    );
+
+    let wf_created = "on:\n  release:\n    types: [created]\njobs:\n  on_created:\n    if: github.event.action == 'created'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo created\n";
+    let wf_bare = "on: release\njobs:\n  on_bare:\n    if: github.event.action == 'published'\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo bare\n";
+    let wf_pre = "on:\n  release:\n    types: [prereleased]\njobs:\n  on_pre:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo pre\n";
+    for (path, content) in [
+        (".github/workflows/created.yml", wf_created),
+        (".github/workflows/bare.yml", wf_bare),
+        (".github/workflows/pre.yml", wf_pre),
+    ] {
+        let resp = client
+            .post(format!("{repo_url}/contents/{path}"))
+            .bearer_auth(&owner_jwt)
+            .json(&serde_json::json!({
+                "content": content,
+                "message": format!("add {path}"),
+                "branch": "main",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    }
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "seed release workflows").await;
+
+    // Protect `v*` tags for owner only.
+    let protect = client
+        .post(format!("{repo_url}/tags/protection"))
+        .bearer_auth(&owner_jwt)
+        .json(&serde_json::json!({
+            "pattern": "v*",
+            "allowed_user_ids": [owner_id],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        protect.status().is_success(),
+        "{}",
+        protect.text().await.unwrap()
+    );
+
+    // 1. Owner publishes a non-prerelease release v2.0.0.
+    let created_rel = client
+        .post(format!("{repo_url}/releases"))
+        .bearer_auth(&owner_jwt)
+        .json(&serde_json::json!({
+            "tag_name": "v2.0.0",
+            "title": "Release 2.0.0",
+            "is_draft": false,
+            "is_prerelease": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        created_rel.status(),
+        201,
+        "{}",
+        created_rel.text().await.unwrap()
+    );
+    let release_id = created_rel.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    crate::pull_request_ci_tests::drain_delivery_tracker(&tracker, "publish v2.0.0").await;
+
+    let mut rel_pipes = rg_db::entities::pipeline::Entity::find()
+        .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo_id))
+        .filter(rg_db::entities::pipeline::Column::TriggerType.eq("release"))
+        .all(&db)
+        .await
+        .unwrap();
+    rel_pipes.sort_by_key(|p| p.id);
+    assert_eq!(rel_pipes.len(), 1);
+    let orig_pipe_id = rel_pipes[0].id;
+
+    let assert_release_jobs = |jobs: &[rg_db::entities::pipeline_job::Model], label: &str| {
+        let by_name: std::collections::HashMap<&str, &rg_db::entities::pipeline_job::Model> =
+            jobs.iter().map(|j| (j.name.as_str(), j)).collect();
+        assert!(
+            !by_name.keys().any(|name| name.contains("on_pre")),
+            "{label}: prereleased workflow must not trigger: {:?}",
+            by_name.keys().collect::<Vec<_>>()
+        );
+        let created_job = by_name
+            .iter()
+            .find(|(name, _)| name.contains("on_created"))
+            .map(|(_, job)| *job)
+            .expect("on_created job present");
+        assert_eq!(
+            created_job.status, "pending",
+            "{label}: on_created must not be skipped (its action is 'created')"
+        );
+        let created_ctx: serde_json::Value =
+            serde_json::from_str(created_job.job_context.as_deref().unwrap()).unwrap();
+        assert_eq!(created_ctx["event"]["action"].as_str(), Some("created"));
+
+        let bare_job = by_name
+            .iter()
+            .find(|(name, _)| name.contains("on_bare"))
+            .map(|(_, job)| *job)
+            .expect("on_bare job present");
+        assert_eq!(
+            bare_job.status, "pending",
+            "{label}: on_bare must not be skipped (its action is 'published')"
+        );
+        let bare_ctx: serde_json::Value =
+            serde_json::from_str(bare_job.job_context.as_deref().unwrap()).unwrap();
+        assert_eq!(bare_ctx["event"]["action"].as_str(), Some("published"));
+    };
+
+    let orig_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, orig_pipe_id)
+        .await
+        .unwrap();
+    assert_release_jobs(&orig_jobs, "initial publish");
+
+    // 2. Retry the release pipeline: must rerun the same two workflows with the
+    // same per-workflow `action` values and still skip `on_pre`.
+    let retry = client
+        .post(format!("{repo_url}/pipelines/{orig_pipe_id}/retry"))
+        .bearer_auth(&owner_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), 201, "{}", retry.text().await.unwrap());
+    let retried_id = retry.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let retried_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, retried_id)
+        .await
+        .unwrap();
+    assert_release_jobs(&retried_jobs, "retried release");
+
+    // 3. H2: Collaborator WITHOUT protected-tag permission can still edit the
+    // title/body of the already-published release (no `ensure_release_tag` call).
+    let edit_ok = client
+        .patch(format!("{repo_url}/releases/{release_id}"))
+        .bearer_auth(&collab_jwt)
+        .json(&serde_json::json!({
+            "title": "Release 2.0.0 (updated notes)",
+            "is_draft": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        edit_ok.status(),
+        200,
+        "editing an already-published release must not require tag permission: {}",
+        edit_ok.text().await.unwrap()
+    );
+
+    // 4. Collaborator still cannot publish a draft on protected tag `v2.1.0`.
+    let draft_rel = client
+        .post(format!("{repo_url}/releases"))
+        .bearer_auth(&owner_jwt)
+        .json(&serde_json::json!({
+            "tag_name": "v2.1.0",
+            "title": "Draft 2.1.0",
+            "is_draft": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        draft_rel.status(),
+        201,
+        "{}",
+        draft_rel.text().await.unwrap()
+    );
+    let draft_id = draft_rel.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let publish_denied = client
+        .patch(format!("{repo_url}/releases/{draft_id}"))
+        .bearer_auth(&collab_jwt)
+        .json(&serde_json::json!({ "is_draft": false }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        publish_denied.status() == 403 || publish_denied.status() == 409,
+        "publishing draft on protected tag without tag permission must be refused, got {}",
+        publish_denied.status()
+    );
+
+    server.abort();
+}

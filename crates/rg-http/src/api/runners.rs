@@ -1642,6 +1642,7 @@ enum Lacking {
     Artifacts,
     Caches,
     BuiltInContinueOnError,
+    EventContext,
 }
 
 impl Lacking {
@@ -1665,7 +1666,9 @@ impl Lacking {
                         job.id, job.name, rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL
                     ),
                 })),
-            ).into_response(),
+            )
+                .into_response(),
+            Self::EventContext => event_protocol_refusal(runner_id, job),
         }
     }
 
@@ -1692,6 +1695,10 @@ impl Lacking {
             Self::Caches => Some((
                 "uses versioned caches, restore-keys, multiple caches, or hashFiles()/runner.os",
                 rg_core::ci::CACHES_PROTOCOL,
+            )),
+            Self::EventContext => Some((
+                "has a step or built-in action condition that reads `github.event.*` fields",
+                rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL,
             )),
             _ => None,
         }
@@ -1730,10 +1737,11 @@ fn lacking(
     {
         return Some(Lacking::BuiltInContinueOnError);
     }
-    if protocol >= rg_core::ci::CACHES_PROTOCOL {
-        return None;
-    }
     let steps: Vec<serde_json::Value> = stored(job.steps.as_deref());
+    if protocol >= rg_core::ci::CACHES_PROTOCOL {
+        return uses_protocol_13_event_conditions(&steps, &context)
+            .then_some(Lacking::EventContext);
+    }
     let names_a_secret = context
         .secrets
         .iter()
@@ -1767,9 +1775,101 @@ fn lacking(
             || job.cache_key.as_ref().is_some_and(|key| !key.is_ascii()))
     {
         Some(Lacking::Caches)
+    } else if uses_protocol_13_event_conditions(&steps, &context) {
+        Some(Lacking::EventContext)
     } else {
         None
     }
+}
+
+/// Whether the job has a runner-evaluated condition (on a step or built-in
+/// action) or cache input expression referencing a protocol-13 `github.event.*`
+/// field. Steps that only read `${{ github.event.* }}` in `run:` or `env:` do
+/// not require protocol 13 because the server supplies `CI_EVENT_*` in
+/// `variables`.
+fn uses_protocol_13_event_conditions(
+    steps: &[serde_json::Value],
+    context: &StoredJobContext,
+) -> bool {
+    let step_cond = steps.iter().any(|step| {
+        step.get("condition")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(rg_core::ci::reads_event_context)
+    });
+    if step_cond {
+        return true;
+    }
+    let template_reads_event = |text: &str| {
+        let mut rest = text;
+        while let Some(open) = rest.find("${{") {
+            let after = &rest[open + 3..];
+            let Some(close) = rg_core::ci::end_of_expression(after) else {
+                break;
+            };
+            if rg_core::ci::reads_event_context(after[..close].trim()) {
+                return true;
+            }
+            rest = &after[close + 2..];
+        }
+        false
+    };
+    context.actions.iter().any(|action| {
+        if action
+            .get("condition")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(rg_core::ci::reads_event_context)
+        {
+            return true;
+        }
+        let does = &action["does"];
+        for variant in ["cache_restore", "cache_save"] {
+            if let Some(obj) = does.get(variant) {
+                if obj
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(&template_reads_event)
+                {
+                    return true;
+                }
+                for list_key in ["restore_keys", "paths"] {
+                    if obj
+                        .get(list_key)
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|items| {
+                            items
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .any(&template_reads_event)
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    })
+}
+
+fn event_protocol_refusal(runner_id: i64, job: &rg_db::entities::pipeline_job::Model) -> Response {
+    tracing::warn!(
+        runner_id,
+        job_id = job.id,
+        "poll_job: refused a job with protocol-13 github.event.* conditions to a runner below protocol {}",
+        rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL
+    );
+    (
+        StatusCode::UPGRADE_REQUIRED,
+        Json(serde_json::json!({
+            "error": format!(
+                "job #{} ({}) evaluates `github.event.*` fields in a step or action condition, \
+                 which requires runner protocol {}. Upgrade plombir-git-runner; the job waits \
+                 for a runner that can run it.",
+                job.id, job.name, rg_core::ci::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL
+            ),
+        })),
+    )
+        .into_response()
 }
 
 /// Whether the job uses in-step artifact upload or download (`BuiltIn::Upload`

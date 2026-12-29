@@ -3696,6 +3696,7 @@ fn unsupported_job_field_expression_sites(workflow: &GiteaWorkflow) -> Vec<Strin
 /// and `${{ github.repository_owner }}` in an `if:` condition resolved to the
 /// empty string, which an expression like `github.repository == 'acme/api'`
 /// reports as a plain false (card_054e997a46e6).
+#[derive(Clone)]
 pub struct WorkflowContext {
     pub ref_name: String,
     pub sha: String,
@@ -3718,6 +3719,26 @@ impl WorkflowContext {
     /// `<owner>/<name>` — the value GitHub calls `github.repository`.
     pub fn repository(&self) -> String {
         format!("{}/{}", self.repo_owner, self.repo_name)
+    }
+
+    /// Clone this context with `event_payload["action"]` set to `action` (when
+    /// both `action` and an object `event_payload` are present), so each
+    /// matched workflow observes the `github.event.action` that matched its
+    /// own `types:` filter.
+    pub fn with_event_action(&self, action: Option<&str>) -> Self {
+        let mut next = self.clone();
+        if let (Some(action), Some(serde_json::Value::Object(map))) =
+            (action, next.event_payload.as_mut())
+        {
+            map.insert(
+                "action".to_owned(),
+                serde_json::Value::String(rg_process::event_context::truncate_utf8(
+                    action,
+                    rg_process::event_context::MAX_EVENT_SHORT_BYTES,
+                )),
+            );
+        }
+        next
     }
 }
 
@@ -4848,6 +4869,26 @@ impl GiteaWorkflow {
 
     /// Check if this workflow should be triggered for the given event, activity
     /// type (`action`, e.g. `opened` / `synchronize` / `reopened`), and ref.
+    /// The `github.event.action` value this workflow observes for `event` and
+    /// `action`: the first declared entry in `on.<event>.types` that matched,
+    /// or [`rg_process::event_context::primary_action`] when `types:` is
+    /// omitted (so bare `on: release` sees `"published"`).
+    pub fn matched_event_action(&self, event: &str, action: Option<&str>) -> Option<String> {
+        let filter = match &self.on {
+            WorkflowTriggers::Single(trigger) => {
+                if event == PULL_REQUEST_TRIGGER {
+                    trigger.pull_request.as_ref()
+                } else if event == RELEASE_TRIGGER {
+                    trigger.release.as_ref()
+                } else {
+                    None
+                }
+            }
+            WorkflowTriggers::Simple(_) | WorkflowTriggers::Array(_) => None,
+        };
+        crate::trigger_rules::matched_event_action(event, filter, action)
+    }
+
     pub fn matches_event_action(
         &self,
         event: &str,
@@ -5078,6 +5119,7 @@ impl GiteaWorkflow {
                 actions: Vec::new(),
                 settled_actions: None,
                 event: ctx.event_payload.clone(),
+                event_action: None,
             };
             // Both forms are filled in for each variant (`fill_outputs`).
             if let Some(url) = job.environment_url() {
@@ -10642,36 +10684,63 @@ jobs:
         }
     }
 
-    /// The recursive backtracker [`glob_segments`] used to be, kept verbatim so
-    /// the replacement can be held to every answer it gave. Exponential in the
-    /// number of stars — only ever fed the short inputs below.
+    /// The recursive backtracker [`glob_segments`] is checked against,
+    /// including segment-bounded `**/` (zero or more whole directory segments).
+    /// Exponential in the number of stars — only ever fed the short inputs below.
     fn backtracking_glob_segments(path: &[u8], pattern: &[u8]) -> bool {
+        backtracking_glob_segments_inner(path, pattern, true)
+    }
+
+    fn backtracking_glob_segments_inner(path: &[u8], pattern: &[u8], starts_segment: bool) -> bool {
         match pattern.first() {
             None => path.is_empty(),
             Some(b'*') => {
                 if pattern.get(1) == Some(&b'*') {
-                    let rest = &pattern[2..];
-                    let rest = rest.strip_prefix(b"/").unwrap_or(rest);
-                    (0..=path.len()).any(|skip| backtracking_glob_segments(&path[skip..], rest))
-                        || backtracking_glob_segments(path, rest)
+                    let mut end = 2;
+                    while pattern.get(end) == Some(&b'*') {
+                        end += 1;
+                    }
+                    if starts_segment && pattern.get(end) == Some(&b'/') {
+                        let rest = &pattern[end + 1..];
+                        backtracking_glob_segments_inner(path, rest, true)
+                            || (1..=path.len())
+                                .filter(|&skip| path[skip - 1] == b'/')
+                                .any(|skip| {
+                                    backtracking_glob_segments_inner(&path[skip..], rest, true)
+                                })
+                    } else {
+                        let rest = &pattern[end..];
+                        (0..=path.len()).any(|skip| {
+                            backtracking_glob_segments_inner(&path[skip..], rest, false)
+                        })
+                    }
                 } else {
                     let rest = &pattern[1..];
                     let bound = path.iter().position(|b| *b == b'/').unwrap_or(path.len());
-                    (0..=bound).any(|skip| backtracking_glob_segments(&path[skip..], rest))
+                    (0..=bound)
+                        .any(|skip| backtracking_glob_segments_inner(&path[skip..], rest, false))
                 }
             }
             Some(b'\\') => match pattern.get(1) {
                 Some(literal) => {
                     !path.is_empty()
                         && path[0] == *literal
-                        && backtracking_glob_segments(&path[1..], &pattern[2..])
+                        && backtracking_glob_segments_inner(
+                            &path[1..],
+                            &pattern[2..],
+                            *literal == b'/',
+                        )
                 }
                 None => false,
             },
             Some(expected) => {
                 !path.is_empty()
                     && path[0] == *expected
-                    && backtracking_glob_segments(&path[1..], &pattern[1..])
+                    && backtracking_glob_segments_inner(
+                        &path[1..],
+                        &pattern[1..],
+                        *expected == b'/',
+                    )
             }
         }
     }

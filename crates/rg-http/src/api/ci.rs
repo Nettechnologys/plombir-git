@@ -1334,6 +1334,10 @@ pub async fn retry_pipeline(
         Ok(inputs) => inputs,
         Err(error) => return error.into_response(),
     };
+    let stored_action = match stored_event_action(&state.db, pipeline.id).await {
+        Ok(action) => action,
+        Err(error) => return AppError::from(error).into_response(),
+    };
 
     match state
         .ci_engine
@@ -1353,7 +1357,7 @@ pub async fn retry_pipeline(
             // that distinction is wanted it needs a field of its own rather
             // than the event name (card_e87a1b6f9633).
             trigger_type: &pipeline.trigger_type,
-            event_action: None,
+            event_action: stored_action.as_deref(),
             // The rest of the run's provenance, read back off the same row for
             // the same reason (card_74d58ec3ac1e). Both used to be `None` here,
             // which is not "this run had none" but "ask the repository as it
@@ -1731,6 +1735,66 @@ fn stored_dispatch_inputs(
             })
         })
         .transpose()
+}
+
+/// Recover the original `event_action` of `pipeline_id` from its persisted
+/// jobs without requiring a schema migration.
+///
+/// Prefers `job_context.event_action` (the exact comma-separated trigger action
+/// string, e.g. `"published,created,released"` or `"opened"`), checks
+/// unexpanded `deferred_matrix` placeholders, and falls back to
+/// `job_context.event.action` for pipelines created before `event_action` was
+/// recorded separately.
+async fn stored_event_action(
+    db: &rg_db::DatabaseConnection,
+    pipeline_id: i64,
+) -> anyhow::Result<Option<String>> {
+    let jobs =
+        rg_db::ops::pipeline_ops::list_jobs_by_pipeline_without_logs(db, pipeline_id).await?;
+    let mut fallback: Option<String> = None;
+    for job in &jobs {
+        if let Some(raw) = job.job_context.as_deref() {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                if let Some(action) = value
+                    .get("event_action")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|action| !action.is_empty())
+                {
+                    return Ok(Some(action.to_owned()));
+                }
+                if fallback.is_none() {
+                    fallback = value
+                        .get("event")
+                        .and_then(|event| event.get("action"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|action| !action.is_empty())
+                        .map(str::to_owned);
+                }
+            }
+        }
+        if let Some(raw) = job.deferred_matrix.as_deref() {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                if let Some(action) = value
+                    .get("job_context")
+                    .and_then(|ctx| ctx.get("event_action"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|action| !action.is_empty())
+                {
+                    return Ok(Some(action.to_owned()));
+                }
+                if fallback.is_none() {
+                    fallback = value
+                        .get("job_context")
+                        .and_then(|ctx| ctx.get("event"))
+                        .and_then(|event| event.get("action"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|action| !action.is_empty())
+                        .map(str::to_owned);
+                }
+            }
+        }
+    }
+    Ok(fallback)
 }
 
 /// Close the producer side of deleted-ref cancellation for HTTP-created runs.

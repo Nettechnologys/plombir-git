@@ -27,10 +27,10 @@
 
 use anyhow::Result;
 use rg_db::entities::mirror::STATUS_INACTIVE;
-use sea_orm::DatabaseConnection;
+use sea_orm::ConnectionTrait;
 
 /// Why `repo_id`'s branches and tags may not be written, when they may not.
-pub async fn read_only_reason(db: &DatabaseConnection, repo_id: i64) -> Result<Option<String>> {
+pub async fn read_only_reason(db: &impl ConnectionTrait, repo_id: i64) -> Result<Option<String>> {
     let mirror = rg_db::ops::mirror_ops::find_by_repo_id(db, repo_id).await?;
     Ok(mirror
         .filter(|mirror| mirror.status != STATUS_INACTIVE)
@@ -48,7 +48,7 @@ pub async fn read_only_reason(db: &DatabaseConnection, repo_id: i64) -> Result<O
 /// `409` rather than `403`: the caller may write here, and nothing about the
 /// request is wrong — the repository's own state is what refuses it, and
 /// switching the mirror off is what changes the answer.
-pub async fn refuse_mirrored_write(db: &DatabaseConnection, repo_id: i64) -> Result<()> {
+pub async fn refuse_mirrored_write(db: &impl ConnectionTrait, repo_id: i64) -> Result<()> {
     match read_only_reason(db, repo_id).await? {
         Some(reason) => Err(crate::error::conflict(reason)),
         None => Ok(()),

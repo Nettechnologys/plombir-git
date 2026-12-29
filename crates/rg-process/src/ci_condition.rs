@@ -877,6 +877,25 @@ pub fn reads_runner_os(input: &str) -> bool {
         })
 }
 
+/// Whether a condition reads any protocol-13 `github.event.*` field (from
+/// [`crate::event_context::EVENT_FIELDS`]), outside its quoted strings.
+///
+/// `github.event.schedule` is intentionally excluded: runners below
+/// [`crate::ci_steps::BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL`] already populate it
+/// from `CI_EVENT_SCHEDULE`.
+pub fn reads_event_context(input: &str) -> bool {
+    unwrap_expression(input)
+        .and_then(tokenize)
+        .is_ok_and(|tokens| {
+            tokens.iter().any(|token| match token {
+                Token::Ident(name) => crate::event_context::EVENT_FIELDS
+                    .iter()
+                    .any(|field| name.eq_ignore_ascii_case(field.expression)),
+                _ => false,
+            })
+        })
+}
+
 /// [`validate_condition`] for a step: the status functions are accepted too,
 /// and so are the contexts only a runner has between steps —
 /// `steps.<id>.outputs.<name>`, `steps.<id>.outcome` / `.conclusion`,
@@ -2885,6 +2904,25 @@ mod tests {
                 "unknown event expression must be refused: {unknown}"
             );
         }
+    }
+
+    #[test]
+    fn reads_event_context_detects_new_event_fields_and_ignores_schedule_and_literals() {
+        assert!(reads_event_context("!github.event.pull_request.draft"));
+        assert!(reads_event_context("github.event.action == 'opened'"));
+        assert!(reads_event_context(
+            "GITHUB.EVENT.RELEASE.PRERELEASE == false"
+        ));
+        assert!(reads_event_context(
+            "${{ github.event.pull_request.number > 0 }}"
+        ));
+        // Pre-existing protocol <= 10 fields and quoted literals do not require protocol 13.
+        assert!(!reads_event_context("github.event.schedule == '0 0 * * *'"));
+        assert!(!reads_event_context("github.ref == 'refs/heads/main'"));
+        assert!(!reads_event_context(
+            "env.X == 'github.event.pull_request.draft'"
+        ));
+        assert!(!reads_event_context("success()"));
     }
 
     /// Review 309 (#6.2): `end_of_expression` must treat double-quoted strings

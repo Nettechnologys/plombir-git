@@ -3871,8 +3871,8 @@ mod tests {
                 .unwrap();
                 let pr = rg_db::ops::pull_request_ops::find_by_id(db, id);
                 let pr = pr.await.unwrap().unwrap();
-                crate::pull_request::trigger_pull_request_ci_best_effort(
-                    db, repo_root, &pr, author, wiring,
+                crate::pull_request::trigger_pull_request_ci_for_action_best_effort(
+                    db, repo_root, &pr, None, author, wiring,
                 )
                 .await;
             }

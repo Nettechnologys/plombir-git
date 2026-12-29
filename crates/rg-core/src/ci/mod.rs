@@ -494,8 +494,8 @@ pub fn is_builtin_ci_variable(name: &str) -> bool {
 /// `github.ref_name` of a ref — `CI_REF_NAME` in its jobs. See
 /// [`rg_process::ci_condition::ref_name_short`].
 pub use rg_process::ci_condition::{
-    answered_otherwise_before, calls_hash_files, names as names_in_condition, readable_before,
-    reads_runner_os, ref_name_short, same_name,
+    answered_otherwise_before, calls_hash_files, end_of_expression, names as names_in_condition,
+    readable_before, reads_event_context, reads_runner_os, ref_name_short, same_name,
 };
 
 /// `github.head_ref` and `github.base_ref` of a run — `CI_HEAD_REF` and
