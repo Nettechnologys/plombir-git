@@ -63,7 +63,7 @@ pub struct GiteaWorkflow {
     pub concurrency: Option<GiteaConcurrency>,
 
     /// Workflow-level environment variables.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub env: HashMap<String, String>,
 
     /// Defaults inherited by every `run:` step unless a job or step overrides
@@ -1083,7 +1083,7 @@ pub struct GiteaJob {
     pub services: std::collections::BTreeMap<String, GiteaService>,
 
     /// Job-level environment variables.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub env: HashMap<String, String>,
 
     /// Dependencies (job names that must complete before this job).
@@ -1451,7 +1451,7 @@ impl GiteaEnvironment {
 
 impl GiteaJob {
     /// `environment.url`, if the job has one.
-    fn environment_url(&self) -> Option<&String> {
+    pub(crate) fn environment_url(&self) -> Option<&String> {
         self.environment.as_ref().and_then(GiteaEnvironment::url)
     }
 
@@ -1568,7 +1568,7 @@ pub struct GiteaStep {
     pub timeout_minutes: Option<serde_json::Value>,
 
     /// Step-level environment variables.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub env: HashMap<String, String>,
 
     /// Step condition.
@@ -1576,7 +1576,7 @@ pub struct GiteaStep {
     pub condition: Option<String>,
 
     /// Input parameters for the action.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub with: HashMap<String, String>,
 
     /// Never in a workflow: set on each step an action's `uses:` was
@@ -1733,7 +1733,7 @@ pub struct GiteaContainer {
     pub options: Option<String>,
 
     /// Environment variables for the container.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub env: HashMap<String, String>,
 }
 
@@ -1755,7 +1755,7 @@ impl From<String> for GiteaContainer {
 #[serde(deny_unknown_fields)]
 pub struct GiteaService {
     pub image: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub env: HashMap<String, String>,
     #[serde(default)]
     pub ports: Vec<GiteaServicePort>,
@@ -4154,7 +4154,7 @@ impl GiteaWorkflow {
                 .steps
                 .iter()
                 .filter_map(|step| step.id.as_deref())
-                .filter(|id| !ids.insert(*id))
+                .filter(|id| !ids.insert(id.to_ascii_lowercase()))
                 .map(|id| format!("{job_name}: step id `{id}` is used twice"))
                 .collect::<Vec<_>>();
             let step_features = job.steps.iter().enumerate().flat_map(move |(index, step)| {
@@ -4186,7 +4186,10 @@ impl GiteaWorkflow {
                         }),
                     step.continue_on_error
                         .as_ref()
-                        .and_then(|_| run_only("continue-on-error"))
+                        .and_then(|_| {
+                            (step.run.is_none() && step.action.is_none())
+                                .then(|| format!("{prefix} continue-on-error without run"))
+                        })
                         .or_else(|| {
                             step_continue_on_error(step)
                                 .err()
@@ -5813,6 +5816,102 @@ fn call_outputs(
     Ok(outputs)
 }
 
+/// A YAML/JSON scalar read as text — strings as written, numbers and booleans
+/// formatted as GitHub formats them, null as empty. Mappings and lists fail.
+struct ScalarString(String);
+
+impl<'de> serde::Deserialize<'de> for ScalarString {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ScalarString;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string, number or boolean")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                value: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(
+                self,
+                value: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value))
+            }
+
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                value: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value.to_string()))
+            }
+
+            fn visit_i64<E: serde::de::Error>(
+                self,
+                value: i64,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value.to_string()))
+            }
+
+            fn visit_u64<E: serde::de::Error>(
+                self,
+                value: u64,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value.to_string()))
+            }
+
+            fn visit_f64<E: serde::de::Error>(
+                self,
+                value: f64,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value.to_string()))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(String::new()))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(String::new()))
+            }
+
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Self::Value, D::Error> {
+                ScalarString::deserialize(deserializer)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// A string-to-scalar mapping (`env:`, `with:`): numbers and booleans become
+/// text as on GitHub, whether read directly from YAML or through `serde_json::Value`
+/// (`action.yml` `runs.steps`).
+pub(crate) fn deserialize_scalar_string_map<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = HashMap::<String, ScalarString>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(key, ScalarString(value))| (key, value))
+        .collect())
+}
+
 /// An `if:` with the names in it spelled one way: `github['sha']` and `GitHub.sha`
 /// are `github.sha` to everything that looks for what a condition reads.
 pub(crate) fn deserialize_condition<'de, D>(
@@ -5821,8 +5920,8 @@ pub(crate) fn deserialize_condition<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let condition = Option::<String>::deserialize(deserializer)?;
-    Ok(condition.map(|condition| {
+    let condition = Option::<ScalarString>::deserialize(deserializer)?;
+    Ok(condition.map(|ScalarString(condition)| {
         crate::condition::with_contexts_in_lower_case(&crate::condition::dotted(&condition))
     }))
 }
@@ -6570,7 +6669,7 @@ fn job_continue_on_error(
 
 /// A step's `continue-on-error:`, which has to be a boolean here: an
 /// expression would need a value the workflow does not have when it is read.
-fn step_continue_on_error(step: &GiteaStep) -> std::result::Result<bool, String> {
+pub(crate) fn step_continue_on_error(step: &GiteaStep) -> std::result::Result<bool, String> {
     match &step.continue_on_error {
         None => Ok(false),
         Some(serde_json::Value::Bool(value)) => Ok(*value),

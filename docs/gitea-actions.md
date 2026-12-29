@@ -991,7 +991,7 @@ reads the environment's secrets.
 | `env` | map string→string | Variables for this step. |
 | `if` | string | Condition, read between steps. See below. |
 | `working-directory` | string | Directory for this step's `run:`, relative to the workspace. Requires `run:`. Expressions in it (`${{ matrix.dir }}`, `${{ inputs.dir }}`) are read before the step starts, and what they became must stay inside the workspace: a `..`, or an absolute path that is not one inside the workspace (`$GITHUB_WORKSPACE/dist`), fails the step by name. |
-| `continue-on-error` | boolean | A failure of this step does not fail the job. Requires `run:`. |
+| `continue-on-error` | boolean | A failure of this step does not fail the job. Works on `run:` and on composite or JavaScript `uses:`. |
 | `timeout-minutes` | whole number, 1–1440 | The step is stopped, with everything it started, when it runs longer. Requires `run:`. |
 
 ```yaml
@@ -1231,7 +1231,7 @@ jobs:
 | Key | Why it is refused |
 |-----|-------------------|
 | step `continue-on-error` from an expression | It needs a value the workflow does not have when it is read. Write `true` or `false`. A *job's* `continue-on-error` may be an expression: it is rendered per matrix variant. |
-| step `shell`, `continue-on-error`, `timeout-minutes`, `working-directory` without `run` | They would apply to nothing. |
+| step `shell`, `timeout-minutes`, `working-directory` without `run` (and `continue-on-error` on built-in `uses:`) | They would apply to nothing. |
 | `container.options` | Raw `docker run` flags would let a committed workflow undo the sandbox the runner builds around the job — the dropped capabilities, `no-new-privileges`, the pid/memory/cpu limits. There is no honest partial support. A job that needs more memory or CPUs gets them from the operator: `[ci]` `job_memory` / `job_cpus` / `job_pids` for the built-in runner, `--job-memory` / `--job-cpus` / `--job-pids` on an external runner the job selects with `runs-on:`. |
 
 ## Actions
@@ -1375,16 +1375,44 @@ repository's secrets, as GitLab CI variables do.
 
 What `action.yml` (or `action.yaml`) may say:
 
-- `name`, `description`, `author`, `branding` — read by people, not by the engine;
+- `name`, `description`, `author`, `branding` — read by people, not by the engine. Extra top-level metadata keys (such as `env:` in `softprops/action-gh-release`) are ignored, as on GitHub;
 - `inputs.<name>`: `description`, `required`, `default`, `deprecationMessage`. A
   `with:` key the action does not declare, and a required input the step does
   not give, fail the workflow;
-- `outputs.<name>`: `description`, `value`. The caller reads them as
-  `steps.<id>.outputs.<name>`;
+- `outputs.<name>`: `description`, `value` (unknown keys inside an output
+  entry are refused, matching GitHub's `action.yml` schema). The caller reads
+  them as `steps.<id>.outputs.<name>`;
 - `runs.using: composite` and `runs.steps`. Each step takes `name`, `id`,
   `run` with its `shell` (required, as on GitHub), `uses` — another composite
   action, at most 10 deep —, `with`, `env`, `if`, `working-directory` and
-  `continue-on-error`.
+  `continue-on-error`. Scalar numbers and booleans in `env:` and `with:` become
+  strings, as on GitHub.
+
+`continue-on-error: true` on the calling step of a composite or JavaScript
+action lets the job continue when the action fails. Inside a composite action,
+status functions (`success()`, `failure()`, `always()`, `!cancelled()`) read
+the status of the composite action itself (not the outer job), as in GitHub's
+runner: after a failing inner step, later steps without a status function or
+with `success()` are skipped, while steps with `failure()`, `always()`, or
+`!cancelled()` still run, and the same rule holds for nested composite actions.
+Outputs declared by the action are still evaluated after its steps finish —
+even when an inner step failed — and `steps.<id>.outcome` is `failure` while
+`steps.<id>.conclusion` is `success` under `continue-on-error: true` (or
+`failure` without it). For a JavaScript action with `pre` under
+`continue-on-error: true`, a failing `pre` skips `main`, still runs `post` (to
+clean up after `pre`, matching GitHub), and records `steps.<id>.outcome` as
+`failure` and `conclusion` as `success`. (One difference from GitHub's runner:
+GitHub runs `pre` in a separate pre-job phase without a step id, so under
+`continue-on-error: true` a failing `pre` there still lets `main` run; here
+`pre` runs inline immediately before `main` and stops `main` on failure.)
+
+Built-in actions (`actions/checkout`, `actions/cache`, `actions/upload-artifact`)
+inside a composite action keep their normal semantics whenever neither the
+calling step nor the inner step asks to run after a job failure — including
+when the calling step sets `continue-on-error: true` (a failing earlier step
+inside the composite action skips later built-in cache/artifact steps). If the
+calling or inner `if:` asks a built-in action to run after a job failure
+(`always()`, `failure()`, `!cancelled()`), the workflow is refused by name.
 
 Inside the action, `${{ inputs.<name> }}` is the value the step gave, and
 `github.action_repository` / `github.action_ref` name the action. The steps run
@@ -1421,12 +1449,12 @@ fails the step.
 6; an older runner is not handed such a job (`426`, naming the job), and the
 job waits for one that is.
 
-One difference from GitHub to know before writing an `if:` on it: the calling
-step's id belongs to the step that hands the action's `outputs` back, which runs
-last. When a step inside the action fails, that step does not run, so
-`steps.<id>.outcome` reads `skipped` where GitHub says `failure`. Test
-`failure()` / `success()` — they see the inner step — rather than the outcome of
-the calling step.
+The calling step's `id` belongs to a final step that evaluates the action's
+`outputs` and reflects whether any inner step failed: if the calling step was
+skipped, `steps.<id>.outcome` is `skipped`; if the action ran and an inner step
+failed, outputs are still written and `steps.<id>.outcome` is `failure` (with
+`conclusion` `success` under `continue-on-error: true`, or `failure` without
+it), matching GitHub.
 
 Refused, by name:
 
@@ -1436,9 +1464,9 @@ Refused, by name:
 | `runs.using: docker` | A Docker action is a container the workflow builds; refused like `container.options`. |
 | `github.action_path` anywhere but whole in a step's `run:`, `env:` or `working-directory` — an `if:`, the `with:` of an action the action calls, part of a larger expression | Each of those would need the directory of a different action, or before the files are there. |
 | `secrets.*` inside the action | An action has no secrets context, as on GitHub; the workflow passes what it needs as an input. |
-| `continue-on-error`, `timeout-minutes`, `shell`, `working-directory`, `run` on the calling step | They have no single step to apply to. |
+| `timeout-minutes`, `shell`, `working-directory`, `run` on the calling step | They have no single step to apply to. |
 | `timeout-minutes` on an action's step | GitHub does not allow it either. |
-| Any other key in `action.yml` | It would be ignored. |
+| Any other key inside `outputs.<name>` or `runs:` of `action.yml` | Unknown output or execution settings cannot be honoured safely and are refused rather than silently dropped. |
 
 ### JavaScript actions
 
