@@ -384,7 +384,7 @@ mod tests {
         assert_eq!(truncate_utf8("ab\0cd\0ef", 100), "abcdef");
         assert_eq!(truncate_utf8("ab\0cd\0ef", 4), "abcd");
         let payload = serde_json::json!({
-            "head_commit": { "id": "abc\0123", "message": "fix\0bug" }
+            "head_commit": { "id": "abc\x00123", "message": "fix\0bug" }
         });
         let vars: HashMap<&str, String> = env_vars_from_event(Some(&payload)).into_iter().collect();
         assert_eq!(vars["CI_EVENT_HEAD_COMMIT_ID"], "abc123");
