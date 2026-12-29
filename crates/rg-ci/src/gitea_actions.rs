@@ -3696,6 +3696,7 @@ fn unsupported_job_field_expression_sites(workflow: &GiteaWorkflow) -> Vec<Strin
 /// and `${{ github.repository_owner }}` in an `if:` condition resolved to the
 /// empty string, which an expression like `github.repository == 'acme/api'`
 /// reports as a plain false (card_054e997a46e6).
+#[derive(Clone)]
 pub struct WorkflowContext {
     pub ref_name: String,
     pub sha: String,
