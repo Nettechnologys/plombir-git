@@ -1516,7 +1516,7 @@ async fn release_per_workflow_action_retry_and_published_edit_without_tag_permis
 
     // Protect `v*` tags for owner only.
     let protect = client
-        .post(format!("{repo_url}/tag-protection"))
+        .post(format!("{repo_url}/tags/protection"))
         .bearer_auth(&owner_jwt)
         .json(&serde_json::json!({
             "pattern": "v*",

@@ -2277,8 +2277,8 @@ async fn pull_request_ready_for_review_and_retry_preserve_action_and_commit_head
         .bearer_auth(&jwt)
         .json(&serde_json::json!({
             "title": "Draft feature",
-            "head_branch": "feat",
-            "base_branch": "main",
+            "head": "feat",
+            "base": "main",
             "draft": true,
         }))
         .send()
@@ -2519,8 +2519,8 @@ jobs:
         .bearer_auth(&jwt)
         .json(&serde_json::json!({
             "title": "Draft PR",
-            "head_branch": "feat",
-            "base_branch": "main",
+            "head": "feat",
+            "base": "main",
             "draft": true,
         }))
         .send()
@@ -2703,8 +2703,8 @@ jobs:
         .bearer_auth(&jwt)
         .json(&serde_json::json!({
             "title": "Narrow PR",
-            "head_branch": "feat",
-            "base_branch": "main",
+            "head": "feat",
+            "base": "main",
         }))
         .send()
         .await

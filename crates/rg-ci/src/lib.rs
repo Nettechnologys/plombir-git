@@ -25530,7 +25530,7 @@ mod composite_action_tests {
 
     async fn trigger(fixture: &Fixture, policy: actions::ActionsPolicy) -> Result<i64> {
         let engine = CiEngine::new().with_actions_policy(policy);
-        trigger_pipeline_with_barrier_and_engine(
+        Box::pin(trigger_pipeline_with_barrier_and_engine(
             TriggerPipelineParams {
                 by_hand: false,
                 db: &fixture.db,
@@ -25558,7 +25558,7 @@ mod composite_action_tests {
             &engine,
             None,
             false,
-        )
+        ))
         .await
     }
 
@@ -25572,7 +25572,7 @@ mod composite_action_tests {
         );
         runner.set_repo_id(fixture.repo_id);
         runner.set_allow_host_runner(true);
-        runner.run().await.unwrap();
+        Box::pin(runner.run()).await.unwrap();
         let job = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, pipeline_id)
             .await
             .unwrap()
