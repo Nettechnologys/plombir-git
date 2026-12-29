@@ -25173,6 +25173,10 @@ runs:
             "{log}"
         );
 
+        let has_line = |log: &str, expected: &str| log.lines().any(|line| line == expected);
+        let count_lines =
+            |log: &str, expected: &str| log.lines().filter(|line| *line == expected).count();
+
         // 3. Action-scoped status isolation: an earlier job step fails; a later
         // composite with `if: always()` starts with its own `action_status == success`,
         // so its normal step runs and its inner `if: failure()` does NOT run; a
@@ -25181,12 +25185,15 @@ runs:
 runs:
   using: composite
   steps:
-    - shell: sh
+    - name: Clean normal step
+      shell: sh
       run: echo \"clean-step-ran\"
-    - shell: sh
+    - name: Clean failure step
+      shell: sh
       if: failure()
       run: echo \"clean-failure-should-not-run\"
-    - shell: sh
+    - name: Clean always step
+      shell: sh
       if: always()
       run: echo \"clean-always-ran\"
 ";
@@ -25194,17 +25201,17 @@ runs:
             (".github/actions/clean/action.yml", clean_action),
             (
                 ".gitea/workflows/build.yml",
-                "on: push\njobs:\n  build:\n    steps:\n      - run: exit 1\n      - id: skipped_comp\n        uses: ./.github/actions/clean\n      - id: cleanup_comp\n        if: always()\n        uses: ./.github/actions/clean\n      - if: always()\n        run: echo \"skipped=${{ steps.skipped_comp.outcome }} cleanup=${{ steps.cleanup_comp.outcome }}\"\n",
+                "on: push\njobs:\n  build:\n    steps:\n      - name: Fail earlier\n        run: exit 1\n      - id: skipped_comp\n        uses: ./.github/actions/clean\n      - id: cleanup_comp\n        if: always()\n        uses: ./.github/actions/clean\n      - name: Check scoped outcomes\n        if: always()\n        run: echo \"skipped=${{ steps.skipped_comp.outcome }} cleanup=${{ steps.cleanup_comp.outcome }}\"\n",
             ),
         ])
         .await;
         let pipeline_id = trigger(&scoped, policy.clone()).await.unwrap();
         let (status, log) = run_log(&scoped, pipeline_id).await;
         assert_eq!(status, "failed", "{log}");
-        assert_eq!(log.matches("clean-step-ran").count(), 1, "{log}");
-        assert_eq!(log.matches("clean-always-ran").count(), 1, "{log}");
-        assert!(!log.contains("clean-failure-should-not-run"), "{log}");
-        assert!(log.contains("skipped=skipped cleanup=success"), "{log}");
+        assert_eq!(count_lines(&log, "clean-step-ran"), 1, "{log}");
+        assert_eq!(count_lines(&log, "clean-always-ran"), 1, "{log}");
+        assert!(!has_line(&log, "clean-failure-should-not-run"), "{log}");
+        assert!(has_line(&log, "skipped=skipped cleanup=success"), "{log}");
 
         // 4. Nested composite under `continue-on-error: true`: leaf fails, leaf's
         // `failure()` / `always()` run, outer's normal step is skipped, outer's
@@ -25213,14 +25220,18 @@ runs:
 runs:
   using: composite
   steps:
-    - shell: sh
+    - name: Leaf fail
+      shell: sh
       run: exit 1
-    - shell: sh
+    - name: Leaf skipped
+      shell: sh
       run: echo \"leaf-skipped-should-not-run\"
-    - shell: sh
+    - name: Leaf failure handler
+      shell: sh
       if: failure()
       run: echo \"leaf-failure-ran\"
-    - shell: sh
+    - name: Leaf always handler
+      shell: sh
       if: always()
       run: echo \"leaf-always-ran\"
 ";
@@ -25230,12 +25241,15 @@ runs:
   steps:
     - id: inner
       uses: ./.github/actions/leaf
-    - shell: sh
+    - name: Outer skipped
+      shell: sh
       run: echo \"outer-skipped-should-not-run\"
-    - shell: sh
+    - name: Outer failure handler
+      shell: sh
       if: failure()
       run: echo \"outer-failure-ran inner=${{ steps.inner.outcome }}\"
-    - shell: sh
+    - name: Outer always handler
+      shell: sh
       if: always()
       run: echo \"outer-always-ran\"
 ";
@@ -25244,21 +25258,21 @@ runs:
             (".github/actions/outer/action.yml", outer),
             (
                 ".gitea/workflows/build.yml",
-                "on: push\njobs:\n  build:\n    steps:\n      - id: top\n        uses: ./.github/actions/outer\n        continue-on-error: true\n      - run: echo \"nested-after outcome=${{ steps.top.outcome }} conclusion=${{ steps.top.conclusion }}\"\n",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: top\n        uses: ./.github/actions/outer\n        continue-on-error: true\n      - name: Check nested outcome\n        run: echo \"nested-after outcome=${{ steps.top.outcome }} conclusion=${{ steps.top.conclusion }}\"\n",
             ),
         ])
         .await;
         let pipeline_id = trigger(&nested, policy).await.unwrap();
         let (status, log) = run_log(&nested, pipeline_id).await;
         assert_eq!(status, "success", "{log}");
-        assert!(!log.contains("leaf-skipped-should-not-run"), "{log}");
-        assert!(log.contains("leaf-failure-ran"), "{log}");
-        assert!(log.contains("leaf-always-ran"), "{log}");
-        assert!(!log.contains("outer-skipped-should-not-run"), "{log}");
-        assert!(log.contains("outer-failure-ran inner=failure"), "{log}");
-        assert!(log.contains("outer-always-ran"), "{log}");
+        assert!(!has_line(&log, "leaf-skipped-should-not-run"), "{log}");
+        assert!(has_line(&log, "leaf-failure-ran"), "{log}");
+        assert!(has_line(&log, "leaf-always-ran"), "{log}");
+        assert!(!has_line(&log, "outer-skipped-should-not-run"), "{log}");
+        assert!(has_line(&log, "outer-failure-ran inner=failure"), "{log}");
+        assert!(has_line(&log, "outer-always-ran"), "{log}");
         assert!(
-            log.contains("nested-after outcome=failure conclusion=success"),
+            has_line(&log, "nested-after outcome=failure conclusion=success"),
             "{log}"
         );
     }
