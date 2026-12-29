@@ -1588,7 +1588,9 @@
       "url": "/api/v1/repos/{owner}/{name}/issues/{number}/agent-question",
       "access": "RepoAuthRead",
       "handler": "api::agent_runs::ask_question",
-      "testedIn": [],
+      "testedIn": [
+        "rust"
+      ],
       "reachedFromUi": false
     },
     {
@@ -1612,6 +1614,7 @@
       "access": "RepoAdmin",
       "handler": "api::issues::edit_comment",
       "testedIn": [
+        "rust",
         "web",
         "browser"
       ],
@@ -2168,6 +2171,7 @@
       "access": "RepoAdmin",
       "handler": "api::reviews::edit_review_comment",
       "testedIn": [
+        "rust",
         "web",
         "browser"
       ],
@@ -4536,6 +4540,7 @@
       "access": "RepoAuthRead",
       "handler": "api::notifications::get_issue_subscription",
       "testedIn": [
+        "rust",
         "web"
       ],
       "reachedFromUi": true
@@ -4566,6 +4571,7 @@
       "access": "RepoAuthRead",
       "handler": "api::notifications::get_pull_subscription",
       "testedIn": [
+        "rust",
         "web"
       ],
       "reachedFromUi": true
@@ -11071,6 +11077,7 @@
               "handler": "api::issues::edit_comment",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "browser"
               ],
@@ -12259,6 +12266,7 @@
           "handler": "api::notifications::get_issue_subscription",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
@@ -12272,6 +12280,7 @@
           "handler": "api::notifications::get_pull_subscription",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
@@ -19473,6 +19482,7 @@
               "handler": "api::reviews::edit_review_comment",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "browser"
               ],
@@ -20511,6 +20521,7 @@
           "handler": "api::notifications::get_issue_subscription",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
@@ -20524,6 +20535,7 @@
           "handler": "api::notifications::get_pull_subscription",
           "matched": true,
           "testedIn": [
+            "rust",
             "web"
           ]
         },
