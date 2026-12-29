@@ -502,23 +502,28 @@ pub async fn upload_artifact(
         Err(error) => return AppError::from(error).into_response(),
     }
     // Reading a gigabyte for its digest takes its time, as receiving it did.
-    if let Err(error) = still_its_job().await {
-        // Whether it still is may be what could not be read. The bytes are here
-        // then, and the runner may publish them once more.
-        if matches!(error.status(), StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
-            upload.discard().await;
+    let job = match still_its_job().await {
+        Ok(job) => job,
+        Err(error) => {
+            // Whether it still is may be what could not be read. The bytes are here
+            // then, and the runner may publish them once more.
+            if matches!(error.status(), StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
+                upload.discard().await;
+            }
+            return error.into_response();
         }
-        return error.into_response();
-    }
+    };
     // Closed before it is published: an open one keeps its space on the disk after
     // it is deleted, and on Windows its name as well.
     drop(upload.file);
 
-    let published = rg_core::artifact::publish_from_file(
+    let published = rg_core::artifact::publish_from_file_for_running_job(
         &state.db,
         &*state.blob_storage,
         repo_id,
         job_id,
+        Some(job.attempt),
+        job.status == "assigned",
         &upload.name,
         &upload.file_path,
         upload.size,
@@ -572,6 +577,12 @@ pub async fn upload_artifact(
                 }),
             )
                 .into_response()
+        }
+        Err(e)
+            if e.downcast_ref::<rg_core::artifact::JobNotRunning>()
+                .is_some() =>
+        {
+            AppError::conflict("job is no longer active").into_response()
         }
         Err(e) => AppError::from(e).into_response(),
     }

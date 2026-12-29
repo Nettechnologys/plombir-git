@@ -14,6 +14,20 @@ use uuid::Uuid;
 
 use crate::blob_storage::{BlobKey, BlobStorage};
 
+/// Returned by [`publish_from_file_for_running_job`] when the job was canceled,
+/// settled, or superseded by a newer attempt before the artifact row committed.
+/// The newly written blob has already been cleaned up (or left in recovery).
+#[derive(Debug)]
+pub struct JobNotRunning;
+
+impl std::fmt::Display for JobNotRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("job is no longer running (canceled or superseded by a newer attempt)")
+    }
+}
+
+impl std::error::Error for JobNotRunning {}
+
 /// Publish a staged artifact file and create the row that owns its blob.
 ///
 /// The generated blob key is request-private, so recovery can safely use an
@@ -41,6 +55,66 @@ pub async fn publish_from_file(
     expires_at: Option<DateTime<Utc>>,
     limits: &crate::storage_quota::StorageLimits,
 ) -> Result<rg_db::entities::artifact::Model> {
+    publish_from_file_inner(
+        db, storage, repo_id, job_id, None, false, false, name, source, size, sha256, expires_at,
+        limits,
+    )
+    .await
+}
+
+/// Same as [`publish_from_file`], but atomically verifies under an exclusive
+/// `pipeline_jobs` row lock that `job_id` is still active at `expected_attempt`
+/// in the same transaction as the artifact insert. On mismatch, rolls back and
+/// removes the just-written blob, returning [`JobNotRunning`].
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_from_file_for_running_job(
+    db: &rg_db::DatabaseConnection,
+    storage: &dyn BlobStorage,
+    repo_id: i64,
+    job_id: i64,
+    expected_attempt: Option<i64>,
+    allow_assigned: bool,
+    name: &str,
+    source: &Path,
+    size: i64,
+    sha256: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
+    limits: &crate::storage_quota::StorageLimits,
+) -> Result<rg_db::entities::artifact::Model> {
+    publish_from_file_inner(
+        db,
+        storage,
+        repo_id,
+        job_id,
+        expected_attempt,
+        true,
+        allow_assigned,
+        name,
+        source,
+        size,
+        sha256,
+        expires_at,
+        limits,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_from_file_inner(
+    db: &rg_db::DatabaseConnection,
+    storage: &dyn BlobStorage,
+    repo_id: i64,
+    job_id: i64,
+    expected_attempt: Option<i64>,
+    require_running: bool,
+    allow_assigned: bool,
+    name: &str,
+    source: &Path,
+    size: i64,
+    sha256: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
+    limits: &crate::storage_quota::StorageLimits,
+) -> Result<rg_db::entities::artifact::Model> {
     crate::storage_quota::check_room(db, repo_id, u64::try_from(size).unwrap_or(0), limits)
         .await
         .map_err(crate::storage_quota::QuotaError::into_service_error)?;
@@ -57,18 +131,35 @@ pub async fn publish_from_file(
         }
         crate::platform::fs::discard_file_async("staged CI artifact archive", source).await;
 
-        match rg_db::ops::artifact_ops::create_artifact(
-            db,
-            job_id,
-            name,
-            key.as_str(),
-            size,
-            sha256,
-            expires_at,
-        )
-        .await
-        {
-            Ok(artifact) => {
+        let inserted = if require_running {
+            rg_db::ops::artifact_ops::create_artifact_if_job_running(
+                db,
+                job_id,
+                expected_attempt,
+                allow_assigned,
+                name,
+                key.as_str(),
+                size,
+                sha256,
+                expires_at,
+            )
+            .await
+        } else {
+            rg_db::ops::artifact_ops::create_artifact(
+                db,
+                job_id,
+                name,
+                key.as_str(),
+                size,
+                sha256,
+                expires_at,
+            )
+            .await
+            .map(Some)
+        };
+
+        match inserted {
+            Ok(Some(artifact)) => {
                 if let Err(error) =
                     crate::deletion_recovery::mark_committed(storage, &publication_id).await
                 {
@@ -84,6 +175,16 @@ pub async fn publish_from_file(
                 crate::deletion_recovery::close(storage, &publication_id).await;
                 Ok(artifact)
             }
+            Ok(None) => {
+                cleanup_uncommitted_artifact(
+                    storage,
+                    &key,
+                    &publication_id,
+                    "job no longer active",
+                )
+                .await;
+                Err(JobNotRunning.into())
+            }
             Err(error) => {
                 if !crate::deletion_recovery::left_for_recovery(
                     &error,
@@ -98,6 +199,61 @@ pub async fn publish_from_file(
         }
     })
     .await
+}
+
+/// Immediately retire blobs and rows of expired artifacts belonging to `job_id`
+/// (typically stamped `FarDate::LOST` when an interrupted attempt was handed
+/// back to the queue) so `[limits].repo_quota_mb` is freed before the next
+/// attempt runs.
+///
+/// Failures are logged and never propagated so a transient storage error cannot
+/// block requeue or the next attempt's startup; any remaining expired rows are
+/// still picked up by the periodic retention sweep.
+pub async fn purge_expired_job_artifacts(
+    db: &rg_db::DatabaseConnection,
+    storage: &dyn BlobStorage,
+    job_id: i64,
+) {
+    let expired = match rg_db::ops::artifact_ops::list_expired_by_job(db, job_id).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                job_id,
+                error = %format!("{error:#}"),
+                "could not list expired artifacts of requeued job; retention sweep will clean them"
+            );
+            return;
+        }
+    };
+    if expired.is_empty() {
+        return;
+    }
+    crate::storage_work::recorded(async {
+        for artifact in expired {
+            if let Ok(key) = BlobKey::new(&artifact.file_path) {
+                if let Err(error) = storage.delete(&key).await {
+                    tracing::warn!(
+                        job_id,
+                        artifact_id = artifact.id,
+                        blob_key = %key,
+                        error = %format!("{error:#}"),
+                        "could not delete expired artifact blob of requeued job; keeping row for \
+                         retention sweep"
+                    );
+                    continue;
+                }
+            }
+            if let Err(error) = rg_db::ops::artifact_ops::delete_by_id(db, artifact.id).await {
+                tracing::warn!(
+                    job_id,
+                    artifact_id = artifact.id,
+                    error = %format!("{error:#}"),
+                    "could not delete expired artifact metadata of requeued job"
+                );
+            }
+        }
+    })
+    .await;
 }
 
 /// Where the archives of a job wait to be published.

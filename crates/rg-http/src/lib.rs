@@ -1853,7 +1853,7 @@ pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
         };
         match reset {
             Ok(handed_back) => {
-                crate::api::runners::after_hand_back(state, handed_back).await;
+                crate::api::runners::after_hand_back(state, job_id, handed_back).await;
             }
             Err(e) => {
                 tracing::error!(job_id, error = %format!("{e:#}"), "Failed to reset stuck job");

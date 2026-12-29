@@ -3290,8 +3290,9 @@ async fn requeue_job<C: ConnectionTrait + TransactionTrait>(
     if job.status == "running" {
         keep_attempt_log(tx, &job).await?;
     }
+    // `reset_job_steps` also expires any live artifacts from this interrupted
+    // attempt in the same transaction.
     super::pipeline_step_ops::reset_job_steps(tx, job_id).await?;
-    super::artifact_ops::expire_by_job(tx, job_id).await?;
     pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(job_id))
         .col_expr(pipeline_job::Column::Status, Expr::value("pending"))

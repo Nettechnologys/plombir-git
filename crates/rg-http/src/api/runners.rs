@@ -222,86 +222,109 @@ impl StoredJobContext {
     /// was upgraded, and it runs there as it did: a refusal would stop workflows
     /// that work. What an older version refused to read at all is another
     /// matter, and so is what an old runner would give away: see [`lacking`].
-    fn done_otherwise_by(&self, protocol: u32, steps: Option<&str>) -> Option<String> {
-        if protocol >= rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL {
+    fn done_otherwise_by(
+        &self,
+        protocol: u32,
+        steps: Option<&str>,
+        has_legacy_artifact: bool,
+    ) -> Option<String> {
+        if protocol >= rg_core::ci::ARTIFACTS_PROTOCOL {
             return None;
         }
-        let steps: Vec<serde_json::Value> = stored(steps);
         let mut done = Vec::new();
-        for action in &self.actions {
-            let uses = action["uses"].as_str().unwrap_or_default();
-            if action["answered_before"] != true {
+        if protocol < rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL {
+            let steps: Vec<serde_json::Value> = stored(steps);
+            for action in &self.actions {
+                let uses = action["uses"].as_str().unwrap_or_default();
+                if action["answered_before"] != true {
+                    done.push(format!(
+                        "not run: {uses} (if: {}), for this runner cannot decide such an if:",
+                        action["condition"].as_str().unwrap_or_default()
+                    ));
+                } else if action["does"].get("decided").is_none() {
+                    // The runner went by the job's row, which knows nothing of the
+                    // steps.
+                    done.push(format!(
+                        "{uses} read the variables of the workflow's own env:, whatever a step \
+                         wrote to $GITHUB_ENV"
+                    ));
+                }
+                if let Some(id) = action["id"].as_str() {
+                    let read = format!("steps.{id}.");
+                    let reads = |text: &serde_json::Value| text.to_string().contains(&read);
+                    if steps.iter().any(reads)
+                        || self.outputs.values().any(|output| output.contains(&read))
+                    {
+                        done.push(format!(
+                            "{read}* was empty, for this runner does not tell of {uses}"
+                        ));
+                    }
+                }
+            }
+            let is_the_url = |name: &str| name == rg_core::ci::ENVIRONMENT_URL;
+            let env_outputs = self.env_outputs.keys().filter(|name| !is_the_url(name));
+            let env_outputs = env_outputs.cloned().collect::<Vec<_>>();
+            if !env_outputs.is_empty() {
                 done.push(format!(
-                    "not run: {uses} (if: {}), for this runner cannot decide such an if:",
-                    action["condition"].as_str().unwrap_or_default()
-                ));
-            } else if action["does"].get("decided").is_none() {
-                // The runner went by the job's row, which knows nothing of the
-                // steps.
-                done.push(format!(
-                    "{uses} read the variables of the workflow's own env:, whatever a step \
-                     wrote to $GITHUB_ENV"
+                    "outputs: {} read the variables of the workflow's own env:, whatever a step \
+                     wrote to $GITHUB_ENV",
+                    env_outputs.join(", ")
                 ));
             }
-            if let Some(id) = action["id"].as_str() {
-                let read = format!("steps.{id}.");
-                let reads = |text: &serde_json::Value| text.to_string().contains(&read);
-                if steps.iter().any(reads)
-                    || self.outputs.values().any(|output| output.contains(&read))
-                {
+            if self.outputs.keys().any(|name| !is_the_url(name)) || !env_outputs.is_empty() {
+                done.push("if the job failed, its outputs: are empty".to_owned());
+            }
+            if let Some(url) = self.env_outputs.get(rg_core::ci::ENVIRONMENT_URL) {
+                if url.contains("${{ env.") {
+                    done.push(
+                        "environment.url read the variables of the workflow's own env:, whatever a \
+                         step wrote to $GITHUB_ENV"
+                            .to_owned(),
+                    );
+                }
+                done.push("if the job failed, it has no environment.url".to_owned());
+            }
+            // The first step has only what the workflow declares.
+            let read = steps
+                .iter()
+                .skip(1)
+                .filter(|step| reads_env(&step["reads_env"]));
+            let read = read
+                .map(|step| step["name"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>();
+            if !read.is_empty() {
+                done.push(format!(
+                    "${{{{ env.* }}}} in the steps {} was the workflow's own env:, whatever a step \
+                     wrote to $GITHUB_ENV",
+                    read.join(", ")
+                ));
+            }
+            for step in &steps {
+                let condition = step["condition"].as_str().unwrap_or_default();
+                let differs = rg_core::ci::answered_otherwise_before(condition);
+                if !differs.is_empty() {
                     done.push(format!(
-                        "{read}* was empty, for this runner does not tell of {uses}"
+                        "if: {condition} may have been answered otherwise. On this runner {}",
+                        differs.join("; ")
                     ));
                 }
             }
         }
-        let is_the_url = |name: &str| name == rg_core::ci::ENVIRONMENT_URL;
-        let env_outputs = self.env_outputs.keys().filter(|name| !is_the_url(name));
-        let env_outputs = env_outputs.cloned().collect::<Vec<_>>();
-        if !env_outputs.is_empty() {
-            done.push(format!(
-                "outputs: {} read the variables of the workflow's own env:, whatever a step \
-                 wrote to $GITHUB_ENV",
-                env_outputs.join(", ")
-            ));
-        }
-        if self.outputs.keys().any(|name| !is_the_url(name)) || !env_outputs.is_empty() {
-            done.push("if the job failed, its outputs: are empty".to_owned());
-        }
-        if let Some(url) = self.env_outputs.get(rg_core::ci::ENVIRONMENT_URL) {
-            if url.contains("${{ env.") {
-                done.push(
-                    "environment.url read the variables of the workflow's own env:, whatever a \
-                     step wrote to $GITHUB_ENV"
-                        .to_owned(),
-                );
-            }
-            done.push("if the job failed, it has no environment.url".to_owned());
-        }
-        // The first step has only what the workflow declares.
-        let read = steps
-            .iter()
-            .skip(1)
-            .filter(|step| reads_env(&step["reads_env"]));
-        let read = read
-            .map(|step| step["name"].as_str().unwrap_or_default())
-            .collect::<Vec<_>>();
-        if !read.is_empty() {
-            done.push(format!(
-                "${{{{ env.* }}}} in the steps {} was the workflow's own env:, whatever a step \
-                 wrote to $GITHUB_ENV",
-                read.join(", ")
-            ));
-        }
-        for step in &steps {
-            let condition = step["condition"].as_str().unwrap_or_default();
-            let differs = rg_core::ci::answered_otherwise_before(condition);
-            if !differs.is_empty() {
-                done.push(format!(
-                    "if: {condition} may have been answered otherwise. On this runner {}",
-                    differs.join("; ")
-                ));
-            }
+        // Round 3 H3: an Actions job whose sole trailing `actions/upload-artifact`
+        // omitted `include-hidden-files` may still run on a runner below protocol 11,
+        // which packs hidden files (unlike protocol 11's GitHub-compatible default `false`).
+        if steps.is_some()
+            && (has_legacy_artifact
+                || self
+                    .actions
+                    .iter()
+                    .any(|action| action["does"].get("artifact").is_some()))
+        {
+            done.push(
+                "actions/upload-artifact ran on a runner below protocol 11, which still includes \
+                 hidden files (set include-hidden-files: false explicitly to require protocol 11)"
+                    .to_owned(),
+            );
         }
         if done.is_empty() {
             return None;
@@ -670,17 +693,29 @@ pub async fn deregister(
     // Releasing the jobs and going offline is one transaction, as in the
     // watchdog's retirement: a failure answers `5xx` with nothing half-done,
     // and the runner, which does not retry, leaves the rest to that watchdog.
-    let stopped = match held_jobs(&headers) {
-        Ok(Some(held)) => {
-            rg_db::ops::runner_ops::stop_runner_holding(&state.db, runner_id, &as_named(&held))
-                .await
-        }
-        Ok(None) => rg_db::ops::runner_ops::stop_runner(&state.db, runner_id).await,
+    let held_for_cleanup = match held_jobs(&headers) {
+        Ok(held) => held,
         Err(error) => return error.into_response(),
+    };
+    let stopped = match &held_for_cleanup {
+        Some(held) => {
+            rg_db::ops::runner_ops::stop_runner_holding(&state.db, runner_id, &as_named(held)).await
+        }
+        None => rg_db::ops::runner_ops::stop_runner(&state.db, runner_id).await,
     };
     match stopped {
         Ok(Some(ended)) => {
             settle_ended_jobs(&state, ended).await;
+            if let Some(held) = held_for_cleanup {
+                for job in held {
+                    rg_core::artifact::purge_expired_job_artifacts(
+                        &state.db,
+                        &*state.blob_storage,
+                        job.id,
+                    )
+                    .await;
+                }
+            }
             (
                 StatusCode::OK,
                 Json(serde_json::json!({"status": "offline"})),
@@ -717,10 +752,16 @@ pub(crate) async fn settle_ended_jobs(
 /// What follows once a job was to go back to the queue. Whether it is there.
 pub(crate) async fn after_hand_back(
     state: &AppState,
+    job_id: i64,
     handed_back: rg_db::ops::pipeline_ops::HandBack,
 ) -> bool {
     let queued = handed_back.is_queued();
-    if let rg_db::ops::pipeline_ops::HandBack::Ended(ended) = handed_back {
+    if queued {
+        // Round 3 M4: immediately retire expired artifacts from the interrupted
+        // attempt so repository quota is freed before the next attempt starts.
+        rg_core::artifact::purge_expired_job_artifacts(&state.db, &*state.blob_storage, job_id)
+            .await;
+    } else if let rg_db::ops::pipeline_ops::HandBack::Ended(ended) = handed_back {
         settle_ended_jobs(state, vec![*ended]).await;
     }
     queued
@@ -833,7 +874,7 @@ async fn settle_jobs_of_no_runner(
         }
         match rg_db::ops::pipeline_ops::hand_back_unstarted_job(&state.db, job).await {
             Ok(handed_back) => {
-                if after_hand_back(state, handed_back).await {
+                if after_hand_back(state, job.id, handed_back).await {
                     tracing::info!(
                         runner_id,
                         job_id = job.id,
@@ -2916,7 +2957,7 @@ async fn claim_to_its_end(
     job.attempt += 1;
     match rg_db::ops::pipeline_ops::hand_back_unstarted_job(&state.db, &job).await {
         Ok(handed_back) => {
-            let queued = after_hand_back(&state, handed_back).await;
+            let queued = after_hand_back(&state, job.id, handed_back).await;
             tracing::info!(
                 job_id = job.id,
                 runner_id,
@@ -2964,7 +3005,12 @@ pub async fn start_job(
 
     let now = chrono::Utc::now().naive_utc();
     match rg_db::ops::pipeline_ops::start_runner_job(&state.db, &job, now).await {
-        Ok(true) => {}
+        Ok(true) => {
+            // Round 3 M4: retire any expired artifacts from an earlier attempt
+            // right away so repository quota is freed before steps run.
+            rg_core::artifact::purge_expired_job_artifacts(&state.db, &*state.blob_storage, job_id)
+                .await;
+        }
         // The job settled while this runner was picking it up — a cancellation,
         // or the watchdog — or the runner itself was removed or stopped. Saying
         // `200` here would tell the runner to go execute work the server has
@@ -3121,7 +3167,9 @@ pub async fn upload_log(
     if replace {
         let context: StoredJobContext = stored(job.job_context.as_deref());
         let protocol = runner_protocol(&headers);
-        if let Some(notice) = context.done_otherwise_by(protocol, job.steps.as_deref()) {
+        if let Some(notice) =
+            context.done_otherwise_by(protocol, job.steps.as_deref(), job.artifacts.is_some())
+        {
             if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
             }
@@ -4451,7 +4499,9 @@ async fn name_what_was_done_otherwise(
     protocol: u32,
 ) {
     let context: StoredJobContext = stored(job.job_context.as_deref());
-    let Some(notice) = context.done_otherwise_by(protocol, job.steps.as_deref()) else {
+    let Some(notice) =
+        context.done_otherwise_by(protocol, job.steps.as_deref(), job.artifacts.is_some())
+    else {
         return;
     };
     // The whole log ends with it, and may have come since `job` was read.
