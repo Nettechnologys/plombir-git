@@ -9344,7 +9344,7 @@ mod tests {
         }
     }
 
-    fn test_context() -> WorkflowContext {
+    pub(super) fn test_context() -> WorkflowContext {
         WorkflowContext {
             ref_name: "refs/heads/main".into(),
             sha: "abc123".into(),
@@ -13238,7 +13238,7 @@ jobs:
             }),
             granted_secrets: None,
         });
-        let ci = wf.ci_config(&test_context()).unwrap();
+        let ci = wf.ci_config(&tests::test_context()).unwrap();
         let build_job = ci.jobs.get("build").unwrap();
         assert!(
             build_job.artifacts.is_none(),
