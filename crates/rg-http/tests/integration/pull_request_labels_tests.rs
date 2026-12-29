@@ -913,3 +913,115 @@ async fn mcp_create_pr_and_update_pr_manage_labels_and_openapi_deprecates_review
     assert!(!post_desc.contains("reviewer_id"), "{post_desc}");
     assert!(!patch_desc.contains("reviewer_id"), "{patch_desc}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_label_names_survive_http_patch_down_and_up_on_sqlite() {
+    use sea_orm::{ActiveModelTrait, QueryOrder, Set};
+    use sea_orm_migration::MigratorTrait;
+
+    let f = Fixture::create().await;
+    f.branch("labowner/app", &f.owner, "long-one").await;
+    f.branch("labowner/app", &f.owner, "long-both").await;
+
+    let long_255 = "a".repeat(255);
+    let long_256 = format!("{long_255}b");
+    let now = chrono::Utc::now();
+    let id_255 = rg_db::entities::label::ActiveModel {
+        id: sea_orm::NotSet,
+        repo_id: Set(f.repo_id),
+        name: Set(long_255.clone()),
+        color: Set("#111111".to_string()),
+        description: Set(Some("255 chars".to_string())),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&f.db)
+    .await
+    .expect("insert 255-char label")
+    .id;
+    let id_256 = rg_db::entities::label::ActiveModel {
+        id: sea_orm::NotSet,
+        repo_id: Set(f.repo_id),
+        name: Set(long_256.clone()),
+        color: Set("#222222".to_string()),
+        description: Set(Some("256 chars".to_string())),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&f.db)
+    .await
+    .expect("insert 256-char legacy label")
+    .id;
+
+    let (s, pr1) = f
+        .call(
+            Method::POST,
+            "app/pulls",
+            &f.owner,
+            opened("long-one", json!({})),
+        )
+        .await;
+    assert_eq!(s, 201, "{pr1}");
+    let pr1_id = pr1["id"].as_i64().unwrap();
+
+    let (s, pr2) = f
+        .call(
+            Method::POST,
+            "app/pulls",
+            &f.owner,
+            opened("long-both", json!({})),
+        )
+        .await;
+    assert_eq!(s, 201, "{pr2}");
+    let pr2_id = pr2["id"].as_i64().unwrap();
+
+    // Assign only the 256-char label to PR #1 and both labels to PR #2 via HTTP PATCH.
+    let (s, patched1) = f.patch(1, &f.owner, json!({ "labels": [&long_256] })).await;
+    assert_eq!(s, 200, "{patched1}");
+    assert_eq!(parse_labels(&patched1), vec![long_256.clone()]);
+
+    let (s, patched2) = f
+        .patch(2, &f.owner, json!({ "labels": [&long_255, &long_256] }))
+        .await;
+    assert_eq!(s, 200, "{patched2}");
+    assert_eq!(
+        parse_labels(&patched2).into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([long_255.clone(), long_256.clone()])
+    );
+
+    let linked_ids = |pr_id: i64| {
+        let db = f.db.clone();
+        async move {
+            rg_db::entities::pr_label::Entity::find()
+                .filter(rg_db::entities::pr_label::Column::PrId.eq(pr_id))
+                .order_by_asc(rg_db::entities::pr_label::Column::LabelId)
+                .all(&db)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.label_id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(linked_ids(pr1_id).await, vec![id_256]);
+    assert_eq!(linked_ids(pr2_id).await, vec![id_255, id_256]);
+
+    // Roll migration 000075 down and back up on the standard SQLite schema.
+    rg_db::migrations::Migrator::down(&f.db, Some(1))
+        .await
+        .expect("down migration 000075");
+    rg_db::migrations::Migrator::up(&f.db, Some(1))
+        .await
+        .expect("up migration 000075");
+
+    // Exact label IDs and HTTP responses must match after down -> up.
+    assert_eq!(linked_ids(pr1_id).await, vec![id_256]);
+    assert_eq!(linked_ids(pr2_id).await, vec![id_255, id_256]);
+    assert_eq!(parse_labels(&f.pr(1).await), vec![long_256.clone()]);
+    assert_eq!(
+        parse_labels(&f.pr(2).await)
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([long_255, long_256])
+    );
+}

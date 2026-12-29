@@ -328,6 +328,89 @@ fn truncate_label_name(name: &str) -> String {
     }
 }
 
+fn disambiguated_label_name(original: &str, ordinal: usize) -> String {
+    let suffix = format!("-{ordinal}");
+    let keep = MAX_LABEL_NAME_CHARS.saturating_sub(suffix.chars().count());
+    let mut out: String = original.chars().take(keep).collect();
+    out.push_str(&suffix);
+    out
+}
+
+async fn resolve_missing_long_label_id(
+    db: &SchemaManagerConnection<'_>,
+    backend: DbBackend,
+    repo_id: i64,
+    pr_id: i64,
+    original_name: &str,
+    now: chrono::DateTime<Utc>,
+    label_ids: &mut HashMap<(i64, String), i64>,
+    existing: &HashSet<(i64, i64)>,
+    exact_ids_for_pr: &HashSet<i64>,
+    claimed_for_pr: &HashSet<i64>,
+) -> Result<i64, DbErr> {
+    let mut ordinal: usize = 1;
+    loop {
+        let candidate = if ordinal == 1 {
+            truncate_label_name(original_name)
+        } else {
+            disambiguated_label_name(original_name, ordinal)
+        };
+
+        let occupied_id = if let Some(&id) = label_ids.get(&(repo_id, candidate.clone())) {
+            Some(id)
+        } else if let Some(id) =
+            find_label_id_by_db_equality(db, backend, repo_id, &candidate).await?
+        {
+            label_ids.insert((repo_id, candidate.clone()), id);
+            Some(id)
+        } else {
+            None
+        };
+
+        if let Some(existing_id) = occupied_id {
+            // Re-running `up` over an already-migrated database must reuse the
+            // disambiguated label previously linked to this PR instead of
+            // creating `-N+1`, without ever collapsing onto a label that this
+            // PR matched by exact name or already claimed for another name.
+            if existing.contains(&(pr_id, existing_id))
+                && !exact_ids_for_pr.contains(&existing_id)
+                && !claimed_for_pr.contains(&existing_id)
+            {
+                label_ids.insert((repo_id, original_name.to_string()), existing_id);
+                return Ok(existing_id);
+            }
+            ordinal = ordinal.checked_add(1).ok_or_else(|| {
+                DbErr::Custom(format!(
+                    "exhausted disambiguation suffixes for pull request {pr_id} label in repository {repo_id}"
+                ))
+            })?;
+            continue;
+        }
+
+        let id = insert_missing_label(db, backend, repo_id, &candidate, now).await?;
+        if ordinal == 1 {
+            tracing::warn!(
+                repo_id,
+                pr_id,
+                original_chars = original_name.chars().count(),
+                stored_name = %candidate,
+                "truncated missing pull request label name to fit 255-character limit"
+            );
+        } else {
+            tracing::warn!(
+                repo_id,
+                pr_id,
+                original_chars = original_name.chars().count(),
+                stored_name = %candidate,
+                "truncated missing pull request label name collided with an existing label; created a disambiguated label"
+            );
+        }
+        label_ids.insert((repo_id, original_name.to_string()), id);
+        label_ids.insert((repo_id, candidate), id);
+        return Ok(id);
+    }
+}
+
 async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     let db = manager.get_connection();
     let backend = db.get_database_backend();
@@ -392,7 +475,6 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
         let cleaned: Vec<String> = names
             .into_iter()
             .filter(|name| !name.trim().is_empty())
-            .map(|name| truncate_label_name(&name))
             .filter(|name| seen_names.insert(name.clone()))
             .collect();
         if !cleaned.is_empty() {
@@ -402,24 +484,68 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
 
     let now = Utc::now();
     for (pr_id, repo_id, names) in parsed {
+        // First pass: resolve every name that already exists in `labels` by
+        // its full original name (exact cache or database-equality lookup).
+        // Never truncate before searching so distinct long names on SQLite
+        // keep their exact label IDs across initial import and down -> up.
+        let mut resolved_ids: Vec<i64> = Vec::with_capacity(names.len());
+        let mut exact_ids_for_pr: HashSet<i64> = HashSet::new();
+        let mut missing_names: Vec<String> = Vec::new();
         for name in names {
-            let label_id = if let Some(&id) = label_ids.get(&(repo_id, name.clone())) {
-                id
+            if let Some(&id) = label_ids.get(&(repo_id, name.clone())) {
+                exact_ids_for_pr.insert(id);
+                resolved_ids.push(id);
             } else if let Some(id) =
                 find_label_id_by_db_equality(db, backend, repo_id, &name).await?
             {
-                // The database's own collation considers this name equal to an
-                // existing label in the same repository (e.g. `Bug` vs `bug` on
-                // MySQL/MariaDB). Reuse that row instead of tripping the unique
-                // constraint.
+                // The database's own collation considers this full name equal
+                // to an existing label in the same repository (e.g. `Bug` vs
+                // `bug` on MySQL/MariaDB). Reuse that row instead of tripping
+                // the unique constraint.
                 label_ids.insert((repo_id, name), id);
-                id
+                exact_ids_for_pr.insert(id);
+                resolved_ids.push(id);
             } else {
-                let id = insert_missing_label(db, backend, repo_id, &name, now).await?;
-                label_ids.insert((repo_id, name), id);
-                id
-            };
+                missing_names.push(name);
+            }
+        }
 
+        // Second pass: create missing labels, enforcing the 255-character
+        // limit only here and disambiguating any truncation collision instead
+        // of silently merging distinct names.
+        let mut claimed_for_pr = exact_ids_for_pr.clone();
+        for name in missing_names {
+            let label_id = if let Some(&id) = label_ids.get(&(repo_id, name.clone())) {
+                id
+            } else if name.chars().count() <= MAX_LABEL_NAME_CHARS {
+                if let Some(id) = find_label_id_by_db_equality(db, backend, repo_id, &name).await? {
+                    label_ids.insert((repo_id, name), id);
+                    id
+                } else {
+                    let id = insert_missing_label(db, backend, repo_id, &name, now).await?;
+                    label_ids.insert((repo_id, name), id);
+                    id
+                }
+            } else {
+                resolve_missing_long_label_id(
+                    db,
+                    backend,
+                    repo_id,
+                    pr_id,
+                    &name,
+                    now,
+                    &mut label_ids,
+                    &existing,
+                    &exact_ids_for_pr,
+                    &claimed_for_pr,
+                )
+                .await?
+            };
+            claimed_for_pr.insert(label_id);
+            resolved_ids.push(label_id);
+        }
+
+        for label_id in resolved_ids {
             if existing.insert((pr_id, label_id)) {
                 db.execute_raw(Statement::from_sql_and_values(
                     backend,

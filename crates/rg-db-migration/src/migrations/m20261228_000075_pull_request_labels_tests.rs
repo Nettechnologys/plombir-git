@@ -715,6 +715,266 @@ async fn down_stops_before_dropping_pr_labels_when_legacy_column_capacity_is_exc
     );
 }
 
+async fn pr_label_ids(db: &DatabaseConnection, pr_id: i64) -> Vec<i64> {
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            db.get_database_backend(),
+            format!(
+                "SELECT label_id \
+                 FROM pr_labels \
+                 WHERE pr_id = {pr_id} \
+                 ORDER BY label_id ASC"
+            ),
+        ))
+        .await
+        .expect("query migrated pr_labels ids");
+    rows.into_iter()
+        .map(|row| row.try_get_by_index::<i64>(0).expect("label_id"))
+        .collect()
+}
+
+#[tokio::test]
+async fn long_label_names_preserve_distinct_ids_across_import_and_down_up_on_sqlite() {
+    let temp = TempDb::new();
+    let db = rg_db::connect_with_pool(&temp.url(), rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .expect("connect to throwaway SQLite database");
+    migrate_to_just_before(&db).await;
+
+    let long_255 = "a".repeat(255);
+    let long_256 = format!("{long_255}b");
+    let owner = BASE + 200;
+    let repo = BASE + 200;
+    let id_255 = BASE + 201;
+    let id_256 = BASE + 202;
+    let pr_both = BASE + 201;
+    let pr_second = BASE + 202;
+    let pr_post_second = BASE + 203;
+    let pr_post_both = BASE + 204;
+
+    let both_json = serde_json::to_string(&[&long_255, &long_256]).unwrap();
+    let second_json = serde_json::to_string(&[&long_256]).unwrap();
+
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, email, password_hash, created_at, updated_at) \
+         VALUES ({owner}, 'longowner', 'longowner@example.invalid', '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+    ))
+    .await
+    .unwrap();
+    db.execute_unprepared(&format!(
+        "INSERT INTO repositories (id, owner_id, name, created_at, updated_at) \
+         VALUES ({repo}, {owner}, 'long-labels', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO labels (id, repo_id, name, color, description, created_at, updated_at) \
+         VALUES (?, ?, ?, '#111111', '255 a', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        [id_255.into(), repo.into(), long_255.clone().into()],
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO labels (id, repo_id, name, color, description, created_at, updated_at) \
+         VALUES (?, ?, ?, '#222222', '255 a + b', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        [id_256.into(), repo.into(), long_256.clone().into()],
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO pull_requests (id, repo_id, number, title, state, author_id, \
+         head_branch, base_branch, labels, created_at, updated_at) \
+         VALUES (?, ?, 1, 'Imported both', 'open', ?, 'f1', 'main', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        [pr_both.into(), repo.into(), owner.into(), both_json.into()],
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO pull_requests (id, repo_id, number, title, state, author_id, \
+         head_branch, base_branch, labels, created_at, updated_at) \
+         VALUES (?, ?, 2, 'Imported second', 'open', ?, 'f2', 'main', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        [pr_second.into(), repo.into(), owner.into(), second_json.into()],
+    ))
+    .await
+    .unwrap();
+
+    // Initial `up` on legacy imported data must match full names and preserve both IDs.
+    crate::migrations::Migrator::up(&db, Some(1))
+        .await
+        .expect("apply migration 000075");
+    assert_eq!(pr_label_ids(&db, pr_both).await, vec![id_255, id_256]);
+    assert_eq!(pr_label_ids(&db, pr_second).await, vec![id_256]);
+    assert_eq!(
+        scalar::<i64>(
+            &db,
+            &format!("SELECT COUNT(*) FROM labels WHERE repo_id = {repo}")
+        )
+        .await,
+        2,
+        "must not synthesize extra labels when both full names already exist"
+    );
+
+    // Post-`up` assignments (like PATCH) linking id_256 alone and [id_255, id_256],
+    // followed by `down -> up`, must preserve exact label IDs on every PR.
+    for (pr_id, number, ids) in [
+        (pr_post_second, 3i64, vec![id_256]),
+        (pr_post_both, 4i64, vec![id_255, id_256]),
+    ] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO pull_requests (id, repo_id, number, title, state, author_id, \
+             head_branch, base_branch, labels, created_at, updated_at) \
+             VALUES ({pr_id}, {repo}, {number}, 'Post up {number}', 'open', {owner}, \
+             'f{number}', 'main', NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        ))
+        .await
+        .unwrap();
+        for label_id in ids {
+            db.execute_unprepared(&format!(
+                "INSERT INTO pr_labels (pr_id, label_id, created_at) \
+                 VALUES ({pr_id}, {label_id}, CURRENT_TIMESTAMP)"
+            ))
+            .await
+            .unwrap();
+        }
+    }
+
+    super::Migration
+        .down(&SchemaManager::new(&db))
+        .await
+        .expect("down must serialize full label names");
+    super::Migration
+        .up(&SchemaManager::new(&db))
+        .await
+        .expect("second up must restore exact label IDs");
+
+    assert_eq!(pr_label_ids(&db, pr_both).await, vec![id_255, id_256]);
+    assert_eq!(pr_label_ids(&db, pr_second).await, vec![id_256]);
+    assert_eq!(pr_label_ids(&db, pr_post_second).await, vec![id_256]);
+    assert_eq!(pr_label_ids(&db, pr_post_both).await, vec![id_255, id_256]);
+    assert_eq!(
+        scalar::<i64>(
+            &db,
+            &format!("SELECT COUNT(*) FROM labels WHERE repo_id = {repo}")
+        )
+        .await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn missing_long_label_collision_disambiguates_without_merging_and_is_idempotent() {
+    let temp = TempDb::new();
+    let db = rg_db::connect_with_pool(&temp.url(), rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .expect("connect to throwaway SQLite database");
+    migrate_to_just_before(&db).await;
+
+    let long_255 = "a".repeat(255);
+    let missing_b = format!("{long_255}b");
+    let missing_c = format!("{long_255}c");
+    let owner = BASE + 300;
+    let repo = BASE + 300;
+    let id_255 = BASE + 301;
+    let pr_1 = BASE + 301;
+    let pr_2 = BASE + 302;
+
+    // Order `missing_b` BEFORE `long_255` to verify exact-match pass runs first.
+    let pr1_json = serde_json::to_string(&[&missing_b, &long_255]).unwrap();
+    let pr2_json = serde_json::to_string(&[&missing_c]).unwrap();
+
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, email, password_hash, created_at, updated_at) \
+         VALUES ({owner}, 'collideowner', 'collideowner@example.invalid', '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+    ))
+    .await
+    .unwrap();
+    db.execute_unprepared(&format!(
+        "INSERT INTO repositories (id, owner_id, name, created_at, updated_at) \
+         VALUES ({repo}, {owner}, 'collide-labels', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO labels (id, repo_id, name, color, description, created_at, updated_at) \
+         VALUES (?, ?, ?, '#111111', 'existing 255', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        [id_255.into(), repo.into(), long_255.clone().into()],
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO pull_requests (id, repo_id, number, title, state, author_id, \
+         head_branch, base_branch, labels, created_at, updated_at) \
+         VALUES (?, ?, 1, 'Collides with existing', 'open', ?, 'f1', 'main', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        [pr_1.into(), repo.into(), owner.into(), pr1_json.into()],
+    ))
+    .await
+    .unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO pull_requests (id, repo_id, number, title, state, author_id, \
+         head_branch, base_branch, labels, created_at, updated_at) \
+         VALUES (?, ?, 2, 'Second distinct long missing', 'open', ?, 'f2', 'main', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        [pr_2.into(), repo.into(), owner.into(), pr2_json.into()],
+    ))
+    .await
+    .unwrap();
+
+    crate::migrations::Migrator::up(&db, Some(1))
+        .await
+        .expect("apply migration 000075");
+
+    let pr1_ids = pr_label_ids(&db, pr_1).await;
+    let pr2_ids = pr_label_ids(&db, pr_2).await;
+    assert_eq!(
+        pr1_ids.len(),
+        2,
+        "missing_b must NOT silently merge into id_255"
+    );
+    assert!(pr1_ids.contains(&id_255));
+    let id_b = *pr1_ids.iter().find(|&&id| id != id_255).unwrap();
+    assert_eq!(pr2_ids.len(), 1);
+    let id_c = pr2_ids[0];
+    assert_ne!(id_c, id_255);
+    assert_ne!(id_c, id_b);
+
+    let name_b = scalar::<String>(&db, &format!("SELECT name FROM labels WHERE id = {id_b}")).await;
+    let name_c = scalar::<String>(&db, &format!("SELECT name FROM labels WHERE id = {id_c}")).await;
+    assert_eq!(name_b, format!("{}-2", "a".repeat(253)));
+    assert_eq!(name_c, format!("{}-3", "a".repeat(253)));
+    assert!(name_b.chars().count() <= 255);
+    assert!(name_c.chars().count() <= 255);
+    assert_eq!(
+        scalar::<i64>(
+            &db,
+            &format!("SELECT COUNT(*) FROM labels WHERE repo_id = {repo}")
+        )
+        .await,
+        3
+    );
+
+    // Re-running `up` must be idempotent (no `-4` or duplicate labels).
+    super::Migration
+        .up(&SchemaManager::new(&db))
+        .await
+        .expect("re-running up must be idempotent");
+    assert_eq!(
+        scalar::<i64>(
+            &db,
+            &format!("SELECT COUNT(*) FROM labels WHERE repo_id = {repo}")
+        )
+        .await,
+        3
+    );
+    assert_eq!(pr_label_ids(&db, pr_1).await, pr1_ids);
+    assert_eq!(pr_label_ids(&db, pr_2).await, pr2_ids);
+}
+
 #[tokio::test]
 async fn pull_request_labels_backfill_and_resume_on_sqlite() {
     let temp = TempDb::new();
