@@ -399,26 +399,25 @@ impl Fixture {
             .expect("agent run attempt");
         let pipeline_id = attempt.pipeline_id.expect("pipeline linked");
 
-        let stage = rg_db::entities::pipeline_stage::ActiveModel {
-            pipeline_id: Set(pipeline_id),
-            name: Set("agent".to_string()),
-            stage_order: Set(0),
-            status: Set("pending".to_string()),
-            ..Default::default()
-        }
-        .insert(&self.db)
-        .await
-        .unwrap();
-        let _job = rg_db::entities::pipeline_job::ActiveModel {
-            stage_id: Set(stage.id),
-            name: Set("run".to_string()),
-            image: Set(Some(IMAGE.to_string())),
-            script: Set(COMMAND.to_string()),
-            status: Set("pending".to_string()),
-            timeout_seconds: Set(Some(1200)),
-            ..Default::default()
-        }
-        .insert(&self.db)
+        let stage = rg_db::ops::pipeline_ops::create_stage(&self.db, pipeline_id, "agent", 0)
+            .await
+            .unwrap();
+        let _job = rg_db::ops::pipeline_ops::create_job(
+            &self.db,
+            stage.id,
+            "agent",
+            COMMAND,
+            Some(IMAGE),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap();
 
