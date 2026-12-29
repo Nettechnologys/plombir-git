@@ -3291,6 +3291,7 @@ async fn requeue_job<C: ConnectionTrait + TransactionTrait>(
         keep_attempt_log(tx, &job).await?;
     }
     super::pipeline_step_ops::reset_job_steps(tx, job_id).await?;
+    super::artifact_ops::expire_by_job(tx, job_id).await?;
     pipeline_job::Entity::update_many()
         .filter(pipeline_job::Column::Id.eq(job_id))
         .col_expr(pipeline_job::Column::Status, Expr::value("pending"))

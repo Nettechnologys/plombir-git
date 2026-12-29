@@ -149,8 +149,8 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
     .await
     .expect("create foreign pipeline artifact");
 
-    // count_by_job counts rows owned by that job alone.
-    assert_eq!(artifact_ops::count_by_job(&db, job_a1).await.unwrap(), 3);
+    // count_by_job counts only live (non-expired) rows owned by that job alone.
+    assert_eq!(artifact_ops::count_by_job(&db, job_a1).await.unwrap(), 2);
     assert_eq!(artifact_ops::count_by_job(&db, job_a2).await.unwrap(), 0);
     assert_eq!(artifact_ops::count_by_job(&db, job_b1).await.unwrap(), 1);
 
@@ -206,6 +206,54 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
         .await
         .unwrap()
         .is_none());
+    assert_eq!(
+        artifact_ops::get_in_pipeline(&db, pipeline_b, foreign.id)
+            .await
+            .unwrap()
+            .map(|row| row.id),
+        Some(foreign.id)
+    );
+
+    // H2: handing an interrupted running job back to the queue expires its
+    // prior-attempt artifacts in the same transaction, resetting count_by_job
+    // to 0, hiding them from list/get/duplicate checks, and surfacing them to
+    // list_expired — while a failed-but-settled job's artifacts stay live.
+    assert!(
+        pipeline_ops::start_job_if_active(&db, job_a1, Some(now.naive_utc()))
+            .await
+            .unwrap()
+    );
+    pipeline_ops::update_job_result(&db, job_b1, "failed", Some(1), None, None, None)
+        .await
+        .unwrap();
+    let handed = pipeline_ops::hand_back_active_job(&db, job_a1)
+        .await
+        .unwrap();
+    assert!(matches!(handed, pipeline_ops::HandBack::Queued));
+
+    assert_eq!(artifact_ops::count_by_job(&db, job_a1).await.unwrap(), 0);
+    assert!(artifact_ops::list_by_pipeline(&db, pipeline_a)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(artifact_ops::get_in_pipeline(&db, pipeline_a, second.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        artifact_ops::other_job_with_artifact_name(&db, pipeline_a, job_a2, "SARIF file")
+            .await
+            .unwrap(),
+        None
+    );
+    let expired_ids: Vec<i64> = artifact_ops::list_expired(&db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert!(expired_ids.contains(&first.id) && expired_ids.contains(&second.id));
+    // Failed-but-settled job_b1 keeps its artifact for downstream `if: always()`.
     assert_eq!(
         artifact_ops::get_in_pipeline(&db, pipeline_b, foreign.id)
             .await

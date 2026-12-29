@@ -94,13 +94,46 @@ pub async fn list_by_pipeline(db: &DatabaseConnection, pipeline_id: i64) -> Resu
         .context("db: list artifacts by pipeline")
 }
 
-/// Count artifacts already published by `job_id`.
+/// Count non-expired artifacts published by `job_id`.
 pub async fn count_by_job(db: &DatabaseConnection, job_id: i64) -> Result<u64> {
     ArtifactEntity::find()
         .filter(Column::JobId.eq(job_id))
+        .filter(
+            Condition::any()
+                .add(Column::ExpiresAt.is_null())
+                .add(Column::ExpiresAt.gt(FarDate::bound(db.get_database_backend(), Utc::now()))),
+        )
         .count(db)
         .await
         .context("db: count artifacts of a job")
+}
+
+/// Immediately expire every still-live artifact published by an interrupted
+/// attempt of `job_id`.
+///
+/// Called inside the same transaction that hands a job back to the queue (and
+/// when steps reset before a new attempt starts) so the retry starts with an
+/// empty artifact slate and full per-job quota while leaving the rows in place
+/// for the existing expired-artifact retention sweep to retire their blobs
+/// safely. Completed jobs (including failed ones whose artifacts downstream
+/// `if: always()` jobs read) never call this.
+pub async fn expire_by_job(db: &impl ConnectionTrait, job_id: i64) -> Result<u64> {
+    let now = FarDate::bound(db.get_database_backend(), Utc::now());
+    let updated = ArtifactEntity::update_many()
+        .filter(Column::JobId.eq(job_id))
+        .filter(
+            Condition::any()
+                .add(Column::ExpiresAt.is_null())
+                .add(Column::ExpiresAt.gt(now)),
+        )
+        .col_expr(
+            Column::ExpiresAt,
+            sea_query::Expr::value(Some(FarDate::LOST)),
+        )
+        .exec(db)
+        .await
+        .context("db: expire artifacts of an interrupted job attempt")?;
+    Ok(updated.rows_affected)
 }
 
 /// Name of another job in `pipeline_id` that already published a non-expired
