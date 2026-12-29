@@ -615,7 +615,7 @@ pub async fn update_release(
                 .await?
                 {
                     rg_core::release::service::ReleaseUpdate::Updated(updated, published) => {
-                        break (updated, published);
+                        break (*updated, published);
                     }
                     rg_core::release::service::ReleaseUpdate::NeedsPublishCheck => {
                         attempts += 1;

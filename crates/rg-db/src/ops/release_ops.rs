@@ -113,7 +113,7 @@ async fn create_once(db: &DatabaseConnection, model: ReleaseActiveModel) -> Resu
 pub enum ReleaseUpdateOutcome {
     /// The release was updated; the boolean is `true` iff this call atomically
     /// transitioned a draft release to published (`is_draft: true -> false`).
-    Updated(ReleaseModel, bool),
+    Updated(Box<ReleaseModel>, bool),
     /// The release no longer exists.
     NotFound,
     /// `allow_publish` was `false` (the caller's pre-read snapshot saw an
@@ -154,7 +154,7 @@ pub async fn update(
     )
     .await?
     {
-        ReleaseUpdateOutcome::Updated(release, published) => Ok(Some((release, published))),
+        ReleaseUpdateOutcome::Updated(release, published) => Ok(Some((*release, published))),
         ReleaseUpdateOutcome::NotFound => Ok(None),
         ReleaseUpdateOutcome::NeedsPublishCheck => {
             unreachable!("update_guarded with allow_publish=true never returns NeedsPublishCheck")
@@ -246,7 +246,7 @@ pub async fn update_guarded(
         .context("db: read the updated release")?;
     crate::commit_transaction(transaction, "db: commit update release").await?;
     Ok(match updated {
-        Some(release) => ReleaseUpdateOutcome::Updated(release, published),
+        Some(release) => ReleaseUpdateOutcome::Updated(Box::new(release), published),
         None => ReleaseUpdateOutcome::NotFound,
     })
 }

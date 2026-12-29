@@ -422,7 +422,7 @@ pub async fn get_release(db: &DatabaseConnection, id: i64) -> Result<Release> {
 pub enum ReleaseUpdate {
     /// The release was updated; the boolean is `true` iff this call atomically
     /// transitioned a draft release to published (`is_draft: true -> false`).
-    Updated(Release, bool),
+    Updated(Box<Release>, bool),
     /// The caller passed `allow_publish = false` (its pre-read snapshot saw an
     /// already-published release and skipped tag checks), but the row in the
     /// database is currently a draft and `is_draft == Some(false)` was
@@ -462,7 +462,7 @@ pub async fn update_release_with_published(
     match update_release_guarded(db, id, title, body, is_draft, is_prerelease, actor_id, true)
         .await?
     {
-        ReleaseUpdate::Updated(release, published) => Ok((release, published)),
+        ReleaseUpdate::Updated(release, published) => Ok((*release, published)),
         ReleaseUpdate::NeedsPublishCheck => {
             unreachable!("update_release_guarded with allow_publish=true cannot need publish check")
         }
@@ -549,7 +549,7 @@ where
                 && error.is::<rg_db::CommitOutcomeUnknown>() =>
         {
             match rg_db::read_decided::<release::Entity>(db, existing.id).await {
-                Ok(Some(row)) if !row.is_draft => Ok(ReleaseUpdate::Updated(row, true)),
+                Ok(Some(row)) if !row.is_draft => Ok(ReleaseUpdate::Updated(Box::new(row), true)),
                 _ => Err(error),
             }
         }
