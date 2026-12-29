@@ -1059,7 +1059,7 @@ impl rg_process::ci_steps::BuiltInArtifacts for HttpArtifacts<'_> {
             .map_err(|error| format!("artifact packing task failed: {error}"))?
             .map_err(|error| format!("{error:#}"))?;
             if let crate::executor::PackOutcome::NoFiles(why) = outcome {
-                let _ = tokio::fs::remove_file(&archive).await;
+                remove_spool_if_present(&archive).await;
                 return Ok(rg_process::ci_steps::Uploaded::NoFiles(why));
             }
             let staged = stage_artifact(
@@ -1071,7 +1071,7 @@ impl rg_process::ci_steps::BuiltInArtifacts for HttpArtifacts<'_> {
                 &archive,
             )
             .await;
-            let _ = tokio::fs::remove_file(&archive).await;
+            remove_spool_if_present(&archive).await;
             let staged = staged.map_err(|error| format!("{error:#}"))?;
             let published = publish_artifact_with_options(
                 self.client,
@@ -1144,7 +1144,7 @@ impl rg_process::ci_steps::BuiltInArtifacts for HttpArtifacts<'_> {
                     Ok::<_, std::io::Error>(budget)
                 })
                 .await;
-                let _ = tokio::fs::remove_file(&spool).await;
+                remove_spool_if_present(&spool).await;
                 budget = unpacked
                     .map_err(|error| format!("artifact unpack task failed: {error}"))?
                     .map_err(|error| format!("artifact '{}': {error}", artifact.name))?;
@@ -1898,10 +1898,22 @@ pub async fn download_job_artifact(
     }
     .await;
     if let Err(error) = write_result {
-        let _ = tokio::fs::remove_file(into).await;
+        remove_spool_if_present(into).await;
         return Err(error);
     }
     Ok(())
+}
+
+async fn remove_spool_if_present(path: &Path) {
+    if let Err(error) = tokio::fs::remove_file(path).await {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to remove temporary artifact spool"
+            );
+        }
+    }
 }
 
 /// How a job ended, kept until the server has taken it.
