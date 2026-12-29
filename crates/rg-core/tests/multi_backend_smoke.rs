@@ -8368,68 +8368,67 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             );
         };
 
-        let wait_for_db_lock_wait = |probe_db: DatabaseConnection,
-                                     table_hint: &'static str,
-                                     task: &tokio::task::JoinHandle<
-            anyhow::Result<rg_db::ops::release_ops::ReleaseUpdateOutcome>,
-        >| {
-            async move {
-                let query = match backend {
-                    DatabaseBackend::Postgres => format!(
-                        "SELECT 1 AS held FROM pg_stat_activity \
-                         WHERE wait_event_type = 'Lock' \
-                           AND datname = current_database() \
-                           AND cardinality(pg_blocking_pids(pid)) > 0 \
-                           AND query LIKE '%{table_hint}%'"
-                    ),
-                    DatabaseBackend::MySql => format!(
-                        "SELECT 1 AS held FROM information_schema.processlist \
-                         WHERE db = DATABASE() \
-                           AND id <> CONNECTION_ID() \
-                           AND command IN ('Execute', 'Query') \
-                           AND info LIKE '%{table_hint}%'"
-                    ),
-                    _ => {
-                        unreachable!("server database smoke only runs on Postgres or MySQL/MariaDB")
+        async fn wait_for_db_lock_wait(
+            probe_db: DatabaseConnection,
+            backend: DatabaseBackend,
+            table_hint: &'static str,
+            task: &tokio::task::JoinHandle<
+                anyhow::Result<rg_db::ops::release_ops::ReleaseUpdateOutcome>,
+            >,
+        ) {
+            let query = match backend {
+                DatabaseBackend::Postgres => format!(
+                    "SELECT 1 AS held FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' \
+                       AND datname = current_database() \
+                       AND cardinality(pg_blocking_pids(pid)) > 0 \
+                       AND query LIKE '%{table_hint}%'"
+                ),
+                DatabaseBackend::MySql => format!(
+                    "SELECT 1 AS held FROM information_schema.processlist \
+                     WHERE db = DATABASE() \
+                       AND id <> CONNECTION_ID() \
+                       AND command IN ('Execute', 'Query') \
+                       AND info LIKE '%{table_hint}%'"
+                ),
+                _ => unreachable!("server database smoke only runs on Postgres or MySQL/MariaDB"),
+            };
+            let needed_observations = if backend == DatabaseBackend::Postgres {
+                1usize
+            } else {
+                10usize
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut seen = 0usize;
+            loop {
+                assert!(
+                    !task.is_finished(),
+                    "competitor finished without waiting on {table_hint} lock"
+                );
+                let waiting = probe_db
+                    .query_one_raw(Statement::from_string(backend, query.clone()))
+                    .await
+                    .expect("query database lock wait state")
+                    .is_some();
+                if waiting {
+                    seen += 1;
+                    if seen >= needed_observations {
+                        assert!(
+                            !task.is_finished(),
+                            "competitor finished while verifying {table_hint} lock wait"
+                        );
+                        break;
                     }
-                };
-                let needed_observations = if backend == DatabaseBackend::Postgres {
-                    1usize
                 } else {
-                    10usize
-                };
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-                let mut seen = 0usize;
-                loop {
-                    assert!(
-                        !task.is_finished(),
-                        "competitor finished without waiting on {table_hint} lock"
-                    );
-                    let waiting = probe_db
-                        .query_one_raw(Statement::from_string(backend, query.clone()))
-                        .await
-                        .expect("query database lock wait state")
-                        .is_some();
-                    if waiting {
-                        seen += 1;
-                        if seen >= needed_observations {
-                            assert!(
-                                !task.is_finished(),
-                                "competitor finished while verifying {table_hint} lock wait"
-                            );
-                            break;
-                        }
-                    } else {
-                        seen = 0;
-                    }
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "timed out waiting for database to report lock wait on {table_hint}"
-                    );
-                    tokio::task::yield_now().await;
+                    seen = 0;
                 }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for database to report lock wait on {table_hint}"
+                );
+                tokio::task::yield_now().await;
             }
-        };
+        }
 
         // Part 4A (Round 3 #2): an uncommitted repository-locked protected-tag
         // revocation blocks release publication until commit, preventing both
@@ -8552,7 +8551,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             )
             .await
         });
-        wait_for_db_lock_wait(lock_db.clone(), "repositories", &pub_task).await;
+        wait_for_db_lock_wait(lock_db.clone(), backend, "repositories", &pub_task).await;
         assert_row_locked_nowait(lock_db.clone(), "repositories", repo.id).await;
 
         admin_tx.commit().await.expect("commit admin revocation");
@@ -8629,7 +8628,7 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             )
             .await
         });
-        wait_for_db_lock_wait(lock_db.clone(), "repositories", &task_b).await;
+        wait_for_db_lock_wait(lock_db.clone(), backend, "repositories", &task_b).await;
         a_release_tx.send(()).expect("release task A");
 
         let out_a = task_a.await.expect("join A").expect("guarded publish A");

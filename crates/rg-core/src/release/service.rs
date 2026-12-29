@@ -2451,7 +2451,7 @@ mod update_delete_tests {
             "main",
             None,
             None,
-            owner.id,
+            "post-rel-owner",
             "post-rel-owner@example.invalid",
             &root,
         )
@@ -2727,7 +2727,7 @@ mod update_delete_tests {
             )
             .await
             .unwrap();
-            let grant = rg_db::ops::repo_collaborator_ops::create(
+            rg_db::ops::repo_collaborator_ops::create(
                 &db,
                 rg_db::entities::repo_collaborator::ActiveModel {
                     repo_id: Set(repo_id),
@@ -2753,7 +2753,7 @@ mod update_delete_tests {
                 true,
                 None,
                 || async {
-                    rg_db::ops::repo_collaborator_ops::delete_by_id(&db, grant.id).await?;
+                    rg_db::ops::repo_collaborator_ops::delete_in(&db, repo_id, collab.id).await?;
                     Ok(())
                 },
             )
