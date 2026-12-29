@@ -555,6 +555,12 @@ async fn publish_job_artifact(
 /// build that keeps recompiling from scratch is reading the pipeline, not this
 /// process's stderr. Only a job that was canceled meanwhile has not succeeded.
 fn unsaved_cache(job_id: i64, key: &str, error: &anyhow::Error) -> Unpublished {
+    if error.is::<crate::api::CachePresent>() {
+        return Unpublished {
+            said: format!("CI cache '{key}' already present; kept the first archive"),
+            fails_the_job: false,
+        };
+    }
     if error.is::<Canceled>() {
         tracing::info!(job_id, cache_key = %key, "the cache was given up: {error}");
         return Unpublished {
@@ -1746,12 +1752,21 @@ pub async fn run_jobs_until_shutdown_checking_every(
                         }
                         // A failed job saves no cache.
                         if let Some((key, paths)) = cache.as_ref().filter(|_| end.exit_code == 0) {
-                            if let Err(error) = save_cache(
-                                client, server, runner_id, claimed, token, key, paths, &workspace,
-                                packing,
-                            )
-                            .await
-                            {
+                            let saved = if job.steps.is_some() {
+                                let version = rg_process::kept_files::cache_paths_version(paths);
+                                save_cache_versioned(
+                                    client, server, runner_id, claimed, token, key, paths,
+                                    &version, &workspace, packing,
+                                )
+                                .await
+                            } else {
+                                save_cache(
+                                    client, server, runner_id, claimed, token, key, paths,
+                                    &workspace, packing,
+                                )
+                                .await
+                            };
+                            if let Err(error) = saved {
                                 let unsaved = unsaved_cache(job.job_id, key, &error);
                                 if !log.is_empty() {
                                     log.push('\n');

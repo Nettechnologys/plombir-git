@@ -59,22 +59,9 @@ pub async fn create_artifact_if_job_running(
     sha256: Option<String>,
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<Option<Artifact>> {
-    use crate::entities::pipeline_job;
-
     let now = Utc::now();
     let transaction = db.begin().await.context("db: begin create artifact")?;
-    let locked = pipeline_job::Entity::update_many()
-        .filter(pipeline_job::Column::Id.eq(job_id))
-        .filter(pipeline_job::Column::Status.eq("running"))
-        .filter(pipeline_job::Column::Attempt.eq(expected_attempt))
-        .col_expr(
-            pipeline_job::Column::UpdatedAt,
-            sea_query::Expr::value(now.naive_utc()),
-        )
-        .exec(&transaction)
-        .await
-        .context("db: lock running job for artifact publication")?;
-    if locked.rows_affected != 1 {
+    if !lock_running_attempt(&transaction, job_id, expected_attempt).await? {
         transaction
             .rollback()
             .await
@@ -357,4 +344,25 @@ pub async fn list_expired(db: &DatabaseConnection) -> Result<Vec<Artifact>> {
         .all(db)
         .await
         .context("db: list expired artifacts")
+}
+
+pub(crate) async fn lock_running_attempt(
+    transaction: &sea_orm::DatabaseTransaction,
+    job_id: i64,
+    expected_attempt: i64,
+) -> Result<bool> {
+    use crate::entities::pipeline_job;
+    let now = Utc::now();
+    let locked = pipeline_job::Entity::update_many()
+        .filter(pipeline_job::Column::Id.eq(job_id))
+        .filter(pipeline_job::Column::Status.eq("running"))
+        .filter(pipeline_job::Column::Attempt.eq(expected_attempt))
+        .col_expr(
+            pipeline_job::Column::UpdatedAt,
+            sea_query::Expr::value(now.naive_utc()),
+        )
+        .exec(transaction)
+        .await
+        .context("db: lock running job for publication")?;
+    Ok(locked.rows_affected == 1)
 }

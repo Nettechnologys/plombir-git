@@ -3322,9 +3322,14 @@ impl Ran {
 
     /// Whether `main` has a cache under `key`.
     async fn cached(&self, key: &str) -> bool {
-        let hash =
-            rg_core::ci_cache::CacheScope::for_pipeline("refs/heads/main", "main").save_hash(key);
-        rg_db::ops::ci_retention_ops::find_cache_entry(&self.db, self.pipeline.repo_id, &hash)
+        use rg_db::entities::ci_cache_entry::{Column, Entity};
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        let scope = rg_core::ci_cache::CacheScope::for_pipeline("refs/heads/main", "main");
+        Entity::find()
+            .filter(Column::RepoId.eq(self.pipeline.repo_id))
+            .filter(Column::ScopeHash.eq(scope.own_scope_hash()))
+            .filter(Column::CacheKey.eq(key))
+            .one(&self.db)
             .await
             .unwrap()
             .is_some()
@@ -10355,8 +10360,14 @@ jobs:
       - run: echo "consumer art=$(cat dl/out.txt) cache=$(cat comp-cache/val.txt)"
 "#;
     let files = [
-        (".gitea/actions/cleanup/action.yml", comp_cleanup),
-        (".gitea/actions/hashcache/action.yml", comp_hash),
+        (
+            "/ran/ci/contents/.gitea/actions/cleanup/action.yml",
+            comp_cleanup,
+        ),
+        (
+            "/ran/ci/contents/.gitea/actions/hashcache/action.yml",
+            comp_hash,
+        ),
     ];
     for runner in RUNNERS {
         let ran = run_within(Default::default(), runner, &files, workflow, Started::Push).await;

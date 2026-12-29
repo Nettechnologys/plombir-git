@@ -118,6 +118,7 @@ impl rg_process::ci_steps::ActionArchives for ServerActionArchives {
 
 /// The caches of a job's own actions, read from and saved to this server's store.
 struct ServerCaches<'a> {
+    attempt: i64,
     runner: &'a PipelineRunner,
     job_id: i64,
 }
@@ -132,8 +133,9 @@ impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
             let (key, _) =
                 cache_of(key, paths.to_vec(), &[]).map_err(|error| format!("{error:#}"))?;
             self.runner
-                .restore_cache(&key)
+                .restore_versioned_cache(&key, &[], paths, false)
                 .await
+                .map(|hit| hit.is_some())
                 .map_err(|error| format!("{error:#}"))
         })
     }
@@ -161,7 +163,7 @@ impl rg_process::ci_steps::BuiltInCaches for ServerCaches<'_> {
     ) -> rg_process::ci_steps::CacheAnswer<'a, bool> {
         Box::pin(async move {
             self.runner
-                .save_versioned_cache_in_step(self.job_id, key, paths)
+                .save_versioned_cache_in_step(self.job_id, self.attempt, key, paths)
                 .await
                 .map_err(|error| format!("{error:#}"))
         })
@@ -2456,7 +2458,18 @@ impl PipelineRunner {
             Some((key, paths, artifact)) => (key.as_deref(), paths.as_deref(), artifact.as_deref()),
             None => (cache_key, cache_paths, artifacts),
         };
-        let cache = cache_spec(cache_key, cache_paths, &job_environment)?;
+        let actions_cache = steps.is_some();
+        let cache = if job_context.actions.iter().any(|a| {
+            matches!(
+                a.does,
+                rg_process::ci_steps::BuiltIn::CacheRestore { .. }
+                    | rg_process::ci_steps::BuiltIn::CacheSave { .. }
+            )
+        }) {
+            None
+        } else {
+            cache_spec(cache_key, cache_paths, &job_environment)?
+        };
         // A cache failure never fails the job, so the server log is the only
         // place it would otherwise appear — and the person who has to act on it
         // is reading the job log, not the server's. Collected here and appended
@@ -2479,8 +2492,15 @@ impl PipelineRunner {
             ));
         }
         let mut cache_was_there = false;
-        if let Some((key, _)) = &cache {
-            match self.restore_cache(key).await {
+        if let Some((key, paths)) = &cache {
+            let restored = if actions_cache {
+                self.restore_versioned_cache(key, &[], paths, false)
+                    .await
+                    .map(|hit| hit.is_some())
+            } else {
+                self.restore_cache(key).await
+            };
+            match restored {
                 Ok(found) => cache_was_there = found,
                 Err(error) => {
                     tracing::warn!(
@@ -2831,7 +2851,23 @@ impl PipelineRunner {
                 return Ok(None);
             };
             let saved = match packed {
-                Ok(Ok(packed)) => self.publish_cache(&key, packed).await,
+                Ok(Ok(packed)) => {
+                    if actions_cache {
+                        let version = rg_process::kept_files::cache_paths_version(&paths);
+                        self.publish_versioned_cache(&key, &version, packed, (job_id, job_attempt))
+                            .await
+                            .map(|saved| {
+                                if !saved {
+                                    cache_notices.push(format!(
+                                        "CI cache '{key}' already present; kept the first archive"
+                                    ));
+                                }
+                            })
+                    } else {
+                        self.publish_cache(&key, packed, Some((job_id, job_attempt)))
+                            .await
+                    }
+                }
                 Ok(Err(error)) => Err(error),
                 Err(late) => Err(late.into()),
             };
@@ -2863,7 +2899,7 @@ impl PipelineRunner {
                 let saved = match packed {
                     Ok(Ok(packed)) => {
                         match pipeline_ops::touch_running_job(&self.db_write, job_id).await {
-                            Ok(true) => self.publish_versioned_cache(&key, &version, packed).await,
+                            Ok(true) => self.publish_versioned_cache(&key,&version,packed,(job_id,job_attempt)).await.map(|saved|if !saved {cache_notices.push(format!("CI cache '{key}' already present; kept the first archive"));}),
                             Ok(false) => return Ok(None),
                             Err(error) => Err(error),
                         }
@@ -3011,6 +3047,7 @@ impl PipelineRunner {
                 .join(crate::actions::ACTION_ARCHIVES_DIR),
         };
         let caches = ServerCaches {
+            attempt,
             runner: self,
             job_id,
         };
@@ -3779,6 +3816,7 @@ impl PipelineRunner {
         let version = rg_process::kept_files::cache_paths_version(paths);
         let scope = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id).await?;
         let Some(found) = rg_core::ci_cache::find_versioned_cache_entry(
+            self.storage_root(),
             &self.db,
             self.repo_id,
             &scope,
@@ -3799,11 +3837,7 @@ impl PipelineRunner {
             anyhow::bail!("CI cache entry {} names no archive file", entry.id);
         };
         let policy = rg_db::ops::ci_retention_ops::get_policy(&self.db, self.repo_id).await?;
-        if lookup_only {
-            if !tokio::fs::try_exists(&archive).await.unwrap_or(false) {
-                return Ok(None);
-            }
-        } else {
+        if !lookup_only {
             let workspace = self.workspace_path();
             let expected = entry.sha256.clone();
             let restored = run_blocking_archive_work("restoring CI cache archive", move || {
@@ -3854,6 +3888,7 @@ impl PipelineRunner {
     async fn save_versioned_cache_in_step(
         &self,
         job_id: i64,
+        attempt: i64,
         key: &str,
         paths: &[String],
     ) -> Result<bool> {
@@ -3871,8 +3906,8 @@ impl PipelineRunner {
             anyhow::bail!("job is no longer active");
         }
         let version = rg_process::kept_files::cache_paths_version(paths);
-        self.publish_versioned_cache(key, &version, packed).await?;
-        Ok(true)
+        self.publish_versioned_cache(key, &version, packed, (job_id, attempt))
+            .await
     }
 
     /// Save `key` under this pipeline's ref and `version_hash`.
@@ -3881,11 +3916,12 @@ impl PipelineRunner {
         key: &str,
         version_hash: &str,
         packed: PackedCache,
-    ) -> Result<()> {
+        job: (i64, i64),
+    ) -> Result<bool> {
         let scope = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id).await?;
         let key_hash = scope.save_versioned_hash(version_hash, key);
         let scope_hash = scope.own_scope_hash();
-        rg_core::ci_cache::publish_from_spool_with_meta(
+        let (_, saved) = rg_core::ci_cache::publish_cache_for_job(
             &self.db,
             self.storage_root(),
             self.repo_id,
@@ -3899,17 +3935,23 @@ impl PipelineRunner {
                 version_hash,
                 cache_key: key,
             }),
+            Some(job),
         )
         .await?;
-        Ok(())
+        Ok(saved)
     }
 
     /// Save `key` under this pipeline's ref only (card_b7a25458b98b).
-    async fn publish_cache(&self, key: &str, packed: PackedCache) -> Result<()> {
+    async fn publish_cache(
+        &self,
+        key: &str,
+        packed: PackedCache,
+        job: Option<(i64, i64)>,
+    ) -> Result<()> {
         let key_hash = rg_core::ci_cache::scope_of_pipeline(&self.db, self.pipeline_id)
             .await?
             .save_hash(key);
-        rg_core::ci_cache::publish_from_spool(
+        rg_core::ci_cache::publish_cache_for_job(
             &self.db,
             self.storage_root(),
             self.repo_id,
@@ -3918,6 +3960,8 @@ impl PipelineRunner {
             packed.size,
             &packed.digest,
             &self.storage_limits,
+            None,
+            job,
         )
         .await?;
         Ok(())
@@ -8519,7 +8563,7 @@ esac
     impl PipelineRunner {
         async fn save_cache(&self, key: &str, paths: &[String]) -> Result<()> {
             let packed = self.pack_cache(paths).await?;
-            self.publish_cache(key, packed).await
+            self.publish_cache(key, packed, None).await
         }
 
         async fn publish_artifact(&self, job_id: i64, name: &str, paths: &[String]) -> Result<()> {

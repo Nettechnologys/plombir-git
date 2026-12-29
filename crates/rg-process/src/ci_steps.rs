@@ -2043,6 +2043,7 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
 /// The job's [`BuiltInAction`]s, as far as its steps have got.
 #[derive(Default)]
 struct BuiltInRun {
+    saved: std::collections::HashSet<(String, String)>,
     taken: TakenActions,
     /// What the job's log says of them, a line each.
     notices: Vec<String>,
@@ -2357,7 +2358,12 @@ impl BuiltInRun {
                                 &format!("restored cache from restore-key '{matched_key}'"),
                             );
                             if *save_on_success {
-                                self.taken.caches.push((key.clone(), paths.clone()));
+                                if !self.saved.contains(&(
+                                    key.clone(),
+                                    crate::kept_files::cache_paths_version(paths),
+                                )) {
+                                    self.taken.caches.push((key.clone(), paths.clone()));
+                                }
                             }
                         }
                     }
@@ -2367,7 +2373,12 @@ impl BuiltInRun {
                         } else {
                             self.say(action, &format!("cache miss for key '{key}'"));
                             if *save_on_success && !*lookup_only {
-                                self.taken.caches.push((key.clone(), paths.clone()));
+                                if !self.saved.contains(&(
+                                    key.clone(),
+                                    crate::kept_files::cache_paths_version(paths),
+                                )) {
+                                    self.taken.caches.push((key.clone(), paths.clone()));
+                                }
                             }
                         }
                     }
@@ -2377,7 +2388,12 @@ impl BuiltInRun {
                         } else {
                             self.say(action, &format!("the cache was not restored: {reason}"));
                             if *save_on_success && !*lookup_only {
-                                self.taken.caches.push((key.clone(), paths.clone()));
+                                if !self.saved.contains(&(
+                                    key.clone(),
+                                    crate::kept_files::cache_paths_version(paths),
+                                )) {
+                                    self.taken.caches.push((key.clone(), paths.clone()));
+                                }
                             }
                         }
                     }
@@ -2386,15 +2402,27 @@ impl BuiltInRun {
             if let (BuiltIn::CacheSave { .. }, Some((key, _, paths))) =
                 (&action.does, versioned_cache.as_ref())
             {
-                let saved = match run.support.caches {
-                    Some(caches) => caches.save_versioned(key, paths).await,
-                    None => Err("this runner saves no caches in-step".to_owned()),
+                let identity = (key.clone(), crate::kept_files::cache_paths_version(paths));
+                let saved = if self.saved.contains(&identity) {
+                    Ok(false)
+                } else {
+                    match run.support.caches {
+                        Some(caches) => caches.save_versioned(key, paths).await,
+                        None => Err("this runner saves no caches in-step".to_owned()),
+                    }
                 };
                 match saved {
-                    Ok(true) => self.say(action, &format!("saved cache for key '{key}'")),
-                    Ok(false) => {
-                        self.say(action, &format!("nothing to save for cache key '{key}'"))
+                    Ok(true) => {
+                        self.taken.caches.retain(|(k, p)| {
+                            k != key || crate::kept_files::cache_paths_version(p) != identity.1
+                        });
+                        self.saved.insert(identity);
+                        self.say(action, &format!("saved cache for key '{key}'"));
                     }
+                    Ok(false) => self.say(
+                        action,
+                        &format!("nothing to save for cache key '{key}' or already present"),
+                    ),
                     Err(reason) => {
                         failure = Some(format!("the cache '{key}' was not saved: {reason}"));
                     }

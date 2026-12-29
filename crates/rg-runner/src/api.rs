@@ -1007,17 +1007,10 @@ impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
         Box::pin(async move {
             let (key, _) =
                 crate::executor::cache_of(key, paths, &[]).map_err(|error| format!("{error:#}"))?;
-            restore_cache(
-                self.client,
-                self.server,
-                self.runner_id,
-                self.job,
-                self.token,
-                &key,
-                self.workspace,
-            )
-            .await
-            .map_err(|error| format!("{error:#}"))
+            self.restore_versioned(&key, &[], paths, false)
+                .await
+                .map(|hit| hit.is_some())
+                .map_err(|error| format!("{error:#}"))
         })
     }
 
@@ -1070,7 +1063,10 @@ impl rg_process::ci_steps::BuiltInCaches for HttpCaches<'_> {
             .await
             {
                 Ok(()) => Ok(true),
-                Err(error) if format!("{error:#}").contains("there is nothing at its paths:") => {
+                Err(error)
+                    if error.is::<CachePresent>()
+                        || format!("{error:#}").contains("there is nothing at its paths:") =>
+                {
                     Ok(false)
                 }
                 Err(error) => Err(format!("{error:#}")),
@@ -1351,7 +1347,8 @@ pub async fn restore_cache(
             "{server}/api/v1/runners/{runner_id}/jobs/{job_id}/cache"
         ))
         .about(job, token)
-        .header("x-cache-key", key)
+        .header("x-cache-key", urlencoding::encode(key).as_ref())
+        .header("x-plombir-git-cache-key-encoded", "1")
         .send()
         .await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -1648,6 +1645,15 @@ fn pack_cache_archive(
 #[derive(Debug)]
 pub(crate) struct Canceled;
 
+#[derive(Debug)]
+pub(crate) struct CachePresent;
+impl std::fmt::Display for CachePresent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cache already present; kept the first archive")
+    }
+}
+impl std::error::Error for CachePresent {}
+
 impl std::fmt::Display for Canceled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("the job was canceled on the server")
@@ -1847,9 +1853,20 @@ async fn upload_cache_archive(
             .header("x-plombir-git-cache-key-encoded", "1")
             .header("x-plombir-git-cache-version", version);
     } else {
-        request = request.header("x-cache-key", key);
+        request = request
+            .header("x-cache-key", urlencoding::encode(key).as_ref())
+            .header("x-plombir-git-cache-key-encoded", "1");
     }
     let response = request.body(archive_body(archive).await?).send().await?;
+    if response.status() == reqwest::StatusCode::CONFLICT {
+        return Err(Canceled.into());
+    }
+    if response
+        .headers()
+        .contains_key("x-plombir-git-cache-present")
+    {
+        return Err(CachePresent.into());
+    }
     if !response.status().is_success() {
         let status = response.status();
         anyhow::bail!(

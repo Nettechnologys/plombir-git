@@ -208,6 +208,60 @@ pub async fn replace_cache_entry_with_meta(
     retention_days: i32,
     meta: Option<CacheKeyMeta<'_>>,
 ) -> Result<ci_cache_entry::Model> {
+    replace_cache_entry_for_job(
+        db,
+        repo_id,
+        key_hash,
+        replaces,
+        file_path,
+        size,
+        sha256,
+        retention_days,
+        meta,
+        None,
+    )
+    .await
+}
+
+#[derive(Debug)]
+pub struct StaleCacheAttempt;
+impl std::fmt::Display for StaleCacheAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the job attempt is no longer running")
+    }
+}
+impl std::error::Error for StaleCacheAttempt {}
+
+async fn begin_cache_publication(
+    db: &DatabaseConnection,
+    job: Option<(i64, i64)>,
+) -> Result<sea_orm::DatabaseTransaction> {
+    let transaction = db.begin().await.context("db: begin CI cache entry")?;
+    if let Some((id, attempt)) = job {
+        if !super::artifact_ops::lock_running_attempt(&transaction, id, attempt).await? {
+            transaction
+                .rollback()
+                .await
+                .context("db: roll back stale cache publication")?;
+            return Err(StaleCacheAttempt.into());
+        }
+    }
+    Ok(transaction)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn replace_cache_entry_for_job(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    key_hash: &str,
+    replaces: Option<&str>,
+    file_path: &str,
+    size: i64,
+    sha256: Option<&str>,
+    retention_days: i32,
+    meta: Option<CacheKeyMeta<'_>>,
+    job: Option<(i64, i64)>,
+) -> Result<ci_cache_entry::Model> {
     let now = Utc::now();
     let expires_at = FarDate::from(now + Duration::days(retention_days as i64));
     // Another turn takes a row that came and went between two statements.
@@ -216,7 +270,7 @@ pub async fn replace_cache_entry_with_meta(
         if let Some(replaces) = replaces {
             registered =
                 crate::contention::retry_transaction("replace a CI cache entry", || async {
-                    let transaction = db.begin().await.context("db: begin CI cache entry")?;
+                    let transaction = begin_cache_publication(db, job).await?;
                     let mut change = ci_cache_entry::Entity::update_many()
                         .col_expr(ci_cache_entry::Column::FilePath, Expr::value(file_path))
                         .col_expr(ci_cache_entry::Column::Size, Expr::value(size))
@@ -255,7 +309,7 @@ pub async fn replace_cache_entry_with_meta(
         }
         if !registered {
             registered = crate::contention::retry_transaction("add a CI cache entry", || async {
-                let transaction = db.begin().await.context("db: begin CI cache entry")?;
+                let transaction = begin_cache_publication(db, job).await?;
                 let added = ci_cache_entry::Entity::insert(ci_cache_entry::ActiveModel {
                     repo_id: Set(repo_id),
                     key_hash: Set(key_hash.to_string()),

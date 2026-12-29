@@ -360,6 +360,75 @@ fn reads_env(reads: &serde_json::Value) -> bool {
 
 /// Whether a job may restore and save a cache: it has one, or its runner may
 /// take one between the steps.
+// Legacy Actions clients send only a key. Match the definition carried by
+// this job, keeping native CI in its own (unversioned, mutable) namespace.
+fn cache_version_for_job(
+    job: &rg_db::entities::pipeline_job::Model,
+    key: &str,
+    supplied: Option<&str>,
+    saving: bool,
+) -> Result<Option<String>, AppError> {
+    let context: StoredJobContext = stored(job.job_context.as_deref());
+    if job.steps.is_none() && !context.may_cache() && supplied.is_none() && job.cache_key.is_some()
+    {
+        return Ok(None);
+    }
+    let mut candidates = Vec::new();
+    let mut versioned = false;
+    for action in &context.actions {
+        let does = &action["does"];
+        for kind in ["cache_save", "cache_restore", "cache"] {
+            let Some(spec) = does.get(kind) else { continue };
+            versioned |= kind != "cache";
+            if saving
+                && kind == "cache_restore"
+                && (spec["save_on_success"] != true || spec["lookup_only"] == true)
+            {
+                continue;
+            }
+            if !saving && kind == "cache_save" {
+                continue;
+            }
+            if kind != "cache" && supplied.is_none() {
+                continue;
+            }
+            if let Some(paths) = spec
+                .get("paths")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            {
+                candidates.push((spec["key"].as_str().unwrap_or_default().to_owned(), paths));
+            }
+        }
+    }
+    if !versioned {
+        if let Some(pair) = context.settled_actions.and_then(|s| s.cache) {
+            candidates.push(pair);
+        }
+        if let (Some(name), Some(paths)) = (&job.cache_key, &job.cache_paths) {
+            candidates.push((name.clone(), stored(Some(paths))));
+        }
+    }
+    for (name, paths) in candidates {
+        if supplied.is_none() && key != name && !name.contains('$') {
+            continue;
+        }
+        if paths.is_empty() {
+            continue;
+        }
+        let version = rg_core::ci::cache_paths_version(&paths);
+        if let Some(value) = supplied {
+            if version != value && !paths.iter().any(|p| p.contains('$')) {
+                continue;
+            }
+            return Ok(Some(value.to_owned()));
+        }
+        return Ok(Some(version));
+    }
+    Err(AppError::bad_request(
+        "job has no matching cache declaration for this operation and path version",
+    ))
+}
+
 fn has_a_cache(job: &rg_db::entities::pipeline_job::Model) -> bool {
     job.cache_key.is_some() || stored::<StoredJobContext>(job.job_context.as_deref()).may_cache()
 }
@@ -2910,6 +2979,13 @@ async fn prepare_dispatch(
             }
         }
     }
+    if context
+        .actions
+        .iter()
+        .any(|a| a["does"].get("cache_restore").is_some() || a["does"].get("cache_save").is_some())
+    {
+        cache = (None, None);
+    }
     let (cache_key, cache_paths) = cache;
     let (artifact_name, artifact_paths) = artifact;
     let tool_cache = match rg_core::ci::tool_caches::refs_of_pipeline(&state.db, &pipeline).await {
@@ -3840,7 +3916,12 @@ pub async fn download_cache(
     };
     let mut expired_seen = false;
     let mut live = None;
-    for key_hash in scope.restore_hashes(&key) {
+    let hashes = match cache_version_for_job(&job, &key, None, false) {
+        Ok(Some(version)) => scope.restore_versioned_hashes(&version, &key),
+        Ok(None) => scope.restore_hashes(&key),
+        Err(error) => return error.into_response(),
+    };
+    for key_hash in hashes {
         // The row is the handle on the archive, not a hint about it: every
         // publication is written under its own name, so a file this lookup
         // cannot reach is residue rather than a cache.
@@ -3972,12 +4053,16 @@ pub async fn restore_cache_versioned(
     State(state): State<AppState>,
     Path((runner_id, job_id)): Path<(i64, i64)>,
     asked: Asked,
+    headers: HeaderMap,
     Json(body): Json<CacheRestoreRequest>,
 ) -> impl IntoResponse {
     let (job, repo_id, pipeline_id) = match assigned_job_repo(&state, runner_id, job_id).await {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
+    if let Err(error) = assigned_active_job(&state, runner_id, job_id, &headers).await {
+        return error.into_response();
+    }
     if !has_a_cache(&job) {
         return AppError::not_found("job has no cache configuration").into_response();
     }
@@ -3995,6 +4080,7 @@ pub async fn restore_cache_versioned(
         Err(error) => return error.into_response(),
     };
     let found = match rg_core::ci_cache::find_versioned_cache_entry(
+        &state.repo_root,
         &state.db,
         repo_id,
         &scope,
@@ -4276,6 +4362,10 @@ pub async fn upload_cache(
         Ok(scope) => scope,
         Err(error) => return error.into_response(),
     };
+    let version = match cache_version_for_job(&job, &key, version.as_deref(), true) {
+        Ok(version) => version,
+        Err(error) => return error.into_response(),
+    };
     let key_hash = match version.as_deref() {
         Some(version) => scope.save_versioned_hash(version, &key),
         None => scope.save_hash(&key),
@@ -4325,7 +4415,7 @@ pub async fn upload_cache(
             version_hash,
             cache_key: &key,
         });
-    if let Err(error) = rg_core::ci_cache::publish_from_spool_with_meta(
+    match rg_core::ci_cache::publish_cache_for_job(
         &state.db,
         &state.repo_root,
         repo_id,
@@ -4335,12 +4425,21 @@ pub async fn upload_cache(
         &sha256,
         &state.storage_limits,
         meta,
+        Some((job.id, job.attempt)),
     )
     .await
     {
-        return AppError::from(error).into_response();
+        Ok((_, true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok((_, false)) => (
+            StatusCode::NO_CONTENT,
+            [("x-plombir-git-cache-present", "1")],
+        )
+            .into_response(),
+        Err(error) if error.is::<rg_db::ops::ci_retention_ops::StaleCacheAttempt>() => {
+            StatusCode::CONFLICT.into_response()
+        }
+        Err(error) => AppError::from(error).into_response(),
     }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// The job named by `{job_id}`, provided it is the one this runner was given.

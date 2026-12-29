@@ -37,7 +37,7 @@ impl CacheScope {
     /// a manual run spells it.
     pub fn for_pipeline(ref_name: &str, default_branch: &str) -> Self {
         let own = qualified_ref(ref_name);
-        let default = qualified_ref(default_branch);
+        let default = format!("refs/heads/{default_branch}");
         let fallback = (default != own).then_some(default);
         Self { own, fallback }
     }
@@ -139,7 +139,14 @@ pub struct FoundVersionedCache {
 ///
 /// Shared by both the HTTP runner route and the embedded runner so lookup order,
 /// expiry handling, and path-version isolation cannot diverge.
+async fn has_archive(root: &Path, entry: &rg_db::entities::ci_cache_entry::Model) -> Result<bool> {
+    let path = recorded_archive(root, entry.repo_id, &entry.file_path)
+        .context("invalid cache archive path")?;
+    Ok(tokio::fs::try_exists(path).await?)
+}
+
 pub async fn find_versioned_cache_entry(
+    repo_root: &Path,
     db: &rg_db::DatabaseConnection,
     repo_id: i64,
     scope: &CacheScope,
@@ -155,7 +162,10 @@ pub async fn find_versioned_cache_entry(
         else {
             continue;
         };
-        if entry.expires_at <= now || holds_nothing(&entry) {
+        if entry.expires_at <= now
+            || holds_nothing(&entry)
+            || !has_archive(repo_root, &entry).await?
+        {
             continue;
         }
         let matched_key = entry.cache_key.clone().unwrap_or_else(|| key.to_owned());
@@ -183,6 +193,9 @@ pub async fn find_versioned_cache_entry(
             )
             .await?
             {
+                if !has_archive(repo_root, &entry).await? {
+                    continue;
+                }
                 let matched_key = entry.cache_key.clone().unwrap_or_default();
                 return Ok(Some(FoundVersionedCache {
                     entry,
@@ -322,6 +335,27 @@ pub async fn publish_from_spool_with_meta(
     limits: &crate::storage_quota::StorageLimits,
     meta: Option<rg_db::ops::ci_retention_ops::CacheKeyMeta<'_>>,
 ) -> Result<rg_db::entities::ci_cache_entry::Model> {
+    publish_cache_for_job(
+        db, repo_root, repo_id, key_hash, spool, size, sha256, limits, meta, None,
+    )
+    .await
+    .map(|(entry, _)| entry)
+}
+
+/// Returns the winning entry and whether this call published it.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_cache_for_job(
+    db: &rg_db::DatabaseConnection,
+    repo_root: &Path,
+    repo_id: i64,
+    key_hash: &str,
+    spool: tempfile::TempPath,
+    size: i64,
+    sha256: &str,
+    limits: &crate::storage_quota::StorageLimits,
+    meta: Option<rg_db::ops::ci_retention_ops::CacheKeyMeta<'_>>,
+    job: Option<(i64, i64)>,
+) -> Result<(rg_db::entities::ci_cache_entry::Model, bool)> {
     let directory = archive_dir(repo_root, repo_id);
     tokio::fs::create_dir_all(&directory)
         .await
@@ -334,6 +368,14 @@ pub async fn publish_from_spool_with_meta(
 
     let policy = rg_db::ops::ci_retention_ops::get_policy(db, repo_id).await?;
     let replaced = rg_db::ops::ci_retention_ops::find_cache_entry(db, repo_id, key_hash).await?;
+    if let (Some(_), Some(existing)) = (&meta, &replaced) {
+        if existing.expires_at > chrono::Utc::now()
+            && !holds_nothing(existing)
+            && has_archive(repo_root, existing).await?
+        {
+            return Ok((existing.clone(), false));
+        }
+    }
     refuse_over_budget(db, repo_id, replaced.as_ref(), size, limits).await?;
     let replaces = replaced.map(|entry| entry.file_path);
     let replaced = replaces
@@ -368,36 +410,9 @@ pub async fn publish_from_spool_with_meta(
         None => None,
     };
 
-    let recorded = match meta {
-        Some(meta) => {
-            rg_db::ops::ci_retention_ops::replace_cache_entry_with_meta(
-                db,
-                repo_id,
-                key_hash,
-                replaces.as_deref(),
-                archive.to_string_lossy().as_ref(),
-                size,
-                Some(sha256),
-                policy.cache_retention_days,
-                Some(meta),
-            )
-            .await
-        }
-        None => {
-            rg_db::ops::ci_retention_ops::replace_cache_entry(
-                db,
-                repo_id,
-                key_hash,
-                replaces.as_deref(),
-                archive.to_string_lossy().as_ref(),
-                size,
-                Some(sha256),
-                policy.cache_retention_days,
-            )
-            .await
-        }
-    };
-
+    let recorded=rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
+            db,repo_id,key_hash,replaces.as_deref(),archive.to_string_lossy().as_ref(),size,Some(sha256),policy.cache_retention_days,meta,job
+        ).await;
     let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(error) => {
@@ -419,7 +434,7 @@ pub async fn publish_from_spool_with_meta(
     if recorded.file_path != archive.to_string_lossy() {
         cleanup_uncommitted(&journal, &publication_id, repo_id, key_hash, &archive).await;
         discard_replaced(&journal, replaced, repo_id, key_hash).await;
-        return Ok(recorded);
+        return Ok((recorded,false));
     }
 
     if let Err(error) = crate::deletion_recovery::mark_committed(&journal, &publication_id).await {
@@ -435,7 +450,7 @@ pub async fn publish_from_spool_with_meta(
 
     discard_replaced(&journal, replaced, repo_id, key_hash).await;
 
-    Ok(recorded)
+    Ok((recorded,true))
     })
     .await
 }
