@@ -1610,6 +1610,28 @@ mod tests {
         }
     }
 
+    /// Thousands of links may name one long address, and each is written out with it. Once
+    /// the addresses come to 100 KB, or to the length of a longer text, the parser takes
+    /// the other links for plain text. Nothing else bounds what a run reads over MCP.
+    #[test]
+    fn links_written_out_come_to_an_end() {
+        for definition in [
+            format!("https://example.com/{}", "a".repeat(10_000)),
+            format!("https://example.com/{}", "\\&".repeat(5_000)),
+            format!("https://example.com/ \"{}\"", "\\\"".repeat(5_000)),
+        ] {
+            let text = format!("[r]: {definition}\n\n{}", "[x][r] ".repeat(7_900));
+            let clean = sanitize_markdown(&text);
+            let written = clean.matches("[x](<").count();
+            assert!(
+                (2..100).contains(&written),
+                "{written} links are written out"
+            );
+            assert!(clean.contains("[x][r]"), "the rest is not there");
+            assert!(clean.len() < 300_000, "{} bytes", clean.len());
+        }
+    }
+
     /// The page keeps a template's content out of the document — up to its end
     /// tag, or to the end when it has none.
     #[test]
