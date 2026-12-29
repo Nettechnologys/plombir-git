@@ -897,7 +897,7 @@ fn filtered(context: &HashMap<String, String>, name: &str) -> Value {
         loop {
             match (parts.next(), wanted.next()) {
                 (None, None) => return true,
-                (Some(part), Some(wanted)) if wanted == "*" => {
+                (Some(part), Some("*")) => {
                     if is_steps && idx == 1 && generated_step_id(part) {
                         return false;
                     }
