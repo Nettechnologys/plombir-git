@@ -84,6 +84,8 @@ beforeEach(async () => {
 		{ name: 'feature', is_default: false },
 	]);
 	repos.forks.mockResolvedValue({ data: [], pagination: { total_pages: 1 } });
+	repos.starred.mockResolvedValue({ starred: false });
+	repos.watchStatus.mockResolvedValue({ watch_state: 'not_watching' });
 	await fetchUser();
 });
 
@@ -262,8 +264,8 @@ describe('pull request labels on the list page', () => {
 			'demo',
 			expect.objectContaining({
 				title: 'Fix crash',
-				head: 'feature',
-				base: 'main',
+				head_branch: 'feature',
+				base_branch: 'main',
 				labels: ['bug'],
 			}),
 		);

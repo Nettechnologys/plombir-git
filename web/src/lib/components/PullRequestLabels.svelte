@@ -244,13 +244,6 @@
   .btn-save-labels:hover {
     background: var(--fill-accent-hover);
   }
-  .btn-edit-labels:focus-visible,
-  .btn-save-labels:focus-visible,
-  .btn-cancel-labels:focus-visible,
-  .label-option input:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
   button:disabled {
     opacity: 0.5;
     cursor: not-allowed;

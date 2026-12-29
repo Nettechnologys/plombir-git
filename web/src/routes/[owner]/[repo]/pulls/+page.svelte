@@ -296,13 +296,13 @@
   function pageHref(
     number: number,
     filter = filterState,
-    milestoneId: number | undefined = filterMilestoneId,
-    label: string | undefined = filterLabel,
+    milestoneId: number | null = filterMilestoneId ?? null,
+    label: string | null = filterLabel ?? null,
   ): string {
     return listHref(`/${owner}/${repo}/pulls`, number, {
       state: filter === FILTERS[0] ? undefined : filter,
-      milestone_id: milestoneId !== undefined ? String(milestoneId) : undefined,
-      label,
+      milestone_id: milestoneId !== null ? String(milestoneId) : undefined,
+      label: label ?? undefined,
     });
   }
 
@@ -314,7 +314,7 @@
   function selectLabelFilter(nextLabel: string) {
     const normalized = nextLabel || undefined;
     if (filterLabel === normalized) return;
-    void goto(pageHref(1, filterState, filterMilestoneId, normalized), { reset: false });
+    void goto(pageHref(1, filterState, filterMilestoneId ?? null, normalized ?? null), { reset: false });
   }
 
   async function loadPRs(
@@ -538,7 +538,7 @@
       <span>{t('milestones.filtered_by', { title: filterMilestoneTitle ?? `#${filterMilestoneId}` })}</span>
       <div class="milestone-filter-actions">
         <a href={`/${owner}/${repo}/issues?milestone_id=${filterMilestoneId}`}>{t('milestones.view_issues')}</a>
-        <a href={pageHref(1, filterState, undefined, filterLabel)}>{t('milestones.clear_filter')}</a>
+        <a href={pageHref(1, filterState, null, filterLabel ?? null)}>{t('milestones.clear_filter')}</a>
       </div>
     </div>
   {/if}
@@ -549,7 +549,7 @@
         {t('pulls.filtered_by_label', { label: filterLabel })}
       </span>
       <div class="milestone-filter-actions">
-        <a href={pageHref(1, filterState, filterMilestoneId, undefined)}>{t('milestones.clear_filter')}</a>
+        <a href={pageHref(1, filterState, filterMilestoneId ?? null, null)}>{t('milestones.clear_filter')}</a>
       </div>
     </div>
   {/if}
