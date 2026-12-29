@@ -2614,6 +2614,7 @@ impl PipelineRunner {
         // artifact nobody can find is the *point* of the job, so the notice has
         // to reach the person reading the log rather than only the server's.
         let mut refused = false;
+        let is_actions_job = steps.is_some();
         match artifact {
             Some(Ok((name, paths))) => {
                 let packing = deadline.within(self.pack_artifact(job_id, &name, &paths));
@@ -2625,40 +2626,59 @@ impl PipelineRunner {
                     Ok(Err(error)) => Err(error),
                     Err(late) => Err(late.into()),
                 };
-                if let Err(error) = published {
-                    let fails_the_job = match archive_limit::refusal(&error) {
-                        Some(refusal) => {
-                            Some(format!("the archive of its artifact '{name}' {refusal}"))
+                match published {
+                    Ok(Some(warning)) => {
+                        cache_notices.push(format!("warning: {warning}"));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let fails_the_job = if error
+                            .chain()
+                            .any(|cause| cause.is::<NoArtifactFiles>())
+                        {
+                            None
+                        } else {
+                            match archive_limit::refusal(&error) {
+                                Some(refusal) => {
+                                    Some(format!("the archive of its artifact '{name}' {refusal}"))
+                                }
+                                // What a route would answer an external runner with 413.
+                                None if error.is::<rg_core::error::PayloadTooLarge>() => Some(
+                                    format!("its artifact '{name}' was not published: {error:#}"),
+                                ),
+                                None if error.is::<OutOfTime>() => {
+                                    Some(format!("its artifact '{name}' {error}"))
+                                }
+                                // M6: for Actions jobs, archive write/storage errors fail
+                                // the job consistently regardless of upload count. Native
+                                // `.plombir-git-ci.yml` keeps its non-fatal warning policy.
+                                None if is_actions_job => Some(format!(
+                                    "its artifact '{name}' was not published: {error:#}"
+                                )),
+                                None => None,
+                            }
+                        };
+                        if let Some(why) = fails_the_job {
+                            tracing::info!(
+                                job_id,
+                                artifact = %name,
+                                error = %format!("{error:#}"),
+                                "the CI artifact was given up; the job failed"
+                            );
+                            cache_notices.push(format!("The job failed: {why}"));
+                            refused = true;
+                        } else {
+                            tracing::warn!(
+                                job_id,
+                                artifact = %name,
+                                error = %format!("{error:#}"),
+                                "CI artifact publication failed; job remains successful"
+                            );
+                            cache_notices.push(format!(
+                                "CI artifact '{name}' was not published; job remains \
+                                 successful: {error:#}"
+                            ));
                         }
-                        // What a route would answer an external runner with 413.
-                        None if error.is::<rg_core::error::PayloadTooLarge>() => Some(format!(
-                            "its artifact '{name}' was not published: {error:#}"
-                        )),
-                        None if error.is::<OutOfTime>() => {
-                            Some(format!("its artifact '{name}' {error}"))
-                        }
-                        None => None,
-                    };
-                    if let Some(why) = fails_the_job {
-                        tracing::info!(
-                            job_id,
-                            artifact = %name,
-                            error = %format!("{error:#}"),
-                            "the CI artifact was given up; the job failed"
-                        );
-                        cache_notices.push(format!("The job failed: {why}"));
-                        refused = true;
-                    } else {
-                        tracing::warn!(
-                            job_id,
-                            artifact = %name,
-                            error = %format!("{error:#}"),
-                            "CI artifact publication failed; job remains successful"
-                        );
-                        cache_notices.push(format!(
-                            "CI artifact '{name}' was not published; job remains \
-                             successful: {error:#}"
-                        ));
                     }
                 }
             }
@@ -3628,13 +3648,6 @@ impl PipelineRunner {
             true => {}
             false => anyhow::bail!("job is no longer running (canceled or settled)"),
         }
-        let existing_count = rg_db::ops::artifact_ops::count_by_job(&self.db, job_id).await?;
-        if existing_count >= rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB as u64 {
-            anyhow::bail!(
-                "job has reached the limit of {} artifacts",
-                rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB
-            );
-        }
 
         let staging = rg_core::artifact::staging_directory(self.storage_root(), job_id);
         let packed = PackedArtifact(staging.join(rg_core::staging::artifact_archive_spool_name(
@@ -3664,6 +3677,16 @@ impl PipelineRunner {
             return Ok(rg_process::ci_steps::Uploaded::NoFiles(why));
         }
 
+        // M7: enforce per-job artifact cap only when something is actually
+        // being published, matching the external runner.
+        let existing_count = rg_db::ops::artifact_ops::count_by_job(&self.db, job_id).await?;
+        if existing_count >= rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB as u64 {
+            anyhow::bail!(
+                "job has reached the limit of {} artifacts",
+                rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB
+            );
+        }
+
         let archive_for_hash = packed.0.clone();
         let (size, sha256) = run_blocking_archive_work("hashing CI artifact archive", move || {
             let size = std::fs::metadata(&archive_for_hash)
@@ -3690,25 +3713,6 @@ impl PipelineRunner {
         };
         let expires_at = Some(rg_db::ops::ci_retention_ops::expires_after(effective_days));
 
-        let warning = if request.overwrite {
-            None
-        } else {
-            rg_db::ops::artifact_ops::other_job_with_artifact_name(
-                &self.db,
-                self.pipeline_id,
-                job_id,
-                request.name,
-            )
-            .await?
-            .map(|other_job| {
-                format!(
-                    "artifact '{}' was already uploaded by job '{}'; downloads will use the \
-                     latest upload",
-                    request.name, other_job
-                )
-            })
-        };
-
         let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
         let created = rg_core::artifact::publish_from_file(
             &self.db,
@@ -3723,6 +3727,36 @@ impl PipelineRunner {
             &self.storage_limits,
         )
         .await?;
+        // M5: check after commit so concurrent uploads from two jobs in the
+        // same pipeline cannot both miss each other.
+        let warning = if request.overwrite {
+            None
+        } else {
+            rg_db::ops::artifact_ops::other_job_with_artifact_name(
+                &self.db,
+                self.pipeline_id,
+                job_id,
+                request.name,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    job_id,
+                    pipeline_id = self.pipeline_id,
+                    artifact = request.name,
+                    error = %format!("{error:#}"),
+                    "failed to check duplicate artifact names after publish"
+                );
+                None
+            })
+            .map(|other_job| {
+                format!(
+                    "artifact '{}' was already uploaded by job '{}'; downloads will use the \
+                     latest upload",
+                    request.name, other_job
+                )
+            })
+        };
         Ok(rg_process::ci_steps::Uploaded::Published {
             id: created.id,
             warning,
@@ -3835,7 +3869,7 @@ impl PipelineRunner {
         job_id: i64,
         name: &str,
         archive: &std::path::Path,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let archive_for_hash = archive.to_path_buf();
         let (size, sha256) = run_blocking_archive_work("hashing CI artifact archive", move || {
             let size = std::fs::metadata(&archive_for_hash)
@@ -3867,7 +3901,32 @@ impl PipelineRunner {
             &self.storage_limits,
         )
         .await?;
-        Ok(())
+        // M5: warn on legacy end-of-job uploads too when another job in this
+        // pipeline already published an artifact with the same name.
+        let warning = rg_db::ops::artifact_ops::other_job_with_artifact_name(
+            &self.db,
+            self.pipeline_id,
+            job_id,
+            name,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                job_id,
+                pipeline_id = self.pipeline_id,
+                artifact = name,
+                error = %format!("{error:#}"),
+                "failed to check duplicate artifact names after publish"
+            );
+            None
+        })
+        .map(|other_job| {
+            format!(
+                "artifact '{name}' was already uploaded by job '{other_job}'; downloads will use \
+                 the latest upload"
+            )
+        });
+        Ok(warning)
     }
 }
 
@@ -4118,6 +4177,19 @@ fn pack_archive_with_options(
     Ok(PackOutcome::Packed)
 }
 
+/// Typed empty-match outcome so callers can separate "no files matched"
+/// (default `if-no-files-found: warn`) from real I/O or storage errors (M6).
+#[derive(Debug)]
+struct NoArtifactFiles(String);
+
+impl std::fmt::Display for NoArtifactFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoArtifactFiles {}
+
 /// Pack `paths`, resolved inside `workspace`, into a `tar` at `archive`.
 fn pack_archive_from(
     workspace: &std::path::Path,
@@ -4128,7 +4200,7 @@ fn pack_archive_from(
 ) -> Result<()> {
     match pack_archive_with_options(workspace, paths, archive, most, stop, true)? {
         PackOutcome::Packed => Ok(()),
-        PackOutcome::NoFiles(why) => anyhow::bail!(why),
+        PackOutcome::NoFiles(why) => Err(NoArtifactFiles(why).into()),
     }
 }
 

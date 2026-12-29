@@ -15819,8 +15819,8 @@ mod artifact_publication_tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            settled.status, "success",
-            "artifact publication failure must not rewrite the script result"
+            settled.status, "failed",
+            "M6: for Actions workflows an unwritable journal / storage error fails the job"
         );
         assert!(
             settled

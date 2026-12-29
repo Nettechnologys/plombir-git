@@ -12,9 +12,9 @@ use rg_process::packing::{Deadline, OutOfTime};
 
 use crate::api::{
     append_log_before_exit, confirm_start, deregister_runner, download_workspace, finish_job,
-    job_liveness, poll_job, publish_artifact, register_runner, report_end, report_end_before_exit,
-    report_step, restore_cache, save_cache, send_heartbeat, stage_artifact, upload_log,
-    AnsweredTooLarge, Canceled, ClaimedJob, JobEnd, JobLiveness, PackingLimits,
+    job_liveness, poll_job, publish_artifact_with_options, register_runner, report_end,
+    report_end_before_exit, report_step, restore_cache, save_cache, send_heartbeat, stage_artifact,
+    upload_log, AnsweredTooLarge, Canceled, ClaimedJob, JobEnd, JobLiveness, PackingLimits,
 };
 use crate::config::{
     config_not_persisted_warning, identity_of_start, load_config, resolve_auth_token,
@@ -456,7 +456,7 @@ async fn publish_job_artifact(
         Ok(()) => {
             match stage_artifact(client, server, runner_id, job.claimed(), token, &archive).await {
                 Ok(staged) => {
-                    publish_artifact(
+                    publish_artifact_with_options(
                         client,
                         server,
                         runner_id,
@@ -464,6 +464,8 @@ async fn publish_job_artifact(
                         token,
                         &name,
                         &staged,
+                        None,
+                        false,
                     )
                     .await
                 }
@@ -483,17 +485,38 @@ async fn publish_job_artifact(
         }
     }
 
+    let is_actions_job = job.steps.is_some();
     match outcome {
-        Ok(()) => None,
+        Ok(published) => published.warning.map(|warning| Unpublished {
+            said: format!("warning: {warning}"),
+            fails_the_job: false,
+        }),
         Err(error) => {
-            let fails_the_job = match rg_process::archive_limit::refusal(&error) {
-                Some(refusal) => Some(format!("the archive of its artifact '{name}' {refusal}")),
-                None if error.is::<AnsweredTooLarge>() => Some(format!(
-                    "its artifact '{name}' was not published: {error:#}"
-                )),
-                None if error.is::<OutOfTime>() => Some(format!("its artifact '{name}' {error}")),
-                None if error.is::<Canceled>() => Some(error.to_string()),
-                None => None,
+            let fails_the_job = if error
+                .chain()
+                .any(|cause| cause.is::<crate::executor::NoArtifactFiles>())
+            {
+                None
+            } else {
+                match rg_process::archive_limit::refusal(&error) {
+                    Some(refusal) => {
+                        Some(format!("the archive of its artifact '{name}' {refusal}"))
+                    }
+                    None if error.is::<AnsweredTooLarge>() => Some(format!(
+                        "its artifact '{name}' was not published: {error:#}"
+                    )),
+                    None if error.is::<OutOfTime>() => {
+                        Some(format!("its artifact '{name}' {error}"))
+                    }
+                    None if error.is::<Canceled>() => Some(error.to_string()),
+                    // M6: for Actions jobs, archive write/staging/HTTP errors fail
+                    // the job consistently regardless of upload count. Native CI
+                    // keeps its non-fatal warning policy.
+                    None if is_actions_job => Some(format!(
+                        "its artifact '{name}' was not published: {error:#}"
+                    )),
+                    None => None,
+                }
             };
             if let Some(why) = fails_the_job {
                 tracing::info!(
@@ -1603,8 +1626,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                     // end-of-job artifact still has to be published, defer
                     // marking success until publication finishes so a graceful
                     // stop mid-upload cannot report success without the artifact.
-                    let has_end_artifact =
-                        job.artifact_name.is_some() || taken.artifact.is_some();
+                    let has_end_artifact = job.artifact_name.is_some() || taken.artifact.is_some();
                     let end = owned
                         .as_ref()
                         .map(|(exit_code, _)| JobEnd::of(*exit_code, job_outputs));

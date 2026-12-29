@@ -501,26 +501,6 @@ pub async fn upload_artifact(
         Ok(_) => {}
         Err(error) => return AppError::from(error).into_response(),
     }
-    let warning = if overwrite {
-        None
-    } else {
-        match rg_db::ops::artifact_ops::other_job_with_artifact_name(
-            &state.db,
-            pipeline_id,
-            job_id,
-            &upload.name,
-        )
-        .await
-        {
-            Ok(Some(other_job)) => Some(format!(
-                "artifact '{}' was already uploaded by job '{}'; downloads will use the latest \
-                 upload",
-                upload.name, other_job
-            )),
-            Ok(None) => None,
-            Err(error) => return AppError::from(error).into_response(),
-        }
-    };
     // Reading a gigabyte for its digest takes its time, as receiving it did.
     if let Err(error) = still_its_job().await {
         // Whether it still is may be what could not be read. The bytes are here
@@ -551,15 +531,48 @@ pub async fn upload_artifact(
     .await;
 
     match published {
-        Ok(artifact) => (
-            StatusCode::CREATED,
-            Json(UploadArtifactResponse {
-                id: artifact.id,
-                message: "Artifact created successfully".to_string(),
-                warning,
-            }),
-        )
-            .into_response(),
+        Ok(artifact) => {
+            // M5: check after commit so concurrent uploads from two jobs in
+            // the same pipeline cannot both miss each other.
+            let warning = if overwrite {
+                None
+            } else {
+                match rg_db::ops::artifact_ops::other_job_with_artifact_name(
+                    &state.db,
+                    pipeline_id,
+                    job_id,
+                    &upload.name,
+                )
+                .await
+                {
+                    Ok(Some(other_job)) => Some(format!(
+                        "artifact '{}' was already uploaded by job '{}'; downloads will use the \
+                         latest upload",
+                        upload.name, other_job
+                    )),
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::warn!(
+                            job_id,
+                            pipeline_id,
+                            artifact = %upload.name,
+                            error = %format!("{error:#}"),
+                            "failed to check duplicate artifact names after publish"
+                        );
+                        None
+                    }
+                }
+            };
+            (
+                StatusCode::CREATED,
+                Json(UploadArtifactResponse {
+                    id: artifact.id,
+                    message: "Artifact created successfully".to_string(),
+                    warning,
+                }),
+            )
+                .into_response()
+        }
         Err(e) => AppError::from(e).into_response(),
     }
 }

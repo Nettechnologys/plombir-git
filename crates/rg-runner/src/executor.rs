@@ -92,6 +92,19 @@ pub(crate) fn pack_artifact_with_options(
     Ok(PackOutcome::Packed)
 }
 
+/// Typed empty-match outcome so callers can separate "no files matched"
+/// (default `if-no-files-found: warn`) from real I/O or HTTP errors (M6).
+#[derive(Debug)]
+pub(crate) struct NoArtifactFiles(pub(crate) String);
+
+impl std::fmt::Display for NoArtifactFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoArtifactFiles {}
+
 /// Pack the declared paths, resolved inside `workspace`, into a `tar` at
 /// `archive`.
 ///
@@ -108,7 +121,7 @@ pub(crate) fn pack_artifact(
 ) -> Result<()> {
     match pack_artifact_with_options(workspace, paths, archive, most, stop, true)? {
         PackOutcome::Packed => Ok(()),
-        PackOutcome::NoFiles(why) => anyhow::bail!(why),
+        PackOutcome::NoFiles(why) => Err(NoArtifactFiles(why).into()),
     }
 }
 
