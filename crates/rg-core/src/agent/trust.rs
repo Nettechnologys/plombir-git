@@ -1093,7 +1093,11 @@ pub fn task_branch(bot: &str, number: i64, title: &str) -> String {
 /// instruction, then the issue's title and body, then its comments by people
 /// with write access, all sanitised and at most [`MAX_TASK_CHARS`] long.
 pub async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) -> Result<String> {
-    let comments = rg_db::ops::issue_comment_ops::list_by_issue(db, source.issue.id).await?;
+    let comments = if source.issue.id == 0 {
+        Vec::new()
+    } else {
+        rg_db::ops::issue_comment_ops::list_by_issue(db, source.issue.id).await?
+    };
     let trusted = trusted_authors(
         db,
         source.repository,

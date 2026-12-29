@@ -171,6 +171,8 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "title":       { "type": "string", "description": "Issue title" },
                     "body":        { "type": "string", "description": "Issue body (Markdown)" },
                     "labels":      { "type": "array", "items": { "type": "string" }, "description": "Label names" },
+                    "assignee":    { "type": "string", "description": "Assignee username (needs write access; send assignee or assignee_id, not both)" },
+                    "assignee_id": { "type": "number", "description": "Assignee user id (needs write access; send assignee or assignee_id, not both)" },
                     "milestone_id":{ "type": "number", "description": "Milestone id" }
                 },
                 "required": ["owner", "repo", "title"]
@@ -189,7 +191,8 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "body":        { "type": "string", "description": "New body" },
                     "state":       { "type": "string", "enum": ["open", "closed"], "description": "New state" },
                     "labels":      { "type": "array", "items": { "type": "string" }, "description": "Replace label set" },
-                    "assignee_id": { "type": ["number", "null"], "description": "Assignee user id (null to clear)" },
+                    "assignee":    { "type": ["string", "null"], "description": "Assignee username (null to clear; send assignee or assignee_id, not both)" },
+                    "assignee_id": { "type": ["number", "null"], "description": "Assignee user id (null to clear; send assignee or assignee_id, not both)" },
                     "milestone_id":{ "type": ["number", "null"], "description": "Milestone id (null to clear)" }
                 },
                 "required": ["owner", "repo", "number"]
@@ -1228,7 +1231,17 @@ fn tool_create_issue(state: &AppState, args: &Value) -> String {
         return "Error: title is required".into();
     }
     let api_path = repo.api("/issues");
-    let body = body_from(args, &["title", "body", "labels", "milestone_id"]);
+    let body = body_from(
+        args,
+        &[
+            "title",
+            "body",
+            "labels",
+            "assignee",
+            "assignee_id",
+            "milestone_id",
+        ],
+    );
     let client = crate::client::ApiClient::new(state);
     run(async move { client.post_raw(&api_path, &body).await })
 }
@@ -1246,6 +1259,7 @@ fn tool_update_issue(state: &AppState, args: &Value) -> String {
             "body",
             "state",
             "labels",
+            "assignee",
             "assignee_id",
             "milestone_id",
         ],
@@ -1902,14 +1916,18 @@ mod tests {
     fn body_from_keeps_whitelist_and_preserves_null() {
         let args = serde_json::json!({
             "owner": "o", "repo": "r", "number": 5,
-            "title": "t", "assignee_id": null, "labels": ["bug"]
+            "title": "t", "assignee": "alice", "assignee_id": null, "labels": ["bug"]
         });
-        let body = body_from(&args, &["title", "assignee_id", "labels", "milestone_id"]);
+        let body = body_from(
+            &args,
+            &["title", "assignee", "assignee_id", "labels", "milestone_id"],
+        );
         // Path params never leak into the body.
         assert!(body.get("owner").is_none());
         assert!(body.get("number").is_none());
         // Present keys copied, explicit null preserved, absent key omitted.
         assert_eq!(body["title"], serde_json::json!("t"));
+        assert_eq!(body["assignee"], serde_json::json!("alice"));
         assert_eq!(body["assignee_id"], Value::Null);
         assert_eq!(body["labels"], serde_json::json!(["bug"]));
         assert!(body.get("milestone_id").is_none());

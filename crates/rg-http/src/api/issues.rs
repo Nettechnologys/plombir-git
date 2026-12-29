@@ -22,6 +22,14 @@ pub struct CreateIssueRequest {
     pub body: Option<String>,
     #[serde(default)]
     pub labels: Option<Vec<String>>,
+    /// Numeric assignee user id. Naming the key at all, `null` included, takes
+    /// write access to the repository — the same rule as `PATCH`.
+    #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
+    pub assignee_id: Option<Option<i64>>,
+    /// The same field named by username (or id as a string), following the
+    /// exact same rules as `PATCH`.
+    #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
+    pub assignee: Option<Option<String>>,
     #[serde(default)]
     pub milestone_id: Option<i64>,
     /// The `file_name` of the issue template this was started from. When
@@ -585,6 +593,44 @@ async fn require_assignee_in_repo(
     }
 }
 
+/// Resolve `assignee_id` / `assignee` from an issue create or update body and
+/// verify that the target account can read the repository.
+///
+/// One assignee, named once: sending both keys is refused with `400`.
+async fn resolve_requested_assignee(
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+    assignee_id: Option<Option<i64>>,
+    assignee: Option<Option<String>>,
+) -> Result<Option<Option<i64>>, AppError> {
+    let assignee_id = match (assignee_id, assignee) {
+        (Some(_), Some(_)) => {
+            return Err(AppError::bad_request(
+                "name the assignee once: send `assignee` or `assignee_id`, not both",
+            ));
+        }
+        // A named assignee becomes the id the rest of this route already
+        // handles. `null` clears, exactly as it does through `assignee_id`,
+        // and needs no resolving.
+        (None, Some(Some(identifier))) => {
+            let user = UserRef::from_identifier(&identifier)
+                .resolve(&state.db)
+                .await
+                .map_err(AppError::from)?;
+            Some(Some(user.id))
+        }
+        (None, Some(None)) => Some(None),
+        (assignee_id, None) => assignee_id,
+    };
+
+    // `Some(None)` clears (or leaves unassigned) and needs no resolving —
+    // there is no id to check.
+    if let Some(Some(id)) = assignee_id {
+        require_assignee_in_repo(state, repo, id).await?;
+    }
+    Ok(assignee_id)
+}
+
 /// The labels an issue started from `template` gets.
 async fn template_labels(
     state: &AppState,
@@ -614,11 +660,13 @@ async fn template_labels(
         ("owner" = String, Path, description = "owner"),
         ("name" = String, Path, description = "name"),
     ),
-    request_body(content = serde_json::Value),
+    request_body(content = serde_json::Value, description = "`{title, body, labels, assignee, assignee_id, milestone_id, template}`. `labels`, `milestone_id`, `assignee` and `assignee_id` take write access to the repository; send `assignee` or `assignee_id`, not both"),
     responses(
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "Write access required for labels, milestone or assignee", body = serde_json::Value),
+        (status = 404, description = "Repository, milestone or assignee not found", body = serde_json::Value),
     ),
 )]
 pub async fn create_issue(
@@ -630,11 +678,15 @@ pub async fn create_issue(
     }: RepoAuthRead,
     Json(req): Json<CreateIssueRequest>,
 ) -> impl IntoResponse {
-    // Filing an issue on read access is deliberate; deciding its labels and
-    // milestone is not. `update_issue` already keeps those two behind
-    // `can_write` — create let a reader of a public repository set them on the
-    // way in, which is the same edit through a different door.
-    if req.labels.is_some() || req.milestone_id.is_some() {
+    // Filing an issue on read access is deliberate; deciding its labels,
+    // assignee and milestone is not. `update_issue` already keeps those behind
+    // `can_write` — create must enforce the exact same gate before resolving
+    // any management field or creating the issue.
+    if req.labels.is_some()
+        || req.milestone_id.is_some()
+        || req.assignee_id.is_some()
+        || req.assignee.is_some()
+    {
         match repo_access::may_write(&state, &repo_model, Some(user_id)).await {
             Ok(true) => {}
             Ok(false) => return AppError::forbidden("write access required").into_response(),
@@ -647,6 +699,18 @@ pub async fn create_issue(
             return e.into_response();
         }
     }
+
+    let assignee_id = match resolve_requested_assignee(
+        &state,
+        &repo_model,
+        req.assignee_id,
+        req.assignee,
+    )
+    .await
+    {
+        Ok(assignee_id) => assignee_id.flatten(),
+        Err(e) => return e.into_response(),
+    };
 
     // A template's labels are the repository's own choice — whoever can push to
     // its default branch wrote them there — so they need no write access from
@@ -662,7 +726,7 @@ pub async fn create_issue(
         (labels, _) => labels,
     };
 
-    match rg_core::issue::create_issue(
+    match rg_core::issue::create_issue_with_assignee(
         &state.db_pools(),
         repo_model.id,
         user_id,
@@ -670,6 +734,8 @@ pub async fn create_issue(
         req.body,
         labels,
         req.milestone_id,
+        assignee_id,
+        Some(&state.agent_run_launcher()),
     )
     .await
     {
@@ -751,41 +817,17 @@ pub async fn update_issue(
         }
     }
 
-    // One assignee, named once. `assignee` and `assignee_id` mean the same
-    // field, so a body carrying both is ambiguous the moment they disagree —
-    // and picking a winner would make which one silently.
-    let assignee_id = match (req.assignee_id, req.assignee) {
-        (Some(_), Some(_)) => {
-            return AppError::bad_request(
-                "name the assignee once: send `assignee` or `assignee_id`, not both",
-            )
-            .into_response();
-        }
-        // A named assignee becomes the id the rest of this route already
-        // handles. `null` clears, exactly as it does through `assignee_id`,
-        // and needs no resolving.
-        (None, Some(Some(identifier))) => {
-            match UserRef::from_identifier(&identifier)
-                .resolve(&state.db)
-                .await
-            {
-                Ok(user) => Some(Some(user.id)),
-                // The resolver's outcome is the caller's mistake, named: this
-                // is the whole point of accepting the name in the first place.
-                Err(e) => return AppError::from(e).into_response(),
-            }
-        }
-        (None, Some(None)) => Some(None),
-        (assignee_id, None) => assignee_id,
+    let assignee_id = match resolve_requested_assignee(
+        &state,
+        &repo_model,
+        req.assignee_id,
+        req.assignee,
+    )
+    .await
+    {
+        Ok(assignee_id) => assignee_id,
+        Err(e) => return e.into_response(),
     };
-
-    // `Some(None)` clears the assignee and needs no resolving — there is no id
-    // to check.
-    if let Some(Some(assignee_id)) = assignee_id {
-        if let Err(e) = require_assignee_in_repo(&state, &repo_model, assignee_id).await {
-            return e.into_response();
-        }
-    }
 
     match rg_core::issue::update_issue(
         &state.db_pools(),
