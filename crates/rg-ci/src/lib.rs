@@ -26459,7 +26459,7 @@ jobs:
             coordinates: Default::default(),
             types: Default::default(),
             refused: None,
-            budget: Budget::new(),
+            budget: Budget::default(),
         };
         let resolved_ship = resolve_action_job_fields(
             "ship",
