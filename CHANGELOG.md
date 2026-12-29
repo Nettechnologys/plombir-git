@@ -6,6 +6,13 @@ This project records user-facing changes here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The release builds for arm64 again. The files of v0.5.2 were never published,
+  because linking the server needed more memory than the build machine has. The
+  programs are now linked with thin LTO, and every change is built for arm64 before
+  it is merged.
+
 ## [0.5.2] - 2026-12-29
 
 CI follows GitHub Actions much more closely in artifacts, caches, events and filters,

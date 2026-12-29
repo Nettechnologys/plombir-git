@@ -51,8 +51,9 @@ const root = resolve(scriptsDir, '..');
 export const EXCLUDED = new Map([
   [
     'docker-image',
-    'builds the release image: `[profile.release]` is fat-LTO with codegen-units=1, '
-      + '~18 minutes and 243 MB measured cold. Nothing a pre-push hook may charge for.',
+    'builds the release image for both architectures: `[profile.release]` links with LTO '
+      + 'at codegen-units=1, a quarter of an hour on 24 cores. Nothing a pre-push hook may '
+      + 'charge for.',
   ],
 ]);
 
