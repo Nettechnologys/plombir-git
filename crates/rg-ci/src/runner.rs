@@ -8191,6 +8191,54 @@ esac
         (db, repo, repo_path, commit_sha, user.id)
     }
 
+    #[tokio::test]
+    async fn embedded_hand_back_frees_artifact_quota_before_another_attempt() {
+        for recovering in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (runner, db, job) =
+                runner_with_one_job(temp.path(), "freequota", "echo ok", None, 60).await;
+            assert!(pipeline_ops::start_job_if_active(&db, job.id, None)
+                .await
+                .unwrap());
+            let job = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+            let root = runner.storage_root().join("_artifacts");
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.join("old.tar");
+            std::fs::write(&path, b"old").unwrap();
+            rg_db::ops::artifact_ops::create_artifact(
+                &db,
+                job.id,
+                "old",
+                path.to_str().unwrap(),
+                3,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            if recovering {
+                assert!(runner.take_back_interrupted_jobs().await.unwrap());
+            } else {
+                runner.hand_job_back(&job).await;
+            }
+            assert_eq!(
+                pipeline_ops::get_job(&db, job.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "pending"
+            );
+            assert_eq!(
+                rg_db::ops::artifact_ops::repo_usage(&db, runner.repo_id)
+                    .await
+                    .unwrap(),
+                (0, 0)
+            );
+            assert!(!path.exists());
+        }
+    }
+
     /// A one-job pipeline plus the embedded runner that will execute it.
     async fn runner_with_one_job(
         temp: &std::path::Path,
