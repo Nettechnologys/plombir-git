@@ -1986,7 +1986,7 @@ async fn settle(
         })
         .await?;
     }
-    let outcome = match outcome_of(read, repo_root, &run, attempt.id, &pipeline).await {
+    let outcome = match outcome_of(pools, repo_root, &run, attempt.id, &pipeline).await {
         Ok(Some(outcome)) => outcome,
         Ok(None) => return Ok(false),
         Err(error) => {
@@ -2019,7 +2019,7 @@ async fn settle(
                 // Most likely it has recorded a pull request meanwhile. If it is still to
                 // ask, `recover` comes back to it.
                 super::question::Asking::Overtaken => {
-                    match outcome_of(read, repo_root, &run, attempt.id, &pipeline).await? {
+                    match outcome_of(pools, repo_root, &run, attempt.id, &pipeline).await? {
                         Some(Outcome::Asked) | None => return Ok(false),
                         Some(outcome) => outcome,
                     }
@@ -2107,12 +2107,13 @@ fn never_read() -> Outcome {
 
 /// [`pipeline_settled`]'s reading of `pipeline`; `None` while it is active.
 async fn outcome_of(
-    db: &DatabaseConnection,
+    pools: &crate::db::Db,
     repo_root: &Path,
     run: &agent_run::Model,
     attempt_id: i64,
     pipeline: &rg_db::entities::pipeline::Model,
 ) -> Result<Option<Outcome>> {
+    let db = pools.read();
     match pipeline.status.as_str() {
         "success" => {}
         "canceled" => return Ok(Some(Outcome::Cancelled)),
@@ -2154,38 +2155,55 @@ async fn outcome_of(
     // Reading the pipeline and revoking the token may have taken long
     // enough for a PR to replace the question. Read the pair under the
     // same lock its writer takes, before the first consistent read on MySQL.
-    let txn = db
-        .begin()
-        .await
-        .context("db: begin reading an agent result")?;
-    let Some(current) = rg_db::ops::agent_run_ops::lock_run(&txn, run.id)
-        .await?
-        .filter(|current| current.active == Some(true))
-    else {
-        return Ok(None);
-    };
-    let opened = match current.result_pull_request_id {
-        Some(pr_id) => pull_request::Entity::find_by_id(pr_id)
-            .one(&txn)
-            .await?
-            .filter(|pr| is_the_runs_pull_request(&current, pr))
-            .map(|pr| pr.number),
-        None if rg_db::ops::agent_run_question_ops::of_attempt(&txn, attempt_id)
-            .await?
-            .is_some() =>
-        {
-            return Ok(Some(Outcome::Asked));
+    // Never hold the writer while reading a job log or ending the run.
+    enum IssueOutcome {
+        Inactive,
+        Asked,
+        Opened(i64),
+        Missing,
+    }
+    let result = rg_db::contention::retry_transaction("read an agent result", || async {
+        let txn = pools
+            .write()
+            .begin()
+            .await
+            .context("db: begin reading an agent result")?;
+        let read: Result<_> = async {
+            let Some(current) = rg_db::ops::agent_run_ops::lock_run(&txn, run.id)
+                .await?
+                .filter(|current| current.active == Some(true))
+            else {
+                return Ok(IssueOutcome::Inactive);
+            };
+            Ok(match current.result_pull_request_id {
+                Some(pr_id) => pull_request::Entity::find_by_id(pr_id)
+                    .one(&txn)
+                    .await?
+                    .filter(|pr| is_the_runs_pull_request(&current, pr))
+                    .map_or(IssueOutcome::Missing, |pr| IssueOutcome::Opened(pr.number)),
+                None if rg_db::ops::agent_run_question_ops::of_attempt(&txn, attempt_id)
+                    .await?
+                    .is_some() =>
+                {
+                    IssueOutcome::Asked
+                }
+                None => IssueOutcome::Missing,
+            })
         }
-        None => None,
-    };
-    txn.rollback()
-        .await
-        .context("db: release the agent result")?;
-    Ok(Some(match opened {
-        Some(number) => Outcome::Succeeded {
+        .await;
+        txn.rollback()
+            .await
+            .context("db: release the agent result")?;
+        read
+    })
+    .await?;
+    Ok(Some(match result {
+        IssueOutcome::Inactive => return Ok(None),
+        IssueOutcome::Asked => Outcome::Asked,
+        IssueOutcome::Opened(number) => Outcome::Succeeded {
             message: format!("I opened #{number} for this."),
         },
-        None => failed(
+        IssueOutcome::Missing => failed(
             "the agent finished without opening a pull request",
             &log_tail(db, pipeline.id).await?,
         ),
