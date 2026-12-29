@@ -376,14 +376,189 @@ async fn a_pull_request_takes_the_question_back() {
     assert!(!f.bot_said(QUESTION).await);
 }
 
+impl Fixture {
+    /// The last run keeps [`QUESTION`], and has opened a pull request that nothing
+    /// records yet; the id of the pull request.
+    async fn asks_and_opens_unrecorded(&self) -> i64 {
+        self.assign_in_core(self.alice_id).await;
+        let token = self.token_of_last_run().await;
+        self.open_from(&token).await;
+        let run = self.last_run().await;
+        let opened = run.result_pull_request_id.expect("it is recorded");
+        let mut run: rg_db::entities::agent_run::ActiveModel = run.into();
+        run.result_pull_request_id = Set(None);
+        run.update(&self.db).await.unwrap();
+        self.ask(QUESTION).await;
+        opened
+    }
+}
+
+/// The pull request of a run is recorded while the run is being ended with a question:
+/// the question is not asked, and the run ends with its pull request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_request_recorded_as_the_run_ends_takes_the_question_back() {
+    use sea_orm::ConnectionTrait as _;
+    let f = fixture().await;
+    let opened = f.asks_and_opens_unrecorded().await;
+    // What another request does on a server database between two statements of the end.
+    f.db.execute_unprepared(&format!(
+        "CREATE TRIGGER opens_meanwhile AFTER INSERT ON issue_comments BEGIN \
+         UPDATE agent_runs SET result_pull_request_id = {opened} WHERE active; \
+         DELETE FROM agent_run_questions WHERE posted IS NULL; END;"
+    ))
+    .await
+    .unwrap();
+    let run = f.job_ends("success").await;
+    assert_eq!(run.active, Some(true), "it ended as {}", run.status);
+    assert!(!f.bot_said(QUESTION).await);
+
+    f.db.execute_unprepared("DROP TRIGGER opens_meanwhile")
+        .await
+        .unwrap();
+    assert!(
+        rg_db::ops::agent_run_ops::record_opened_pull_request(&f.db, run.id, opened)
+            .await
+            .unwrap()
+    );
+    f.recover().await;
+    assert_eq!(f.last_run().await.status, "succeeded");
+    assert!(!f.bot_said(QUESTION).await);
+}
+
+/// A round of review on a pull request that came of the issue has nothing to do with the
+/// question there: it waits during the round and after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_of_review_leaves_the_question_of_the_issue_open() {
+    let f = fixture().await;
+    let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+    f.pushes_are_followed_up().await;
+    f.assign_issue("app", 1, None).await;
+    let asked = f.asked(QUESTION).await;
+
+    f.line_comment(&f.alice, pr.number, "@alice-agent say more, please")
+        .await;
+    let round = f.last_run().await;
+    assert_eq!(round.pull_request_id, Some(pr.id), "no round started");
+    assert_eq!(round.issue_id, asked.issue_id);
+    assert_eq!(f.shown(asked.id).await["waiting"], true);
+    f.job_ends("failed").await;
+    assert_eq!(f.shown(asked.id).await["waiting"], true);
+
+    f.answer_with("the old one").await;
+    let next = f.last_run().await;
+    assert_ne!(next.id, round.id, "the answer started nothing");
+    assert_eq!(
+        next.answers_question_id,
+        Some(f.question_of(asked.id).await.id)
+    );
+}
+
+/// Whoever a question names is text the agent may have read anywhere: only the person it
+/// is addressed to is told that they are mentioned, and nobody is made to follow the issue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_tells_only_the_person_it_is_addressed_to() {
+    use rg_db::entities::{notification, thread_subscription};
+    let f = fixture().await;
+    f.asked("Does @bob want the old format?").await;
+    let mentions = || {
+        notification::Entity::find()
+            .filter(notification::Column::Reason.eq("mention"))
+            .all(&f.db)
+    };
+    let mut told = Vec::new();
+    for _ in 0..100 {
+        told = mentions().await.unwrap();
+        if !told.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let told: Vec<i64> = told.iter().map(|row| row.user_id).collect();
+    assert_eq!(told, [f.alice_id]);
+    let follows = thread_subscription::Entity::find()
+        .filter(thread_subscription::Column::UserId.eq(f.bob_id))
+        .all(&f.db)
+        .await
+        .unwrap();
+    assert!(follows.is_empty(), "{follows:?}");
+}
+
+/// The job of a run holds its bot's model key, and a question goes where everybody reads
+/// it: the key is masked before anything keeps it, in the forms a job's log masks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_model_key_is_masked_in_a_question() {
+    use base64::Engine as _;
+    let f = fixture().await;
+    f.save_profile(|update| {
+        update.model_key = rg_core::agent::profile::ModelKey::Set(MODEL_KEY.to_string());
+    })
+    .await;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(MODEL_KEY);
+    let run = f
+        .asked(&format!("Is {MODEL_KEY} the key, or {encoded}?"))
+        .await;
+    let kept = f.question_of(run.id).await;
+    assert_eq!(kept.body, "Is *** the key, or ***?");
+    assert!(f.bot_said("Is *** the key, or ***?").await);
+}
+
+/// The lists of runs ask the database as often for three questions as for one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_of_runs_asks_the_database_as_often_however_many_asked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (mut db, dir) = setup_test_db().await;
+    let statements = Arc::new(AtomicUsize::new(0));
+    let counter = statements.clone();
+    db.set_metric_callback(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let f = fixture_over(db, dir, "").await;
+    let lists = [
+        f.issue_url("/1/agent-runs"),
+        format!("{}/api/v1/users/bots/{}/agent-runs", f.base, f.bot.username),
+    ];
+    let asks = |url: String, runs: usize| {
+        let (f, statements) = (&f, &statements);
+        async move {
+            let mut least = usize::MAX;
+            // Work in the background asks too, but not every time.
+            for _ in 0..8 {
+                let before = statements.load(Ordering::SeqCst);
+                let response = f.http.get(&url).bearer_auth(&f.alice).send();
+                let listed: Vec<serde_json::Value> = response.await.unwrap().json().await.unwrap();
+                least = least.min(statements.load(Ordering::SeqCst) - before);
+                let asked = listed.iter().filter(|run| !run["question"].is_null());
+                assert_eq!(asked.count(), runs, "{url}");
+            }
+            least
+        }
+    };
+    f.asked(QUESTION).await;
+    let mut for_one = Vec::new();
+    for url in &lists {
+        for_one.push(asks(url.clone(), 1).await);
+    }
+    for _ in 0..2 {
+        f.assign_issue("app", 1, None).await;
+        f.asked(QUESTION).await;
+    }
+    for (url, for_one) in lists.iter().zip(for_one) {
+        assert_eq!(asks(url.clone(), 3).await, for_one, "{url}");
+    }
+}
+
 /// Whoever may start a run by an assignment may start one by an answer, and nobody
 /// else; the bot answers none of the others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_a_person_who_can_write_answers() {
     let f = fixture().await;
-    let (reader, _) = f.collaborator("carol", "read").await;
+    let (reader, reader_id) = f.collaborator("carol", "read").await;
     let (writer, writer_id) = f.collaborator("dave", "write").await;
     let bot = f.personal_token(f.bot.id).await;
+    // Having opened the issue lets nobody start a run on it.
+    let mut opened: rg_db::entities::issue::ActiveModel = f.issue_model("app", 1).await.into();
+    opened.author_id = Set(reader_id);
+    opened.update(&f.db).await.unwrap();
     f.asked(QUESTION).await;
     let said = f.all_bot_comments().await.len();
 
@@ -399,6 +574,28 @@ async fn only_a_person_who_can_write_answers() {
     assert_eq!(f.runs_here().await.len(), 1);
     // The bot's own comment is one more.
     assert_eq!(f.all_bot_comments().await.len(), said + 1);
+
+    // Somebody whose account was switched off as they wrote.
+    let (_, gone) = f.collaborator("erin", "write").await;
+    let mut account: rg_db::entities::user::ActiveModel =
+        rg_db::ops::user_ops::find_by_id(&f.db, gone)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    account.is_active = Set(false);
+    account.update(&f.db).await.unwrap();
+    f.comment_as(gone, "@alice-agent the new one", false).await;
+    let comment = rg_db::entities::issue_comment::Entity::find()
+        .filter(rg_db::entities::issue_comment::Column::AuthorId.eq(gone))
+        .one(&f.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let launcher = f.state.agent_run_launcher();
+    rg_core::agent::question::after_issue_comment(&f.state.db_pools(), &launcher, &comment).await;
+    assert_eq!(f.refusals().await.len(), 3);
+    assert_eq!(f.runs_here().await.len(), 1);
 
     f.say(&writer, "@Alice-Agent the old one").await;
     assert_eq!(f.runs_here().await.len(), 2);
@@ -513,6 +710,27 @@ async fn a_failed_run_opens_the_question_again_up_to_the_limit() {
     assert_eq!(f.refusals().await, ["answer_limit", "answer_limit"]);
 }
 
+/// The bot's owner lowers the limit while an answer is being checked: the answer is held
+/// to the limit there is when its run is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limit_lowered_meanwhile_holds_for_the_answer() {
+    use sea_orm::ConnectionTrait as _;
+    let f = fixture().await;
+    f.asked(QUESTION).await;
+    f.answer_with("the old one").await;
+    f.job_ends("failed").await;
+    // The answer writes to its repository's row first of all.
+    f.db.execute_unprepared(
+        "CREATE TRIGGER lowers AFTER UPDATE ON repositories BEGIN \
+         UPDATE agent_profiles SET max_iterations = 1; END;",
+    )
+    .await
+    .unwrap();
+    f.answer_with("the old one, please").await;
+    assert_eq!(f.runs_here().await.len(), 2);
+    assert_eq!(f.refusals().await, ["answer_limit"]);
+}
+
 /// The day's limit refuses an answer, and the question stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_answer_leaves_the_question_open() {
@@ -568,6 +786,41 @@ async fn a_long_issue_does_not_push_the_answer_out_of_the_task() {
     assert!(task.chars().count() <= rg_core::agent::trust::MAX_TASK_CHARS);
 }
 
+/// A link by reference is written out for the agent, so a short text can grow to many
+/// times its length. What the task has room for is counted after that: the question is
+/// cut, the answer too, and both are there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn links_written_out_do_not_push_the_answer_out_of_the_task() {
+    let f = fixture().await;
+    let links = format!(
+        "{}\n\n[r]: https://example.com/{}\n",
+        "[x][r] ".repeat(60),
+        "a".repeat(1000)
+    );
+    let long = "y".repeat(rg_core::agent::trust::MAX_TASK_CHARS);
+    assert_eq!(f.save_issue(serde_json::json!({ "body": long })).await, 200);
+    f.asked(&format!("Which one?\n\n{links}")).await;
+    f.answer_with(&format!("the old one\n\n{links}")).await;
+    let run = f.last_run().await;
+    assert!(
+        run.answer_comment_id.is_some(),
+        "the answer started nothing"
+    );
+    let task = run.task.unwrap();
+    for expected in [
+        "Never merge",
+        "yyyy",
+        "Which one?",
+        "the question is longer than a task quotes",
+        "## The answer of @alice",
+        "the old one",
+        "the answer is longer than a task quotes",
+    ] {
+        assert!(task.contains(expected), "no {expected:?} in the task");
+    }
+    assert!(task.chars().count() <= rg_core::agent::trust::MAX_TASK_CHARS);
+}
+
 /// A run reads the questions it goes on from, marked, and nothing else of any bot's:
 /// in its task and over MCP. One that was edited since it reads nowhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -603,6 +856,11 @@ async fn a_run_reads_the_questions_it_goes_on_from_and_no_other_word_of_a_bot() 
             assert!(!text.contains(hidden), "{how} has {hidden:?}: {text}");
         }
     }
+
+    assert!(
+        task.contains("## Comments by people with write access, and your earlier questions"),
+        "{task}"
+    );
 
     // A person reads what is on the page.
     let page = f
@@ -793,6 +1051,34 @@ mod server_dialect_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// The run's pull request is being recorded as the run ends with a question: the end
+    /// waits for that, the question is not posted, and the run ends with the pull request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
+    async fn a_question_waits_for_the_pull_request_to_be_recorded() {
+        let _shared = crate::common::SHARED_SERVER_DB.lock().await;
+        let f = server_fixture().await;
+        let opened = f.asks_and_opens_unrecorded().await;
+        let run = f.last_run().await;
+        let holder = f.db.begin().await.unwrap();
+        let mut records: rg_db::entities::agent_run::ActiveModel = run.clone().into();
+        records.result_pull_request_id = Set(Some(opened));
+        records.update(&holder).await.unwrap();
+        rg_db::ops::agent_run_question_ops::forget_unasked(&holder, run.id)
+            .await
+            .unwrap();
+        let end = f.job_ends("success");
+        tokio::pin!(end);
+        let early = tokio::time::timeout(Duration::from_secs(2), &mut end).await;
+        assert!(early.is_err(), "the end of the run did not wait");
+        holder.commit().await.unwrap();
+        let ended = end.await;
+        assert_ne!(ended.status, "asked");
+        f.recover().await;
+        assert_eq!(f.last_run().await.status, "succeeded");
+        assert!(!f.bot_said(QUESTION).await);
     }
 
     /// Answers, the end of a run and the edits that end the wait, all at once and again
