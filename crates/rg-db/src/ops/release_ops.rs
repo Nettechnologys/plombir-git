@@ -134,11 +134,12 @@ pub struct ReleaseUpdateRecord {
 }
 
 /// Returned when the release-update `COMMIT` ended with
-/// [`crate::CommitOutcomeUnknown`], carrying the exact transitions that were
-/// computed under lock before `COMMIT` was sent so callers never guess from a
-/// stale pre-read snapshot.
+/// [`crate::CommitOutcomeUnknown`], carrying both the row read back before
+/// `COMMIT` and the exact transitions computed under lock so callers only
+/// claim the publication when the re-read row matches `expected` in full.
 #[derive(Debug)]
 pub struct ReleaseCommitUnknown {
+    pub expected: Option<Box<ReleaseModel>>,
     pub transitions: ReleaseTransitions,
     pub source: anyhow::Error,
 }
@@ -221,12 +222,12 @@ where
     >,
 {
     let transaction = db.begin().await.context("db: begin update release")?;
-    // First statement before any plain SELECT: lock the repository row in the
-    // same way as protected-tag rule edits and repository soft-deletes.
+    // Acquire BOTH the repository lock and the release row lock BEFORE any
+    // plain SELECT (including `verify_repo`) so MySQL/MariaDB REPEATABLE READ
+    // does not fix a snapshot ahead of a concurrent DELETE holding the release.
     super::administration_ops::lock_repository(&transaction, repo_id).await?;
-    verify_repo(&transaction).await?;
-    // Lock order: repository -> release.
     lock(&transaction, id).await?;
+    verify_repo(&transaction).await?;
     let Some(current) = ReleaseEntity::find_by_id(id)
         .one(&transaction)
         .await
@@ -278,22 +279,39 @@ where
         .exec(&transaction)
         .await
         .context("db: update release")?;
-    // MySQL may report zero for a no-op update. The identity re-read
-    // distinguishes that from a delete without depending on backend
-    // affected-row settings.
     if result.rows_affected > 1 {
         anyhow::bail!(
             "db: release update affected {} rows for id {id}",
             result.rows_affected
         );
     }
-    let updated = ReleaseEntity::find_by_id(id)
+    // A zero-row UPDATE cannot be a no-op when a state flag actually changed
+    // (draft/prerelease transition), and must never be treated as success when
+    // the row has disappeared.
+    if result.rows_affected == 0
+        && (transitions.published
+            || transitions.draft_changed.is_some()
+            || transitions.prerelease_changed.is_some())
+    {
+        return Ok(ReleaseUpdateOutcome::NotFound);
+    }
+    let mut reread = ReleaseEntity::find_by_id(id).filter(release::Column::RepoId.eq(repo_id));
+    if result.rows_affected == 0
+        && ConnectionTrait::get_database_backend(&transaction) != DbBackend::Sqlite
+    {
+        reread = reread.lock_exclusive();
+    }
+    let updated = reread
         .one(&transaction)
         .await
         .context("db: read the updated release")?;
+    if updated.is_none() {
+        return Ok(ReleaseUpdateOutcome::NotFound);
+    }
     if let Err(error) = crate::commit_transaction(transaction, "db: commit update release").await {
         if error.is::<crate::CommitOutcomeUnknown>() {
             return Err(anyhow::Error::new(ReleaseCommitUnknown {
+                expected: updated.map(Box::new),
                 transitions,
                 source: error,
             }));

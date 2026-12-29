@@ -653,9 +653,48 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
+    commit_release_mutation_with_hooks(
+        pools,
+        repo_id,
+        id,
+        title,
+        body,
+        is_draft,
+        is_prerelease,
+        actor_id,
+        allow_publish,
+        resume_draft,
+        before_tx,
+        |_| std::future::ready(Ok(())),
+    )
+    .await
+}
+
+/// [`commit_release_mutation`] with a test hook invoked right before
+/// `read_decided` when `COMMIT` ended with `CommitOutcomeUnknown`.
+#[allow(clippy::too_many_arguments)]
+async fn commit_release_mutation_with_hooks<F, Fut, R, RFut>(
+    pools: &crate::db::Db,
+    repo_id: i64,
+    id: i64,
+    title: Option<&str>,
+    body: Option<&str>,
+    is_draft: Option<bool>,
+    is_prerelease: Option<bool>,
+    actor_id: i64,
+    allow_publish: bool,
+    resume_draft: Option<ResumeDraftExpectation>,
+    before_tx: F,
+    before_read_decided: R,
+) -> Result<ReleaseUpdate>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+    R: FnOnce(&Release) -> RFut,
+    RFut: std::future::Future<Output = Result<()>>,
+{
     before_tx().await?;
     let write_db = pools.write();
-    let resume_tag_for_miss = resume_draft.as_ref().map(|r| r.tag_name.clone());
     let resume_for_check = resume_draft;
 
     let updated = rg_db::ops::release_ops::update_guarded_checked(
@@ -693,24 +732,32 @@ where
 
     let outcome = match updated {
         // When `COMMIT` finishes with `CommitOutcomeUnknown`, use ONLY the
-        // transitions computed under lock before `COMMIT` was sent:
+        // row and transitions computed under lock before `COMMIT` was sent:
         // - if `transitions.published == false`, this request never moved the
         //   release from draft to published, so we must NOT announce, run CI,
-        //   or claim audit transitions even if another request published it.
-        // - if `transitions.published == true`, inspect the persisted row to
-        //   see whether our publication committed; if so, return the committed
-        //   row paired with the exact locked transitions.
+        //   or claim audit transitions.
+        // - if `transitions.published == true`, compare the re-read row in full
+        //   against the exact row read back before `COMMIT` (`expected`). Only
+        //   when every field matches is the outcome confirmed as our write;
+        //   otherwise preserve the uncertain error without emitting any events.
         Err(error) => match error.downcast::<rg_db::ops::release_ops::ReleaseCommitUnknown>() {
             Ok(unknown) => {
                 if unknown.transitions.published {
-                    match rg_db::read_decided::<release::Entity>(write_db, id).await {
-                        Ok(Some(row)) if !row.is_draft => ReleaseUpdate::Updated(ReleaseChanges {
-                            release: Box::new(row),
-                            published: true,
-                            draft_changed: unknown.transitions.draft_changed,
-                            prerelease_changed: unknown.transitions.prerelease_changed,
-                        }),
-                        _ => return Err(unknown.source),
+                    if let Some(expected) = unknown.expected {
+                        before_read_decided(&expected).await?;
+                        match rg_db::read_decided::<release::Entity>(write_db, id).await {
+                            Ok(Some(row)) if row == *expected => {
+                                ReleaseUpdate::Updated(ReleaseChanges {
+                                    release: expected,
+                                    published: true,
+                                    draft_changed: unknown.transitions.draft_changed,
+                                    prerelease_changed: unknown.transitions.prerelease_changed,
+                                })
+                            }
+                            _ => return Err(unknown.source),
+                        }
+                    } else {
+                        return Err(unknown.source);
                     }
                 } else {
                     return Err(unknown.source);
@@ -730,9 +777,6 @@ where
             ReleaseUpdate::NeedsPublishCheck
         }
         Ok(rg_db::ops::release_ops::ReleaseUpdateOutcome::NotFound) => {
-            if let Some(tag_name) = resume_tag_for_miss {
-                return Err(tag_already_released(&tag_name));
-            }
             return Err(crate::error::not_found("release"));
         }
     };
@@ -2873,6 +2917,209 @@ mod update_delete_tests {
                 .unwrap()
                 .unwrap();
             assert!(row.is_draft, "release must remain draft");
+        }
+    }
+
+    /// Round 4 #2: when `COMMIT` ends with `CommitOutcomeUnknown`, the row
+    /// re-read by `read_decided` must match the exact row saved before `COMMIT`
+    /// in full:
+    /// 1. A publishes with `is_prerelease = true` and loses the `COMMIT`
+    ///    answer; before `read_decided`, B changes the title and resets
+    ///    `is_prerelease = false`. Because the re-read row differs from A's
+    ///    saved row, A must keep `CommitOutcomeUnknown` instead of mixing B's
+    ///    row with A's transitions.
+    /// 2. A's `COMMIT` rolls back with `CommitOutcomeUnknown`; before
+    ///    `read_decided`, B independently publishes the draft. Because the
+    ///    re-read row differs from A's saved row, A must keep
+    ///    `CommitOutcomeUnknown` instead of announcing a second time.
+    /// 3. When the re-read row matches A's saved row in full, A recovers its
+    ///    saved row and exact locked transitions.
+    #[tokio::test]
+    async fn lost_commit_recovers_only_when_reread_row_matches_saved_row_in_full() {
+        use sea_orm::ConnectionTrait as _;
+
+        let install_commit_outage = |db: DatabaseConnection| async move {
+            db.execute_unprepared(
+                "CREATE TABLE outage_parent (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE outage (parent_id INTEGER REFERENCES outage_parent (id) \
+                     DEFERRABLE INITIALLY DEFERRED); \
+                 CREATE TRIGGER outage_of_releases AFTER UPDATE ON releases \
+                 BEGIN INSERT INTO outage VALUES (1); END;",
+            )
+            .await
+            .unwrap();
+        };
+        let clear_commit_outage = |db: DatabaseConnection| async move {
+            db.execute_unprepared("DROP TRIGGER outage_of_releases;")
+                .await
+                .unwrap();
+        };
+
+        // Case 1: A published (`title = "By A"`, `is_prerelease = true`), lost
+        // the COMMIT reply, and before `read_decided` B edited the published
+        // release (`title = "By B"`, `is_prerelease = false`).
+        {
+            let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+            let pools = db.owned();
+            release_row_update(&db, repo_id, release_id, Some(true), Some(false)).await;
+            let db_before_tx = db.clone();
+            let db_before_read = db.clone();
+
+            let err = commit_release_mutation_with_hooks(
+                &pools,
+                repo_id,
+                release_id,
+                Some("By A"),
+                None,
+                Some(false),
+                Some(true),
+                owner_id,
+                true,
+                None,
+                || async move {
+                    install_commit_outage(db_before_tx).await;
+                    Ok(())
+                },
+                |_expected| async move {
+                    clear_commit_outage(db_before_read.clone()).await;
+                    // State after A committed and B subsequently edited title + cleared prerelease.
+                    rg_db::ops::release_ops::update_guarded_checked(
+                        &db_before_read,
+                        repo_id,
+                        release_id,
+                        Some("By B".to_string()),
+                        None,
+                        Some(false),
+                        Some(false),
+                        Utc::now() + chrono::Duration::seconds(1),
+                        true,
+                        |_| Box::pin(std::future::ready(Ok(()))),
+                        |_, _, _| Box::pin(std::future::ready(Ok(()))),
+                    )
+                    .await
+                    .unwrap();
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("row mutated by B before read_decided must not recover as A's publish");
+            assert!(err.is::<rg_db::CommitOutcomeUnknown>(), "{err:#}");
+        }
+
+        // Case 2: A's COMMIT rolled back with CommitOutcomeUnknown, and before
+        // `read_decided` B independently published the draft (even with the
+        // same title, its `updated_at` differs).
+        {
+            let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+            let pools = db.owned();
+            release_row_update(&db, repo_id, release_id, Some(true), Some(false)).await;
+            let db_before_tx = db.clone();
+            let db_before_read = db.clone();
+
+            let err = commit_release_mutation_with_hooks(
+                &pools,
+                repo_id,
+                release_id,
+                Some("Same title"),
+                None,
+                Some(false),
+                None,
+                owner_id,
+                true,
+                None,
+                || async move {
+                    install_commit_outage(db_before_tx).await;
+                    Ok(())
+                },
+                |expected| {
+                    let b_time = expected.updated_at + chrono::Duration::seconds(1);
+                    async move {
+                        clear_commit_outage(db_before_read.clone()).await;
+                        rg_db::ops::release_ops::update_guarded_checked(
+                            &db_before_read,
+                            repo_id,
+                            release_id,
+                            Some("Same title".to_string()),
+                            None,
+                            Some(false),
+                            None,
+                            b_time,
+                            true,
+                            |_| Box::pin(std::future::ready(Ok(()))),
+                            |_, _, _| Box::pin(std::future::ready(Ok(()))),
+                        )
+                        .await
+                        .unwrap();
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .expect_err("draft published by B after A rolled back must not be announced by A");
+            assert!(err.is::<rg_db::CommitOutcomeUnknown>(), "{err:#}");
+        }
+
+        // Case 3 (positive): A's exact persisted row is present when
+        // `read_decided` runs → A recovers its saved row and exact transitions.
+        {
+            let (_dir, db, repo_id, owner_id, release_id) = fixture().await;
+            let pools = db.owned();
+            release_row_update(&db, repo_id, release_id, Some(true), Some(false)).await;
+            let db_before_tx = db.clone();
+            let db_before_read = db.clone();
+
+            let outcome = commit_release_mutation_with_hooks(
+                &pools,
+                repo_id,
+                release_id,
+                Some("Exact A"),
+                None,
+                Some(false),
+                Some(true),
+                owner_id,
+                true,
+                None,
+                || async move {
+                    install_commit_outage(db_before_tx).await;
+                    Ok(())
+                },
+                |expected| {
+                    let expected = expected.clone();
+                    async move {
+                        clear_commit_outage(db_before_read.clone()).await;
+                        // Persist the exact row A produced before COMMIT.
+                        rg_db::ops::release_ops::update_guarded_checked(
+                            &db_before_read,
+                            repo_id,
+                            release_id,
+                            Some(expected.title.clone()),
+                            expected.body.clone(),
+                            Some(expected.is_draft),
+                            Some(expected.is_prerelease),
+                            expected.updated_at,
+                            true,
+                            |_| Box::pin(std::future::ready(Ok(()))),
+                            |_, _, _| Box::pin(std::future::ready(Ok(()))),
+                        )
+                        .await
+                        .unwrap();
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .expect("exact matching row on read_decided must confirm A's publication");
+            match outcome {
+                ReleaseUpdate::Updated(changes) => {
+                    assert!(changes.published);
+                    assert_eq!(changes.draft_changed, Some(false));
+                    assert_eq!(changes.prerelease_changed, Some(true));
+                    assert_eq!(changes.release.title, "Exact A");
+                    assert!(!changes.release.is_draft);
+                    assert!(changes.release.is_prerelease);
+                }
+                ReleaseUpdate::NeedsPublishCheck => panic!("expected Updated"),
+            }
         }
     }
 }
