@@ -291,15 +291,16 @@ pub(super) async fn fork_head_ci_is_approved(
 /// Trigger the `pull_request` pipeline for a PR whose head is current.
 ///
 /// Returns the new pipeline's id, or `None` when there is nothing to run — the
-/// ordinary outcome, since most repositories declare no `on: pull_request`
-/// workflow at all.
+/// ordinary outcome, since most repositories have no CI file that names
+/// `pull_request`.
 ///
 /// The gate is [`CiTrigger::has_workflow_for_event`](crate::ci::CiTrigger::has_workflow_for_event)
 /// rather than `has_ci_config`, and that distinction is the whole safety of this
 /// path: `has_ci_config` answers "is there any pipeline definition here", which
 /// is a yes for every repository using the native `.plombir-git-ci.yml`. Those
 /// repositories would get a second copy of their push pipeline on every PR open
-/// and every PR sync, forever.
+/// and every PR sync, forever, though only an `on:` that names `pull_request` asks
+/// for one.
 ///
 /// `pipelines` are those of the push that brought the head, if one did. When it may start
 /// no more, the pull request gets a failed pipeline that says so, for a merge not to go by

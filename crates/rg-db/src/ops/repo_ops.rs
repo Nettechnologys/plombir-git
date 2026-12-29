@@ -121,6 +121,24 @@ pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Repo>
         .context("db: find repo by id")
 }
 
+/// Whether `repo` still has the owner and the name it was read with. Asked with
+/// every answer read from a git directory, so it fetches no more than that.
+pub async fn is_where_it_was(db: &DatabaseConnection, repo: &Repo) -> Result<bool> {
+    let now: Option<(String, i64, Option<i64>)> = RepoEntity::find_by_id(repo.id)
+        .filter(repository::Column::DeletedAt.is_null())
+        .select_only()
+        .column(repository::Column::Name)
+        .column(repository::Column::OwnerId)
+        .column(repository::Column::OrgId)
+        .into_tuple()
+        .one(db)
+        .await
+        .context("db: find where a repo is by its id")?;
+    Ok(now.is_some_and(|(name, owner_id, org_id)| {
+        (name.as_str(), owner_id, org_id) == (repo.name.as_str(), repo.owner_id, repo.org_id)
+    }))
+}
+
 /// What a repository that is already deleted was forked from, while its row is
 /// still there to say. `None` also when it is not.
 pub async fn origin_of_retired(db: &DatabaseConnection, id: i64) -> Result<Option<i64>> {

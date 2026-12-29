@@ -172,8 +172,11 @@ async fn prepare(
         } else {
             None
         };
+        // What it says is that the pipeline has started. One that was canceled meanwhile
+        // or has nothing to run does not.
         if !pipeline.is_some_and(|pipeline| {
-            Some(pipeline.repo_id) == held.repo_id && pipeline.status != "cancelled"
+            Some(pipeline.repo_id) == held.repo_id
+                && !matches!(pipeline.status.as_str(), "canceled" | "skipped")
         }) {
             return Ok(Prepared::Stop("cancelled", "pipeline_unavailable"));
         }

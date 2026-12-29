@@ -358,6 +358,11 @@ pub struct StateOverrides {
     /// every other test of this binary that runs git over HTTP.
     pub git_sessions: Option<&'static rg_core::git_sessions::GitSessionLimiter>,
     pub git_bodies: Option<&'static rg_core::git_sessions::GitBodyRoom>,
+    /// The same for uploads.
+    pub upload_rooms: Option<&'static rg_http::upload_room::UploadRooms>,
+    /// The limits to image layers. By default they do not depend on how full the disk of
+    /// the machine is.
+    pub layer_room: Option<&'static rg_http::layer_room::LayerRoom>,
     /// `[server].external_url` for this state. The default leaves it unset,
     /// so client-facing URLs come from the request `Host`.
     pub external_url: Option<String>,
@@ -462,6 +467,10 @@ pub fn build_test_app_state_with(
         git_bodies: overrides
             .git_bodies
             .unwrap_or_else(rg_core::git_sessions::GitBodyRoom::global),
+        upload_rooms: overrides
+            .upload_rooms
+            .unwrap_or_else(rg_http::upload_room::UploadRooms::global),
+        layer_room: overrides.layer_room.unwrap_or_else(roomy),
         instance_keys: overrides.instance_keys.unwrap_or_else(|| {
             Arc::new(rg_core::auth::instance_key::InstanceKeys::fixed(
                 rg_core::auth::instance_key::KeyRing::single(
@@ -690,6 +699,23 @@ pub async fn spawn_test_app_with_db_and_repo_root(
     });
     wait_for_listener(&addr.to_string()).await;
     (base_url, db, returned_repo_root)
+}
+
+/// Room for image layers on a volume that is never full.
+fn roomy() -> &'static rg_http::layer_room::LayerRoom {
+    use rg_http::layer_room::{LayerLimits, LayerRoom, Space};
+    static ROOM: std::sync::OnceLock<LayerRoom> = std::sync::OnceLock::new();
+    ROOM.get_or_init(|| {
+        LayerRoom::new(LayerLimits {
+            space_of: |_| {
+                Ok(Space {
+                    total: 1 << 50,
+                    free: 1 << 50,
+                })
+            },
+            ..Default::default()
+        })
+    })
 }
 
 /// Spawn the test app and retain the exact state installed in its router.

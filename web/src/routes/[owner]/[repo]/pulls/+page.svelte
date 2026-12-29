@@ -11,7 +11,7 @@
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
   import { filterValue, leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
-  import { compareHref, parseHeadRef } from '#lib/pullHeadRef';
+  import { compareHref, headLabel, parseHeadRef } from '#lib/pullHeadRef';
   import {
     LatestRepositoryRequestFence,
     LatestRepositoryResourceRequestFence,
@@ -525,7 +525,7 @@
             </div>
             <div class="pr-meta">
               {t('pulls.meta', { number: pr.number, date: formatDate(pr.created_at), author: pr.author || t('common.unknown') })}<BotBadge owner={pr.author_bot_owner} link={false} /><ImportedBadge login={pr.original_author} service={pr.original_service} />
-              <span class="branch-label">{pr.head_branch}</span> → <span class="branch-label">{pr.base_branch}</span>
+              <span class="branch-label">{headLabel(pr, (branch) => t('pulls.branch_of_a_fork', { branch }))}</span> → <span class="branch-label">{pr.base_branch}</span>
             </div>
           </div>
         </a>

@@ -3,7 +3,8 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, Set, TransactionTrait,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, EntityTrait, Set,
+    TransactionTrait,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
@@ -12,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::db::DbPools;
 use crate::error::NotFound;
+use crate::issue::service::hold_milestone;
 use crate::lfs::service::LfsRepository;
 use crate::operation_lock::{self, OperationLock, Subject};
 use crate::repo::service::{keep_storage_in_place, StorageInPlace};
@@ -52,6 +54,7 @@ pub async fn create_pr(
     base_branch: String,
     head_repo_id: Option<i64>,
     is_draft: bool,
+    milestone_id: Option<i64>,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<PullRequest> {
     let pools = db.owned();
@@ -68,7 +71,8 @@ pub async fn create_pr(
         body.as_deref(),
         crate::text_limits::MAX_BODY_CHARS,
     )?;
-    if head_branch == base_branch {
+    // A fork has a branch of that name too, and it is another one.
+    if head_branch == base_branch && head_repo_id.is_none_or(|head| head == repo_id) {
         return Err(crate::error::invalid_request(
             "head and base branches cannot be the same",
         ));
@@ -214,7 +218,7 @@ pub async fn create_pr(
         ci_approved_sha: Set(None),
         ci_approved_by: Set(None),
         ci_approved_at: Set(None),
-        milestone_id: Set(None),
+        milestone_id: Set(milestone_id),
         labels: Set(None),
         created_at: Set(Utc::now()),
         updated_at: Set(Utc::now()),
@@ -465,15 +469,18 @@ where
         // The read is classified with the write: a backend that refuses the
         // lookup because someone else is mid-write has said "ask again", not
         // "this create is impossible".
-        let numbered: Result<PullRequest> = async {
-            let number = pull_request_ops::next_number(db, repo_id).await?;
-            after_allocate(attempt).await;
-
-            let mut candidate = model.clone();
-            candidate.number = Set(number);
-            pull_request_ops::create(db, candidate).await
-        }
-        .await;
+        let numbered = match model.milestone_id.try_as_ref().copied().flatten() {
+            None => {
+                insert_with_next_number(db, repo_id, model.clone(), || after_allocate(attempt))
+                    .await
+            }
+            Some(milestone) => {
+                insert_into_milestone(db, repo_id, milestone, model.clone(), || {
+                    after_allocate(attempt)
+                })
+                .await
+            }
+        };
 
         match numbered {
             Ok(pr) => return Ok(pr),
@@ -488,6 +495,67 @@ where
                 }
                 return Err(error);
             }
+        }
+    }
+}
+
+/// One attempt of [`insert_with_repo_number_gated`]: read the next number, and
+/// write the row under it.
+async fn insert_with_next_number<Fut>(
+    db: &impl ConnectionTrait,
+    repo_id: i64,
+    mut model: pull_request::ActiveModel,
+    after_allocate: impl FnOnce() -> Fut,
+) -> Result<PullRequest>
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    let number = pull_request_ops::next_number(db, repo_id).await?;
+    after_allocate().await;
+    model.number = Set(number);
+    pull_request_ops::create(db, model).await
+}
+
+/// The same attempt for a pull request that is created in a milestone, which
+/// is there until the row that names it is committed.
+async fn insert_into_milestone<Fut>(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    milestone: i64,
+    model: pull_request::ActiveModel,
+    after_allocate: impl FnOnce() -> Fut,
+) -> Result<PullRequest>
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    let txn = db
+        .begin()
+        .await
+        .context("db: begin pull request create transaction")?;
+    let written = async {
+        hold_milestone(&txn, Some(milestone)).await?;
+        insert_with_next_number(&txn, repo_id, model, after_allocate).await
+    }
+    .await;
+    end_transaction(txn, written, "pull request create").await
+}
+
+/// Commit `txn` when what was done in it succeeded, and roll it back when not.
+async fn end_transaction<T>(txn: DatabaseTransaction, done: Result<T>, what: &str) -> Result<T> {
+    match done {
+        Ok(value) => {
+            txn.commit()
+                .await
+                .with_context(|| format!("db: commit {what} transaction"))?;
+            Ok(value)
+        }
+        Err(error) => {
+            if let Err(rollback_error) = txn.rollback().await {
+                return Err(error).context(format!(
+                    "{what} failed and its transaction could not be rolled back: {rollback_error}"
+                ));
+            }
+            Err(error)
         }
     }
 }
@@ -535,10 +603,14 @@ struct UnlinkedPullRequest {
     row_is_gone: bool,
 }
 
-/// Whether a failed insert certainly left no row: a constraint refused it. Any
-/// other failure may be of the answer, or of the read that follows an insert on
-/// a backend without `RETURNING`.
+/// Whether a failed insert certainly left no row: a constraint refused it, or
+/// its milestone is gone, which is found out before the insert. Any other
+/// failure may be of the answer, or of the read that follows an insert on a
+/// backend without `RETURNING`.
 fn insert_was_refused(error: &anyhow::Error) -> bool {
+    if error.is::<NotFound>() {
+        return true;
+    }
     error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<sea_orm::DbErr>())
@@ -806,7 +878,11 @@ async fn hold_base(
     Ok(lock)
 }
 
-/// Update PR metadata (title, body, state).
+/// Update PR metadata (title, body, state, milestone).
+///
+/// `milestone_id` is `None` to leave the milestone as it is and `Some(None)` to
+/// take the pull request out of it. That a milestone is one of this repository
+/// is for the caller to have checked.
 ///
 /// `delivery_tracker` carries the watch fan-out off this call's critical path —
 /// see [`announce_pr_to_watchers`] for what `None` means.
@@ -820,6 +896,7 @@ pub async fn update_pr(
     body: Option<String>,
     state: Option<String>,
     is_draft: Option<bool>,
+    milestone_id: Option<Option<i64>>,
     actor_id: i64,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
 ) -> Result<PullRequest> {
@@ -849,6 +926,9 @@ pub async fn update_pr(
     }
     if let Some(body) = body {
         changes.body = Set(Some(body));
+    }
+    if let Some(milestone_id) = milestone_id {
+        changes.milestone_id = Set(milestone_id);
     }
     if let Some(draft) = is_draft {
         // The PR's state, not the request's shape: reopen it and this same
@@ -903,7 +983,24 @@ pub async fn update_pr(
     // What is allowed was judged by the state read above, so it is written only
     // while that is still the state.
     let judged_by = (state.is_some() || is_draft.is_some()).then_some(pr.state.as_str());
-    let written = pull_request_ops::change(db, pr.id, judged_by, changes).await?;
+    let written = match milestone_id.flatten() {
+        None => pull_request_ops::change(db, pr.id, judged_by, changes).await?,
+        Some(milestone) => {
+            rg_db::contention::retry_transaction("put a pull request into a milestone", || {
+                let changes = changes.clone();
+                async move {
+                    let txn = db.begin().await.context("db: begin transaction")?;
+                    let written = async {
+                        hold_milestone(&txn, Some(milestone)).await?;
+                        pull_request_ops::change(&txn, pr.id, judged_by, changes).await
+                    }
+                    .await;
+                    end_transaction(txn, written, "pull request update").await
+                }
+            })
+            .await?
+        }
+    };
     drop(base);
     let mut updated = pull_request_ops::find_by_id(db, pr.id)
         .await?
@@ -1187,7 +1284,7 @@ pub async fn compute_diff(
     let base_repo_path = repo_root.join(format!("{owner}/{repo_name}.git"));
     let source = super::fork_source::resolve(db, &pr).await?;
     let frozen = matches!(source, super::fork_source::Source::Unavailable);
-    let (head_repo_path, head_namespace) =
+    let (head_repo_path, head_namespace, fork) =
         if let super::fork_source::Source::Available(head_repo) = source {
             // `repository_namespace`, not the owner's username: an organization's
             // repository lives on disk under the organization's name while its row
@@ -1199,9 +1296,9 @@ pub async fn compute_diff(
             // succeeded.
             let head_namespace = repository_namespace(db, &head_repo).await?;
             let head_repo_path = repo_root.join(format!("{head_namespace}/{}.git", head_repo.name));
-            (head_repo_path, Some(head_namespace))
+            (head_repo_path, Some(head_namespace), Some(head_repo))
         } else {
-            (base_repo_path.clone(), None)
+            (base_repo_path.clone(), None, None)
         };
 
     // The commits of a fork are brought over for the length of the diff, unless
@@ -1233,10 +1330,10 @@ pub async fn compute_diff(
                 .ok_or_else(super::fork_source::unavailable)?;
             let mut diff = diff_between(&base_repo_path, &pr, &base_sha, &head_sha)?;
             diff.head_source_unavailable = true;
-            return Ok(diff);
+            return Ok((diff, None));
         }
         if let Some(diff) = settled_diff(&base_repo_path, &pr)? {
-            return Ok(diff);
+            return Ok((diff, None));
         }
         require_pull_request_branch(&base_repo_path, "base", &pr.base_branch)?;
         require_pull_request_branch(&head_repo_path, "head", &pr.head_branch)?;
@@ -1256,7 +1353,7 @@ pub async fn compute_diff(
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
         {
-            return Ok(diff);
+            return Ok((diff, None));
         }
 
         let diff = if let Some(head_namespace) = head_namespace {
@@ -1288,20 +1385,24 @@ pub async fn compute_diff(
         // A push during the cold computation must not publish a diff under a
         // key for the earlier tips. It can still serve this one response, as
         // the uncached implementation always could.
-        if get_ref_sha(&base_repo_path, &pr.base_branch).ok().as_ref() == Some(&key.base_sha)
-            && get_ref_sha(&head_repo_path, &pr.head_branch).ok().as_ref() == Some(&key.head_sha)
-        {
-            pr_diff_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, diff.clone());
-        }
-        Ok(diff)
+        let stands = get_ref_sha(&base_repo_path, &pr.base_branch).ok().as_ref()
+            == Some(&key.base_sha)
+            && get_ref_sha(&head_repo_path, &pr.head_branch).ok().as_ref() == Some(&key.head_sha);
+        Ok((diff, stands.then_some(key)))
     });
-    match objects {
+    let read = match objects {
         Some(objects) => objects.scope(diff).await,
         None => diff.await,
+    };
+    super::fork_source::still_in_place(db, fork.as_deref()).await?;
+    let (diff, key) = read?;
+    if let Some(key) = key {
+        pr_diff_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, diff.clone());
     }
+    Ok(diff)
 }
 
 /// The diff of a pull request that is no longer open.
@@ -1833,15 +1934,15 @@ pub async fn compare_branches(
             return Err(missing_branch(side, branch));
         }
     }
-    let head_path =
-        if let Some(head_repo) = head_repo.filter(|head_repo| head_repo.id != base_repo.id) {
-            let head_namespace = repository_namespace(db, head_repo).await?;
-            repo_root.join(format!("{head_namespace}/{}.git", head_repo.name))
-        } else {
-            base_path.clone()
-        };
+    let fork = head_repo.filter(|head_repo| head_repo.id != base_repo.id);
+    let head_path = if let Some(fork) = fork {
+        let head_namespace = repository_namespace(db, fork).await?;
+        repo_root.join(format!("{head_namespace}/{}.git", fork.name))
+    } else {
+        base_path.clone()
+    };
     let base = base.to_string();
-    let same_repo = head_path == base_path;
+    let same_repo = fork.is_none();
     // The commits of a fork are brought over for the length of the comparison.
     let objects = match same_repo {
         true => None,
@@ -1873,7 +1974,7 @@ pub async fn compare_branches(
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
         {
-            return Ok(comparison);
+            return Ok((comparison, None));
         }
 
         // Both sides are read at the ids resolved above, so the answer is the
@@ -1913,24 +2014,27 @@ pub async fn compare_branches(
             drop(scratch);
             compared?
         };
-        if resolve_compared_rev(&base_path, &base)
+        let stands = resolve_compared_rev(&base_path, &base)
             .ok()
             .flatten()
             .as_ref()
             == Some(&key.base_sha)
-            && resolve_head(&head_branch).ok().flatten().as_ref() == Some(&key.head_sha)
-        {
-            comparison_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, comparison.clone());
-        }
-        Ok(comparison)
+            && resolve_head(&head_branch).ok().flatten().as_ref() == Some(&key.head_sha);
+        Ok((comparison, stands.then_some(key)))
     });
-    match objects {
+    let read = match objects {
         Some(objects) => objects.scope(comparison).await,
         None => comparison.await,
+    };
+    super::fork_source::still_in_place(db, fork).await?;
+    let (comparison, key) = read?;
+    if let Some(key) = key {
+        comparison_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, comparison.clone());
     }
+    Ok(comparison)
 }
 
 /// The commit id `name` stands for on one side of a comparison: the commit with
@@ -6458,7 +6562,15 @@ async fn merge_claimed_pr(
     // For fork PRs, fetch head branch into target repo
     if let super::fork_source::Source::Available(head_repo) = source {
         // The fork stays where it is as well: whatever is fetched here is merged.
-        let head = keep_storage_in_place(db, repo_root, head_repo.id).await?;
+        let head = keep_storage_in_place(db, repo_root, head_repo.id)
+            .await
+            .map_err(|error| {
+                if operation_lock::is_busy(&error) {
+                    error.context(super::fork_source::ForkIsBusy)
+                } else {
+                    error
+                }
+            })?;
         let head_repo_path = repo_root.join(format!("{}/{}.git", head.owner, head.name));
 
         let fetch_ref = format!("refs/heads/{}", pr.head_branch);

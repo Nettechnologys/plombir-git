@@ -663,6 +663,14 @@ pub async fn get_pipeline(
     if let Err(error) = attach_gates(&state, &repo, &pipeline, &headers, grant, &mut jobs).await {
         return error.into_response();
     }
+    // An older server stored a pipeline that ran nothing as a success, and a merge is
+    // refused on it like on one stored as skipped.
+    let nothing_ran = !jobs.is_empty() && jobs.iter().all(|job| job.status == "skipped");
+    let status = if nothing_ran && pipeline.status == "success" {
+        "skipped".to_string()
+    } else {
+        pipeline.status.clone()
+    };
     let mut jobs_by_stage: std::collections::HashMap<i64, Vec<JobSummaryResponse>> =
         std::collections::HashMap::new();
     for mut job in jobs {
@@ -727,7 +735,7 @@ pub async fn get_pipeline(
             repo_id: pipeline.repo_id,
             commit_sha: pipeline.commit_sha,
             ref_name: pipeline.ref_name,
-            status: pipeline.status,
+            status,
             trigger_type: pipeline.trigger_type,
             triggered_by: pipeline.triggered_by,
             run_name: pipeline.run_name,
@@ -1215,6 +1223,10 @@ pub async fn trigger_pipeline(
             {
                 return error.into_response();
             }
+            let status = match status_of_published(&state.db, pipeline_id).await {
+                Ok(status) => status,
+                Err(error) => return error.into_response(),
+            };
 
             let html_url = crate::html_url::Links::new(&state, &owner, &name).pipeline(pipeline_id);
             (
@@ -1222,7 +1234,7 @@ pub async fn trigger_pipeline(
                 Json(crate::html_url::with_html_url(
                     serde_json::json!({
                         "id": pipeline_id,
-                        "status": "pending",
+                        "status": status,
                         "commit_sha": commit_sha,
                         "ref_name": ref_name,
                     }),
@@ -1397,12 +1409,16 @@ pub async fn retry_pipeline(
             {
                 return error.into_response();
             }
+            let status = match status_of_published(&state.db, new_id).await {
+                Ok(status) => status,
+                Err(error) => return error.into_response(),
+            };
 
             (
                 StatusCode::CREATED,
                 Json(serde_json::json!({
                     "id": new_id,
-                    "status": "pending",
+                    "status": status,
                     "original_pipeline_id": id,
                 })),
             )
@@ -1476,7 +1492,7 @@ pub async fn cancel_pipeline(
             crate::live_job_log::forget_ended(&state).await;
             state
                 .post_push_context()
-                .spawn_queue_after_cancel(&state.db, &pipeline);
+                .spawn_merges_after_cancel(&state.db, &pipeline);
             Json(serde_json::json!({"id": id, "status": "canceled"})).into_response()
         }
         // The pipeline finished on its own before the cancel landed. The
@@ -1524,7 +1540,7 @@ pub(crate) async fn pipeline_in_repo(
     }
 }
 
-async fn resolve_repo_storage_owner(
+pub(crate) async fn resolve_repo_storage_owner(
     state: &AppState,
     repo: &rg_db::entities::repository::Model,
     route_owner: &str,
@@ -1757,6 +1773,17 @@ async fn reconcile_published_pipeline_ref(
     }
 }
 
+/// The status a pipeline that has just been published has by now: a runner may be at it
+/// already, and one with nothing to run is over. One that was deleted since was made all
+/// the same: it is answered as it was made, so that nobody starts another in its place.
+async fn status_of_published(
+    db: &rg_db::DatabaseConnection,
+    pipeline_id: i64,
+) -> Result<String, AppError> {
+    let pipeline = rg_db::ops::pipeline_ops::get_pipeline(db, pipeline_id).await?;
+    Ok(pipeline.map_or_else(|| "pending".to_string(), |pipeline| pipeline.status))
+}
+
 /// The commit of the ref a client names to have it built or to see its form. A
 /// name that is neither a branch nor a tag is answered like an absent one, so
 /// the answer does not say whether the server keeps something there.
@@ -1772,7 +1799,7 @@ async fn resolve_named_ref(
     Ok(None)
 }
 
-async fn resolve_commit_sha(
+pub(crate) async fn resolve_commit_sha(
     repo_path: &std::path::Path,
     ref_name: &str,
 ) -> anyhow::Result<Option<String>> {

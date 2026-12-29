@@ -102,6 +102,11 @@ pub struct PullRequestResponse {
     /// When the author is a bot, the person it acts for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_bot_owner: Option<String>,
+    /// `owner/name` of the fork `head_branch` is in, for a caller who may read
+    /// it. A fork's branch may be called as the base is, and without this the
+    /// two cannot be told apart. Absent when `head_repo_id` is null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_repository: Option<String>,
     /// Who the pull request was assigned to on the platform it was imported
     /// from, and whose review it was still asking for there — bylines, not
     /// local accounts (card_f6c67a05c6b0). Answered on the pull request
@@ -127,11 +132,45 @@ pub struct PullRequestResponse {
     pub merge_undecided: bool,
 }
 
+/// Who asks for a pull request, which decides whether they are told what fork
+/// it comes from: whoever reads a repository need not read every fork of it.
+#[derive(Clone, Copy)]
+struct Reader<'a> {
+    id: Option<i64>,
+    grant: Option<&'a TokenGrant>,
+}
+
+impl Reader<'_> {
+    async fn names_of_forks(
+        self,
+        state: &AppState,
+        prs: &[rg_db::entities::pull_request::Model],
+    ) -> Result<std::collections::HashMap<i64, String>, AppError> {
+        let mut forks: Vec<i64> = prs
+            .iter()
+            .filter_map(|pr| pr.head_repo_id)
+            .filter(|fork| {
+                self.grant
+                    .is_none_or(|grant| grant.admits_repository(*fork))
+            })
+            .collect();
+        forks.sort_unstable();
+        forks.dedup();
+        if forks.is_empty() {
+            return Ok(Default::default());
+        }
+        Ok(super::bots::repository_full_names(state, self.id, &forks).await?)
+    }
+}
+
 async fn prs_with_authors(
-    db: &sea_orm::DatabaseConnection,
+    state: &AppState,
     links: &crate::html_url::Links<'_>,
+    reader: Reader<'_>,
     prs: Vec<rg_db::entities::pull_request::Model>,
 ) -> Result<Vec<PullRequestResponse>, AppError> {
+    let db = &state.db;
+    let forks = reader.names_of_forks(state, &prs).await?;
     let mut names = super::author_names::AuthorNames::default();
     names
         .prefetch(db, prs.iter().map(|pr| pr.author_id))
@@ -141,6 +180,7 @@ async fn prs_with_authors(
         let (author, author_bot_owner) = names.author(db, pr.author_id).await?;
         responses.push(PullRequestResponse {
             html_url: links.pull(pr.number),
+            head_repository: pr.head_repo_id.and_then(|fork| forks.get(&fork).cloned()),
             pr,
             author,
             author_bot_owner,
@@ -154,11 +194,12 @@ async fn prs_with_authors(
 }
 
 async fn pr_with_author(
-    db: &sea_orm::DatabaseConnection,
+    state: &AppState,
     links: &crate::html_url::Links<'_>,
+    reader: Reader<'_>,
     pr: rg_db::entities::pull_request::Model,
 ) -> Result<PullRequestResponse, AppError> {
-    let mut responses = prs_with_authors(db, links, vec![pr]).await?;
+    let mut responses = prs_with_authors(state, links, reader, vec![pr]).await?;
     Ok(responses.remove(0))
 }
 
@@ -172,6 +213,10 @@ pub struct CreatePrRequest {
     pub base: String,
     #[serde(default)]
     pub draft: bool,
+    /// The milestone it is opened in. Naming the key at all, `null` included,
+    /// takes write access to the repository.
+    #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
+    pub milestone_id: Option<Option<i64>>,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +229,9 @@ pub struct UpdatePrRequest {
     pub state: Option<String>,
     #[serde(default)]
     pub draft: Option<bool>,
+    // `null` takes it out of its milestone; an absent key leaves it alone.
+    #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
+    pub milestone_id: Option<Option<i64>>,
 }
 
 /// The body of `POST …/pulls/{number}/ci-approval`.
@@ -234,6 +282,11 @@ pub struct MergeQueueEntryResponse {
     pub status: String,
     pub enqueued_by_id: i64,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Why no pipeline checks the merge itself: no CI file names `merge_group`.
+    /// Until the queue has built the merge, that is as the base branch has them.
+    /// Absent when one does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_pipeline: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -269,8 +322,14 @@ pub async fn list_prs(
     State(state): State<AppState>,
     RepoRead { repo: repository }: RepoRead,
     Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+    grant: Option<Extension<TokenGrant>>,
     Query(params): Query<ListQuery>,
 ) -> impl IntoResponse {
+    let reader = Reader {
+        id: super::auth::extract_user_id(&headers, &state.jwt_secret),
+        grant: grant.as_deref(),
+    };
     let state_filter = match rg_core::list_state::parse_or(
         params.state.as_deref(),
         rg_core::list_state::ALL,
@@ -290,8 +349,9 @@ pub async fn list_prs(
     .await
     {
         Ok((data, total)) => match prs_with_authors(
-            &state.db,
+            &state,
             &crate::html_url::Links::new(&state, &owner, &repo),
+            reader,
             data,
         )
         .await
@@ -317,7 +377,7 @@ pub async fn list_prs(
         ("number" = i64, Path, description = "number"),
     ),
     responses(
-        (status = 200, description = "The pull request. `state` is `merging` while a merge is under way; `merge_undecided` is `true` when one was interrupted and the server cannot tell whether it took place, so that somebody has to set the state", body = serde_json::Value),
+        (status = 200, description = "The pull request. `head_repository` is the `owner/name` of the fork `head_branch` is in, for a caller who may read it. `state` is `merging` while a merge is under way; `merge_undecided` is `true` when one was interrupted and the server cannot tell whether it took place, so that somebody has to set the state", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
     ),
 )]
@@ -325,7 +385,13 @@ pub async fn get_pr(
     State(state): State<AppState>,
     Path((owner, repo, number)): Path<(String, String, i64)>,
     RepoRead { repo: repository }: RepoRead,
+    headers: HeaderMap,
+    grant: Option<Extension<TokenGrant>>,
 ) -> impl IntoResponse {
+    let reader = Reader {
+        id: super::auth::extract_user_id(&headers, &state.jwt_secret),
+        grant: grant.as_deref(),
+    };
     match rg_core::pull_request::get_pr(&state.db, repository.id, number).await {
         Ok(pr) => {
             // Asked of the row as stored: the masking below replaces a head
@@ -370,8 +436,9 @@ pub async fn get_pr(
             };
             let pr_id = pr.id;
             let mut pr = match pr_with_author(
-                &state.db,
+                &state,
                 &crate::html_url::Links::new(&state, &owner, &repo),
+                reader,
                 pr,
             )
             .await
@@ -413,11 +480,13 @@ pub async fn get_pr(
         ("owner" = String, Path, description = "owner"),
         ("name" = String, Path, description = "name"),
     ),
-    request_body(content = serde_json::Value),
+    request_body(content = serde_json::Value, description = "`{title, body, head, base, draft, milestone_id}`; `head` is a branch or `owner:branch` of a fork. `milestone_id` takes write access to the repository"),
     responses(
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "`milestone_id` without write access to the repository, or a private head repository the caller may not write to", body = serde_json::Value),
+        (status = 404, description = "No such repository, or no such milestone in it", body = serde_json::Value),
     ),
 )]
 pub async fn create_pr(
@@ -427,6 +496,7 @@ pub async fn create_pr(
         repo: repo_model,
         actor_id: user_id,
     }: RepoAuthRead,
+    grant: Option<Extension<TokenGrant>>,
     // The head names its own repository when it is a fork, and that one is
     // gated by the extractor — read access to the base is not read access to a
     // fork of it (card_bb2ef2307588).
@@ -442,6 +512,22 @@ pub async fn create_pr(
     if req.head.trim().is_empty() || req.base.trim().is_empty() {
         return AppError::bad_request("head and base branches are required").into_response();
     };
+
+    // Opening a pull request takes read access; planning what goes into a
+    // milestone does not come with it, as for an issue.
+    if req.milestone_id.is_some() {
+        match repo_access::may_write(&state, &repo_model, Some(user_id)).await {
+            Ok(true) => {}
+            Ok(false) => return milestone_takes_write_access().into_response(),
+            Err(e) => return e.into_response(),
+        }
+    }
+    let milestone_id = req.milestone_id.flatten();
+    if let Some(milestone_id) = milestone_id {
+        if let Err(e) = super::issues::milestone_in_repo(&state, repo_id, milestone_id).await {
+            return e.into_response();
+        }
+    }
 
     {
         {
@@ -461,6 +547,7 @@ pub async fn create_pr(
                         req.base,
                         head_repo_id,
                         req.draft,
+                        milestone_id,
                         Some(&owned_state.delivery_tracker),
                     )
                     .await
@@ -489,9 +576,14 @@ pub async fn create_pr(
                             "CODEOWNERS reviewer request failed"
                         ),
                     }
+                    let reader = Reader {
+                        id: Some(user_id),
+                        grant: grant.as_deref(),
+                    };
                     match pr_with_author(
-                        &state.db,
+                        &state,
                         &crate::html_url::Links::new(&state, &owner, &repo),
+                        reader,
                         pr,
                     )
                     .await
@@ -606,10 +698,12 @@ pub async fn delete_pr(
         ("name" = String, Path, description = "name"),
         ("number" = i64, Path, description = "number"),
     ),
-    request_body(content = serde_json::Value),
+    request_body(content = serde_json::Value, description = "`{title, body, state, draft, milestone_id}`, each of them optional. `milestone_id` takes write access to the repository, and `null` takes the pull request out of its milestone"),
     responses(
         (status = 200, description = "Updated", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "Neither the author nor a writer of the repository, or `milestone_id` without write access", body = serde_json::Value),
+        (status = 404, description = "No such pull request, or no such milestone in the repository", body = serde_json::Value),
         (status = 409, description = "The draft status of a pull request that is not open, or the state of one that is being merged or was merged already", body = serde_json::Value),
     ),
 )]
@@ -636,6 +730,16 @@ pub async fn update_pr(
     if existing.author_id != actor_id && !can_write {
         return AppError::forbidden("only the PR author or a repository writer may update this PR")
             .into_response();
+    }
+    // The author may edit their own pull request, but not plan with it.
+    if req.milestone_id.is_some() && !can_write {
+        return milestone_takes_write_access().into_response();
+    }
+    if let Some(milestone_id) = req.milestone_id.flatten() {
+        if let Err(e) = super::issues::milestone_in_repo(&state, repo_model.id, milestone_id).await
+        {
+            return e.into_response();
+        }
     }
     if req.state.as_deref() == Some("merged") {
         return AppError::bad_request("use the merge endpoint to merge a pull request")
@@ -674,6 +778,7 @@ pub async fn update_pr(
         req.body,
         req.state,
         req.draft,
+        req.milestone_id,
         actor_id,
         Some(&state.delivery_tracker),
     )
@@ -712,6 +817,7 @@ pub async fn update_pr(
     responses(
         (status = 200, description = "The changes between `base_sha` and `head_sha`. `truncated` says that a file or a patch was left out, `truncation_reason` why, and `files_complete` whether every changed file is listed; a file without its patch has `patch: null` and the reason in `patch_omitted`", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 503, description = "The fork of the head was renamed, transferred or deleted meanwhile; `Retry-After` says when to come again", body = serde_json::Value),
     ),
 )]
 pub async fn get_diff(
@@ -751,6 +857,12 @@ impl repo_access::HeadRefSource for repo_access::InQuery<CompareQuery> {
     fn head_ref(&self) -> &str {
         &self.0.head
     }
+}
+
+/// The answer to `milestone_id` from somebody who may not write to the
+/// repository: the same for any value of it, before a milestone is looked up.
+fn milestone_takes_write_access() -> AppError {
+    AppError::forbidden("write access is required to choose the milestone of a pull request")
 }
 
 impl repo_access::HeadRefSource for Json<CreatePrRequest> {
@@ -793,6 +905,7 @@ pub struct CompareQuery {
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 403, description = "The token may not read the head repository", body = serde_json::Value),
         (status = 404, description = "Repository not found", body = serde_json::Value),
+        (status = 503, description = "The fork of the head was renamed, transferred or deleted meanwhile; `Retry-After` says when to come again", body = serde_json::Value),
     ),
 )]
 pub async fn compare(
@@ -1312,7 +1425,7 @@ pub async fn approve_pr_ci(
 )]
 pub async fn list_merge_queue(
     State(state): State<AppState>,
-    Path((_, _)): Path<(String, String)>,
+    Path((owner, _)): Path<(String, String)>,
     RepoRead { repo: repository }: RepoRead,
 ) -> impl IntoResponse {
     let entries = match rg_db::ops::merge_queue_ops::list_by_repo(&state.db, repository.id).await {
@@ -1320,6 +1433,7 @@ pub async fn list_merge_queue(
         Err(error) => return AppError::from(error).into_response(),
     };
     let mut response = Vec::with_capacity(entries.len());
+    let mut unchecked = std::collections::HashMap::new();
     for (index, entry) in entries.into_iter().enumerate() {
         let pr = match rg_db::entities::pull_request::Entity::find_by_id(entry.pr_id)
             .one(&state.db)
@@ -1328,6 +1442,16 @@ pub async fn list_merge_queue(
             Ok(Some(pr)) if pr.repo_id == repository.id => pr,
             Ok(_) => continue,
             Err(error) => return AppError::from(error).into_response(),
+        };
+        let checked = entry
+            .merge_group_sha
+            .unwrap_or_else(|| format!("refs/heads/{}", pr.base_branch));
+        let no_pipeline = match unchecked.entry(checked) {
+            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+            std::collections::hash_map::Entry::Vacant(place) => {
+                let why = why_no_merge_group(&state, &repository, &owner, place.key()).await;
+                place.insert(why)
+            }
         };
         response.push(MergeQueueEntryResponse {
             id: entry.id,
@@ -1339,9 +1463,47 @@ pub async fn list_merge_queue(
             status: entry.status,
             enqueued_by_id: entry.enqueued_by_id,
             created_at: entry.created_at,
+            no_pipeline: no_pipeline.clone(),
         });
     }
     (StatusCode::OK, Json(response)).into_response()
+}
+
+/// Why the merge queue gets no pipeline for a merge, when no CI file at `revision`
+/// names the event. The queue is shown without that when it cannot be told.
+async fn why_no_merge_group(
+    state: &AppState,
+    repository: &rg_db::entities::repository::Model,
+    owner: &str,
+    revision: &str,
+) -> Option<String> {
+    let found = async {
+        let namespace =
+            crate::api::ci::resolve_repo_storage_owner(state, repository, owner).await?;
+        let repo_path = state
+            .repo_root
+            .join(format!("{namespace}/{}.git", repository.name));
+        let commit = crate::api::ci::resolve_commit_sha(&repo_path, revision);
+        let Some(commit) = commit.await? else {
+            return Ok(None);
+        };
+        let why = state
+            .ci_engine
+            .unnamed_event_async(&repo_path, &commit, "merge_group");
+        Ok::<_, AppError>(why.await?)
+    };
+    match found.await {
+        Ok(why) => why,
+        Err(error) => {
+            tracing::warn!(
+                repo_id = repository.id,
+                revision,
+                error = %format!("{error:?}"),
+                "it could not be read whether the merge queue gets a pipeline"
+            );
+            None
+        }
+    }
 }
 
 #[utoipa::path(

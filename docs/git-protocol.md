@@ -161,6 +161,21 @@ Client                          Server
 In SSH mode the `GET /info/refs` step is skipped; a bidirectional stream is established
 directly via `exec_request`.
 
+No lock is held while a repository is read, so it can be renamed meanwhile. The server
+opens its directory, checks that the repository the client was let in to still has that
+address, and reads everything through what it has open (`HeldDirectory`,
+`/proc/<pid>/fd/<n>`): refs, objects, and what a `git` it starts is given. That needs
+Linux and a `/proc` the server can read its own entry in; elsewhere the address is
+checked once and the directory read by its name, and the log warns of that once
+("repositories are read by their name"). Forks have all their objects themselves, so
+nothing is read from another repository.
+
+A rename moves the directory first and the address last. A request that comes in between
+waits for up to two seconds, then follows the rename or finds nothing at the address. If the
+rename takes longer, the answer is `503` with `Retry-After`, and over SSH "this repository
+is being renamed or moved right now; try again in a moment". Up to 64 requests wait
+at once; one more has that answer without the wait.
+
 ### Ref advertisement format
 
 ```

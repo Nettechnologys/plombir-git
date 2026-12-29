@@ -3,7 +3,8 @@
 //!
 //! An archive is packed on a thread for blocking work, which goes on when the
 //! future that waits for it is dropped. So the thread asks: before each name in the
-//! workspace, and before each piece it writes.
+//! workspace, before each piece it writes, and before each one of the archive that is
+//! read again for its digest.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +15,7 @@ use std::sync::Arc;
 pub struct Stop(Arc<AtomicBool>);
 
 impl Stop {
-    pub(crate) fn check(&self) -> io::Result<()> {
+    pub fn check(&self) -> io::Result<()> {
         if self.0.load(Ordering::Relaxed) {
             return Err(io::Error::other("the packing was stopped"));
         }

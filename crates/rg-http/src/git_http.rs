@@ -10,6 +10,8 @@ use axum::response::{IntoResponse, Response};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::task::AbortOnDropHandle;
 
+use rg_core::repo::reading::hold_directory;
+
 use crate::pat_auth::{extract_git_credential, GitCredential};
 use crate::{git_v2, AppState};
 
@@ -1028,7 +1030,7 @@ enum UploadPackOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn stream_upload_pack_response(
     protocol: UploadPackProtocol,
-    repo_path: std::path::PathBuf,
+    directory: impl AsRef<std::path::Path> + Send + Sync + 'static,
     staged: StagedGitBody,
     session: rg_core::git_sessions::GitSessionPermit,
     stream_timeout_secs: u64,
@@ -1053,14 +1055,15 @@ async fn stream_upload_pack_response(
             match protocol {
                 UploadPackProtocol::V1 => {
                     rg_git::protocol::upload_pack::handle_upload_pack_http(
-                        &repo_path,
+                        directory.as_ref(),
                         bytes,
                         &mut buf_writer,
                     )
                     .await
                 }
                 UploadPackProtocol::V2 => {
-                    rg_git::protocol::v2::handle_v2_http(&repo_path, bytes, &mut buf_writer).await
+                    rg_git::protocol::v2::handle_v2_http(directory.as_ref(), bytes, &mut buf_writer)
+                        .await
                 }
             }
         })
@@ -1452,8 +1455,8 @@ pub(crate) async fn handle_info_refs(
         Err(refusal) => return refusal.into_response(),
     };
     // A push begins here, and waits for a rename under way as its pack does.
+    let actor_id = credential.as_ref().map(|credential| credential.user_id);
     let _in_place = if require_write {
-        let actor_id = credential.as_ref().map(|credential| credential.user_id);
         match rg_core::repo::service::keep_storage_for_upload(
             &state.db,
             &state.repo_root,
@@ -1484,15 +1487,11 @@ pub(crate) async fn handle_info_refs(
     } else {
         None
     };
-
-    if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [(header::CONTENT_TYPE, "text/plain")],
-            git_failure_body("open repository", &e),
-        )
-            .into_response();
-    }
+    let directory = match hold_directory(&state.db, &state.repo_root, &repo_path, &repository).await
+    {
+        Ok(directory) => directory,
+        Err(error) => return refused_storage(&error, actor_id),
+    };
 
     // Check if client wants Protocol V2
     let wants_v2 = git_v2::wants_protocol_v2(&headers);
@@ -1529,7 +1528,7 @@ pub(crate) async fn handle_info_refs(
             let service_for_refs = service.to_string();
             let info_refs = rg_core::blocking::run_blocking_git(
                 "building HTTP Git ref advertisement",
-                move || build_info_refs(&repo_path, &service_for_refs),
+                move || build_info_refs(directory.path(), &service_for_refs),
             )
             .await;
             match info_refs {
@@ -1681,13 +1680,10 @@ pub(crate) async fn handle_git_upload_pack(
             Err(refusal) => return refusal.into_response(),
         };
 
-    if let Err(e) = crate::error::ensure_repository_storage(&repo_path) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            [(header::CONTENT_TYPE, "application/x-git-upload-pack-result")],
-            Body::from(git_failure_body("open repository", &e)),
-        )
-            .into_response();
+    // Before the body is taken: there may be nothing to answer it from.
+    let there = hold_directory(&state.db, &state.repo_root, &repo_path, &initial_repository);
+    if let Err(error) = there.await {
+        return refused_storage(&error, actor_id);
     }
 
     // Record fetch/clone/pull duration + count across every return path below.
@@ -1719,7 +1715,7 @@ pub(crate) async fn handle_git_upload_pack(
         Ok(staged) => staged,
         Err(not_staged) => return not_staged.answer(false).await,
     };
-    if let Err(response) = authorize_staged_git_request(
+    let repository = match authorize_staged_git_request(
         &state,
         &headers,
         &owner,
@@ -1730,8 +1726,14 @@ pub(crate) async fn handle_git_upload_pack(
     )
     .await
     {
-        return response;
-    }
+        Ok((_, repository)) => repository,
+        Err(response) => return response,
+    };
+    let directory = hold_directory(&state.db, &state.repo_root, &repo_path, &repository);
+    let directory = match directory.await {
+        Ok(directory) => directory,
+        Err(error) => return refused_storage(&error, actor_id),
+    };
     // Check if client wants Protocol V2
     let protocol = if git_v2::wants_protocol_v2(&headers) {
         UploadPackProtocol::V2
@@ -1746,7 +1748,7 @@ pub(crate) async fn handle_git_upload_pack(
 
     stream_upload_pack_response(
         protocol,
-        repo_path,
+        directory,
         staged,
         session,
         state.git_stream_timeout_secs,

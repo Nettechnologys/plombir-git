@@ -136,7 +136,7 @@ where
 }
 
 /// Create a new PR.
-pub async fn create(db: &DatabaseConnection, model: ActiveModel) -> Result<PullRequest> {
+pub async fn create(db: &impl ConnectionTrait, model: ActiveModel) -> Result<PullRequest> {
     model.insert(db).await.context("db: create PR")
 }
 
@@ -209,7 +209,7 @@ pub async fn update(db: &DatabaseConnection, model: ActiveModel) -> Result<PullR
 /// the row may have changed since the caller read it. With `state`, only while
 /// the pull request is in it. Returns whether it was written.
 pub async fn change(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     pr_id: i64,
     state: Option<&str>,
     changes: ActiveModel,

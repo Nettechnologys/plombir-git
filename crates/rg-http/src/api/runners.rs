@@ -98,6 +98,9 @@ pub struct PollJobResponse {
     name: String,
     script: Vec<String>,
     image: Option<String>,
+    /// The labels the job asks for (`runs-on:`, `tags:`). A runner with an image
+    /// for one of them runs a job without an `image` in it.
+    tags: Vec<String>,
     variables: Option<serde_json::Value>,
     cache_key: Option<String>,
     cache_paths: Option<Vec<String>>,
@@ -969,6 +972,7 @@ async fn after_job_settled(
         ("timeout" = Option<u64>, Query, description = "Poll timeout in seconds (default: 30, max: 300)"),
         ("x-plombir-git-runner-jobs" = Option<String>, Header, description = "The jobs the runner holds, `<id>/<attempt>` separated by commas, or `none` (runner protocol 9). A job it does not name ends as lost after 90 seconds without a word about it"),
         ("x-plombir-git-runner-containers-only" = Option<String>, Header, description = "`true` from a runner that runs jobs only in containers. It is not handed a job without an `image:`; the job waits, and its log says why"),
+        ("x-plombir-git-runner-image-labels" = Option<String>, Header, description = "A JSON list of the labels the runner has an image for. A runner that runs jobs only in containers is handed a job without an `image:` that asks for one of them"),
     ),
     responses(
         (status = 200, description = "Job assigned", body = PollJobResponse),
@@ -990,6 +994,10 @@ pub async fn poll_job(
     let containers_only = headers
         .get(rg_core::ci::CONTAINERS_ONLY_HEADER)
         .is_some_and(|value| value.as_bytes().trim_ascii() == b"true");
+    let image_labels = headers
+        .get(rg_core::ci::IMAGE_LABELS_HEADER)
+        .map(|labels| rg_core::ci::parse_image_labels(labels.as_bytes()))
+        .unwrap_or_default();
 
     // How long the runner waits for a job to turn up and be prepared. A claim
     // that has begun is not cut short: its transaction may have been committed
@@ -1016,6 +1024,7 @@ pub async fn poll_job(
             labels: &runner_labels,
             protocol,
             containers_only,
+            image_labels: &image_labels,
         };
         let mut told = std::collections::HashSet::new();
 
@@ -1460,6 +1469,8 @@ struct PollingRunner<'a> {
     protocol: u32,
     /// It runs no job on its own machine ([`rg_core::ci::CONTAINERS_ONLY_HEADER`]).
     containers_only: bool,
+    /// The labels it has an image for ([`rg_core::ci::IMAGE_LABELS_HEADER`]).
+    image_labels: &'a [String],
 }
 
 /// The oldest job `runner` could be handed, before anything but its image and its
@@ -1483,6 +1494,7 @@ async fn find_pending_job(
         &state.db,
         runner.repo_id,
         runner.labels,
+        runner.image_labels,
         0,
         |_| true,
     )
@@ -1643,8 +1655,15 @@ async fn runnable_from(
     };
     let (db, repo_id, labels) = (&state.db, runner.repo_id, runner.labels);
     let next = if runner.containers_only {
-        rg_db::ops::pipeline_ops::next_pending_container_job(db, repo_id, labels, first.id, accept)
-            .await
+        rg_db::ops::pipeline_ops::next_pending_container_job(
+            db,
+            repo_id,
+            labels,
+            runner.image_labels,
+            first.id,
+            accept,
+        )
+        .await
     } else {
         rg_db::ops::pipeline_ops::next_pending_job(db, repo_id, labels, first.id, accept).await
     };
@@ -1931,6 +1950,7 @@ async fn say_which_jobs_need_a_host(
         &state.db,
         runner.repo_id,
         runner.labels,
+        runner.image_labels,
         EXPLAINED_AT_ONCE as u64,
     )
     .await
@@ -1948,7 +1968,8 @@ async fn say_which_jobs_need_a_host(
     let notice = format!(
         "[plombir-git] This job is waiting: runner `{}` (#{}) does not take it. The job names no \
          container image, and that runner runs jobs only in containers (containers_only). Give \
-         the job an `image:` (`container:` in an Actions workflow), or let a runner that runs \
+         the job an `image:` (`container:` in an Actions workflow), let the operator of the \
+         runner name an image for a label of the job (label_images), or let a runner that runs \
          jobs on its own machine take it.",
         runner.name, runner.id
     );
@@ -2736,6 +2757,8 @@ async fn prepare_dispatch(
         name: job.name,
         script: job.script.lines().map(|s| s.to_string()).collect(),
         image: job.image,
+        // A job whose tags cannot be read was not picked.
+        tags: rg_db::ops::pipeline_ops::decode_job_tags(job.tags.as_deref()).unwrap_or_default(),
         variables: Some(serde_json::Value::Object(variables)),
         cache_key,
         cache_paths,
@@ -3505,30 +3528,13 @@ pub async fn download_workspace(
         Ok(None) => return AppError::not_found("pipeline not found").into_response(),
         Err(error) => return AppError::from(error).into_response(),
     };
-    let repository = match rg_db::ops::repo_ops::find_by_id(&state.db, pipeline.repo_id).await {
-        Ok(Some(repository)) => repository,
-        Ok(None) => return AppError::not_found("repository not found").into_response(),
+    let directory =
+        rg_core::repo::reading::hold_directory_of(&state.db, &state.repo_root, pipeline.repo_id);
+    let directory = match directory.await {
+        Ok(directory) => directory,
         Err(error) => return AppError::from(error).into_response(),
     };
-    let namespace = if let Some(org_id) = repository.org_id {
-        match rg_db::ops::org_ops::get_org(&state.db, org_id).await {
-            Ok(Some(org)) => org.name,
-            Ok(None) => {
-                return AppError::not_found("repository organization not found").into_response()
-            }
-            Err(error) => return AppError::from(error).into_response(),
-        }
-    } else {
-        match rg_db::ops::user_ops::find_by_id(&state.db, repository.owner_id).await {
-            Ok(Some(user)) => user.username,
-            Ok(None) => return AppError::not_found("repository owner not found").into_response(),
-            Err(error) => return AppError::from(error).into_response(),
-        }
-    };
-    let repo_path = state
-        .repo_root
-        .join(namespace)
-        .join(format!("{}.git", repository.name));
+    let repo_path = directory.path().to_path_buf();
     let commit_sha = pipeline.commit_sha.clone();
 
     // Before the first byte: past it, the only refusal is a tar that breaks off.
@@ -3571,6 +3577,7 @@ pub async fn download_workspace(
     let stream = match crate::http_stream::split_git_child(child) {
         Ok(stream) => crate::http_stream::GitChildStream {
             whole_tree: Some(whole),
+            directory: Some(directory),
             ..stream
         },
         Err(error) => return AppError::internal(format!("{error}")).into_response(),

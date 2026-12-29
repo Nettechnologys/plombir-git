@@ -11,6 +11,8 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
+use rg_core::platform::held_directory::HeldDirectory;
+
 /// The repository row resolved in the database, but the bare git directory under
 /// `repo_root` is not usable. That is an operator/storage fault, never a 404.
 pub(crate) fn repository_storage_missing(repo_path: &Path) -> anyhow::Error {
@@ -46,6 +48,12 @@ pub(crate) fn ensure_repository_storage(repo_path: &Path) -> anyhow::Result<()> 
         Ok(false) => Err(repository_storage_missing(repo_path)),
         Err(error) => Err(repository_storage_probe_error(repo_path, error)),
     }
+}
+
+/// [`ensure_repository_storage`], for whoever goes on reading the directory after it was
+/// asked whose it is: what is held stays that of the repository it is.
+pub(crate) async fn hold_repository_storage(repo_path: &Path) -> anyhow::Result<HeldDirectory> {
+    rg_core::repo::reading::open_directory(repo_path).await
 }
 
 /// Structured error response body.

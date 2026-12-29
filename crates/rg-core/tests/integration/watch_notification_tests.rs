@@ -253,6 +253,7 @@ async fn pull_request_transitions_notify_watchers_but_not_the_actor() {
         "main".to_string(),
         None,
         false,
+        None,
         Some(&tracker),
     )
     .await
@@ -281,6 +282,7 @@ async fn pull_request_transitions_notify_watchers_but_not_the_actor() {
         None,
         None,
         Some("closed".to_string()),
+        None,
         None,
         owner.id,
         Some(&tracker),

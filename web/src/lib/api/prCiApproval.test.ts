@@ -98,6 +98,14 @@ describe('fork CI approval production wiring', () => {
 		expect(rendered.container.querySelector('.ci-held')).toBeNull();
 	});
 
+	it('says whose branch the head is where the base has one of that name', async () => {
+		routePulls.get.mockResolvedValue(pullRequest({ head_branch: 'main', head_repository: 'bob/demo' }));
+		rendered = await renderComponent(PullRequestPage);
+
+		expect(element(rendered.container, '.branch-pair').textContent).toMatch(/bob:main\s*→\s*main/);
+		expect(element(rendered.container, '.delete-head-option').textContent).toContain('bob:main');
+	});
+
 	it('holds the head of an imported pull request until this commit is approved', async () => {
 		const imported = { head_repo_id: null, head_is_external: true };
 		routePulls.get

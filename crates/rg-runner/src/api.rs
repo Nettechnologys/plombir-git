@@ -9,6 +9,7 @@ pub use rg_process::claimed_job::ClaimedJob;
 use rg_process::claimed_job::{
     format_held_jobs, CONTAINERS_ONLY_HEADER, HELD_JOBS_HEADER, JOB_ATTEMPT_HEADER,
 };
+use rg_process::label_images::IMAGE_LABELS_HEADER;
 use rg_process::packing::{Deadline, Stop, StopOnDrop};
 
 use crate::workspace::{
@@ -72,14 +73,16 @@ pub async fn register_runner(
 }
 
 /// Poll for a pending job (long-polling with 30s timeout). With
-/// `containers_only` for one that names an image; a server that does not know the
-/// header may still answer with another.
+/// `containers_only` for one that names an image or asks for a label of `images`; a
+/// server that does not know the headers may still answer with another, or keep such
+/// a one back.
 pub async fn poll_job(
     client: &reqwest::Client,
     server: &str,
     runner_id: i64,
     token: &str,
     containers_only: bool,
+    images: &rg_process::label_images::LabelImages,
 ) -> Result<Option<PollJobResponse>> {
     let mut request = client
         .get(format!(
@@ -97,6 +100,9 @@ pub async fn poll_job(
         .header(HELD_JOBS_HEADER, format_held_jobs(&[]));
     if containers_only {
         request = request.header(CONTAINERS_ONLY_HEADER, "true");
+        if !images.is_empty() {
+            request = request.header(IMAGE_LABELS_HEADER, images.header());
+        }
     }
     let resp = request.send().await?;
 
@@ -123,6 +129,9 @@ pub struct PollJobResponse {
     pub(crate) name: String,
     pub(crate) script: Vec<String>,
     pub(crate) image: Option<String>,
+    /// The labels the job asks for; `None` from a server that does not say.
+    #[serde(default)]
+    pub(crate) tags: Option<Vec<String>>,
     pub(crate) variables: Option<serde_json::Value>,
     pub(crate) cache_key: Option<String>,
     pub(crate) cache_paths: Option<Vec<String>>,
@@ -2442,6 +2451,42 @@ mod archive_upload_tests {
             most,
             ..Default::default()
         }
+    }
+
+    /// The thread that packs is told when nobody waits for it any more, and takes
+    /// what it has written so far with it.
+    #[tokio::test]
+    async fn a_packing_nobody_waits_for_ends_its_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("cache.tar");
+        let limits = super::PackingLimits {
+            deadline: rg_process::packing::Deadline::of_a_job(1),
+            ..Default::default()
+        };
+        let (ended, end) = tokio::sync::oneshot::channel();
+        let client = reqwest::Client::new();
+        let about = (&client, "http://127.0.0.1:9", 4, 7.into(), "token");
+        let late = limits
+            .pack(about, &archive, move |archive, _, stop| {
+                std::fs::write(archive, b"half").unwrap();
+                let started = std::time::Instant::now();
+                while stop.check().is_ok() && started.elapsed().as_secs() < 30 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                ended.send(stop.check().is_err()).unwrap();
+                stop.check().map_err(anyhow::Error::from)
+            })
+            .await
+            .unwrap_err();
+        assert!(late.is::<rg_process::packing::OutOfTime>(), "{late:#}");
+        assert!(end.await.unwrap(), "the thread went on by itself");
+        for _ in 0..500 {
+            if !archive.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("half an archive was left behind");
     }
 
     /// The archive travels as a length-declared stream off the disk.

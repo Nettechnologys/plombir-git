@@ -195,6 +195,25 @@ describe('opening a pull request from a fork', () => {
 		expect(sentBody()).toMatchObject({ title: 'Fork PR', head: 'bob:fork-feature', base: 'main', draft: false });
 	});
 
+	it('offers the fork’s branch of the base’s own name', async () => {
+		setTestPage('/alice/demo/pulls', { owner: 'alice', repo: 'demo' });
+		rendered = await renderComponent(PullListPage);
+		await click(button(rendered.container, 'New Pull Request'));
+		await choose(element<HTMLSelectElement>(rendered.container, '.head-repo-select'), 'bob');
+		const [headBranch, baseBranch] = Array.from(
+			rendered.container.querySelectorAll<HTMLSelectElement>('.branch-row select'),
+		);
+		await choose(headBranch, 'main');
+		expect(baseBranch.value).toBe('main');
+		expect(element<HTMLAnchorElement>(rendered.container, '.compare-link').getAttribute('href')).toBe(
+			'/alice/demo/compare/main...bob:main',
+		);
+		await input(element(rendered.container, '.create-form input[type="text"]'), 'Main to main');
+		await submit(element<HTMLFormElement>(rendered.container, '.create-form form'));
+
+		expect(sentBody()).toMatchObject({ head: 'bob:main', base: 'main' });
+	});
+
 	it('still sends a branch of this repository bare', async () => {
 		setTestPage('/alice/demo/pulls', { owner: 'alice', repo: 'demo' });
 		rendered = await renderComponent(PullListPage);
@@ -243,6 +262,35 @@ describe('opening a pull request from a fork', () => {
 		expect(element(rendered.container, '.forks-note').textContent).toContain('Forks could not be loaded');
 		const [headBranch] = Array.from(rendered.container.querySelectorAll<HTMLSelectElement>('.branch-row select'));
 		expect(headBranch.disabled).toBe(false);
+	});
+});
+
+describe('the list of pull requests', () => {
+	it('says whose branch a head is', async () => {
+		const pull = (number: number, more: Record<string, unknown>) => ({
+			id: number,
+			number,
+			title: `Pull ${number}`,
+			state: 'open',
+			head_branch: 'main',
+			base_branch: 'main',
+			head_repo_id: 7,
+			created_at: timestamp,
+			...more,
+		});
+		routePulls.list.mockResolvedValue({
+			data: [
+				pull(3, { head_repository: 'bob/demo' }),
+				pull(2, {}),
+				pull(1, { head_branch: 'feature', head_repo_id: null }),
+			],
+			pagination: { page: 1, per_page: 20, total: 3, total_pages: 1 },
+		});
+		setTestPage('/alice/demo/pulls', { owner: 'alice', repo: 'demo' });
+		rendered = await renderComponent(PullListPage);
+
+		const heads = Array.from(rendered.container.querySelectorAll('.pr-item .branch-label:first-child'));
+		expect(heads.map((head) => head.textContent)).toEqual(['bob:main', 'main (from a fork)', 'feature']);
 	});
 });
 

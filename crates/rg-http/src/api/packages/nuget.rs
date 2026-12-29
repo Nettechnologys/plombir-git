@@ -59,10 +59,14 @@ pub async fn nuget_publish(
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("multipart/form-data"));
 
-    let (filename, body) = if is_multipart {
-        let multipart = match Multipart::from_request(request, &state).await {
-            Ok(multipart) => multipart,
-            Err(rejection) => return rejection.into_response(),
+    let (filename, body, _place) = if is_multipart {
+        let room = &state.upload_rooms.packages;
+        let received = room
+            .receive_form(&state, user_id, PACKAGES, UnreadForm(request))
+            .await;
+        let (multipart, place) = match received {
+            Ok(received) => received,
+            Err(response) => return response,
         };
         let body =
             match decode_nuget_push(multipart, &state.repo_root, state.package_upload_max_bytes)
@@ -73,20 +77,22 @@ pub async fn nuget_publish(
             };
         // NuGet.Client deliberately sends a random filename; using the same
         // stable spelling also makes a repeated file hit the uniqueness guard.
-        ("package.nupkg".to_string(), body)
+        ("package.nupkg".to_string(), body, place)
     } else {
         let filename = filename_from_disposition(&headers);
-        let body = match stage_request_artifact(
+        let (body, place) = match stage_request_artifact(
             &state,
+            user_id,
+            &headers,
             request.into_body(),
             state.package_upload_max_bytes,
         )
         .await
         {
-            Ok(body) => body,
+            Ok(staged) => staged,
             Err(response) => return response,
         };
-        (filename, body)
+        (filename, body, place)
     };
 
     publish_package(

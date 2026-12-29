@@ -13,6 +13,8 @@ const policy = path.resolve('crates/rg-core/src/pull_request/fork_source.rs');
 const mutations = [
   [service, 'fork_source::may_publish(', 'fork_source::unchecked('],
   [service, 'if frozen', 'if false'],
+  [service, 'fork_source::still_in_place(db, fork.as_deref())', 'unchecked(db, fork.as_deref())'],
+  [service, 'fork_source::still_in_place(db, fork).await?', 'unchecked(db, fork).await?'],
   [queue, 'fork_source::resolve(', 'fork_source::unchecked('],
   [policy, 'can_write_repo(', 'can_read_repo('],
   [policy, 'is_usable()', 'is_active'],
@@ -41,4 +43,4 @@ assert(checkDirectForkFetches(
   new Map([[bypass, 'fn bypass() { git.run(&[       ]); }']]),
   new Map([[bypass, 'fn bypass() { git.run(&["fetch"]); }']]),
 ).length, 'a new direct Git fetch bypass survived');
-console.log('Private fork source regression: 19 mutations rejected');
+console.log('Private fork source regression: 21 mutations rejected');

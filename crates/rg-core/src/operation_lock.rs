@@ -94,7 +94,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use anyhow::Context as _;
 
@@ -419,15 +419,16 @@ pub(crate) async fn attempt(
     repo_root: &Path,
     subject: Subject,
 ) -> anyhow::Result<Option<OperationLock>> {
-    let path = subject.path(repo_root);
-    let answer = lock_file(path.clone(), Sharing::Alone).await;
+    let place = LockPlace::of(repo_root, subject);
+    let path = &place.path;
+    let answer = lock_file(&place, Sharing::Alone).await;
     match answer.with_context(|| format!("failed to lock {}", path.display()))? {
         Answer::Locked(at_work, file) => Ok(Some(OperationLock::new(subject, at_work, Some(file)))),
         Answer::Busy => Ok(None),
         Answer::Unsupported(_, error) => {
             Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display())))
         }
-        Answer::Failed(error) => Err(could_not_lock(&path, error)),
+        Answer::Failed(error) => Err(could_not_lock(path, error)),
     }
 }
 
@@ -473,9 +474,18 @@ async fn hold(
     subject: Subject,
     sharing: Sharing,
 ) -> anyhow::Result<Option<OperationLock>> {
-    let path = subject.path(repo_root);
-    let answer = lock_file(path.clone(), sharing).await;
-    match answer.map_err(|error| no_answer(&path, subject, sharing, error))? {
+    hold_at(&LockPlace::of(repo_root, subject), subject, sharing).await
+}
+
+/// [`hold`], for whoever asks more than once.
+async fn hold_at(
+    place: &Arc<LockPlace>,
+    subject: Subject,
+    sharing: Sharing,
+) -> anyhow::Result<Option<OperationLock>> {
+    let path = &place.path;
+    let answer = lock_file(place, sharing).await;
+    match answer.map_err(|error| no_answer(path, subject, sharing, error))? {
         Answer::Locked(at_work, file) => Ok(Some(OperationLock::new(subject, at_work, Some(file)))),
         Answer::Busy => Ok(None),
         Answer::Unsupported(at_work, error) => {
@@ -497,7 +507,7 @@ async fn hold(
             );
             Ok(Some(OperationLock::new(subject, at_work, None)))
         }
-        Answer::Failed(error) => Err(no_answer(&path, subject, sharing, error)),
+        Answer::Failed(error) => Err(no_answer(path, subject, sharing, error)),
     }
 }
 
@@ -529,10 +539,15 @@ fn no_answer(path: &Path, subject: Subject, sharing: Sharing, error: io::Error) 
 /// How long [`wait`] and [`share_for_upload`] ask for a lock.
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How often whoever waits for a lock asks for it. Work that has it for long and lets
+/// others go on in between has to leave it free for longer than this: the removal of
+/// unused LFS objects and of layers of images, with [`Subject::Objects`].
+pub const ASKS_EVERY: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// [`take`], for a lock nobody holds longer than one write: asks again until it
 /// is free, and refuses only when it stays taken.
 pub(crate) async fn wait(repo_root: &Path, subject: Subject) -> anyhow::Result<OperationLock> {
-    ask_again(PATIENCE, || take(repo_root, subject)).await
+    ask_again(repo_root, subject, Sharing::Alone, PATIENCE).await
 }
 
 /// [`share`], but wait up to `patience` for whoever has to be alone.
@@ -541,7 +556,7 @@ pub(crate) async fn wait_to_share(
     subject: Subject,
     patience: std::time::Duration,
 ) -> anyhow::Result<OperationLock> {
-    ask_again(patience, || share(repo_root, subject)).await
+    ask_again(repo_root, subject, Sharing::Together, patience).await
 }
 
 /// [`share`] the lock of a repository for an upload that has arrived. Asks again
@@ -560,26 +575,37 @@ pub(crate) async fn share_for_upload(
     })
 }
 
-/// Ask until the lock is free, or somebody has held it for `patience`. Nobody
-/// waits for a lock that could not be asked for.
-async fn ask_again<F>(
+/// Ask for the lock of `subject` until it is free, or somebody has held it for
+/// `patience`. Nobody waits for a lock that could not be asked for.
+///
+/// Those who share a repository can be many, all who read a public one, and wait for a
+/// rename or a transfer, which keeps the lock until it is done. They ask less and less
+/// often. Everybody else asks every [`ASKS_EVERY`].
+async fn ask_again(
+    repo_root: &Path,
+    subject: Subject,
+    sharing: Sharing,
     patience: std::time::Duration,
-    ask: impl Fn() -> F,
-) -> anyhow::Result<OperationLock>
-where
-    F: Future<Output = anyhow::Result<OperationLock>>,
-{
+) -> anyhow::Result<OperationLock> {
+    const LONGEST: std::time::Duration = std::time::Duration::from_millis(100);
+
+    let place = LockPlace::of(repo_root, subject);
     let until = tokio::time::Instant::now() + patience;
+    let readers = matches!(
+        (subject, sharing),
+        (Subject::Repository(_), Sharing::Together)
+    );
+    let mut pause = ASKS_EVERY;
     loop {
-        match ask().await {
-            Err(error)
-                if is_busy(&error)
-                    && !error.is::<io::Error>()
-                    && tokio::time::Instant::now() < until =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            answer => return answer,
+        if let Some(lock) = hold_at(&place, subject, sharing).await? {
+            return Ok(lock);
+        }
+        if tokio::time::Instant::now() >= until {
+            return Err(subject.busy());
+        }
+        tokio::time::sleep(pause).await;
+        if readers {
+            pause = (pause * 2).min(LONGEST);
         }
     }
 }
@@ -632,24 +658,62 @@ enum Answer {
     Failed(io::Error),
 }
 
-/// Open the file at `path`, creating it, and lock it without waiting.
-async fn lock_file(path: PathBuf, sharing: Sharing) -> io::Result<Answer> {
-    tokio::task::spawn_blocking(move || {
-        let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+/// Where the file of a lock is.
+struct LockPlace {
+    path: PathBuf,
+    /// One name for the file, however the repository root was spelled. Known once
+    /// somebody has asked for the lock.
+    name: OnceLock<PathBuf>,
+}
+
+impl LockPlace {
+    fn of(repo_root: &Path, subject: Subject) -> Arc<Self> {
+        Arc::new(Self {
+            path: subject.path(repo_root),
+            name: OnceLock::new(),
+        })
+    }
+
+    /// This blocks, and creates the directory of the file.
+    fn find_name(&self) -> io::Result<PathBuf> {
+        let (Some(directory), Some(name)) = (self.path.parent(), self.path.file_name()) else {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         };
         std::fs::create_dir_all(directory)?;
-        // One name for the file, however the repository root was spelled.
-        let Some(at_work) = AtWork::begin(directory.canonicalize()?.join(name), sharing) else {
+        let name = directory.canonicalize()?.join(name);
+        Ok(self.name.get_or_init(|| name).clone())
+    }
+}
+
+/// Open the file at `place`, creating it, and lock it without waiting.
+///
+/// Whoever asks again hears that somebody in this process still has it from a list, and
+/// the file system is not asked.
+async fn lock_file(place: &Arc<LockPlace>, sharing: Sharing) -> io::Result<Answer> {
+    let mut begun = None;
+    if let Some(name) = place.name.get() {
+        begun = AtWork::begin(name.clone(), sharing);
+        if begun.is_none() {
             return Ok(Answer::Busy);
+        }
+    }
+    let place = Arc::clone(place);
+    tokio::task::spawn_blocking(move || {
+        let at_work = match begun {
+            Some(at_work) => at_work,
+            None => match AtWork::begin(place.find_name()?, sharing) {
+                Some(at_work) => at_work,
+                None => return Ok(Answer::Busy),
+            },
         };
+        let path = &place.path;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)?;
-        match try_lock(&file, &path, sharing) {
+            .open(path)?;
+        match try_lock(&file, path, sharing) {
             Ok(()) => Ok(Answer::Locked(at_work, file)),
             Err(TryLockError::WouldBlock) => Ok(Answer::Busy),
             Err(TryLockError::Error(error)) if locks_are_unsupported(&error) => {
@@ -851,6 +915,54 @@ mod tests {
         assert!(early.await.is_err(), "it is not refused at once");
         drop(renaming);
         upload.await.unwrap();
+    }
+
+    /// Many can wait for one rename, and none of them has the file system look for the
+    /// place of the lock again each time.
+    #[tokio::test]
+    async fn whoever_waits_looks_for_the_place_of_the_lock_once() {
+        let root = tempfile::tempdir().unwrap();
+        let place = LockPlace::of(root.path(), REPOSITORY);
+        let ask = || hold_at(&place, REPOSITORY, Sharing::Together);
+        let renaming = take(root.path(), REPOSITORY).await.unwrap();
+        assert!(ask().await.unwrap().is_none());
+
+        let (locks, aside) = (directory(root.path()), root.path().join("aside"));
+        std::fs::rename(&locks, &aside).unwrap();
+        assert!(ask().await.unwrap().is_none());
+        assert!(!locks.exists(), "it was looked for again");
+        std::fs::rename(&aside, &locks).unwrap();
+
+        // In another process.
+        drop(renaming);
+        let other = File::open(REPOSITORY.path(root.path())).unwrap();
+        other.try_lock().unwrap();
+        assert!(ask().await.unwrap().is_none());
+        other.unlock().unwrap();
+        let shared = ask().await.unwrap().expect("nobody has it");
+        assert!(ask().await.unwrap().is_some(), "it is shared");
+        assert!(!is_free(root.path(), REPOSITORY).await);
+        drop(shared);
+        assert!(is_free(root.path(), REPOSITORY).await);
+    }
+
+    /// A clean-up leaves the lock free for a moment only. Whoever has waited for a while
+    /// by then is not to miss it.
+    #[tokio::test(start_paused = true)]
+    async fn whoever_waits_for_the_objects_gets_them_in_a_short_break() {
+        let root = tempfile::tempdir().unwrap();
+        let objects = Subject::Objects(12);
+        let cleaning = take(root.path(), objects).await.unwrap();
+        let waiting = tokio::spawn({
+            let root = root.path().to_path_buf();
+            async move { wait_to_share(&root, objects, PATIENCE).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished());
+        drop(cleaning);
+        tokio::time::sleep(ASKS_EVERY * 2).await;
+        assert!(waiting.is_finished(), "the break was missed");
+        waiting.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]

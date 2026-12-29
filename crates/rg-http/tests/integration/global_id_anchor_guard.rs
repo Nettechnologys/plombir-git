@@ -388,9 +388,13 @@ const ASKS_FOR_ITSELF: &[(&str, &str)] = &[
 /// recorded here so the anchors cannot be deleted unnoticed, and so the gap is
 /// written down rather than merely known: a handler that reads a new id out of
 /// its body is *not* covered by this file.
+///
+/// An anchor of another module of `api/` is written with its module, and then
+/// the file that reads the id also has to call it by that path.
 const BODY_BORNE_IDS: &[(&str, &str, &str)] = &[
     ("api/issues.rs", "milestone_id", "milestone_in_repo"),
     ("api/issues.rs", "assignee_id", "require_assignee_in_repo"),
+    ("api/pulls.rs", "milestone_id", "issues::milestone_in_repo"),
     ("api/boards.rs", "issue_id", "issue_in_repo"),
     ("api/reviews.rs", "review_id", "review_in_pr"),
 ];
@@ -1881,10 +1885,26 @@ fn every_body_borne_id_still_has_its_anchor() {
         let text = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("BODY_BORNE_IDS names {rel} but it cannot be read: {e}"));
 
+        let elsewhere = anchor.split_once("::").map(|(module, name)| {
+            assert!(
+                production_rust_code_only(&text).contains(&format!("{anchor}(")),
+                "{rel} is recorded as anchoring the body field `{field}` with {anchor}(), but \
+                 never calls it"
+            );
+            let home = src_root().join(format!("api/{module}.rs"));
+            let home = fs::read_to_string(&home).unwrap_or_else(|e| {
+                panic!("BODY_BORNE_IDS names {anchor} but {home:?} cannot be read: {e}")
+            });
+            (home, name)
+        });
+        let (home, name) = match &elsewhere {
+            Some((home, name)) => (home, *name),
+            None => (&text, *anchor),
+        };
         assert!(
-            declarations(&text)
+            declarations(home)
                 .iter()
-                .any(|declared| declared.name == *anchor && declared.is_async),
+                .any(|declared| declared.name == name && declared.is_async),
             "{rel} is recorded as anchoring the body field `{field}` with {anchor}(), but does \
              not define it — either the anchor was renamed and the note is stale, or the check \
              is gone"

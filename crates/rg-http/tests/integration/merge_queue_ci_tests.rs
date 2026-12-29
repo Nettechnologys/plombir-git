@@ -192,7 +192,7 @@ impl rg_core::ci::CiTrigger for DelayedMergeGroupCi {
 
 /// What a merge of the pull request at `url`, its merge-queue or auto-merge
 /// address, asks for: the head the server names now.
-async fn merge_of(url: &str, token: &str) -> serde_json::Value {
+pub(super) async fn merge_of(url: &str, token: &str) -> serde_json::Value {
     let (pull, _) = url.rsplit_once('/').expect("a pull request route");
     let head = crate::common::head_of(pull, token).await;
     serde_json::json!({ "strategy": "merge", "head_sha": head })
@@ -200,16 +200,16 @@ async fn merge_of(url: &str, token: &str) -> serde_json::Value {
 
 /// A repository with `main`, a `feature` branch one commit ahead, and an open
 /// PR between them — the state every merge-queue question starts from.
-struct QueueFixture {
-    db: rg_db::DatabaseConnection,
-    base: String,
-    token: String,
-    repo_id: i64,
-    pr_id: i64,
-    bare: std::path::PathBuf,
-    worktree: tempfile::TempDir,
+pub(crate) struct QueueFixture {
+    pub(crate) db: rg_db::DatabaseConnection,
+    pub(crate) base: String,
+    pub(crate) token: String,
+    pub(crate) repo_id: i64,
+    pub(crate) pr_id: i64,
+    pub(crate) bare: std::path::PathBuf,
+    pub(crate) worktree: tempfile::TempDir,
     /// The state the server runs with, for what it does by itself.
-    state: rg_http::AppState,
+    pub(crate) state: rg_http::AppState,
 }
 
 impl QueueFixture {
@@ -227,7 +227,7 @@ impl QueueFixture {
 
     /// The fixture with `files` on both branches, on a server that is set up
     /// some other way.
-    async fn build_on(
+    pub(crate) async fn build_on(
         owner: &str,
         repo: &str,
         files: &[(&str, &str)],
@@ -345,7 +345,7 @@ impl QueueFixture {
         }
     }
 
-    fn queue_url(&self, owner: &str, repo: &str) -> String {
+    pub(super) fn queue_url(&self, owner: &str, repo: &str) -> String {
         format!(
             "{}/api/v1/repos/{owner}/{repo}/pulls/1/merge-queue",
             self.base
@@ -355,7 +355,7 @@ impl QueueFixture {
     /// Looked up by PR rather than listed by repository: `list_by_repo` shows
     /// only `queued`/`running` rows, and half of what these tests assert is
     /// what a *finished* entry left behind.
-    async fn entry(&self) -> rg_db::entities::merge_queue_entry::Model {
+    pub(crate) async fn entry(&self) -> rg_db::entities::merge_queue_entry::Model {
         rg_db::ops::merge_queue_ops::find_by_pr(&self.db, self.pr_id)
             .await
             .unwrap()
@@ -2577,7 +2577,7 @@ async fn served_by_runners(owner: &str, workflow: &str) -> QueueFixture {
 }
 
 impl QueueFixture {
-    async fn runner(&self, name: &str) -> super::runner_lost_job_tests::Seeded {
+    pub(crate) async fn runner(&self, name: &str) -> super::runner_lost_job_tests::Seeded {
         let (runner, token) = rg_db::ops::runner_ops::register_runner(
             &self.db,
             None,
@@ -2641,7 +2641,7 @@ impl QueueFixture {
             .unwrap_or_else(|| panic!("no pipeline in {body}"))
     }
 
-    async fn enqueue(&self, owner: &str) -> i64 {
+    pub(crate) async fn enqueue(&self, owner: &str) -> i64 {
         let url = self.queue_url(owner, "group");
         let queued = reqwest::Client::new()
             .put(&url)
@@ -2657,7 +2657,7 @@ impl QueueFixture {
             .expect("the queued entry has a pipeline")
     }
 
-    async fn leaves_the_queue(&self) -> rg_db::entities::merge_queue_entry::Model {
+    pub(super) async fn leaves_the_queue(&self) -> rg_db::entities::merge_queue_entry::Model {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let entry = self.entry().await;
@@ -2671,7 +2671,7 @@ impl QueueFixture {
         .expect("nobody looked at the queue")
     }
 
-    async fn read(&self, path: &str) -> serde_json::Value {
+    pub(crate) async fn read(&self, path: &str) -> serde_json::Value {
         let answer = reqwest::Client::new()
             .get(format!("{}/api/v1/repos/{path}", self.base))
             .bearer_auth(&self.token)

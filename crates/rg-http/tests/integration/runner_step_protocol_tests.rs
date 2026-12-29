@@ -1864,6 +1864,70 @@ async fn a_job_with_services_goes_only_to_a_runner_that_starts_them() {
     assert_eq!(body["services"], context["services"], "{body}");
 }
 
+/// card_281ac9c66bdf: a runner that runs jobs only in containers names the labels it
+/// has an image for, and is handed the jobs that ask for one. It is told what a job
+/// asks for, and the job's own image stays unnamed. A job of another label waits.
+#[tokio::test]
+async fn a_containers_only_runner_is_handed_the_jobs_of_labels_with_an_image() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let seeded = seed(&base, &db, "labelled").await;
+    let ask = async |images: Option<&str>| {
+        let request = reqwest::Client::new()
+            .get(format!(
+                "{base}/api/v1/runners/{}/jobs/poll?timeout=1",
+                seeded.runner_id
+            ))
+            .bearer_auth(&seeded.runner_token)
+            .header(rg_core::ci::RUNNER_PROTOCOL_HEADER, "10")
+            .header("x-plombir-git-runner-containers-only", "true");
+        let request = match images {
+            Some(images) => request.header("x-plombir-git-runner-image-labels", images),
+            None => request,
+        };
+        request.send().await.expect("poll")
+    };
+    let mut jobs = Vec::new();
+    for (name, tags) in [
+        ("other", r#"["linux"]"#),
+        ("ubuntu", r#"["linux", "Docker"]"#),
+    ] {
+        let id = job(&db, seeded.stage_id, name, &["One"]).await;
+        db.execute_unprepared(&format!(
+            "UPDATE pipeline_jobs SET tags = '{tags}' WHERE id = {id}"
+        ))
+        .await
+        .unwrap();
+        jobs.push(id);
+    }
+    db.execute_unprepared(&format!(
+        "UPDATE runners SET labels = '[\"linux\", \"docker\"]' WHERE id = {}",
+        seeded.runner_id
+    ))
+    .await
+    .unwrap();
+
+    for images in [None, Some("true"), Some(r#"["windows"]"#)] {
+        assert_eq!(
+            ask(images).await.status(),
+            StatusCode::NO_CONTENT,
+            "{images:?}"
+        );
+    }
+    let response = ask(Some(r#"["DOCKER"]"#)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(body["job_id"].as_i64(), Some(jobs[1]), "{body}");
+    assert_eq!(body["tags"], serde_json::json!(["linux", "Docker"]));
+    assert!(body["image"].is_null(), "{body}");
+
+    let waiting = rg_db::ops::pipeline_ops::get_job_log_slice(&db, jobs[0], 0, 200_000)
+        .await
+        .unwrap()
+        .unwrap();
+    let waiting = waiting.content.unwrap_or_default();
+    assert!(waiting.contains("(label_images)"), "{waiting}");
+}
+
 /// card_ab2bedfb9fe3: a runner that runs jobs only in containers says so with its
 /// poll, and is not handed a job without an image, whatever that is made of. The
 /// job waits, and its log says why and what to do, once. A job behind it that

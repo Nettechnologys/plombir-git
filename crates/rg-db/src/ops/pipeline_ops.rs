@@ -2018,8 +2018,43 @@ pub async fn stage_runs_after_failure(db: &impl ConnectionTrait, stage_id: i64) 
         }))
 }
 
+/// Whether a pipeline has jobs and every one of them was skipped. One that failed and
+/// was allowed to did run.
+pub async fn every_job_was_skipped(db: &impl ConnectionTrait, pipeline_id: i64) -> Result<bool> {
+    let statuses: Vec<String> = pipeline_job::Entity::find()
+        .select_only()
+        .column(pipeline_job::Column::Status)
+        .distinct()
+        .join(
+            JoinType::InnerJoin,
+            pipeline_job::Relation::PipelineStage.def(),
+        )
+        .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
+        .into_tuple()
+        .all(db)
+        .await
+        .context("db: look for a job of a pipeline that was not skipped")?;
+    Ok(statuses == ["skipped"])
+}
+
+/// What a pipeline comes to whose stages came to `outcome`: `skipped` instead of
+/// `success` when [`every_job_was_skipped`].
+///
+/// Said of the pipeline alone. A stage whose jobs were all skipped is stored as a
+/// `success`, because only after one does the next stage begin.
+pub async fn pipeline_outcome(
+    db: &impl ConnectionTrait,
+    pipeline_id: i64,
+    outcome: &'static str,
+) -> Result<&'static str> {
+    if outcome == "success" && every_job_was_skipped(db, pipeline_id).await? {
+        return Ok("skipped");
+    }
+    Ok(outcome)
+}
+
 /// After a stage finishes, update pipeline status if all stages are done
-/// ([`outcome_of`]).
+/// ([`outcome_of`], [`pipeline_outcome`]).
 ///
 /// A pipeline that was canceled as a whole stays as it is, and is not answered as
 /// one that ended: a late job of it finds every stage done too.
@@ -2028,9 +2063,10 @@ pub async fn try_update_pipeline(
     pipeline_id: i64,
 ) -> Result<Option<String>> {
     let stages = list_stages_by_pipeline(db, pipeline_id).await?;
-    let Some(new_status) = outcome_of(stages.iter().map(|stage| stage.status.as_str())) else {
+    let Some(outcome) = outcome_of(stages.iter().map(|stage| stage.status.as_str())) else {
         return Ok(None);
     };
+    let new_status = pipeline_outcome(db, pipeline_id, outcome).await?;
     // Writing `canceled` over `canceled` would answer that it ended just now.
     if new_status == "canceled" && !pipeline_is_active(db, pipeline_id).await? {
         return Ok(None);
@@ -2163,19 +2199,26 @@ pub async fn next_pending_job(
 }
 
 /// [`next_pending_job`] for a runner that runs jobs only in containers: one that
-/// names no image is passed over unread.
+/// names no image is passed over unread, unless it asks for one of `image_labels`,
+/// for which the runner has an image.
 pub async fn next_pending_container_job(
     db: &DatabaseConnection,
     repo_id: i64,
     runner_labels: &[String],
+    image_labels: &[String],
     after: i64,
     accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<Option<pipeline_job::Model>> {
-    Ok(
-        first_runnable(db, repo_id, runner_labels, Some(true), after, accept)
-            .await?
-            .0,
+    Ok(first_runnable(
+        db,
+        repo_id,
+        runner_labels,
+        Some(image_labels),
+        after,
+        accept,
     )
+    .await?
+    .0)
 }
 
 /// The jobs [`next_pending_container_job`] passes over although `runner_labels`
@@ -2184,6 +2227,7 @@ pub async fn pending_jobs_without_an_image(
     db: &DatabaseConnection,
     repo_id: i64,
     runner_labels: &[String],
+    image_labels: &[String],
     limit: u64,
 ) -> Result<Vec<i64>> {
     let jobs: Vec<QueuedJob> = pending_jobs_page_query(repo_id, Some(false), 0, limit)
@@ -2193,7 +2237,7 @@ pub async fn pending_jobs_without_an_image(
         .context("db: find the pending jobs without an image")?;
     Ok(jobs
         .into_iter()
-        .filter(|job| labels_cover(job, runner_labels))
+        .filter(|job| labels_cover(job, runner_labels) && !has_an_image(job, image_labels))
         .map(|job| job.id)
         .collect())
 }
@@ -2244,6 +2288,7 @@ const WHOLE_JOBS: usize = 100;
 struct QueuedJob {
     id: i64,
     stage_id: i64,
+    image: Option<String>,
     tags: Option<String>,
     matrix_group: Option<String>,
     matrix_max_parallel: Option<i32>,
@@ -2251,8 +2296,8 @@ struct QueuedJob {
 
 /// The first pending job after `after`, in the order of the queue, that may run
 /// now, that `runner_labels` cover and `accept` takes, and the first such one it
-/// turned down. With `with_image` only jobs that name an image are looked at, or
-/// only those that name none.
+/// turned down. With `in_containers` only jobs that name an image are looked at, or
+/// that ask for one of these labels.
 ///
 /// The queue is read a page at a time and to its end: a job is not missed
 /// because many that are not this runner's stand before it (card_50e3a84d1a54).
@@ -2260,11 +2305,14 @@ async fn first_runnable(
     db: &DatabaseConnection,
     repo_id: i64,
     runner_labels: &[String],
-    with_image: Option<bool>,
+    in_containers: Option<&[String]>,
     mut after: i64,
     mut accept: impl FnMut(&pipeline_job::Model) -> bool,
 ) -> Result<(Option<pipeline_job::Model>, Option<pipeline_job::Model>)> {
     let mut declined = None;
+    let with_image = in_containers
+        .is_some_and(<[String]>::is_empty)
+        .then_some(true);
     // Whether a matrix with `max-parallel` may give out one more variant.
     let mut has_room = std::collections::HashMap::<(i64, Option<String>), bool>::new();
     let mut whole = 1;
@@ -2280,7 +2328,9 @@ async fn first_runnable(
 
         let mut fitting = Vec::new();
         for job in page {
-            if !labels_cover(&job, runner_labels) {
+            if !labels_cover(&job, runner_labels)
+                || in_containers.is_some_and(|labels| !has_an_image(&job, labels))
+            {
                 continue;
             }
             // A matrix at its `max-parallel` keeps its next variant back; the
@@ -2340,6 +2390,18 @@ fn labels_cover(job: &QueuedJob, runner_labels: &[String]) -> bool {
             false
         }
     }
+}
+
+/// Whether `job` names an image or asks for one of `image_labels`.
+fn has_an_image(job: &QueuedJob, image_labels: &[String]) -> bool {
+    job.image.is_some()
+        || decode_job_tags(job.tags.as_deref()).is_ok_and(|tags| {
+            let with_images = |tag: &String| {
+                let tag = tag.to_lowercase();
+                image_labels.iter().any(|label| label.to_lowercase() == tag)
+            };
+            tags.iter().any(with_images)
+        })
 }
 
 /// The first of the jobs `ids` that `accept` takes; the first one it does not
@@ -2412,6 +2474,7 @@ pub(crate) fn pending_jobs_page_query(
         .columns([
             pipeline_job::Column::Id,
             pipeline_job::Column::StageId,
+            image,
             pipeline_job::Column::Tags,
             pipeline_job::Column::MatrixGroup,
             pipeline_job::Column::MatrixMaxParallel,
@@ -5130,7 +5193,13 @@ pub async fn pause_embedded_stage_at_gate(
 /// reaches sideways into the stages downstream of a failure to skip them, so a
 /// lock taken as that walk arrives would be one this transaction had not
 /// declared.
-pub async fn settle_initial_graph(db: &DatabaseConnection, pipeline_id: i64) -> Result<()> {
+///
+/// `Some(pipeline)` when that finished it: no runner will, so whoever published it
+/// owes it what follows a finish.
+pub async fn settle_initial_graph(
+    db: &DatabaseConnection,
+    pipeline_id: i64,
+) -> Result<Option<pipeline::Model>> {
     const TRANSITION: &str = "initial graph roll-up";
 
     crate::contention::retry_transaction(TRANSITION, || async {
@@ -5140,7 +5209,7 @@ pub async fn settle_initial_graph(db: &DatabaseConnection, pipeline_id: i64) -> 
             .context("db: begin initial graph roll-up transaction")?;
 
         let outcome = async {
-            lock_pipeline_for_transition(&tx, pipeline_id, TRANSITION).await?;
+            let before = lock_pipeline_for_transition(&tx, pipeline_id, TRANSITION).await?;
             let mut stages = list_stages_by_pipeline(&tx, pipeline_id).await?;
             stages.sort_by_key(|stage| stage.id);
             for stage in &stages {
@@ -5156,17 +5225,21 @@ pub async fn settle_initial_graph(db: &DatabaseConnection, pipeline_id: i64) -> 
             for stage in &stages {
                 try_update_stage(&tx, stage.id).await?;
             }
-            try_update_pipeline(&tx, pipeline_id).await?;
-            Ok(())
+            let ended = try_update_pipeline(&tx, pipeline_id).await?.is_some()
+                && is_active_pipeline_work(&before.status);
+            if !ended {
+                return Ok(None);
+            }
+            get_pipeline(&tx, pipeline_id).await
         }
         .await;
 
         match outcome {
-            Ok(()) => {
+            Ok(ended) => {
                 tx.commit()
                     .await
                     .context("db: commit initial graph roll-up transaction")?;
-                Ok(())
+                Ok(ended)
             }
             Err(error) => {
                 if let Err(rollback_error) = tx.rollback().await {

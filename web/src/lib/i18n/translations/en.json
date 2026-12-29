@@ -1001,6 +1001,8 @@
     "meta": "#{number} opened {date} by {author}",
     "draft": "Draft",
     "mark_ready": "Mark ready for review",
+    "branch_of_a_fork": "{branch} (from a fork)",
+    "milestones_unavailable": "The milestones could not be loaded.",
     "convert_draft": "Convert to draft",
     "state": {
       "open": "⑂ Open",
@@ -1052,6 +1054,7 @@
       "queue_title": "Repository merge queue",
       "queue_position": "Position {position} in the merge queue",
       "queue_waiting": "Merge with {strategy} when this request reaches the head and protection rules pass.",
+      "queue_unchecked": "No pipeline checks the merged result: {reason}",
       "queue_entry": "#{position} · PR #{number} · {title}"
     },
     "verdict": {
@@ -1230,6 +1233,7 @@
     "condition": "Condition",
     "condition_skipped": "Skipped by condition",
     "waits_for": "Waits for pipeline #{id}, which holds the same concurrency group",
+    "all_skipped": "Nothing was checked: every job of this pipeline was skipped. The condition of a job, or its log, says why. A branch rule that asks for a green pipeline and names no checks does not accept this one.",
     "no_pipelines": "No pipelines yet.",
     "hint": "Push a commit with {file} to trigger a pipeline.",
     "file": ".plombir-git-ci.yml",
