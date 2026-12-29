@@ -336,78 +336,87 @@ fn disambiguated_label_name(original: &str, ordinal: usize) -> String {
     out
 }
 
-async fn resolve_missing_long_label_id(
-    db: &SchemaManagerConnection<'_>,
+struct LongLabelBackfill<'a> {
+    db: &'a SchemaManagerConnection<'a>,
     backend: DbBackend,
-    repo_id: i64,
-    pr_id: i64,
-    original_name: &str,
     now: chrono::DateTime<Utc>,
-    label_ids: &mut HashMap<(i64, String), i64>,
-    existing: &HashSet<(i64, i64)>,
-    exact_ids_for_pr: &HashSet<i64>,
-    claimed_for_pr: &HashSet<i64>,
-) -> Result<i64, DbErr> {
-    let mut ordinal: usize = 1;
-    loop {
-        let candidate = if ordinal == 1 {
-            truncate_label_name(original_name)
-        } else {
-            disambiguated_label_name(original_name, ordinal)
-        };
+    label_ids: &'a mut HashMap<(i64, String), i64>,
+    existing: &'a HashSet<(i64, i64)>,
+}
 
-        let occupied_id = if let Some(&id) = label_ids.get(&(repo_id, candidate.clone())) {
-            Some(id)
-        } else if let Some(id) =
-            find_label_id_by_db_equality(db, backend, repo_id, &candidate).await?
-        {
-            label_ids.insert((repo_id, candidate.clone()), id);
-            Some(id)
-        } else {
-            None
-        };
+impl LongLabelBackfill<'_> {
+    async fn resolve(
+        &mut self,
+        repo_id: i64,
+        pr_id: i64,
+        original_name: &str,
+        exact_ids_for_pr: &HashSet<i64>,
+        claimed_for_pr: &HashSet<i64>,
+    ) -> Result<i64, DbErr> {
+        let mut ordinal: usize = 1;
+        loop {
+            let candidate = if ordinal == 1 {
+                truncate_label_name(original_name)
+            } else {
+                disambiguated_label_name(original_name, ordinal)
+            };
 
-        if let Some(existing_id) = occupied_id {
-            // Re-running `up` over an already-migrated database must reuse the
-            // disambiguated label previously linked to this PR instead of
-            // creating `-N+1`, without ever collapsing onto a label that this
-            // PR matched by exact name or already claimed for another name.
-            if existing.contains(&(pr_id, existing_id))
-                && !exact_ids_for_pr.contains(&existing_id)
-                && !claimed_for_pr.contains(&existing_id)
+            let occupied_id = if let Some(&id) = self.label_ids.get(&(repo_id, candidate.clone())) {
+                Some(id)
+            } else if let Some(id) =
+                find_label_id_by_db_equality(self.db, self.backend, repo_id, &candidate).await?
             {
-                label_ids.insert((repo_id, original_name.to_string()), existing_id);
-                return Ok(existing_id);
-            }
-            ordinal = ordinal.checked_add(1).ok_or_else(|| {
-                DbErr::Custom(format!(
-                    "exhausted disambiguation suffixes for pull request {pr_id} label in repository {repo_id}"
-                ))
-            })?;
-            continue;
-        }
+                self.label_ids.insert((repo_id, candidate.clone()), id);
+                Some(id)
+            } else {
+                None
+            };
 
-        let id = insert_missing_label(db, backend, repo_id, &candidate, now).await?;
-        if ordinal == 1 {
-            tracing::warn!(
-                repo_id,
-                pr_id,
-                original_chars = original_name.chars().count(),
-                stored_name = %candidate,
-                "truncated missing pull request label name to fit 255-character limit"
-            );
-        } else {
-            tracing::warn!(
-                repo_id,
-                pr_id,
-                original_chars = original_name.chars().count(),
-                stored_name = %candidate,
-                "truncated missing pull request label name collided with an existing label; created a disambiguated label"
-            );
+            if let Some(existing_id) = occupied_id {
+                // Re-running `up` over an already-migrated database must reuse the
+                // disambiguated label previously linked to this PR instead of
+                // creating `-N+1`, without ever collapsing onto a label that this
+                // PR matched by exact name or already claimed for another name.
+                if self.existing.contains(&(pr_id, existing_id))
+                    && !exact_ids_for_pr.contains(&existing_id)
+                    && !claimed_for_pr.contains(&existing_id)
+                {
+                    self.label_ids
+                        .insert((repo_id, original_name.to_string()), existing_id);
+                    return Ok(existing_id);
+                }
+                ordinal = ordinal.checked_add(1).ok_or_else(|| {
+                    DbErr::Custom(format!(
+                        "exhausted disambiguation suffixes for pull request {pr_id} label in repository {repo_id}"
+                    ))
+                })?;
+                continue;
+            }
+
+            let id =
+                insert_missing_label(self.db, self.backend, repo_id, &candidate, self.now).await?;
+            if ordinal == 1 {
+                tracing::warn!(
+                    repo_id,
+                    pr_id,
+                    original_chars = original_name.chars().count(),
+                    stored_name = %candidate,
+                    "truncated missing pull request label name to fit 255-character limit"
+                );
+            } else {
+                tracing::warn!(
+                    repo_id,
+                    pr_id,
+                    original_chars = original_name.chars().count(),
+                    stored_name = %candidate,
+                    "truncated missing pull request label name collided with an existing label; created a disambiguated label"
+                );
+            }
+            self.label_ids
+                .insert((repo_id, original_name.to_string()), id);
+            self.label_ids.insert((repo_id, candidate), id);
+            return Ok(id);
         }
-        label_ids.insert((repo_id, original_name.to_string()), id);
-        label_ids.insert((repo_id, candidate), id);
-        return Ok(id);
     }
 }
 
@@ -527,18 +536,14 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
                     id
                 }
             } else {
-                resolve_missing_long_label_id(
+                LongLabelBackfill {
                     db,
                     backend,
-                    repo_id,
-                    pr_id,
-                    &name,
                     now,
-                    &mut label_ids,
-                    &existing,
-                    &exact_ids_for_pr,
-                    &claimed_for_pr,
-                )
+                    label_ids: &mut label_ids,
+                    existing: &existing,
+                }
+                .resolve(repo_id, pr_id, &name, &exact_ids_for_pr, &claimed_for_pr)
                 .await?
             };
             claimed_for_pr.insert(label_id);
