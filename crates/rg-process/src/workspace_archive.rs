@@ -752,15 +752,7 @@ fn unpack_part<R: Read>(
     unpack_portable(reader, root, workspace, into, budget, stop, cache)
 }
 
-/// Platform-independent artifact unpacker used on non-Unix platforms (and
-/// directly exercised by Linux unit tests).
-///
-/// Unpacks into `<workspace>.unpacked` (recognised by `BESIDE_A_WORKSPACE` so
-/// runner startup cleanup sweeps leftovers after an abrupt kill) and moves
-/// entries straight into `workspace/into` without re-packing via `tar::Builder`,
-/// preserving hard links and enforcing `budget` and `stop` on every entry.
-#[cfg(any(not(unix), test))]
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub(crate) fn unpack_artifact_part_portable<R: Read>(
     reader: R,
     root: &Path,
@@ -772,6 +764,13 @@ pub(crate) fn unpack_artifact_part_portable<R: Read>(
     unpack_portable(reader, root, workspace, into, budget, stop, false)
 }
 
+/// Platform-independent artifact unpacker used on non-Unix platforms (and
+/// directly exercised by Linux unit tests).
+///
+/// Unpacks into `<workspace>.unpacked` (recognised by `BESIDE_A_WORKSPACE` so
+/// runner startup cleanup sweeps leftovers after an abrupt kill) and moves
+/// entries straight into `workspace/into` without re-packing via `tar::Builder`,
+/// preserving hard links and enforcing `budget` and `stop` on every entry.
 #[cfg(any(not(unix), test))]
 fn unpack_portable<R: Read>(
     reader: R,
