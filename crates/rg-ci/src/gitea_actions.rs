@@ -121,6 +121,7 @@ impl WorkflowTriggers {
                     pull_request,
                     pull_request_target,
                     merge_group,
+                    release,
                     schedule,
                     workflow_dispatch,
                     workflow_call,
@@ -133,6 +134,7 @@ impl WorkflowTriggers {
                         .is_some()
                         .then_some(PULL_REQUEST_TARGET_TRIGGER),
                     merge_group.is_some().then_some(MERGE_GROUP_TRIGGER),
+                    release.is_some().then_some(RELEASE_TRIGGER),
                     schedule.is_some().then_some(SCHEDULE_TRIGGER),
                     workflow_dispatch
                         .is_some()
@@ -184,6 +186,9 @@ pub struct WorkflowTriggerSingle {
     /// merge-queue checks at all, with no error anywhere (card_69d4f18b0b23).
     #[serde(default, deserialize_with = "deserialize_present_filter")]
     pub merge_group: Option<EventFilter>,
+    /// Release publication trigger (`on: release` / `on: { release: { types: [...] } }`).
+    #[serde(default, deserialize_with = "deserialize_present_filter")]
+    pub release: Option<EventFilter>,
     /// `on: schedule`, kept as the YAML the author wrote.
     ///
     /// Not deserialized into a typed list: [`WorkflowTriggers`] is untagged, so
@@ -555,6 +560,8 @@ const RUN_NAME_MAX: usize = 255;
 const PULL_REQUEST_TRIGGER: &str = "pull_request";
 /// The `on:` spelling of the merge queue's speculative-merge event.
 const MERGE_GROUP_TRIGGER: &str = "merge_group";
+/// The `on:` spelling of [`rg_core::ci::RELEASE_EVENT`].
+const RELEASE_TRIGGER: &str = rg_core::ci::RELEASE_EVENT;
 /// Parsed, matched by nothing: the workflow would be taken from the base branch
 /// rather than from the PR's head, which no producer here does (card_c8f24edaee89).
 const PULL_REQUEST_TARGET_TRIGGER: &str = "pull_request_target";
@@ -570,7 +577,7 @@ fn is_runnable_trigger(name: &str) -> bool {
 /// `on-mapping-strict` of its own workflow schema (`actions/languageservices`,
 /// `workflow-v1.0.json`) without those of [`is_runnable_trigger`]. A repository
 /// brought over from there has files for them. Any other name is a mistake.
-const EVENTS_WITHOUT_A_SOURCE: [&str; 31] = [
+const EVENTS_WITHOUT_A_SOURCE: [&str; 30] = [
     "branch_protection_rule",
     "check_run",
     "check_suite",
@@ -597,7 +604,6 @@ const EVENTS_WITHOUT_A_SOURCE: [&str; 31] = [
     "pull_request_review_comment",
     PULL_REQUEST_TARGET_TRIGGER,
     "registry_package",
-    "release",
     "repository_dispatch",
     "status",
     "watch",
@@ -690,9 +696,15 @@ fn collect_trigger_input_schema_issues(
         }
         issues.extend(definition.other.keys().map(|key| format!("{prefix}.{key}")));
 
-        let Some(input_type) = &definition.input_type else {
-            issues.push(format!("{prefix}.type (required)"));
-            continue;
+        let input_type = match &definition.input_type {
+            Some(input_type) => input_type,
+            // GitHub defaults `workflow_dispatch` inputs without `type:` to `string`.
+            // `workflow_call` inputs still require an explicit `type:`.
+            None if is_dispatch => &GiteaInputType::String,
+            None => {
+                issues.push(format!("{prefix}.type (required)"));
+                continue;
+            }
         };
         let allowed = match input_type {
             GiteaInputType::Boolean | GiteaInputType::Number | GiteaInputType::String => true,
@@ -776,10 +788,13 @@ fn resolve_declared_inputs(
     let mut resolved = HashMap::new();
     for name in names {
         let definition = &definitions[name];
-        let input_type = definition
-            .input_type
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("{trigger_name}.inputs.{name}.type is required"))?;
+        let input_type = match &definition.input_type {
+            Some(input_type) => input_type,
+            None if trigger_name == rg_core::ci::WORKFLOW_DISPATCH_EVENT => &GiteaInputType::String,
+            None => {
+                anyhow::bail!("{trigger_name}.inputs.{name}.type is required");
+            }
+        };
         let value = if let Some(value) = provided.get(name) {
             value.clone()
         } else if let Some(default) = &definition.default {
@@ -2379,7 +2394,7 @@ fn validate_cache_action_inputs(job_name: &str, index: usize, step: &GiteaStep) 
     errors
 }
 
-const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 10] = [
+const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 34] = [
     ("github.ref", "${CI_REF}"),
     ("github.ref_name", "${CI_REF_NAME}"),
     ("github.sha", "${CI_SHA}"),
@@ -2395,6 +2410,64 @@ const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 10] = [
     ("github.base_ref", "${CI_BASE_REF}"),
     // Runner OS (`Linux`, `macOS`, or `Windows`), set by both runners.
     ("runner.os", "${RUNNER_OS}"),
+    // `github.event.*` data variables (see `rg_process::event_context::EVENT_FIELDS`).
+    ("github.event.action", "${CI_EVENT_ACTION}"),
+    (
+        "github.event.repository.full_name",
+        "${CI_EVENT_REPO_FULL_NAME}",
+    ),
+    ("github.event.pull_request.number", "${CI_EVENT_PR_NUMBER}"),
+    ("github.event.pull_request.title", "${CI_EVENT_PR_TITLE}"),
+    ("github.event.pull_request.body", "${CI_EVENT_PR_BODY}"),
+    ("github.event.pull_request.draft", "${CI_EVENT_PR_DRAFT}"),
+    ("github.event.pull_request.state", "${CI_EVENT_PR_STATE}"),
+    (
+        "github.event.pull_request.head.ref",
+        "${CI_EVENT_PR_HEAD_REF}",
+    ),
+    (
+        "github.event.pull_request.head.sha",
+        "${CI_EVENT_PR_HEAD_SHA}",
+    ),
+    (
+        "github.event.pull_request.head.repo.full_name",
+        "${CI_EVENT_PR_HEAD_REPO_FULL_NAME}",
+    ),
+    (
+        "github.event.pull_request.base.ref",
+        "${CI_EVENT_PR_BASE_REF}",
+    ),
+    (
+        "github.event.pull_request.base.sha",
+        "${CI_EVENT_PR_BASE_SHA}",
+    ),
+    (
+        "github.event.pull_request.base.repo.full_name",
+        "${CI_EVENT_PR_BASE_REPO_FULL_NAME}",
+    ),
+    (
+        "github.event.pull_request.user.login",
+        "${CI_EVENT_PR_USER_LOGIN}",
+    ),
+    ("github.event.head_commit.id", "${CI_EVENT_HEAD_COMMIT_ID}"),
+    (
+        "github.event.head_commit.message",
+        "${CI_EVENT_HEAD_COMMIT_MESSAGE}",
+    ),
+    ("github.event.before", "${CI_EVENT_BEFORE}"),
+    ("github.event.after", "${CI_EVENT_AFTER}"),
+    ("github.event.ref", "${CI_EVENT_REF}"),
+    (
+        "github.event.release.tag_name",
+        "${CI_EVENT_RELEASE_TAG_NAME}",
+    ),
+    ("github.event.release.name", "${CI_EVENT_RELEASE_NAME}"),
+    ("github.event.release.body", "${CI_EVENT_RELEASE_BODY}"),
+    ("github.event.release.draft", "${CI_EVENT_RELEASE_DRAFT}"),
+    (
+        "github.event.release.prerelease",
+        "${CI_EVENT_RELEASE_PRERELEASE}",
+    ),
 ];
 
 /// The job variable `${{ github.event.inputs.<name> }}` reads in a text field:
@@ -3615,6 +3688,9 @@ pub struct WorkflowContext {
     /// `''` for every other event (`rg_core::ci::pull_request_refs`).
     pub head_ref: String,
     pub base_ref: String,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` and projected
+    /// into `github.event.*` expressions (`CI_EVENT_*`).
+    pub event_payload: Option<serde_json::Value>,
 }
 
 impl WorkflowContext {
@@ -3889,9 +3965,10 @@ impl GiteaWorkflow {
         let mut inputs = Vec::with_capacity(names.len());
         for name in names {
             let definition = &definitions[name];
-            let input_type = definition.input_type.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("workflow_dispatch.inputs.{name}.type is required")
-            })?;
+            let input_type = definition
+                .input_type
+                .as_ref()
+                .unwrap_or(&GiteaInputType::String);
             inputs.push(rg_core::ci::WorkflowDispatchInput {
                 name: name.clone(),
                 description: definition.description.clone(),
@@ -3932,9 +4009,10 @@ impl GiteaWorkflow {
                     );
                 }
                 let definition = &definitions[name];
-                let input_type = definition.input_type.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("workflow_dispatch.inputs.{name}.type is required")
-                })?;
+                let input_type = definition
+                    .input_type
+                    .as_ref()
+                    .unwrap_or(&GiteaInputType::String);
                 // A field left blank is one nobody filled in: it has the `default`
                 // of the input, as on GitHub, and is empty without one.
                 if value.is_empty() && *input_type == GiteaInputType::Number {
@@ -4128,6 +4206,7 @@ impl GiteaWorkflow {
             // Nothing emits it, so its filters select nothing.
             pull_request_target: _,
             merge_group,
+            release,
             schedule: _,
             workflow_dispatch: _,
             workflow_call: _,
@@ -4138,6 +4217,7 @@ impl GiteaWorkflow {
             ("push", push.as_ref()),
             (PULL_REQUEST_TRIGGER, pull_request.as_ref()),
             (MERGE_GROUP_TRIGGER, merge_group.as_ref()),
+            (RELEASE_TRIGGER, release.as_ref()),
         ]
         .into_iter()
         .filter_map(|(trigger_name, filter)| filter.map(|filter| (trigger_name, filter)))
@@ -4150,14 +4230,49 @@ impl GiteaWorkflow {
             .event_filters()
             .into_iter()
             .flat_map(|(trigger_name, filter)| {
-                filter
+                let mut keys: Vec<String> = filter
                     .other
                     .keys()
-                    .map(move |key| format!("{trigger_name}.{key}"))
+                    .filter(|key| {
+                        !(key.as_str() == "types"
+                            && crate::trigger_rules::trigger_accepts_types_key(trigger_name))
+                    })
+                    .map(|key| format!("{trigger_name}.{key}"))
+                    .collect();
+                // GitHub's `on: release` only accepts `types:`; ref/path
+                // filters are not valid keys under `release:`.
+                if trigger_name == RELEASE_TRIGGER {
+                    for (key, present) in [
+                        ("branches", filter.branches.is_some()),
+                        ("branches-ignore", filter.branches_ignore.is_some()),
+                        ("tags", filter.tags.is_some()),
+                        ("tags-ignore", filter.tags_ignore.is_some()),
+                        ("paths", filter.paths.is_some()),
+                        ("paths-ignore", filter.paths_ignore.is_some()),
+                    ] {
+                        if present {
+                            keys.push(format!("{trigger_name}.{key}"));
+                        }
+                    }
+                }
+                keys
             })
             .collect::<Vec<_>>();
         unsupported.sort();
         unsupported
+    }
+
+    /// Invalid `types:` declarations on triggers that accept `types:`.
+    fn invalid_event_types(&self) -> Vec<String> {
+        let mut issues = self
+            .event_filters()
+            .into_iter()
+            .filter_map(|(trigger_name, filter)| {
+                crate::trigger_rules::validate_trigger_types(trigger_name, filter).err()
+            })
+            .collect::<Vec<_>>();
+        issues.sort();
+        issues
     }
 
     /// Filter patterns whose spelling this engine cannot honour as written.
@@ -4225,26 +4340,15 @@ impl GiteaWorkflow {
                         // full; the length is the whole answer.
                         continue;
                     }
-                    if ends_with_dangling_escape(pattern) {
-                        defects.push(format!(
-                            "{trigger_name}.{key}: `{pattern}` ends in a lone `\\`, which escapes \
-                             nothing and matches nothing"
-                        ));
-                    }
-                    for (metacharacter, meaning) in unimplemented_metacharacters(pattern) {
-                        defects.push(format!(
-                            "{trigger_name}.{key}: `{pattern}` uses `{metacharacter}`, a filter \
-                             metacharacter this engine does not implement — GitHub reads it as \
-                             \"{meaning}\", and here it would be matched as the literal \
-                             character. Write `\\{metacharacter}` if the literal character is \
-                             what you meant"
-                        ));
-                    }
                     if ignore_alternative.is_none() && negated_pattern(pattern).is_some() {
                         defects.push(format!(
                             "{trigger_name}.{key}: `{pattern}` negates a pattern inside an \
                              exclusion list, which has nothing to exclude it from"
                         ));
+                    }
+                    let body = negated_pattern(pattern).unwrap_or(pattern);
+                    if let Err(reason) = crate::filter_pattern::validate_pattern(body) {
+                        defects.push(format!("{trigger_name}.{key}: {reason}"));
                     }
                 }
                 if let Some(ignore_alternative) = ignore_alternative {
@@ -4292,6 +4396,13 @@ impl GiteaWorkflow {
                 "unsupported event filter key(s): {}. Supported event filters: {}",
                 unsupported_filters.join(", "),
                 SUPPORTED_EVENT_FILTERS.join(", ")
+            );
+        }
+        let invalid_types = self.invalid_event_types();
+        if !invalid_types.is_empty() {
+            anyhow::bail!(
+                "unsupported event filter types: {}",
+                invalid_types.join("; ")
             );
         }
         let unhonourable_patterns = self.unhonourable_filter_patterns();
@@ -4711,6 +4822,19 @@ impl GiteaWorkflow {
         base_branch: &str,
         changed: &ChangedPaths<'_>,
     ) -> bool {
+        self.matches_event_action(event, None, ref_name, base_branch, changed)
+    }
+
+    /// Check if this workflow should be triggered for the given event, activity
+    /// type (`action`, e.g. `opened` / `synchronize` / `reopened`), and ref.
+    pub fn matches_event_action(
+        &self,
+        event: &str,
+        action: Option<&str>,
+        ref_name: &str,
+        base_branch: &str,
+        changed: &ChangedPaths<'_>,
+    ) -> bool {
         // The merge queue's alias, in the two shapes that carry no filters. It
         // lived only in the mapped arm below, so a one-line `on: pull_request`
         // — or the same name inside `on: [push, pull_request]` — matched
@@ -4718,7 +4842,8 @@ impl GiteaWorkflow {
         // speculative commit at all, while the very same declaration written as
         // `on:\n  pull_request:` did run them (card_69d4f18b0b23).
         let declares = |name: &str| {
-            name == event || (event == MERGE_GROUP_TRIGGER && name == PULL_REQUEST_TRIGGER)
+            (name == event && crate::trigger_rules::action_matches_filter(event, None, action))
+                || (event == MERGE_GROUP_TRIGGER && name == PULL_REQUEST_TRIGGER)
         };
         match &self.on {
             WorkflowTriggers::Simple(name) => declares(name),
@@ -4734,6 +4859,7 @@ impl GiteaWorkflow {
                     pull_request,
                     pull_request_target: _,
                     merge_group,
+                    release,
                     schedule: _,
                     workflow_dispatch,
                     workflow_call: _,
@@ -4763,7 +4889,14 @@ impl GiteaWorkflow {
                             false
                         }
                     }
-                    PULL_REQUEST_TRIGGER => base_branch_matches(pull_request.as_ref()),
+                    PULL_REQUEST_TRIGGER => {
+                        base_branch_matches(pull_request.as_ref())
+                            && crate::trigger_rules::action_matches_filter(
+                                PULL_REQUEST_TRIGGER,
+                                pull_request.as_ref(),
+                                action,
+                            )
+                    }
                     // Two spellings, one event. The queue merges the PR
                     // speculatively, so the workflows the PR declares are the
                     // ones it has to run — that alias stays. But `merge_group`
@@ -4772,6 +4905,14 @@ impl GiteaWorkflow {
                     // used to match nothing at all (card_69d4f18b0b23).
                     MERGE_GROUP_TRIGGER => {
                         base_branch_matches(merge_group.as_ref().or(pull_request.as_ref()))
+                    }
+                    RELEASE_TRIGGER => {
+                        release.is_some()
+                            && crate::trigger_rules::action_matches_filter(
+                                RELEASE_TRIGGER,
+                                release.as_ref(),
+                                action,
+                            )
                     }
                     // A manual run carries no ref filter of its own — GitHub's
                     // `workflow_dispatch` takes `inputs`, not `branches` — so
@@ -4914,6 +5055,7 @@ impl GiteaWorkflow {
                 // Written for each variant (`create_variant_jobs`).
                 actions: Vec::new(),
                 settled_actions: None,
+                event: ctx.event_payload.clone(),
             };
             // Both forms are filled in for each variant (`fill_outputs`).
             if let Some(url) = job.environment_url() {
@@ -6744,74 +6886,6 @@ const MAX_FILTER_PATTERN_BYTES: usize = 256;
 /// The most patterns one such list may have: the other factor its author chooses.
 const MAX_FILTER_PATTERNS: usize = 200;
 
-/// Does the pattern end in a backslash with nothing left to escape?
-///
-/// Counted as a run, not as one byte: `a\\` ends in an escaped backslash and is
-/// a perfectly good pattern, while `a\` ends in a dangling one.
-fn ends_with_dangling_escape(pattern: &str) -> bool {
-    pattern
-        .bytes()
-        .rev()
-        .take_while(|byte| *byte == b'\\')
-        .count()
-        % 2
-        == 1
-}
-
-/// The filter metacharacters GitHub's dialect defines and this matcher lacks,
-/// each with the meaning that dialect gives it, in the order they first appear
-/// in the pattern.
-///
-/// GitHub's cheat sheet gives `+` the meaning "one or more of the preceding
-/// character" and `[…]` "one alphanumeric character listed in the brackets or
-/// included in ranges". [`glob_segments`] knows neither, so both reach the
-/// literal arm of [`glob_tokens`]: `tags: ['v1.[0-9]']` parses, validates, and
-/// then matches only a tag spelled with those five characters. No such tag is
-/// ever pushed, the release workflow never runs, and the author's only evidence
-/// is the silence (card_61e3349073d7).
-///
-/// `?` is the third character of that cheat sheet and the one that used to be
-/// worse than either, because it did not fall through: this matcher read it as
-/// "any one character", the way a shell glob does, while the dialect the page
-/// is copied from reads it as "zero or one of the *preceding* character". Two
-/// engines, two different pattern languages, one spelling — and the divergence
-/// runs both ways. `v1.?` selects `v1.0` here and `v1` / `v1.` there; the
-/// direction that matters is the other one, where `release?/**` selected
-/// `releaseX/**` — a run on a branch the author never named (card_eeffc067afdd).
-/// So `?` is refused by name for the same reason and with the same wording as
-/// `+`: this engine implements a glob, not the half-regular expression the
-/// cheat sheet documents, and a spelling it cannot honour as written is a
-/// refusal rather than a second meaning.
-///
-/// The escape is honoured, because it is the answer the refusal offers: `\+`,
-/// `\[` and `\?` already reach the literal character through
-/// [`glob_tokens`]'s backslash arm, so a pattern for a ref or file genuinely
-/// named with one is still writable and is not reported here.
-fn unimplemented_metacharacters(pattern: &str) -> Vec<(char, &'static str)> {
-    let mut found: Vec<(char, &'static str)> = Vec::new();
-    let mut escaped = false;
-    for character in pattern.chars() {
-        let meaning = match character {
-            _ if escaped => {
-                escaped = false;
-                continue;
-            }
-            '\\' => {
-                escaped = true;
-                continue;
-            }
-            '+' => "one or more of the character before it",
-            '[' => "one character from the set or range in the brackets",
-            '?' => "zero or one of the character before it — not \"any one character\"",
-            _ => continue,
-        };
-        if !found.iter().any(|(seen, _)| *seen == character) {
-            found.push((character, meaning));
-        }
-    }
-    found
-}
-
 /// The files an event changed, computed on demand.
 ///
 /// Lazy because most workflows declare no path filter at all, and a tree diff
@@ -6999,186 +7073,26 @@ fn changed_paths_between(source: &ChangedPathsSource<'_>) -> Result<Vec<String>>
 
 /// Match one repository-relative path against one filter pattern.
 ///
-/// Separate from [`match_glob`], which matches branch and tag names: those have
-/// no meaningful path separator, while a path pattern's whole vocabulary is
-/// built around one. GitHub's rules — `*` matches any run of characters except
-/// `/`, `**` matches any run including `/` — and a pattern ending in `/` or
-/// `/**` covers everything under that directory.
+/// Delegates to [`crate::filter_pattern::match_path_pattern`] (linear Thompson
+/// NFA supporting `*`, `**`, `?`, `+`, `[…]`, and `\` escapes).
 fn match_path_pattern(path: &str, pattern: &str) -> bool {
-    // `docs/` and `docs/**` both mean "everything under docs".
-    if let Some(dir) = pattern.strip_suffix("/**").or(pattern.strip_suffix('/')) {
-        if path == dir || path.starts_with(&format!("{dir}/")) {
-            return true;
-        }
-    }
-    glob_segments(path.as_bytes(), pattern.as_bytes())
+    crate::filter_pattern::match_path_pattern(path, pattern)
 }
 
-/// One unit of a filter pattern, as [`glob_segments`] reads it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GlobToken {
-    /// A byte that has to be there: an ordinary one, or one a `\` escaped.
-    Byte(u8),
-    /// `*` — any run of bytes that holds no `/`.
-    Star,
-    /// `**` — any run of bytes, separators included.
-    DoubleStar,
-    /// A trailing `\` that escapes nothing. No input gets past it.
-    Dead,
-}
-
-/// Read a filter pattern into [`GlobToken`]s.
-///
-/// `?` is deliberately absent, and its absence is the decision recorded in
-/// [`unimplemented_metacharacters`]: the character means "zero or one of the
-/// preceding character" in the dialect this file's documentation points at, and
-/// implementing that would make the pattern language half regular. So it lands
-/// on the literal arm below, exactly as `+` and `[` do — which is what the
-/// refusal promises the author ("it would be matched as the literal
-/// character"), and the promise has to be true for the workflows that never
-/// reach the validator.
-fn glob_tokens(pattern: &[u8]) -> Vec<GlobToken> {
-    let mut tokens = Vec::with_capacity(pattern.len());
-    let mut at = 0;
-    while let Some(&byte) = pattern.get(at) {
-        match byte {
-            b'*' if pattern.get(at + 1) == Some(&b'*') => {
-                tokens.push(GlobToken::DoubleStar);
-                at += 2;
-                // `**` spans separators. Swallowing an optional `/` right after
-                // it is what makes `**/x.rs` match a top-level `x.rs`, exactly
-                // as GitHub documents.
-                if pattern.get(at) == Some(&b'/') {
-                    at += 1;
-                }
-            }
-            b'*' => {
-                tokens.push(GlobToken::Star);
-                at += 1;
-            }
-            // GitHub's escape: a backslash makes the next byte a literal, so `\*`
-            // reaches the file actually named with a star and `\!` a pattern that
-            // opens with an exclamation mark instead of negating. Without this arm
-            // the backslash stayed in the pattern as an ordinary byte and could
-            // only match a path that physically carried one (card_8dc2adb75578) —
-            // the same defect `pattern_matches` had in CODEOWNERS.
-            b'\\' => match pattern.get(at + 1) {
-                Some(&literal) => {
-                    tokens.push(GlobToken::Byte(literal));
-                    at += 2;
-                }
-                // A trailing backslash escapes nothing.
-                // `unhonourable_filter_patterns` refuses one where the file is
-                // read, so this arm is only reached through the matcher's other
-                // callers.
-                None => {
-                    tokens.push(GlobToken::Dead);
-                    at += 1;
-                }
-            },
-            literal => {
-                tokens.push(GlobToken::Byte(literal));
-                at += 1;
-            }
-        }
-    }
-    tokens
-}
-
-/// Match a path or ref name against a filter pattern of `*` and `**`.
-///
-/// Run as a set of live pattern positions advanced one input byte at a time,
-/// so the cost is bounded by `input length × pattern length` whatever the
-/// pattern looks like, and no recursion is involved.
-///
-/// It used to be a recursive backtracker in which every star tried every
-/// possible skip and asked the rest of the pattern again, without remembering
-/// the answers. That is exponential in the number of stars:
-/// `*a*a*a*a*a*a*a*a*a*b` against a branch of 250 `a`s never returns. The
-/// pattern comes from a workflow file any user with push rights writes, and the
-/// match runs on the async worker that handles the push — a few such pushes
-/// stopped every HTTP and SSH request sharing the runtime (card_7b3ccbd2a12c).
-/// [`MAX_FILTER_PATTERN_BYTES`] caps the second factor of the bound.
+#[cfg(test)]
 fn glob_segments(path: &[u8], pattern: &[u8]) -> bool {
-    let tokens = glob_tokens(pattern);
-    let accept = tokens.len();
-    let mut live = GlobStates::new(accept);
-    let mut next = GlobStates::new(accept);
-    live.insert(&tokens, 0);
-    for &byte in path {
-        next.clear();
-        for &position in &live.positions {
-            match tokens.get(position) {
-                Some(GlobToken::Byte(expected)) if *expected == byte => {
-                    next.insert(&tokens, position + 1);
-                }
-                Some(GlobToken::Star) if byte != b'/' => next.insert(&tokens, position),
-                Some(GlobToken::DoubleStar) => next.insert(&tokens, position),
-                _ => {}
-            }
-        }
-        if next.positions.is_empty() {
-            return false;
-        }
-        std::mem::swap(&mut live, &mut next);
-    }
-    live.contains(accept)
-}
-
-/// The pattern positions a prefix of the input can leave [`glob_segments`] at.
-struct GlobStates {
-    positions: Vec<usize>,
-    present: Vec<bool>,
-}
-
-impl GlobStates {
-    fn new(accept: usize) -> Self {
-        Self {
-            positions: Vec::new(),
-            present: vec![false; accept + 1],
-        }
-    }
-
-    fn contains(&self, position: usize) -> bool {
-        self.present[position]
-    }
-
-    /// Add a position, and every position a star in front of it can reach by
-    /// matching nothing at all.
-    fn insert(&mut self, tokens: &[GlobToken], mut position: usize) {
-        while !self.present[position] {
-            self.present[position] = true;
-            self.positions.push(position);
-            match tokens.get(position) {
-                Some(GlobToken::Star | GlobToken::DoubleStar) => position += 1,
-                _ => return,
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        for position in self.positions.drain(..) {
-            self.present[position] = false;
-        }
-    }
+    let (Ok(path), Ok(pattern)) = (std::str::from_utf8(path), std::str::from_utf8(pattern)) else {
+        return false;
+    };
+    crate::filter_pattern::matches(path, pattern)
 }
 
 /// Match a branch or tag name against a `branches:` / `tags:` pattern.
 ///
-/// The same matcher the path filters use, on a ref name instead of a file
-/// path. A ref is hierarchical for exactly the same reason a path is
-/// (`release/1.0`, `v1/rc`), and GitHub draws the `*` / `**` distinction on
-/// `/` in both.
-///
-/// It used to be a ladder of `starts_with` / `ends_with` special cases, and a
-/// pattern with a star anywhere but at one end fell through it to `false`:
-/// `releases/**` was tested as `starts_with("releases/*")`, and `*-rc*` — the
-/// shape every `tags-ignore` is written in — was tested as
-/// `starts_with("*-rc")`. Both are workflows that read as configured and match
-/// nothing. (The `*middle*` arm that was meant to catch the second could never
-/// be reached: the `strip_suffix('*')` arm above it answered first.)
+/// Uses the same linear Thompson NFA matcher as path filters
+/// ([`crate::filter_pattern::matches`]).
 fn match_glob(s: &str, pattern: &str) -> bool {
-    glob_segments(s.as_bytes(), pattern.as_bytes())
+    crate::filter_pattern::matches(s, pattern)
 }
 
 /// A step `id:` as GitHub accepts it.
@@ -7345,6 +7259,7 @@ pub(crate) fn actions_condition_context(
         ("github.head_ref".into(), ctx.head_ref.clone()),
         ("github.base_ref".into(), ctx.base_ref.clone()),
     ]);
+    rg_process::event_context::insert_condition_entries(&mut context, ctx.event_payload.as_ref());
     for (name, value) in variables {
         context.insert(format!("env.{name}"), value.clone());
     }
@@ -9751,6 +9666,7 @@ mod tests {
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         }
     }
 
@@ -10547,6 +10463,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci_config = wf.to_ci_config(&ctx);
         assert_eq!(ci_config.jobs.len(), 1);
@@ -10605,7 +10522,7 @@ jobs:
     #[test]
     fn unknown_event_filter_keys_are_rejected_by_name() {
         for (event, filter, expected) in [
-            ("pull_request", "types: [labeled]", "pull_request.types"),
+            ("push", "types: [labeled]", "push.types"),
             ("push", "branch: [main]", "push.branch"),
         ] {
             let yaml = format!(
@@ -10854,35 +10771,46 @@ jobs:
             .expect("an exclusion with a preceding selection is honoured, not refused");
     }
 
-    /// `+`, `?` and `[…]` carry a meaning in the filter dialect this page's
-    /// author is reading, and this matcher has none of the three: they fall
-    /// through to its literal arm, so `tags: ['v1.[0-9]']` selects no tag that
-    /// anybody pushes and the release workflow silently never runs
-    /// (card_61e3349073d7). The refusal has to name the author's key *and* the
-    /// character, because the only other evidence of the defect is a job that
-    /// did not happen.
+    /// `+`, `?` and `[…]` now implement GitHub's filter dialect linearly
+    /// (card_6192557f2471), while malformed spellings of them are refused by
+    /// name.
     #[test]
-    fn filter_metacharacters_this_engine_lacks_are_refused_by_name() {
+    fn filter_metacharacters_are_accepted_when_well_formed_and_refused_when_malformed() {
+        for filter in [
+            "tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+'",
+            "branches:\n      - 'release+'",
+            "branches:\n      - 'releases?/**'",
+            "tags-ignore:\n      - 'v1.?'",
+        ] {
+            let yaml = format!(
+                "on:\n  push:\n    {filter}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+            );
+            GiteaWorkflow::parse(&yaml)
+                .expect("parse")
+                .validate_supported_triggers()
+                .expect("well-formed GitHub filter metacharacters must be accepted");
+        }
+
         for (filter, expected) in [
             (
-                "tags:\n      - 'v1.[0-9]'",
-                vec!["push.tags", "v1.[0-9]", "`[`", "\\["],
+                "tags:\n      - 'v1.[0-9'",
+                vec!["push.tags", "v1.[0-9", "unclosed `[`"],
             ),
             (
-                "branches:\n      - 'release+'",
-                vec!["push.branches", "release+", "`+`", "\\+"],
+                "branches:\n      - '+release'",
+                vec!["push.branches", "+release", "without a preceding"],
             ),
             (
                 "paths-ignore:\n      - 'c++/[a-z]*'",
-                vec!["push.paths-ignore", "`+`", "`[`"],
+                vec!["push.paths-ignore", "c++/[a-z]*", "without a preceding"],
             ),
             (
-                "branches:\n      - 'release?/**'",
-                vec!["push.branches", "release?/**", "`?`", "\\?"],
+                "tags:\n      - 'v1.[9-0]'",
+                vec!["push.tags", "v1.[9-0]", "reversed character range"],
             ),
             (
-                "tags-ignore:\n      - 'v1.?'",
-                vec!["push.tags-ignore", "v1.?", "`?`"],
+                "tags-ignore:\n      - '?v1'",
+                vec!["push.tags-ignore", "?v1", "without a preceding"],
             ),
         ] {
             let yaml = format!(
@@ -10892,9 +10820,7 @@ jobs:
                 GiteaWorkflow::parse(&yaml).expect("the pattern parses; the validator judges it");
             let error = workflow
                 .validate_supported_triggers()
-                .expect_err(
-                    "a pattern whose metacharacter this matcher lacks must not be run as a literal",
-                )
+                .expect_err("a malformed filter pattern must be refused by name")
                 .to_string();
             for needle in expected {
                 assert!(error.contains(needle), "missing {needle:?}: {error}");
@@ -10902,10 +10828,8 @@ jobs:
         }
     }
 
-    /// The escape the refusal offers has to be a real way out, or the gate has
-    /// simply banned three bytes from every ref and file name: `\+`, `\[` and
-    /// `\?` stay accepted, and they match the character itself and nothing
-    /// else.
+    /// The escaped spelling `\+`, `\[` and `\?` stays accepted, and matches the
+    /// character itself and nothing else.
     #[test]
     fn the_escaped_spelling_of_those_metacharacters_stays_accepted_and_matches() {
         let workflow = GiteaWorkflow::parse(
@@ -10914,7 +10838,7 @@ jobs:
         .expect("parse");
         workflow
             .validate_supported_triggers()
-            .expect("an escaped metacharacter is a literal, which this matcher does implement");
+            .expect("an escaped metacharacter is a literal");
 
         assert!(match_path_pattern("c++/main.cc", "c\\+\\+/**"));
         assert!(!match_path_pattern("cc/main.cc", "c\\+\\+/**"));
@@ -10924,59 +10848,31 @@ jobs:
         assert!(!match_path_pattern("docs/faqx.md", "docs/faq\\?.md"));
     }
 
-    /// The decision `card_eeffc067afdd` asked for, written down where a reader
-    /// meets it: **both** meanings of `?` are named here, so neither can be
-    /// "fixed" from memory by somebody who knows only one of them.
-    ///
-    /// - GitHub's filter cheat sheet: "zero or one of the **preceding**
-    ///   character", which makes `v1.?` match `v1` and `v1.` and nothing else.
-    /// - A shell glob, which is what this matcher used to implement: "any one
-    ///   character", which makes the same `v1.?` match `v1.0`.
-    ///
-    /// Neither is implemented now. The first would make the pattern language
-    /// half a regular expression — and `+`, its other half, was refused by name
-    /// one card earlier (card_61e3349073d7). The second is the one that shipped,
-    /// and it is the reason this card exists: the divergence runs both ways, and
-    /// the expensive direction is the wide one, where `release?/**` selected
-    /// `releaseX/**` and ran a job on a branch nobody named. So `?` is refused,
-    /// like the other two, and `\?` is the way to a name that carries one.
+    /// `?` implements GitHub's filter dialect ("zero or one of the preceding
+    /// character") and never the shell-glob meaning ("any one character").
     #[test]
-    fn both_meanings_of_a_question_mark_are_named_and_neither_is_implemented() {
-        // The refusal quotes GitHub's meaning, so the author reading it learns
-        // what their pattern would have meant on the engine they copied it from.
+    fn question_mark_follows_github_dialect_and_not_shell_glob() {
         let workflow = GiteaWorkflow::parse(
             "on:\n  push:\n    branches:\n      - 'v1.?'\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
         )
-        .expect("the pattern parses; the validator judges it");
-        let error = workflow
+        .expect("parse");
+        workflow
             .validate_supported_triggers()
-            .expect_err("`?` is not this engine's, so it is refused rather than given a meaning")
-            .to_string();
-        for needle in [
-            "push.branches",
-            "v1.?",
-            "`?`",
-            "zero or one of the character before it",
-            "any one character",
-            "\\?",
-        ] {
-            assert!(error.contains(needle), "missing {needle:?}: {error}");
-        }
+            .expect("`v1.?` is valid in GitHub's filter dialect");
 
-        // And the matcher agrees with the refusal's promise: a `?` that never
-        // reaches the validator is the literal character, not either meaning.
-        assert!(match_glob("v1.?", "v1.?"), "the literal arm still matches");
+        assert!(match_glob("v1", "v1.?"), "`?` makes `.` optional");
+        assert!(match_glob("v1.", "v1.?"), "`?` matches one `.`");
         assert!(
             !match_glob("v1.0", "v1.?"),
-            "the shell-glob meaning is gone: `?` no longer stands for any one character"
+            "`?` does not stand for any one character"
         );
         assert!(
-            !match_glob("v1", "v1.?"),
-            "GitHub's meaning is not implemented either: `?` does not make `.` optional"
+            !match_glob("v1.?", "v1.?"),
+            "unescaped `?` is a quantifier, not a literal"
         );
         assert!(
             !match_path_pattern("releaseX/deploy.sh", "release?/**"),
-            "the wide direction that ran a job on an unnamed branch is closed"
+            "`release?/**` must never match `releaseX/deploy.sh`"
         );
     }
 
@@ -11253,6 +11149,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let job = workflow
             .to_ci_config(&ctx)
@@ -12216,6 +12113,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let cache = ci.jobs["test"].cache.as_ref().unwrap();
         assert_eq!(cache.key, "build-${CI_SHA}");
@@ -12290,6 +12188,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         assert!(ci.jobs["shared/build"]
             .script
@@ -12384,6 +12283,7 @@ jobs:
             event_schedule: None,
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         });
         assert_eq!(ci.jobs["test"].allow_failure, Some(true));
         assert_eq!(ci.jobs["test"].timeout_seconds, Some(180));
@@ -12401,6 +12301,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         assert_eq!(
             ci.jobs["test"].condition.as_deref(),
@@ -12604,6 +12505,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         let job = ci.jobs.get("build").unwrap();
@@ -12635,6 +12537,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         let job = ci.jobs.get("build").unwrap();
@@ -12673,6 +12576,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         assert_eq!(ci.jobs.len(), 3);
@@ -12730,6 +12634,7 @@ jobs:
             event_schedule: None,
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         };
         let unguarded = workflow("buidl").to_ci_config(&ctx);
         assert_eq!(unguarded.jobs["build"].stage.as_deref(), Some("stage-0"));
@@ -12880,6 +12785,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         let cc = ci.concurrency.as_ref().unwrap();
@@ -12929,6 +12835,7 @@ jobs:
             event_schedule: None,
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         });
         let job = ci.jobs.get("test").unwrap();
         let names = crate::expand_matrix("test", job, &Budget::default())
@@ -13200,6 +13107,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let script = ci.jobs["build"].script.join("\n");
 
@@ -13449,6 +13357,7 @@ mod schedule_tests {
             event_schedule: Some("0 3 * * *".into()),
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         });
         let script = config.jobs["build"].script.join("\n");
         assert!(

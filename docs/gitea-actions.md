@@ -279,6 +279,7 @@ jobs:
 | `push` | A push to the repository. |
 | `pull_request` | A pull request opened, updated or reopened. |
 | `merge_group` | The merge queue's speculative merge. |
+| `release` | A release published directly or transitioned from draft to published. See [Release runs](#release-runs). |
 | `workflow_dispatch` | The Run button, or the API. |
 | `schedule` | A tick of one of its `- cron:` entries. See [Scheduled runs](#scheduled-runs). |
 | `workflow_call` | Nothing — it declares the file *callable* by another workflow. See [Reusable workflows](#reusable-workflows). |
@@ -301,9 +302,50 @@ Refusing beats accepting here. A workflow declaring an event nobody emits parses
 perfectly and then never runs, and "my CI is silent" is a much worse thing to
 debug than a named error at push time.
 
+### Release runs
+
+`on: release` runs when a release is published — either directly (`POST /releases`
+with `is_draft: false`) or when a draft transitions to published (`PATCH
+/releases/{id}` with `is_draft: false`). Saving a draft, editing an already
+published release, deleting a release, and importing releases do not trigger it.
+
+```yaml
+name: Publish
+on:
+  release:
+    types: [published]
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make publish
+```
+
+- **Activity types.** GitHub defines seven `release` types: `published`,
+  `unpublished`, `created`, `edited`, `deleted`, `prereleased` and `released`.
+  Plombir Git accepts bare `on: release` and any non-empty subset of
+  `published`, `created`, `released` and `prereleased`, firing at most once per
+  publication:
+  - direct non-prerelease publish matches `published`, `created` and `released`;
+  - direct pre-release publish matches `published`, `created` and `prereleased`;
+  - draft → published (non-prerelease) matches `published` and `released`;
+  - draft → published (pre-release) matches `published` only.
+  `unpublished`, `edited` and `deleted` are refused by name, and ref/path filter
+  keys (`branches`, `tags`, `paths`) are refused under `release:`.
+- **Commit, ref, permissions and secrets.** The workflow is read from the commit
+  the release's tag points to (peeling annotated tags to their commit), with
+  `GITHUB_SHA` set to that commit and `GITHUB_REF` set to `refs/tags/<tag>`.
+  Publishing a release enforces the same write permissions, tag-protection rules
+  and token ref scope as pushing the tag, and the run receives the same
+  repository secrets as a tag push.
+- **Two events when creating a tag.** Publishing a release whose tag did not yet
+  exist creates the tag and emits both a `push` event for the tag and a `release`
+  event — two separate events, as on GitHub.
+
 ### Events GitHub has and Plombir Git does not
 
-GitHub starts a workflow for many more events: `release`, `issues`, `deployment`,
+GitHub starts a workflow for many more events: `issues`, `deployment`,
 `workflow_run`, `pull_request_target`, `repository_dispatch` and the others of
 [its list](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows).
 Nothing here emits them, and a file that names one is no mistake:
@@ -314,8 +356,8 @@ on:
   push:
     tags:
       - 'v*'
-  release:
-    types: [published]
+  deployment:
+    types: [created]
   pull_request_target:
     branches:
       - main
@@ -474,16 +516,39 @@ An event that changes more paths than the server compares (200 000, see
 [Large changes](features.md#large-changes)) runs the workflow whatever its path
 filters say.
 
-Anything else under an event — `types`, `branches_ignore` with an underscore, a
-misspelling — is refused with the supported six listed. `types:` in particular
-is worth calling out: it is the most-copied Actions key that does not exist
-here, and a `pull_request` restricted to `types: [opened]` would otherwise look
-like a filter that silently did nothing.
+Anything else under an event — `branches_ignore` with an underscore, a
+misspelling, or `types:` on a trigger that does not accept it — is refused with
+the supported keys listed.
 
-Patterns are globs, on refs and on paths alike: `*` matches within one segment,
-`**` crosses separators, and `\` makes the next character a literal —
-`a\*b.txt` is the file actually named with a star. Those three plus the leading
-`!` below are the whole vocabulary; every other character stands for itself.
+`pull_request` also accepts `types:` (a string or non-empty list) choosing any
+subset of `opened`, `synchronize` and `reopened` — the three defaults. When
+narrowed (for example `types: [opened, reopened]`), the omitted activity types
+do not trigger the workflow. Other GitHub PR activity types (`closed`,
+`labeled`, `edited`, etc.) are refused by name.
+
+Patterns follow GitHub's Filter Pattern Cheat Sheet, on refs and on paths alike,
+executed by a linear-time matcher without backtracking:
+
+| Metacharacter | Meaning |
+|---------------|---------|
+| `*` | Zero or more characters, not including `/`. |
+| `**` | Zero or more characters, including `/` (`**/` also matches zero directories). |
+| `?` | **Zero or one of the preceding character or `[…]` class** — not "any one character". |
+| `+` | One or more of the preceding character or `[…]` class. |
+| `[…]` | One non-`/` character from the listed characters or inclusive ranges (`[0-9]`, `[a-z]`, `[A-Z]`). |
+| `\` | Escapes the next character as a literal (`\*`, `\+`, `\?`, `\[`, `\!`, `\\`). |
+
+```yaml
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make release
+```
 
 A pattern may open with `!` to exclude, and the list is read **in order**: a
 plain pattern selects, a `!` pattern deselects what an earlier one selected, and
@@ -503,8 +568,8 @@ jobs:
       - run: make check
 ```
 
-Three spellings of `!` cannot carry that meaning, and each is refused by name
-rather than quietly matched as a literal:
+Malformed filter patterns are refused by name rather than matched quietly as
+literals:
 
 - A list of nothing but negations — `branches: ['!main']`. Nothing is ever
   selected for `!` to subtract from, so the workflow would run on no branch at
@@ -512,28 +577,16 @@ rather than quietly matched as a literal:
 - `!` inside `branches-ignore`, `tags-ignore` or `paths-ignore`. Those keys are
   an exclusion already.
 - A pattern ending in a lone `\`, which has nothing left to escape.
-
-Three more characters carry a meaning in GitHub's filter dialect that this
-matcher does not implement, and the reason is the same for all three: that
-dialect is not a glob but half a regular expression, in which `+`, `?` and `[…]`
-quantify or enumerate the character *before* them rather than standing for one
-of their own.
-
-| Character | What GitHub's cheat sheet means by it |
-|-----------|---------------------------------------|
-| `+` | One or more of the character before it. |
-| `?` | **Zero or one of the character before it** — not "any one character". |
-| `[…]` | One character from the set or range in the brackets. |
-
-A pattern using any of them is refused by name, rather than matched byte for
-byte and quietly selecting no tag anybody pushes:
+- An unclosed `[`, empty `[]`, reversed range (`[9-0]`), `/` inside `[…]`,
+  character-class negation (`[^…]` / `[!…]`), or `+`/`?` with no preceding
+  character or `[…]` class to quantify (such as `+foo`, `?foo`, `a++`, `c++/**`).
 
 <!-- example: refused -->
 ```yaml
 on:
   push:
     tags:
-      - 'v1.[0-9]'
+      - 'v1.[9-0]'
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -541,31 +594,9 @@ jobs:
       - run: make release
 ```
 
-`?` is the one worth reading twice, because until it was refused it was the
-only one that did something. This matcher used to read it as a shell glob does
-— "any one character" — so `v1.?` selected `v1.0` here and `v1` or `v1.` on
-GitHub, and, in the direction that actually costs something, `release?/**`
-selected `releaseX/**`: a run on a branch the author never named. One spelling
-meaning two different things on two engines is worse than a spelling that is
-refused, so it is now refused.
-
-<!-- example: refused -->
-```yaml
-on:
-  push:
-    branches:
-      - 'release?/**'
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - run: make deploy
-```
-
-That refusal costs the patterns which used `+`, `?` or `[` as an ordinary
-character, and the escape is the way back: `c\+\+/**` is everything under a
-directory really named `c++`, and `docs/faq\?.md` is the file with a question
-mark in its name.
+To match a literal `+`, `?` or `[`, escape it with `\`: `c\+\+/**` is everything
+under a directory really named `c++`, and `docs/faq\?.md` is the file with a
+question mark in its name.
 
 A pattern is at most 256 bytes long, and a longer one is refused by name. The
 cost of matching grows with the length of the pattern, and a push asks every
@@ -600,7 +631,7 @@ jobs:
 |-----|------|---------|
 | `description` | string | Shown to whoever fills the form. |
 | `required` | bool | A required input with no value refuses the run. |
-| `type` | string | **Required.** See the table below. |
+| `type` | string | Defaults to `string` on `workflow_dispatch`; **required** on `workflow_call`. See the table below. |
 | `default` | string, number or bool | Must have the declared type, and be one of `options` for a `choice`. |
 | `options` | list of strings | **Required** for `choice`, and refused for every other type. Must be non-empty and free of duplicates. |
 
@@ -1750,6 +1781,30 @@ contexts.
 | `github.head_ref` | `${CI_HEAD_REF}` — the branch a pull request comes from; empty for any other event. |
 | `github.base_ref` | `${CI_BASE_REF}` — the branch a pull request targets; empty for any other event. |
 | `runner.os` | `${RUNNER_OS}` — `Linux` (including inside Linux containers), `macOS`, or `Windows`. |
+| `github.event.action` | `${CI_EVENT_ACTION}` — activity type (`opened`, `synchronize`, `reopened`, `published`, …); empty when the event has none. |
+| `github.event.repository.full_name` | `${CI_EVENT_REPO_FULL_NAME}` — `<owner>/<name>` of the repository. |
+| `github.event.pull_request.number` | `${CI_EVENT_PR_NUMBER}` — PR number (numeric in `if:` conditions). |
+| `github.event.pull_request.title` | `${CI_EVENT_PR_TITLE}` — PR title (passed as data, never shell code). |
+| `github.event.pull_request.body` | `${CI_EVENT_PR_BODY}` — PR description (truncated at 16 KiB, passed as data). |
+| `github.event.pull_request.draft` | `${CI_EVENT_PR_DRAFT}` — whether the PR is a draft (boolean in `if:` conditions). |
+| `github.event.pull_request.state` | `${CI_EVENT_PR_STATE}` — PR state (`open`, `closed`, `merged`). |
+| `github.event.pull_request.head.ref` | `${CI_EVENT_PR_HEAD_REF}` — PR source branch name. |
+| `github.event.pull_request.head.sha` | `${CI_EVENT_PR_HEAD_SHA}` — PR head commit SHA. |
+| `github.event.pull_request.head.repo.full_name` | `${CI_EVENT_PR_HEAD_REPO_FULL_NAME}` — source repository `<owner>/<name>` for same-repo and public-fork PRs; empty (`null` in `$GITHUB_EVENT_PATH`) for private or deleted forks. |
+| `github.event.pull_request.base.ref` | `${CI_EVENT_PR_BASE_REF}` — PR target branch name. |
+| `github.event.pull_request.base.sha` | `${CI_EVENT_PR_BASE_SHA}` — PR base branch commit SHA. |
+| `github.event.pull_request.base.repo.full_name` | `${CI_EVENT_PR_BASE_REPO_FULL_NAME}` — target repository `<owner>/<name>`. |
+| `github.event.pull_request.user.login` | `${CI_EVENT_PR_USER_LOGIN}` — PR author's username. |
+| `github.event.head_commit.id` | `${CI_EVENT_HEAD_COMMIT_ID}` — pushed head commit SHA. |
+| `github.event.head_commit.message` | `${CI_EVENT_HEAD_COMMIT_MESSAGE}` — pushed head commit message (truncated at 16 KiB, passed as data). |
+| `github.event.before` | `${CI_EVENT_BEFORE}` — previous ref SHA on `push` (all zeros for a new ref). |
+| `github.event.after` | `${CI_EVENT_AFTER}` — new ref SHA on `push`. |
+| `github.event.ref` | `${CI_EVENT_REF}` — full ref name (`refs/heads/…`, `refs/tags/…`) for `push` / `workflow_dispatch`. |
+| `github.event.release.tag_name` | `${CI_EVENT_RELEASE_TAG_NAME}` — release tag name. |
+| `github.event.release.name` | `${CI_EVENT_RELEASE_NAME}` — release title (passed as data). |
+| `github.event.release.body` | `${CI_EVENT_RELEASE_BODY}` — release notes (truncated at 16 KiB, passed as data). |
+| `github.event.release.draft` | `${CI_EVENT_RELEASE_DRAFT}` — whether the release is a draft (boolean in `if:` conditions). |
+| `github.event.release.prerelease` | `${CI_EVENT_RELEASE_PRERELEASE}` — whether the release is a pre-release (boolean in `if:` conditions). |
 | `env.NAME` | The variable's value where the step stands: the step's own `env:`, then what an earlier step wrote to `$GITHUB_ENV`, then the workflow's `env:` maps — the job's over the workflow's over the container's. |
 | `secrets.NAME` | The secret: the environment's value when the job declares an environment that sets the name, the repository-wide one otherwise. Naming it is also what gives the step — and the job — the secret at all (see [Composite actions](#composite-actions)). |
 | `matrix.NAME` | The variant's coordinate. |
@@ -1760,6 +1815,15 @@ contexts.
 secret called `INPUT_<NAME>` or `EVENT_INPUT_<NAME>`: a job that names both reads
 each where it names it. A script's own `$MATRIX_DB` is the secret there, in the
 steps that name it, and nothing when nobody has set the secret.
+
+**`$GITHUB_EVENT_PATH`** points to `event.json` in the job's step directory on
+both the embedded runner and `plombir-git-runner`. It carries the exact same
+fields shown in the `github.event.*` rows above (`action`, `repository`,
+`pull_request`, `head_commit`, `before`, `after`, `ref`, `release`, `schedule`,
+`inputs`), with untrusted strings passed strictly as data (never raw shell code)
+and `pull_request.head.repo` set to `null` for private or deleted forks. Any
+other `github.event.*` expression outside that table is refused by name when
+the workflow is read.
 
 **Between steps**, the runner resolves `steps.*` and `needs.*` — see
 [Outputs](#outputs).

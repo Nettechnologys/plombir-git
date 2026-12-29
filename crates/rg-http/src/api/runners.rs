@@ -172,6 +172,11 @@ pub struct PollJobResponse {
     /// the job, and a cache past it is not saved. A runner that does not read
     /// this sends up to 1 GiB, and what is over the limit is answered `413`.
     archive_max_bytes: Option<u64>,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` (`event.json`).
+    /// Absent for older jobs or native runs; older runners ignore unknown fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    event: Option<serde_json::Value>,
 }
 
 /// The job context as `pipeline_jobs.job_context` stores it.
@@ -195,6 +200,8 @@ struct StoredJobContext {
     actions: Vec<serde_json::Value>,
     #[serde(default)]
     settled_actions: Option<StoredSettledActions>,
+    #[serde(default)]
+    event: Option<serde_json::Value>,
 }
 
 /// The cache and the artifact of a job whose runner decides `actions` itself,
@@ -2749,6 +2756,9 @@ async fn prepare_dispatch(
         &mut variables,
     )
     .await?;
+    for (name, value) in rg_core::ci::env_vars_from_event(context.event.as_ref()) {
+        variables.insert(name.to_string(), serde_json::json!(value));
+    }
 
     let encrypted_mask = match encrypt_job_mask(state, &mask_secrets) {
         Ok(snapshot) => snapshot,
@@ -2861,6 +2871,7 @@ async fn prepare_dispatch(
         timeout: rg_core::ci::dispatched_job_timeout_secs(timeout_secs),
         egress: agent.as_ref().map(|agent| agent.egress.clone()),
         archive_max_bytes: state.storage_limits.ci_archive_max_bytes,
+        event: context.event,
     };
     Ok((resp, encrypted_mask, agent.map(|agent| agent.token)))
 }

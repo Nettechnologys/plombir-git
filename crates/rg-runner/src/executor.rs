@@ -887,6 +887,7 @@ mod tests {
             repository_id: None,
             tool_cache_default_ref: None,
             archive_max_bytes: None,
+            event: None,
         };
         let cache = resolved_cache(&job, &[("CI_SHA".into(), "abc".into())])
             .unwrap()

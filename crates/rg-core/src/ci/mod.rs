@@ -3,6 +3,7 @@
 pub mod cron;
 pub mod embedded_runners;
 pub mod environment_url;
+pub mod event_payload;
 pub mod log_write_queue;
 mod push_limit;
 pub mod schedule;
@@ -165,6 +166,17 @@ pub fn ensure_dispatch_inputs_fit(
     )))
 }
 
+/// The event name a published release pipeline is created under.
+pub const RELEASE_EVENT: &str = "release";
+
+/// Activity types satisfied by a single release publication (comma-separated
+/// for matching against `release.types:` while emitting one pipeline; the first
+/// token is the primary `github.event.action`).
+pub const RELEASE_ACTION_DIRECT: &str = "published,created,released";
+pub const RELEASE_ACTION_DIRECT_PRERELEASE: &str = "published,created,prereleased";
+pub const RELEASE_ACTION_FROM_DRAFT: &str = "published,released";
+pub const RELEASE_ACTION_FROM_DRAFT_PRERELEASE: &str = "published";
+
 /// Every event a pipeline may be created under.
 ///
 /// The vocabulary is `Workflow::matches_event`'s, not this list's — the list
@@ -174,10 +186,11 @@ pub fn ensure_dispatch_inputs_fit(
 /// producers have already made exactly that mistake (`suggestion`, `manual`,
 /// `retry`), and each failed the same way: a workflow file that is perfectly
 /// valid, and no pipeline.
-pub const PIPELINE_EVENTS: [&str; 5] = [
+pub const PIPELINE_EVENTS: [&str; 6] = [
     "push",
     crate::pull_request::ci::PULL_REQUEST_EVENT,
     "merge_group",
+    RELEASE_EVENT,
     WORKFLOW_DISPATCH_EVENT,
     SCHEDULE_EVENT,
 ];
@@ -194,6 +207,7 @@ pub const PIPELINE_EVENTS: [&str; 5] = [
 pub const AGENT_RUN_EVENT: &str = rg_db::ops::pipeline_ops::AGENT_RUN_TRIGGER;
 
 /// How both runners say a job outran its time limit (`rg_process`).
+pub use rg_process::event_context::env_vars_from_event;
 pub use rg_process::live_log::{LIVE_LOG_IS_FULL, MAX_LIVE_LOG_BYTES};
 pub use rg_process::{job_timed_out_message, JOB_TIMED_OUT_PREFIX};
 
@@ -400,7 +414,7 @@ impl NoMatchingCiJobs {
 /// Both the embedded runner and the external-runner API inject this vocabulary.
 /// Keeping one list prevents a new built-in from being protected on one path
 /// while a user-controlled value can still replace it on the other.
-pub const BUILTIN_CI_VARIABLES: [&str; 16] = rg_process::job_environment::RUNNER_OWNED_VARIABLES;
+pub const BUILTIN_CI_VARIABLES: [&str; 40] = rg_process::job_environment::RUNNER_OWNED_VARIABLES;
 
 /// What the jobs and the calls a job needs left, by the alias it reads them with.
 /// The inner `Err` is why what a call left cannot be read.
@@ -650,6 +664,10 @@ pub struct TriggerPipelineParams<'a> {
     pub commit_sha: &'a str,
     pub ref_name: &'a str,
     pub trigger_type: &'a str,
+    /// Optional activity type within `trigger_type` (e.g. `opened`,
+    /// `synchronize`, `reopened` for `pull_request`). `None` matches any
+    /// accepted activity type of the trigger.
+    pub event_action: Option<&'a str>,
     /// Branch the event targets, for the workflow formats that filter on it.
     ///
     /// A `branches:` filter under `on: pull_request` applies to the PR's **base**
@@ -770,6 +788,9 @@ pub struct WorkflowEventQuery<'a> {
     pub repo_path: &'a Path,
     pub commit_sha: &'a str,
     pub event: &'a str,
+    /// Optional activity type within `event` (e.g. `opened`, `synchronize`,
+    /// `reopened`). `None` matches any accepted `types:` declaration.
+    pub event_action: Option<&'a str>,
     pub ref_name: &'a str,
     /// See [`TriggerPipelineParams::base_branch`].
     pub base_branch: Option<&'a str>,
@@ -784,6 +805,7 @@ pub struct OwnedWorkflowEventQuery {
     pub repo_path: std::path::PathBuf,
     pub commit_sha: String,
     pub event: String,
+    pub event_action: Option<String>,
     pub ref_name: String,
     pub base_branch: Option<String>,
     pub previous_sha: Option<String>,
@@ -795,6 +817,7 @@ impl OwnedWorkflowEventQuery {
             repo_path: query.repo_path.to_path_buf(),
             commit_sha: query.commit_sha.to_string(),
             event: query.event.to_string(),
+            event_action: query.event_action.map(str::to_string),
             ref_name: query.ref_name.to_string(),
             base_branch: query.base_branch.map(str::to_string),
             previous_sha: query.previous_sha.map(str::to_string),
@@ -806,6 +829,7 @@ impl OwnedWorkflowEventQuery {
             repo_path: &self.repo_path,
             commit_sha: &self.commit_sha,
             event: &self.event,
+            event_action: self.event_action.as_deref(),
             ref_name: &self.ref_name,
             base_branch: self.base_branch.as_deref(),
             previous_sha: self.previous_sha.as_deref(),

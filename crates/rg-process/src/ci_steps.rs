@@ -517,6 +517,9 @@ pub struct JobSupport<'a> {
     /// `HOME` in a container, for what the job was handed with. One of the
     /// `built_in` actions may ask for the workspace too.
     pub home: ContainerHome,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` (`event.json`).
+    /// `None` writes `{}`.
+    pub event: Option<&'a serde_json::Value>,
 }
 
 impl JobSupport<'_> {
@@ -1602,6 +1605,7 @@ pub fn step_condition_context(env: &[(String, String)]) -> HashMap<String, Strin
         ("github.base_ref".to_string(), value("CI_BASE_REF")),
         ("runner.os".to_string(), runner_os),
     ]);
+    crate::event_context::insert_step_condition_entries(&mut context, env);
     for (name, value) in env {
         if !reserved_for_the_runner(name) && !matches!(name.as_str(), "LANG") {
             context.insert(format!("env.{name}"), value.clone());
@@ -1749,7 +1753,13 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
     let uncut = run.support.uncut.cloned();
     let uncut = uncut.unwrap_or_else(|| Uncut::of_variables(run.job_env));
     printed.steps_begin(run.mask.clone(), uncut);
-    if let Err(error) = Directory::open(run.temp).and_then(|temp| temp.create(EVENT_FILE, b"{}")) {
+    let event_bytes = match run.support.event {
+        Some(payload) => serde_json::to_vec_pretty(payload).unwrap_or_else(|_| b"{}".to_vec()),
+        None => b"{}".to_vec(),
+    };
+    if let Err(error) =
+        Directory::open(run.temp).and_then(|temp| temp.create(EVENT_FILE, &event_bytes))
+    {
         tracing::warn!(%error, "could not write the job's event file");
     }
 
@@ -3943,6 +3953,10 @@ pub struct JobContext {
     /// among the actions the two differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_actions: Option<SettledActions>,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` (`event.json`)
+    /// and projected into `CI_EVENT_*` runner-owned variables by both runners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<serde_json::Value>,
 }
 
 /// The name the job's `environment.url` has among its outputs: a runner of any

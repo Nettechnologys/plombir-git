@@ -87,7 +87,7 @@ impl StartedBy {
 
     pub(crate) fn is(&self, event: &str) -> bool {
         match self {
-            Self::Unsaid => event != PULL_REQUEST_EVENT,
+            Self::Unsaid => EVENTS.contains(&event) && event != PULL_REQUEST_EVENT,
             Self::Named { events, .. } => events.iter().any(|name| name == event),
         }
     }

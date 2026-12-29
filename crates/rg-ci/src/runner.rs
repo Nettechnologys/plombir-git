@@ -2427,12 +2427,13 @@ impl PipelineRunner {
             None
         };
         let (job_environment, secret_values, ignored_variables, egress) = self
-            .job_environment(
+            .job_environment_with_event(
                 ci_job_token.as_deref(),
                 variables,
                 environment_id,
                 job_context.secrets.as_ref(),
                 token_scopes,
+                job_context.event.as_ref(),
             )
             .await?;
         // The row says what a runner takes that decides no action itself.
@@ -3042,6 +3043,7 @@ impl PipelineRunner {
                 live: Some(&live),
                 uncut: Some(&uncut),
                 home,
+                event: job_context.event.as_ref(),
             },
             &mut reporter,
         );
@@ -3319,6 +3321,7 @@ impl PipelineRunner {
         Ok((exit_code, log))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn job_environment(
         &self,
         ci_job_token: Option<&str>,
@@ -3326,6 +3329,26 @@ impl PipelineRunner {
         environment_id: Option<i64>,
         secret_scope: Option<&std::collections::BTreeSet<String>>,
         token_scopes: &str,
+    ) -> Result<JobEnvironment> {
+        self.job_environment_with_event(
+            ci_job_token,
+            variables,
+            environment_id,
+            secret_scope,
+            token_scopes,
+            None,
+        )
+        .await
+    }
+
+    async fn job_environment_with_event(
+        &self,
+        ci_job_token: Option<&str>,
+        variables: Option<&str>,
+        environment_id: Option<i64>,
+        secret_scope: Option<&std::collections::BTreeSet<String>>,
+        token_scopes: &str,
+        event: Option<&serde_json::Value>,
     ) -> Result<JobEnvironment> {
         let pipeline = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
             .await?
@@ -3398,6 +3421,9 @@ impl PipelineRunner {
         );
         env.insert("CI_HEAD_REF".into(), head_ref.to_string());
         env.insert("CI_BASE_REF".into(), base_ref.to_string());
+        for (name, value) in rg_process::event_context::env_vars_from_event(event) {
+            env.insert(name.to_string(), value);
+        }
         let (repository_owner, repository_name) =
             rg_core::repo::service::repository_identity(&self.db, pipeline.repo_id).await?;
         env.insert(

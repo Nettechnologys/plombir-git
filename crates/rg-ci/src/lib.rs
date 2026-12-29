@@ -34,6 +34,7 @@ pub mod actions;
 mod budget;
 pub mod condition;
 pub mod config;
+mod filter_pattern;
 pub mod gitea_actions;
 #[cfg(test)]
 mod job_group_tests;
@@ -51,6 +52,7 @@ mod refused_workflow_tests;
 pub mod runner;
 #[cfg(test)]
 mod skipped_pipeline_tests;
+mod trigger_rules;
 
 use crate::budget::Budget;
 use crate::job_row::{JobRow, Start};
@@ -571,6 +573,7 @@ async fn enqueue_agent_run_with_engine(
         head_branch: None,
         previous_sha: None,
         schedule: None,
+        event_payload: None,
         config: &config,
     };
     let pipeline_id =
@@ -801,6 +804,7 @@ mod engine_ci_config_gate_tests {
                     repo_path: repo.path(),
                     commit_sha: &sha,
                     event: "push",
+                    event_action: None,
                     ref_name: "refs/heads/main",
                     base_branch: None,
                     previous_sha: None,
@@ -1072,6 +1076,7 @@ async fn trigger_pipeline_sent_by_with_engine(
         commit_sha,
         ref_name,
         trigger_type,
+        event_action,
         base_branch,
         head_branch,
         previous_sha,
@@ -1104,6 +1109,25 @@ async fn trigger_pipeline_sent_by_with_engine(
         .as_ref()
         .map(|(owner, name)| (owner.as_str(), name.as_str()))
         .unwrap_or(("", ""));
+    let event_payload = rg_core::ci::event_payload::build_event_payload(
+        &rg_core::ci::event_payload::EventPayloadParams {
+            db,
+            repo_path,
+            repo_id,
+            repo_owner: identity_owner,
+            repo_name: identity_name,
+            trigger_type,
+            event_action,
+            ref_name,
+            commit_sha,
+            previous_sha,
+            head_branch,
+            base_branch,
+            schedule_cron: schedule.map(|run| run.cron),
+            dispatch_inputs: inputs,
+        },
+    )
+    .await;
     // Reading the workflows means opening the repository, reading every
     // workflow blob (up to `MAX_WORKFLOW_TOTAL_BYTES`), parsing them and diffing
     // the event's trees for `paths:` — work whose size the pushed content picks.
@@ -1117,6 +1141,7 @@ async fn trigger_pipeline_sent_by_with_engine(
             ref_name.to_string(),
             trigger_type.to_string(),
         );
+        let event_action = event_action.map(str::to_string);
         let base_branch = base_branch.map(str::to_string);
         let head_branch = head_branch.map(str::to_string);
         let previous_sha = previous_sha.map(str::to_string);
@@ -1125,6 +1150,7 @@ async fn trigger_pipeline_sent_by_with_engine(
         let policy = engine.actions_policy().clone();
         let repo_root = repo_root.to_path_buf();
         let vars = variables.as_ref().cloned().unwrap_or_default();
+        let event_payload_for_read = event_payload.clone();
         let lookup_db = db.clone();
         let lookup_root = repo_root.clone();
         let runtime = tokio::runtime::Handle::current();
@@ -1159,6 +1185,7 @@ async fn trigger_pipeline_sent_by_with_engine(
                 &ref_name,
                 WorkflowInvocation {
                     event: &event,
+                    event_action: event_action.as_deref(),
                     base_branch: base_branch.as_deref(),
                     head_branch: head_branch.as_deref(),
                     previous_sha: previous_sha.as_deref(),
@@ -1168,6 +1195,7 @@ async fn trigger_pipeline_sent_by_with_engine(
                         .map(|(workflow, cron)| rg_core::ci::ScheduledRun { workflow, cron }),
                     actions: Some(&loader),
                     vars: Some(&vars),
+                    event_payload: Some(&event_payload_for_read),
                 },
             )
         })
@@ -1205,6 +1233,7 @@ async fn trigger_pipeline_sent_by_with_engine(
     let dispatch_inputs = persisted_dispatch_inputs(trigger_type, inputs)?;
     let (repo_owner, repo_name) = (&repo_owner, &repo_name);
     let dispatch_inputs = dispatch_inputs.as_deref();
+    let event_payload = &event_payload;
     let mut before_concurrency_lock = before_concurrency_lock;
     let mut files_refused = 0;
     let published = loop {
@@ -1321,6 +1350,7 @@ async fn trigger_pipeline_sent_by_with_engine(
                     head_branch: persisted_replay_value(head_branch),
                     previous_sha: persisted_replay_value(previous_sha),
                     schedule,
+                    event_payload: Some(event_payload),
                     config: config_of_run,
                 }
                 .create(&tx)
@@ -1688,6 +1718,9 @@ struct PipelineGraph<'a> {
     /// retry that has to select the same file again, and read by a job
     /// condition as `github.event.schedule`.
     schedule: Option<rg_core::ci::ScheduledRun<'a>>,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` and projected
+    /// into `github.event.*` expressions and conditions.
+    event_payload: Option<&'a serde_json::Value>,
     config: &'a CiConfig,
 }
 
@@ -1780,6 +1813,7 @@ impl PipelineGraph<'_> {
             base_branch,
             head_branch,
             schedule,
+            event_payload,
             config,
             ..
         } = *self;
@@ -1832,6 +1866,7 @@ impl PipelineGraph<'_> {
                 schedule_cron: schedule.map(|run| run.cron),
                 head_ref,
                 base_ref,
+                event_payload,
                 in_place_of: None,
             };
             create_variant_jobs(
@@ -2007,6 +2042,8 @@ struct JobRowContext<'a> {
     /// `github.head_ref` / `github.base_ref` ([`rg_core::ci::pull_request_refs`]).
     head_ref: &'a str,
     base_ref: &'a str,
+    /// The JSON event payload for `github.event.*` conditions and cache sealing.
+    event_payload: Option<&'a serde_json::Value>,
     /// The row the jobs written are made of, if they take the place of one.
     in_place_of: Option<i64>,
 }
@@ -2716,6 +2753,11 @@ impl JobData {
                 variables.remove(name);
                 texts.insert(name.into(), value.to_owned());
             }
+            for (name, value) in rg_process::event_context::env_vars_from_event(rows.event_payload)
+            {
+                variables.remove(name);
+                texts.insert(name.into(), value);
+            }
             let marked = texts
                 .into_iter()
                 .filter(|(name, value)| beside(name) || value.contains(['$', '%']))
@@ -3114,6 +3156,11 @@ pub async fn expand_deferred_matrix(
         pipeline.head_branch.as_deref(),
         pipeline.base_branch.as_deref(),
     );
+    let placeholder_event = placeholder
+        .job_context
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<rg_process::ci_steps::JobContext>(json).ok())
+        .and_then(|ctx| ctx.event);
     let rows = JobRowContext {
         repo_id: pipeline.repo_id,
         repository: RepositoryName {
@@ -3126,6 +3173,7 @@ pub async fn expand_deferred_matrix(
         schedule_cron: pipeline.schedule_cron.as_deref(),
         head_ref,
         base_ref,
+        event_payload: placeholder_event.as_ref(),
         in_place_of: Some(placeholder.id),
     };
     let expanded = rg_db::ops::pipeline_matrix_ops::expand_deferred_job(db, placeholder, |tx| {
@@ -5263,6 +5311,7 @@ fn job_condition_context(
         ("github.head_ref".into(), head_ref.to_string()),
         ("github.base_ref".into(), base_ref.to_string()),
     ]);
+    rg_process::event_context::insert_condition_entries(&mut context, rows.event_payload);
     for (name, value) in variables {
         context.insert(format!("env.{name}"), value.clone());
     }
@@ -5908,6 +5957,7 @@ pub struct RepositoryName<'a> {
 #[derive(Clone, Copy)]
 struct WorkflowInvocation<'a> {
     event: &'a str,
+    event_action: Option<&'a str>,
     base_branch: Option<&'a str>,
     /// See [`rg_core::ci::TriggerPipelineParams::head_branch`].
     head_branch: Option<&'a str>,
@@ -5925,6 +5975,9 @@ struct WorkflowInvocation<'a> {
     /// organization's. `None` leaves every `vars.*` for the workflow check to
     /// refuse, which is what a reader with no repository behind it gets.
     vars: Option<&'a std::collections::BTreeMap<String, String>>,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` and projected
+    /// into `github.event.*` expressions and conditions.
+    event_payload: Option<&'a serde_json::Value>,
 }
 
 /// Read CI configuration from the repo at the given commit.
@@ -5970,6 +6023,7 @@ fn read_ci_config(
         ref_name,
         WorkflowInvocation {
             event,
+            event_action: None,
             base_branch,
             head_branch: None,
             previous_sha,
@@ -5977,6 +6031,7 @@ fn read_ci_config(
             schedule: None,
             actions: None,
             vars: None,
+            event_payload: None,
         },
     )
 }
@@ -6705,13 +6760,20 @@ fn try_read_gitea_workflows(
         event_schedule: scheduled.map(|run| run.cron.to_string()),
         head_ref: head_ref.to_string(),
         base_ref: base_ref.to_string(),
+        event_payload: invocation.event_payload.cloned(),
     };
     let mut budget = Budget::default();
     for (name, mut workflow) in workflows {
         // Check if this workflow should be triggered
         let triggered = match scheduled {
             Some(run) => name == run.workflow && workflow.matches_schedule(run.cron),
-            None => workflow.matches_event(invocation.event, ref_name, &match_branch, &changed),
+            None => workflow.matches_event_action(
+                invocation.event,
+                invocation.event_action,
+                ref_name,
+                &match_branch,
+                &changed,
+            ),
         };
         if !triggered {
             notes.retain(|note| note.file != name);
@@ -7198,6 +7260,7 @@ fn would_start_pipeline(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<bo
         query.ref_name,
         WorkflowInvocation {
             event: query.event,
+            event_action: query.event_action,
             base_branch: query.base_branch,
             head_branch: None,
             previous_sha: query.previous_sha,
@@ -7205,6 +7268,7 @@ fn would_start_pipeline(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<bo
             schedule: None,
             actions: None,
             vars: None,
+            event_payload: None,
         },
     )
     .and_then(|mut config| select_jobs_for_ref(&mut config, query.ref_name));
@@ -7251,6 +7315,7 @@ fn workflow_matches_event_at(
         repo_path,
         commit_sha,
         event,
+        event_action: None,
         ref_name,
         base_branch,
         previous_sha: None,
@@ -7262,6 +7327,7 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
         repo_path,
         commit_sha,
         event,
+        event_action,
         ref_name,
         base_branch,
         previous_sha,
@@ -7295,7 +7361,7 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
         workflows, refused, ..
     } = parse_gitea_workflows(&sources);
     let selects = |(_, workflow): &(String, gitea_actions::GiteaWorkflow)| {
-        workflow.matches_event(event, ref_name, &match_branch, &changed)
+        workflow.matches_event_action(event, event_action, ref_name, &match_branch, &changed)
     };
     if workflows.iter().any(selects) {
         return Ok(true);
@@ -7837,6 +7903,7 @@ mod matrix_tests {
             head_ref: "",
             base_ref: "",
             in_place_of: None,
+            event_payload: None,
         };
         let error = with_actions_of_variant(&rows, &job, &variants[0])
             .expect_err("the condition names a context nobody has");
@@ -7870,6 +7937,7 @@ mod matrix_tests {
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let job = &config.jobs["test"];
         let variant = expand_matrix("test", job, &Budget::default())
@@ -8044,6 +8112,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -8163,6 +8232,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/dev",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -8309,6 +8379,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -8503,6 +8574,7 @@ mod matrix_tests {
             commit_sha: sha,
             ref_name: "refs/heads/main",
             trigger_type,
+            event_action: None,
             base_branch: None,
             head_branch: None,
             previous_sha: None,
@@ -10052,6 +10124,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -10195,6 +10268,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "manual",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -10243,6 +10317,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/other",
                 trigger_type: "manual",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -10358,6 +10433,7 @@ mod matrix_tests {
                         commit_sha: &sha,
                         ref_name,
                         trigger_type: "push",
+                        event_action: None,
                         base_branch: None,
                         head_branch: None,
                         previous_sha: None,
@@ -10534,7 +10610,11 @@ mod matrix_tests {
     /// key has to be answered with a value by one of them.
     #[test]
     fn every_condition_key_the_validator_accepts_is_answered_by_both_contexts() {
-        let contexts = |event: &str, schedule: Option<&str>, head: &str, base: &str| {
+        let contexts = |event: &str,
+                        schedule: Option<&str>,
+                        head: &str,
+                        base: &str,
+                        payload: serde_json::Value| {
             let job = job_condition_context(
                 &JobRowContext {
                     repo_id: 1,
@@ -10548,6 +10628,7 @@ mod matrix_tests {
                     schedule_cron: schedule,
                     head_ref: head,
                     base_ref: base,
+                    event_payload: Some(&payload),
                     in_place_of: None,
                 },
                 &std::collections::BTreeMap::new(),
@@ -10563,14 +10644,81 @@ mod matrix_tests {
                     event_schedule: schedule.map(str::to_string),
                     head_ref: head.into(),
                     base_ref: base.into(),
+                    event_payload: Some(payload),
                 },
                 &std::collections::HashMap::new(),
             );
             [("job", job), ("step", step)]
         };
         let runs = [
-            contexts("schedule", Some("0 3 * * *"), "", ""),
-            contexts("pull_request", None, "feature", "main"),
+            contexts(
+                "schedule",
+                Some("0 3 * * *"),
+                "",
+                "",
+                serde_json::json!({
+                    "schedule": "0 3 * * *",
+                    "repository": { "full_name": "acme/api" },
+                }),
+            ),
+            contexts(
+                "pull_request",
+                None,
+                "feature",
+                "main",
+                serde_json::json!({
+                    "action": "opened",
+                    "repository": { "full_name": "acme/api" },
+                    "pull_request": {
+                        "number": 7,
+                        "title": "Add feature",
+                        "body": "Details",
+                        "draft": false,
+                        "state": "open",
+                        "head": {
+                            "ref": "feature",
+                            "sha": "111",
+                            "repo": { "full_name": "acme/api" },
+                        },
+                        "base": {
+                            "ref": "main",
+                            "sha": "222",
+                            "repo": { "full_name": "acme/api" },
+                        },
+                        "user": { "login": "alice" },
+                    }
+                }),
+            ),
+            contexts(
+                "push",
+                None,
+                "",
+                "",
+                serde_json::json!({
+                    "ref": "refs/heads/main",
+                    "before": "000",
+                    "after": "abc123",
+                    "repository": { "full_name": "acme/api" },
+                    "head_commit": { "id": "abc123", "message": "init" },
+                }),
+            ),
+            contexts(
+                "release",
+                None,
+                "",
+                "",
+                serde_json::json!({
+                    "action": "published",
+                    "repository": { "full_name": "acme/api" },
+                    "release": {
+                        "tag_name": "v1.0.0",
+                        "name": "v1.0.0",
+                        "body": "notes",
+                        "draft": false,
+                        "prerelease": false,
+                    }
+                }),
+            ),
         ];
 
         for key in condition::GITHUB_CONTEXT_KEYS {
@@ -10694,6 +10842,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -11786,6 +11935,7 @@ mod matrix_tests {
                     commit_sha: sha,
                     ref_name: "refs/heads/main",
                     trigger_type: "manual",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -11870,6 +12020,7 @@ mod matrix_tests {
                     commit_sha: sha,
                     ref_name: "refs/heads/main",
                     trigger_type: "manual",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -11972,7 +12123,7 @@ mod matrix_tests {
     #[test]
     fn an_unknown_event_filter_is_reported_with_its_file_and_key() {
         for (event, filter, expected) in [
-            ("pull_request", "types: [labeled]", "pull_request.types"),
+            ("push", "types: [labeled]", "push.types"),
             ("push", "branch: [main]", "push.branch"),
         ] {
             let workflow = format!(
@@ -12032,6 +12183,7 @@ mod matrix_tests {
                     commit_sha: &sha,
                     ref_name: "refs/heads/main",
                     trigger_type: "manual",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -12189,6 +12341,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -12557,6 +12710,7 @@ mod matrix_tests {
                 repo_path: repo.path(),
                 commit_sha: &sha,
                 event: "pull_request",
+                event_action: None,
                 ref_name: "refs/pull/1/head",
                 base_branch: Some("main"),
                 previous_sha: None,
@@ -13511,6 +13665,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -13966,6 +14121,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -13973,6 +14129,7 @@ jobs:
                 schedule: None,
                 actions: None,
                 vars: None,
+                event_payload: None,
             },
         )
         .expect("typed dispatch inputs must reach the committed workflow");
@@ -14010,6 +14167,7 @@ jobs:
                 "refs/heads/main",
                 WorkflowInvocation {
                     event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -14017,6 +14175,7 @@ jobs:
                     schedule: None,
                     actions: None,
                     vars: None,
+                    event_payload: None,
                 },
             )
             .expect_err("an invalid dispatch input must refuse the committed workflow");
@@ -14110,6 +14269,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -14117,6 +14277,7 @@ jobs:
                 schedule: None,
                 actions: None,
                 vars: None,
+                event_payload: None,
             },
         )
         .expect("each workflow must receive its slice of the aggregate map");
@@ -14140,6 +14301,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -14147,6 +14309,7 @@ jobs:
                 schedule: None,
                 actions: None,
                 vars: None,
+                event_payload: None,
             },
         )
         .expect_err("an input declared by no matching workflow must be refused");
@@ -14213,6 +14376,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -14220,6 +14384,7 @@ jobs:
                 schedule: None,
                 actions: None,
                 vars: None,
+                event_payload: None,
             },
         )
         .expect("the compatible aggregate must run both workflows");
@@ -14291,6 +14456,7 @@ jobs:
                 "refs/heads/main",
                 WorkflowInvocation {
                     event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -14298,6 +14464,7 @@ jobs:
                     schedule: None,
                     actions: None,
                     vars: None,
+                    event_payload: None,
                 },
             )
             .expect_err("the real trigger must reject the same aggregate contract");
@@ -14483,6 +14650,7 @@ jobs:
             commit_sha: sha,
             ref_name: "refs/heads/main",
             trigger_type,
+            event_action: None,
             base_branch: None,
             head_branch: None,
             previous_sha: None,
@@ -15113,6 +15281,7 @@ mod trigger_filter_tests {
                 repo_path: temp.path(),
                 commit_sha: sha,
                 event: "push",
+                event_action: None,
                 ref_name,
                 base_branch: None,
                 previous_sha: Some(NEW),
@@ -15581,10 +15750,10 @@ mod trigger_filter_tests {
         );
     }
 
-    /// The other half of that dialect: `?` is refused where the file is read,
-    /// so a ref pattern using it never reaches the matcher at all. A workflow
-    /// whose filters cannot be honoured is not a workflow that selects this
-    /// event (card_eeffc067afdd).
+    /// `?` follows GitHub's filter dialect ("zero or one of the preceding
+    /// character"), NOT the shell glob "any one character"
+    /// (card_eeffc067afdd, card_6192557f2471): `release?/**` matches
+    /// `release/api` and `releas/api`, never `releaseX/api`.
     #[test]
     fn a_ref_pattern_using_a_question_mark_is_not_run_as_a_wildcard() {
         let (temp, sha) = commit_repo(&[(
@@ -15592,12 +15761,49 @@ mod trigger_filter_tests {
             &workflow("  push:\n    branches:\n      - 'release?/**'\n"),
         )]);
 
-        let error =
-            workflow_matches_event_at(temp.path(), &sha, "push", "refs/heads/releaseX/api", None)
-                .expect_err("a filter this engine cannot honour is refused, not silently widened")
-                .to_string();
-        assert!(error.contains("release?/**"), "{error}");
-        assert!(error.contains("`?`"), "{error}");
+        assert!(
+            !workflow_matches_event_at(temp.path(), &sha, "push", "refs/heads/releaseX/api", None)
+                .unwrap(),
+            "`?` must not match an arbitrary character like `X`"
+        );
+        assert!(
+            workflow_matches_event_at(temp.path(), &sha, "push", "refs/heads/release/api", None)
+                .unwrap(),
+            "`?` matches one copy of the preceding `e`"
+        );
+        assert!(
+            workflow_matches_event_at(temp.path(), &sha, "push", "refs/heads/releas/api", None)
+                .unwrap(),
+            "`?` matches zero copies of the preceding `e`"
+        );
+    }
+
+    #[test]
+    fn semver_tag_filter_matches_release_and_skips_rc_with_negation_order() {
+        let (temp, sha) = commit_repo(&[(
+            ".gitea/workflows/release-tag.yml",
+            &workflow(
+                "  push:\n    tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+'\n      - '!v0.*'\n      - 'v0.9.9'\n",
+            ),
+        )]);
+        assert!(
+            workflow_matches_event_at(temp.path(), &sha, "push", "refs/tags/v1.2.3", None).unwrap()
+        );
+        assert!(!workflow_matches_event_at(
+            temp.path(),
+            &sha,
+            "push",
+            "refs/tags/v1.2.3-rc1",
+            None
+        )
+        .unwrap());
+        assert!(
+            !workflow_matches_event_at(temp.path(), &sha, "push", "refs/tags/v0.1.0", None)
+                .unwrap()
+        );
+        assert!(
+            workflow_matches_event_at(temp.path(), &sha, "push", "refs/tags/v0.9.9", None).unwrap()
+        );
     }
 
     #[test]
@@ -15614,11 +15820,11 @@ mod trigger_filter_tests {
         assert!(m("README.md", "**/*.md"));
         assert!(m("src/a/b/c.rs", "src/**/*.rs"));
         assert!(m("exact/path.rs", "exact/path.rs"));
-        // `?` is not a wildcard here and not GitHub's quantifier either — it is
-        // refused where the file is read, and whatever reaches the matcher
-        // without passing that gate is the literal character (card_eeffc067afdd).
-        assert!(m("?.rs", "?.rs"));
+        // `?` at the start of a pattern has no preceding atom and is malformed;
+        // `\?` matches a literal `?`.
+        assert!(!m("?.rs", "?.rs"));
         assert!(!m("a.rs", "?.rs"));
+        assert!(m("?.rs", "\\?.rs"));
         // A backslash makes the next character a literal — GitHub's own escape,
         // and the only way to name a file that carries a metacharacter.
         assert!(m("a*b.txt", "a\\*b.txt"));
@@ -15747,6 +15953,7 @@ mod artifact_publication_tests {
                 commit_sha: sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -16787,6 +16994,7 @@ jobs:
                 "refs/heads/main",
                 WorkflowInvocation {
                     event: "schedule",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -16794,6 +17002,7 @@ jobs:
                     schedule,
                     actions: None,
                     vars: None,
+                    event_payload: None,
                 },
             )
         };
@@ -17065,6 +17274,7 @@ mod step_model_tests {
                 commit_sha: &sha,
                 ref_name: event.ref_name,
                 trigger_type: event.event,
+                event_action: None,
                 base_branch: event.base_branch,
                 head_branch: event.head_branch,
                 previous_sha: None,
@@ -25083,6 +25293,7 @@ mod composite_action_tests {
                 commit_sha: &fixture.sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -26506,6 +26717,7 @@ mod javascript_action_tests {
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let job = &config.jobs["build"];
         let steps = job.steps.clone().unwrap();
@@ -26563,6 +26775,7 @@ mod javascript_action_tests {
                     live: None,
                     uncut: None,
                     home: Default::default(),
+                    event: None,
                 },
                 &mut rg_process::ci_steps::Silent,
             )

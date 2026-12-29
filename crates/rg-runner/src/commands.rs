@@ -1531,6 +1531,7 @@ pub async fn run_jobs_until_shutdown_checking_every(
                                     caches: Some(&caches),
                                     artifacts: Some(&artifacts),
                                     cache_was_there,
+                                    event: job.event.as_ref(),
                                     tool_cache: tool_cache.as_ref().map(|cache| cache.path()),
                                     live: Some(&live),
                                     // The server masks with the secrets among
