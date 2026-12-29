@@ -1423,6 +1423,11 @@ without failing the outer job). If the calling or inner `if:` asks a built-in
 action to run after a job failure (`always()`, `failure()`, `!cancelled()`),
 the workflow is refused by name.
 
+A job with a built-in action that inherits `continue-on-error: true` requires
+runner protocol 13. Older runners pass over that job and receive HTTP 426
+if there is no compatible job to take. Shell-only composites and built-in
+actions without this flag retain their previous protocol requirements.
+
 Inside the action, `${{ inputs.<name> }}` is the value the step gave, and
 `github.action_repository` / `github.action_ref` name the action. The steps run
 in the caller's job, so every other expression means what it means there.
@@ -1458,12 +1463,19 @@ fails the step.
 6; an older runner is not handed such a job (`426`, naming the job), and the
 job waits for one that is.
 
-The calling step's `id` belongs to a final step that evaluates the action's
-`outputs` and reflects whether any inner step failed: if the calling step was
-skipped, `steps.<id>.outcome` is `skipped`; if the action ran and an inner step
-failed, outputs are still written and `steps.<id>.outcome` is `failure` (with
-`conclusion` `success` under `continue-on-error: true`, or `failure` without
-it), matching GitHub.
+The calling step's `id` belongs to the final step that evaluates the action's
+`outputs`. An observer with `if: always()` sees the following when an inner
+step fails and the call has no explicit `if:`.
+
+| Calling step | `steps.<id>.outcome` | `steps.<id>.conclusion` | Outputs |
+|---|---|---|---|
+| Default | `skipped` | `skipped` | Empty. The failure skips the final step under the implicit `success()`. |
+| `continue-on-error: true` | `failure` | `success` | The final step evaluates the declared outputs, including values written before the failure. |
+
+The default row assumes no enclosing call absorbs the failure. In that case
+each inner step and the final step evaluate their own conditions. An explicit
+`always()` can still run after a failure, even if an earlier setup step was
+skipped.
 
 Refused, by name:
 

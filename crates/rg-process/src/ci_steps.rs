@@ -115,8 +115,12 @@ pub const HELD_JOBS_PROTOCOL: u32 = 9;
 /// log.
 pub const BUILT_IN_CONDITIONS_PROTOCOL: u32 = 10;
 
+/// A built-in action under continue-on-error carries a field that older
+/// runners cannot decode. Only jobs with such an action need this protocol.
+pub const BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL: u32 = 13;
+
 /// What this build's runner speaks, and sends with every poll.
-pub const RUNNER_PROTOCOL: u32 = BUILT_IN_CONDITIONS_PROTOCOL;
+pub const RUNNER_PROTOCOL: u32 = BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL;
 
 /// Where a containerised job's workspace is mounted.
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
