@@ -164,6 +164,7 @@ async fn milestone_counts_single_query_and_plans_across_backends() {
         color: Set("#ff0000".to_string()),
         description: Set(None),
         created_at: Set(now),
+        updated_at: Set(now),
     }
     .insert(&db)
     .await

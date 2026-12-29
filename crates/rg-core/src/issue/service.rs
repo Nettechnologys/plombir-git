@@ -400,6 +400,7 @@ async fn spawn_notify_watchers_issue_opened(
 /// `issues_opened_total - issues_closed_total`, which is how an operator reads
 /// the backlog off these two series, wrong by the whole imported history and
 /// permanently so.
+#[cfg(test)]
 pub(crate) async fn insert_with_repo_number(
     db: &DatabaseConnection,
     repo_id: i64,
