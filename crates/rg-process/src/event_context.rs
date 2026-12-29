@@ -13,8 +13,9 @@ use std::collections::HashMap;
 
 /// Maximum byte length of a long free-text event field (`pull_request.body`,
 /// `release.body`, `head_commit.message`) stored in `JobContext.event` and
-/// passed in runner environment variables. Keeps `JobContext` comfortably below
-/// MySQL's 65 535-byte `TEXT` column ceiling and Linux `MAX_ARG_STRLEN`.
+/// passed in runner environment variables. Keeps `JobContext` (stored in
+/// `MEDIUMTEXT` on MySQL) and process environment sizes bounded well below
+/// Linux `MAX_ARG_STRLEN`.
 pub const MAX_EVENT_TEXT_BYTES: usize = 16_384;
 
 /// Maximum byte length of short single-line event fields (`title`, `name`,
@@ -237,20 +238,27 @@ pub fn is_number_key(expression: &str) -> bool {
     field_by_expression(expression).is_some_and(|field| field.kind == EventFieldKind::Number)
 }
 
-/// Truncate `text` to at most `max_bytes` bytes on a valid UTF-8 boundary.
+/// Strip NUL bytes (which cannot be passed to child process environments) and
+/// truncate `text` to at most `max_bytes` bytes on a valid UTF-8 boundary.
 pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
+    let cleaned = if text.contains('\0') {
+        std::borrow::Cow::Owned(text.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    if cleaned.len() <= max_bytes {
+        return cleaned.into_owned();
     }
     let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
+    while end > 0 && !cleaned.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].to_owned()
+    cleaned[..end].to_owned()
 }
 
 /// Extract a scalar string value at `json_path` from `event`, or `""` when
-/// absent or `null`.
+/// absent or `null`. Strips NUL bytes so event values are always safe for
+/// child process environments.
 pub fn extract_field(event: &serde_json::Value, json_path: &[&str]) -> String {
     let mut current = event;
     for segment in json_path {
@@ -261,7 +269,13 @@ pub fn extract_field(event: &serde_json::Value, json_path: &[&str]) -> String {
     }
     match current {
         serde_json::Value::Null => String::new(),
-        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::String(s) => {
+            if s.contains('\0') {
+                s.replace('\0', "")
+            } else {
+                s.clone()
+            }
+        }
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
         _ => String::new(),
@@ -363,5 +377,17 @@ mod tests {
         let s = "привет";
         assert_eq!(truncate_utf8(s, 5), "пр");
         assert_eq!(truncate_utf8(s, 100), "привет");
+    }
+
+    #[test]
+    fn nul_bytes_are_stripped_from_event_text_and_env_vars() {
+        assert_eq!(truncate_utf8("ab\0cd\0ef", 100), "abcdef");
+        assert_eq!(truncate_utf8("ab\0cd\0ef", 4), "abcd");
+        let payload = serde_json::json!({
+            "head_commit": { "id": "abc\0123", "message": "fix\0bug" }
+        });
+        let vars: HashMap<&str, String> = env_vars_from_event(Some(&payload)).into_iter().collect();
+        assert_eq!(vars["CI_EVENT_HEAD_COMMIT_ID"], "abc123");
+        assert_eq!(vars["CI_EVENT_HEAD_COMMIT_MESSAGE"], "fixbug");
     }
 }
