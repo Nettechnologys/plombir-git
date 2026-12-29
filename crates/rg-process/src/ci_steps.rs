@@ -6741,6 +6741,7 @@ mod cache_protocol_12_tests {
     use std::sync::Mutex;
 
     struct FakeCaches {
+        #[allow(clippy::type_complexity)]
         restores: Mutex<Vec<(String, Vec<String>, Vec<String>, bool)>>,
         saves: Mutex<Vec<(String, Vec<String>)>>,
         reply: Mutex<Vec<Result<Option<CacheRestoreOutcome>, String>>>,

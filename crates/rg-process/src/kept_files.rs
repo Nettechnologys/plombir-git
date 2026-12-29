@@ -246,7 +246,7 @@ pub fn cache_paths_version(paths: &[String]) -> String {
     let mut out = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
+        write!(&mut out, "{byte:02x}").expect("writing hex into String cannot fail");
     }
     out
 }
