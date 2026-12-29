@@ -171,6 +171,8 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "title":       { "type": "string", "description": "Issue title" },
                     "body":        { "type": "string", "description": "Issue body (Markdown)" },
                     "labels":      { "type": "array", "items": { "type": "string" }, "description": "Label names" },
+                    "assignee":    { "type": "string", "description": "Assignee username (needs write access; send assignee or assignee_id, not both)" },
+                    "assignee_id": { "type": "number", "description": "Assignee user id (needs write access; send assignee or assignee_id, not both)" },
                     "milestone_id":{ "type": "number", "description": "Milestone id" }
                 },
                 "required": ["owner", "repo", "title"]
@@ -189,7 +191,8 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "body":        { "type": "string", "description": "New body" },
                     "state":       { "type": "string", "enum": ["open", "closed"], "description": "New state" },
                     "labels":      { "type": "array", "items": { "type": "string" }, "description": "Replace label set" },
-                    "assignee_id": { "type": ["number", "null"], "description": "Assignee user id (null to clear)" },
+                    "assignee":    { "type": ["string", "null"], "description": "Assignee username (null to clear; send assignee or assignee_id, not both)" },
+                    "assignee_id": { "type": ["number", "null"], "description": "Assignee user id (null to clear; send assignee or assignee_id, not both)" },
                     "milestone_id":{ "type": ["number", "null"], "description": "Milestone id (null to clear)" }
                 },
                 "required": ["owner", "repo", "number"]
@@ -457,6 +460,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "owner": { "type": "string", "description": "Repository owner" },
                     "repo":  { "type": "string", "description": "Repository name" },
                     "state": { "type": "string", "enum": ["open", "closed", "all"], "description": "Issue state (default open; all = every issue)" },
+                    "milestone_id": { "type": "number", "description": "Filter by milestone id (optional)" },
                     "limit": { "type": "number", "description": "Max results (default 20)" }
                 },
                 "required": ["owner", "repo"]
@@ -471,6 +475,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "owner": { "type": "string", "description": "Repository owner" },
                     "repo":  { "type": "string", "description": "Repository name" },
                     "state": { "type": "string", "enum": ["open", "closed", "merged", "all"], "description": "Pull request state (default open; all = every pull request)" },
+                    "milestone_id": { "type": "number", "description": "Filter by milestone id (optional)" },
                     "limit": { "type": "number", "description": "Max results (default 20)" }
                 },
                 "required": ["owner", "repo"]
@@ -942,6 +947,34 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(|v| v.as_str()).unwrap_or("")
 }
 
+/// Extract an optional integer argument.
+///
+/// Absent and `null` mean "not set"; any non-integer value is refused with an
+/// error naming `key` instead of silently dropping the filter.
+fn optional_i64(args: &Value, key: &str) -> Result<Option<i64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| format!("Error: {key} must be an integer")),
+    }
+}
+
+/// Extract an optional string argument.
+///
+/// Absent and `null` mean "not set"; any non-string value is refused with an
+/// error naming `key` instead of silently dropping the filter.
+fn optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("Error: {key} must be a string")),
+    }
+}
+
 /// One path segment of an API route, built from a value an agent supplied.
 ///
 /// Percent-encoded, so `/`, `?`, `#` and `%` stay inside the segment instead of
@@ -1057,7 +1090,11 @@ fn list_repos_path(owner: &str) -> Result<String, String> {
 }
 
 fn tool_list_repos(state: &AppState, args: &Value) -> String {
-    let api_path = match list_repos_path(arg_str(args, "owner")) {
+    let owner = match optional_str(args, "owner") {
+        Ok(owner) => owner.unwrap_or(""),
+        Err(e) => return e,
+    };
+    let api_path = match list_repos_path(owner) {
         Ok(path) => path,
         Err(e) => return e,
     };
@@ -1129,7 +1166,10 @@ fn read_dir_path(repo: &RepoPath, path: &str, ref_: &str) -> String {
 
 fn tool_read_file(state: &AppState, args: &Value) -> String {
     let path = arg_str(args, "path");
-    let ref_ = arg_str(args, "ref");
+    let ref_ = match optional_str(args, "ref") {
+        Ok(ref_) => ref_.unwrap_or(""),
+        Err(e) => return e,
+    };
 
     if arg_str(args, "owner").is_empty() || arg_str(args, "repo").is_empty() || path.is_empty() {
         return "Error: owner, repo and path are required".into();
@@ -1146,7 +1186,15 @@ fn tool_read_dir(state: &AppState, args: &Value) -> String {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let api_path = read_dir_path(&repo, arg_str(args, "path"), arg_str(args, "ref"));
+    let path = match optional_str(args, "path") {
+        Ok(path) => path.unwrap_or(""),
+        Err(e) => return e,
+    };
+    let ref_ = match optional_str(args, "ref") {
+        Ok(ref_) => ref_.unwrap_or(""),
+        Err(e) => return e,
+    };
+    let api_path = read_dir_path(&repo, path, ref_);
     get(state, api_path)
 }
 
@@ -1251,7 +1299,17 @@ fn tool_create_issue(state: &AppState, args: &Value) -> String {
         return "Error: title is required".into();
     }
     let api_path = repo.api("/issues");
-    let body = body_from(args, &["title", "body", "labels", "milestone_id"]);
+    let body = body_from(
+        args,
+        &[
+            "title",
+            "body",
+            "labels",
+            "assignee",
+            "assignee_id",
+            "milestone_id",
+        ],
+    );
     let client = crate::client::ApiClient::new(state);
     run(async move { client.post_raw(&api_path, &body).await })
 }
@@ -1269,6 +1327,7 @@ fn tool_update_issue(state: &AppState, args: &Value) -> String {
             "body",
             "state",
             "labels",
+            "assignee",
             "assignee_id",
             "milestone_id",
         ],
@@ -1530,10 +1589,13 @@ fn tool_search(state: &AppState, args: &Value) -> String {
     if q.is_empty() {
         return "Error: q is required".into();
     }
+    let type_ = match optional_str(args, "type") {
+        Ok(type_) => type_,
+        Err(e) => return e,
+    };
     let mut qs: Vec<String> = Vec::new();
     push_query(&mut qs, "q", q);
-    let type_ = arg_str(args, "type");
-    if !type_.is_empty() {
+    if let Some(type_) = type_ {
         push_query(&mut qs, "type", type_);
     }
     if let Some(page) = args.get("page").and_then(|v| v.as_i64()) {
@@ -1560,10 +1622,20 @@ fn tool_ai_list_issues(state: &AppState, args: &Value) -> String {
         Ok(v) => v,
         Err(e) => return e,
     };
+    let st = match optional_str(args, "state") {
+        Ok(st) => st,
+        Err(e) => return e,
+    };
+    let milestone_id = match optional_i64(args, "milestone_id") {
+        Ok(milestone_id) => milestone_id,
+        Err(e) => return e,
+    };
     let mut qs: Vec<String> = Vec::new();
-    let st = arg_str(args, "state");
-    if !st.is_empty() {
+    if let Some(st) = st {
         push_query(&mut qs, "state", st);
+    }
+    if let Some(milestone_id) = milestone_id {
+        qs.push(format!("milestone_id={}", milestone_id));
     }
     if let Some(limit) = args.get("limit").and_then(|v| v.as_i64()) {
         qs.push(format!("limit={}", limit));
@@ -1581,10 +1653,20 @@ fn tool_ai_list_prs(state: &AppState, args: &Value) -> String {
         Ok(v) => v,
         Err(e) => return e,
     };
+    let st = match optional_str(args, "state") {
+        Ok(st) => st,
+        Err(e) => return e,
+    };
+    let milestone_id = match optional_i64(args, "milestone_id") {
+        Ok(milestone_id) => milestone_id,
+        Err(e) => return e,
+    };
     let mut qs: Vec<String> = Vec::new();
-    let st = arg_str(args, "state");
-    if !st.is_empty() {
+    if let Some(st) = st {
         push_query(&mut qs, "state", st);
+    }
+    if let Some(milestone_id) = milestone_id {
+        qs.push(format!("milestone_id={}", milestone_id));
     }
     if let Some(limit) = args.get("limit").and_then(|v| v.as_i64()) {
         qs.push(format!("limit={}", limit));
@@ -1602,12 +1684,18 @@ fn tool_ai_repo_tree(state: &AppState, args: &Value) -> String {
         Ok(v) => v,
         Err(e) => return e,
     };
+    let ref_ = match optional_str(args, "ref") {
+        Ok(ref_) => ref_.unwrap_or(""),
+        Err(e) => return e,
+    };
+    let path = match optional_str(args, "path") {
+        Ok(path) => path.unwrap_or(""),
+        Err(e) => return e,
+    };
     let mut qs: Vec<String> = Vec::new();
-    let ref_ = arg_str(args, "ref");
     if !ref_.is_empty() {
         push_query(&mut qs, "ref", ref_);
     }
-    let path = arg_str(args, "path");
     if !path.is_empty() {
         push_query(&mut qs, "path", path);
     }
@@ -1628,9 +1716,12 @@ fn tool_ai_search_code(state: &AppState, args: &Value) -> String {
     if q.is_empty() {
         return "Error: q is required".into();
     }
+    let ref_ = match optional_str(args, "ref") {
+        Ok(ref_) => ref_.unwrap_or(""),
+        Err(e) => return e,
+    };
     let mut qs: Vec<String> = Vec::new();
     push_query(&mut qs, "q", q);
-    let ref_ = arg_str(args, "ref");
     if !ref_.is_empty() {
         push_query(&mut qs, "ref", ref_);
     }
@@ -1939,14 +2030,18 @@ mod tests {
     fn body_from_keeps_whitelist_and_preserves_null() {
         let args = serde_json::json!({
             "owner": "o", "repo": "r", "number": 5,
-            "title": "t", "assignee_id": null, "labels": ["bug"]
+            "title": "t", "assignee": "alice", "assignee_id": null, "labels": ["bug"]
         });
-        let body = body_from(&args, &["title", "assignee_id", "labels", "milestone_id"]);
+        let body = body_from(
+            &args,
+            &["title", "assignee", "assignee_id", "labels", "milestone_id"],
+        );
         // Path params never leak into the body.
         assert!(body.get("owner").is_none());
         assert!(body.get("number").is_none());
         // Present keys copied, explicit null preserved, absent key omitted.
         assert_eq!(body["title"], serde_json::json!("t"));
+        assert_eq!(body["assignee"], serde_json::json!("alice"));
         assert_eq!(body["assignee_id"], Value::Null);
         assert_eq!(body["labels"], serde_json::json!(["bug"]));
         assert!(body.get("milestone_id").is_none());
@@ -2202,5 +2297,146 @@ mod tests {
             assert_eq!(tool_routes(name), Some(*routes));
         }
         assert_eq!(tool_routes("does_not_exist"), None);
+    }
+
+    #[test]
+    fn ai_list_filters_reject_non_integer_milestone_id_and_keep_null_unfiltered() {
+        for (tool, expected_path) in [
+            ("ai_list_issues", "/api/v1/ai/repos/alice/app/issues"),
+            ("ai_list_prs", "/api/v1/ai/repos/alice/app/prs"),
+        ] {
+            // Absent and null leave milestone_id out of the query.
+            for args in [
+                serde_json::json!({ "owner": "alice", "repo": "app" }),
+                serde_json::json!({ "owner": "alice", "repo": "app", "milestone_id": null }),
+            ] {
+                let (answer, sent) = call_recorded(tool, args);
+                assert!(!answer.starts_with("Error:"), "{tool}: {answer}");
+                assert_eq!(sent, vec![("GET".into(), expected_path.into())], "{tool}");
+            }
+
+            // Valid integers (including 0) are forwarded as milestone_id=<n>.
+            for id in [0_i64, 7] {
+                let (answer, sent) = call_recorded(
+                    tool,
+                    serde_json::json!({ "owner": "alice", "repo": "app", "milestone_id": id }),
+                );
+                assert!(!answer.starts_with("Error:"), "{tool} {id}: {answer}");
+                assert_eq!(
+                    sent,
+                    vec![("GET".into(), format!("{expected_path}?milestone_id={id}"))],
+                    "{tool}"
+                );
+            }
+
+            // Non-integer values fail loudly naming the argument, with no request sent.
+            for bad in [
+                serde_json::json!("7"),
+                serde_json::json!("abc"),
+                serde_json::json!(""),
+                serde_json::json!(7.5),
+                serde_json::json!(true),
+                serde_json::json!([]),
+                serde_json::json!({}),
+            ] {
+                let (answer, sent) = call_recorded(
+                    tool,
+                    serde_json::json!({ "owner": "alice", "repo": "app", "milestone_id": bad }),
+                );
+                assert!(
+                    answer.starts_with("Error:") && answer.contains("milestone_id"),
+                    "{tool} with {bad}: {answer}"
+                );
+                assert!(sent.is_empty(), "{tool} with {bad} sent {sent:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn optional_string_filters_reject_non_string_values_instead_of_dropping_them() {
+        let cases = [
+            (
+                "ai_list_issues",
+                "state",
+                serde_json::json!({ "owner": "alice", "repo": "app", "state": 123 }),
+            ),
+            (
+                "ai_list_prs",
+                "state",
+                serde_json::json!({ "owner": "alice", "repo": "app", "state": true }),
+            ),
+            (
+                "search",
+                "type",
+                serde_json::json!({ "q": "bug", "type": 123 }),
+            ),
+            ("list_repos", "owner", serde_json::json!({ "owner": 42 })),
+            (
+                "read_file",
+                "ref",
+                serde_json::json!({ "owner": "alice", "repo": "app", "path": "README.md", "ref": 1 }),
+            ),
+            (
+                "read_dir",
+                "path",
+                serde_json::json!({ "owner": "alice", "repo": "app", "path": ["src"] }),
+            ),
+            (
+                "read_dir",
+                "ref",
+                serde_json::json!({ "owner": "alice", "repo": "app", "ref": false }),
+            ),
+            (
+                "ai_repo_tree",
+                "ref",
+                serde_json::json!({ "owner": "alice", "repo": "app", "ref": 123 }),
+            ),
+            (
+                "ai_repo_tree",
+                "path",
+                serde_json::json!({ "owner": "alice", "repo": "app", "path": {} }),
+            ),
+            (
+                "ai_search_code",
+                "ref",
+                serde_json::json!({ "owner": "alice", "repo": "app", "q": "fn", "ref": true }),
+            ),
+        ];
+
+        for (tool, key, args) in cases {
+            let (answer, sent) = call_recorded(tool, args.clone());
+            assert!(
+                answer.starts_with("Error:") && answer.contains(key),
+                "{tool} {args}: {answer}"
+            );
+            assert!(sent.is_empty(), "{tool} {args} sent {sent:?}");
+        }
+
+        // Explicit `null` still behaves as absent.
+        let (answer, sent) =
+            call_recorded("search", serde_json::json!({ "q": "bug", "type": null }));
+        assert!(!answer.starts_with("Error:"), "{answer}");
+        assert_eq!(sent, vec![("GET".into(), "/api/v1/search?q=bug".into())]);
+
+        // Explicit empty string for `state` / `type` is forwarded so the server rejects it.
+        let (answer, sent) = call_recorded(
+            "ai_list_issues",
+            serde_json::json!({ "owner": "alice", "repo": "app", "state": "" }),
+        );
+        assert!(!answer.starts_with("Error:"), "{answer}");
+        assert_eq!(
+            sent,
+            vec![(
+                "GET".into(),
+                "/api/v1/ai/repos/alice/app/issues?state=".into()
+            )]
+        );
+
+        let (answer, sent) = call_recorded("search", serde_json::json!({ "q": "bug", "type": "" }));
+        assert!(!answer.starts_with("Error:"), "{answer}");
+        assert_eq!(
+            sent,
+            vec![("GET".into(), "/api/v1/search?q=bug&type=".into())]
+        );
     }
 }

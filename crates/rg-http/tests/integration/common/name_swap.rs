@@ -13,8 +13,12 @@ pub const OURS: &str = "for-this-token";
 /// What the answers from the one that takes its name have in them.
 pub const THEIRS: &str = "not-for-this-token";
 
-/// How often each request is made.
+/// How often each request is made, at least.
 const TIMES: usize = 40;
+
+/// How long a request is repeated until the name has moved. A machine at work can have
+/// made it [`TIMES`] times before the names change once.
+pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The repositories `a` and `b` change names, over and over.
 pub async fn swap_names(db: rg_db::DatabaseConnection, mut a: i64, mut b: i64) {
@@ -52,7 +56,12 @@ pub async fn assert_never_theirs(
     let mut wrong = Vec::new();
     for ((what, request), answers) in own.chain(foreign) {
         let (mut ours, mut refused, mut theirs) = (0, 0, 0);
-        for _ in 0..TIMES {
+        let mut made = 0;
+        let until = std::time::Instant::now() + PATIENCE;
+        while made < TIMES
+            || (refused == 0 || answers && ours == 0) && std::time::Instant::now() < until
+        {
+            made += 1;
             let answer = request.try_clone().unwrap().send().await.unwrap();
             let said = answer.text().await.unwrap();
             if said.contains(THEIRS) {

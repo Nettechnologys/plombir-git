@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
+use rg_core::platform::held_directory::HeldDirectory;
 use serde::Deserialize;
 
 use crate::budget::Budget;
@@ -324,7 +325,22 @@ pub(crate) struct LoadedAction {
     /// The repository on this server the action was read from, which an
     /// archive of its files is made from. `None` for `./path`, whose files
     /// are the workspace, and for a loader with nothing on disk.
-    pub source: Option<PathBuf>,
+    pub source: Option<ActionDirectory>,
+}
+
+/// The git directory of a repository on this server that an action is read from.
+#[derive(Debug, Clone)]
+pub(crate) struct ActionDirectory {
+    /// Where it was found. The archives of its actions are named after it.
+    pub named: PathBuf,
+    /// It is read through this, if its name can pass to another repository.
+    pub held: Option<Arc<HeldDirectory>>,
+}
+
+impl ActionDirectory {
+    pub(crate) fn path(&self) -> &Path {
+        self.held.as_ref().map_or(&self.named, |held| held.path())
+    }
 }
 
 /// Why an action could not be loaded.
@@ -1499,7 +1515,7 @@ fn unwrap_expression(condition: &str) -> &str {
 #[derive(Debug, Clone)]
 pub(crate) struct InstanceRepository {
     /// Its directory under the repository root, `<namespace>/<name>.git`.
-    pub path: PathBuf,
+    pub directory: ActionDirectory,
     pub is_private: bool,
     pub id: i64,
 }
@@ -1701,10 +1717,10 @@ impl ActionLoader for RepositoryActionLoader<'_> {
                 }
             });
         };
-        let key = archive_key(&source.to_string_lossy(), &loaded.sha, path);
+        let key = archive_key(&source.named.to_string_lossy(), &loaded.sha, path);
         pack_action(
             &self.repo_root.join(ACTION_ARCHIVES_DIR),
-            source,
+            source.path(),
             &loaded.sha,
             path,
             &key,
@@ -1794,7 +1810,7 @@ impl RepositoryActionLoader<'_> {
                  public repositories and from the workflow's own"
             )));
         }
-        let repository = rg_git::repository::open(&instance.path).map_err(|error| {
+        let repository = rg_git::repository::open(instance.directory.path()).map_err(|error| {
             ActionLoadError::Failed(anyhow::anyhow!(
                 "failed to open the action repository {owner}/{repo}: {error}"
             ))
@@ -1810,8 +1826,11 @@ impl RepositoryActionLoader<'_> {
         // took off a branch. An id that names such a commit is refused as every
         // read by id refuses it, in the words of a commit that is not there.
         if is_full_sha(git_ref)
-            && !rg_git::ref_advertisement::commit_visible_to_clients(&instance.path, &sha)
-                .map_err(ActionLoadError::Failed)?
+            && !rg_git::ref_advertisement::commit_visible_to_clients(
+                instance.directory.path(),
+                &sha,
+            )
+            .map_err(ActionLoadError::Failed)?
         {
             return Err(absent());
         }
@@ -1820,7 +1839,7 @@ impl RepositoryActionLoader<'_> {
             sha,
             origin: "this instance".to_string(),
             manifest,
-            source: Some(instance.path.clone()),
+            source: Some(instance.directory.clone()),
         })
     }
 
@@ -1940,7 +1959,10 @@ impl RepositoryActionLoader<'_> {
             sha,
             origin: url,
             manifest,
-            source: Some(cached),
+            source: Some(ActionDirectory {
+                named: cached,
+                held: None,
+            }),
         })
     }
 }

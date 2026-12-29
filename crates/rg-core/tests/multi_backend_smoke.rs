@@ -5099,6 +5099,8 @@ async fn free_text_at_the_ceiling_round_trips() {
         Some(body.clone()),
         None,
         None,
+        None,
+        None,
     )
     .await
     .expect("an issue at the ceiling is created");
@@ -5118,6 +5120,8 @@ async fn free_text_at_the_ceiling_round_trips() {
             None,
             None,
             None,
+            None,
+            None,
         )
         .await
         .map(drop),
@@ -5130,6 +5134,8 @@ async fn free_text_at_the_ceiling_round_trips() {
             owner.id,
             "t".into(),
             Some(over_body.clone()),
+            None,
+            None,
             None,
             None,
         )
@@ -7877,12 +7883,16 @@ async fn migrations_crud_counters_and_fts_work_on_server_database() {
             None,
             None,
             None,
+            None,
+            None,
         ),
         rg_core::issue::service::create_issue(
             &db,
             repo.id,
             user.id,
             "second concurrent issue".to_string(),
+            None,
+            None,
             None,
             None,
             None,
@@ -8949,6 +8959,8 @@ async fn neighbouring_issue_relabels_all_land() {
             None,
             Some(vec!["red".to_string()]),
             None,
+            None,
+            None,
         )
         .await
         .expect("create issue");
@@ -9955,6 +9967,8 @@ async fn local_numbers_are_unique_under_concurrency_and_never_reused_after_delet
                 None,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .map(|issue| issue.number)
@@ -10020,6 +10034,8 @@ async fn local_numbers_are_unique_under_concurrency_and_never_reused_after_delet
         repository.id,
         owner.id,
         "after the deletion".to_string(),
+        None,
+        None,
         None,
         None,
         None,
@@ -11619,6 +11635,8 @@ async fn exercise_search_semantics(db: &DatabaseConnection) {
             owner.id,
             title.to_string(),
             Some(body.to_string()),
+            None,
+            None,
             None,
             None,
         )

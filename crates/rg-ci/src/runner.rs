@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use sea_orm::DatabaseConnection;
 
 use rg_core::ci::workspaces;
+use rg_core::platform::held_directory::HeldDirectory;
 use rg_db::ops::{
     pipeline_concurrency_ops,
     pipeline_ops::{self, HandBack},
@@ -246,6 +247,17 @@ fn job_container_name(job_id: i64, runner_id: uuid::Uuid) -> String {
 /// How often a runner asks again for a pipeline somebody else is executing.
 const PIPELINE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long a pipeline waits for its repository while that is being renamed, which can
+/// take any time: the files of its packages move along. After that it has failed.
+const RENAME_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How often it asks. Each time waits a little by itself, but not for every reason.
+const REPOSITORY_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often in a row it asks a database again that did not answer. After that the
+/// pipeline is left to the recovery, which comes for it in ten minutes.
+const DATABASE_RETRIES: u32 = 3;
+
 /// The containers started for a pipeline's jobs, for the runner that finds the
 /// pipeline unfinished.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -377,11 +389,19 @@ pub struct PipelineRunner {
     /// The directory every repository on this instance lives under — the same
     /// root the HTTP process hands to `LocalBlobStorage`, so an artifact this
     /// runner publishes is found under the key the download route resolves.
-    /// Handed in by whoever triggered the pipeline, never inferred from
-    /// `repo_path`: a namespace layout with another depth would have put
+    /// Handed in by whoever triggered the pipeline, never inferred from the
+    /// path of the repository: a namespace layout with another depth would have put
     /// workspaces, caches and artifacts somewhere the HTTP side never looks
     /// (card_a3fbb5635ad1).
     storage_root: std::path::PathBuf,
+    /// See [`Self::directory`]. Whatever may go on after this runner is dropped takes a
+    /// part of it along.
+    directory: tokio::sync::OnceCell<std::sync::Arc<HeldDirectory>>,
+    /// How long this runner waits for a repository that is being renamed.
+    rename_patience: std::time::Duration,
+    /// How often it asks for it meanwhile.
+    repository_retry: std::time::Duration,
+    #[cfg(test)]
     repo_path: std::path::PathBuf,
     pipeline_id: i64,
     repo_id: i64,
@@ -460,26 +480,13 @@ type JobEnvironment = (
 );
 
 impl PipelineRunner {
-    pub fn new(
+    /// A runner of `pipeline_id`. Without Docker it has only the host for the jobs, and
+    /// that is off as well until [`Self::set_allow_host_runner`].
+    pub(crate) fn with_job_timeout(
         db: DatabaseConnection,
         storage_root: &std::path::Path,
-        repo_path: &std::path::Path,
         pipeline_id: i64,
-    ) -> Self {
-        Self::new_with_job_timeout(
-            db,
-            storage_root,
-            repo_path,
-            pipeline_id,
-            rg_core::ci::DEFAULT_JOB_TIMEOUT_SECS,
-        )
-    }
-
-    pub fn new_with_job_timeout(
-        db: DatabaseConnection,
-        storage_root: &std::path::Path,
-        repo_path: &std::path::Path,
-        pipeline_id: i64,
+        docker_enabled: bool,
         job_timeout_secs: u64,
     ) -> Self {
         Self {
@@ -487,12 +494,16 @@ impl PipelineRunner {
             db,
             runner_id: uuid::Uuid::new_v4(),
             storage_root: storage_root.to_path_buf(),
-            repo_path: repo_path.to_path_buf(),
+            directory: Default::default(),
+            rename_patience: RENAME_PATIENCE,
+            repository_retry: REPOSITORY_RETRY,
+            #[cfg(test)]
+            repo_path: Default::default(),
             pipeline_id,
             repo_id: 0,
             jwt_secret: None,
             encryption_key: None,
-            docker_enabled: true,
+            docker_enabled,
             allow_host_runner: false,
             oidc_token_url: None,
             job_timeout_secs,
@@ -511,56 +522,33 @@ impl PipelineRunner {
         }
     }
 
-    /// Create a runner with Docker disabled (local-only mode).
-    pub fn new_local_only(
+    /// A runner whose repository is at `repo_path`, wherever its row says it is.
+    #[cfg(test)]
+    pub(crate) fn new(
         db: DatabaseConnection,
         storage_root: &std::path::Path,
         repo_path: &std::path::Path,
         pipeline_id: i64,
     ) -> Self {
-        Self::new_local_only_with_job_timeout(
-            db,
-            storage_root,
-            repo_path,
-            pipeline_id,
-            rg_core::ci::DEFAULT_JOB_TIMEOUT_SECS,
-        )
+        let timeout = rg_core::ci::DEFAULT_JOB_TIMEOUT_SECS;
+        let mut runner = Self::with_job_timeout(db, storage_root, pipeline_id, true, timeout);
+        runner.repo_path = repo_path.to_path_buf();
+        let held = HeldDirectory::open(repo_path).ok();
+        runner.directory = tokio::sync::OnceCell::new_with(held.map(std::sync::Arc::new));
+        runner
     }
 
-    pub fn new_local_only_with_job_timeout(
+    /// [`Self::new`] without Docker.
+    #[cfg(test)]
+    pub(crate) fn new_local_only(
         db: DatabaseConnection,
         storage_root: &std::path::Path,
         repo_path: &std::path::Path,
         pipeline_id: i64,
-        job_timeout_secs: u64,
     ) -> Self {
-        Self {
-            db_write: db.clone(),
-            db,
-            runner_id: uuid::Uuid::new_v4(),
-            storage_root: storage_root.to_path_buf(),
-            repo_path: repo_path.to_path_buf(),
-            pipeline_id,
-            repo_id: 0,
-            jwt_secret: None,
-            encryption_key: None,
-            docker_enabled: false,
-            allow_host_runner: false,
-            oidc_token_url: None,
-            job_timeout_secs,
-            notifications: crate::CiNotifications::default(),
-            runner_labels: rg_core::ci::default_runner_labels(),
-            shutdown: None,
-            stop_until: Default::default(),
-            ended_here: Default::default(),
-            docker_program: "docker".into(),
-            job_heartbeat_interval: JOB_HEARTBEAT_INTERVAL,
-            storage_limits: rg_core::storage_quota::StorageLimits::default(),
-            job_limits: rg_process::docker_job::JobLimits::default(),
-            label_images: Default::default(),
-            actions_policy: crate::actions::ActionsPolicy::default(),
-            agents_enabled: false,
-        }
+        let mut runner = Self::new(db, storage_root, repo_path, pipeline_id);
+        runner.docker_enabled = false;
+        runner
     }
 
     /// Hold the caches and artifacts this runner publishes to the instance's
@@ -591,6 +579,71 @@ impl PipelineRunner {
     /// refused without its model key or a token.
     pub fn set_agents_enabled(&mut self, enabled: bool) {
         self.agents_enabled = enabled;
+    }
+
+    /// The git directory of the repository, open from the first time somebody asks. It is
+    /// found by the id of the repository, and nothing here reads or writes another one:
+    /// the address the pipeline was triggered at can be another repository's by now.
+    async fn directory(&self) -> Result<std::sync::Arc<HeldDirectory>> {
+        let found = self.directory.get_or_try_init(|| async {
+            let (db, root) = (&self.db, self.storage_root());
+            let held =
+                rg_core::repo::reading::look_for_directory_of(db, root, self.repo_id).await?;
+            anyhow::Ok(std::sync::Arc::new(held))
+        });
+        found.await.cloned()
+    }
+
+    /// Open [`Self::directory`], once a rename under way is over. Not for a pipeline that
+    /// ends meanwhile.
+    async fn wait_for_the_repository(&self) -> Result<Turn> {
+        let patient = tokio::time::Instant::now() + self.rename_patience;
+        let mut unanswered = 0;
+        let mut said = String::new();
+        loop {
+            let found = tokio::select! {
+                found = self.look_for_the_repository() => found,
+                () = self.shutdown_requested() => return Ok(Turn::Stopping),
+            };
+            let error = match found {
+                Ok(turn) => return Ok(turn),
+                Err(error) => error,
+            };
+            let reason = format!("{error:#}");
+            let pipeline_id = self.pipeline_id;
+            if rg_db::is_database_error(&error) {
+                if unanswered == DATABASE_RETRIES {
+                    return Err(error);
+                }
+                unanswered += 1;
+            } else if !error.is::<rg_core::error::TryAgain>() {
+                return Err(error);
+            } else if tokio::time::Instant::now() >= patient {
+                tracing::warn!(pipeline_id, "the pipeline waits no longer: {reason}");
+                return Err(rg_core::repo::reading::is_moving());
+            } else {
+                unanswered = 0;
+            }
+            if said != reason {
+                tracing::warn!(
+                    pipeline_id,
+                    "the pipeline waits for its repository: {reason}"
+                );
+                said = reason;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(self.repository_retry) => {}
+                () = self.shutdown_requested() => return Ok(Turn::Stopping),
+            }
+        }
+    }
+
+    async fn look_for_the_repository(&self) -> Result<Turn> {
+        if !self.is_still_to_run().await? {
+            return Ok(Turn::Over);
+        }
+        self.directory().await?;
+        Ok(Turn::Come)
     }
 
     /// Set the repository ID (for CI_JOB_TOKEN generation).
@@ -983,13 +1036,15 @@ impl PipelineRunner {
                 () = self.shutdown_requested() => return Ok(None),
                 () = tokio::time::sleep(PIPELINE_LOCK_RETRY) => {}
             }
-            let runnable = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
-                .await?
-                .is_some_and(|pipeline| pipeline_ops::is_runnable_pipeline(&pipeline.status));
-            if !runnable {
+            if !self.is_still_to_run().await? {
                 return Ok(None);
             }
         }
+    }
+
+    async fn is_still_to_run(&self) -> Result<bool> {
+        let pipeline = pipeline_ops::get_pipeline(&self.db, self.pipeline_id).await?;
+        Ok(pipeline.is_some_and(|pipeline| pipeline_ops::is_runnable_pipeline(&pipeline.status)))
     }
 
     async fn run_under_the_lock(&self) -> Result<()> {
@@ -1003,6 +1058,27 @@ impl PipelineRunner {
                 return Ok(());
             }
             Turn::Stopping => return Ok(()),
+        }
+        match self.wait_for_the_repository().await {
+            Ok(Turn::Come) => {}
+            Ok(Turn::Over) => {
+                // To remove one, the repository is looked for once more.
+                if self.workspace_path().exists() {
+                    self.remove_workspace().await;
+                }
+                return Ok(());
+            }
+            Ok(Turn::Stopping) => return Ok(()),
+            // This says nothing of the repository. The pipeline stays as it is, for the
+            // recovery to start a runner again.
+            Err(error) if rg_db::is_database_error(&error) => {
+                return Err(error.context("could not ask where the repository is"));
+            }
+            Err(error) => {
+                let log = format!("runner could not open the repository: {error:#}");
+                self.fail_before_the_first_job(&log).await;
+                return Err(error);
+            }
         }
         if let Err(error) = self.prepare_workspace().await {
             // The whole graph, not just its root. Nothing below will run — the
@@ -1160,13 +1236,14 @@ impl PipelineRunner {
                  started it"
                     .to_string()
             })?;
-        let mut runner = PipelineRunner::new_with_job_timeout(
+        let mut runner = PipelineRunner::with_job_timeout(
             self.db.clone(),
             &self.storage_root,
-            &self.repo_path,
             earlier,
+            self.docker_enabled,
             self.job_timeout_secs,
         );
+        runner.directory.clone_from(&self.directory);
         runner.repo_id = self.repo_id;
         runner.docker_program.clone_from(&self.docker_program);
         rg_process::work_lock::WorkLock::new(lock.file(), lock)
@@ -1611,8 +1688,9 @@ impl PipelineRunner {
         )
         .await?;
         for job in &held {
+            let directory = self.directory().await?;
             let ended =
-                crate::decide_deferred_condition(&self.db_write, &self.repo_path, job, false)
+                crate::decide_deferred_condition(&self.db_write, directory.path(), job, false)
                     .await?;
             let (own, others): (Vec<_>, Vec<_>) = ended
                 .into_iter()
@@ -3308,7 +3386,7 @@ impl PipelineRunner {
         let pipeline = pipeline_ops::get_pipeline(&self.db, self.pipeline_id)
             .await?
             .context("pipeline not found while preparing workspace")?;
-        let repo_path = self.repo_path.clone();
+        let directory = self.directory().await?;
         let workspace = self.workspace_path();
         let limits = self.storage_limits;
         run_blocking(move || -> Result<()> {
@@ -3318,7 +3396,7 @@ impl PipelineRunner {
                     workspace.display()
                 )
             })?;
-            workspaces::refuse_too_large(&repo_path, &pipeline.commit_sha, &limits)?;
+            workspaces::refuse_too_large(directory.path(), &pipeline.commit_sha, &limits)?;
             if let Some(parent) = workspace.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| {
                     anyhow::anyhow!(
@@ -3350,7 +3428,7 @@ impl PipelineRunner {
                     &workspace_text,
                     &pipeline.commit_sha,
                 ],
-                Some(&repo_path),
+                Some(directory.path()),
             )?;
             if !output.success() {
                 anyhow::bail!(
@@ -3364,9 +3442,10 @@ impl PipelineRunner {
     }
 
     async fn cleanup_workspace(&self) -> Result<()> {
-        let repo_path = self.repo_path.clone();
+        // The repository may be gone, and its pipelines leave a workspace all the same.
+        let directory = self.directory().await.ok();
         let workspace = self.workspace_path();
-        run_blocking(move || workspaces::remove(&repo_path, &workspace)).await?
+        run_blocking(move || workspaces::remove(directory.as_deref(), &workspace)).await?
     }
 
     /// Where this repository's cache archives live.
@@ -4220,13 +4299,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut runner = PipelineRunner::new_local_only_with_job_timeout(
-            db,
-            std::path::Path::new("/srv/repos"),
-            std::path::Path::new("/srv/repos/o/r.git"),
-            1,
-            731,
-        );
+        let mut runner =
+            PipelineRunner::with_job_timeout(db, std::path::Path::new("/srv/repos"), 1, false, 731);
         assert_eq!(runner.job_timeout_secs, 731);
         runner.set_notifications(notifications);
 
@@ -4341,7 +4415,6 @@ mod tests {
         let nested = crate::build_internal_runner(
             runner.db.clone(),
             std::path::Path::new("/srv/repos"),
-            std::path::Path::new("/srv/repos/o/r.git"),
             1,
             2,
             false,
@@ -4384,7 +4457,6 @@ mod tests {
         let runner = crate::build_internal_runner(
             db,
             std::path::Path::new("/srv/repos"),
-            std::path::Path::new("/srv/repos/o/r.git"),
             1,
             1,
             false,
@@ -6566,7 +6638,6 @@ esac
             let params = crate::ResumePipelineParams {
                 db: &db,
                 repo_root: &runner.storage_root,
-                repo_path: &runner.repo_path,
                 repo_id: runner.repo_id,
                 pipeline_id: runner.pipeline_id,
                 docker_enabled: false,
@@ -6590,6 +6661,8 @@ esac
             .await
             .unwrap());
         let held = worked_on_elsewhere(&runner);
+        // Nothing of this needs the repository, which may be gone or cannot be opened.
+        std::fs::remove_dir_all(&runner.repo_path).unwrap();
         resume().await;
         assert!(at_work());
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -6617,6 +6690,249 @@ esac
         std::fs::write(&record, "{}").unwrap();
         resume().await;
         assert!(at_work(), "nobody stops the containers it left");
+    }
+
+    /// The database does not answer when the runner looks for the repository. That says
+    /// nothing of the pipeline, which the recovery starts again. A repository that cannot
+    /// be opened ends it, and its job says why.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pipeline_waits_for_the_database_and_not_for_a_broken_repository() {
+        use sea_orm::ConnectionTrait as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (fixture, db, job) =
+            runner_with_one_job(temp.path(), "looked-for", "true", None, 60).await;
+        let start = || {
+            let (root, pipeline) = (&fixture.storage_root, fixture.pipeline_id);
+            let mut runner =
+                PipelineRunner::with_job_timeout(db.clone(), root, pipeline, false, 60);
+            runner.set_repo_id(fixture.repo_id);
+            runner.set_allow_host_runner(true);
+            runner.rename_patience = std::time::Duration::ZERO;
+            runner.repository_retry = std::time::Duration::ZERO;
+            runner
+        };
+        let read = async || {
+            let pipeline = pipeline_ops::get_pipeline(&db, fixture.pipeline_id).await;
+            let job = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+            let status = pipeline.unwrap().unwrap().status;
+            (status, job.status, job.log.unwrap_or_default())
+        };
+        let users = async |from: &str, to: &str| {
+            let rename = format!("ALTER TABLE {from} RENAME TO {to}");
+            db.execute_unprepared(&rename).await.unwrap();
+        };
+
+        users("users", "users_away").await;
+        let error = start().run().await.unwrap_err();
+        assert!(rg_db::is_database_error(&error), "{error:#}");
+        let pending = ("pending".to_string(), "pending".to_string(), String::new());
+        assert_eq!(read().await, pending);
+        users("users_away", "users").await;
+
+        let away = temp.path().join("away");
+        std::fs::rename(&fixture.repo_path, &away).unwrap();
+        start().run().await.unwrap_err();
+        let (pipeline, job, log) = read().await;
+        assert_eq!((&*pipeline, &*job), ("failed", "failed"));
+        assert!(
+            log.contains("could not open the repository") && log.contains("renamed or moved"),
+            "{log}"
+        );
+        assert!(!fixture.workspace_path().exists());
+    }
+
+    /// Every warning, one line each, as an operator sees them.
+    #[cfg(unix)]
+    #[derive(Clone, Default)]
+    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[cfg(unix)]
+    impl Warnings {
+        /// Those of a runner about its repository.
+        fn of_the_wait(&self) -> Vec<String> {
+            let mut lines = self.0.lock().unwrap().clone();
+            lines.retain(|line| line.contains("repository") || line.contains("waits"));
+            lines
+        }
+
+        async fn wait_begins(&self) {
+            while self.of_the_wait().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{field}={value:?} "));
+                }
+            }
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// The runner of `fixture` as a server starts it: it looks for the repository itself.
+    /// It asks again at once, and has all the time there is.
+    #[cfg(unix)]
+    fn runner_that_waits(fixture: &PipelineRunner) -> PipelineRunner {
+        let (db, root) = (fixture.db.clone(), &fixture.storage_root);
+        let mut runner = PipelineRunner::with_job_timeout(db, root, fixture.pipeline_id, false, 60);
+        runner.set_repo_id(fixture.repo_id);
+        runner.set_allow_host_runner(true);
+        runner.repository_retry = std::time::Duration::from_millis(1);
+        runner
+    }
+
+    /// `runner` until it ends, and `meanwhile` once it waits for its repository.
+    #[cfg(unix)]
+    async fn run_and_meanwhile(
+        runner: &PipelineRunner,
+        warnings: &Warnings,
+        meanwhile: impl std::future::Future<Output = ()>,
+    ) -> Result<()> {
+        let both = async {
+            tokio::join!(runner.run(), async {
+                warnings.wait_begins().await;
+                meanwhile.await;
+            })
+        };
+        let patience = std::time::Duration::from_secs(30);
+        let (ended, ()) = tokio::time::timeout(patience, both)
+            .await
+            .expect("the runner goes on waiting");
+        ended
+    }
+
+    /// The repository is not where its row says, for ten minutes maybe. A pipeline that is
+    /// canceled meanwhile ends there: whoever comes next has its lock at once, and finds
+    /// nothing in its workspace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pipeline_canceled_while_its_repository_is_moved_waits_no_longer() {
+        let temp = tempfile::tempdir().unwrap();
+        let (fixture, db, _) =
+            runner_with_one_job(temp.path(), "canceled-in-a-move", "true", None, 60).await;
+        std::fs::rename(&fixture.repo_path, temp.path().join("away")).unwrap();
+        std::fs::create_dir_all(fixture.workspace_path()).unwrap();
+        let warnings = Warnings::default();
+        let _logged = tracing::subscriber::set_default(warnings.clone());
+
+        let runner = runner_that_waits(&fixture);
+        let cancel = async {
+            let canceled = pipeline_ops::cancel_pipeline_chain(&db, fixture.pipeline_id);
+            canceled.await.unwrap();
+        };
+        run_and_meanwhile(&runner, &warnings, cancel).await.unwrap();
+
+        let (root, id) = (&fixture.storage_root, fixture.pipeline_id);
+        let pipeline = pipeline_ops::get_pipeline(&db, id).await.unwrap().unwrap();
+        assert_eq!(pipeline.status, "canceled");
+        let lock = rg_core::ci::embedded_runners::take_to_execute(root, id).await;
+        assert!(lock.unwrap().is_some(), "its lock is still taken");
+        assert!(!fixture.workspace_path().exists());
+    }
+
+    /// A server that stops does not wait for a rename, and leaves the pipeline to the next.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_stops_while_a_pipeline_waits_for_its_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let (fixture, db, job) =
+            runner_with_one_job(temp.path(), "stopped-in-a-move", "true", None, 60).await;
+        std::fs::rename(&fixture.repo_path, temp.path().join("away")).unwrap();
+        let warnings = Warnings::default();
+        let _logged = tracing::subscriber::set_default(warnings.clone());
+
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let mut runner = runner_that_waits(&fixture);
+        runner.set_shutdown(Some(stopping));
+        let stop = async { stop.send(true).unwrap() };
+        run_and_meanwhile(&runner, &warnings, stop).await.unwrap();
+
+        let pipeline = pipeline_ops::get_pipeline(&db, fixture.pipeline_id).await;
+        let job = pipeline_ops::get_job(&db, job.id).await.unwrap().unwrap();
+        assert_eq!(pipeline.unwrap().unwrap().status, "pending");
+        assert_eq!((&*job.status, job.log), ("pending", None));
+    }
+
+    /// The log has the beginning of the wait and its end, however often the runner asks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_wait_for_a_repository_is_logged_when_it_begins_and_when_it_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let (fixture, _db, _) =
+            runner_with_one_job(temp.path(), "logged-move", "true", None, 60).await;
+        std::fs::rename(&fixture.repo_path, temp.path().join("away")).unwrap();
+        let warnings = Warnings::default();
+        let _logged = tracing::subscriber::set_default(warnings.clone());
+
+        let mut runner = runner_that_waits(&fixture);
+        runner.rename_patience = std::time::Duration::from_millis(300);
+        let failed = runner.wait_for_the_repository().await.err().unwrap();
+
+        assert!(failed.is::<rg_core::error::TryAgain>(), "{failed:#}");
+        let lines = warnings.of_the_wait();
+        let [begins, ends] = &lines[..] else {
+            panic!("{lines:#?}");
+        };
+        assert!(begins.contains("waits for its repository"), "{begins}");
+        assert!(ends.contains("waits no longer"), "{ends}");
+        for line in lines {
+            assert!(line.contains("logged-move.git"), "{line}");
+        }
+    }
+
+    /// A database that is back in a moment does not cost the pipeline the ten minutes
+    /// until the recovery looks for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pipeline_outlasts_a_moment_without_the_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let (fixture, db, _) =
+            runner_with_one_job(temp.path(), "short-outage", "true", None, 60).await;
+        let warnings = Warnings::default();
+        let _logged = tracing::subscriber::set_default(warnings.clone());
+        let rename = "ALTER TABLE users RENAME TO users_away";
+        db.execute_unprepared(rename).await.unwrap();
+
+        let mut runner = runner_that_waits(&fixture);
+        runner.repository_retry = std::time::Duration::from_millis(500);
+        let back = async {
+            let rename = "ALTER TABLE users_away RENAME TO users";
+            db.execute_unprepared(rename).await.unwrap();
+        };
+        run_and_meanwhile(&runner, &warnings, back).await.unwrap();
+
+        let pipeline = pipeline_ops::get_pipeline(&db, fixture.pipeline_id).await;
+        assert_eq!(pipeline.unwrap().unwrap().status, "success");
     }
 
     /// The container may run under a daemon this server does not talk to — the

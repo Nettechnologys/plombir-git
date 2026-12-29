@@ -22,6 +22,14 @@ pub struct CreateIssueRequest {
     pub body: Option<String>,
     #[serde(default)]
     pub labels: Option<Vec<String>>,
+    /// Numeric assignee user id. Naming the key at all, `null` included, takes
+    /// write access to the repository — the same rule as `PATCH`.
+    #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
+    pub assignee_id: Option<Option<i64>>,
+    /// The same field named by username (or id as a string), following the
+    /// exact same rules as `PATCH`.
+    #[serde(default, deserialize_with = "crate::api::clearable::double_option")]
+    pub assignee: Option<Option<String>>,
     #[serde(default)]
     pub milestone_id: Option<i64>,
     /// The `file_name` of the issue template this was started from. When
@@ -77,6 +85,10 @@ pub struct ListQuery {
     /// the repeated `label` key is the spelling that can.
     #[serde(default)]
     pub labels: Option<String>,
+    /// Filter to issues assigned to this milestone id. A milestone from another
+    /// repository matches no issues here, identical to a nonexistent id.
+    #[serde(default)]
+    pub milestone_id: Option<i64>,
     #[serde(flatten)]
     #[param(ignore)]
     pub pagination: PaginationParams,
@@ -400,6 +412,7 @@ pub async fn list_issues(
             &state.db,
             repo_model.id,
             state_filter,
+            params.milestone_id,
             &label_names,
             pagination.offset(),
             pagination.limit(),
@@ -429,6 +442,7 @@ pub async fn list_issues(
         &state.db,
         repo_model.id,
         state_filter,
+        params.milestone_id,
         pagination.offset(),
         pagination.limit(),
     )
@@ -585,6 +599,44 @@ async fn require_assignee_in_repo(
     }
 }
 
+/// Resolve `assignee_id` / `assignee` from an issue create or update body and
+/// verify that the target account can read the repository.
+///
+/// One assignee, named once: sending both keys is refused with `400`.
+async fn resolve_requested_assignee(
+    state: &AppState,
+    repo: &rg_db::entities::repository::Model,
+    assignee_id: Option<Option<i64>>,
+    assignee: Option<Option<String>>,
+) -> Result<Option<Option<i64>>, AppError> {
+    let assignee_id = match (assignee_id, assignee) {
+        (Some(_), Some(_)) => {
+            return Err(AppError::bad_request(
+                "name the assignee once: send `assignee` or `assignee_id`, not both",
+            ));
+        }
+        // A named assignee becomes the id the rest of this route already
+        // handles. `null` clears, exactly as it does through `assignee_id`,
+        // and needs no resolving.
+        (None, Some(Some(identifier))) => {
+            let user = UserRef::from_identifier(&identifier)
+                .resolve(&state.db)
+                .await
+                .map_err(AppError::from)?;
+            Some(Some(user.id))
+        }
+        (None, Some(None)) => Some(None),
+        (assignee_id, None) => assignee_id,
+    };
+
+    // `Some(None)` clears (or leaves unassigned) and needs no resolving —
+    // there is no id to check.
+    if let Some(Some(id)) = assignee_id {
+        require_assignee_in_repo(state, repo, id).await?;
+    }
+    Ok(assignee_id)
+}
+
 /// The labels an issue started from `template` gets.
 async fn template_labels(
     state: &AppState,
@@ -614,11 +666,13 @@ async fn template_labels(
         ("owner" = String, Path, description = "owner"),
         ("name" = String, Path, description = "name"),
     ),
-    request_body(content = serde_json::Value),
+    request_body(content = serde_json::Value, description = "`{title, body, labels, assignee, assignee_id, milestone_id, template}`. `labels`, `milestone_id`, `assignee` and `assignee_id` take write access to the repository; send `assignee` or `assignee_id`, not both"),
     responses(
         (status = 201, description = "Created", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 403, description = "Write access required for labels, milestone or assignee", body = serde_json::Value),
+        (status = 404, description = "Repository, milestone or assignee not found", body = serde_json::Value),
     ),
 )]
 pub async fn create_issue(
@@ -630,11 +684,15 @@ pub async fn create_issue(
     }: RepoAuthRead,
     Json(req): Json<CreateIssueRequest>,
 ) -> impl IntoResponse {
-    // Filing an issue on read access is deliberate; deciding its labels and
-    // milestone is not. `update_issue` already keeps those two behind
-    // `can_write` — create let a reader of a public repository set them on the
-    // way in, which is the same edit through a different door.
-    if req.labels.is_some() || req.milestone_id.is_some() {
+    // Filing an issue on read access is deliberate; deciding its labels,
+    // assignee and milestone is not. `update_issue` already keeps those behind
+    // `can_write` — create must enforce the exact same gate before resolving
+    // any management field or creating the issue.
+    if req.labels.is_some()
+        || req.milestone_id.is_some()
+        || req.assignee_id.is_some()
+        || req.assignee.is_some()
+    {
         match repo_access::may_write(&state, &repo_model, Some(user_id)).await {
             Ok(true) => {}
             Ok(false) => return AppError::forbidden("write access required").into_response(),
@@ -647,6 +705,18 @@ pub async fn create_issue(
             return e.into_response();
         }
     }
+
+    let assignee_id = match resolve_requested_assignee(
+        &state,
+        &repo_model,
+        req.assignee_id,
+        req.assignee,
+    )
+    .await
+    {
+        Ok(assignee_id) => assignee_id.flatten(),
+        Err(e) => return e.into_response(),
+    };
 
     // A template's labels are the repository's own choice — whoever can push to
     // its default branch wrote them there — so they need no write access from
@@ -670,6 +740,8 @@ pub async fn create_issue(
         req.body,
         labels,
         req.milestone_id,
+        assignee_id,
+        Some(&state.agent_run_launcher()),
     )
     .await
     {
@@ -751,41 +823,17 @@ pub async fn update_issue(
         }
     }
 
-    // One assignee, named once. `assignee` and `assignee_id` mean the same
-    // field, so a body carrying both is ambiguous the moment they disagree —
-    // and picking a winner would make which one silently.
-    let assignee_id = match (req.assignee_id, req.assignee) {
-        (Some(_), Some(_)) => {
-            return AppError::bad_request(
-                "name the assignee once: send `assignee` or `assignee_id`, not both",
-            )
-            .into_response();
-        }
-        // A named assignee becomes the id the rest of this route already
-        // handles. `null` clears, exactly as it does through `assignee_id`,
-        // and needs no resolving.
-        (None, Some(Some(identifier))) => {
-            match UserRef::from_identifier(&identifier)
-                .resolve(&state.db)
-                .await
-            {
-                Ok(user) => Some(Some(user.id)),
-                // The resolver's outcome is the caller's mistake, named: this
-                // is the whole point of accepting the name in the first place.
-                Err(e) => return AppError::from(e).into_response(),
-            }
-        }
-        (None, Some(None)) => Some(None),
-        (assignee_id, None) => assignee_id,
+    let assignee_id = match resolve_requested_assignee(
+        &state,
+        &repo_model,
+        req.assignee_id,
+        req.assignee,
+    )
+    .await
+    {
+        Ok(assignee_id) => assignee_id,
+        Err(e) => return e.into_response(),
     };
-
-    // `Some(None)` clears the assignee and needs no resolving — there is no id
-    // to check.
-    if let Some(Some(assignee_id)) = assignee_id {
-        if let Err(e) = require_assignee_in_repo(&state, &repo_model, assignee_id).await {
-            return e.into_response();
-        }
-    }
 
     match rg_core::issue::update_issue(
         &state.db_pools(),
@@ -1110,6 +1158,59 @@ async fn comments_with_authors(
 
 // ── Milestone handlers ──────────────────────────────────────────────────
 
+/// A milestone together with its combined open/closed item counts (issues and
+/// pull requests together, matching GitHub).
+#[derive(Serialize)]
+pub struct MilestoneResponse {
+    #[serde(flatten)]
+    pub milestone: rg_db::entities::milestone::Model,
+    pub open_issues: i64,
+    pub closed_issues: i64,
+}
+
+impl MilestoneResponse {
+    fn with_counts(
+        milestone: rg_db::entities::milestone::Model,
+        counts: rg_db::ops::milestone_ops::MilestoneCounts,
+    ) -> Self {
+        Self {
+            milestone,
+            open_issues: counts.open_issues,
+            closed_issues: counts.closed_issues,
+        }
+    }
+}
+
+async fn milestones_with_counts(
+    db: &sea_orm::DatabaseConnection,
+    repo_id: i64,
+    milestones: Vec<rg_db::entities::milestone::Model>,
+) -> Result<Vec<MilestoneResponse>, AppError> {
+    let ids: Vec<i64> = milestones.iter().map(|m| m.id).collect();
+    let counts = rg_db::ops::milestone_ops::counts_by_milestone_ids(db, repo_id, &ids)
+        .await
+        .map_err(AppError::from)?;
+    Ok(milestones
+        .into_iter()
+        .map(|m| {
+            let c = counts.get(&m.id).copied().unwrap_or_default();
+            MilestoneResponse::with_counts(m, c)
+        })
+        .collect())
+}
+
+async fn milestone_with_counts(
+    db: &sea_orm::DatabaseConnection,
+    repo_id: i64,
+    milestone: rg_db::entities::milestone::Model,
+) -> Result<MilestoneResponse, AppError> {
+    let counts = rg_db::ops::milestone_ops::counts_by_milestone_ids(db, repo_id, &[milestone.id])
+        .await
+        .map_err(AppError::from)?;
+    let c = counts.get(&milestone.id).copied().unwrap_or_default();
+    Ok(MilestoneResponse::with_counts(milestone, c))
+}
+
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ListMilestonesQuery {
@@ -1150,7 +1251,10 @@ pub async fn list_milestones(
         Err(error) => return AppError::from(error).into_response(),
     };
     match rg_db::ops::milestone_ops::list_by_repo(&state.db, repo.id, state_filter).await {
-        Ok(milestones) => (StatusCode::OK, Json(serde_json::json!(milestones))).into_response(),
+        Ok(milestones) => match milestones_with_counts(&state.db, repo.id, milestones).await {
+            Ok(milestones) => (StatusCode::OK, Json(milestones)).into_response(),
+            Err(e) => e.into_response(),
+        },
         Err(e) => AppError::from(e).into_response(),
     }
 }
@@ -1229,7 +1333,11 @@ pub async fn create_milestone(
         updated_at: sea_orm::Set(now),
     };
     match rg_db::ops::milestone_ops::create(&state.db, model).await {
-        Ok(m) => (StatusCode::CREATED, Json(serde_json::json!(m))).into_response(),
+        Ok(m) => (
+            StatusCode::CREATED,
+            Json(MilestoneResponse::with_counts(m, Default::default())),
+        )
+            .into_response(),
         // Nothing about this call can fail on the caller's account — the request
         // was fully validated above and this is a plain insert. `bad_request`
         // here turned a dead connection pool into "your milestone is malformed".
@@ -1260,7 +1368,10 @@ pub async fn get_milestone(
     // has to be the one that lives there. Without this, the route reads any
     // milestone id through whatever repo the caller can open.
     match milestone_in_repo(&state, repo.id, id).await {
-        Ok(m) => (StatusCode::OK, Json(serde_json::json!(m))).into_response(),
+        Ok(m) => match milestone_with_counts(&state.db, repo.id, m).await {
+            Ok(milestone) => (StatusCode::OK, Json(milestone)).into_response(),
+            Err(e) => e.into_response(),
+        },
         Err(e) => e.into_response(),
     }
 }
@@ -1327,7 +1438,10 @@ pub async fn update_milestone(
                     tracing::warn!(milestone_id = %milestone.id, error = %format!("{e:#}"), "failed to announce the closed milestone");
                 }
             }
-            (StatusCode::OK, Json(serde_json::json!(milestone))).into_response()
+            match milestone_with_counts(&state.db, repo.id, milestone).await {
+                Ok(milestone) => (StatusCode::OK, Json(milestone)).into_response(),
+                Err(e) => e.into_response(),
+            }
         }
         Err(e) => e.into_response(),
     }

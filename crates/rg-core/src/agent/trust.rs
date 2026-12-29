@@ -1121,6 +1121,22 @@ pub(super) async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) 
         }
     }
 
+    Ok(format_issue_task(source, &comments, &names))
+}
+
+/// Write the task file of a brand-new issue that has no comments yet, without
+/// touching the database.
+pub(super) fn write_task_without_comments(source: TaskSource<'_>) -> String {
+    format_issue_task(source, &[], &HashMap::new())
+}
+
+/// The task of a run on an issue with `comments`. `names` are the authors a run may read,
+/// by their id.
+fn format_issue_task(
+    source: TaskSource<'_>,
+    comments: &[rg_db::entities::issue_comment::Model],
+    names: &HashMap<i64, String>,
+) -> String {
     let TaskSource {
         repository,
         owner,
@@ -1173,7 +1189,7 @@ pub(super) async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) 
         requester = requester.username,
     );
     let answered = answer
-        .map(|answer| answer_section(answer, &comments, &requester.username))
+        .map(|answer| answer_section(answer, comments, &requester.username))
         .unwrap_or_default();
     let room = match answered.chars().count() {
         0 => MAX_TASK_CHARS,
@@ -1186,7 +1202,7 @@ pub(super) async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) 
     let mut left_out = 0;
     let mut shown = String::new();
     let mut heading = "Comments by people with write access";
-    for comment in &comments {
+    for comment in comments {
         if answer.is_some_and(|answer| {
             comment.id == answer.comment.id || super::question::shows(comment, answer.question)
         }) {
@@ -1226,7 +1242,7 @@ pub(super) async fn write_task(db: &DatabaseConnection, source: TaskSource<'_>) 
              bots, or imported from another platform are left out of this task.\n"
         ));
     }
-    Ok(bounded(task, MAX_TASK_CHARS))
+    bounded(task, MAX_TASK_CHARS)
 }
 
 /// The longest answer a task quotes, in characters. With the longest question

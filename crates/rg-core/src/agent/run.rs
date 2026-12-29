@@ -544,6 +544,194 @@ pub async fn reserve(
     reserve_in(txn, planned, Some(issue_id), trigger_key).await
 }
 
+/// An assignment on a brand-new issue whose row has not been inserted yet, so
+/// its number is not known until the creation transaction allocates one.
+#[derive(Clone, Debug)]
+pub struct PlannedNewIssue {
+    planned: PlannedRun,
+    repository: rg_db::entities::repository::Model,
+    assigner: user::Model,
+}
+
+/// What the checks read before a new issue is created with an assignee made of it.
+#[derive(Clone, Debug)]
+pub enum NewIssuePlan {
+    NotAnAgent,
+    Refuse {
+        speaker: Box<Speaker>,
+        actor_id: Option<i64>,
+        refusal: Refusal,
+    },
+    Start(Box<PlannedNewIssue>),
+}
+
+impl NewIssuePlan {
+    /// The run [`reserve_for_new_issue`] is to write once the issue row has its
+    /// id and number, if the checks let one through.
+    pub fn planned(&self) -> Option<&PlannedNewIssue> {
+        match self {
+            Self::Start(planned) => Some(planned),
+            _ => None,
+        }
+    }
+
+    /// Hand the plan to [`launch`] once the creation transaction has committed.
+    pub fn into_assignment_plan(self) -> AssignmentPlan {
+        match self {
+            Self::NotAnAgent => AssignmentPlan::NotAnAgent,
+            Self::Refuse {
+                speaker,
+                actor_id,
+                refusal,
+            } => AssignmentPlan::Refuse {
+                speaker,
+                actor_id,
+                refusal,
+            },
+            Self::Start(planned) => AssignmentPlan::Start(Box::new(planned.planned)),
+        }
+    }
+}
+
+/// Read every check of D6 for creating a new issue already assigned to
+/// `assignee_id` by `actor_id`, before the issue is inserted.
+///
+/// Same checks as [`plan_assignment`], without reading comments or formatting
+/// the task yet: the issue's number is allocated inside the creation
+/// transaction, and [`reserve_for_new_issue`] renders the task with that
+/// number before writing the run.
+pub async fn plan_new_issue_assignment(
+    db: &impl crate::db::DbPools,
+    launcher: &AgentRunLauncher<'_>,
+    repo_id: i64,
+    assignee_id: i64,
+    actor_id: Option<i64>,
+) -> NewIssuePlan {
+    match try_plan_new_issue_assignment(db, launcher, repo_id, assignee_id, actor_id).await {
+        Ok(plan) => plan,
+        Err(error) => {
+            tracing::error!(
+                repo_id,
+                assignee_id,
+                error = %format!("{error:#}"),
+                "an assignment to a bot on issue creation could not be checked for an agent run; \
+                 nothing will start"
+            );
+            NewIssuePlan::NotAnAgent
+        }
+    }
+}
+
+async fn try_plan_new_issue_assignment(
+    db: &impl crate::db::DbPools,
+    launcher: &AgentRunLauncher<'_>,
+    repo_id: i64,
+    assignee_id: i64,
+    actor_id: Option<i64>,
+) -> Result<NewIssuePlan> {
+    let pools = db.owned();
+    let read = pools.read();
+    let Some(bot) = rg_db::ops::user_ops::find_by_id(read, assignee_id).await? else {
+        return Ok(NewIssuePlan::NotAnAgent);
+    };
+    if !bot.is_bot() {
+        return Ok(NewIssuePlan::NotAnAgent);
+    }
+    let saved = profile::get(read, &bot).await?;
+    if !launcher.enabled && saved.is_none() {
+        return Ok(NewIssuePlan::NotAnAgent);
+    }
+    let repository = rg_db::ops::repo_ops::find_by_id(read, repo_id)
+        .await?
+        .context("the issue's repository is gone")?;
+    let (owner, name) = crate::repo::service::repository_identity(read, repository.id).await?;
+    let speaker = Speaker { bot, owner, name };
+
+    let checked = check_launch(
+        read,
+        launcher,
+        &repository,
+        &speaker.bot,
+        saved.as_ref(),
+        actor_id,
+    )
+    .await?;
+    let (job, runs_per_day) = match checked {
+        Ok(checked) => checked,
+        Err(refusal) => {
+            return Ok(NewIssuePlan::Refuse {
+                speaker: Box::new(speaker),
+                actor_id,
+                refusal,
+            })
+        }
+    };
+    let actor_id = actor_id.context("a launch that passed its checks has a person behind it")?;
+
+    let default_branch = repository.default_branch.clone();
+    let head = {
+        let repo_path = repo_path(launcher, &speaker);
+        let branch = default_branch.clone();
+        crate::blocking::run_blocking_git("read the default branch for an agent run", move || {
+            crate::repo::service::try_get_branch_sha(&repo_path, &branch)
+        })
+        .await?
+    };
+    let Some(commit_sha) = head else {
+        return Ok(NewIssuePlan::Refuse {
+            speaker: Box::new(speaker),
+            actor_id: Some(actor_id),
+            refusal: Refusal::new(
+                "empty_repository",
+                format!(
+                    "I cannot start: the default branch `{default_branch}` has no commits yet."
+                ),
+            ),
+        });
+    };
+    let assigner = rg_db::ops::user_ops::find_by_id(read, actor_id)
+        .await?
+        .context("the assigner passed the checks and is gone")?;
+    let planned = PlannedRun {
+        speaker,
+        repository_id: repository.id,
+        actor_id,
+        job,
+        commit_sha,
+        ref_name: format!("refs/heads/{default_branch}"),
+        runs_per_day,
+        task: String::new(),
+        target: RunTarget::Issue,
+    };
+    Ok(NewIssuePlan::Start(Box::new(PlannedNewIssue {
+        planned,
+        repository,
+        assigner,
+    })))
+}
+
+/// Format the task for a newly inserted `issue` (which has its allocated number
+/// and zero comments) and write the run in the creation transaction `txn`.
+pub async fn reserve_for_new_issue(
+    txn: &sea_orm::DatabaseTransaction,
+    planned: &PlannedNewIssue,
+    issue: &issue::Model,
+    trigger_key: &str,
+) -> Result<Reservation> {
+    let mut run = planned.planned.clone();
+    run.task = super::trust::write_task_without_comments(super::trust::TaskSource {
+        repository: &planned.repository,
+        owner: &run.speaker.owner,
+        name: &run.speaker.name,
+        issue,
+        bot: &run.speaker.bot,
+        requester: &planned.assigner,
+        commit_sha: &run.commit_sha,
+        answer: None,
+    });
+    reserve(txn, &run, issue.id, trigger_key).await
+}
+
 /// [`reserve`] for a run whose issue is optional: an iteration carries the
 /// issue of the run that opened its pull request, which may be gone.
 pub(super) async fn reserve_in(
@@ -766,13 +954,11 @@ pub(super) async fn enqueue(
 ) -> AssignmentOutcome {
     let write = pools.write();
     let ci = &launcher.ci;
-    let repo_path = repo_path(launcher, &planned.speaker);
     let enqueued = ci
         .trigger
         .enqueue_agent_run(crate::ci::AgentRunPipelineParams {
             db: write,
             repo_root: launcher.repo_root,
-            repo_path: &repo_path,
             repo_id: planned.repository_id,
             commit_sha: &planned.commit_sha,
             ref_name: &planned.ref_name,

@@ -130,7 +130,7 @@ pub async fn create_pr(
     // A missing branch is a caller error, but an unreadable repository or ref store
     // is ours: `try_get_branch_sha` preserves that distinction instead of turning both
     // into a nullable `head_sha` on a newly-created PR.
-    let fork_path = if let Some(head_repo_id) = head_repo_id {
+    let fork = if let Some(head_repo_id) = head_repo_id {
         // For fork PRs, resolve from the fork repo's git data
         let head_repo = repo_entity::Entity::find_by_id(head_repo_id)
             .one(db)
@@ -144,23 +144,24 @@ pub async fn create_pr(
                 "write access to a private head repository is required to open a pull request",
             ));
         }
-        let head_namespace = repository_namespace(db, &head_repo).await?;
-        Some(repo_root.join(format!("{head_namespace}/{}.git", head_repo.name)))
+        let held = super::fork_source::open(db, repo_root, &head_repo).await?;
+        Some(std::sync::Arc::new(held))
     } else {
         None
     };
-    let head_path = fork_path.clone().unwrap_or_else(|| target_path.clone());
+    let head_from = fork.clone();
     let branch_for_read = head_branch.clone();
     let base_for_read = base_branch.clone();
     let base_path = target_path.clone();
-    let (head_sha, base_sha) =
-        crate::blocking::run_blocking_git("read pull request branches", move || {
-            Ok((
-                crate::repo::service::try_get_branch_sha(&head_path, &branch_for_read)?,
-                crate::repo::service::try_get_branch_sha(&base_path, &base_for_read)?,
-            ))
-        })
-        .await?;
+    let read = crate::blocking::run_blocking_git("read pull request branches", move || {
+        let head_path = head_from.as_ref().map_or(&*base_path, |fork| fork.path());
+        Ok((
+            crate::repo::service::try_get_branch_sha(head_path, &branch_for_read)?,
+            crate::repo::service::try_get_branch_sha(&base_path, &base_for_read)?,
+        ))
+    })
+    .await;
+    let (head_sha, base_sha) = read?;
     let head_sha = head_sha.ok_or_else(|| {
         crate::error::invalid_request(format!("head branch '{head_branch}' not found"))
     })?;
@@ -177,10 +178,9 @@ pub async fn create_pr(
     // takes the head away. A fork may have moved since it was read; what was
     // brought over is the head.
     let held = crate::repo::objects::while_kept(repo_root, repo_id, async {
-        match &fork_path {
-            Some(fork_path) => {
-                super::held_commits::bring_from_fork(&target_path, fork_path, &head_branch, None)
-                    .await
+        match fork {
+            Some(fork) => {
+                super::held_commits::bring_from_fork(&target_path, fork, &head_branch, None).await
             }
             None => super::held_commits::PendingCommit::local(&target_path, head_sha).await,
         }
@@ -830,10 +830,11 @@ pub async fn list_prs_paginated(
     db: &DatabaseConnection,
     repo_id: i64,
     state: Option<&str>,
+    milestone_id: Option<i64>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<PullRequest>, i64)> {
-    pull_request_ops::list_by_repo_paginated(db, repo_id, state, offset, limit).await
+    pull_request_ops::list_by_repo_paginated(db, repo_id, state, milestone_id, offset, limit).await
 }
 
 /// Get a single PR.
@@ -1320,6 +1321,10 @@ pub async fn compute_diff(
         Some(_) => Some(crate::repo::objects::keep(repo_root, pr.repo_id).await?),
         None => None,
     };
+    let fork = match &fork {
+        Some(fork) => Some(super::fork_source::open(db, repo_root, fork).await?),
+        None => None,
+    };
     let diff = crate::blocking::change_repository("diffing a pull request", move || {
         if !base_repo_path.exists() {
             bail!("repository path does not exist: {:?}", base_repo_path);
@@ -1337,8 +1342,10 @@ pub async fn compute_diff(
         if let Some(diff) = settled_diff(&base_repo_path, &pr)? {
             return Ok((diff, None));
         }
+        // The name of a fork is for the key alone.
+        let head_from = fork.as_ref().map_or(&*head_repo_path, |fork| fork.path());
         require_pull_request_branch(&base_repo_path, "base", &pr.base_branch)?;
-        require_pull_request_branch(&head_repo_path, "head", &pr.head_branch)?;
+        require_pull_request_branch(head_from, "head", &pr.head_branch)?;
         // Resolve the current refs even when the review is pinned to an older
         // head SHA. A deleted or rewritten branch must never reuse old output.
         let key = DiffCacheKey {
@@ -1347,7 +1354,7 @@ pub async fn compute_diff(
             base_branch: pr.base_branch.clone(),
             head_branch: pr.head_branch.clone(),
             base_sha: get_ref_sha(&base_repo_path, &pr.base_branch)?,
-            head_sha: get_ref_sha(&head_repo_path, &pr.head_branch)?,
+            head_sha: get_ref_sha(head_from, &pr.head_branch)?,
             reviewed_head_sha: pr.head_sha.clone(),
         };
         if let Some(diff) = pr_diff_cache()
@@ -1366,15 +1373,9 @@ pub async fn compute_diff(
                 let git = rg_git::cli_gateway::global_gateway()
                     .as_ref()
                     .map_err(|e| anyhow::anyhow!("{}", e))?;
-                run_fork_fetch(
-                    git,
-                    &head_repo_path,
-                    &fetch_ref,
-                    scratch.name(),
-                    &base_repo_path,
-                )?
-                .ensure_success()
-                .context("failed to fetch pull request head branch")?;
+                run_fork_fetch(git, head_from, &fetch_ref, scratch.name(), &base_repo_path)?
+                    .ensure_success()
+                    .context("failed to fetch pull request head branch")?;
                 compute_cross_repo_diff(&base_repo_path, &pr.base_branch, scratch.name(), &pr)
             })();
             drop(scratch);
@@ -1389,14 +1390,13 @@ pub async fn compute_diff(
         // the uncached implementation always could.
         let stands = get_ref_sha(&base_repo_path, &pr.base_branch).ok().as_ref()
             == Some(&key.base_sha)
-            && get_ref_sha(&head_repo_path, &pr.head_branch).ok().as_ref() == Some(&key.head_sha);
+            && get_ref_sha(head_from, &pr.head_branch).ok().as_ref() == Some(&key.head_sha);
         Ok((diff, stands.then_some(key)))
     });
     let read = match objects {
         Some(objects) => objects.scope(diff).await,
         None => diff.await,
     };
-    super::fork_source::still_in_place(db, fork.as_deref()).await?;
     let (diff, key) = read?;
     if let Some(key) = key {
         pr_diff_cache()
@@ -1950,12 +1950,18 @@ pub async fn compare_branches(
         true => None,
         false => Some(crate::repo::objects::keep(repo_root, base_repo.id).await?),
     };
+    let fork = match fork {
+        Some(fork) => Some(super::fork_source::open(db, repo_root, fork).await?),
+        None => None,
+    };
     let comparison = crate::blocking::change_repository("comparing branches", move || {
+        // The name of a fork is for the key alone.
+        let head_from = fork.as_ref().map_or(&*head_path, |fork| fork.path());
         let resolve_head = |name: &str| {
             if same_repo {
-                resolve_compared_rev(&head_path, name)
+                resolve_compared_rev(head_from, name)
             } else {
-                crate::repo::service::try_get_branch_sha(&head_path, name)
+                crate::repo::service::try_get_branch_sha(head_from, name)
             }
         };
         let base_sha = resolve_compared_rev(&base_path, &base)?
@@ -1997,7 +2003,7 @@ pub async fn compare_branches(
                     .map_err(|e| anyhow::anyhow!("{}", e))?;
                 run_fork_fetch(
                     git,
-                    &head_path,
+                    head_from,
                     &format!("refs/heads/{head_branch}"),
                     scratch.name(),
                     &base_path,
@@ -2028,7 +2034,6 @@ pub async fn compare_branches(
         Some(objects) => objects.scope(comparison).await,
         None => comparison.await,
     };
-    super::fork_source::still_in_place(db, fork).await?;
     let (comparison, key) = read?;
     if let Some(key) = key {
         comparison_cache()

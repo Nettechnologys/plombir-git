@@ -11,7 +11,7 @@ use sea_orm::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use rg_core::import::service::{run_import, start_import, ImportStats};
+use rg_core::import::service::{run_import, start_import, ImportStats, ImportTarget};
 use rg_core::import::trust::{ImportTransportPolicy, TrustedImportOrigins};
 use rg_db::entities::{
     import_task, issue, issue_comment, label, milestone, pr_review, pull_request, release,
@@ -389,8 +389,9 @@ impl Target {
             self.importer,
             platform.to_string(),
             format!("{}/team/widgets", source.origin),
-            "importer".to_string(),
-            "widgets".to_string(),
+            ImportTarget::named(&self.db, "importer", "widgets")
+                .await
+                .unwrap(),
             None,
             Default::default(),
             true,
@@ -758,6 +759,8 @@ async fn a_number_taken_by_another_issue_is_named() {
         target.repo_id().await,
         target.importer,
         "one of our own".to_string(),
+        None,
+        None,
         None,
         None,
         None,
@@ -1879,8 +1882,9 @@ async fn a_cancelled_import_keeps_its_repository_until_git_is_done() {
         target.importer,
         "github".to_string(),
         format!("{}/team/widgets", source.origin),
-        "importer".to_string(),
-        "widgets".to_string(),
+        ImportTarget::named(&target.db, "importer", "widgets")
+            .await
+            .unwrap(),
         None,
         Default::default(),
         false,

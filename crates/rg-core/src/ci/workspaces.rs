@@ -20,6 +20,7 @@ use rg_git::tree_walk::TreeSize;
 use rg_process::job_directory;
 
 use crate::operation_lock::OperationLock;
+use crate::platform::held_directory::HeldDirectory;
 use crate::storage_quota::StorageLimits;
 
 const DIRECTORY: &str = "_ci_workspaces";
@@ -178,14 +179,15 @@ fn size_of(repo_path: &Path, commit_sha: &str) -> anyhow::Result<TreeSize> {
 }
 
 /// Delete `workspace` with what its jobs had beside it, and take it off the list
-/// of worktrees of the repository at `repo_path`. This blocks.
-pub fn remove(repo_path: &Path, workspace: &Path) -> anyhow::Result<()> {
-    remove_by(job_directory::remove, repo_path, workspace)
+/// of worktrees of its repository. Without one, as when it cannot be opened, the list is
+/// left as it is: git goes past an entry whose workspace is gone. This blocks.
+pub fn remove(repository: Option<&HeldDirectory>, workspace: &Path) -> anyhow::Result<()> {
+    remove_by(job_directory::remove, repository, workspace)
 }
 
 fn remove_by(
     delete: impl Fn(&Path) -> io::Result<()>,
-    repo_path: &Path,
+    repository: Option<&HeldDirectory>,
     workspace: &Path,
 ) -> anyhow::Result<()> {
     let deleted = delete(workspace)
@@ -198,6 +200,9 @@ fn remove_by(
         )
     });
     deleted?;
+    let Some(repository) = repository else {
+        return beside;
+    };
     // Git would go into what is mounted there. Of a workspace that is gone it only
     // takes the registration away, a locked one when it is told so twice; there may
     // be none when `worktree add` was cut off.
@@ -207,7 +212,7 @@ fn remove_by(
     let workspace_text = workspace.to_string_lossy();
     gateway.run(
         &["worktree", "remove", "--force", "--force", &workspace_text],
-        Some(repo_path),
+        Some(repository.path()),
     )?;
     beside
 }
@@ -221,7 +226,7 @@ fn remove_by(
 pub fn remove_left_over(
     lock: OperationLock,
     storage_root: &Path,
-    repo_path: &Path,
+    repository: Option<&HeldDirectory>,
     repo_id: i64,
     pipeline_id: i64,
 ) -> anyhow::Result<()> {
@@ -236,7 +241,7 @@ pub fn remove_left_over(
     if worked_in {
         anyhow::bail!("a process is at work in `{}`", workspace.display());
     }
-    remove(repo_path, &workspace)
+    remove(repository, &workspace)
 }
 
 /// The number `name` is, spelled as this module spells it.
@@ -312,8 +317,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let root = tempfile::tempdir().unwrap();
-        let repository = root.path().join("bare.git");
-        std::fs::create_dir_all(&repository).unwrap();
         for (pipeline_id, suffix) in [(10, ".steps"), (11, ".unpacked"), (12, "")] {
             let left = of_repository(root.path(), 1).join(format!("{pipeline_id}{suffix}"));
             let closed = left.join("temp/closed");
@@ -326,7 +329,7 @@ mod tests {
             [(1, 10), (1, 11), (1, 12)]
         );
         for pipeline_id in [10, 11, 12] {
-            remove(&repository, &workspace(root.path(), 1, pipeline_id)).unwrap();
+            remove(None, &workspace(root.path(), 1, pipeline_id)).unwrap();
         }
         let left = names_in(&of_repository(root.path(), 1)).unwrap();
         assert!(left.is_empty(), "{left:?}");
@@ -357,11 +360,12 @@ mod tests {
         // As a server that was killed in the middle of `worktree add` leaves it.
         git(&["worktree", "lock", &path]);
         let steps = of_repository(root.path(), 1).join("10.steps");
+        let held = HeldDirectory::open(&repository).unwrap();
         std::fs::create_dir(&steps).unwrap();
 
         let refused = remove_by(
             |_| Err(io::Error::other("a mount point")),
-            &repository,
+            Some(&held),
             &workspace,
         );
         assert!(workspace.join("mounted").exists());
@@ -369,7 +373,7 @@ mod tests {
         assert!(error.contains("a mount point"), "{error}");
         assert!(!steps.exists());
 
-        remove(&repository, &workspace).unwrap();
+        remove(Some(&held), &workspace).unwrap();
         assert!(!workspace.exists());
         let left = git(&["worktree", "list", "--porcelain"]);
         assert_eq!(left.matches("worktree ").count(), 1, "{left}");

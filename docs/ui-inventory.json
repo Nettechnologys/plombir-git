@@ -1641,6 +1641,7 @@
       "access": "RepoAdmin",
       "handler": "api::issues::delete_issue",
       "testedIn": [
+        "rust",
         "web",
         "browser"
       ],
@@ -1833,6 +1834,7 @@
       "access": "RepoAdmin",
       "handler": "api::pulls::delete_pr",
       "testedIn": [
+        "rust",
         "web",
         "browser"
       ],
@@ -10049,7 +10051,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.tabs.open",
-          "line": 267,
+          "line": 316,
           "via": null,
           "href": null,
           "handler": "() => selectFilter('open')",
@@ -10059,7 +10061,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.tabs.closed",
-          "line": 274,
+          "line": 323,
           "via": null,
           "href": null,
           "handler": "() => selectFilter('closed')",
@@ -10069,7 +10071,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.tabs.all",
-          "line": 281,
+          "line": 330,
           "via": null,
           "href": null,
           "handler": "() => selectFilter('all')",
@@ -10079,7 +10081,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.new",
-          "line": 289,
+          "line": 338,
           "via": null,
           "href": null,
           "handler": "openCreate",
@@ -10124,9 +10126,29 @@
           "unresolved": false
         },
         {
+          "tag": "a",
+          "label": "i18n:milestones.view_pulls",
+          "line": 347,
+          "via": null,
+          "href": "`/${owner}/${repo}/pulls?milestone_id=${filterMilestoneId}`",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
+          "label": "i18n:milestones.clear_filter",
+          "line": 348,
+          "via": null,
+          "href": "pageHref(1, filterState, undefined)",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
           "tag": "button",
           "label": "i18n:issues.create_form.cancel",
-          "line": 301,
+          "line": 360,
           "via": null,
           "href": null,
           "handler": "() => showChooser = false",
@@ -10136,7 +10158,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.templates.get_started",
-          "line": 310,
+          "line": 369,
           "via": null,
           "href": null,
           "handler": "() => chooseTemplate(template)",
@@ -10146,7 +10168,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.templates.open_blank",
-          "line": 319,
+          "line": 378,
           "via": null,
           "href": null,
           "handler": "() => chooseTemplate()",
@@ -10156,7 +10178,7 @@
         {
           "tag": "a",
           "label": "i18n:issues.templates.open_link",
-          "line": 328,
+          "line": 387,
           "via": null,
           "href": "link.url",
           "handler": null,
@@ -10166,7 +10188,7 @@
         {
           "tag": "form",
           "label": "toggleLabel(label.name, event.currentTarget.checked)} /> }>",
-          "line": 337,
+          "line": 396,
           "via": null,
           "href": null,
           "handler": "handleCreate",
@@ -10213,7 +10235,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 344,
+          "line": 403,
           "via": null,
           "href": null,
           "handler": null,
@@ -10223,7 +10245,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 363,
+          "line": 422,
           "via": null,
           "href": null,
           "handler": "(event) => toggleLabel(label.name, event.currentTarget.checked)",
@@ -10233,7 +10255,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.create_form.submit",
-          "line": 378,
+          "line": 437,
           "via": null,
           "href": null,
           "handler": null,
@@ -10243,7 +10265,7 @@
         {
           "tag": "button",
           "label": "i18n:issues.create_form.cancel",
-          "line": 379,
+          "line": 438,
           "via": null,
           "href": null,
           "handler": "() => { showCreate = false; if (issueTemplates.length > 0 || templateConfig.cont",
@@ -10253,7 +10275,7 @@
         {
           "tag": "a",
           "label": ")}",
-          "line": 398,
+          "line": 457,
           "via": null,
           "href": "`/${owner}/${repo}/issues/${issue.number}`",
           "handler": null,
@@ -10498,6 +10520,20 @@
         }
       ],
       "passive": [
+        {
+          "symbol": "milestones.get",
+          "method": "GET",
+          "url": "/api/v1/repos/{owner}/{repo}/milestones/{id}",
+          "opaque": false,
+          "routeUrl": "/api/v1/repos/{owner}/{name}/milestones/{id}",
+          "access": "RepoRead",
+          "handler": "api::issues::get_milestone",
+          "matched": true,
+          "testedIn": [
+            "rust",
+            "web"
+          ]
+        },
         {
           "symbol": "labels.list",
           "method": "GET",
@@ -11585,6 +11621,7 @@
               "handler": "api::issues::delete_issue",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "browser"
               ],
@@ -12245,7 +12282,7 @@
         {
           "tag": "select",
           "label": "i18n:milestones.open",
-          "line": 242,
+          "line": 261,
           "via": null,
           "href": null,
           "handler": null,
@@ -12255,7 +12292,7 @@
         {
           "tag": "form",
           "label": "i18n:milestones.name",
-          "line": 256,
+          "line": 275,
           "via": null,
           "href": null,
           "handler": "saveMilestone",
@@ -12320,7 +12357,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 269,
+          "line": 288,
           "via": null,
           "href": null,
           "handler": null,
@@ -12330,7 +12367,7 @@
         {
           "tag": "select",
           "label": "i18n:milestones.open",
-          "line": 273,
+          "line": 292,
           "via": null,
           "href": null,
           "handler": null,
@@ -12340,7 +12377,7 @@
         {
           "tag": "button",
           "label": "i18n:common.loading",
-          "line": 279,
+          "line": 298,
           "via": null,
           "href": null,
           "handler": null,
@@ -12350,7 +12387,7 @@
         {
           "tag": "button",
           "label": "i18n:common.cancel",
-          "line": 283,
+          "line": 302,
           "via": null,
           "href": null,
           "handler": "startCreate",
@@ -12358,9 +12395,39 @@
           "unresolved": true
         },
         {
+          "tag": "a",
+          "label": "",
+          "line": 323,
+          "via": null,
+          "href": "milestoneIssuesHref(milestone.id)",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
+          "label": "i18n:milestones.view_issues",
+          "line": 349,
+          "via": null,
+          "href": "milestoneIssuesHref(milestone.id)",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
+          "label": "i18n:milestones.view_pulls",
+          "line": 352,
+          "via": null,
+          "href": "milestonePullsHref(milestone.id)",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
           "tag": "button",
           "label": "i18n:common.edit",
-          "line": 318,
+          "line": 365,
           "via": null,
           "href": null,
           "handler": "() => startEdit(milestone)",
@@ -12389,7 +12456,7 @@
         {
           "tag": "button",
           "label": "i18n:milestones.close",
-          "line": 319,
+          "line": 366,
           "via": null,
           "href": null,
           "handler": "() => toggleState(milestone)",
@@ -12428,7 +12495,7 @@
         {
           "tag": "button",
           "label": "i18n:common.delete",
-          "line": 322,
+          "line": 369,
           "via": null,
           "href": null,
           "handler": "() => deleteMilestone(milestone)",
@@ -15535,7 +15602,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.open",
-          "line": 377,
+          "line": 425,
           "via": null,
           "href": null,
           "handler": "() => selectFilter('open')",
@@ -15545,7 +15612,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.closed",
-          "line": 384,
+          "line": 432,
           "via": null,
           "href": null,
           "handler": "() => selectFilter('closed')",
@@ -15555,7 +15622,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.tabs.merged",
-          "line": 391,
+          "line": 439,
           "via": null,
           "href": null,
           "handler": "() => selectFilter('merged')",
@@ -15565,7 +15632,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.new",
-          "line": 399,
+          "line": 447,
           "via": null,
           "href": null,
           "handler": "openCreate",
@@ -15592,9 +15659,29 @@
           "unresolved": false
         },
         {
+          "tag": "a",
+          "label": "i18n:milestones.view_issues",
+          "line": 456,
+          "via": null,
+          "href": "`/${owner}/${repo}/issues?milestone_id=${filterMilestoneId}`",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
+          "tag": "a",
+          "label": "i18n:milestones.clear_filter",
+          "line": 457,
+          "via": null,
+          "href": "pageHref(1, filterState, undefined)",
+          "handler": null,
+          "calls": [],
+          "unresolved": false
+        },
+        {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 410,
+          "line": 468,
           "via": null,
           "href": null,
           "handler": "() => loadBranches(owner, repo, routeGeneration)",
@@ -15619,7 +15706,7 @@
         {
           "tag": "form",
           "label": "selectHeadRepo(event.currentTarget.value)} disabled= > / / `",
-          "line": 420,
+          "line": 478,
           "via": null,
           "href": null,
           "handler": "handleCreate",
@@ -15666,7 +15753,7 @@
         {
           "tag": "select",
           "label": "/ / ` : ''}",
-          "line": 424,
+          "line": 482,
           "via": null,
           "href": null,
           "handler": "(event) => selectHeadRepo(event.currentTarget.value)",
@@ -15691,7 +15778,7 @@
         {
           "tag": "button",
           "label": "i18n:common.retry",
-          "line": 445,
+          "line": 503,
           "via": null,
           "href": null,
           "handler": "() => loadHeadBranches(headRepoOwner, owner, repo, routeGeneration)",
@@ -15716,7 +15803,7 @@
         {
           "tag": "select",
           "label": "i18n:pulls.create_form.select_branch",
-          "line": 458,
+          "line": 516,
           "via": null,
           "href": null,
           "handler": null,
@@ -15726,7 +15813,7 @@
         {
           "tag": "select",
           "label": "i18n:repo.browser.default_branch",
-          "line": 472,
+          "line": 530,
           "via": null,
           "href": null,
           "handler": null,
@@ -15736,7 +15823,7 @@
         {
           "tag": "a",
           "label": "i18n:pulls.create_form.compare",
-          "line": 480,
+          "line": 538,
           "via": null,
           "href": "compareLink",
           "handler": null,
@@ -15746,7 +15833,7 @@
         {
           "tag": "textarea",
           "label": "",
-          "line": 488,
+          "line": 546,
           "via": null,
           "href": null,
           "handler": null,
@@ -15756,7 +15843,7 @@
         {
           "tag": "input",
           "label": "",
-          "line": 491,
+          "line": 549,
           "via": null,
           "href": null,
           "handler": null,
@@ -15766,7 +15853,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.create_form.submit",
-          "line": 495,
+          "line": 553,
           "via": null,
           "href": null,
           "handler": null,
@@ -15776,7 +15863,7 @@
         {
           "tag": "button",
           "label": "i18n:pulls.create_form.cancel",
-          "line": 500,
+          "line": 558,
           "via": null,
           "href": null,
           "handler": "() => showCreate = false",
@@ -15786,7 +15873,7 @@
         {
           "tag": "a",
           "label": ")} ))} →",
-          "line": 517,
+          "line": 575,
           "via": null,
           "href": "`/${owner}/${repo}/pulls/${pr.number}`",
           "handler": null,
@@ -16031,6 +16118,20 @@
         }
       ],
       "passive": [
+        {
+          "symbol": "milestones.get",
+          "method": "GET",
+          "url": "/api/v1/repos/{owner}/{repo}/milestones/{id}",
+          "opaque": false,
+          "routeUrl": "/api/v1/repos/{owner}/{name}/milestones/{id}",
+          "access": "RepoRead",
+          "handler": "api::issues::get_milestone",
+          "matched": true,
+          "testedIn": [
+            "rust",
+            "web"
+          ]
+        },
         {
           "symbol": "repos.forks",
           "method": "GET",
@@ -19633,6 +19734,7 @@
               "handler": "api::pulls::delete_pr",
               "matched": true,
               "testedIn": [
+                "rust",
                 "web",
                 "browser"
               ],
@@ -34487,7 +34589,7 @@
       "outsider"
     ],
     "scenarios": 55,
-    "inventoryEntries": 1048,
+    "inventoryEntries": 1050,
     "coveredEntries": 207,
     "coveredRoutes": 197,
     "maxUiRoutesWithoutFrontendTest": 9

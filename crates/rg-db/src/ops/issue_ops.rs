@@ -119,10 +119,11 @@ pub async fn list_by_repo_paginated(
     db: &DatabaseConnection,
     repo_id: i64,
     state: Option<&str>,
+    milestone_id: Option<i64>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<Issue>, i64)> {
-    let query = page_query(repo_id, state);
+    let query = page_query(repo_id, state, milestone_id);
 
     let total = query
         .clone()
@@ -144,10 +145,17 @@ pub async fn list_by_repo_paginated(
 /// Its own function so `query_plan_tests` explains the statement the server
 /// sends: the `(repo_id[, state], created_at, id)` indexes exist for exactly
 /// this filter and order.
-pub(crate) fn page_query(repo_id: i64, state: Option<&str>) -> sea_orm::Select<IssueEntity> {
+pub(crate) fn page_query(
+    repo_id: i64,
+    state: Option<&str>,
+    milestone_id: Option<i64>,
+) -> sea_orm::Select<IssueEntity> {
     let mut base = IssueEntity::find().filter(issue::Column::RepoId.eq(repo_id));
     if let Some(s) = state {
         base = base.filter(issue::Column::State.eq(s));
+    }
+    if let Some(milestone_id) = milestone_id {
+        base = base.filter(issue::Column::MilestoneId.eq(milestone_id));
     }
     base.order_by_desc(issue::Column::CreatedAt)
         .order_by_desc(issue::Column::Id)
