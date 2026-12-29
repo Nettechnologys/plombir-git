@@ -237,7 +237,7 @@ async fn registry_password_losing_to_retirement_or_delete_is_rejected() {
             "UPDATE users SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP \
              WHERE id = OLD.id;"
         };
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             db.get_database_backend(),
             format!(
                 "CREATE TRIGGER lose_registry_login_{index} \

@@ -287,7 +287,7 @@ pub(super) async fn hold_account_and_administrator(
 ) -> Result<()> {
     if let (Some(by), true) = (
         by,
-        transaction.get_database_backend() != DatabaseBackend::Sqlite,
+        ConnectionTrait::get_database_backend(transaction) != DatabaseBackend::Sqlite,
     ) {
         let held = namespace_locks::lock_accounts(transaction, [by, target]).await?;
         return match held.get(&by) {
@@ -310,7 +310,7 @@ pub(super) async fn require_instance_administrator(
     let held = user::Entity::update_many()
         .col_expr(
             user::Column::SessionVersion,
-            Expr::col(user::Column::SessionVersion).into(),
+            Expr::col(user::Column::SessionVersion),
         )
         .filter(user::Column::Id.eq(by))
         .filter(user_ops::open_administrator())
@@ -341,7 +341,7 @@ pub async fn lock_repository(transaction: &DatabaseTransaction, repo_id: i64) ->
     repository::Entity::update_many()
         .col_expr(
             repository::Column::UpdatedAt,
-            Expr::col(repository::Column::UpdatedAt).into(),
+            Expr::col(repository::Column::UpdatedAt),
         )
         .filter(repository::Column::Id.eq(repo_id))
         .exec(transaction)
@@ -359,7 +359,7 @@ pub async fn lock_grant(
     repo_collaborator::Entity::update_many()
         .col_expr(
             repo_collaborator::Column::Permission,
-            Expr::col(repo_collaborator::Column::Permission).into(),
+            Expr::col(repo_collaborator::Column::Permission),
         )
         .filter(repo_collaborator::Column::RepoId.eq(repo_id))
         .filter(repo_collaborator::Column::UserId.eq(user_id))

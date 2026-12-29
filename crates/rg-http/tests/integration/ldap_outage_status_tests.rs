@@ -721,7 +721,7 @@ async fn account_delete_inside_ldap_sync_is_not_a_500_or_a_reprovision() {
         .expect("the fixture must have an LDAP account");
     harness
         .db
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             harness.db.get_database_backend(),
             format!(
                 "CREATE TRIGGER delete_user_inside_ldap_sync \

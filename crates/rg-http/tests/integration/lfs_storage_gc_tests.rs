@@ -198,7 +198,7 @@ async fn only_old_objects_no_ref_points_at_are_removed_and_a_fork_keeps_its_copy
     );
     // Two of the source's objects are two days old; the third was just uploaded.
     for payload in [&on_branch, &force_pushed] {
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             format!(
                 "UPDATE lfs_objects SET created_at = '2020-01-01T00:00:00Z', last_claimed_at = NULL \
@@ -317,7 +317,7 @@ async fn an_object_a_push_was_told_is_stored_survives_removal_until_the_push_lan
     // An object uploaded two days ago that no ref points at any more.
     let reverted = b"an asset a revert is about to bring back".to_vec();
     upload_object(&base, &owner, &reverted).await;
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DbBackend::Sqlite,
         format!(
             "UPDATE lfs_objects SET created_at = '2020-01-01T00:00:00Z', last_claimed_at = NULL \
@@ -454,7 +454,7 @@ async fn an_object_any_committed_file_may_point_at_is_never_offered_for_removal(
 
     let unused = object("nothing at all");
     upload_object(&base, &owner, &unused).await;
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DbBackend::Sqlite,
         "UPDATE lfs_objects SET created_at = '2020-01-01T00:00:00Z', last_claimed_at = NULL"
             .to_string(),

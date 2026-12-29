@@ -63,7 +63,7 @@ async fn backfill_issue_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr>
     let backend = db.get_database_backend();
 
     let label_rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT id, repo_id, name FROM labels".to_string(),
         ))
@@ -77,7 +77,7 @@ async fn backfill_issue_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr>
     }
 
     let existing_rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT issue_id, label_id FROM issue_labels".to_string(),
         ))
@@ -94,7 +94,7 @@ async fn backfill_issue_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr>
     // leaves the old column intact and does not produce a half-backfilled
     // junction on databases whose migration runner is not transactional.
     let issue_rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT id, repo_id, labels FROM issues WHERE labels IS NOT NULL".to_string(),
         ))
@@ -130,7 +130,7 @@ async fn backfill_issue_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr>
     }
 
     for (issue_id, label_id) in pending {
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             backend,
             match backend {
                 DbBackend::Postgres => {
@@ -152,7 +152,7 @@ async fn restore_legacy_json(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     let db = manager.get_connection();
     let backend = db.get_database_backend();
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT il.issue_id, l.name FROM issue_labels il \
              JOIN labels l ON l.id = il.label_id ORDER BY il.id"
@@ -171,7 +171,7 @@ async fn restore_legacy_json(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     for (issue_id, names) in names_by_issue {
         let json = serde_json::to_string(&names)
             .map_err(|error| DbErr::Custom(format!("serialize restored issue labels: {error}")))?;
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             backend,
             match backend {
                 DbBackend::Postgres => "UPDATE issues SET labels = $1 WHERE id = $2",
@@ -220,7 +220,7 @@ mod tests {
             .await
             .unwrap());
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT issue_id, label_id FROM issue_labels ORDER BY label_id".to_string(),
             ))
@@ -258,7 +258,7 @@ mod tests {
             .await
             .unwrap());
         let count = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS count FROM issue_labels".to_string(),
             ))

@@ -119,7 +119,7 @@ mod tests {
         for _ in 0..2 {
             Migration.up(&manager).await.expect("migrate");
             let repositories: Vec<Option<i64>> = db
-                .query_all(sea_orm::Statement::from_string(
+                .query_all_raw(sea_orm::Statement::from_string(
                     sea_orm::DatabaseBackend::Sqlite,
                     "SELECT repo_id FROM pipeline_jobs ORDER BY id",
                 ))

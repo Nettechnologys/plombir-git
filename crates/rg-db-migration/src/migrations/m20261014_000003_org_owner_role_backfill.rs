@@ -80,7 +80,7 @@ const ORPHANED: &str = "\
 pub(crate) async fn backfill_owner_roles<C: ConnectionTrait>(db: &C) -> Result<u64, DbErr> {
     let backend = db.get_database_backend();
     let orphaned = db
-        .query_all(Statement::from_string(backend, ORPHANED.to_string()))
+        .query_all_raw(Statement::from_string(backend, ORPHANED.to_string()))
         .await?;
 
     let mut granted = 0;
@@ -93,7 +93,7 @@ pub(crate) async fn backfill_owner_roles<C: ConnectionTrait>(db: &C) -> Result<u
 
         let membership = match member_id {
             Some(member_id) => {
-                db.execute(
+                db.execute_raw(
                     backend.build(
                         Query::update()
                             .table(Alias::new("organization_members"))
@@ -105,7 +105,7 @@ pub(crate) async fn backfill_owner_roles<C: ConnectionTrait>(db: &C) -> Result<u
                 "upgraded"
             }
             None => {
-                db.execute(
+                db.execute_raw(
                     backend.build(
                         Query::insert()
                             .into_table(Alias::new("organization_members"))
@@ -134,7 +134,7 @@ pub(crate) async fn backfill_owner_roles<C: ConnectionTrait>(db: &C) -> Result<u
             "membership": membership,
         })
         .to_string();
-        db.execute(
+        db.execute_raw(
             backend.build(
                 Query::insert()
                     .into_table(Alias::new("audit_log"))

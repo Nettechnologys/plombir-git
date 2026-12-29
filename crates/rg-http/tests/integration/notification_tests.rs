@@ -101,7 +101,7 @@ async fn notification_deleted_inside_mark_read_is_a_typed_absent_outcome() {
     .await
     .expect("create another user's notification");
 
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_notification_before_mark_read \
@@ -173,7 +173,7 @@ async fn mark_all_read_counts_only_rows_that_survive_a_concurrent_delete() {
     .await
     .expect("create another user's notification");
 
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_notification_during_mark_all \

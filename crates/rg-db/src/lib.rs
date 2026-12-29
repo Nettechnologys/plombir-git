@@ -62,7 +62,7 @@ use anyhow::{Context, Result};
 use sea_orm::sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
 };
-use sea_orm::SqlxSqliteConnector;
+use sea_orm::{DatabaseConnectionType, SqlxSqliteConnector};
 
 pub use sea_orm;
 pub use sea_orm::DatabaseConnection;
@@ -232,10 +232,12 @@ pub fn is_program_limit_exceeded(error: &anyhow::Error) -> bool {
 
     error.chain().any(|cause| {
         let Some(
-            DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(error)))
-            | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(error))),
+            DbErr::Exec(RuntimeErr::SqlxError(error)) | DbErr::Query(RuntimeErr::SqlxError(error)),
         ) = cause.downcast_ref::<DbErr>()
         else {
+            return false;
+        };
+        let SqlxError::Database(error) = error.as_ref() else {
             return false;
         };
         error
@@ -266,7 +268,10 @@ fn contention_in(error: &sea_orm::DbErr) -> Option<Contention> {
     else {
         return None;
     };
-    let RuntimeErr::SqlxError(SqlxError::Database(database_error)) = runtime else {
+    let RuntimeErr::SqlxError(error) = runtime else {
+        return None;
+    };
+    let SqlxError::Database(database_error) = error.as_ref() else {
         return None;
     };
 
@@ -417,18 +422,18 @@ fn instance_registry() -> &'static RwLock<HashMap<usize, InstanceEntry>> {
 
 /// The connect options behind `db`'s pool, type-erased.
 ///
-/// Matched on the variant rather than [`sea_orm::ConnectionTrait::get_database_backend`]
+/// Matched on the variant rather than [`ConnectionTrait::get_database_backend`]
 /// because that panics on a disconnected handle, and the `get_*_connection_pool`
 /// accessors panic on a mock one.
 fn connect_options_handle(db: &DatabaseConnection) -> Option<Arc<dyn Any + Send + Sync>> {
-    match db {
-        DatabaseConnection::SqlxSqlitePoolConnection(_) => {
+    match &db.inner {
+        DatabaseConnectionType::SqlxSqlitePoolConnection(_) => {
             Some(db.get_sqlite_connection_pool().connect_options())
         }
-        DatabaseConnection::SqlxPostgresPoolConnection(_) => {
+        DatabaseConnectionType::SqlxPostgresPoolConnection(_) => {
             Some(db.get_postgres_connection_pool().connect_options())
         }
-        DatabaseConnection::SqlxMySqlPoolConnection(_) => {
+        DatabaseConnectionType::SqlxMySqlPoolConnection(_) => {
             Some(db.get_mysql_connection_pool().connect_options())
         }
         _ => None,
@@ -655,7 +660,7 @@ async fn open_full_text_indexes(
     .await?;
     for index in indexes {
         let statement = format!("SELECT 1 FROM \"{}\" LIMIT 0", index.replace('"', "\"\""));
-        sqlx::query(&statement)
+        sqlx::query(sqlx::AssertSqlSafe(statement))
             .persistent(false)
             .execute(&mut *connection)
             .await?;
@@ -704,8 +709,13 @@ async fn connect_mysql(
     use sea_orm::sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
     use sea_orm::SqlxMySqlConnector;
 
-    let conn_opts = MySqlConnectOptions::from_str(db_url)
+    let mut conn_opts = MySqlConnectOptions::from_str(db_url)
         .with_context(|| format!("invalid mysql url: {}", redact_database_url(db_url)))?;
+    if conn_opts.get_collation().is_none() {
+        // Every server knows it. The default of the server is another one on MySQL
+        // than on MariaDB, and changes between their versions.
+        conn_opts = conn_opts.collation("utf8mb4_unicode_ci");
+    }
     let pool = MySqlPoolOptions::new()
         .max_connections(max_connections)
         .min_connections(1)
@@ -770,7 +780,7 @@ pub async fn rebuild_fts_indexes(db: &DatabaseConnection) -> Result<()> {
         }
         DatabaseBackend::Postgres => {
             for t in ["repos_fts", "issues_fts", "wiki_pages_fts"] {
-                db.execute(Statement::from_string(backend, format!("ANALYZE {t}")))
+                db.execute_raw(Statement::from_string(backend, format!("ANALYZE {t}")))
                     .await?;
             }
             tracing::info!(
@@ -778,13 +788,14 @@ pub async fn rebuild_fts_indexes(db: &DatabaseConnection) -> Result<()> {
             );
         }
         DatabaseBackend::MySql => {
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 backend,
                 "OPTIMIZE TABLE repos_fts, issues_fts, wiki_pages_fts",
             ))
             .await?;
             tracing::info!("MySQL FULLTEXT indexes optimized.");
         }
+        _ => unreachable!("no other database is supported"),
     }
     Ok(())
 }
@@ -829,7 +840,7 @@ where
     let rebuild_result: Result<()> = async {
         tracing::info!("  Rebuilding repos_fts...");
         transaction
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 backend,
                 "DELETE FROM repos_fts",
                 [],
@@ -838,7 +849,7 @@ where
             .context("clear repos_fts")?;
         after_clear(SqliteFtsTable::Repositories).await?;
         transaction
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 backend,
                 "INSERT INTO repos_fts(rowid, name, description) SELECT id, name, description FROM repositories WHERE deleted_at IS NULL",
                 [],
@@ -848,7 +859,7 @@ where
 
         tracing::info!("  Rebuilding issues_fts...");
         transaction
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 backend,
                 "DELETE FROM issues_fts",
                 [],
@@ -857,7 +868,7 @@ where
             .context("clear issues_fts")?;
         after_clear(SqliteFtsTable::Issues).await?;
         transaction
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 backend,
                 "INSERT INTO issues_fts(rowid, title, body) SELECT id, title, COALESCE(body, '') FROM issues",
                 [],
@@ -867,7 +878,7 @@ where
 
         tracing::info!("  Rebuilding wiki_pages_fts...");
         transaction
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 backend,
                 "DELETE FROM wiki_pages_fts",
                 [],
@@ -876,7 +887,7 @@ where
             .context("clear wiki_pages_fts")?;
         after_clear(SqliteFtsTable::WikiPages).await?;
         transaction
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 backend,
                 "INSERT INTO wiki_pages_fts(rowid, title, content) SELECT id, title, content FROM wiki_pages",
                 [],
@@ -1047,7 +1058,7 @@ mod tests {
     #[test]
     fn a_handle_with_no_pool_has_no_identity() {
         // Nothing to identify, and no queries to cache the answers of either.
-        assert_eq!(instance_id(&DatabaseConnection::Disconnected), None);
+        assert_eq!(instance_id(&DatabaseConnection::default()), None);
     }
 
     #[test]
@@ -1103,7 +1114,7 @@ mod tests {
         .expect("connect");
 
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "PRAGMA foreign_keys".to_string(),
             ))
@@ -1114,7 +1125,7 @@ mod tests {
         assert_eq!(fk, 1, "foreign_keys must be ON for every connection");
 
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "PRAGMA journal_mode".to_string(),
             ))
@@ -1149,7 +1160,7 @@ mod tests {
         )
         .await
         .expect("connect");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)".to_string(),
         ))
@@ -1162,14 +1173,14 @@ mod tests {
             let db = db.clone();
             handles.push(tokio::spawn(async move {
                 // Write
-                db.execute(Statement::from_string(
+                db.execute_raw(Statement::from_string(
                     DatabaseBackend::Sqlite,
                     format!("INSERT INTO t (n) VALUES ({n})"),
                 ))
                 .await
                 .expect("concurrent insert should not error");
                 // Read
-                db.query_one(Statement::from_string(
+                db.query_one_raw(Statement::from_string(
                     DatabaseBackend::Sqlite,
                     "SELECT COUNT(*) FROM t".to_string(),
                 ))
@@ -1182,7 +1193,7 @@ mod tests {
         }
 
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT COUNT(*) FROM t".to_string(),
             ))

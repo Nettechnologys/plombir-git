@@ -19,7 +19,7 @@ async fn reject_existing_duplicates(manager: &SchemaManager<'_>) -> Result<(), D
     let db = manager.get_connection();
     let backend = db.get_database_backend();
     let duplicate = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             backend,
             "SELECT version_id, filename FROM package_files \
              GROUP BY version_id, filename HAVING COUNT(*) > 1 \

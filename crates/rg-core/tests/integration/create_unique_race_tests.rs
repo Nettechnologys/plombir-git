@@ -81,7 +81,7 @@ async fn bare_repo_row(db: &sea_orm::DatabaseConnection, owner_id: i64, name: &s
 }
 
 async fn count(db: &sea_orm::DatabaseConnection, sql: &str) -> i64 {
-    db.query_one(sea_orm::Statement::from_string(
+    db.query_one_raw(sea_orm::Statement::from_string(
         sea_orm::DatabaseBackend::Sqlite,
         sql.to_string(),
     ))

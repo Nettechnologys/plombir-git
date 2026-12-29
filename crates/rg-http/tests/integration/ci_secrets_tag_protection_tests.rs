@@ -197,7 +197,7 @@ async fn ci_secret_deleted_after_the_upsert_read_is_404_and_publishes_no_audit()
     // The trigger runs inside the real UPDATE statement, after `upsert` has
     // already observed the row. This fixes the interleaving without a timing
     // race or a production-only test seam.
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_ci_secret_before_update \

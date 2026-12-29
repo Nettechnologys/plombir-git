@@ -18,7 +18,7 @@ async fn backfill_edit_versions(manager: &SchemaManager<'_>) -> Result<(), DbErr
 
     let db = manager.get_connection();
     let backend = db.get_database_backend();
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         backend,
         "UPDATE wiki_pages \
          SET edit_version = COALESCE((\
@@ -103,7 +103,7 @@ mod tests {
 
         Migration.up(&SchemaManager::new(&db)).await.unwrap();
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 db.get_database_backend(),
                 "SELECT id, edit_version FROM wiki_pages ORDER BY id".to_string(),
             ))

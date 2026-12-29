@@ -112,7 +112,7 @@ async fn seed(db: &DatabaseConnection) {
 
 async fn scalar<T: TryGetable>(db: &DatabaseConnection, sql: &str) -> T {
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             db.get_database_backend(),
             sql.to_owned(),
         ))

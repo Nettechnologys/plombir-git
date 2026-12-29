@@ -107,7 +107,7 @@ async fn star(db: &DatabaseConnection, user_id: i64, repo_id: i64) {
 }
 
 async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
-    db.query_one(rg_db::sea_orm::Statement::from_string(
+    db.query_one_raw(rg_db::sea_orm::Statement::from_string(
         db.get_database_backend(),
         sql.to_string(),
     ))

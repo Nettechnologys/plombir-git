@@ -137,7 +137,7 @@ async fn signing_an_asset_deleted_after_the_scoped_read_is_404() {
     // The trigger runs in the actual attestation UPDATE, after the route has
     // already scoped the asset and the service has read the digest to sign.
     // This fixes the interleaving without timing sleeps or a production hook.
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_release_asset_before_attestation_update \
@@ -324,7 +324,7 @@ async fn an_uncheckable_envelope_is_undeterminable_and_a_wrong_digest_is_a_misma
         let json = serde_json::to_string(&envelope).expect("serialize the envelope");
         let db = db.clone();
         async move {
-            db.execute(Statement::from_sql_and_values(
+            db.execute_raw(Statement::from_sql_and_values(
                 db.get_database_backend(),
                 "UPDATE release_assets SET attestation = ? WHERE id = ?",
                 [json.into(), asset_id.into()],
@@ -435,7 +435,7 @@ async fn an_attestation_stored_under_the_former_type_still_verifies() {
         ),
     )
     .expect("sign the pre-rename envelope");
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         db.get_database_backend(),
         "UPDATE release_assets SET attestation = ? WHERE id = ?",
         [

@@ -137,7 +137,15 @@ This project records user-facing changes here. The format follows
 - Unfinished container image uploads are limited to 256 for each account and a quarter
   of the disk (at least 20 GiB). None are received when less than 5 % of the disk or
   1 GiB would stay free. They are removed with their account.
-
+- `sslmode=verify-ca` for PostgreSQL and `ssl-mode=VERIFY_CA` for MySQL and MariaDB no
+  longer check the name of the host, as these modes say: any certificate of the
+  authority is accepted. If your database URL has one of them and you want the name
+  checked, change it to `verify-full` or `VERIFY_IDENTITY` before you upgrade. See "TLS
+  to the database" in `docs/install.md`.
+- The certificate files that a database URL names are read once. Restart the server
+  after you replace one.
+- Building from source needs Rust 1.94 or newer. It was 1.89.
+- The server uses SQLite 3.54.1, which fixes RUSTSEC-2026-0459.
 
 ### Fixed
 
@@ -231,7 +239,8 @@ This project records user-facing changes here. The format follows
   or skipped.
 - The page of a pull request keeps the name of the author after a change of the draft
   status and after auto-merge is switched off.
-
+- Taking migrations back on PostgreSQL is one transaction: if one of them fails, none is
+  taken back.
 
 ### Security
 

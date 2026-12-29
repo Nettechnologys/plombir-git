@@ -17,7 +17,7 @@ async fn repair_duplicate_versions(manager: &SchemaManager<'_>) -> Result<(), Db
     let db = manager.get_connection();
     let backend = db.get_database_backend();
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT id, wiki_page_id, version FROM wiki_revisions \
              ORDER BY wiki_page_id, version, created_at, id"
@@ -41,14 +41,14 @@ async fn repair_duplicate_versions(manager: &SchemaManager<'_>) -> Result<(), Db
                         "wiki page {wiki_page_id} has no free revision number after i32::MAX"
                     ))
                 })?;
-            version.max(next_free)
+            Ord::max(version, next_free)
         } else {
             current_page = Some(wiki_page_id);
             version
         };
 
         if repaired_version != version {
-            db.execute(Statement::from_sql_and_values(
+            db.execute_raw(Statement::from_sql_and_values(
                 backend,
                 match backend {
                     DbBackend::Postgres => "UPDATE wiki_revisions SET version = $1 WHERE id = $2",
@@ -150,7 +150,7 @@ mod tests {
         Migration.up(&SchemaManager::new(&db)).await.unwrap();
 
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 backend,
                 "SELECT id, version FROM wiki_revisions ORDER BY id".to_string(),
             ))

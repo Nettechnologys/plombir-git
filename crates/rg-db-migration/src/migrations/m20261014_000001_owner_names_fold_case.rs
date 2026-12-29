@@ -177,7 +177,7 @@ async fn backfill(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
         .and_where(Expr::col(Alias::new("name_key")).is_not_null())
         .to_owned();
     let mut taken: HashSet<String> = HashSet::new();
-    for row in db.query_all(backend.build(&keyed)).await? {
+    for row in db.query_all_raw(backend.build(&keyed)).await? {
         taken.insert(row.try_get::<String>("", "name_key")?);
     }
 
@@ -197,7 +197,7 @@ async fn backfill(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
         )
         .order_by(Alias::new("owner_id"), Order::Asc)
         .to_owned();
-    for row in db.query_all(backend.build(&unkeyed)).await? {
+    for row in db.query_all_raw(backend.build(&unkeyed)).await? {
         let name: String = row.try_get("", "name")?;
         let kind: String = row.try_get("", "kind")?;
         let owner_id: i64 = row.try_get("", "owner_id")?;
@@ -211,7 +211,7 @@ async fn backfill(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
             .and_where(Expr::col(Alias::new("kind")).eq(kind))
             .and_where(Expr::col(Alias::new("owner_id")).eq(owner_id))
             .to_owned();
-        db.execute(backend.build(&update)).await?;
+        db.execute_raw(backend.build(&update)).await?;
     }
     Ok(())
 }
@@ -277,6 +277,7 @@ fn folding_triggers(
                  AND CAST(NEW.{column} AS BINARY) <> CAST(OLD.{column} AS BINARY)"
             ),
         ],
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -329,6 +330,7 @@ fn exact_triggers(backend: DatabaseBackend, table: &str, column: &str, kind: &st
                  WHERE kind = '{kind}' AND owner_id = NEW.id AND name <> NEW.{column}"
             ),
         ],
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -366,7 +368,7 @@ mod tests {
     }
 
     async fn keys(db: &DbConn) -> Vec<(String, Option<String>)> {
-        db.query_all(Statement::from_string(
+        db.query_all_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT name, name_key FROM owner_names ORDER BY name".to_string(),
         ))

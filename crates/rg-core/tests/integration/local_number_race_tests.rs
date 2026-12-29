@@ -165,7 +165,7 @@ async fn a_write_lock_held_by_someone_else_does_not_burn_the_attempt_budget() {
     // connection — the point is the database's write lock, not the pool's.
     let holder = fresh_db(directory.path()).await;
     let held = holder.begin().await.expect("begin the holding transaction");
-    held.execute(Statement::from_string(
+    held.execute_raw(Statement::from_string(
         sea_orm::DatabaseBackend::Sqlite,
         "UPDATE repositories SET description = 'holding the write lock' WHERE id = 1".to_string(),
     ))

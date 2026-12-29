@@ -41,7 +41,7 @@ async fn plan<Q: QueryTrait>(db: &DatabaseConnection, query: Q) -> Vec<String> {
         format!("EXPLAIN QUERY PLAN {}", statement.sql),
         statement.values.map(|values| values.0).unwrap_or_default(),
     );
-    db.query_all(explain)
+    db.query_all_raw(explain)
         .await
         .expect("explain query plan")
         .iter()
@@ -173,7 +173,7 @@ async fn lookups_of_a_few_rows_read_only_those() {
     for (statement, index) in sent.into_iter().zip(indexes) {
         let what = statement.sql.clone();
         let plan: Vec<String> = db
-            .query_all(Statement::from_sql_and_values(
+            .query_all_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
                 format!("EXPLAIN QUERY PLAN {}", statement.sql),
                 statement.values.map(|values| values.0).unwrap_or_default(),
@@ -258,7 +258,7 @@ async fn every_foreign_key_column_leads_an_index() {
     let db = migrated().await;
 
     let tables: Vec<String> = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT name FROM sqlite_master WHERE type = 'table' \
              AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -272,7 +272,7 @@ async fn every_foreign_key_column_leads_an_index() {
     let mut unindexed = Vec::new();
     for table in &tables {
         let leading: Vec<String> = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 format!(
                     "SELECT ii.name AS name FROM pragma_index_list('{table}') AS il \
@@ -287,7 +287,7 @@ async fn every_foreign_key_column_leads_an_index() {
             .collect();
 
         for row in db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 format!("SELECT \"from\" AS col, \"table\" AS parent FROM pragma_foreign_key_list('{table}')"),
             ))
@@ -473,7 +473,7 @@ async fn repository_inventory_walks_bind_one_value_however_long_the_history() {
 /// How the server reads the first table of `statement`: access type, index and
 /// how much of it. The whole plan is printed.
 async fn server_plan(db: &DatabaseConnection, what: &str, statement: Statement) -> Vec<String> {
-    use sea_orm::sqlx::{raw_sql, Row as _};
+    use sea_orm::sqlx::{raw_sql, AssertSqlSafe, Row as _};
 
     println!("{what}: {statement}");
     if statement.db_backend != DatabaseBackend::MySql {
@@ -481,7 +481,10 @@ async fn server_plan(db: &DatabaseConnection, what: &str, statement: Statement) 
             statement.db_backend,
             format!("EXPLAIN (COSTS OFF) {statement}"),
         );
-        let rows = db.query_all(explain).await.expect("explain a statement");
+        let rows = db
+            .query_all_raw(explain)
+            .await
+            .expect("explain a statement");
         let plan = rows.iter().map(|row| row.try_get("", "QUERY PLAN"));
         let plan: Vec<String> = plan.collect::<Result<_, _>>().expect("a line of the plan");
         println!("    {}", plan.join("\n    "));
@@ -489,10 +492,12 @@ async fn server_plan(db: &DatabaseConnection, what: &str, statement: Statement) 
     }
     // Not prepared: MySQL names other columns when it prepares an `EXPLAIN` than
     // when it runs one, and sqlx goes by the first.
-    let rows = raw_sql(&format!("EXPLAIN FORMAT=TRADITIONAL {statement}"))
-        .fetch_all(db.get_mysql_connection_pool())
-        .await
-        .expect("explain a statement");
+    let rows = raw_sql(AssertSqlSafe(format!(
+        "EXPLAIN FORMAT=TRADITIONAL {statement}"
+    )))
+    .fetch_all(db.get_mysql_connection_pool())
+    .await
+    .expect("explain a statement");
     let explained = |row: usize, column: &str| -> String {
         rows[row]
             .try_get_unchecked::<Option<String>, _>(column)

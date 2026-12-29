@@ -56,7 +56,7 @@ pub(crate) async fn refuse_unfit_server(db: &DatabaseConnection) -> Result<()> {
 /// Whether `condition` holds on the server.
 async fn holds(db: &DatabaseConnection, condition: &str) -> Result<bool> {
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::MySql,
             format!("SELECT 1 FROM DUAL WHERE {condition}"),
         ))

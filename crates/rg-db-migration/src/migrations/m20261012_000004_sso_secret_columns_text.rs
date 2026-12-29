@@ -25,6 +25,7 @@ impl MigrationTrait for Migration {
                  ALTER COLUMN ldap_bind_password_enc TYPE TEXT"
             }
             DatabaseBackend::Sqlite => return Ok(()),
+            _ => unreachable!("no other database is supported"),
         };
         manager.get_connection().execute_unprepared(sql).await?;
         Ok(())

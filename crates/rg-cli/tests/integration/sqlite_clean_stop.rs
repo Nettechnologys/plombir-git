@@ -34,7 +34,7 @@ async fn count_in_a_copy(database: &Path, table: &str) -> i64 {
     .await
     .expect("open the copy");
     let count = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             db.get_database_backend(),
             format!("SELECT COUNT(*) FROM {table}"),
         ))

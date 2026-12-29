@@ -233,6 +233,7 @@ fn under_key(backend: DatabaseBackend, key_sql: &str) -> (String, usize) {
         DatabaseBackend::Postgres | DatabaseBackend::MySql => {
             (format!("code_fts.repo_id = {key_sql}"), 1)
         }
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -292,6 +293,7 @@ fn row_id_column(backend: DatabaseBackend) -> &'static str {
     match backend {
         DatabaseBackend::Sqlite => "rowid",
         DatabaseBackend::Postgres | DatabaseBackend::MySql => "id",
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -303,6 +305,7 @@ fn content_bytes_expr(backend: DatabaseBackend) -> &'static str {
         // PostgreSQL answers `integer`, which does not decode as `i64`.
         DatabaseBackend::Postgres => "CAST(OCTET_LENGTH(content) AS BIGINT)",
         DatabaseBackend::MySql => "OCTET_LENGTH(content)",
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -316,6 +319,7 @@ fn file_path_bytes_expr(backend: DatabaseBackend) -> &'static str {
     match backend {
         DatabaseBackend::Sqlite | DatabaseBackend::Postgres => "file_path",
         DatabaseBackend::MySql => "CAST(file_path AS BINARY)",
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -556,7 +560,7 @@ where
         ),
     );
     let row = connection
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             backend,
             &sql,
             [repo_id.into()],
@@ -815,7 +819,7 @@ impl CodeIndexer {
         );
         let row = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
                 key_values(&[repo_id.into(), repo_id.into()], times),
@@ -846,7 +850,7 @@ impl CodeIndexer {
             let outcome = async {
                 let backend = transaction.get_database_backend();
                 transaction
-                    .execute(Statement::from_sql_and_values(
+                    .execute_raw(Statement::from_sql_and_values(
                         backend,
                         rg_db::prepare_sql(
                             backend,
@@ -857,7 +861,7 @@ impl CodeIndexer {
                     .await
                     .with_context(|| format!("clear code index for repository {repo_id}"))?;
                 transaction
-                    .execute(Statement::from_sql_and_values(
+                    .execute_raw(Statement::from_sql_and_values(
                         backend,
                         rg_db::prepare_sql(
                             backend,
@@ -1042,7 +1046,7 @@ impl CodeIndexer {
                 let bytes = bytes.saturating_sub(left_out.bytes).max(0);
                 let backend = transaction.get_database_backend();
                 transaction
-                    .execute(Statement::from_sql_and_values(
+                    .execute_raw(Statement::from_sql_and_values(
                         backend,
                         rg_db::prepare_sql(
                             backend,
@@ -1155,7 +1159,7 @@ impl CodeIndexer {
                     // Rows from before generations existed stay what readers
                     // see until this rebuild publishes.
                     transaction
-                        .execute(Statement::from_sql_and_values(
+                        .execute_raw(Statement::from_sql_and_values(
                             backend,
                             rg_db::prepare_sql(
                                 backend,
@@ -1181,7 +1185,7 @@ impl CodeIndexer {
                     key = generation_key(repo_id, generation)?;
                 }
                 transaction
-                    .execute(Statement::from_sql_and_values(
+                    .execute_raw(Statement::from_sql_and_values(
                         backend,
                         rg_db::prepare_sql(
                             backend,
@@ -1227,7 +1231,7 @@ impl CodeIndexer {
         );
         let rows = self
             .db
-            .query_all(Statement::from_sql_and_values(
+            .query_all_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
                 [low.into(), high.into()],
@@ -1348,7 +1352,7 @@ impl CodeIndexer {
                 }
                 let backend = transaction.get_database_backend();
                 transaction
-                    .execute(Statement::from_sql_and_values(
+                    .execute_raw(Statement::from_sql_and_values(
                         backend,
                         rg_db::prepare_sql(
                             backend,
@@ -1413,7 +1417,7 @@ impl CodeIndexer {
             ),
         );
         self.db
-            .query_all(Statement::from_sql_and_values(
+            .query_all_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
                 key_values(&[key.into()], times),
@@ -1445,7 +1449,7 @@ impl CodeIndexer {
             values.extend(batch.iter().map(|path| Value::from(path.clone())));
             let rows = self
                 .db
-                .query_all(Statement::from_sql_and_values(backend, &sql, values))
+                .query_all_raw(Statement::from_sql_and_values(backend, &sql, values))
                 .await
                 .with_context(|| format!("find changed code index rows under key {key}"))?;
             for row in rows {
@@ -1483,7 +1487,7 @@ impl CodeIndexer {
             )
         };
         transaction
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
                 [repo_id.into()],
@@ -1552,7 +1556,7 @@ impl CodeIndexer {
         );
         let count_result = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 backend,
                 &count_sql,
                 count_params,
@@ -1573,7 +1577,7 @@ impl CodeIndexer {
         );
         let rows = self
             .db
-            .query_all(Statement::from_sql_and_values(
+            .query_all_raw(Statement::from_sql_and_values(
                 backend,
                 &results_sql,
                 params,
@@ -1648,7 +1652,7 @@ async fn delete_rows(transaction: &DatabaseTransaction, key: i64, ids: &[i64]) -
         let mut values: Vec<Value> = batch.iter().map(|id| Value::from(*id)).collect();
         values.push(key.into());
         transaction
-            .execute(Statement::from_sql_and_values(backend, &sql, values))
+            .execute_raw(Statement::from_sql_and_values(backend, &sql, values))
             .await
             .with_context(|| format!("delete code index rows under key {key}"))?;
     }
@@ -1769,7 +1773,7 @@ async fn insert_batch(
         ),
     );
     connection
-        .execute(Statement::from_sql_and_values(backend, &sql, params))
+        .execute_raw(Statement::from_sql_and_values(backend, &sql, params))
         .await
         .with_context(|| format!("insert code index rows under key {key}"))?;
     Ok(())
@@ -2258,7 +2262,7 @@ mod tests {
                 row_id_column(backend)
             ),
         );
-        db.query_all(Statement::from_sql_and_values(
+        db.query_all_raw(Statement::from_sql_and_values(
             backend,
             &sql,
             [repo_id.into(), low.into(), high.into()],
@@ -2471,7 +2475,7 @@ mod tests {
         let backend = db.get_database_backend();
         tokio::time::timeout(
             Duration::from_secs(2),
-            db.execute(Statement::from_sql_and_values(
+            db.execute_raw(Statement::from_sql_and_values(
                 backend,
                 rg_db::prepare_sql(
                     backend,
@@ -2881,7 +2885,7 @@ mod tests {
         ] {
             indexer
                 .db
-                .execute(Statement::from_sql_and_values(
+                .execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Sqlite,
                     "INSERT INTO code_fts(repo_id, file_path, file_name, content, language) \
                      VALUES (?, ?, ?, ?, 'Rust')",
@@ -3007,7 +3011,7 @@ mod tests {
 
         for (sql, values) in sent {
             let plan = db
-                .query_all(Statement::from_sql_and_values(
+                .query_all_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Sqlite,
                     format!("EXPLAIN QUERY PLAN {sql}"),
                     values,
@@ -3210,7 +3214,7 @@ mod tests {
             .expect("take the first snapshot");
         indexer
             .db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
                 "UPDATE code_index_snapshots SET indexed_tree = ? WHERE repo_id = ?",
                 [
@@ -3291,7 +3295,7 @@ mod tests {
         let indexer = test_indexer().await;
         indexer
             .db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
                 "INSERT INTO code_fts(repo_id, file_path, file_name, content, language) \
                  VALUES (?, 'legacy.rs', 'legacy.rs', 'fn zzlegacy() {}', 'Rust')",

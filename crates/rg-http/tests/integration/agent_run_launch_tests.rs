@@ -2596,7 +2596,7 @@ async fn taken_for_the_run(f: &Fixture) -> Vec<String> {
         "SELECT what FROM taken \
          WHERE id <= (SELECT MIN(id) FROM taken WHERE what = 'run') ORDER BY id",
     );
-    let rows = f.db.query_all(order).await.unwrap();
+    let rows = f.db.query_all_raw(order).await.unwrap();
     rows.iter()
         .map(|row| row.try_get("", "what").unwrap())
         .collect()
@@ -3670,7 +3670,7 @@ async fn an_external_runner_gets_the_key_and_token_and_no_secret() {
     // Neither value is written anywhere it could be read back in the clear.
     for table in ["pipeline_jobs", "pipelines", "audit_log", "agent_runs"] {
         let rows =
-            f.db.query_all(sea_orm::Statement::from_string(
+            f.db.query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 format!("SELECT * FROM {table}"),
             ))

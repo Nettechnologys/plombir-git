@@ -175,7 +175,7 @@ async fn a_check_that_cannot_run_is_an_error_not_a_denial() {
     let (org_id, user_id) = org_with_outsider(&db, "broken-schema").await;
 
     for table in ["team_members", "teams"] {
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             db.get_database_backend(),
             format!("DROP TABLE {table}"),
         ))

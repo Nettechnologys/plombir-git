@@ -69,7 +69,7 @@ impl MigrationTrait for Migration {
         let db = manager.get_connection();
         let backend = db.get_database_backend();
         let copied = db
-            .execute(Statement::from_string(backend, BACKFILL.to_string()))
+            .execute_raw(Statement::from_string(backend, BACKFILL.to_string()))
             .await?;
         if copied.rows_affected() > 0 {
             tracing::info!(
@@ -160,7 +160,7 @@ mod tests {
         Option<String>,
         String,
     )> {
-        db.query_all(Statement::from_string(
+        db.query_all_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT user_id, username, resource_id, resource_name, created_at FROM audit_log \
              WHERE action = 'oci.manifest.push' ORDER BY resource_id"
@@ -235,7 +235,7 @@ mod tests {
         Migration.up(&manager).await.unwrap();
 
         let remaining = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM oci_manifest".to_string(),
             ))
@@ -256,7 +256,7 @@ mod tests {
 
         assert!(manager.has_column("oci_manifest", "push_by").await.unwrap());
         let filled = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM oci_manifest WHERE push_by IS NOT NULL".to_string(),
             ))

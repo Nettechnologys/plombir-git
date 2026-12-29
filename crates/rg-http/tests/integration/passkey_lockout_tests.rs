@@ -205,7 +205,7 @@ async fn an_operator_reset_after_assertion_storage_prevents_login_and_step_up() 
         let notices = crate::notification_browser_tests::count(&db, id).await;
         // The cryptographic assertion is valid and its CAS write succeeds. This
         // models reset committing just after that write, before login finalizes.
-        db.execute(Statement::from_string(db.get_database_backend(), format!(
+        db.execute_raw(Statement::from_string(db.get_database_backend(), format!(
             "CREATE TRIGGER reset_after_counter AFTER UPDATE OF passkey ON passkey_credentials WHEN NEW.user_id = {id} BEGIN UPDATE users SET session_version = session_version + 1, mfa_enabled = 0, totp_secret = NULL WHERE id = {id}; DELETE FROM passkey_credentials WHERE user_id = {id}; END"
         ))).await.unwrap();
         let client = reqwest::Client::new();
