@@ -3043,13 +3043,12 @@ mod archive_upload_tests {
                         });
                         break;
                     }
-                    if stream
-                        .write_all(
-                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await
-                        .is_err()
-                    {
+                    let reply: &[u8] = if buf.starts_with(b"GET ") {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    if stream.write_all(reply).await.is_err() {
                         // The client hung up before reading the reply — the
                         // request this server exists to record is already in.
                     }
@@ -3128,9 +3127,10 @@ mod archive_upload_tests {
             )
             .await
             .unwrap();
-            // The recorder returns no archive. Only inspect the request.
-            let _ =
-                super::restore_cache(&client, &server.url, 4, 7, "token", key, &workspace).await;
+            let hit = super::restore_cache(&client, &server.url, 4, 7, "token", key, &workspace)
+                .await
+                .unwrap();
+            assert!(!hit);
             let mut requests = server.requests();
             assert_eq!(requests.len(), 2);
             let wire = if encoded {
