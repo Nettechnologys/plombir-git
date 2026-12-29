@@ -33,6 +33,32 @@ pub async fn hold_for_launch(txn: &DatabaseTransaction, bot_id: i64) -> Result<(
     Ok(())
 }
 
+/// Read the switch and the grant in a single snapshot, even at READ COMMITTED.
+/// The job claim already holds the run. Do not take a profile lock after it.
+pub async fn allows_repository(
+    db: &impl ConnectionTrait,
+    bot_id: i64,
+    repository_id: i64,
+) -> Result<bool> {
+    use agent_profile_repository as grant;
+    let profiles = grant::Entity::find()
+        .select_only()
+        .column(grant::Column::ProfileId)
+        .filter(grant::Column::RepositoryId.eq(repository_id))
+        .into_query();
+    Ok(ProfileEntity::find()
+        .select_only()
+        .column(agent_profile::Column::Id)
+        .filter(agent_profile::Column::BotId.eq(bot_id))
+        .filter(agent_profile::Column::Enabled.eq(true))
+        .filter(agent_profile::Column::Id.in_subquery(profiles))
+        .into_tuple::<i64>()
+        .one(db)
+        .await
+        .context("db: check the repository of an agent job")?
+        .is_some())
+}
+
 /// The repositories profile `profile_id` may work in, ascending.
 pub async fn repository_ids(db: &impl ConnectionTrait, profile_id: i64) -> Result<Vec<i64>> {
     Ok(agent_profile_repository::Entity::find()

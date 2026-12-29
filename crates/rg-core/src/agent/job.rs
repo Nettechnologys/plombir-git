@@ -148,8 +148,8 @@ pub struct NotHandedOut(pub String);
 ///
 /// `Ok(Some(Err(..)))` is a job that must not run: agents are switched off on
 /// this server (`agents_enabled`, `[agents] enabled`), its attempt is not the
-/// run's current one, the run is over, or its bot or the bot's owner is disabled. The
-/// caller settles it failed with that reason rather than handing it out.
+/// run's current one, the run is over, the profile no longer allows the repository,
+/// or its bot or the bot's owner is disabled. The caller settles it failed.
 pub async fn job_credentials(
     db: &DatabaseConnection,
     agents_enabled: bool,
@@ -325,13 +325,19 @@ pub async fn store_token_in(db: &impl ConnectionTrait, token: &PreparedToken) ->
         .one(db)
         .await
         .context("db: read the attempt whose token is handed out")?;
-    if !run.is_some_and(|run| run.active == Some(true))
-        || !attempt.is_some_and(|attempt| attempt.finished_at.is_none())
-    {
+    let Some(run) = run
+        .filter(|run| run.active == Some(true))
+        .filter(|_| attempt.is_some_and(|attempt| attempt.finished_at.is_none()))
+    else {
         anyhow::bail!(
             "agent run {} ended before its attempt's token was handed out",
             token.run_id
         );
+    };
+    // The profile can change after preparation and before either runner
+    // claims the job. Refuse the claim before replacing any token.
+    if !rg_db::ops::agent_profile_ops::allows_repository(db, run.bot_id, run.repository_id).await? {
+        anyhow::bail!("the agent profile no longer allows this repository");
     }
     crate::auth::access_token::revoke_for_agent_run_attempt(db, token.attempt_id).await?;
     crate::auth::access_token::store_prepared(db, &token.raw, token.row.clone()).await?;
