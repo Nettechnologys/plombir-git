@@ -2546,4 +2546,17 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    /// Review 309 (#6.2): `end_of_expression` must treat double-quoted strings
+    /// (including apostrophes and `}}` inside them, and doubled `""`) as quoted
+    /// literals, matching `rewrite_action_status` and `expression_body`.
+    #[test]
+    fn end_of_expression_respects_double_quotes() {
+        let s1 = " env.A == \"don't\" }} tail";
+        assert_eq!(end_of_expression(s1), Some(s1.find("}}").unwrap()));
+        let s2 = " env.A == \"}}\" }} tail";
+        assert_eq!(end_of_expression(s2), Some(s2.rfind("}}").unwrap()));
+        let s3 = " env.A == \"a\"\"}}b\" }} tail";
+        assert_eq!(end_of_expression(s3), Some(s3.rfind("}}").unwrap()));
+    }
 }

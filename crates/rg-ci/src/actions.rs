@@ -4261,4 +4261,437 @@ jobs:
             "https://gitea.example"
         );
     }
+
+    fn canonical_json(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut sorted = std::collections::BTreeMap::new();
+                for (k, v) in map {
+                    sorted.insert(k, canonical_json(v));
+                }
+                serde_json::Value::Object(sorted.into_iter().collect())
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(canonical_json).collect())
+            }
+            other => other,
+        }
+    }
+
+    fn min_runner_protocol(job: &crate::config::JobConfig) -> u32 {
+        let mut proto = 2u32;
+        if let Some(steps) = &job.steps {
+            for step in steps {
+                if let Some(action) = &step.action {
+                    if action.using == rg_process::ci_steps::ActionStep::COMPOSITE {
+                        proto = proto.max(rg_core::ci::COMPOSITE_FILES_PROTOCOL);
+                    } else {
+                        proto = proto.max(rg_core::ci::JS_ACTIONS_PROTOCOL);
+                    }
+                }
+                let has_text_output = step
+                    .env
+                    .values()
+                    .chain(std::iter::once(&step.run))
+                    .any(|text| text.contains(".outputs."));
+                if has_text_output {
+                    proto = proto.max(rg_core::ci::TEXT_OUTPUTS_PROTOCOL);
+                }
+            }
+        }
+        if let Some(templates) = &job.action_templates {
+            if templates.variant_actions.iter().any(|action| {
+                action
+                    .at_run_time
+                    .as_ref()
+                    .is_some_and(|rt| !rt.answered_before)
+            }) {
+                proto = proto.max(rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL);
+            }
+        }
+        proto
+    }
+
+    fn snapshot_workflow(workflow: &str, actions: &[(&str, &str)]) -> serde_json::Value {
+        let expanded = expand(workflow, actions).expect("baseline workflow expands");
+        let ctx = crate::gitea_actions::WorkflowContext {
+            ref_name: "refs/heads/main".into(),
+            sha: "a".repeat(40),
+            event: "push".into(),
+            repo_owner: "acme".into(),
+            repo_name: "app".into(),
+            event_schedule: None,
+            head_ref: String::new(),
+            base_ref: String::new(),
+        };
+        let ci = expanded.to_ci_config(&ctx);
+
+        let mut expanded_jobs = serde_json::Map::new();
+        let mut job_names: Vec<&String> = expanded.jobs.keys().collect();
+        job_names.sort();
+        for name in job_names {
+            let job = &expanded.jobs[name];
+            let steps: Vec<serde_json::Value> = job
+                .steps
+                .iter()
+                .map(|s| {
+                    let env: BTreeMap<&String, &String> = s.env.iter().collect();
+                    let with: BTreeMap<&String, &String> = s.with.iter().collect();
+                    serde_json::json!({
+                        "name": s.name,
+                        "id": s.id,
+                        "uses": s.uses,
+                        "run": s.run,
+                        "shell": s.shell,
+                        "condition": s.condition,
+                        "continue_on_error": s.continue_on_error,
+                        "env": env,
+                        "with": with,
+                        "action": s.action,
+                    })
+                })
+                .collect();
+            expanded_jobs.insert(name.clone(), serde_json::Value::Array(steps));
+        }
+
+        let mut ci_jobs = serde_json::Map::new();
+        let mut ci_names: Vec<&String> = ci.jobs.keys().collect();
+        ci_names.sort();
+        for name in ci_names {
+            let job = &ci.jobs[name];
+            let variant_actions: Vec<serde_json::Value> = job
+                .action_templates
+                .as_ref()
+                .map(|t| {
+                    t.variant_actions
+                        .iter()
+                        .map(|a| {
+                            serde_json::json!({
+                                "after": a.place.after,
+                                "id": a.place.id,
+                                "uses": a.place.uses,
+                                "condition": a.condition,
+                                "has_cache": a.cache.is_some(),
+                                "has_artifacts": a.artifacts.is_some(),
+                                "at_run_time": a.at_run_time.as_ref().map(|rt| serde_json::json!({
+                                    "answered_before": rt.answered_before,
+                                    "name": rt.name,
+                                    "paths": rt.paths,
+                                })),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let decided_actions: Vec<serde_json::Value> = job
+                .action_templates
+                .as_ref()
+                .map(|t| {
+                    t.decided_actions
+                        .iter()
+                        .map(|a| {
+                            serde_json::json!({
+                                "after": a.place.after,
+                                "id": a.place.id,
+                                "uses": a.place.uses,
+                                "taken": a.taken,
+                                "cache": a.cache,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ci_jobs.insert(
+                name.clone(),
+                serde_json::json!({
+                    "min_protocol": min_runner_protocol(job),
+                    "cache": job.cache,
+                    "artifacts": job.artifacts,
+                    "steps": job.steps,
+                    "variant_actions": variant_actions,
+                    "decided_actions": decided_actions,
+                }),
+            );
+        }
+
+        canonical_json(serde_json::json!({
+            "expanded": expanded_jobs,
+            "ci": ci_jobs,
+        }))
+    }
+
+    fn build_baseline_6626b808c_snapshots() -> serde_json::Value {
+        let make_n_steps = |n: usize, conditional_every: usize| {
+            let mut s = String::from("runs:\n  using: composite\n  steps:\n");
+            for i in 1..=n {
+                s.push_str(&format!("    - name: S{i}\n      shell: sh\n"));
+                if conditional_every > 0 && i % conditional_every == 0 {
+                    s.push_str("      if: env.FLAG == '1'\n");
+                }
+                s.push_str(&format!("      run: echo {i}\n"));
+            }
+            s
+        };
+
+        let plain_comp = "runs:\n  using: composite\n  steps:\n    - shell: sh\n      run: echo one\n    - shell: sh\n      run: echo two\n";
+        let nested_outer = "runs:\n  using: composite\n  steps:\n    - uses: acme/plain@v1\n    - shell: sh\n      run: echo outer-after\n";
+        let builtin_inner = "runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n    - uses: actions/cache@v4\n      with:\n        path: target\n        key: k-1\n    - shell: sh\n      run: echo build > out.txt\n    - uses: actions/upload-artifact@v4\n      with:\n        name: pkg\n        path: out.txt\n";
+        let builtin_outer =
+            "runs:\n  using: composite\n  steps:\n    - uses: acme/builtin-inner@v1\n";
+        let js_main_post = "runs:\n  using: node20\n  main: dist/index.js\n  post: dist/post.js\n";
+        let outputs_and_status = "outputs:\n  res:\n    value: ${{ steps.a.outputs.v }}\nruns:\n  using: composite\n  steps:\n    - id: a\n      shell: sh\n      run: echo v=1 >> \"$GITHUB_OUTPUT\"\n    - shell: sh\n      if: failure()\n      run: echo on-fail\n    - shell: sh\n      if: always()\n      run: echo on-always\n";
+
+        let s15 = make_n_steps(15, 3);
+        let s16 = make_n_steps(16, 16);
+        let s17 = make_n_steps(17, 1);
+        let s32 = make_n_steps(32, 1);
+        let s40 = make_n_steps(40, 2);
+
+        let mut cases = serde_json::Map::new();
+        cases.insert(
+            "composite_plain".into(),
+            snapshot_workflow(
+                "on: push\njobs:\n  build:\n    steps:\n      - uses: acme/plain@v1\n",
+                &[("acme/plain@v1", plain_comp)],
+            ),
+        );
+        cases.insert(
+            "composite_with_if".into(),
+            snapshot_workflow(
+                "on: push\njobs:\n  build:\n    steps:\n      - if: github.ref == 'refs/heads/main'\n        uses: acme/plain@v1\n",
+                &[("acme/plain@v1", plain_comp)],
+            ),
+        );
+        cases.insert(
+            "composite_nested".into(),
+            snapshot_workflow(
+                "on: push\njobs:\n  plain:\n    steps:\n      - uses: acme/outer@v1\n  guarded:\n    steps:\n      - if: github.ref == 'refs/heads/main'\n        uses: acme/outer@v1\n",
+                &[("acme/plain@v1", plain_comp), ("acme/outer@v1", nested_outer)],
+            ),
+        );
+        cases.insert(
+            "composite_with_builtins".into(),
+            snapshot_workflow(
+                "on: push\njobs:\n  direct:\n    steps:\n      - if: github.ref == 'refs/heads/main'\n        uses: acme/builtin-inner@v1\n  nested:\n    steps:\n      - if: github.ref == 'refs/heads/main'\n        uses: acme/builtin-outer@v1\n",
+                &[
+                    ("acme/builtin-inner@v1", builtin_inner),
+                    ("acme/builtin-outer@v1", builtin_outer),
+                ],
+            ),
+        );
+        cases.insert(
+            "composite_15_steps".into(),
+            snapshot_workflow(
+                "on: push\njobs:\n  build:\n    steps:\n      - uses: acme/s15@v1\n",
+                &[("acme/s15@v1", &s15)],
+            ),
+        );
+        cases.insert(
+            "composite_16_steps".into(),
+            snapshot_workflow(
+                "on: push\njobs:\n  build:\n    steps:\n      - uses: acme/s16@v1\n",
+                &[("acme/s16@v1", &s16)],
+            ),
+        );
+        cases.insert(
+            "composite_17_steps".into(),
+            snapshot_workflow(
+                "on: push\njobs:\n  build:\n    steps:\n      - uses: acme/s17@v1\n",
+                &[("acme/s17@v1", &s17)],
+            ),
+        );
+        cases.insert(
+            "composite_32_steps".into(),
+            snapshot_workflow(
+                "on: push\njobs:\n  build:\n    steps:\n      - uses: acme/s32@v1\n",
+                &[("acme/s32@v1", &s32)],
+            ),
+        );
+        cases.insert(
+            "composite_40_steps".into(),
+            snapshot_workflow(
+                "on: push\njobs:\n  build:\n    steps:\n      - uses: acme/s40@v1\n",
+                &[("acme/s40@v1", &s40)],
+            ),
+        );
+        cases.insert(
+            "js_main_post".into(),
+            snapshot_workflow(
+                "on: push\njobs:\n  build:\n    steps:\n      - uses: acme/js@v1\n      - id: g\n        if: github.ref == 'refs/heads/main'\n        uses: acme/js@v1\n",
+                &[("acme/js@v1", js_main_post)],
+            ),
+        );
+        cases.insert(
+            "composite_outputs_failure_always_matrix".into(),
+            snapshot_workflow(
+                "on: push\njobs:\n  build:\n    strategy:\n      matrix:\n        os: [a, b]\n    steps:\n      - id: out\n        uses: acme/out@v1\n      - uses: acme/js@v1\n      - run: echo ${{ steps.out.outputs.res }} ${{ matrix.os }}\n",
+                &[
+                    ("acme/out@v1", outputs_and_status),
+                    ("acme/js@v1", js_main_post),
+                ],
+            ),
+        );
+
+        canonical_json(serde_json::Value::Object(cases))
+    }
+
+    /// Round 2 invariant: when no action in the call chain sets
+    /// `continue-on-error: true`, expansion and `to_ci_config` match the exact
+    /// snapshots captured on `6626b808c` (same steps, names, ids, conditions,
+    /// job fields, and minimum runner protocol).
+    ///
+    /// Intentional differences from `6626b808c` (outside these baseline cases):
+    /// - JavaScript actions with `pre:` (latched `setup_id`, `pre_id`,
+    ///   `pre_step_condition`, `Main` skipping on `pre` failure, `Post` running
+    ///   after failed `Pre`);
+    /// - `action.yml` scalar tolerance (numbers/bools in env/with/if/outputs)
+    ///   and ignored extra top-level / input metadata keys;
+    /// - case-insensitive collision avoidance for synthetic step ids;
+    /// - `expression_body` respecting double quotes and dot-preceded properties.
+    #[test]
+    fn expansion_without_continue_on_error_matches_6626b808c_baseline() {
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("actions_baseline_6626b808c.json"))
+                .expect("valid baseline JSON");
+        let actual = build_baseline_6626b808c_snapshots();
+        let expected_map = expected.as_object().unwrap();
+        let actual_map = actual.as_object().unwrap();
+        assert_eq!(
+            expected_map.keys().collect::<Vec<_>>(),
+            actual_map.keys().collect::<Vec<_>>()
+        );
+        for (name, exp) in expected_map {
+            assert_eq!(
+                actual_map[name], *exp,
+                "baseline mismatch for case `{name}`"
+            );
+        }
+    }
+
+    /// Review 309 (#4, #5, #6.1, #6.3):
+    /// - lazy `Check status` compaction under `continue-on-error: true` emits
+    ///   no trailing checkpoint at 15/16/32 steps, only when needed at 17+;
+    /// - `expression_body` does not rewrite `.inputs.*` / `.steps.*` properties;
+    /// - `native_action_step_condition` preserves `success() || env.FORCE == '1'`
+    ///   under `continue-on-error: true` without wrapping an outer `&&`;
+    /// - `pre_step_condition` rewrites `pre-if: success() && X` so it does not
+    ///   depend on an earlier job failure.
+    #[test]
+    fn round2_check_status_boundaries_and_expression_edge_cases() {
+        // #5: lazy Check status counts at 15, 16, 17, 32 conditional steps under continue-on-error.
+        for (n, expected_checks) in [(15usize, 0usize), (16, 0), (17, 1), (32, 1), (33, 2)] {
+            let mut action = String::from("runs:\n  using: composite\n  steps:\n");
+            for i in 1..=n {
+                action.push_str(&format!(
+                    "    - name: S{i}\n      shell: sh\n      if: env.FLAG == '1'\n      run: echo {i}\n"
+                ));
+            }
+            let wf = expand(
+                "on: push\njobs:\n  build:\n    steps:\n      - uses: acme/big@v1\n        continue-on-error: true\n",
+                &[("acme/big@v1", &action)],
+            )
+            .unwrap();
+            let checks = wf.jobs["build"]
+                .steps
+                .iter()
+                .filter(|s| {
+                    s.name
+                        .as_deref()
+                        .is_some_and(|name| name.starts_with("Check status of "))
+                })
+                .count();
+            assert_eq!(
+                checks, expected_checks,
+                "n={n}: expected {expected_checks} Check status steps, got {checks}"
+            );
+        }
+
+        // #6.1: dot-preceded `.inputs.x` and `.steps.build` in `expression_body`.
+        let prop_action = "\
+inputs:
+  x:
+    default: val
+runs:
+  using: composite
+  steps:
+    - id: build
+      shell: sh
+      if: fromJSON(env.OBJ).inputs.x == '1' && fromJSON(env.OBJ).steps.build == 'ok'
+      run: echo ok
+";
+        let prop_wf = expand(
+            "on: push\njobs:\n  build:\n    steps:\n      - id: p\n        uses: acme/prop@v1\n",
+            &[("acme/prop@v1", prop_action)],
+        )
+        .unwrap();
+        let cond = prop_wf.jobs["build"].steps[1].condition.as_deref().unwrap();
+        assert_eq!(
+            cond,
+            "fromJSON(env.OBJ).inputs.x == '1' && fromJSON(env.OBJ).steps.build == 'ok'"
+        );
+
+        // #6.3 (second): `success() || env.FORCE == '1'` on built-in action under continue-on-error
+        // must evaluate true when an earlier step failed and FORCE == '1'.
+        let builtin_or = "\
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: exit 1
+    - uses: actions/upload-artifact@v4
+      if: success() || env.FORCE == \"1\" || env.QUOTE == \"a\"\"success()\"\"\"
+      with:
+        name: pkg
+        path: out.txt
+";
+        let or_wf = expand(
+            "on: push\njobs:\n  build:\n    steps:\n      - uses: acme/or@v1\n        continue-on-error: true\n",
+            &[("acme/or@v1", builtin_or)],
+        )
+        .unwrap();
+        let upload_step = or_wf.jobs["build"]
+            .steps
+            .iter()
+            .find(|s| s.uses.as_deref() == Some("actions/upload-artifact@v4"))
+            .unwrap();
+        let upload_cond = upload_step.condition.as_deref().unwrap();
+        let mut ctx = HashMap::new();
+        ctx.insert("steps.__step1.outcome".into(), "success".into());
+        ctx.insert("steps.__step2.outcome".into(), "failure".into());
+        ctx.insert("env.FORCE".into(), "1".into());
+        ctx.insert("env.QUOTE".into(), "nope".into());
+        let ok = rg_process::ci_condition::evaluate_step_condition(
+            upload_cond,
+            &ctx,
+            rg_process::ci_condition::StepStatus::default(),
+        )
+        .unwrap();
+        assert!(
+            ok,
+            "success() || env.FORCE == \"1\" must stay true after inner failure: {upload_cond}"
+        );
+        assert!(
+            upload_cond.contains("\"a\"\"success()\"\"\""),
+            "doubled double-quotes must protect literal success(): {upload_cond}"
+        );
+
+        // #4: `pre-if: success() && X` must not depend on outer job failure.
+        let pre_cond = pre_step_condition("__step1", "success() && github.event_name == 'push'");
+        let mut pre_ctx = HashMap::new();
+        pre_ctx.insert("steps.__step1.outcome".into(), "success".into());
+        pre_ctx.insert("github.event_name".into(), "push".into());
+        let pre_ok = rg_process::ci_condition::evaluate_step_condition(
+            &pre_cond,
+            &pre_ctx,
+            rg_process::ci_condition::StepStatus {
+                failed: true,
+                cancelled: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            pre_ok,
+            "pre-if: success() && X must still run Pre when caller entered after an earlier job failure: {pre_cond}"
+        );
+    }
 }

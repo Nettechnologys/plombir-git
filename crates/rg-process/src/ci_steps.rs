@@ -5885,6 +5885,69 @@ mod tests {
         );
     }
 
+    /// Review 309 (#1, high): a user step reading `${{ steps.produce.outputs.k }}`
+    /// in `env:` must never release `produce`'s outputs — even when a later step
+    /// reads them via wildcard filter `steps.produce.outputs.*` or bracket notation
+    /// `steps['produce']['outputs']['k']`.
+    #[tokio::test]
+    async fn user_step_reading_outputs_does_not_clear_outputs_for_wildcard_or_bracket_if() {
+        let produce = with_id(
+            step("Produce", "echo 'k=match' >> \"$GITHUB_OUTPUT\""),
+            "produce",
+        );
+        let mut use_env = with_id(step("UseEnv", "echo \"v=$V\""), "use_env");
+        use_env
+            .env
+            .insert("V".into(), "${{ steps.produce.outputs.k }}".into());
+        let mut check_wild = with_id(step("CheckWild", "echo 'WILD_OK'"), "check_wild");
+        check_wild.condition = Some("contains(steps.produce.outputs.*, 'match')".into());
+        let mut check_bracket = with_id(step("CheckBracket", "echo 'BRACKET_OK'"), "check_bracket");
+        check_bracket.condition = Some("steps['produce']['outputs']['k'] == 'match'".into());
+
+        let (res, _root) = run_with(
+            &[produce, use_env, check_wild, check_bracket],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res.exit_code, 0, "{}", res.log);
+        assert_eq!(res.steps[2].outcome, StepOutcome::Success, "{}", res.log);
+        assert!(res.steps[2].log.contains("WILD_OK"), "{}", res.log);
+        assert_eq!(res.steps[3].outcome, StepOutcome::Success, "{}", res.log);
+        assert!(res.steps[3].log.contains("BRACKET_OK"), "{}", res.log);
+    }
+
+    /// Review 309 (#7.1): synthetic `__...` step ids (Set up, Pre, Check status,
+    /// internal composite steps) are hidden from `steps.*` wildcard filters while
+    /// remaining directly addressable via `steps.__step1.outcome`.
+    #[tokio::test]
+    async fn synthetic_double_underscore_step_ids_are_hidden_from_steps_wildcard() {
+        let internal = with_id(step("Set up", "exit 1"), "__step1");
+        let mut internal = internal;
+        internal.continue_on_error = true;
+        let user = with_id(step("User", "echo ok"), "build");
+        let mut check_wild = step("CheckWild", "echo 'NO_SYNTHETIC_FAILURE'");
+        check_wild.condition = Some(
+            "!contains(steps.*.outcome, 'failure') && steps.__step1.outcome == 'failure' && contains(steps.*.outcome, 'success')"
+                .into(),
+        );
+        let (res, _root) = run_with(
+            &[internal, user, check_wild],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res.exit_code, 0, "{}", res.log);
+        assert_eq!(res.steps[2].outcome, StepOutcome::Success, "{}", res.log);
+        assert!(
+            res.steps[2].log.contains("NO_SYNTHETIC_FAILURE"),
+            "{}",
+            res.log
+        );
+    }
+
     /// `::set-output` is the workflow command GitHub disabled; a step that
     /// prints one fails saying so instead of setting nothing silently.
     #[tokio::test]
