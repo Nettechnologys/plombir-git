@@ -857,8 +857,7 @@ is false is named in the job's log. The same goes for one whose `with:` reads
 comes out unusable there, or whose `if:` cannot be read, fails the job;
 `plombir-git-runner` 0.5.0 and older notes it in the log and goes on. Any other
 is decided before the job starts, and its cache is restored before the first
-step. Only `secrets.*` is refused. Of several caches in a job, the last whose `if:` holds is the one it
-has. `plombir-git-runner` decides these conditions from runner protocol 10; for
+step. Only `secrets.*` is refused. Each enabled cache in a multi-cache job runs at its own step. `plombir-git-runner` decides these conditions from runner protocol 10; for
 an older one see [External runners](#external-runners-of-an-older-version).
 
 A **job**'s `if:` is evaluated once and may also read `matrix.NAME`. A job
@@ -1157,7 +1156,8 @@ job log).
 One below protocol 12 is not handed a job that uses `actions/cache/restore`,
 `actions/cache/save`, multiple `actions/cache` steps, `restore-keys`,
 `fail-on-cache-miss: true`, `lookup-only: true`, `hashFiles(...)`, `runner.os`
-in step conditions or cache inputs, or reads `cache-matched-key` /
+in step or action conditions, cache inputs, `run`, `env` or `working-directory`,
+uses a non-ASCII Actions cache key, or reads `cache-matched-key` /
 `cache-primary-key`; a job with a single simple `actions/cache` (`path` + `key`)
 still runs on older runners.
 The log of a job that waits for a newer runner says so. Every
@@ -1302,7 +1302,7 @@ engine implements itself.
 | `uses:` | What happens |
 |---------|--------------|
 | `actions/checkout@…` | Nothing — the workspace already holds the pipeline's commit, so the step is skipped. Only a host job on the embedded runner can run `git` against it; in a container, and on an external runner, the workspace is files without a usable `.git` (see [What the job sees](ci.md#what-the-job-sees)). |
-| `actions/cache@…` | Restores and saves the native [cache](ci.md#cache); supports `restore-keys`, `runner.os`, `hashFiles()`, `fail-on-cache-miss`, `lookup-only`, and multiple caches per job (from runner protocol 12). |
+| `actions/cache@…` | Restores and saves an Actions cache; supports `restore-keys`, `runner.os`, `hashFiles()`, `fail-on-cache-miss`, `lookup-only`, and multiple caches per job (from runner protocol 12). |
 | `actions/cache/restore@…` | Restores (or looks up with `lookup-only: true`) a cache without scheduling a post-job save (requires runner protocol 12). |
 | `actions/cache/save@…` | Saves a cache immediately at that step, including under `if: always()` / `failure()` (requires runner protocol 12). |
 | `actions/upload-artifact@…` | Publishes files as a pipeline artifact (native [artifacts](ci.md#artifacts) store; multiple per job and in-step execution from runner protocol 11). |
@@ -1666,10 +1666,23 @@ lookup-only
 name.
 
 - `path` takes one path or [pattern](ci.md#paths-and-patterns) per line (`!`,
-  `~`, and a leading `${{ github.workspace }}` prefix included). Protocol-12
+  `~`, and a leading `${{ github.workspace }}` prefix included). All Actions
   caches fingerprint the normalized `path` list (analogous to GitHub's cache
   `version`), so two cache steps with the same `key` and different `path` sets
-  never collide on exact or prefix restores.
+  never collide on exact or prefix restores. Positive-only lists are sorted and
+  deduplicated. With exclusions, order matters and a space after `!` is literal.
+  The root `.git` directory is excluded from saves and restores. The job log
+  warns about this. Cache extraction uses the same entry and unpacked-byte
+  limits as artifact downloads.
+- A simple `actions/cache` and a separate restore or save can share an entry.
+  After upgrading, the first lookup of an old unversioned Actions entry can
+  miss. Native `.plombir-git-ci.yml` caches retain their own keys and behavior.
+  The first successful save wins until expiry or loss of the archive file.
+  A later save logs that the key is already present and keeps the original.
+- Keys are case-sensitive, including the exact-hit result. GitHub's
+  [cache action](https://github.com/actions/cache/blob/main/src/utils/actionUtils.ts)
+  ignores case when comparing a returned key with the requested key. This
+  comparison does not describe how its server searches for entries.
 - `key` is 1–512 UTF-8 bytes without commas or control characters; it may read
   `${{ runner.os }}`, `${{ hashFiles(...) }}`, `env.*`, `steps.*`, `needs.*`,
   `matrix.*`, `inputs.*`, and `github.*`. When `hashFiles(...)` matches no file
@@ -1687,13 +1700,18 @@ name.
   `refs/pull/<n>/head`, `refs/tags/<tag>`, `refs/merge-queue/<id>`) and reads
   `[own, default_branch]`. A fork pull request can read the default branch's
   cache (no wider than the legacy single cache) and can never write into the
-  default branch or another branch/PR.
+  default branch or another branch/PR. Deleting a branch or tag expires its
+  scoped entries. The retention sweep removes their files.
 - **`hashFiles(...)`:** runs on the runner against the workspace using safe
   `openat(..., O_NOFOLLOW | O_NONBLOCK)` traversal (regular files only; FIFOs,
   sockets, devices, and symlinks outside the workspace are skipped safely;
   hidden files are included; `--follow-symbolic-links` is supported within the
   workspace). Hard limits: 50 000 files, 1 GiB read per call, 64 patterns, 32
-  calls per step, bounded by the job's timeout and cancellation.
+  calls per step, and 500 000 visited entries per call. Permission errors and
+  unresolvable symlink loops fail the operation. Matching files are hashed in
+  deterministic workspace traversal order across runners. With several
+  patterns the digest can differ from GitHub's. Timeouts and cancellation
+  stop hashing and extraction.
 - A cache with nothing in it is not saved, and a job canceled or disconnected
   mid-upload never publishes a partial archive.
 
