@@ -253,11 +253,20 @@ mod tests {
 
         let patience = Patience::of_import(&db, task.id, importer.id.into());
         let mut waiting = Box::pin(patience.wait_out(Some(now), 0));
-        tokio::select! {
-            _ = &mut waiting => panic!("two seconds are not over"),
-            () = tokio::time::sleep(Duration::from_secs(1)) => {}
-        }
-        let (status, progress, stage) = shown().await;
+        // Driven while the task is read: left alone, it may keep the connection.
+        let said = async {
+            loop {
+                let shown = shown().await;
+                if shown.2.contains("request limit until") {
+                    break shown;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (status, progress, stage) = tokio::select! {
+            _ = &mut waiting => panic!("nobody was told that it waits"),
+            shown = said => shown,
+        };
         assert_eq!((&status, progress), (&before.0, before.1));
         assert!(stage.contains("request limit until"), "{stage:?}");
 

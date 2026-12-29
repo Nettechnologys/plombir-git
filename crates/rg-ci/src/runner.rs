@@ -5823,6 +5823,18 @@ mod tests {
         )
         .await
         .unwrap();
+        rg_db::ops::repo_collaborator_ops::create(
+            &runner.db,
+            rg_db::entities::repo_collaborator::ActiveModel {
+                repo_id: Set(runner.repo_id),
+                user_id: Set(bot.id),
+                permission: Set("write".to_string()),
+                created_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         rg_core::agent::profile::save(
             &runner.db,
             &key,
@@ -9582,6 +9594,18 @@ esac
             owner,
             "outcome-agent",
             None,
+        )
+        .await
+        .unwrap();
+        rg_db::ops::repo_collaborator_ops::create(
+            &db,
+            rg_db::entities::repo_collaborator::ActiveModel {
+                repo_id: Set(runner.repo_id),
+                user_id: Set(bot.id),
+                permission: Set("write".to_string()),
+                created_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();

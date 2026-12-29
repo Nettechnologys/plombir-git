@@ -349,6 +349,13 @@ mod tests {
     /// One that finds no place to wait is answered at once, and has not kept one.
     #[tokio::test]
     async fn only_so_many_requests_wait_for_a_rename() {
+        // Made ready first: nobody waits longer than `PATIENCE`.
+        let repos = TwoRepositories::new().await;
+        let (db, at, app) = (&repos.db, repos.root.path(), repos.app.id);
+        let _moving = operation_lock::take(at, Subject::Repository(app))
+            .await
+            .unwrap();
+        std::fs::rename(repos.at("app"), repos.at("gone")).unwrap();
         let root = tempfile::tempdir().unwrap();
         let subject = Subject::Repository(7);
         let rename = operation_lock::take(root.path(), subject).await.unwrap();
@@ -363,12 +370,6 @@ mod tests {
         assert!(refused.is::<crate::error::TryAgain>(), "{refused:#}");
         assert!(begun.elapsed() < PATIENCE, "it waited");
         // Nor does one that knows the repository by its id.
-        let repos = TwoRepositories::new().await;
-        let (db, at, app) = (&repos.db, repos.root.path(), repos.app.id);
-        let _moving = operation_lock::take(at, Subject::Repository(app))
-            .await
-            .unwrap();
-        std::fs::rename(repos.at("app"), repos.at("gone")).unwrap();
         let begun = std::time::Instant::now();
         let by_id = follow_directory_of(Some(&places), db, at, app).await;
         let refused = by_id.map(drop).unwrap_err();
