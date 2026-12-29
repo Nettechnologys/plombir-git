@@ -1117,6 +1117,7 @@ fn action_step_condition(
 ///   condition was synthetically wrapped in `always()`), guard the built-in
 ///   action with `steps.<setup_id>.outcome == 'success'` and the composite's
 ///   prior fatal steps without introducing `always()` or `cancelled()`.
+///
 /// When the caller or inner step explicitly asks to run after a job failure,
 /// fall through to `action_step_condition` so `unsupported_step_condition`
 /// refuses it with a clear explanation.
