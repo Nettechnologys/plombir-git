@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
-use sea_orm::sea_query::{Expr, Query, SelectStatement, SimpleExpr};
+use sea_orm::sea_query::{Expr, ExprTrait, Query, SelectStatement, SimpleExpr};
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, EntityTrait, FromQueryResult,
     QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
@@ -128,7 +128,7 @@ fn repository_of_the_job() -> SimpleExpr {
                 .equals((pipeline_job::Entity, pipeline_job::Column::StageId)),
         )
         .to_owned();
-    SimpleExpr::SubQuery(None, Box::new(repository.into_sub_query_statement()))
+    SimpleExpr::SubQuery(None, Box::new(repository.into()))
 }
 
 /// A finished job whose log is old enough to go.

@@ -11,7 +11,7 @@
 //! as one put together from copies of its tables may have, would give it out again.
 
 use anyhow::{Context, Result};
-use sea_orm::sea_query::{SelectStatement, SimpleExpr};
+use sea_orm::sea_query::{ExprTrait, SelectStatement, SimpleExpr};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select,
@@ -223,7 +223,7 @@ pub async fn delete_portion(
         }
         Left::Jobs => delete!(pipeline_job
             where pipeline_job::Column::StageId.in_subquery(stages_of(repo_id)),
-            limit.min(JOBS_AT_ONCE)),
+            Ord::min(limit, JOBS_AT_ONCE)),
         Left::Stages => delete!(pipeline_stage
             where pipeline_stage::Column::PipelineId.in_subquery(of_repository!(pipeline))),
         Left::Pipelines => delete!(pipeline where pipeline::Column::RepoId.eq(repo_id)),

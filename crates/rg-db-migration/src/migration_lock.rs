@@ -41,7 +41,7 @@ use anyhow::{Context, Result};
 use sea_orm::sqlx::mysql::MySqlConnection;
 use sea_orm::sqlx::postgres::PgConnection;
 use sea_orm::sqlx::Connection;
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, DatabaseConnectionType};
 
 /// How long a migrator waits for the current holder before giving up.
 ///
@@ -122,8 +122,8 @@ impl std::fmt::Debug for MigrationLock {
 pub async fn acquire(db: &DatabaseConnection, wait: Duration) -> Result<MigrationLock> {
     // Matched on the variant rather than `get_database_backend`, which panics on
     // a disconnected handle — the same reason `connect_options_handle` does.
-    match db {
-        DatabaseConnection::SqlxPostgresPoolConnection(_) => {
+    match &db.inner {
+        DatabaseConnectionType::SqlxPostgresPoolConnection(_) => {
             let options = db.get_postgres_connection_pool().connect_options();
             let mut connection =
                 tokio::time::timeout(CONNECT_TIMEOUT, PgConnection::connect_with(&options))
@@ -141,7 +141,7 @@ pub async fn acquire(db: &DatabaseConnection, wait: Duration) -> Result<Migratio
                 held: Some(Held::Postgres(Box::new(connection))),
             })
         }
-        DatabaseConnection::SqlxMySqlPoolConnection(_) => {
+        DatabaseConnectionType::SqlxMySqlPoolConnection(_) => {
             let options = db.get_mysql_connection_pool().connect_options();
             let mut connection =
                 tokio::time::timeout(CONNECT_TIMEOUT, MySqlConnection::connect_with(&options))

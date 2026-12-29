@@ -76,7 +76,7 @@ async fn install_delete_before_update(
     trigger_name: &str,
     column: &str,
 ) {
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER {trigger_name} BEFORE UPDATE OF {column} ON users \

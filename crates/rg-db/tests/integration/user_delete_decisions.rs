@@ -571,7 +571,7 @@ async fn live_user_references(db: &DatabaseConnection) -> Vec<(String, String, S
         .collect::<Vec<_>>()
         .join(", ");
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             format!(
                 r#"

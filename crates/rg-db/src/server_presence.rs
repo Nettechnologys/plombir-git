@@ -26,7 +26,7 @@ use anyhow::{Context, Result};
 use sea_orm::sqlx::mysql::MySqlConnection;
 use sea_orm::sqlx::postgres::PgConnection;
 use sea_orm::sqlx::{query_scalar, Connection as _};
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, DatabaseConnectionType};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
 
@@ -187,16 +187,19 @@ impl ServersKeptOut {
 /// Whether `db` is a database with sessions that can hold a lock.
 fn has_sessions(db: &DatabaseConnection) -> bool {
     matches!(
-        db,
-        DatabaseConnection::SqlxPostgresPoolConnection(_)
-            | DatabaseConnection::SqlxMySqlPoolConnection(_)
+        db.inner,
+        DatabaseConnectionType::SqlxPostgresPoolConnection(_)
+            | DatabaseConnectionType::SqlxMySqlPoolConnection(_)
     )
 }
 
 /// Open a session of its own on `db` and take `share` of the lock with it.
 async fn open(db: &DatabaseConnection, share: Share) -> Result<Session> {
     let session = in_time(async {
-        if matches!(db, DatabaseConnection::SqlxPostgresPoolConnection(_)) {
+        if matches!(
+            db.inner,
+            DatabaseConnectionType::SqlxPostgresPoolConnection(_)
+        ) {
             let options = db.get_postgres_connection_pool().connect_options();
             let connection = PgConnection::connect_with(&options).await?;
             Ok(Session::Postgres(Box::new(connection)))

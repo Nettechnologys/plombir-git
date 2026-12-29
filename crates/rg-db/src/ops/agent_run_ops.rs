@@ -159,7 +159,7 @@ pub async fn reserve_daily_run(
             .do_nothing_on([Column::Id])
             .to_owned(),
     )
-    .do_nothing()
+    .try_insert()
     .exec(db)
     .await
     .context("db: open a bot's daily agent run allowance")?;
@@ -267,7 +267,7 @@ pub async fn lock_run(tx: &impl ConnectionTrait, run_id: i64) -> Result<Option<A
             .filter(agent_run::Column::Id.eq(run_id))
             .col_expr(
                 agent_run::Column::Status,
-                sea_query::Expr::col(agent_run::Column::Status).into(),
+                sea_query::Expr::col(agent_run::Column::Status),
             )
             .exec(tx)
             .await

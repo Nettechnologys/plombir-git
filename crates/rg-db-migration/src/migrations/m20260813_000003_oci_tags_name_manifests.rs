@@ -198,7 +198,7 @@ async fn move_the_tags(manager: &SchemaManager<'_>, has_index: bool) -> Result<(
     // copy an interrupted run made of this very row.
     for (join, copy) in [("JOIN", true), ("LEFT JOIN", false)] {
         let different = db
-            .query_one(Statement::from_string(backend, a_different_tag(join)))
+            .query_one_raw(Statement::from_string(backend, a_different_tag(join)))
             .await?;
         if let Some(row) = different {
             return Err(refusal(
@@ -279,7 +279,7 @@ where
     for (join, copy) in [("JOIN", true), ("LEFT JOIN", false)] {
         let query = a_different_tag(join);
         let different = connection
-            .fetch_optional(query.as_str())
+            .fetch_optional(sea_orm::sqlx::AssertSqlSafe(query))
             .await
             .map_err(failed)?;
         if let Some(row) = different {
@@ -301,7 +301,10 @@ where
     } else {
         "ALTER TABLE oci_manifest DROP COLUMN tag".to_owned()
     };
-    connection.execute(drop.as_str()).await.map_err(failed)?;
+    connection
+        .execute(sea_orm::sqlx::AssertSqlSafe(drop))
+        .await
+        .map_err(failed)?;
     // The work is committed; a goodbye that fails takes nothing back.
     if let Err(error) = connection.close().await {
         tracing::debug!(%error, "closing the connection that moved the OCI tags");
@@ -366,7 +369,7 @@ mod tests {
 
     /// The `(tag, manifest)` pairs now held by `oci_tag`, in tag order.
     async fn tag_rows(db: &DatabaseConnection) -> Vec<(String, i64)> {
-        db.query_all(Statement::from_string(
+        db.query_all_raw(Statement::from_string(
             db.get_database_backend(),
             "SELECT tag, oci_manifest_id FROM oci_tag ORDER BY tag".to_string(),
         ))
@@ -482,7 +485,7 @@ mod tests {
         Migration.down(&manager).await.unwrap();
 
         let restored = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 db.get_database_backend(),
                 "SELECT id, tag FROM oci_manifest ORDER BY id".to_string(),
             ))

@@ -41,6 +41,7 @@ impl MigrationTrait for Migration {
                  ADD CONSTRAINT fk_runners_repo_id FOREIGN KEY (repo_id) \
                  REFERENCES repositories(id) ON DELETE CASCADE"
             }
+            _ => unreachable!("no other database is supported"),
         };
         manager
             .get_connection()
@@ -58,6 +59,7 @@ impl MigrationTrait for Migration {
                 "ALTER TABLE runners DROP FOREIGN KEY fk_runners_repo_id, \
                  DROP COLUMN repo_id"
             }
+            _ => unreachable!("no other database is supported"),
         };
         manager
             .get_connection()
@@ -94,7 +96,7 @@ mod tests {
         Migration.up(&SchemaManager::new(&db)).await.unwrap();
 
         let repo_id: Option<i64> = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT repo_id FROM runners WHERE id = 1",
             ))
@@ -125,7 +127,7 @@ mod tests {
             .await
             .unwrap();
         let count: i64 = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM runners",
             ))

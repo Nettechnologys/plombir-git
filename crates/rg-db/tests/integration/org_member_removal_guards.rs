@@ -443,7 +443,7 @@ async fn a_handover_and_an_account_deletion_wait_for_each_other_on_a_server() {
     repository::Entity::update_many()
         .col_expr(
             repository::Column::UpdatedAt,
-            Expr::col(repository::Column::UpdatedAt).into(),
+            Expr::col(repository::Column::UpdatedAt),
         )
         .filter(repository::Column::Id.eq(owned.repo))
         .exec(&holder)

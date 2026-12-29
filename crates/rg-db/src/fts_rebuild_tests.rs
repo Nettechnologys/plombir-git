@@ -49,7 +49,7 @@ async fn text_rows<C>(db: &C, sql: &str) -> Vec<(i64, String, String)>
 where
     C: ConnectionTrait,
 {
-    db.query_all(Statement::from_string(
+    db.query_all_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         sql.to_string(),
     ))

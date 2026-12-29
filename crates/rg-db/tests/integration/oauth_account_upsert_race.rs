@@ -63,7 +63,7 @@ async fn setup(label: &str) -> (DatabaseConnection, TempDb) {
 }
 
 async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
-    db.query_one(Statement::from_string(DatabaseBackend::Sqlite, sql))
+    db.query_one_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
         .await
         .expect("query")
         .expect("one row")
@@ -187,7 +187,7 @@ async fn a_second_call_updates_the_existing_link_instead_of_adding_a_second_row(
     .expect("the first link remains present");
 
     let stale_updated_at = first.updated_at - chrono::Duration::minutes(1);
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "UPDATE oauth_accounts SET updated_at = ? WHERE id = ?",
         [stale_updated_at.into(), first.id.into()],

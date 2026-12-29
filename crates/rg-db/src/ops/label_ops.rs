@@ -109,15 +109,15 @@ mod tests {
             .expect("connect to in-memory db");
         crate::run_migrations(&db).await.expect("run migrations");
         // Insert minimal user + repo to satisfy FK constraints on labels
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO users(id, username, email, password_hash, is_admin, is_active, created_at, updated_at) VALUES(1, 'test', 'test@test.com', 'x', 0, 1, '2024-01-01', '2024-01-01')",
         )).await.expect("insert test user");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) VALUES(1, 1, 'testrepo', 0, 'main', 0, 0, '2024-01-01', '2024-01-01')",
         )).await.expect("insert test repo 1");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) VALUES(2, 1, 'testrepo2', 0, 'main', 0, 0, '2024-01-01', '2024-01-01')",
         )).await.expect("insert test repo 2");

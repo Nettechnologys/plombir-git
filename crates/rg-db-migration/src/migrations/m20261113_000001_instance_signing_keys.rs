@@ -58,7 +58,7 @@ fn alias(value: &str) -> Alias {
 async fn is_empty(manager: &SchemaManager<'_>, table: &str) -> Result<bool, DbErr> {
     let db = manager.get_connection();
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             db.get_database_backend(),
             format!("SELECT COUNT(*) AS n FROM {table}"),
         ))

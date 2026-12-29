@@ -68,7 +68,7 @@ mod tests {
         assert!(!manager.has_table("mirror").await.unwrap());
         assert!(manager.has_table("mirrors").await.unwrap());
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT id, repo_id, url FROM mirrors".to_string(),
             ))
@@ -101,7 +101,7 @@ mod tests {
         assert!(manager.has_table("mirrors").await.unwrap());
         assert!(!manager.has_table("mirror").await.unwrap());
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM mirrors".to_string(),
             ))

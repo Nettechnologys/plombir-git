@@ -43,7 +43,7 @@ async fn repository_cascade_during_retention_policy_update_is_typed_not_found() 
         .expect("create the policy the raced request observes");
     assert_eq!(created.status(), 200);
 
-    db.execute(sea_orm::Statement::from_string(
+    db.execute_raw(sea_orm::Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_policy_repo_before_http_update \

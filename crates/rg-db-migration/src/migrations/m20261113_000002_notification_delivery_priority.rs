@@ -110,7 +110,7 @@ impl MigrationTrait for Migration {
         let db = manager.get_connection();
         let backend = db.get_database_backend();
         for (class, keys) in [(0i16, ACCOUNT_EVENTS), (1i16, SHARED_EVENTS)] {
-            db.execute(
+            db.execute_raw(
                 backend.build(
                     Query::update()
                         .table(alias(TABLE))

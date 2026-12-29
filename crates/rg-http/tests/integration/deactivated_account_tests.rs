@@ -203,7 +203,7 @@ async fn retirement_wins_each_pat_transport_before_authentication_is_published()
             transport
         );
 
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             db.get_database_backend(),
             format!(
                 "UPDATE users SET deleted_at = CURRENT_TIMESTAMP, \

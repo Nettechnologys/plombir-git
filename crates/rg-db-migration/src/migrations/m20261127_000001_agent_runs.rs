@@ -318,6 +318,7 @@ impl MigrationTrait for Migration {
                      FOREIGN KEY (agent_run_attempt_id) REFERENCES agent_run_attempts(id) \
                      ON DELETE CASCADE"
                 }
+                _ => unreachable!("no other database is supported"),
             };
             manager
                 .get_connection()

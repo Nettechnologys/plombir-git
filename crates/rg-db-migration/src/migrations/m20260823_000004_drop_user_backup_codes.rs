@@ -69,7 +69,7 @@ impl MigrationTrait for Migration {
         let db = manager.get_connection();
         let backend = db.get_database_backend();
         let stranded = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 backend,
                 STRANDED_ACCOUNTS.to_string(),
             ))
@@ -155,7 +155,7 @@ mod tests {
     }
 
     async fn count(db: &DatabaseConnection, sql: &str) -> i64 {
-        db.query_one(Statement::from_string(DbBackend::Sqlite, sql.to_string()))
+        db.query_one_raw(Statement::from_string(DbBackend::Sqlite, sql.to_string()))
             .await
             .unwrap()
             .unwrap()

@@ -19,8 +19,8 @@ use rg_db::ops::{pipeline_ops, repo_ops, runner_ops};
 use rg_db::sea_orm::{
     sea_query::Expr,
     ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, QueryFilter,
-    QuerySelect, TransactionTrait,
+    ColumnTrait, DatabaseBackend, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect,
+    TransactionTrait,
 };
 use tokio::sync::Notify;
 

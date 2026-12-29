@@ -1842,7 +1842,7 @@ async fn a_transfer_shows_what_it_leaves_and_takes_it_when_asked() {
     let kept = forge.listed(&org_hooks, &org.owner, "url").await;
     assert_eq!(kept.len(), 1, "{kept:?}");
     let lines = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             db.get_database_backend(),
             "SELECT details FROM audit_log WHERE action = 'repo.transfer'",
         ))

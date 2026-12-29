@@ -716,6 +716,11 @@ jobs:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
         run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib a_server_database_finishes_every_migration_stopped_after_any_statement -- --ignored --nocapture
 
+      - name: Prove PostgreSQL keeps nothing of a migration run that failed
+        env:
+          PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted
+        run: cargo test -p rg-db -p rg-db-migration -p rg-core -p rg-http -p rg-cli -j 6 --lib postgresql_keeps_nothing_of_a_failed_run -- --ignored --nocapture
+
       - name: Prove a migration refuses a name taken by something else on PostgreSQL
         env:
           PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: postgres://plombir_git:plombir_git@127.0.0.1:5432/plombir_git_interrupted

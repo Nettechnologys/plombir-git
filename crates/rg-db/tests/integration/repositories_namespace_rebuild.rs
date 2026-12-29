@@ -65,7 +65,7 @@ impl Drop for TempDb {
 /// The fixture must not use `ops::*`: those helpers describe HEAD and can start
 /// writing a column that did not exist when the migration under test runs.
 async fn execute(db: &DatabaseConnection, sql: &str) -> Result<(), DbErr> {
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         sql.to_string(),
     ))
@@ -124,7 +124,7 @@ async fn insert_star(db: &DatabaseConnection, repo_id: i64) -> Result<(), DbErr>
 
 /// `CREATE TABLE` text of `repositories` as SQLite currently holds it.
 async fn table_sql(db: &DatabaseConnection) -> String {
-    db.query_one(Statement::from_string(
+    db.query_one_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'repositories'",
     ))
@@ -136,7 +136,7 @@ async fn table_sql(db: &DatabaseConnection) -> String {
 }
 
 async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
-    db.query_one(Statement::from_string(DatabaseBackend::Sqlite, sql))
+    db.query_one_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
         .await
         .expect("query")
         .expect("one row")

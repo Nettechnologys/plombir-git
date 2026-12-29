@@ -168,7 +168,7 @@ async fn has_name_key(manager: &SchemaManager<'_>) -> Result<bool, DbErr> {
     }
     let found = manager
         .get_connection()
-        .query_one(sea_orm::Statement::from_string(
+        .query_one_raw(sea_orm::Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT 1 AS present FROM pragma_table_xinfo('repositories') WHERE name = 'name_key'"
                 .to_string(),
@@ -194,6 +194,7 @@ fn name_key_column(backend: DatabaseBackend) -> String {
             "ALTER TABLE repositories ADD COLUMN name_key VARCHAR(255) \
              GENERATED ALWAYS AS ({fold}) VIRTUAL"
         ),
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -240,7 +241,7 @@ async fn exempt_younger_twins(manager: &SchemaManager<'_>) -> Result<(), DbErr> 
         .order_by(Alias::new("id"), Order::Asc)
         .to_owned();
     let mut taken: HashSet<(String, String)> = HashSet::new();
-    for row in db.query_all(backend.build(&rows)).await? {
+    for row in db.query_all_raw(backend.build(&rows)).await? {
         if row.try_get::<bool>("", "name_case_exempt")? {
             continue;
         }
@@ -257,7 +258,7 @@ async fn exempt_younger_twins(manager: &SchemaManager<'_>) -> Result<(), DbErr> 
             .value(Alias::new("name_case_exempt"), true)
             .and_where(Expr::col(Alias::new("id")).eq(row.try_get::<i64>("", "id")?))
             .to_owned();
-        db.execute(backend.build(&mark)).await?;
+        db.execute_raw(backend.build(&mark)).await?;
     }
     Ok(())
 }
@@ -303,6 +304,7 @@ fn exemption_triggers(backend: DatabaseBackend) -> Vec<String> {
                FALSE, NEW.name_case_exempt)"
                 .to_string(),
         ],
+        _ => unreachable!("no other database is supported"),
     });
     statements
 }
@@ -317,6 +319,7 @@ fn dropped_triggers(backend: DatabaseBackend) -> Vec<String> {
                 .to_string(),
             "DROP FUNCTION IF EXISTS repositories_name_case_exempt_clear()".to_string(),
         ],
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -351,7 +354,7 @@ mod tests {
     }
 
     async fn keys(db: &DbConn) -> Vec<(i64, Option<String>)> {
-        db.query_all(Statement::from_string(
+        db.query_all_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT id, name_key FROM repositories ORDER BY id".to_string(),
         ))

@@ -60,7 +60,7 @@ async fn setup(label: &str) -> (DatabaseConnection, TempDb) {
 }
 
 async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
-    db.query_one(Statement::from_string(DatabaseBackend::Sqlite, sql))
+    db.query_one_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
         .await
         .expect("query")
         .expect("one row")

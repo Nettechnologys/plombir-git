@@ -146,7 +146,7 @@ async fn update_with_push_grants_once(
     Entity::update_many()
         .col_expr(
             protected_tag::Column::UpdatedAt,
-            Expr::col(protected_tag::Column::UpdatedAt).into(),
+            Expr::col(protected_tag::Column::UpdatedAt),
         )
         .filter(protected_tag::Column::Id.eq(id))
         .exec(&transaction)
@@ -262,7 +262,7 @@ async fn delete_by_id_once(db: &DatabaseConnection, by: Option<i64>, id: i64) ->
     Entity::update_many()
         .col_expr(
             protected_tag::Column::UpdatedAt,
-            Expr::col(protected_tag::Column::UpdatedAt).into(),
+            Expr::col(protected_tag::Column::UpdatedAt),
         )
         .filter(protected_tag::Column::Id.eq(id))
         .exec(&transaction)

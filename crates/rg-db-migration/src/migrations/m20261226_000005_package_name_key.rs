@@ -42,7 +42,7 @@ struct PackageRow {
 }
 
 async fn package_rows(db: &SchemaManagerConnection<'_>) -> Result<Vec<PackageRow>, DbErr> {
-    db.query_all(Statement::from_string(
+    db.query_all_raw(Statement::from_string(
         db.get_database_backend(),
         "SELECT p.id, p.package_registry_id, p.name, p.protocol_name_key, pr.package_type \
          FROM packages p \
@@ -92,7 +92,7 @@ async fn backfill_keys(db: &SchemaManagerConnection<'_>) -> Result<(), DbErr> {
         if key == row.key {
             continue;
         }
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(
                 backend,

@@ -107,7 +107,7 @@ async fn fixture(db: &DatabaseConnection) -> (i64, i64) {
 }
 
 async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
-    db.query_one(Statement::from_string(DatabaseBackend::Sqlite, sql))
+    db.query_one_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
         .await
         .expect("query")
         .expect("one row")
@@ -223,7 +223,7 @@ async fn repository_cascade_after_commit_status_read_is_absence_not_record_not_u
     // This fires inside the real UPDATE, after `create_or_update` has already
     // read `created`. Deleting the parent cascades the child row and fixes the
     // interleaving without a timing race or a production-only test seam.
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_status_repository_before_update \
@@ -371,7 +371,7 @@ async fn repository_cascade_after_retention_policy_read_is_typed_absence() {
         .expect("create the policy the raced save observes")
         .expect("the repository is live");
 
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_policy_repository_before_update \
@@ -662,7 +662,7 @@ async fn repository_cascade_after_watch_read_is_typed_absence() {
         .expect("read the watch")
         .expect("the watch exists");
 
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_watch_repository_before_update \
@@ -714,7 +714,7 @@ async fn user_cascade_after_watch_read_is_typed_absence() {
         .expect("read the watch")
         .expect("the watch exists");
 
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_watch_user_before_update \

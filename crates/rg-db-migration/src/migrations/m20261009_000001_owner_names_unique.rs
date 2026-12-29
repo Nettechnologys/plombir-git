@@ -94,7 +94,7 @@ impl MigrationTrait for Migration {
         // Accounts first: where a name is held twice, the account is the
         // holder `/{name}` reaches.
         for (table, column, kind) in HOLDERS {
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 backend,
                 format!(
                     "INSERT INTO owner_names (name, kind, owner_id) \
@@ -197,6 +197,7 @@ fn create_triggers(backend: DatabaseBackend, table: &str, column: &str, kind: &s
                  DELETE FROM owner_names WHERE kind = '{kind}' AND owner_id = OLD.id"
             ),
         ],
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -210,5 +211,6 @@ fn drop_triggers(backend: DatabaseBackend, table: &str) -> Vec<String> {
             format!("DROP TRIGGER IF EXISTS owner_names_{table} ON {table}"),
             format!("DROP FUNCTION IF EXISTS owner_names_{table}_sync()"),
         ],
+        _ => unreachable!("no other database is supported"),
     }
 }

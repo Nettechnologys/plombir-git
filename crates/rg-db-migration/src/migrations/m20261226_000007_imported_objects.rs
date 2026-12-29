@@ -56,10 +56,13 @@ impl MigrationTrait for Migration {
         };
         let text = |column: ImportedObjects, length: u32| {
             let mut column = ColumnDef::new(column);
-            column.string_len(length);
-            if let Some(collation) = collation {
-                column.extra(format!("CHARACTER SET utf8mb4 COLLATE {collation}"));
-            }
+            match collation {
+                // In the type, because MySQL takes a character set nowhere else.
+                Some(collation) => column.custom(Alias::new(format!(
+                    "varchar({length}) CHARACTER SET utf8mb4 COLLATE {collation}"
+                ))),
+                None => column.string_len(length),
+            };
             column
         };
         let columns = [

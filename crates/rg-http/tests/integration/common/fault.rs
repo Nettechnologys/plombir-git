@@ -902,7 +902,7 @@ pub async fn drop_every_table_except(db: &rg_db::DatabaseConnection, keep: &[&st
     use sea_orm::{DatabaseBackend, Statement};
 
     async fn names(db: &rg_db::DatabaseConnection, kind: &str, keep: &[&str]) -> Vec<String> {
-        db.query_all(Statement::from_string(
+        db.query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             format!(
                 "SELECT name FROM sqlite_master WHERE type = '{kind}' \

@@ -3,7 +3,7 @@
 > A lightweight, self-hosted Git forge for teams where code is written by
 > people and AI agents alike.
 
-[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.94%2B-orange)](https://www.rust-lang.org/)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
 
 **Built with [codeindexer.com](https://codeindexer.com):** two developers and

@@ -125,7 +125,7 @@ async fn execute_on_every_pool_connection(db: &DatabaseConnection, sql: &str) {
     }
     for connection in &mut connections {
         (&mut **connection)
-            .execute(sql)
+            .execute(sea_orm::sqlx::AssertSqlSafe(sql.to_owned()))
             .await
             .expect("statement uses the current SQLite schema");
     }
@@ -133,7 +133,7 @@ async fn execute_on_every_pool_connection(db: &DatabaseConnection, sql: &str) {
 
 async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
     let row = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             sql.to_string(),
         ))
@@ -144,7 +144,7 @@ async fn scalar(db: &DatabaseConnection, sql: &str) -> i64 {
 }
 
 async fn table_sql(db: &DatabaseConnection, table: &str) -> String {
-    db.query_one(Statement::from_string(
+    db.query_one_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         format!("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '{table}'"),
     ))
@@ -340,7 +340,9 @@ async fn every_prepared_pool_connection_uses_the_rebuilt_schema_immediately() {
         for offset in 0..5 {
             let id = 100 + connection_index * 5 + offset;
             (&mut **connection)
-                .execute(format!("DELETE FROM users WHERE id = {id}").as_str())
+                .execute(sea_orm::sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM users WHERE id = {id}"
+                )))
                 .await
                 .expect("every pooled connection uses the rebuilt schema immediately");
         }
@@ -418,7 +420,9 @@ async fn offline_process_lease_keeps_a_separate_migration_out_of_a_live_server_p
         for offset in 0..5 {
             let id = 100 + connection_index * 5 + offset;
             (&mut **connection)
-                .execute(format!("DELETE FROM users WHERE id = {id}").as_str())
+                .execute(sea_orm::sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM users WHERE id = {id}"
+                )))
                 .await
                 .expect("the restarted server pool must use the rebuilt schema immediately");
         }

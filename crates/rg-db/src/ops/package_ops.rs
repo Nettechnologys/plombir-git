@@ -177,7 +177,7 @@ pub async fn lock(transaction: &DatabaseTransaction, id: i64) -> Result<(), DbEr
     Package::update_many()
         .col_expr(
             package::Column::UpdatedAt,
-            sea_query::Expr::col(package::Column::UpdatedAt).into(),
+            sea_query::Expr::col(package::Column::UpdatedAt),
         )
         .filter(package::Column::Id.eq(id))
         .exec(transaction)
@@ -235,7 +235,7 @@ pub async fn list_by_registry(
 /// Increment download count.
 pub async fn increment_download_count(db: &DatabaseConnection, id: i64) -> Result<(), DbErr> {
     let backend = db.get_database_backend();
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         backend,
         crate::prepare_sql(
             backend,

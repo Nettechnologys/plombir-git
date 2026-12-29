@@ -68,7 +68,7 @@ async fn stop_refusing(db: &rg_db::DatabaseConnection) -> i64 {
         ),
     };
     let seen = sea_orm::Statement::from_string(db.get_database_backend(), seen);
-    let seen = db.query_one(seen).await.unwrap().unwrap();
+    let seen = db.query_one_raw(seen).await.unwrap().unwrap();
     for statement in cleanup {
         db.execute_unprepared(statement).await.unwrap();
     }
