@@ -294,8 +294,9 @@ mod tests {
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
 
     const CANCELS: &[u8] =
-        b"concurrency:\n  group: deploy\n  cancel_in_progress: true\nbuild:\n  script: [echo one]\n";
-    const WAITS: &[u8] = b"concurrency:\n  group: deploy\nbuild:\n  script: [echo one]\n";
+        b"on: [push, pull_request, merge_group]\nconcurrency:\n  group: deploy\n  cancel_in_progress: true\nbuild:\n  script: [echo one]\n";
+    const WAITS: &[u8] =
+        b"on: [push, pull_request, merge_group]\nconcurrency:\n  group: deploy\nbuild:\n  script: [echo one]\n";
 
     struct Repo {
         temp: tempfile::TempDir,

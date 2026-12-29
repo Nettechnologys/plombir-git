@@ -145,10 +145,7 @@ fn archive_of(files: &[(&str, &str)]) -> Vec<u8> {
 /// The files a step hands something on with, by the name the runner gives them.
 const HANDED_ON: [&str; 5] = ["env", "path", "summary", "output", "state"];
 
-/// A file command is read as the regular file the runner made. Anything else in
-/// its place fails the step, which says what is there.
-/// Where a directory was read to is of the handle, and two paths may lead back to
-/// the one that is held.
+/// Two paths may lead back to the directory that is held.
 #[test]
 fn a_directory_is_read_from_its_beginning_each_time_it_is_found() {
     let machine = machine();
@@ -163,6 +160,8 @@ fn a_directory_is_read_from_its_beginning_each_time_it_is_found() {
     }
 }
 
+/// A file command is read as the regular file the runner made. Anything else in
+/// its place fails the step, which says what is there.
 #[test]
 fn a_file_command_is_read_only_from_a_regular_file() {
     let machine = machine();

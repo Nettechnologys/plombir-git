@@ -749,9 +749,9 @@ async fn collect_in_turns(
     use rg_core::package_registry::oci::{
         acquire_publication_lease, release_publication_lease, renew_publication_lease,
     };
-    /// Between two deletions. Whoever waits for the lock asks every 10 ms, and
-    /// would lose to a collection that takes it again at once.
-    const PAUSE: Duration = Duration::from_millis(20);
+    /// Between two deletions. Whoever waits for the lock asks for it now and then,
+    /// and would lose to a collection that takes it again at once.
+    const PAUSE: Duration = operation_lock::ASKS_EVERY.saturating_mul(2);
 
     let state = turns.state;
     let (owner, repo) = turns.address;

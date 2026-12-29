@@ -1344,8 +1344,8 @@ async fn exercise_initial_ci_graph_roll_up(
             .expect("read the rolled-up pipeline")
             .expect("the rolled-up pipeline exists")
             .status,
-        "success",
-        "the pipeline must follow the stages it owns"
+        "skipped",
+        "the pipeline must end with the stages it owns, and nothing of it ran"
     );
 
     let gated = rg_db::ops::pipeline_ops::create_pipeline(
@@ -9975,6 +9975,7 @@ async fn local_numbers_are_unique_under_concurrency_and_never_reused_after_delet
                 None,
                 false,
                 None,
+                None,
             )
             .await
             .map(|pr| pr.number)
@@ -10042,6 +10043,7 @@ async fn local_numbers_are_unique_under_concurrency_and_never_reused_after_delet
         None,
         false,
         None,
+        None,
     )
     .await
     .expect("open a pull request after the deletion");
@@ -10050,6 +10052,202 @@ async fn local_numbers_are_unique_under_concurrency_and_never_reused_after_delet
         newest + 1,
         "the deleted pull request's number must stay spent"
     );
+}
+
+/// A pull request on its way into a milestone and the deletion of that
+/// milestone wait for each other, whichever is ahead: none names a milestone
+/// that is gone, and one that was refused leaves neither a row nor a held
+/// commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable database"]
+async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
+    use rg_db::entities::{milestone, pull_request};
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+
+    /// Long enough for a step that is not waiting to have finished.
+    const SETTLED: std::time::Duration = std::time::Duration::from_millis(1500);
+
+    let database_url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
+    let db = rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 8)
+        .await
+        .expect("connect to test database");
+    rg_db::run_migrations(&db).await.expect("run migrations");
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let username = format!("planned{}", &suffix[..10]);
+    let owner = rg_db::ops::user_ops::create_user(
+        &db,
+        &username,
+        &format!("{username}@example.invalid"),
+        "unused",
+        "Milestones Smoke",
+    )
+    .await
+    .expect("create the owner")
+    .id;
+    let repo = rg_db::ops::repo_ops::create(&db, namespace_repo(owner, None, "planned"))
+        .await
+        .expect("create the repository")
+        .id;
+    let dir = tempfile::tempdir().expect("repository root");
+    bare_repository_with_a_feature_branch(dir.path(), &username, "planned");
+    let root = dir.path().to_path_buf();
+    let held = || {
+        rg_git::cli_gateway::global_gateway()
+            .as_ref()
+            .expect("git gateway")
+            .run(
+                &["for-each-ref", "refs/plombir"],
+                Some(&root.join(&username).join("planned.git")),
+            )
+            .expect("run git")
+            .stdout_str()
+            .to_string()
+    };
+    let new_milestone = || async {
+        let now = chrono::Utc::now();
+        rg_db::ops::milestone_ops::create(
+            &db,
+            milestone::ActiveModel {
+                repo_id: Set(repo),
+                title: Set("1.0".to_string()),
+                state: Set("open".to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create a milestone")
+        .id
+    };
+    let open = |milestone: Option<i64>| {
+        let (db, root) = (db.clone(), root.clone());
+        tokio::spawn(async move {
+            rg_core::pull_request::create_pr(
+                &db,
+                &root,
+                repo,
+                owner,
+                "Planned".to_string(),
+                None,
+                "feature".to_string(),
+                "main".to_string(),
+                None,
+                false,
+                milestone,
+                None,
+            )
+            .await
+        })
+    };
+    let put = |number: i64, milestone: i64| {
+        let (db, root) = (db.clone(), root.clone());
+        tokio::spawn(async move {
+            rg_core::pull_request::update_pr(
+                &db,
+                &root,
+                repo,
+                number,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(milestone)),
+                owner,
+                None,
+            )
+            .await
+        })
+    };
+    let delete = |milestone: i64| {
+        let db = db.clone();
+        tokio::spawn(async move { rg_db::ops::milestone_ops::delete_by_id(&db, milestone).await })
+    };
+    let into = |number: i64| {
+        let db = &db;
+        async move {
+            rg_db::ops::pull_request_ops::find_by_repo_and_number(db, repo, number)
+                .await
+                .expect("read the pull request")
+                .map(|pr| pr.milestone_id)
+        }
+    };
+
+    let first = open(None).await.unwrap().expect("open one outside").number;
+    let kept = held();
+
+    // The deletion is ahead: what it deletes is not there for either of them.
+    let gone = new_milestone().await;
+    let ahead = db.begin().await.expect("begin a deletion");
+    milestone::Entity::delete_by_id(gone)
+        .exec(&ahead)
+        .await
+        .expect("delete the milestone");
+    let (opening, putting) = (open(Some(gone)), put(first, gone));
+    tokio::time::sleep(SETTLED).await;
+    assert!(!opening.is_finished() && !putting.is_finished());
+    ahead.commit().await.expect("commit the deletion");
+    for late in [opening, putting] {
+        let refused = late.await.unwrap().expect_err("the milestone is gone");
+        assert!(
+            refused.is::<rg_core::error::NotFound>(),
+            "expected a 404: {refused:#}"
+        );
+    }
+    assert_eq!(into(first).await, Some(None));
+    assert_eq!(into(first + 1).await, None, "a refused one left its row");
+    assert_eq!(held(), kept, "a refused one left its commit held");
+
+    // They are ahead: each has the milestone and waits for a row, and the
+    // deletion that comes meanwhile takes them out of it when they are done.
+    // SQLite has one writer, so there the deletion may come first after all.
+    let taken = new_milestone().await;
+    let ahead = db.begin().await.expect("begin");
+    ahead
+        .execute_unprepared(&format!(
+            "UPDATE pull_requests SET title = 'Held' WHERE repo_id = {repo} AND number = {first}"
+        ))
+        .await
+        .expect("hold the pull request");
+    let putting = put(first, taken);
+    tokio::time::sleep(SETTLED).await;
+    let deleting = delete(taken);
+    tokio::time::sleep(SETTLED).await;
+    assert!(!putting.is_finished() && !deleting.is_finished());
+    ahead.commit().await.expect("let the pull request go");
+    let put_in = putting.await.unwrap();
+    assert!(deleting.await.unwrap().expect("delete the milestone"));
+    assert!(put_in.is_ok() || put_in.is_err_and(|error| error.is::<rg_core::error::NotFound>()));
+    assert_eq!(into(first).await, Some(None));
+
+    let taken = new_milestone().await;
+    let ahead = db.begin().await.expect("begin");
+    let same_number = pull_request::ActiveModel {
+        id: sea_orm::NotSet,
+        number: Set(first + 1),
+        ..rg_db::ops::pull_request_ops::find_by_repo_and_number(&db, repo, first)
+            .await
+            .expect("read the pull request")
+            .expect("it is there")
+            .into()
+    };
+    rg_db::ops::pull_request_ops::create(&ahead, same_number.reset_all())
+        .await
+        .expect("take the next number");
+    let opening = open(Some(taken));
+    tokio::time::sleep(SETTLED).await;
+    let deleting = delete(taken);
+    tokio::time::sleep(SETTLED).await;
+    assert!(!opening.is_finished() && !deleting.is_finished());
+    ahead.rollback().await.expect("give the number back");
+    let opened = opening.await.unwrap();
+    assert!(deleting.await.unwrap().expect("delete the milestone"));
+    match opened {
+        Ok(pr) => assert_eq!(into(pr.number).await, Some(None)),
+        Err(error) => assert!(error.is::<rg_core::error::NotFound>(), "{error:#}"),
+    }
 }
 
 /// Starting an agent run is decided by conditional writes, and they hold on

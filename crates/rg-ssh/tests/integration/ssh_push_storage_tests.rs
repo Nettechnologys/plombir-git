@@ -13,7 +13,7 @@ use anyhow::Context as _;
 use rg_core::operation_lock::{take, take_if_free, Subject};
 use tokio::io::AsyncWriteExt;
 
-use crate::ssh_push_policy_tests::{fixture_giving_git, git, Fixture, Outcome};
+use crate::ssh_push_policy_tests::{fixture_giving_git, git, person, Fixture, Outcome};
 use crate::ssh_push_waits_for_lfs_tests::{push_of_one_commit, push_of_one_commit_with};
 
 /// The repository of the fixture, and beside it one that takes its name.
@@ -99,12 +99,16 @@ impl Names {
 
     /// `git-receive-pack` over the system's ssh, for a push said by hand.
     fn open_push(&self) -> tokio::process::Child {
+        self.open("git-receive-pack")
+    }
+
+    fn open(&self, service: &str) -> tokio::process::Child {
         let (host, port) = self.fixture.server.addr().rsplit_once(':').unwrap();
         let mut ssh = self.fixture.owner.ssh_command.split(' ');
         tokio::process::Command::new(ssh.next().unwrap())
             .args(ssh)
             .args(["-p", port, &format!("git@{host}")])
-            .arg("git-receive-pack '/owner/policy.git'")
+            .arg(format!("{service} '/owner/policy.git'"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -420,4 +424,107 @@ fn large_push() -> Vec<u8> {
         *byte = state as u8;
     }
     push_of_one_commit_with(&noise).0
+}
+
+/// card_e12b7adf3c85: a fetch goes on in the repository it was let in to. Its client has
+/// the refs, and takes its time to say what it wants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_is_of_the_repository_it_was_let_in_to() {
+    for wants_its_own in [true, false] {
+        let names = names(300).await;
+        let commit_of = |name: &str| {
+            let bare = names.bare(name);
+            let as_somebody = [
+                "-c",
+                "user.name=somebody",
+                "-c",
+                "user.email=somebody@example.com",
+            ];
+            let commit = [&as_somebody[..], &["commit-tree", "one^{tree}", "-m", name]].concat();
+            let made = git(&bare, &commit, None);
+            assert!(made.success, "{}", made.output);
+            let commit = made.output.trim().to_string();
+            let set = git(&bare, &["update-ref", "refs/heads/own", &commit], None);
+            assert!(set.success, "{}", set.output);
+            commit
+        };
+        let (own, foreign) = (commit_of("policy"), commit_of("other"));
+
+        let mut client = names.open("git-upload-pack");
+        let mut say = client.stdin.take().unwrap();
+        let mut heard = client.stdout.take().unwrap();
+        let mut refs = Vec::new();
+        // The last of them and the end.
+        while !refs.ends_with(b"refs/heads/two0000") {
+            let read = tokio::io::AsyncReadExt::read_buf(&mut heard, &mut refs);
+            let read = tokio::time::timeout(Duration::from_secs(60), read).await;
+            assert_ne!(read.expect("the refs come").unwrap(), 0);
+        }
+        let refs = String::from_utf8_lossy(&refs);
+        assert!(refs.contains(&own) && !refs.contains(&foreign), "{refs}");
+
+        assert!(names.swap().await, "a fetch keeps the name");
+        let wanted = if wants_its_own { &own } else { &foreign };
+        let request = format!("0032want {wanted}\n00000009done\n");
+        say.write_all(request.as_bytes()).await.unwrap();
+        drop(say);
+        let mut answer = Vec::new();
+        let read = tokio::io::AsyncReadExt::read_to_end(&mut heard, &mut answer);
+        let read = tokio::time::timeout(Duration::from_secs(60), read).await;
+        read.expect("the fetch is answered").unwrap();
+        let sent = answer.windows(4).any(|it| it == b"PACK");
+        let answer = String::from_utf8_lossy(&answer);
+        assert_eq!(sent, wants_its_own, "{answer}");
+    }
+}
+
+/// Between the directory and the row of a rename there is nothing to read, and the
+/// client is told to come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_during_a_rename_is_asked_to_try_again() {
+    let names = names(300).await;
+    let subject = Subject::Repository(names.fixture.repo_id);
+    let rename = take(&names.root, subject).await.unwrap();
+    std::fs::rename(names.bare("policy"), names.bare("moved")).unwrap();
+    let refused = names.open("git-upload-pack").wait_with_output();
+    let refused = tokio::time::timeout(Duration::from_secs(60), refused).await;
+    let refused = refused.expect("the fetch is answered").unwrap();
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{said}");
+    assert!(
+        said.contains("being renamed") && said.contains("try again"),
+        "{said}"
+    );
+    drop(rename);
+}
+
+/// Who may not read a private repository hears nothing of its rename.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_is_not_told_to_a_stranger() {
+    let names = names(300).await;
+    let stranger = person(&names.fixture.db, &names.root, "stranger").await;
+    let ask = |repo: &str| {
+        let url = format!("ssh://git@{}/owner/{repo}.git", names.fixture.server.addr());
+        let (work, command) = (names.fixture.work.clone(), stranger.ssh_command.clone());
+        let repo = repo.to_string();
+        tokio::task::spawn_blocking(move || {
+            let begun = std::time::Instant::now();
+            let asked = git(&work, &["ls-remote", &url], Some(&command));
+            assert!(!asked.success, "{}", asked.output);
+            (asked.output.replace(&repo, "REPO"), begun.elapsed())
+        })
+    };
+    // The first one also learns the key of the server.
+    ask("none").await.unwrap();
+    let (absent, _) = ask("none").await.unwrap();
+    let subject = Subject::Repository(names.fixture.repo_id);
+    let _rename = take(&names.root, subject).await.unwrap();
+    std::fs::rename(names.bare("policy"), names.bare("moved")).unwrap();
+    let mut soonest = Duration::MAX;
+    for _ in 0..3 {
+        let (told, took) = ask("policy").await.unwrap();
+        assert_eq!(told, absent);
+        soonest = soonest.min(took);
+    }
+    assert!(soonest < Duration::from_secs(2), "{soonest:?}");
 }

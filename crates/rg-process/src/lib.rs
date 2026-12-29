@@ -24,6 +24,7 @@ pub mod container_start;
 pub mod docker_job;
 pub mod egress;
 mod env_flag;
+pub mod held_directory;
 pub mod image_reference;
 pub mod job_directory;
 #[cfg(all(test, unix))]
@@ -34,6 +35,7 @@ pub mod kept_files;
 // Elsewhere patterns are read, to be refused, and never matched.
 #[cfg_attr(not(unix), expect(dead_code))]
 pub mod kept_paths;
+pub mod label_images;
 pub mod leftover;
 pub mod live_log;
 pub mod log_cut;
@@ -51,6 +53,7 @@ pub mod tool_cache;
 pub mod tool_cache_limit;
 #[cfg(unix)]
 mod tool_cache_seed;
+pub mod volume;
 pub mod work_lock;
 pub mod workspace_archive;
 

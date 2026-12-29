@@ -30,6 +30,24 @@ export function formatHeadRef(head: HeadRef, targetOwner?: string): string {
   return `${head.owner}:${head.branch}`;
 }
 
+/** What a pull request says of where its head is, as the server answers it. */
+export type PullHead = {
+  head_branch: string;
+  head_repo_id?: number | null;
+  /** `owner/name` of the fork, for a reader who may read it. */
+  head_repository?: string | null;
+};
+
+/**
+ * What to call the head of a pull request beside its base. A fork's branch may be
+ * called as the base is, so it says whose it is; `unnamed` words that for a fork
+ * the reader may not see, or one that is gone.
+ */
+export function headLabel(pr: PullHead, unnamed: (branch: string) => string): string {
+  if (pr.head_repository) return `${pr.head_repository.split('/')[0]}:${pr.head_branch}`;
+  return pr.head_repo_id ? unnamed(pr.head_branch) : pr.head_branch;
+}
+
 export function parseHeadRef(raw: string): HeadRef {
   const colon = raw.indexOf(':');
   if (colon <= 0) return { owner: null, branch: colon === 0 ? raw.slice(1) : raw };

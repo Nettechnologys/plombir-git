@@ -5,7 +5,7 @@ use sea_orm::{ActiveModelTrait as _, EntityTrait as _, Set};
 
 use crate::common::{
     create_initialised_repo, insert_pull_request,
-    name_swap::{assert_never_theirs, swap_names, OURS, THEIRS},
+    name_swap::{assert_never_theirs, swap_names, OURS, PATIENCE, THEIRS},
     register_full, spawn_test_app_with_db, spawn_test_app_with_db_and_repo_root,
 };
 
@@ -334,7 +334,10 @@ async fn a_pull_request_is_one_of_the_repository_the_request_was_let_in_to() {
         .ask(reqwest::Method::POST, "pulls/1/reviews")
         .json(&serde_json::json!({ "action": "approve" }));
     let mut answers = std::collections::BTreeMap::<u16, usize>::new();
-    for _ in 0..80 {
+    let until = std::time::Instant::now() + PATIENCE;
+    while answers.values().sum::<usize>() < 80
+        || answers.len() < 2 && std::time::Instant::now() < until
+    {
         let answer = approve.try_clone().unwrap().send().await.unwrap();
         *answers.entry(answer.status().as_u16()).or_default() += 1;
     }

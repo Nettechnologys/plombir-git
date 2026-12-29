@@ -318,6 +318,8 @@ pub(crate) struct GitChildStream {
     pub whole_tree: Option<rg_git::whole_tree::WholeTree>,
     /// The git directory git works in, if it is not that of the repository.
     pub refs: Option<rg_git::archive_refs::ClientRefs>,
+    /// The repository git reads, wherever it is by then.
+    pub directory: Option<rg_core::platform::held_directory::HeldDirectory>,
 }
 
 /// Close stdin, start the stderr drain and take stdout off a freshly spawned
@@ -357,6 +359,7 @@ pub(crate) fn split_git_child(mut child: tokio::process::Child) -> std::io::Resu
         session: None,
         whole_tree: None,
         refs: None,
+        directory: None,
     })
 }
 
@@ -398,6 +401,7 @@ pub(crate) fn git_child_body_with_idle(
             session: _session,
             whole_tree: _whole_tree,
             refs: _refs,
+            directory: _directory,
         } = stream;
 
         // Only kill what we interrupted: on a clean EOF git has already written

@@ -27,6 +27,7 @@ pub mod error;
 pub mod git_v2;
 pub mod hearing;
 pub mod instance;
+pub mod layer_room;
 pub mod live_job_log;
 pub mod metrics;
 pub mod middleware;
@@ -36,6 +37,7 @@ pub mod pagination;
 pub mod rate_limit;
 pub mod route_table;
 pub mod security;
+pub mod upload_room;
 pub mod ws;
 
 mod agent_scope;
@@ -142,6 +144,10 @@ pub struct AppState {
     pub git_sessions: &'static rg_core::git_sessions::GitSessionLimiter,
     /// The room for git requests that are still arriving, likewise.
     pub git_bodies: &'static rg_core::git_sessions::GitBodyRoom,
+    /// The places for files that are being uploaded, likewise.
+    pub upload_rooms: &'static upload_room::UploadRooms,
+    /// The limits to image layers that are being pushed, likewise.
+    pub layer_room: &'static layer_room::LayerRoom,
     /// Optional shared secret for verifying HMAC-SHA256 signatures on *inbound*
     /// external webhooks (defense-in-depth on `/webhooks/external/*`). `None`
     /// (the default) disables signature checking; the endpoints then rely on
@@ -1217,6 +1223,8 @@ async fn run_with_listener(
         instance_keys: config.instance_keys,
         git_sessions: rg_core::git_sessions::global(),
         git_bodies: rg_core::git_sessions::GitBodyRoom::global(),
+        upload_rooms: upload_room::UploadRooms::global(),
+        layer_room: layer_room::LayerRoom::global(),
         external_webhook_secret: config.external_webhook_secret.map(Arc::new),
         docker_enabled: config.docker_enabled,
         external_runners: config.external_runners,

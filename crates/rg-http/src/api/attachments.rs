@@ -1,7 +1,7 @@
 //! Issue, pull-request and comment attachment APIs.
 
 use axum::extract::multipart::{Field, MultipartError};
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use crate::api::repo_access::{self, RepoAuthRead, RepoRead};
 use crate::error::AppError;
 use crate::stored_file::{self, Asked, Packing, StoredFile};
+use crate::upload_room::UnreadForm;
 use crate::AppState;
 use rg_core::attachment::AttachmentTarget;
 use rg_core::platform::fs::discard_file_async;
@@ -68,7 +69,9 @@ pub async fn list_issue_attachments(
     request_body(content_type = "multipart/form-data"),
     responses(
         (status = 201, body = serde_json::Value),
+        (status = 408, description = "The attachment arrives too slowly", body = serde_json::Value),
         (status = 413, description = "Attachment above the 100 MiB per-file ceiling, or the 101 MiB request-body ceiling that frames it", body = serde_json::Value),
+        (status = 503, description = "As many attachments are being uploaded as may be at a time; try again later", body = serde_json::Value),
     )
 )]
 pub async fn create_issue_attachment(
@@ -79,7 +82,7 @@ pub async fn create_issue_attachment(
     }: RepoAuthRead,
     Path((owner, repo, number)): Path<(String, String, i64)>,
     Query(query): Query<UploadQuery>,
-    multipart: Multipart,
+    form: UnreadForm,
 ) -> Response {
     create(
         &state,
@@ -90,7 +93,7 @@ pub async fn create_issue_attachment(
         TargetKind::Issue,
         number,
         query,
-        multipart,
+        form,
     )
     .await
 }
@@ -162,7 +165,9 @@ pub async fn list_pull_request_attachments(
     request_body(content_type = "multipart/form-data"),
     responses(
         (status = 201, body = serde_json::Value),
+        (status = 408, description = "The attachment arrives too slowly", body = serde_json::Value),
         (status = 413, description = "Attachment above the 100 MiB per-file ceiling, or the 101 MiB request-body ceiling that frames it", body = serde_json::Value),
+        (status = 503, description = "As many attachments are being uploaded as may be at a time; try again later", body = serde_json::Value),
     )
 )]
 pub async fn create_pull_request_attachment(
@@ -173,7 +178,7 @@ pub async fn create_pull_request_attachment(
     }: RepoAuthRead,
     Path((owner, repo, number)): Path<(String, String, i64)>,
     Query(query): Query<UploadQuery>,
-    multipart: Multipart,
+    form: UnreadForm,
 ) -> Response {
     create(
         &state,
@@ -184,7 +189,7 @@ pub async fn create_pull_request_attachment(
         TargetKind::PullRequest,
         number,
         query,
-        multipart,
+        form,
     )
     .await
 }
@@ -256,7 +261,9 @@ pub async fn list_issue_comment_attachments(
     request_body(content_type = "multipart/form-data"),
     responses(
         (status = 201, body = serde_json::Value),
+        (status = 408, description = "The attachment arrives too slowly", body = serde_json::Value),
         (status = 413, description = "Attachment above the 100 MiB per-file ceiling, or the 101 MiB request-body ceiling that frames it", body = serde_json::Value),
+        (status = 503, description = "As many attachments are being uploaded as may be at a time; try again later", body = serde_json::Value),
     )
 )]
 pub async fn create_issue_comment_attachment(
@@ -267,7 +274,7 @@ pub async fn create_issue_comment_attachment(
     }: RepoAuthRead,
     Path((owner, repo, comment_id)): Path<(String, String, i64)>,
     Query(query): Query<UploadQuery>,
-    multipart: Multipart,
+    form: UnreadForm,
 ) -> Response {
     create(
         &state,
@@ -278,7 +285,7 @@ pub async fn create_issue_comment_attachment(
         TargetKind::IssueComment,
         comment_id,
         query,
-        multipart,
+        form,
     )
     .await
 }
@@ -350,7 +357,9 @@ pub async fn list_review_comment_attachments(
     request_body(content_type = "multipart/form-data"),
     responses(
         (status = 201, body = serde_json::Value),
+        (status = 408, description = "The attachment arrives too slowly", body = serde_json::Value),
         (status = 413, description = "Attachment above the 100 MiB per-file ceiling, or the 101 MiB request-body ceiling that frames it", body = serde_json::Value),
+        (status = 503, description = "As many attachments are being uploaded as may be at a time; try again later", body = serde_json::Value),
     )
 )]
 pub async fn create_review_comment_attachment(
@@ -361,7 +370,7 @@ pub async fn create_review_comment_attachment(
     }: RepoAuthRead,
     Path((owner, repo, comment_id)): Path<(String, String, i64)>,
     Query(query): Query<UploadQuery>,
-    multipart: Multipart,
+    form: UnreadForm,
 ) -> Response {
     create(
         &state,
@@ -372,7 +381,7 @@ pub async fn create_review_comment_attachment(
         TargetKind::ReviewComment,
         comment_id,
         query,
-        multipart,
+        form,
     )
     .await
 }
@@ -497,6 +506,8 @@ fn upload_path_error(what: &str, path: &std::path::Path, error: &std::io::Error)
 fn attachment_body_error(error: MultipartError) -> AppError {
     if crate::body_limit::is_length_limit_error(&error) {
         AppError::payload_too_large("attachment exceeds the configured request-body limit")
+    } else if crate::body_limit::is_idle_error(&error) {
+        AppError::TooSlow(format!("the attachment was cut off: {error}"))
     } else {
         AppError::bad_request(error)
     }
@@ -553,7 +564,7 @@ async fn stage_attachment_field(
 
 #[allow(clippy::too_many_arguments)]
 /// `user_id` arrives from the handler's [`RepoAuthRead`] argument, so the
-/// session is required *before* axum hands this function a `Multipart` to read.
+/// session is required *before* this function makes a `Multipart` of the request.
 /// Deciding it here would have put the parser in front of the gate: an
 /// anonymous caller on a public repository got a `415` from the body reader
 /// instead of the `401` the route table declares.
@@ -566,7 +577,7 @@ async fn create(
     kind: TargetKind,
     target_id: i64,
     query: UploadQuery,
-    mut multipart: Multipart,
+    form: UnreadForm,
 ) -> Response {
     let (repo, target) = match resolve(state, repo_model, kind, target_id).await {
         Ok(value) => value,
@@ -583,6 +594,12 @@ async fn create(
         return AppError::forbidden("write access denied").into_response();
     }
 
+    let room = &state.upload_rooms.attachments;
+    let received = room.receive_form(state, user_id, "attachments", form).await;
+    let (mut multipart, _place) = match received {
+        Ok(received) => received,
+        Err(response) => return response,
+    };
     let field = loop {
         match multipart.next_field().await {
             Ok(Some(field)) if field.name() == Some("attachment") => break field,
@@ -874,7 +891,7 @@ fn response(
 mod upload_path_error_tests {
     use super::*;
     use axum::body::Body;
-    use axum::extract::FromRequest;
+    use axum::extract::{FromRequest, Multipart};
     use axum::http::header;
     use std::convert::Infallible;
 

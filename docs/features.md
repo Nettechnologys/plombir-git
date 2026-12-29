@@ -129,7 +129,8 @@ clone does. The merge queue needs git 2.41 or newer on the server for that.
 ## Merge queue
 
 The queue builds a speculative merge against the current base branch and waits
-for its CI before merging. A pull request from a fork requires explicit CI approval of its current
+for its CI before merging. That CI is of the event `merge_group`. If no CI file names
+it, nothing checks the merge itself, and the pull request in the queue says so. A pull request from a fork requires explicit CI approval of its current
 head by an active human maintainer with write access to the base repository,
 even if no CI is configured. Enqueueing by a human or bot does not grant that
 approval. A changed head or an approver who no longer meets those requirements
@@ -160,6 +161,10 @@ A canceled pipeline fails the entry as well, and the queue goes on at once. It d
 not matter whether a person canceled it or a newer pipeline of the same
 `concurrency` group. A group name with `${{ github.ref }}` in it is each merge
 group's own.
+
+So does a pipeline [every job of which was skipped](ci.md#when-every-job-is-skipped):
+it has not checked the merge. Let a job run for the `merge_group` event, then
+enqueue the pull request again.
 
 If somebody else changes the base branch while the queue is merging, the entry
 goes back to its place and is built again on the new tip.
@@ -540,6 +545,18 @@ push is written, and it can be repeated.
 
 What a push starts afterwards, such as pipelines, webhooks and the update of open pull
 requests, goes to the repository it was made to, under the name that one has by then.
+
+What the API reads from the files and commits of a repository is from the one the
+request was let in to. If that is renamed or transferred before the answer is there,
+the answer is the one its old address gives from then on: `308` to the new address for
+whoever may read it there, and `404` for everybody else. If it is the fork of a
+comparison or of a pull request's changes, the answer is `503`, and the same request
+succeeds when it is sent again.
+
+A clone, a fetch, an archive and the download of a large file can take hours, and do not
+keep a repository from being renamed. One that has begun goes on from the repository it
+began with, on a server that runs on Linux. One whose repository loses its name while it
+is let in is answered as at an address without a repository.
 
 ## Tech stack
 

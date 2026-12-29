@@ -315,6 +315,8 @@ enum GitServiceError {
     /// client gets, so it says what to do instead.
     NotOffered(&'static str),
     ServerUnavailable(anyhow::Error),
+    /// The repository is being renamed or transferred. It is served again in a moment.
+    BeingMoved,
     /// No place in the process-wide git-session limiter the HTTP transport
     /// shares (card_b14a241b1e18). Nothing was started; trying again later is
     /// the whole answer.
@@ -331,6 +333,9 @@ impl GitServiceError {
             Self::AccessDenied(_) => "repository not found",
             Self::NotOffered(reason) => reason,
             Self::ServerUnavailable(_) => "server temporarily unavailable; try again later",
+            Self::BeingMoved => {
+                "this repository is being renamed or moved right now; try again in a moment"
+            }
             Self::Busy(saturated) => saturated.client_message(),
         }
     }
@@ -342,6 +347,7 @@ impl GitServiceError {
             Self::AccessDenied(_) => "access_denied",
             Self::NotOffered(_) => "not_offered",
             Self::ServerUnavailable(_) => "server_unavailable",
+            Self::BeingMoved => "being_moved",
             Self::Busy(_) => "busy",
         }
     }
@@ -352,6 +358,7 @@ impl GitServiceError {
             Self::RepositoryNotFound => "repository not found".to_string(),
             Self::AccessDenied(reason) | Self::NotOffered(reason) => (*reason).to_string(),
             Self::ServerUnavailable(error) => format!("{error:#}"),
+            Self::BeingMoved => "the repository is being renamed or moved".to_string(),
             Self::Busy(saturated) => saturated.to_string(),
         }
     }
@@ -2070,31 +2077,34 @@ impl Handler for SshHandler {
             None
         };
 
-        let repo_full_path = {
-            let p = self.shared.repo_root.join(&repo_path);
-            if p.exists() {
-                p
-            } else {
-                let with_git = self.shared.repo_root.join(format!("{}.git", repo_path));
-                if with_git.exists() {
-                    with_git
+        // The address is as the client wrote it, with `.git` or without.
+        let address = repo_path.trim_matches('/');
+        let address = address.strip_suffix(".git").unwrap_or(address);
+        let named = self.shared.repo_root.join(format!("{address}.git"));
+        let root = &self.shared.repo_root;
+        let directory = rg_core::repo::reading::hold_directory(db, root, &named, &repo);
+        let directory = match directory.await {
+            Ok(directory) => directory,
+            Err(error) => {
+                // A row without a directory is the server's storage out of step with its
+                // database, not the client's mistake, and no reason to drop the
+                // connection.
+                let error = if error.is::<rg_core::error::NotFound>() {
+                    GitServiceError::RepositoryNotFound
+                } else if error.is::<rg_core::error::TryAgain>() {
+                    GitServiceError::BeingMoved
                 } else {
-                    // The gate above found the row, so this is the server's
-                    // storage out of step with its database — not the client's
-                    // mistake, and no reason to drop the connection.
-                    reject_git_exec(
-                        session,
-                        channel_id,
-                        &GitServiceError::ServerUnavailable(anyhow::anyhow!(
-                            "repository {repo_path} is registered but has no directory under {}",
-                            self.shared.repo_root.display()
-                        )),
-                        self.authenticated_identity.as_ref(),
-                        &service,
-                        &repo_path,
-                    )?;
-                    return Ok(());
-                }
+                    GitServiceError::ServerUnavailable(error)
+                };
+                reject_git_exec(
+                    session,
+                    channel_id,
+                    &error,
+                    self.authenticated_identity.as_ref(),
+                    &service,
+                    &repo_path,
+                )?;
+                return Ok(());
             }
         };
 
@@ -2175,7 +2185,7 @@ impl Handler for SshHandler {
             let _place = place;
             let session_of_push = PlaceForPush::of(source);
             let _live_exec = live_exec;
-            tracing::info!(%service_name, path = %repo_full_path.display(), "Starting git SSH session");
+            tracing::info!(%service_name, path = %named.display(), "Starting git SSH session");
 
             // Two watchdogs guard the streaming git session:
             //   1. Idle timeout — wrapped *around the network stream itself* via
@@ -2235,7 +2245,7 @@ impl Handler for SshHandler {
                         let context = receive_pack_context
                             .context("receive-pack accepted without its protection context")?;
                         let outcome = receive_push(
-                            &repo_full_path,
+                            directory.path(),
                             &mut stream,
                             context.policy,
                             &context.open,
@@ -2247,11 +2257,11 @@ impl Handler for SshHandler {
                     }
                     "git-upload-pack" if git_protocol_version == "2" => {
                         tracing::info!(%service_name, "Using Protocol V2");
-                        handle_v2_stream(&repo_full_path, &mut stream)
+                        handle_v2_stream(directory.path(), &mut stream)
                             .await
                             .map(|_| None)
                     }
-                    "git-upload-pack" => handle_upload_pack_stream(&repo_full_path, &mut stream)
+                    "git-upload-pack" => handle_upload_pack_stream(directory.path(), &mut stream)
                         .await
                         .map(|_| None),
                     _ => Err(anyhow::anyhow!("Unknown git service: {}", service_name)),

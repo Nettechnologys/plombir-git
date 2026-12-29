@@ -110,7 +110,8 @@ is itself the sandbox, such as the one in the compose files, or that has no Dock
 - The server hands such a runner only jobs that name an image. One without an
   image waits for a runner that takes it, and its log names the runner that did not
   and what to change: give the job an `image:` (`container:` in an Actions
-  workflow), or start a runner that runs jobs on its own machine.
+  workflow), give its label an [image](#an-image-for-a-label), or start a runner that
+  runs jobs on its own machine.
 - A server of v0.4.6 or older does not know the setting and hands the job out. The
   runner fails it with the same advice in the log and runs nothing of it: not its
   script or steps, no JavaScript action, no service.
@@ -120,6 +121,28 @@ is itself the sandbox, such as the one in the compose files, or that has no Dock
 A container started by the runner is confined ([`docs/ci.md`](ci.md#image)), but it
 shares the kernel of the machine, so keep nothing there that must not be lost with
 it.
+
+#### An image for a label
+
+`label_images` in `runner.toml` gives a job that names no image the one of a label it
+asks for, so that a workflow with `runs-on: ubuntu-latest` runs unchanged:
+
+```toml
+labels = ["ubuntu-latest"]
+label_images = { "ubuntu-latest" = "node:22-bookworm" }
+```
+
+Such a job is one in a container, with `containers_only` or without it. The rules, and
+images that fit, are in [`docs/ci.md`](ci.md#an-image-for-a-label). The runner must
+also carry the label, and the table is this runner's own: the server's
+`[ci].label_images` is not for it.
+
+- With `containers_only` the runner tells the server the labels of the table, and is
+  handed their jobs.
+- A server older than the setting does not say what labels a job asks for. A runner
+  with the table then fails every job without an image, for it cannot tell, and says
+  so in the log. With `containers_only` such a server hands it none. Upgrade the
+  server first.
 
 Stopping the runner is a first-class operation, not a kill: on `SIGTERM` (what
 `docker stop`, `docker compose down` and systemd send) or Ctrl-C it stops the job
@@ -333,6 +356,7 @@ job_cpus = "2"
 job_pids = 512
 tool_cache_max_mb = 20480
 containers_only = false
+label_images = { "ubuntu-latest" = "node:22-bookworm" }
 ```
 
 | Key | Flag | Meaning |
@@ -350,6 +374,7 @@ containers_only = false
 | `job_pids` | `--job-pids` (`run`) | Process limit of every job container — the fork-bomb guard, never unlimited (default `512`) |
 | `tool_cache_max_mb` | `--tool-cache-max-mb` (`run`) | What the [tool caches](#tool-caches) of all branches may take on this machine together, in MiB; `0` is no limit (default `20480`) |
 | `containers_only` | `--containers-only` (`run`) | Refuse a job without an image instead of running it on this machine; `true` from either turns it on (default `false`, `true` recommended with Docker, see [above](#jobs-only-in-containers)) |
+| `label_images` | config only | The image of a job that names none, by a label it asks for (default none, see [above](#an-image-for-a-label)) |
 
 Use `--label 'gpu,a100'` when a label contains a comma; repeated `--label`
 occurrences remain separate list elements. The old comma-separated `--labels`

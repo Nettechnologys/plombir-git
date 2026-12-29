@@ -412,19 +412,19 @@ impl PostPushContext {
         self.spawn_for_merged_refs(db, actor_id, merged);
     }
 
-    /// Let the merge queue go on after `pipeline` was canceled, if it is one of its
-    /// own. Detached, for whoever canceled it waits for no merge.
+    /// Look again at the merges that wait for the commit of `pipeline`, now that it was
+    /// canceled. Detached, for whoever canceled it waits for no merge.
     ///
     /// For whoever cancels a pipeline that is somebody else's: a person, or a new
     /// pipeline of its concurrency group. A pipeline that comes to its end by
     /// itself is announced by its runner. The queue does not call this for what it
     /// cancels in the middle of a pass, which goes on anyway.
-    pub fn spawn_queue_after_cancel(
+    pub fn spawn_merges_after_cancel(
         &self,
         db: &DatabaseConnection,
         pipeline: &rg_db::entities::pipeline::Model,
     ) {
-        if pipeline.trigger_type != rg_db::ops::pipeline_ops::MERGE_GROUP_TRIGGER {
+        if !crate::ci::checks_the_commit(&pipeline.trigger_type) {
             return;
         }
         let (context, db) = (self.clone(), db.clone());
@@ -1435,12 +1435,29 @@ fn refresh_code_index_for_push(
     let ref_name = target.default_branch.clone();
 
     params.delivery_tracker.spawn(async move {
-        let Some(target) = resolve_hook_target(&db, &repo_root, repo_id).await else {
+        // Waits for a rename under way.
+        if resolve_hook_target(&db, &repo_root, repo_id)
+            .await
+            .is_none()
+        {
             return;
+        }
+        let held = crate::repo::reading::hold_directory_of(&db, &repo_root, repo_id).await;
+        let directory = match held {
+            Ok(directory) => directory,
+            Err(error) => {
+                let error = format!("{error:#}");
+                tracing::error!(
+                    repo_id,
+                    error,
+                    "Post-push: no directory to index for code search"
+                );
+                return;
+            }
         };
         let indexer = crate::search::code_indexer::CodeIndexer::new(db).with_write_pool(db_write);
         match indexer
-            .refresh_repository(repo_id, &target.path, &ref_name)
+            .refresh_repository(repo_id, directory.path(), &ref_name)
             .await
         {
             // Never indexed — see "refresh, not build" above.

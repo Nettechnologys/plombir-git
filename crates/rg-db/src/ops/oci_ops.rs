@@ -724,6 +724,33 @@ pub async fn repo_upload_usage(
     .await
 }
 
+/// The same of the uploads `account_id` has begun, in whatever repositories.
+pub async fn account_upload_usage(
+    db: &DatabaseConnection,
+    account_id: i64,
+) -> anyhow::Result<(u64, i64)> {
+    super::aggregate::count_and_sum(
+        db,
+        oci_upload::Entity::find().filter(oci_upload::Column::AccountId.eq(account_id)),
+        oci_upload::Column::Id,
+        oci_upload::Column::BytesUploaded,
+        "db: sum the staged OCI uploads of an account",
+    )
+    .await
+}
+
+/// The uploads `account_id` has begun and not finished, the oldest first.
+pub async fn list_account_uploads(
+    db: &DatabaseConnection,
+    account_id: i64,
+) -> Result<Vec<oci_upload::Model>, DbErr> {
+    oci_upload::Entity::find()
+        .filter(oci_upload::Column::AccountId.eq(account_id))
+        .order_by_asc(oci_upload::Column::Id)
+        .all(db)
+        .await
+}
+
 /// How many blobs `repo_id` has stored, and how many bytes they declare.
 pub async fn repo_blob_usage(db: &DatabaseConnection, repo_id: i64) -> anyhow::Result<(u64, i64)> {
     let oci_repository_ids = oci_repository_ids_of(repo_id);
@@ -923,6 +950,7 @@ async fn claim_referenced_blobs<C: ConnectionTrait>(
 pub async fn create_upload(
     db: &DatabaseConnection,
     oci_repo_id: i64,
+    account_id: Option<i64>,
     uuid: &str,
     upload_path: &str,
 ) -> Result<oci_upload::Model, DbErr> {
@@ -931,6 +959,7 @@ pub async fn create_upload(
     let m = oci_upload::ActiveModel {
         id: NotSet,
         oci_repository_id: Set(oci_repo_id),
+        account_id: Set(account_id),
         uuid: Set(uuid.to_string()),
         digest: Set(None),
         bytes_uploaded: Set(0),

@@ -25,7 +25,7 @@
 use crate::error::AppError;
 use axum::{
     body::Body,
-    extract::{FromRequest, Multipart, Path, Query, State},
+    extract::{Multipart, Path, Query, State},
     http::{header, StatusCode},
     response::IntoResponse,
     Json,
@@ -44,6 +44,7 @@ use utoipa::ToSchema;
 
 use crate::api::repo_access::{CiRead, Packages, RepoWrite};
 use crate::stored_file::{self, Asked, Packing, StoredFile};
+use crate::upload_room::{UnreadForm, UploadPlace};
 use crate::AppState;
 use rg_core::package_registry::{encode_path_segment, PackageArtifact};
 mod cargo;
@@ -211,6 +212,11 @@ async fn stage_package_upload(
                         "package upload exceeds the configured request-body limit",
                     ));
                 }
+                if crate::body_limit::is_idle_error(&*inner) {
+                    return Err(AppError::TooSlow(format!(
+                        "the package upload was cut off: {inner}"
+                    )));
+                }
                 return Err(AppError::bad_request(format!(
                     "failed to read package upload body: {inner}"
                 )));
@@ -245,20 +251,33 @@ async fn stage_multipart_artifact(
     spool.finish().await
 }
 
-/// Stage a route's request body as the artifact it is about to publish.
+/// Stage a route's request body as the artifact `account` is about to publish, once there
+/// is a place for it. Keep that for as long as there is a file of the upload.
 ///
 /// Named for what it does now: nothing on this path collects the upload, and a
 /// helper still called `collect_…` would invite the next handler to expect a
 /// `Vec` back.
 async fn stage_request_artifact(
     state: &AppState,
+    account: i64,
+    headers: &axum::http::HeaderMap,
     body: Body,
     max_request_bytes: usize,
-) -> Result<PackageArtifact, axum::response::Response> {
+) -> Result<(PackageArtifact, UploadPlace), axum::response::Response> {
+    let source = rg_core::git_sessions::SessionSource::Account(account);
+    let room = &state.upload_rooms.packages;
+    let (body, place) = room
+        .receive(state, Some(source), headers, body)
+        .await
+        .map_err(|refused| refused.told(PACKAGES).into_response())?;
     stage_package_upload(body, &state.repo_root, max_request_bytes)
         .await
+        .map(|artifact| (artifact, place))
         .map_err(IntoResponse::into_response)
 }
+
+/// What a client without a place hears that it is sending.
+const PACKAGES: &str = "packages and release files";
 
 /// The artifact's SHA-256, read through a fixed window rather than a copy.
 ///
@@ -614,9 +633,10 @@ fn resolve_publish_info(
         (status = 200, description = "Updated existing package", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 408, description = "The package arrives too slowly", body = serde_json::Value),
         (status = 413, description = "Package artifact exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
-        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into, or as many packages are being uploaded as may be at a time; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn publish(
@@ -631,10 +651,12 @@ pub async fn publish(
     body: Body,
 ) -> axum::response::Response {
     let filename = filename_from_disposition(&headers);
-    let body = match stage_request_artifact(&state, body, state.package_upload_max_bytes).await {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
+    let max_bytes = state.package_upload_max_bytes;
+    let (body, _place) =
+        match stage_request_artifact(&state, user_id, &headers, body, max_bytes).await {
+            Ok(staged) => staged,
+            Err(response) => return response,
+        };
     publish_package(
         state,
         user_id,
@@ -669,6 +691,10 @@ fn package_multipart_error(
         AppError::payload_too_large(format!(
             "{context}: package upload exceeds the configured request-body limit"
         ))
+    } else if crate::body_limit::is_idle_error(&error) {
+        AppError::TooSlow(format!(
+            "{context}: the package upload was cut off: {error}"
+        ))
     } else {
         AppError::bad_request(format!("{context}: {error}"))
     }
@@ -697,9 +723,10 @@ fn package_multipart_error(
         (status = 400, description = "Malformed form, package, digest, or attestations, or an unsupported GPG signature", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 409, description = "Distribution already exists", body = serde_json::Value),
+        (status = 408, description = "The package arrives too slowly", body = serde_json::Value),
         (status = 413, description = "Package artifact exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
-        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into, or as many packages are being uploaded as may be at a time; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn pypi_legacy_upload(
@@ -710,8 +737,13 @@ pub async fn pypi_legacy_upload(
     }: RepoWrite,
     Path((owner, name)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
-    multipart: Multipart,
+    form: UnreadForm,
 ) -> axum::response::Response {
+    let room = &state.upload_rooms.packages;
+    let (multipart, _place) = match room.receive_form(&state, user_id, PACKAGES, form).await {
+        Ok(received) => received,
+        Err(response) => return response,
+    };
     let upload = match decode_twine_upload(
         multipart,
         &state.repo_root,
@@ -1143,9 +1175,10 @@ async fn record_added_package_files(
         (status = 200, description = "Updated existing package", body = serde_json::Value),
         (status = 400, description = "Bad request", body = serde_json::Value),
         (status = 401, description = "Unauthorized", body = serde_json::Value),
+        (status = 408, description = "The package arrives too slowly", body = serde_json::Value),
         (status = 413, description = "Package artifact exceeds the configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
-        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into, or as many packages are being uploaded as may be at a time; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn publish_npm(
@@ -1158,10 +1191,12 @@ pub async fn publish_npm(
     headers: axum::http::HeaderMap,
     body: Body,
 ) -> axum::response::Response {
-    let body = match stage_request_artifact(&state, body, state.package_upload_max_bytes).await {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
+    let max_bytes = state.package_upload_max_bytes;
+    let (body, _place) =
+        match stage_request_artifact(&state, user_id, &headers, body, max_bytes).await {
+            Ok(staged) => staged,
+            Err(response) => return response,
+        };
     let filename = filename_from_disposition(&headers);
     publish_package(
         state,
@@ -1199,9 +1234,10 @@ pub async fn publish_npm(
         (status = 401, description = "Unauthorized", body = serde_json::Value),
         (status = 404, description = "No such package to change", body = serde_json::Value),
         (status = 409, description = "Package version already exists, or the package has changed since its packument was read", body = serde_json::Value),
+        (status = 408, description = "The package arrives too slowly", body = serde_json::Value),
         (status = 413, description = "Package artifact or packument metadata exceeds its configured limit", body = serde_json::Value),
         (status = 500, description = "Server error", body = serde_json::Value),
-        (status = 503, description = "The repository is being moved, deleted or imported into; publish again later", body = serde_json::Value),
+        (status = 503, description = "The repository is being moved, deleted or imported into, or as many packages are being uploaded as may be at a time; publish again later", body = serde_json::Value),
     ),
 )]
 pub async fn publish_npm_packument(
@@ -1215,7 +1251,8 @@ pub async fn publish_npm_packument(
     body: Body,
 ) -> axum::response::Response {
     let limit = package_upload_envelope_limit(state.package_upload_max_bytes);
-    let staged = match receive_npm_packument(&state, body, limit).await {
+    let received = receive_npm_packument(&state, user_id, &headers, body, limit).await;
+    let (staged, _place) = match received {
         Ok(staged) => staged,
         Err(response) => return response,
     };
