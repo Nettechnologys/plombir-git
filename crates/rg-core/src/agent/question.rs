@@ -485,20 +485,30 @@ pub(crate) struct BeforeComment {
     standing: Standing,
 }
 
+/// Cheap admission check on the ordinary read pool. Repeat it with the
+/// current issue before deciding what the comment can answer.
+pub(crate) async fn mentioned_assignee(
+    db: &impl ConnectionTrait,
+    issue: &issue::Model,
+    body: &str,
+) -> Result<Option<i64>> {
+    let Some(bot_id) = issue.assignee_id.filter(|_| issue.state == "open") else {
+        return Ok(None);
+    };
+    Ok(rg_db::ops::user_ops::find_by_id(db, bot_id)
+        .await?
+        .filter(|bot| bot.is_bot() && mentions(&bot.username, body))
+        .map(|bot| bot.id))
+}
+
 pub(crate) async fn before_comment(
     txn: &sea_orm::DatabaseTransaction,
     issue: &issue::Model,
     body: &str,
 ) -> Result<Option<BeforeComment>> {
-    let Some(bot_id) = issue.assignee_id.filter(|_| issue.state == "open") else {
+    let Some(bot_id) = mentioned_assignee(txn, issue, body).await? else {
         return Ok(None);
     };
-    if !rg_db::ops::user_ops::find_by_id(txn, bot_id)
-        .await?
-        .is_some_and(|bot| bot.is_bot() && mentions(&bot.username, body))
-    {
-        return Ok(None);
-    }
     let standing = standing(txn, issue, bot_id).await?;
     Ok(Some(BeforeComment { bot_id, standing }))
 }

@@ -1045,34 +1045,94 @@ async fn write_comment(
 
     let issue = get_issue(db, repo_id, issue_number).await?;
 
-    let (comment, before) = if may_answer && body.contains('@') {
-        let write = pools.write();
-        rg_db::contention::retry_transaction("write a possible answer to an agent", || {
-            let body = &body;
-            async move {
-                let txn = write.begin().await?;
-                // This transaction needs no repository lock. An SQLite snapshot
-                // overtaken before the insert is retried in its entirety.
-                let current = issue_ops::lock_issue(&txn, issue.id)
-                    .await?
-                    .ok_or_else(|| crate::error::not_found("issue"))?;
-                let before = crate::agent::question::before_comment(&txn, &current, body).await?;
-                let comment =
-                    issue_comment_ops::create(&txn, comment_row(issue.id, author_id, body.clone()))
-                        .await?;
-                txn.commit().await?;
-                Ok((comment, before))
+    let candidate = if may_answer && body.contains('@') {
+        match crate::agent::question::mentioned_assignee(db, &issue, &body).await {
+            Ok(bot) => bot.is_some(),
+            Err(error) => {
+                tracing::warn!(issue_id = issue.id, error = %format!("{error:#}"),
+                    "could not check the assignee, saving the comment without an agent");
+                false
             }
-        })
-        .await?
+        }
     } else {
-        (
+        false
+    };
+    let answer = if candidate {
+        write_possible_answer(pools.write(), issue.id, author_id, &body).await?
+    } else {
+        None
+    };
+    let (comment, before) = match answer {
+        Some(saved) => saved,
+        None => (
             issue_comment_ops::create(db, comment_row(issue.id, author_id, body)).await?,
             None,
-        )
+        ),
     };
     announce_comment(&pools, &issue, &comment, None).await;
     Ok((comment, before))
+}
+
+/// Only a failure *before* attempting the insert allows an ordinary write.
+/// Never turn a lost COMMIT acknowledgement into a second comment.
+async fn write_possible_answer(
+    write: &DatabaseConnection,
+    issue_id: i64,
+    author_id: i64,
+    body: &str,
+) -> Result<Option<(Comment, Option<crate::agent::question::BeforeComment>)>> {
+    rg_db::contention::retry_transaction("write a possible answer to an agent", || async {
+        // PostgreSQL may have no lock timeout. Bound only the optional check,
+        // never the insert or commit. At this point no comment has been written.
+        let prepared = tokio::time::timeout(
+            rg_db::contention::REQUEST_WRITE_BUDGET,
+            prepare_answer(write, issue_id, body),
+        )
+        .await
+        .context("timed out checking an agent answer")
+        .and_then(|result| result);
+        let (txn, before) = match prepared {
+            Ok(ready) => ready,
+            Err(error) => {
+                tracing::warn!(issue_id, error = %format!("{error:#}"),
+                    "could not check an agent answer, saving the comment without a run");
+                return Ok(None);
+            }
+        };
+        let comment =
+            issue_comment_ops::create(&txn, comment_row(issue_id, author_id, body.to_owned()))
+                .await?;
+        txn.commit().await?;
+        Ok(Some((comment, before)))
+    })
+    .await
+}
+
+async fn prepare_answer(
+    write: &DatabaseConnection,
+    issue_id: i64,
+    body: &str,
+) -> Result<(
+    DatabaseTransaction,
+    Option<crate::agent::question::BeforeComment>,
+)> {
+    let txn = write.begin().await?;
+    let checked = async {
+        let current = issue_ops::lock_issue(&txn, issue_id)
+            .await?
+            .ok_or_else(|| crate::error::not_found("issue"))?;
+        crate::agent::question::before_comment(&txn, &current, body).await
+    }
+    .await;
+    match checked {
+        Ok(before) => Ok((txn, before)),
+        Err(error) => {
+            txn.rollback()
+                .await
+                .context("release the issue after a failed answer check")?;
+            Err(error)
+        }
+    }
 }
 
 /// The row of a comment written now.
