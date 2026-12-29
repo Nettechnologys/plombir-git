@@ -520,7 +520,7 @@ pub(crate) struct ActionJobTemplates {
     /// Options from the step when a single trailing `actions/upload-artifact`
     /// stays on the row template and may later be promoted into
     /// `BuiltIn::Upload` during matrix expansion (Round 3 H4).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) artifact_upload: Option<UploadActionOptions>,
     /// `actions/cache`'s `path:` lines, likewise; `cache.paths` is empty then.
     #[serde(default)]
@@ -574,17 +574,17 @@ pub(crate) struct VariantAction {
     pub(crate) artifact_paths: Option<Vec<ActionTemplate>>,
     /// Protocol-11 in-step `actions/upload-artifact` options. When `Some`, the
     /// action becomes [`rg_process::ci_steps::BuiltIn::Upload`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) upload: Option<UploadActionOptions>,
     /// Protocol-11 in-step `actions/download-artifact` declaration. When `Some`,
     /// the action becomes [`rg_process::ci_steps::BuiltIn::Download`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) download: Option<DownloadActionSpec>,
     /// Protocol-12 `actions/cache`, `actions/cache/restore`, or
     /// `actions/cache/save` declaration. When `Some`, the action becomes
     /// [`rg_process::ci_steps::BuiltIn::CacheRestore`] or
     /// [`rg_process::ci_steps::BuiltIn::CacheSave`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cache_action: Option<CacheActionSpec>,
 }
 

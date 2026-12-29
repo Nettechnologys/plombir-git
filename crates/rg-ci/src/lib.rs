@@ -4637,7 +4637,13 @@ fn built_in_action(
         ..job_config.clone()
     };
     let data = JobData::of(rows, &job, variant)?;
-    let does = if let Some(cache_action) = action.cache_action {
+    let does = if action.place.uses.starts_with("actions/checkout") {
+        rg_process::ci_steps::BuiltIn::Decided {
+            taken: true,
+            cache: false,
+            note: None,
+        }
+    } else if let Some(cache_action) = action.cache_action {
         let settled = |text: &str| !text.contains("${{") && !text.contains('$');
         match cache_action {
             config::CacheActionSpec::Restore {
@@ -5033,6 +5039,9 @@ fn with_actions_of_variant(
             })?;
         if holds {
             take_action(&mut before, action);
+            if action.cache_action.is_some() && action.place.after == 0 {
+                take_action(&mut chosen, action);
+            }
         }
         if action.at_run_time.is_some() {
             continue;

@@ -2081,7 +2081,9 @@ impl BuiltInRun {
             let environment = action_environment(run, action, &runtime, carried_env, carried_path);
             let mut failure = None;
             let taken = match &action.does {
-                BuiltIn::Decided { taken, .. } => *taken && !status.failed,
+                BuiltIn::Decided { taken, .. } if action.condition.is_empty() => {
+                    *taken && !status.failed
+                }
                 // Its `if:` would read the variables that were left out.
                 _ if environment.refused.is_some() => false,
                 _ => match takes(action, &runtime, &environment.env, status, run.workspace).await {

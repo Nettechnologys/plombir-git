@@ -2350,7 +2350,12 @@ fn validate_artifact_action_inputs(job_name: &str, index: usize, step: &GiteaSte
     errors
 }
 
-fn validate_cache_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> Vec<String> {
+fn validate_cache_action_inputs(
+    job_name: &str,
+    index: usize,
+    step: &GiteaStep,
+    matrix: bool,
+) -> Vec<String> {
     let Some(uses) = step.uses.as_deref().filter(|uses| is_cache(uses)) else {
         return Vec::new();
     };
@@ -2391,7 +2396,8 @@ fn validate_cache_action_inputs(job_name: &str, index: usize, step: &GiteaStep) 
     }
     if let Some(key) = step.with.get("key") {
         let trimmed = key.trim();
-        if !trimmed.contains("${{") && !trimmed.contains('$') {
+        // For a matrix, charge the expansion budget before checking the resolved key.
+        if !matrix && !trimmed.contains("${{") && !trimmed.contains('$') {
             if let Err(err) = rg_process::kept_files::check_actions_cache_key(trimmed) {
                 errors.push(format!("{prefix} input 'key': {err}"));
             }
@@ -3449,7 +3455,12 @@ fn unresolvable_runtime_references(workflow: &GiteaWorkflow) -> Vec<String> {
             if is_cache_step {
                 for input in ["key", "restore-keys", "path"] {
                     if let Some(value) = step.with.get(input) {
-                        texts.push((format!("with.{input}"), keys(value)));
+                        let refs = workflow_expressions(value)
+                            .into_iter()
+                            .flat_map(|expr| rg_process::ci_condition::names(&expr))
+                            .filter_map(|key| RuntimeKey::parse(&key).map(|parsed| (key, parsed)))
+                            .collect();
+                        texts.push((format!("with.{input}"), refs));
                     }
                 }
             }
@@ -4698,7 +4709,7 @@ impl GiteaWorkflow {
                     unsupported_action_inputs(job_name, index, step)
                         .into_iter()
                         .chain(validate_artifact_action_inputs(job_name, index, step))
-                        .chain(validate_cache_action_inputs(job_name, index, step))
+                        .chain(validate_cache_action_inputs(job_name, index, step, job.strategy.is_some()))
                 }),
             )
         }));
@@ -5494,7 +5505,17 @@ impl GiteaWorkflow {
             .count();
         let cache_output_is_read = |id: &str, output: &str| {
             let needle = format!("steps.{id}.outputs.{output}").to_ascii_lowercase();
-            let matches_text = |text: &str| text.to_ascii_lowercase().contains(&needle);
+            let matches_text = |text: &str| {
+                text.to_ascii_lowercase().contains(&needle)
+                    || (text.contains('[')
+                        && (rg_process::ci_condition::names(text)
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(&needle))
+                            || workflow_expressions(text)
+                                .iter()
+                                .flat_map(|expr| rg_process::ci_condition::names(expr))
+                                .any(|name| name.eq_ignore_ascii_case(&needle))))
+            };
             job.outputs.values().any(|v| matches_text(v))
                 || job.steps.iter().any(|s| {
                     s.run.as_deref().is_some_and(matches_text)
@@ -5573,6 +5594,7 @@ impl GiteaWorkflow {
             // as if the steps before it succeeded. The steps themselves carry
             // their `if:` to the runner, which reads it between steps.
             // One that asks for the matrix is another in each variant.
+            let mut unreadable = false;
             let statically_runs = step.condition.as_deref().is_none_or(|condition| {
                 if step.uses.is_none() && reads_the_matrix(condition) {
                     return true;
@@ -5596,7 +5618,10 @@ impl GiteaWorkflow {
                     &context,
                     crate::condition::StepStatus::default(),
                 )
-                .unwrap_or(false)
+                .unwrap_or_else(|_| {
+                    unreadable = true;
+                    false
+                })
             });
             // A built-in action that the runner decides, or fills in, or each
             // variant.
@@ -5608,10 +5633,19 @@ impl GiteaWorkflow {
                     || is_cache_save(uses)
                     || (use_protocol_12_caches && is_cache_combined(uses))
             });
-            let waits = is_p11_artifact
-                || is_p12_cache
-                || (step.uses.is_some() && env.waits_for_the_steps(step, &steps));
-            let at_run_time = waits || env.reads_what_a_step_may_write(step, &steps);
+            let runner_condition = step.uses.is_some()
+                && (unreadable
+                    || env.waits_for_the_steps(step, &steps)
+                    || step.condition.as_deref().is_some_and(|expr| {
+                        rg_process::ci_condition::calls_hash_files(expr)
+                            || rg_process::ci_condition::reads_runner_os(expr)
+                    }));
+            // Keep the legacy pre-step projection of simple caches, including
+            // the last enabled one in each matrix row. The runner executes the list.
+            let project_cache = is_p12_cache && !runner_condition && !cache_needs_protocol_12(step);
+            let waits = is_p11_artifact || (is_p12_cache && !project_cache) || runner_condition;
+            let at_run_time =
+                waits || project_cache || env.reads_what_a_step_may_write(step, &steps);
             let place = ActionPlace {
                 after: steps.len(),
                 id: step.id.clone(),
@@ -5659,12 +5693,23 @@ impl GiteaWorkflow {
             if let Some(ref uses) = step.uses {
                 if uses.starts_with("actions/checkout") {
                     has_checkout = true;
+                    if let Some(action) = of_a_variant {
+                        variant_actions.push(action);
+                    }
                     continue;
                 }
                 if is_cache(uses) {
                     if let (Some(path), Some(key)) = (step.with.get("path"), step.with.get("key")) {
                         if use_protocol_12_caches {
-                            if let Some(action) = of_a_variant {
+                            if let Some(mut action) = of_a_variant {
+                                if project_cache {
+                                    let (cache, paths) = split_cache(CacheConfig {
+                                        key: env.substitute(key, Some(&step.env), false),
+                                        paths: action_field_lines(path, env, &step.env),
+                                    });
+                                    action.cache = Some(cache);
+                                    action.cache_paths = paths;
+                                }
                                 let spec = env.cache_action_spec(step, uses);
                                 variant_actions.push(VariantAction {
                                     cache_action: Some(spec),
@@ -8230,6 +8275,18 @@ impl GiteaWorkflow {
                     *condition = context_in_condition(condition, "inputs.", literal).map_err(at)?;
                 }
             }
+            for step in &mut job.steps {
+                if step.uses.as_deref().is_some_and(is_cache) {
+                    for text in step.with.values_mut() {
+                        if workflow_expressions(text)
+                            .iter()
+                            .any(|expr| !supported_run_expression(expr))
+                        {
+                            *text = context_in_text(text, "inputs.", literal).map_err(at)?;
+                        }
+                    }
+                }
+            }
             if let Some(name) = job_texts(job)
                 .into_iter()
                 .map(String::as_str)
@@ -8333,6 +8390,19 @@ impl GiteaWorkflow {
                 *expression =
                     context_in_expression(expression, "github.event.inputs.", &mut { literal })
                         .map_err(|error| at(format!("strategy.matrix {error}")))?;
+            }
+            for step in &mut job.steps {
+                if step.uses.as_deref().is_some_and(is_cache) {
+                    for text in step.with.values_mut() {
+                        if workflow_expressions(text)
+                            .iter()
+                            .any(|expr| !supported_run_expression(expr))
+                        {
+                            *text = context_in_text(text, "github.event.inputs.", literal)
+                                .map_err(at)?;
+                        }
+                    }
+                }
             }
             for name in job_texts(job)
                 .into_iter()
@@ -9100,7 +9170,7 @@ impl<'a> JobEnv<'a> {
                     TextPart::Expression(key)
                         if context_member(&key, "env").is_some()
                             || key.eq_ignore_ascii_case("runner.os")
-                            || rg_process::ci_condition::calls_hash_files(&key) =>
+                            || !supported_run_expression(&key) =>
                     {
                         format!("${{{{ {key} }}}}")
                     }

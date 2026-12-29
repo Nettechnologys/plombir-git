@@ -1693,7 +1693,9 @@ fn lacking(
         Some(Lacking::Expressions)
     } else if protocol < rg_core::ci::ARTIFACTS_PROTOCOL && uses_protocol_11_artifacts(&context) {
         Some(Lacking::Artifacts)
-    } else if uses_protocol_12_caches(&steps, &context) {
+    } else if uses_protocol_12_caches(&steps, &context)
+        || (job.steps.is_some() && job.cache_key.as_ref().is_some_and(|key| !key.is_ascii()))
+    {
         Some(Lacking::Caches)
     } else {
         None
@@ -1712,19 +1714,25 @@ fn uses_protocol_11_artifacts(context: &StoredJobContext) -> bool {
 /// Whether the job uses protocol-12 versioned caches (`BuiltIn::CacheRestore` /
 /// `BuiltIn::CacheSave`) or `hashFiles(...)` / `runner.os` in step conditions.
 fn uses_protocol_12_caches(steps: &[serde_json::Value], context: &StoredJobContext) -> bool {
-    let has_p12_action = context.actions.iter().any(|action| {
+    let condition = |s: &serde_json::Value| {
+        s["condition"].as_str().is_some_and(|expr| {
+            rg_core::ci::calls_hash_files(expr) || rg_core::ci::reads_runner_os(expr)
+        })
+    };
+    let os = |s: &serde_json::Value| s.as_str().is_some_and(|text| text.contains("${RUNNER_OS}"));
+    context.actions.iter().any(|action| {
         let does = &action["does"];
-        does.get("cache_restore").is_some() || does.get("cache_save").is_some()
-    });
-    if has_p12_action {
-        return true;
-    }
-    steps.iter().any(|step| {
-        step.get("condition")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|cond| {
-                rg_core::ci::calls_hash_files(cond) || rg_core::ci::reads_runner_os(cond)
-            })
+        does.get("cache_restore").is_some()
+            || does.get("cache_save").is_some()
+            || does["cache"]["key"].as_str().is_some_and(|k| !k.is_ascii())
+            || condition(action)
+    }) || steps.iter().any(|step| {
+        condition(step)
+            || os(&step["run"])
+            || os(&step["working_directory"])
+            || step["env"]
+                .as_object()
+                .is_some_and(|vars| vars.values().any(os))
     })
 }
 
