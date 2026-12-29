@@ -7849,7 +7849,8 @@ jobs:
           path: never-saved
           key: never-exists-key
           fail-on-cache-miss: true
-      - run: echo "must-not-run"
+      - name: After miss
+        run: echo "SHOULD_NOT_PRINT"
 "#;
         let failed = run_on(runner, fail_workflow).await;
         assert_eq!(
@@ -7859,8 +7860,8 @@ jobs:
         );
         let miss_log = failed.log("miss");
         assert!(
-            !miss_log.contains("must-not-run"),
-            "{runner}: step after fail-on-cache-miss should not run:\n{miss_log}"
+            !miss_log.contains("SHOULD_NOT_PRINT") && miss_log.contains("After miss — skipped"),
+            "{runner}: step after fail-on-cache-miss should be skipped:\n{miss_log}"
         );
     }
 }
