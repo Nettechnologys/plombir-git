@@ -13590,6 +13590,7 @@ jobs:
         .unwrap();
         wf.jobs.get_mut("build").unwrap().steps.push(GiteaStep {
             name: Some("Post JS action".to_owned()),
+            absorbed_error: false,
             id: None,
             uses: None,
             with: HashMap::new(),
