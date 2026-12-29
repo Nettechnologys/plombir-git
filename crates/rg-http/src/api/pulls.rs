@@ -896,15 +896,14 @@ pub async fn update_pr(
     )
     .await
     {
-        Ok(pr) => {
-            // Reopening is a `pull_request` event of its own: the head may have
-            // moved (or the base may have) while the PR sat closed, and nothing
-            // ran CI for it in the meantime.
-            if existing.state != "open" && pr.state == "open" {
-                state.spawn_pull_request_ci(pr.clone(), Some(actor_id));
+        Ok(updated) => {
+            // Reopening is a `pull_request` event of its own: trigger CI only
+            // when this request itself moved the PR into `open`.
+            if updated.reopened {
+                state.spawn_pull_request_ci(updated.pull_request.clone(), Some(actor_id));
             }
             // It may stand in the merge queue, which takes neither.
-            if pr.state != "open" || pr.is_draft {
+            if updated.closed || updated.draft_changed == Some(true) {
                 state.wake_merge_queue(repo_model).await;
             }
             let reader = Reader {
@@ -915,7 +914,7 @@ pub async fn update_pr(
                 &state,
                 &crate::html_url::Links::new(&state, &owner, &repo),
                 reader,
-                pr,
+                updated.pull_request,
             )
             .await
             {

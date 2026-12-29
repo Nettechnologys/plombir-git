@@ -10179,6 +10179,7 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
                 None,
             )
             .await
+            .map(|updated| updated.pull_request)
         })
     };
     let delete = |milestone: i64| {
@@ -10267,6 +10268,300 @@ async fn a_milestone_is_not_deleted_past_a_pull_request_on_its_way_in() {
     match opened {
         Ok(pr) => assert_eq!(into(pr.number).await, Some(None)),
         Err(error) => assert!(error.is::<rg_core::error::NotFound>(), "{error:#}"),
+    }
+
+    // ── Findings 2, 3, and 4 on PostgreSQL, MySQL, and MariaDB ─────────────
+    // Finding 3: under InnoDB REPEATABLE READ, a concurrent PR update that sets
+    // both `milestone_id` and `labels` must read prior labels by current state
+    // after acquiring the PR row lock — not from the stale snapshot started by
+    // earlier permission/milestone reads. Test both interleavings:
+    //   (a) A adds `bug` while B sets milestone + `["bug"]` → added_label_ids is empty.
+    //   (b) A removes `bug` while B sets milestone + `["bug"]` → added_label_ids == [bug_id].
+    {
+        use rg_db::entities::label;
+
+        let now = chrono::Utc::now();
+        let bug_id = rg_db::ops::label_ops::create(
+            &db,
+            label::ActiveModel {
+                id: sea_orm::NotSet,
+                repo_id: Set(repo),
+                name: Set("bug".to_string()),
+                color: Set("#d73a4a".to_string()),
+                description: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            },
+        )
+        .await
+        .expect("create bug label")
+        .id;
+        let docs_id = rg_db::ops::label_ops::create(
+            &db,
+            label::ActiveModel {
+                id: sea_orm::NotSet,
+                repo_id: Set(repo),
+                name: Set("docs".to_string()),
+                color: Set("#0075ca".to_string()),
+                description: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            },
+        )
+        .await
+        .expect("create docs label")
+        .id;
+
+        let pr_row = rg_db::ops::pull_request_ops::find_by_repo_and_number(&db, repo, first)
+            .await
+            .expect("find PR")
+            .expect("PR exists");
+        rg_db::ops::pr_label_ops::set_labels(&db, pr_row.id, vec![])
+            .await
+            .expect("clear PR labels");
+        let ms_a = new_milestone().await;
+
+        // Interleaving (a): A holds PR row and inserts `bug` (uncommitted). B runs
+        // `lock_repository` + `can_write_repo_in` (starts REPEATABLE READ snapshot) +
+        // `hold_milestone(ms_a)` (plain COUNT), then blocks on PR row lock.
+        let tx_a = db.begin().await.expect("begin tx_a");
+        tx_a.execute_unprepared(&format!(
+            "UPDATE pull_requests SET title = 'A adds bug' WHERE id = {}",
+            pr_row.id
+        ))
+        .await
+        .expect("lock PR row in tx_a");
+        rg_db::ops::pr_label_ops::set_labels(&tx_a, pr_row.id, vec![bug_id])
+            .await
+            .expect("tx_a attaches bug");
+
+        let (db_b, root_b) = (db.clone(), root.clone());
+        let task_b = tokio::spawn(async move {
+            rg_core::pull_request::update_pr(
+                &db_b,
+                &root_b,
+                repo,
+                first,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(ms_a)),
+                Some(vec!["bug".to_string()]),
+                owner,
+                None,
+            )
+            .await
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(
+            !task_b.is_finished(),
+            "B must block on PR row lock held by A"
+        );
+        tx_a.commit().await.expect("commit tx_a");
+        let outcome_b = task_b.await.unwrap().expect("B succeeds");
+        assert!(
+            outcome_b.added_label_ids.is_empty(),
+            "interleaving (a): B must see bug added by A and report no newly added labels, got {:?}",
+            outcome_b.added_label_ids
+        );
+
+        // Interleaving (b): PR currently has `bug`. A holds PR row and removes `bug`
+        // (uncommitted). B sets milestone `ms_b` + `labels = ["bug"]`.
+        let ms_b = new_milestone().await;
+        let tx_a2 = db.begin().await.expect("begin tx_a2");
+        tx_a2
+            .execute_unprepared(&format!(
+                "UPDATE pull_requests SET title = 'A removes bug' WHERE id = {}",
+                pr_row.id
+            ))
+            .await
+            .expect("lock PR row in tx_a2");
+        rg_db::ops::pr_label_ops::set_labels(&tx_a2, pr_row.id, vec![])
+            .await
+            .expect("tx_a2 clears bug");
+
+        let (db_b2, root_b2) = (db.clone(), root.clone());
+        let task_b2 = tokio::spawn(async move {
+            rg_core::pull_request::update_pr(
+                &db_b2,
+                &root_b2,
+                repo,
+                first,
+                None,
+                None,
+                None,
+                None,
+                Some(Some(ms_b)),
+                Some(vec!["bug".to_string()]),
+                owner,
+                None,
+            )
+            .await
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(
+            !task_b2.is_finished(),
+            "B2 must block on PR row lock held by A2"
+        );
+        tx_a2.commit().await.expect("commit tx_a2");
+        let outcome_b2 = task_b2.await.unwrap().expect("B2 succeeds");
+        assert_eq!(
+            outcome_b2.added_label_ids,
+            vec![bug_id],
+            "interleaving (b): B2 must see bug removed by A2 and report bug as newly added"
+        );
+
+        // Finding 4: concurrent label deletion vs PATCH and POST must return
+        // `NotFound` (404, never a 500 FK violation), keeping prior labels on
+        // PATCH and leaving no PR row or held ref on POST.
+        let temp_label = rg_db::ops::label_ops::create(
+            &db,
+            label::ActiveModel {
+                id: sea_orm::NotSet,
+                repo_id: Set(repo),
+                name: Set("ephemeral".to_string()),
+                color: Set("#ffaa00".to_string()),
+                description: Set(None),
+                created_at: Set(now),
+                updated_at: Set(now),
+            },
+        )
+        .await
+        .expect("create ephemeral label")
+        .id;
+        rg_db::ops::pr_label_ops::set_labels(&db, pr_row.id, vec![docs_id])
+            .await
+            .expect("set prior label docs");
+
+        let del_tx = db.begin().await.expect("begin label delete tx");
+        rg_db::ops::administration_ops::lock_repository(&del_tx, repo)
+            .await
+            .expect("lock repo in del_tx");
+        assert!(
+            rg_db::ops::label_ops::delete_by_id_in_repo(&del_tx, repo, temp_label)
+                .await
+                .expect("delete ephemeral label")
+        );
+
+        let refs_before_post = held();
+        let (db_patch, root_patch) = (db.clone(), root.clone());
+        let patch_race = tokio::spawn(async move {
+            rg_core::pull_request::update_pr(
+                &db_patch,
+                &root_patch,
+                repo,
+                first,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(vec!["ephemeral".to_string()]),
+                owner,
+                None,
+            )
+            .await
+        });
+        let (db_post, root_post) = (db.clone(), root.clone());
+        let post_race = tokio::spawn(async move {
+            rg_core::pull_request::create_pr(
+                &db_post,
+                &root_post,
+                repo,
+                owner,
+                "Ephemeral labeled PR".to_string(),
+                None,
+                "feature".to_string(),
+                "main".to_string(),
+                None,
+                false,
+                None,
+                Some(vec!["ephemeral".to_string()]),
+                None,
+            )
+            .await
+        });
+        tokio::time::sleep(SETTLED).await;
+        assert!(!patch_race.is_finished() && !post_race.is_finished());
+        del_tx.commit().await.expect("commit label delete");
+
+        let patch_err = patch_race
+            .await
+            .unwrap()
+            .expect_err("PATCH with deleted label must fail");
+        assert!(
+            patch_err
+                .downcast_ref::<rg_core::error::NotFound>()
+                .is_some(),
+            "PATCH expected NotFound (404), got {patch_err:#}"
+        );
+        assert_eq!(
+            rg_db::ops::pr_label_ops::get_label_ids(&db, pr_row.id)
+                .await
+                .unwrap(),
+            vec![docs_id],
+            "PATCH must preserve prior label set"
+        );
+
+        let post_err = post_race
+            .await
+            .unwrap()
+            .expect_err("POST with deleted label must fail");
+        assert!(
+            post_err
+                .downcast_ref::<rg_core::error::NotFound>()
+                .is_some(),
+            "POST expected NotFound (404), got {post_err:#}"
+        );
+        assert_eq!(
+            held(),
+            refs_before_post,
+            "POST refused on deleted label must not leak a held ref"
+        );
+
+        // Finding 4: two concurrent updates requesting labels in opposite orders
+        // (`["docs", "bug"]` vs `["bug", "docs"]`) must both succeed without deadlock.
+        let (db_o1, root_o1) = (db.clone(), root.clone());
+        let (db_o2, root_o2) = (db.clone(), root.clone());
+        let (r1, r2) = tokio::join!(
+            tokio::spawn(async move {
+                rg_core::pull_request::update_pr(
+                    &db_o1,
+                    &root_o1,
+                    repo,
+                    first,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(vec!["docs".to_string(), "bug".to_string()]),
+                    owner,
+                    None,
+                )
+                .await
+            }),
+            tokio::spawn(async move {
+                rg_core::pull_request::update_pr(
+                    &db_o2,
+                    &root_o2,
+                    repo,
+                    first,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(vec!["bug".to_string(), "docs".to_string()]),
+                    owner,
+                    None,
+                )
+                .await
+            }),
+        );
+        r1.unwrap().expect("opposite-order update 1 succeeds");
+        r2.unwrap().expect("opposite-order update 2 succeeds");
     }
 }
 

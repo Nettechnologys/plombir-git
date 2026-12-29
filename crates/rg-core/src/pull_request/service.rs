@@ -287,7 +287,8 @@ pub async fn create_pr(
             return Err(error);
         }
     };
-    let inserted = insert_with_repo_number_with_labels(db, repo_id, model, labels.as_deref()).await;
+    let inserted =
+        insert_with_repo_number_with_labels(db, repo_id, author_id, model, labels.as_deref()).await;
     drop(base);
     let pr = match inserted {
         Ok(pr) => pr,
@@ -449,18 +450,21 @@ pub(crate) async fn insert_with_repo_number(
     repo_id: i64,
     model: pull_request::ActiveModel,
 ) -> Result<PullRequest> {
-    insert_with_repo_number_with_labels(db, repo_id, model, None).await
+    let author_id = model.author_id.try_as_ref().copied().unwrap_or_default();
+    insert_with_repo_number_with_labels(db, repo_id, author_id, model, None).await
 }
 
 async fn insert_with_repo_number_with_labels(
     db: &DatabaseConnection,
     repo_id: i64,
+    actor_id: i64,
     model: pull_request::ActiveModel,
     label_names: Option<&[String]>,
 ) -> Result<PullRequest> {
-    let pr =
-        insert_with_repo_number_gated(db, repo_id, model, label_names, |_| std::future::ready(()))
-            .await?;
+    let pr = insert_with_repo_number_gated(db, repo_id, actor_id, model, label_names, |_| {
+        std::future::ready(())
+    })
+    .await?;
     count_opened(&pr);
     Ok(pr)
 }
@@ -515,6 +519,7 @@ pub(crate) fn count_opened(pr: &PullRequest) {
 async fn insert_with_repo_number_gated<F, Fut>(
     db: &DatabaseConnection,
     repo_id: i64,
+    actor_id: i64,
     model: pull_request::ActiveModel,
     label_names: Option<&[String]>,
     after_allocate: F,
@@ -536,6 +541,7 @@ where
             insert_with_milestone_and_labels(
                 db,
                 repo_id,
+                actor_id,
                 milestone,
                 label_names,
                 model.clone(),
@@ -549,6 +555,9 @@ where
         match numbered {
             Ok(pr) => return Ok(pr),
             Err(error) => {
+                if error.downcast_ref::<RepoOrgChanged>().is_some() && budget.may_retry() {
+                    continue;
+                }
                 let retry = crate::db_retry::classify_anyhow(&error);
                 if retry.is_worthwhile() && budget.may_retry() {
                     retry.wait(attempt).await;
@@ -561,6 +570,58 @@ where
             }
         }
     }
+}
+
+/// Sentinel returned when `repo.org_id` changed between pre-reading it outside
+/// the transaction and locking the repository row inside the transaction.
+#[derive(Debug)]
+struct RepoOrgChanged;
+
+impl std::fmt::Display for RepoOrgChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("repository organization changed while acquiring lock")
+    }
+}
+
+impl std::error::Error for RepoOrgChanged {}
+
+/// Lock the repository (and its organization, when any) and re-check write
+/// access directly inside `txn`, bypassing the process-local permission cache.
+///
+/// Lock order: `organization → repository → grant`. Calling this before
+/// `hold_milestone`, PR row lock, and label row locks keeps the order strictly
+/// aligned with `left_access::lower_permission` / `remove_collaborator` /
+/// org membership revocations and `label::service::delete_label`.
+async fn lock_repo_and_require_write(
+    txn: &DatabaseTransaction,
+    repo_id: i64,
+    locked_org_id: Option<i64>,
+    actor_id: i64,
+    reason: &'static str,
+) -> Result<()> {
+    use sea_orm::{ColumnTrait as _, QueryFilter as _};
+
+    if let Some(org_id) = locked_org_id {
+        rg_db::ops::org_ops::lock_org(txn, org_id).await?;
+    }
+    rg_db::ops::administration_ops::lock_repository(txn, repo_id).await?;
+    rg_db::ops::administration_ops::lock_grant(txn, repo_id, actor_id).await?;
+
+    let repo = repo_entity::Entity::find_by_id(repo_id)
+        .filter(repo_entity::Column::DeletedAt.is_null())
+        .one(txn)
+        .await
+        .context("db: read repository inside write transaction")?;
+    let Some(repo) = repo else {
+        return Err(crate::error::forbidden(reason));
+    };
+    if repo.org_id != locked_org_id {
+        return Err(RepoOrgChanged.into());
+    }
+    if !crate::repo::service::can_write_repo_in(txn, &repo, actor_id).await? {
+        return Err(crate::error::forbidden(reason));
+    }
+    Ok(())
 }
 
 /// One attempt of [`insert_with_repo_number_gated`]: read the next number, and
@@ -581,11 +642,13 @@ where
 }
 
 /// The same attempt for a pull request created with a milestone and/or labels:
-/// holding the milestone, inserting the row, and writing `pr_labels` commit
-/// together or roll back together.
+/// locking the repository and re-checking write access, holding the milestone,
+/// inserting the row, locking label rows in ascending `id` order, and writing
+/// `pr_labels` commit together or roll back together.
 async fn insert_with_milestone_and_labels<Fut>(
     db: &DatabaseConnection,
     repo_id: i64,
+    actor_id: i64,
     milestone: Option<i64>,
     label_names: Option<&[String]>,
     model: pull_request::ActiveModel,
@@ -594,16 +657,24 @@ async fn insert_with_milestone_and_labels<Fut>(
 where
     Fut: std::future::Future<Output = ()>,
 {
+    let org_id = rg_db::ops::administration_ops::organization_of(db, repo_id).await?;
+    let write_reason = if milestone.is_some() {
+        "write access to the base repository is required to set a milestone"
+    } else {
+        "write access to the base repository is required to set labels"
+    };
     let txn = db
         .begin()
         .await
         .context("db: begin pull request create transaction")?;
     let written = async {
+        lock_repo_and_require_write(&txn, repo_id, org_id, actor_id, write_reason).await?;
         hold_milestone(&txn, milestone).await?;
         let pr = insert_with_next_number(&txn, repo_id, model, after_allocate).await?;
         if let Some(names) = label_names {
             let label_ids =
-                crate::label::service::resolve_label_ids_not_found(&txn, repo_id, names).await?;
+                crate::label::service::resolve_and_lock_label_ids_not_found(&txn, repo_id, names)
+                    .await?;
             pr_label_ops::set_labels(&txn, pr.id, label_ids).await?;
         }
         Ok(pr)
@@ -676,11 +747,13 @@ struct UnlinkedPullRequest {
 }
 
 /// Whether a failed insert certainly left no row: a constraint refused it, or
-/// its milestone is gone, which is found out before the insert. Any other
-/// failure may be of the answer, or of the read that follows an insert on a
-/// backend without `RETURNING`.
+/// write access / milestone / label check refused it inside the transaction
+/// before commit. Any other failure may be of the answer, or of the read that
+/// follows an insert on a backend without `RETURNING`.
 fn insert_was_refused(error: &anyhow::Error) -> bool {
-    if error.is::<NotFound>() {
+    if error.downcast_ref::<NotFound>().is_some()
+        || error.downcast_ref::<crate::error::Forbidden>().is_some()
+    {
         return true;
     }
     error
@@ -1007,6 +1080,33 @@ async fn hold_base(
 /// `delivery_tracker` carries the watch fan-out off this call's critical path —
 /// see [`announce_pr_to_watchers`] for what `None` means.
 #[allow(clippy::too_many_arguments)]
+/// Outcome of [`update_pr`], recording the exact transitions this request
+/// itself performed while holding the pull request row lock.
+#[derive(Clone, Debug)]
+pub struct PullRequestUpdate {
+    pub pull_request: PullRequest,
+    /// `true` only when this request itself moved `state` into `"open"`.
+    pub reopened: bool,
+    /// `true` only when this request itself moved `state` into `"closed"`.
+    pub closed: bool,
+    /// `Some(true)` if this request converted the PR to draft, `Some(false)` if
+    /// this request marked it ready for review.
+    pub draft_changed: Option<bool>,
+    /// Label IDs newly added by this request (the exact diff used for
+    /// `pull_request.labeled`).
+    pub added_label_ids: Vec<i64>,
+}
+
+struct UpdateTxResult {
+    written: bool,
+    reopened: bool,
+    closed: bool,
+    draft_changed: Option<bool>,
+    before_state: String,
+    added_label_ids: Vec<i64>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn update_pr(
     db: &impl crate::db::DbPools,
     repo_root: &std::path::Path,
@@ -1020,7 +1120,47 @@ pub async fn update_pr(
     labels: Option<Vec<String>>,
     actor_id: i64,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
-) -> Result<PullRequest> {
+) -> Result<PullRequestUpdate> {
+    update_pr_gated(
+        db,
+        repo_root,
+        repo_id,
+        number,
+        title,
+        body,
+        state,
+        is_draft,
+        milestone_id,
+        labels,
+        actor_id,
+        delivery_tracker,
+        || std::future::ready(()),
+    )
+    .await
+}
+
+/// Testable boundary of [`update_pr`]: `before_write_tx` runs after all early
+/// reads and validations and immediately before entering the write transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_pr_gated<F, Fut>(
+    db: &impl crate::db::DbPools,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+    number: i64,
+    title: Option<String>,
+    body: Option<String>,
+    state: Option<String>,
+    is_draft: Option<bool>,
+    milestone_id: Option<Option<i64>>,
+    labels: Option<Vec<String>>,
+    actor_id: i64,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+    before_write_tx: F,
+) -> Result<PullRequestUpdate>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     crate::text_limits::check_optional(
         "title",
         title.as_deref(),
@@ -1083,9 +1223,6 @@ pub async fn update_pr(
         Some("closed") => {
             changes.state = Set("closed".to_string());
             changes.auto_merge_enabled = Set(false);
-            if pr.closed_at.is_none() {
-                changes.closed_at = Set(Some(Utc::now()));
-            }
         }
         // Not by hand: a merged pull request names the commit it became.
         Some(other) => {
@@ -1104,60 +1241,144 @@ pub async fn update_pr(
     } else {
         None
     };
+
+    before_write_tx().await;
+
     // What is allowed was judged by the state read above, so it is written only
     // while that is still the state.
     let judged_by = (state.is_some() || is_draft.is_some()).then_some(pr.state.as_str());
-    let milestone_to_hold = milestone_id.flatten();
-    let (written, added_label_ids) = if milestone_to_hold.is_some() || labels.is_some() {
-        let label_names = labels.clone();
-        rg_db::contention::retry_transaction("update pull request metadata", || {
-            let changes = changes.clone();
-            let label_names = label_names.clone();
-            async move {
-                let txn = db.begin().await.context("db: begin transaction")?;
-                let written = async {
-                    hold_milestone(&txn, milestone_to_hold).await?;
-                    let changed = pull_request_ops::change(&txn, pr.id, judged_by, changes).await?;
-                    if !changed {
-                        return Ok((false, Vec::new()));
-                    }
-                    let mut added = Vec::new();
-                    if let Some(names) = label_names {
-                        let prior = pr_label_ops::get_label_ids(&txn, pr.id).await?;
-                        let next_ids = crate::label::service::resolve_label_ids_not_found(
-                            &txn, repo_id, &names,
-                        )
-                        .await?;
-                        added = next_ids
-                            .iter()
-                            .copied()
-                            .filter(|id| !prior.contains(id))
-                            .collect();
-                        pr_label_ops::set_labels(&txn, pr.id, next_ids).await?;
-                    }
-                    Ok((true, added))
-                }
-                .await;
-                end_transaction(txn, written, "pull request update").await
-            }
-        })
-        .await?
+    let needs_write_check = milestone_id.is_some() || labels.is_some();
+    let write_reason = if milestone_id.is_some() {
+        "write access to the base repository is required to set a milestone"
     } else {
-        let changed = pull_request_ops::change(db, pr.id, judged_by, changes).await?;
-        (changed, Vec::new())
+        "write access to the base repository is required to set labels"
+    };
+    let milestone_to_hold = milestone_id.flatten();
+    let state_ref = state.as_deref();
+    let label_names = labels.clone();
+
+    let tx_outcome = {
+        let mut org_retries = 0u8;
+        loop {
+            let result =
+                rg_db::contention::retry_transaction("update pull request metadata", || {
+                    let changes = changes.clone();
+                    let label_names = label_names.clone();
+                    async move {
+                        let org_id = if needs_write_check {
+                            rg_db::ops::administration_ops::organization_of(db, repo_id).await?
+                        } else {
+                            None
+                        };
+                        let txn = db.begin().await.context("db: begin transaction")?;
+                        let written = async {
+                            // Lock order: organization → repository → grant →
+                            // milestone → pull request → labels (asc id) → pr_labels.
+                            if needs_write_check {
+                                lock_repo_and_require_write(
+                                    &txn,
+                                    repo_id,
+                                    org_id,
+                                    actor_id,
+                                    write_reason,
+                                )
+                                .await?;
+                            }
+                            hold_milestone(&txn, milestone_to_hold).await?;
+                            let Some(current) =
+                                pull_request_ops::lock_by_id_for_update(&txn, pr.id).await?
+                            else {
+                                return Err(NotFound::new("pull request").into());
+                            };
+                            if judged_by.is_some_and(|expected| current.state != expected) {
+                                return Ok(UpdateTxResult {
+                                    written: false,
+                                    reopened: false,
+                                    closed: false,
+                                    draft_changed: None,
+                                    before_state: current.state,
+                                    added_label_ids: Vec::new(),
+                                });
+                            }
+                            let mut changes = changes;
+                            if state_ref == Some("closed") && current.closed_at.is_none() {
+                                changes.closed_at = Set(Some(Utc::now()));
+                            }
+                            let before_state = current.state;
+                            let before_is_draft = current.is_draft;
+                            let changed =
+                                pull_request_ops::change(&txn, pr.id, judged_by, changes).await?;
+                            if !changed {
+                                return Ok(UpdateTxResult {
+                                    written: false,
+                                    reopened: false,
+                                    closed: false,
+                                    draft_changed: None,
+                                    before_state,
+                                    added_label_ids: Vec::new(),
+                                });
+                            }
+                            let reopened = state_ref == Some("open") && before_state != "open";
+                            let closed = state_ref == Some("closed") && before_state != "closed";
+                            let draft_changed = is_draft.filter(|&d| d != before_is_draft);
+
+                            let mut added = Vec::new();
+                            if let Some(names) = label_names {
+                                // Lock label rows in ascending id order before touching
+                                // `pr_labels` (aligned with `label::service::delete_label`).
+                                let next_ids =
+                                    crate::label::service::resolve_and_lock_label_ids_not_found(
+                                        &txn, repo_id, &names,
+                                    )
+                                    .await?;
+                                // Current read after holding the PR row lock: avoids stale
+                                // InnoDB REPEATABLE READ snapshots from earlier reads.
+                                let prior =
+                                    pr_label_ops::get_label_ids_for_update(&txn, pr.id).await?;
+                                added = next_ids
+                                    .iter()
+                                    .copied()
+                                    .filter(|id| !prior.contains(id))
+                                    .collect();
+                                pr_label_ops::set_labels(&txn, pr.id, next_ids).await?;
+                            }
+                            Ok(UpdateTxResult {
+                                written: true,
+                                reopened,
+                                closed,
+                                draft_changed,
+                                before_state,
+                                added_label_ids: added,
+                            })
+                        }
+                        .await;
+                        end_transaction(txn, written, "pull request update").await
+                    }
+                })
+                .await;
+            match result {
+                Ok(outcome) => break outcome,
+                Err(error)
+                    if error.downcast_ref::<RepoOrgChanged>().is_some() && org_retries < 2 =>
+                {
+                    org_retries += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     };
     drop(base);
     let mut updated = pull_request_ops::find_by_id(db, pr.id)
         .await?
         .ok_or_else(|| NotFound::new("pull request"))?;
-    if !written {
+    if !tx_outcome.written {
         return Err(crate::error::conflict(format!(
             "the pull request became `{}` while it was being changed; look at it and try again",
             updated.state
         )));
     }
-    let new_state = state.filter(|state| *state != pr.state);
-    if new_state.as_deref() == Some("open") {
+    if tx_outcome.reopened {
         match super::held_commits::follow_opened(db, repo_root, pr.id).await {
             // At its tip already, but not always by this call: a push finds it as soon as it
             // is open.
@@ -1189,7 +1410,7 @@ pub async fn update_pr(
             ),
         }
     }
-    if let Some(is_draft) = is_draft.filter(|draft| *draft != pr.is_draft) {
+    if let Some(is_draft) = tx_outcome.draft_changed {
         let event_type = if is_draft {
             "pull_request_converted_to_draft"
         } else {
@@ -1216,8 +1437,9 @@ pub async fn update_pr(
             );
         }
     }
-    if let Some(new_state) = new_state {
-        let closed = new_state == "closed";
+    if tx_outcome.closed || tx_outcome.reopened {
+        let closed = tx_outcome.closed;
+        let new_state = if closed { "closed" } else { "open" };
         // Everything from here on tells of a transition that is persisted: a
         // failed write must not announce a close, nor cancel its CI.
         if closed {
@@ -1251,7 +1473,7 @@ pub async fn update_pr(
             Some(actor_id),
             event_type,
             None,
-            serde_json::json!({"from": pr.state, "to": new_state}),
+            serde_json::json!({"from": tx_outcome.before_state, "to": new_state}),
         )
         .await
         {
@@ -1277,7 +1499,7 @@ pub async fn update_pr(
             super::ci::cancel_pull_request_ci(db, &updated, "pull request left `open`").await;
         }
     }
-    if !added_label_ids.is_empty() {
+    if !tx_outcome.added_label_ids.is_empty() {
         let payload = serde_json::json!({
             "event": "pull_request.labeled",
             "pull_request": {
@@ -1285,7 +1507,7 @@ pub async fn update_pr(
                 "number": updated.number,
                 "title": updated.title,
             },
-            "label_ids": added_label_ids,
+            "label_ids": tx_outcome.added_label_ids,
         });
         if let Err(error) = crate::webhook::service::trigger_event(
             &pools,
@@ -1303,7 +1525,13 @@ pub async fn update_pr(
             );
         }
     }
-    Ok(updated)
+    Ok(PullRequestUpdate {
+        pull_request: updated,
+        reopened: tx_outcome.reopened,
+        closed: tx_outcome.closed,
+        draft_changed: tx_outcome.draft_changed,
+        added_label_ids: tx_outcome.added_label_ids,
+    })
 }
 
 // ── Diff ────────────────────────────────────────────────────────────────
@@ -11076,5 +11304,547 @@ mod merge_message_tests {
             merge_commit_message(&pull_request("Add the parser", None)),
             "Merge pull request #7 from feature\n\nAdd the parser"
         );
+    }
+}
+
+#[cfg(test)]
+mod pr_labels_round1_tests {
+    use super::*;
+    use rg_db::entities::{label, pr_event, repo_collaborator};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    struct PrFixture {
+        _dir: tempfile::TempDir,
+        repo_root: PathBuf,
+        db: DatabaseConnection,
+        owner: rg_db::entities::user::Model,
+        writer: rg_db::entities::user::Model,
+        repo: repo_entity::Model,
+        collab: repo_collaborator::Model,
+        bug_id: i64,
+        docs_id: i64,
+    }
+
+    fn seed_bare_branches(bare: &std::path::Path) {
+        let work = bare.parent().unwrap().join("work");
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        for (cwd, args) in [
+            (
+                bare.parent().unwrap(),
+                vec![
+                    "clone",
+                    "-q",
+                    bare.to_str().unwrap(),
+                    work.to_str().unwrap(),
+                ],
+            ),
+            (&work, vec!["config", "user.name", "Tester"]),
+            (
+                &work,
+                vec!["config", "user.email", "tester@example.invalid"],
+            ),
+            (&work, vec!["checkout", "-q", "-b", "main"]),
+            (&work, vec!["commit", "-q", "--allow-empty", "-m", "init"]),
+            (&work, vec!["push", "-q", "origin", "main"]),
+            (&work, vec!["checkout", "-q", "-b", "feature"]),
+            (&work, vec!["commit", "-q", "--allow-empty", "-m", "feat"]),
+            (&work, vec!["push", "-q", "origin", "feature"]),
+            (&work, vec!["checkout", "-q", "-b", "feature2", "main"]),
+            (&work, vec!["commit", "-q", "--allow-empty", "-m", "feat2"]),
+            (&work, vec!["push", "-q", "origin", "feature2"]),
+        ] {
+            let out = git.run(&args, Some(cwd)).expect("git command");
+            assert!(out.success, "git {args:?}: {}", out.stderr_str());
+        }
+    }
+
+    impl PrFixture {
+        async fn create() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = rg_db::connect_with_pool(
+                &format!("sqlite://{}?mode=rwc", dir.path().join("t.db").display()),
+                rg_db::TEST_CONNECT_TIMEOUT_SECS,
+                60,
+                4,
+            )
+            .await
+            .expect("connect sqlite");
+            rg_db::run_migrations(&db).await.expect("run migrations");
+            let repo_root = dir.path().join("repos");
+            std::fs::create_dir_all(&repo_root).unwrap();
+
+            let owner = rg_db::ops::user_ops::create_user(
+                &db,
+                "prl_owner",
+                "prl_owner@example.invalid",
+                "x",
+                "Owner",
+            )
+            .await
+            .unwrap();
+            let writer = rg_db::ops::user_ops::create_user(
+                &db,
+                "prl_writer",
+                "prl_writer@example.invalid",
+                "x",
+                "Writer",
+            )
+            .await
+            .unwrap();
+            let repo = crate::repo::service::create_repo(
+                &db, owner.id, "app", None, false, &repo_root, None,
+            )
+            .await
+            .unwrap();
+            seed_bare_branches(&repo_root.join(format!("{}/{}.git", owner.username, repo.name)));
+
+            let now = Utc::now();
+            let collab = rg_db::ops::repo_collaborator_ops::create(
+                &db,
+                repo_collaborator::ActiveModel {
+                    id: sea_orm::NotSet,
+                    repo_id: Set(repo.id),
+                    user_id: Set(writer.id),
+                    permission: Set("write".to_string()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                },
+            )
+            .await
+            .unwrap();
+            let bug_id = rg_db::ops::label_ops::create(
+                &db,
+                label::ActiveModel {
+                    id: sea_orm::NotSet,
+                    repo_id: Set(repo.id),
+                    name: Set("bug".to_string()),
+                    color: Set("#d73a4a".to_string()),
+                    description: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+            let docs_id = rg_db::ops::label_ops::create(
+                &db,
+                label::ActiveModel {
+                    id: sea_orm::NotSet,
+                    repo_id: Set(repo.id),
+                    name: Set("docs".to_string()),
+                    color: Set("#0075ca".to_string()),
+                    description: Set(None),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+
+            Self {
+                _dir: dir,
+                repo_root,
+                db,
+                owner,
+                writer,
+                repo,
+                collab,
+                bug_id,
+                docs_id,
+            }
+        }
+
+        fn held_refs(&self) -> String {
+            let bare = self
+                .repo_root
+                .join(format!("{}/{}.git", self.owner.username, self.repo.name));
+            rg_git::cli_gateway::global_gateway()
+                .as_ref()
+                .unwrap()
+                .run(&["for-each-ref", "refs/plombir"], Some(&bare))
+                .unwrap()
+                .stdout_str()
+                .to_string()
+        }
+    }
+
+    /// Finding 2: writer passes early write check, is downgraded to read by
+    /// owner who then adds a label; writer's delayed `PATCH {"labels": []}`
+    /// must fail with `Forbidden` (403) and keep the owner's label. Same for
+    /// `POST` with labels: `Forbidden` (403) with no PR row and no held ref.
+    #[tokio::test]
+    async fn revoked_write_access_blocks_pr_label_clear_and_create() {
+        let f = PrFixture::create().await;
+        let pr = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.writer.id,
+            "Writer PR".to_string(),
+            None,
+            "feature".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("open PR");
+        assert!(
+            crate::repo::service::can_write_repo(&f.db, &f.repo, Some(f.writer.id))
+                .await
+                .unwrap(),
+            "writer passes early check"
+        );
+
+        let db = f.db.clone();
+        let repo_root = f.repo_root.clone();
+        let owner_id = f.owner.id;
+        let owner_name = f.owner.username.clone();
+        let repo = f.repo.clone();
+        let collab_id = f.collab.id;
+
+        let err = update_pr_gated(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            pr.number,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![]),
+            f.writer.id,
+            None,
+            || async move {
+                // Owner revokes write access and adds `bug` after confirmation.
+                crate::left_access::lower_permission(
+                    &db,
+                    owner_id,
+                    &owner_name,
+                    &repo,
+                    collab_id,
+                    "read",
+                )
+                .await
+                .expect("lower permission to read");
+                update_pr(
+                    &db,
+                    &repo_root,
+                    repo.id,
+                    pr.number,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(vec!["bug".to_string()]),
+                    owner_id,
+                    None,
+                )
+                .await
+                .expect("owner attaches bug");
+            },
+        )
+        .await
+        .expect_err("revoked writer must be refused with Forbidden");
+
+        assert!(
+            err.downcast_ref::<crate::error::Forbidden>().is_some(),
+            "expected Forbidden (403), got {err:#}"
+        );
+        assert_eq!(
+            pr_label_ops::get_label_ids(&f.db, pr.id).await.unwrap(),
+            vec![f.bug_id],
+            "owner's newly attached label must remain intact"
+        );
+
+        // Same window on `create_pr` with labels: must fail with Forbidden and
+        // leave neither a PR row nor a held git ref.
+        let refs_before = f.held_refs();
+        let create_err = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.writer.id,
+            "Unauthorized labeled PR".to_string(),
+            None,
+            "feature2".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            Some(vec!["bug".to_string()]),
+            None,
+        )
+        .await
+        .expect_err("revoked writer cannot create PR with labels");
+        assert!(
+            create_err
+                .downcast_ref::<crate::error::Forbidden>()
+                .is_some(),
+            "expected Forbidden (403), got {create_err:#}"
+        );
+        assert_eq!(
+            pull_request::Entity::find()
+                .filter(pull_request::Column::RepoId.eq(f.repo.id))
+                .all(&f.db)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "no second PR row may be left behind"
+        );
+        assert_eq!(
+            f.held_refs(),
+            refs_before,
+            "refused create_pr must discard its temporary held ref"
+        );
+    }
+
+    /// Finding 4: label deleted after early check returns `NotFound` (404) and
+    /// preserves the PR's existing labels on PATCH.
+    #[tokio::test]
+    async fn label_deleted_before_write_tx_returns_not_found_and_preserves_prior_labels() {
+        let f = PrFixture::create().await;
+        let pr = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.owner.id,
+            "Initial PR".to_string(),
+            None,
+            "feature".to_string(),
+            "main".to_string(),
+            None,
+            false,
+            None,
+            Some(vec!["docs".to_string()]),
+            None,
+        )
+        .await
+        .expect("create PR with docs");
+
+        let db = f.db.clone();
+        let repo_id = f.repo.id;
+        let bug_id = f.bug_id;
+        let err = update_pr_gated(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            pr.number,
+            Some("Should roll back".to_string()),
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["bug".to_string()]),
+            f.owner.id,
+            None,
+            || async move {
+                crate::label::service::delete_label(&db, repo_id, bug_id)
+                    .await
+                    .expect("delete bug label");
+            },
+        )
+        .await
+        .expect_err("deleted label must fail with NotFound");
+
+        assert!(
+            err.downcast_ref::<crate::error::NotFound>().is_some(),
+            "expected NotFound (404), got {err:#}"
+        );
+        assert_eq!(
+            pr_label_ops::get_label_ids(&f.db, pr.id).await.unwrap(),
+            vec![f.docs_id],
+            "prior label set must be preserved"
+        );
+        let reloaded = pull_request_ops::find_by_id(&f.db, pr.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reloaded.title, "Initial PR",
+            "PR title change must roll back with the failed label update"
+        );
+    }
+
+    /// Finding 6: a label-only PATCH that read a closed PR before another
+    /// request reopened it must report `reopened == false` even though the
+    /// returned PR is `open`. Also verifies concurrent undraft emits a single
+    /// `pull_request_marked_ready` event and concurrent close rejects the
+    /// second writer with `Conflict` (409).
+    #[tokio::test]
+    async fn transition_flags_reflect_only_this_requests_locked_write() {
+        let f = PrFixture::create().await;
+        let pr = create_pr(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            f.owner.id,
+            "Draft PR".to_string(),
+            None,
+            "feature".to_string(),
+            "main".to_string(),
+            None,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("create draft PR");
+
+        // Concurrent undraft: both read `is_draft = true`; only the first write
+        // reports `draft_changed = Some(false)` and records one timeline event.
+        let db = f.db.clone();
+        let repo_root = f.repo_root.clone();
+        let repo_id = f.repo.id;
+        let owner_id = f.owner.id;
+        let second_undraft = update_pr_gated(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            pr.number,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+            None,
+            f.owner.id,
+            None,
+            || async move {
+                let first_undraft = update_pr(
+                    &db,
+                    &repo_root,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    None,
+                    owner_id,
+                    None,
+                )
+                .await
+                .expect("first undraft succeeds");
+                assert_eq!(first_undraft.draft_changed, Some(false));
+            },
+        )
+        .await
+        .expect("second undraft succeeds as idempotent no-op");
+        assert_eq!(second_undraft.draft_changed, None);
+        let ready_events = pr_event::Entity::find()
+            .filter(pr_event::Column::PrId.eq(pr.id))
+            .filter(pr_event::Column::EventType.eq("pull_request_marked_ready"))
+            .all(&f.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            ready_events.len(),
+            1,
+            "concurrent undraft must record exactly one pull_request_marked_ready event"
+        );
+
+        // Concurrent close: both read `state = open`; second write gets 409 Conflict.
+        let db = f.db.clone();
+        let repo_root = f.repo_root.clone();
+        let close_conflict = update_pr_gated(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            pr.number,
+            None,
+            None,
+            Some("closed".to_string()),
+            None,
+            None,
+            None,
+            f.owner.id,
+            None,
+            || async move {
+                let first_close = update_pr(
+                    &db,
+                    &repo_root,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    Some("closed".to_string()),
+                    None,
+                    None,
+                    None,
+                    owner_id,
+                    None,
+                )
+                .await
+                .expect("first close succeeds");
+                assert!(first_close.closed);
+            },
+        )
+        .await
+        .expect_err("second concurrent close must fail with Conflict");
+        assert!(
+            close_conflict
+                .downcast_ref::<crate::error::Conflict>()
+                .is_some(),
+            "expected Conflict (409), got {close_conflict:#}"
+        );
+
+        // Label-only PATCH that started while PR was closed, while another
+        // request reopens it before the label write transaction begins:
+        // `reopened` MUST be `false` even though `pull_request.state == "open"`.
+        let db = f.db.clone();
+        let repo_root = f.repo_root.clone();
+        let label_outcome = update_pr_gated(
+            &f.db,
+            &f.repo_root,
+            f.repo.id,
+            pr.number,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["bug".to_string()]),
+            f.owner.id,
+            None,
+            || async move {
+                let reopened = update_pr(
+                    &db,
+                    &repo_root,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    Some("open".to_string()),
+                    None,
+                    None,
+                    None,
+                    owner_id,
+                    None,
+                )
+                .await
+                .expect("concurrent reopen succeeds");
+                assert!(reopened.reopened);
+            },
+        )
+        .await
+        .expect("label-only update succeeds");
+        assert_eq!(label_outcome.pull_request.state, "open");
+        assert!(
+            !label_outcome.reopened,
+            "label-only PATCH must NOT report reopened=true for another request's reopen"
+        );
+        assert!(!label_outcome.closed);
+        assert_eq!(label_outcome.draft_changed, None);
     }
 }

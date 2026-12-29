@@ -1683,3 +1683,90 @@ async fn opening_again_runs_the_pipeline_of_the_tip_of_the_branch() {
     assert_eq!(commits, [tip.as_str()], "{triggered:?}");
     fixture.server.abort();
 }
+
+/// Finding 6: a label-only `PATCH` that reads a closed PR before another
+/// request reopens it must NOT spawn a second `pull_request` CI pipeline when
+/// its response observes `state == "open"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn label_only_patch_does_not_spawn_ci_when_pr_is_reopened_concurrently() {
+    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+
+    let fixture = fixture("prlabci", "pr-lab-ci-repo", true).await;
+    let repo = format!("{}/api/v1/repos/prlabci/pr-lab-ci-repo", fixture.base);
+    let client = reqwest::Client::new();
+
+    let created_label = client
+        .post(format!("{repo}/labels"))
+        .bearer_auth(&fixture.jwt)
+        .json(&serde_json::json!({ "name": "docs", "color": "#0075ca" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_label.status(), 201);
+
+    let pr = open_pr(&fixture, "prlabci", "pr-lab-ci-repo").await;
+    let pr_id = pr["id"].as_i64().unwrap();
+    let pull_url = format!("{repo}/pulls/{}", pr["number"]);
+
+    let closed = client
+        .patch(&pull_url)
+        .bearer_auth(&fixture.jwt)
+        .json(&serde_json::json!({ "state": "closed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), 200);
+    drain_delivery_tracker(&fixture.delivery_tracker, "the close hooks").await;
+    fixture.ci_engine.triggered.lock().unwrap().clear();
+
+    // Hold a write transaction that transitions the PR back to `open` without
+    // committing yet. In WAL mode, the HTTP handler's early `get_pr` reads the
+    // committed `closed` state, then its write transaction blocks on SQLite's
+    // writer lock until this transaction commits.
+    let reopen_tx = fixture.db.begin().await.expect("begin reopen transaction");
+    reopen_tx
+        .execute_unprepared(&format!(
+            "UPDATE pull_requests SET state = 'open' WHERE id = {pr_id}"
+        ))
+        .await
+        .expect("hold PR row with state = open");
+
+    let patch_client = client.clone();
+    let patch_url = pull_url.clone();
+    let patch_jwt = fixture.jwt.clone();
+    let patch_task = tokio::spawn(async move {
+        let resp = patch_client
+            .patch(&patch_url)
+            .bearer_auth(&patch_jwt)
+            .json(&serde_json::json!({ "labels": ["docs"] }))
+            .send()
+            .await
+            .expect("send label-only PATCH");
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.expect("parse PATCH JSON");
+        (status, body)
+    });
+
+    // Give the HTTP handler time to pass its early `get_pr` (`closed`) and
+    // block on the write lock held by `reopen_tx`.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !patch_task.is_finished(),
+        "label-only PATCH must be waiting on the write lock held by reopen_tx"
+    );
+
+    reopen_tx.commit().await.expect("commit reopen");
+
+    let (status, body) = patch_task.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["state"], "open");
+    assert_eq!(body["labels"], r#"["docs"]"#);
+
+    drain_delivery_tracker(&fixture.delivery_tracker, "label-only PATCH hooks").await;
+    let triggered = fixture.ci_engine.triggered.lock().unwrap().clone();
+    assert!(
+        triggered.is_empty(),
+        "label-only PATCH must not trigger pull_request CI for a concurrent reopen: {triggered:?}"
+    );
+    fixture.server.abort();
+}
