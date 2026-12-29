@@ -25052,6 +25052,81 @@ mod composite_action_tests {
             .await
             .expect("a SHA the cache holds needs no upstream");
     }
+
+    /// card_3bf4f00d77c9: a step calling a composite action with
+    /// `continue-on-error: true` runs the action's steps up to the first
+    /// failure, skips the remaining inner steps and outputs, and keeps the job
+    /// green so later workflow steps still run; an inner step's own
+    /// `continue-on-error: true` does not abort the action; numeric/boolean
+    /// values in `env:` reach the script as strings.
+    #[tokio::test]
+    async fn a_composite_action_with_continue_on_error_stops_at_its_first_failure_and_keeps_the_job_green(
+    ) {
+        let failing_action = "\
+name: Failing composite
+env:
+  IGNORED_TOP_LEVEL: 1
+outputs:
+  reached:
+    value: yes
+runs:
+  using: composite
+  steps:
+    - name: Soft inner failure
+      shell: sh
+      continue-on-error: true
+      env:
+        RUSTUP_PERMIT_COPY_RENAME: 1
+        ENABLED: true
+      run: |
+        echo \"env=$RUSTUP_PERMIT_COPY_RENAME/$ENABLED\"
+        exit 1
+    - name: Hard inner failure
+      shell: sh
+      run: |
+        echo \"step-two-ran\"
+        exit 1
+    - name: Must be skipped
+      shell: sh
+      run: |
+        echo \"step-three-should-not-run\"
+        touch skipped-marker
+";
+        let policy = actions::ActionsPolicy::default();
+
+        // With `continue-on-error: true`: stops after step 2, skips step 3, job stays green.
+        let green = fixture_with(&[
+            (".github/actions/fail/action.yml", failing_action),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: comp\n        uses: ./.github/actions/fail\n        continue-on-error: true\n      - name: After\n        run: |\n          test ! -e skipped-marker\n          echo \"after-ran output=${{ steps.comp.outputs.reached }}\"\n",
+            ),
+        ])
+        .await;
+        let pipeline_id = trigger(&green, policy.clone()).await.unwrap();
+        let (status, log) = run_log(&green, pipeline_id).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(log.contains("env=1/true"), "{log}");
+        assert!(log.contains("step-two-ran"), "{log}");
+        assert!(!log.contains("step-three-should-not-run"), "{log}");
+        assert!(log.contains("after-ran output="), "{log}");
+        assert!(!log.contains("after-ran output=yes"), "{log}");
+
+        // With `continue-on-error: false`: the same composite action fails the job.
+        let red = fixture_with(&[
+            (".github/actions/fail/action.yml", failing_action),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - uses: ./.github/actions/fail\n        continue-on-error: false\n      - name: After\n        run: echo \"after-should-not-run\"\n",
+            ),
+        ])
+        .await;
+        let pipeline_id = trigger(&red, policy).await.unwrap();
+        let (status, log) = run_log(&red, pipeline_id).await;
+        assert_eq!(status, "failed", "{log}");
+        assert!(!log.contains("step-three-should-not-run"), "{log}");
+        assert!(!log.contains("after-should-not-run"), "{log}");
+    }
 }
 
 /// card_a1290adf28fd: the acceptance — the real `actions/setup-node` and

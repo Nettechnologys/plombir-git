@@ -379,8 +379,10 @@ pub(crate) fn archive_key(source: &str, sha: &str, path: &str) -> String {
 
 // ── action.yml ─────────────────────────────────────────────────────────
 
+// Extra top-level metadata keys in `action.yml` (e.g. `env:` in
+// `softprops/action-gh-release`) are ignored as GitHub ignores them; the
+// execution blocks (`CompositeRuns`, `NodeRuns`) stay strict.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ActionManifest {
     // What a person reads about the action; nothing to execute.
     #[allow(dead_code)]
@@ -399,7 +401,6 @@ struct ActionManifest {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ActionInput {
     #[allow(dead_code)]
     description: Option<String>,
@@ -413,11 +414,11 @@ struct ActionInput {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ActionOutput {
     #[allow(dead_code)]
     description: Option<String>,
-    value: Option<String>,
+    #[serde(default)]
+    value: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -572,6 +573,13 @@ fn parse_manifest(label: &str, manifest: &str) -> Result<ParsedAction, String> {
                  which step it comes from"
             ));
         }
+        if let Some(value) = &output.value {
+            if scalar_text(value).is_none() {
+                return Err(format!(
+                    "action {label}: output `{name}` has a value that is not a string"
+                ));
+            }
+        }
     }
     Ok(ParsedAction {
         inputs: manifest.inputs,
@@ -615,18 +623,20 @@ pub(crate) fn expand_actions(
                 .expect("listed above")
                 .steps,
         );
+        let used_ids = steps.iter().filter_map(|step| step.id.clone()).collect();
         let mut expansion = Expansion {
             budget: workflow.budget.clone(),
             loader,
             cache: &mut cache,
             job_name: &job_name,
             anonymous: 0,
+            used_ids,
             out: Vec::new(),
             posts: Vec::new(),
         };
         for step in steps {
-            match expansion.step(step, 0) {
-                Ok(()) => {}
+            match expansion.step(step, 0, false) {
+                Ok(_) => {}
                 Err(StepError::Refused(reason)) => return Ok(Err(format!("{job_name}: {reason}"))),
                 Err(StepError::Failed(error)) => return Err(error),
             }
@@ -664,6 +674,8 @@ struct Expansion<'a> {
     /// Ids handed to `uses:` steps that declared none, so their inner steps can
     /// still be told apart.
     anonymous: usize,
+    /// Every step id already claimed in this job, so synthetic ids never collide.
+    used_ids: std::collections::HashSet<String>,
     out: Vec<GiteaStep>,
     /// The `post` steps of the JavaScript actions used so far, in the order
     /// the actions were; written after the job's last step, last first.
@@ -717,6 +729,7 @@ fn node_step(
     entry: &str,
     env: HashMap<String, String>,
     condition: Option<String>,
+    continue_on_error: Option<serde_json::Value>,
 ) -> GiteaStep {
     let (repository, git_ref) = action_identity(use_.reference);
     GiteaStep {
@@ -726,7 +739,7 @@ fn node_step(
         shell: None,
         working_directory: None,
         id,
-        continue_on_error: None,
+        continue_on_error,
         timeout_minutes: None,
         env,
         condition,
@@ -783,7 +796,25 @@ fn both(a: Option<&str>, b: Option<&str>) -> Option<String> {
     }
 }
 
+/// Condition that holds only while none of `ids` ended in `failure`.
+fn not_failed_guard(ids: &[String]) -> String {
+    ids.iter()
+        .map(|id| format!("steps.{id}.outcome != 'failure'"))
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
 impl Expansion<'_> {
+    fn fresh_id(&mut self) -> String {
+        loop {
+            self.anonymous += 1;
+            let candidate = format!("__action{}", self.anonymous);
+            if self.used_ids.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
     /// Write a JavaScript action's `pre` and `main` into the job, and keep
     /// its `post` for after the job's last step — where GitHub runs it, in
     /// the reverse order of the actions that declared one.
@@ -791,20 +822,34 @@ impl Expansion<'_> {
     /// The `main` step carries the caller's id, so `steps.<id>.outputs.*`
     /// are what it writes to `$GITHUB_OUTPUT`. Each step's environment is the
     /// caller's `env:` and every input as `INPUT_<NAME>`.
-    fn node_steps(&mut self, use_: NodeUse<'_>) -> Result<(), StepError> {
+    fn node_steps(
+        &mut self,
+        use_: NodeUse<'_>,
+        absorb_errors: bool,
+    ) -> Result<Vec<String>, StepError> {
         let mut env = use_.caller.env.clone();
         for (name, value) in use_.inputs {
             env.insert(input_variable(name), value.clone());
         }
+        let continue_on_error = absorb_errors.then_some(serde_json::Value::Bool(true));
+        let mut fatal_ids = Vec::new();
+        let mut main_condition = use_.caller.condition.clone();
         if let Some(pre) = &use_.runs.pre {
             let pre_if = use_.runs.pre_if.as_deref().unwrap_or("always()");
+            let pre_id = absorb_errors.then(|| self.fresh_id());
+            if let Some(ref pre_id) = pre_id {
+                fatal_ids.push(pre_id.clone());
+                let guard = not_failed_guard(std::slice::from_ref(pre_id));
+                main_condition = both(Some(&guard), main_condition.as_deref());
+            }
             self.push(node_step(
                 &use_,
                 format!("Pre {}", use_.caller_name),
-                None,
+                pre_id,
                 pre,
                 env.clone(),
                 both(use_.caller.condition.as_deref(), Some(pre_if)),
+                continue_on_error.clone(),
             ))?;
         }
         self.push(node_step(
@@ -813,8 +858,12 @@ impl Expansion<'_> {
             Some(use_.caller_id.clone()),
             &use_.runs.main,
             env.clone(),
-            use_.caller.condition.clone(),
+            main_condition,
+            continue_on_error.clone(),
         ))?;
+        if absorb_errors {
+            fatal_ids.push(use_.caller_id.clone());
+        }
         if let Some(post) = &use_.runs.post {
             let post_if = use_.runs.post_if.as_deref().unwrap_or("always()");
             // Only after a main that ran: a skipped action has nothing to
@@ -827,9 +876,10 @@ impl Expansion<'_> {
                 post,
                 env,
                 both(Some(&ran), Some(post_if)),
+                continue_on_error,
             ));
         }
-        Ok(())
+        Ok(fatal_ids)
     }
 
     fn push(&mut self, step: GiteaStep) -> Result<(), StepError> {
@@ -852,12 +902,47 @@ impl Expansion<'_> {
     }
 
     /// Write `step` into the job, expanding it first when it uses an action.
-    fn step(&mut self, step: GiteaStep, depth: usize) -> Result<(), StepError> {
+    ///
+    /// When `absorb_errors` is true, an enclosing `uses:` step declared
+    /// `continue-on-error: true`: each emitted step that does not already carry
+    /// its own `continue-on-error: true` gets one (so a failure does not fail
+    /// the job) and its id is returned so later steps of that enclosing
+    /// composite action stop after the first failure.
+    fn step(
+        &mut self,
+        mut step: GiteaStep,
+        depth: usize,
+        absorb_errors: bool,
+    ) -> Result<Vec<String>, StepError> {
         let Some(uses) = step.uses.clone() else {
-            return self.push(step);
+            if !absorb_errors {
+                self.push(step)?;
+                return Ok(Vec::new());
+            }
+            let own_continue = crate::gitea_actions::step_continue_on_error(&step)
+                .map_err(|reason| format!("continue-on-error: {reason}"))?;
+            if own_continue {
+                self.push(step)?;
+                return Ok(Vec::new());
+            }
+            let id = match step.id.clone() {
+                Some(id) => {
+                    self.used_ids.insert(id.clone());
+                    id
+                }
+                None => {
+                    let id = self.fresh_id();
+                    step.id = Some(id.clone());
+                    id
+                }
+            };
+            step.continue_on_error = Some(serde_json::Value::Bool(true));
+            self.push(step)?;
+            return Ok(vec![id]);
         };
         let Some(reference) = ActionReference::parse(&uses)? else {
-            return self.push(step);
+            self.push(step)?;
+            return Ok(Vec::new());
         };
         if depth >= MAX_ACTION_DEPTH {
             return Err(StepError::Refused(format!(
@@ -868,7 +953,6 @@ impl Expansion<'_> {
             ("run", step.run.is_some()),
             ("shell", step.shell.is_some()),
             ("working-directory", step.working_directory.is_some()),
-            ("continue-on-error", step.continue_on_error.is_some()),
             ("timeout-minutes", step.timeout_minutes.is_some()),
         ]
         .into_iter()
@@ -880,6 +964,9 @@ impl Expansion<'_> {
                 refused_keys.join(", ")
             )));
         }
+        let own_continue = crate::gitea_actions::step_continue_on_error(&step)
+            .map_err(|reason| format!("uses: {uses} — {reason}"))?;
+        let inner_absorb = absorb_errors || own_continue;
 
         let loaded = match self.cache.get(&reference) {
             Some(loaded) => loaded.clone(),
@@ -907,11 +994,11 @@ impl Expansion<'_> {
         let inputs = resolve_inputs(&label, &action.inputs, &step.with, &self.budget)?;
 
         let caller_id = match &step.id {
-            Some(id) => id.clone(),
-            None => {
-                self.anonymous += 1;
-                format!("__action{}", self.anonymous)
+            Some(id) => {
+                self.used_ids.insert(id.clone());
+                id.clone()
             }
+            None => self.fresh_id(),
         };
         let caller_name = step.name.clone().unwrap_or_else(|| label.clone());
         let inner_ids = match &action.runs {
@@ -979,15 +1066,23 @@ impl Expansion<'_> {
                         ))))
                     }
                 };
-                return self.node_steps(NodeUse {
-                    runs,
-                    files,
-                    reference: &reference,
-                    inputs: &inputs,
-                    caller: &step,
-                    caller_id,
-                    caller_name,
-                    granted,
+                let fatal = self.node_steps(
+                    NodeUse {
+                        runs,
+                        files,
+                        reference: &reference,
+                        inputs: &inputs,
+                        caller: &step,
+                        caller_id,
+                        caller_name,
+                        granted,
+                    },
+                    inner_absorb,
+                )?;
+                return Ok(if absorb_errors && !own_continue {
+                    fatal
+                } else {
+                    Vec::new()
                 });
             }
         };
@@ -1012,8 +1107,13 @@ impl Expansion<'_> {
         } else {
             None
         };
+        let mut fatal_ids = Vec::new();
         for inner in steps {
             let mut inner = context.rewrite(inner, &step, &caller_name)?;
+            if inner_absorb && !fatal_ids.is_empty() {
+                let guard = not_failed_guard(&fatal_ids);
+                inner.condition = both(Some(&guard), inner.condition.as_deref());
+            }
             if let (Some(files), Some(_)) = (&files, &inner.run) {
                 let (repository, git_ref) = action_identity(&reference);
                 inner.action = Some(rg_process::ci_steps::ActionStep {
@@ -1025,7 +1125,8 @@ impl Expansion<'_> {
                     state: caller_id.clone(),
                 });
             }
-            self.step(inner, depth + 1)?;
+            let child_fatal = self.step(inner, depth + 1, inner_absorb)?;
+            fatal_ids.extend(child_fatal);
         }
 
         // The caller reads the action's outputs as `steps.<id>.outputs.<name>`:
@@ -1041,7 +1142,12 @@ impl Expansion<'_> {
                     .to_string(),
             ];
             for (index, (name, output)) in action.outputs.iter().enumerate() {
-                let value = context.text(output.value.as_deref().unwrap_or_default())?;
+                let raw = output
+                    .value
+                    .as_ref()
+                    .and_then(scalar_text)
+                    .unwrap_or_default();
+                let value = context.text(&raw)?;
                 let variable = format!("PLOMBIR_GIT_ACTION_OUTPUT_{index}");
                 lines.push(format!(
                     "printf '%s<<%s\\n%s\\n%s\\n' '{name}' \"$d\" \"${variable}\" \"$d\" >> \"$GITHUB_OUTPUT\""
@@ -1051,6 +1157,12 @@ impl Expansion<'_> {
             if action.outputs.is_empty() {
                 lines = vec![":".to_string()];
             }
+            let outputs_condition = if inner_absorb && !fatal_ids.is_empty() {
+                let guard = not_failed_guard(&fatal_ids);
+                both(Some(&guard), step.condition.as_deref())
+            } else {
+                step.condition.clone()
+            };
             self.push(GiteaStep {
                 name: Some(format!("Outputs of {caller_name}")),
                 uses: None,
@@ -1061,13 +1173,17 @@ impl Expansion<'_> {
                 continue_on_error: None,
                 timeout_minutes: None,
                 env,
-                condition: step.condition.clone(),
+                condition: outputs_condition,
                 with: HashMap::new(),
                 granted_secrets: Some(granted.clone()),
                 action: None,
             })?;
         }
-        Ok(())
+        Ok(if absorb_errors && !own_continue {
+            fatal_ids
+        } else {
+            Vec::new()
+        })
     }
 }
 
@@ -2242,9 +2358,14 @@ mod tests {
                 "declares no input colour",
             ),
             (
-                "      - uses: acme/greet@v1\n        continue-on-error: true\n        with:\n          who: x\n",
+                "      - uses: acme/greet@v1\n        continue-on-error: ${{ matrix.experimental }}\n        with:\n          who: x\n",
                 GREET,
                 "continue-on-error",
+            ),
+            (
+                "      - uses: acme/greet@v1\n        timeout-minutes: 5\n        with:\n          who: x\n",
+                GREET,
+                "timeout-minutes",
             ),
             (
                 "      - uses: acme/greet@v1\n",
@@ -2263,7 +2384,7 @@ mod tests {
             ),
             (
                 "      - uses: acme/greet@v1\n",
-                "runs:\n  using: composite\n  steps: []\nunknown: 1\n",
+                "runs:\n  using: composite\n  steps: []\n  unknown: 1\n",
                 "unknown",
             ),
             (
@@ -2553,6 +2674,243 @@ mod tests {
             Some("(steps.node.outcome != 'skipped') && (success())")
         );
         assert_eq!(steps[8].action.as_ref().unwrap().state, "node");
+    }
+
+    /// card_3bf4f00d77c9: `dtolnay/rust-toolchain` sets numeric/boolean values in
+    /// step `env:` (`RUSTUP_PERMIT_COPY_RENAME: 1`), and `softprops/action-gh-release`
+    /// has an extra top-level `env:` key in `action.yml`. Both parse like GitHub,
+    /// while non-scalar `env:` values and unknown keys inside `runs:` stay refused.
+    #[test]
+    fn action_manifests_accept_scalar_env_and_extra_top_level_metadata() {
+        let rust_toolchain = "\
+name: rust-toolchain
+inputs:
+  toolchain:
+    default: stable
+    type: string
+outputs:
+  code:
+    value: 0
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      if: true
+      env:
+        RUSTUP_PERMIT_COPY_RENAME: 1
+        FLAG: true
+        EMPTY:
+      run: echo \"$RUSTUP_PERMIT_COPY_RENAME $FLAG\"
+    - uses: acme/inner@v1
+      with:
+        depth: 0
+        draft: false
+";
+        let inner = "\
+inputs:
+  depth:
+    required: true
+  draft:
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: echo \"${{ inputs.depth }} ${{ inputs.draft }}\"
+";
+        let expanded = expand(
+            "on: push\njobs:\n  build:\n    steps:\n      - uses: dtolnay/rust-toolchain@stable\n",
+            &[
+                ("dtolnay/rust-toolchain@stable", rust_toolchain),
+                ("acme/inner@v1", inner),
+            ],
+        )
+        .unwrap();
+        let step = &expanded.jobs["build"].steps[1];
+        assert_eq!(step.env["RUSTUP_PERMIT_COPY_RENAME"], "1");
+        assert_eq!(step.env["FLAG"], "true");
+        assert_eq!(step.env["EMPTY"], "");
+        assert_eq!(step.condition.as_deref(), Some("true"));
+        let nested_run = &expanded.jobs["build"].steps[3];
+        assert_eq!(nested_run.run.as_deref(), Some("echo \"0 false\""));
+
+        let gh_release = "\
+name: GH Release
+env:
+  GITHUB_TOKEN: ${{ github.token }}
+extra_metadata:
+  ignored: true
+inputs:
+  draft:
+    default: false
+runs:
+  using: node20
+  main: dist/index.js
+";
+        let expanded = expand(
+            "on: push\njobs:\n  release:\n    steps:\n      - uses: softprops/action-gh-release@v2\n        continue-on-error: true\n",
+            &[("softprops/action-gh-release@v2", gh_release)],
+        )
+        .unwrap();
+        expanded.validate_supported_actions().unwrap();
+        let main = &expanded.jobs["release"].steps[1];
+        assert_eq!(main.continue_on_error, Some(serde_json::Value::Bool(true)));
+
+        let bad_env = "\
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      env:
+        LIST: [1, 2]
+      run: echo hi
+";
+        assert!(expand(
+            "on: push\njobs:\n  build:\n    steps:\n      - uses: acme/bad@v1\n",
+            &[("acme/bad@v1", bad_env)],
+        )
+        .is_err());
+    }
+
+    /// card_3bf4f00d77c9: `continue-on-error: true` on a step calling a composite
+    /// action marks fatal inner steps `continue-on-error: true` and guards later
+    /// inner steps and outputs on their outcome so the action stops at its first
+    /// failure while the job continues. An inner step with its own
+    /// `continue-on-error: true` does not stop the rest of the action.
+    #[test]
+    fn continue_on_error_on_composite_and_javascript_actions_guards_inner_steps() {
+        let comp = "\
+outputs:
+  done:
+    value: yes
+runs:
+  using: composite
+  steps:
+    - id: first
+      shell: sh
+      run: echo one
+    - shell: sh
+      continue-on-error: true
+      run: exit 1
+    - shell: sh
+      run: echo two
+    - shell: sh
+      run: echo three
+";
+        let workflow = expand(
+            "on: push\njobs:\n  build:\n    steps:\n      - id: cov\n        uses: acme/comp@v1\n        continue-on-error: true\n      - uses: acme/comp@v1\n        continue-on-error: false\n      - run: echo after\n",
+            &[("acme/comp@v1", comp)],
+        )
+        .unwrap();
+        workflow.validate_supported_actions().unwrap();
+        let steps = &workflow.jobs["build"].steps;
+        // First call (continue-on-error: true): setup(0), first(1), soft(2), two(3), three(4), outputs(5).
+        assert_eq!(steps[1].id.as_deref(), Some("cov__first"));
+        assert_eq!(
+            steps[1].continue_on_error,
+            Some(serde_json::Value::Bool(true))
+        );
+        assert_eq!(steps[1].condition, None);
+        // Inner step with its own continue-on-error: true still guarded by `first`,
+        // but does NOT get added to the guard of step `two`.
+        assert_eq!(
+            steps[2].condition.as_deref(),
+            Some("steps.cov__first.outcome != 'failure'")
+        );
+        assert_eq!(
+            steps[2].continue_on_error,
+            Some(serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            steps[3].condition.as_deref(),
+            Some("steps.cov__first.outcome != 'failure'")
+        );
+        let two_id = steps[3]
+            .id
+            .as_deref()
+            .expect("synthesized id for fatal step");
+        assert_eq!(
+            steps[4].condition.as_deref(),
+            Some(
+                format!(
+                    "steps.cov__first.outcome != 'failure' && steps.{two_id}.outcome != 'failure'"
+                )
+                .as_str()
+            )
+        );
+        assert!(steps[5]
+            .condition
+            .as_deref()
+            .unwrap()
+            .contains(&format!("steps.{two_id}.outcome != 'failure'")));
+        // Second call (continue-on-error: false): fatal steps do NOT absorb errors.
+        assert_eq!(steps[7].continue_on_error, None);
+        assert_eq!(steps[9].continue_on_error, None);
+
+        // JavaScript action with pre/main/post and continue-on-error: true.
+        let js = expand(
+            "on: push\njobs:\n  build:\n    steps:\n      - id: node\n        uses: acme/setup@v4\n        continue-on-error: true\n        with:\n          version: '22'\n",
+            &[("acme/setup@v4", SETUP)],
+        )
+        .unwrap();
+        js.validate_supported_actions().unwrap();
+        let js_steps = &js.jobs["build"].steps;
+        let pre_id = js_steps[1].id.as_deref().expect("pre gets an id");
+        assert_eq!(
+            js_steps[1].continue_on_error,
+            Some(serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            js_steps[2].condition.as_deref(),
+            Some(format!("steps.{pre_id}.outcome != 'failure'").as_str())
+        );
+        assert_eq!(
+            js_steps[2].continue_on_error,
+            Some(serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            js_steps[3].continue_on_error,
+            Some(serde_json::Value::Bool(true))
+        );
+
+        // Nested composite inside a `continue-on-error: true` composite: a step
+        // after the nested call is guarded by the nested call's fatal step.
+        let nested_outer = "\
+runs:
+  using: composite
+  steps:
+    - uses: acme/leaf@v1
+    - shell: sh
+      run: echo after-leaf
+";
+        let nested_leaf = "\
+runs:
+  using: composite
+  steps:
+    - id: boom
+      shell: sh
+      run: exit 1
+";
+        let nested = expand(
+            "on: push\njobs:\n  build:\n    steps:\n      - uses: acme/outer@v1\n        continue-on-error: true\n",
+            &[
+                ("acme/outer@v1", nested_outer),
+                ("acme/leaf@v1", nested_leaf),
+            ],
+        )
+        .unwrap();
+        nested.validate_supported_actions().unwrap();
+        let nested_steps = &nested.jobs["build"].steps;
+        let boom_id = nested_steps[2].id.as_deref().expect("leaf step id");
+        assert!(boom_id.ends_with("__boom"), "{boom_id}");
+        assert_eq!(
+            nested_steps[2].continue_on_error,
+            Some(serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            nested_steps[3].condition.as_deref(),
+            Some(format!("steps.{boom_id}.outcome != 'failure'").as_str())
+        );
     }
 
     #[test]
