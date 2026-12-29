@@ -85,6 +85,10 @@ pub struct ListQuery {
     /// the repeated `label` key is the spelling that can.
     #[serde(default)]
     pub labels: Option<String>,
+    /// Filter to issues assigned to this milestone id. A milestone from another
+    /// repository matches no issues here, identical to a nonexistent id.
+    #[serde(default)]
+    pub milestone_id: Option<i64>,
     #[serde(flatten)]
     #[param(ignore)]
     pub pagination: PaginationParams,
@@ -408,6 +412,7 @@ pub async fn list_issues(
             &state.db,
             repo_model.id,
             state_filter,
+            params.milestone_id,
             &label_names,
             pagination.offset(),
             pagination.limit(),
@@ -437,6 +442,7 @@ pub async fn list_issues(
         &state.db,
         repo_model.id,
         state_filter,
+        params.milestone_id,
         pagination.offset(),
         pagination.limit(),
     )
@@ -1144,6 +1150,59 @@ async fn comments_with_authors(
 
 // ── Milestone handlers ──────────────────────────────────────────────────
 
+/// A milestone together with its combined open/closed item counts (issues and
+/// pull requests together, matching GitHub).
+#[derive(Serialize)]
+pub struct MilestoneResponse {
+    #[serde(flatten)]
+    pub milestone: rg_db::entities::milestone::Model,
+    pub open_issues: i64,
+    pub closed_issues: i64,
+}
+
+impl MilestoneResponse {
+    fn with_counts(
+        milestone: rg_db::entities::milestone::Model,
+        counts: rg_db::ops::milestone_ops::MilestoneCounts,
+    ) -> Self {
+        Self {
+            milestone,
+            open_issues: counts.open_issues,
+            closed_issues: counts.closed_issues,
+        }
+    }
+}
+
+async fn milestones_with_counts(
+    db: &sea_orm::DatabaseConnection,
+    repo_id: i64,
+    milestones: Vec<rg_db::entities::milestone::Model>,
+) -> Result<Vec<MilestoneResponse>, AppError> {
+    let ids: Vec<i64> = milestones.iter().map(|m| m.id).collect();
+    let counts = rg_db::ops::milestone_ops::counts_by_milestone_ids(db, repo_id, &ids)
+        .await
+        .map_err(AppError::from)?;
+    Ok(milestones
+        .into_iter()
+        .map(|m| {
+            let c = counts.get(&m.id).copied().unwrap_or_default();
+            MilestoneResponse::with_counts(m, c)
+        })
+        .collect())
+}
+
+async fn milestone_with_counts(
+    db: &sea_orm::DatabaseConnection,
+    repo_id: i64,
+    milestone: rg_db::entities::milestone::Model,
+) -> Result<MilestoneResponse, AppError> {
+    let counts = rg_db::ops::milestone_ops::counts_by_milestone_ids(db, repo_id, &[milestone.id])
+        .await
+        .map_err(AppError::from)?;
+    let c = counts.get(&milestone.id).copied().unwrap_or_default();
+    Ok(MilestoneResponse::with_counts(milestone, c))
+}
+
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ListMilestonesQuery {
@@ -1184,7 +1243,10 @@ pub async fn list_milestones(
         Err(error) => return AppError::from(error).into_response(),
     };
     match rg_db::ops::milestone_ops::list_by_repo(&state.db, repo.id, state_filter).await {
-        Ok(milestones) => (StatusCode::OK, Json(serde_json::json!(milestones))).into_response(),
+        Ok(milestones) => match milestones_with_counts(&state.db, repo.id, milestones).await {
+            Ok(milestones) => (StatusCode::OK, Json(milestones)).into_response(),
+            Err(e) => e.into_response(),
+        },
         Err(e) => AppError::from(e).into_response(),
     }
 }
@@ -1263,7 +1325,11 @@ pub async fn create_milestone(
         updated_at: sea_orm::Set(now),
     };
     match rg_db::ops::milestone_ops::create(&state.db, model).await {
-        Ok(m) => (StatusCode::CREATED, Json(serde_json::json!(m))).into_response(),
+        Ok(m) => (
+            StatusCode::CREATED,
+            Json(MilestoneResponse::with_counts(m, Default::default())),
+        )
+            .into_response(),
         // Nothing about this call can fail on the caller's account — the request
         // was fully validated above and this is a plain insert. `bad_request`
         // here turned a dead connection pool into "your milestone is malformed".
@@ -1294,7 +1360,10 @@ pub async fn get_milestone(
     // has to be the one that lives there. Without this, the route reads any
     // milestone id through whatever repo the caller can open.
     match milestone_in_repo(&state, repo.id, id).await {
-        Ok(m) => (StatusCode::OK, Json(serde_json::json!(m))).into_response(),
+        Ok(m) => match milestone_with_counts(&state.db, repo.id, m).await {
+            Ok(milestone) => (StatusCode::OK, Json(milestone)).into_response(),
+            Err(e) => e.into_response(),
+        },
         Err(e) => e.into_response(),
     }
 }
@@ -1361,7 +1430,10 @@ pub async fn update_milestone(
                     tracing::warn!(milestone_id = %milestone.id, error = %format!("{e:#}"), "failed to announce the closed milestone");
                 }
             }
-            (StatusCode::OK, Json(serde_json::json!(milestone))).into_response()
+            match milestone_with_counts(&state.db, repo.id, milestone).await {
+                Ok(milestone) => (StatusCode::OK, Json(milestone)).into_response(),
+                Err(e) => e.into_response(),
+            }
         }
         Err(e) => e.into_response(),
     }

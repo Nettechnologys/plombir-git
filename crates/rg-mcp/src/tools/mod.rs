@@ -446,6 +446,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "owner": { "type": "string", "description": "Repository owner" },
                     "repo":  { "type": "string", "description": "Repository name" },
                     "state": { "type": "string", "enum": ["open", "closed", "all"], "description": "Issue state (default open; all = every issue)" },
+                    "milestone_id": { "type": "number", "description": "Filter by milestone id (optional)" },
                     "limit": { "type": "number", "description": "Max results (default 20)" }
                 },
                 "required": ["owner", "repo"]
@@ -460,6 +461,7 @@ pub fn list_tools(_state: &AppState, req: &JsonRpcRequest) -> JsonRpcResponse {
                     "owner": { "type": "string", "description": "Repository owner" },
                     "repo":  { "type": "string", "description": "Repository name" },
                     "state": { "type": "string", "enum": ["open", "closed", "merged", "all"], "description": "Pull request state (default open; all = every pull request)" },
+                    "milestone_id": { "type": "number", "description": "Filter by milestone id (optional)" },
                     "limit": { "type": "number", "description": "Max results (default 20)" }
                 },
                 "required": ["owner", "repo"]
@@ -1542,6 +1544,9 @@ fn tool_ai_list_issues(state: &AppState, args: &Value) -> String {
     if !st.is_empty() {
         push_query(&mut qs, "state", st);
     }
+    if let Some(milestone_id) = args.get("milestone_id").and_then(|v| v.as_i64()) {
+        qs.push(format!("milestone_id={}", milestone_id));
+    }
     if let Some(limit) = args.get("limit").and_then(|v| v.as_i64()) {
         qs.push(format!("limit={}", limit));
     }
@@ -1562,6 +1567,9 @@ fn tool_ai_list_prs(state: &AppState, args: &Value) -> String {
     let st = arg_str(args, "state");
     if !st.is_empty() {
         push_query(&mut qs, "state", st);
+    }
+    if let Some(milestone_id) = args.get("milestone_id").and_then(|v| v.as_i64()) {
+        qs.push(format!("milestone_id={}", milestone_id));
     }
     if let Some(limit) = args.get("limit").and_then(|v| v.as_i64()) {
         qs.push(format!("limit={}", limit));

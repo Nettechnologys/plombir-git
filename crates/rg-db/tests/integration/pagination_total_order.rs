@@ -222,6 +222,7 @@ async fn issue_pages_partition_a_batch_filed_in_one_instant() {
             &db,
             repo.id,
             None,
+            None,
             page * PER_PAGE,
             PER_PAGE,
         )

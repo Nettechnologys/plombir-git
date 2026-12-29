@@ -5,12 +5,12 @@
   import RepoHeader from '#lib/components/RepoHeader.svelte';
   import BotBadge from '#lib/components/BotBadge.svelte';
   import ImportedBadge from '#lib/components/ImportedBadge.svelte';
-  import { pulls, repos } from '#lib/api/client.svelte';
+  import { milestones, pulls, repos } from '#lib/api/client.svelte';
   import type { RepositoryFork } from '#lib/api/repos';
   import { getUser } from '#lib/stores/auth.svelte';
   import ErrorBanner from '#lib/components/ErrorBanner.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
-  import { filterValue, leftForLastPage, listHref, pageNumber } from '#lib/utils/listAddress';
+  import { filterValue, leftForLastPage, listHref, pageNumber, positiveIntParam } from '#lib/utils/listAddress';
   import { compareHref, headLabel, parseHeadRef } from '#lib/pullHeadRef';
   import {
     LatestRepositoryRequestFence,
@@ -30,10 +30,12 @@
   let loading = $state(true);
   let error = $state('');
   let filterState = $derived(filterValue(page.url, 'state', FILTERS));
+  let filterMilestoneId = $derived(positiveIntParam(page.url, 'milestone_id'));
+  let filterMilestoneTitle = $state<string | null>(null);
   let currentPage = $derived(pageNumber(page.url));
   let totalPages = $state<number | null>(null);
   // What the list shows: an answer for another filter or page is a late one.
-  let shown = $derived(`${filterState}:${currentPage}`);
+  let shown = $derived(`${filterState}:${filterMilestoneId ?? ''}:${currentPage}`);
   let showCreate = $state(false);
   let newTitle = $state('');
   let newBody = $state('');
@@ -50,6 +52,7 @@
   let creating = $state(false);
   const pullListRequests = new LatestRepositoryResourceRequestFence<string>();
   const branchRequests = new LatestRepositoryRequestFence();
+  const milestoneTitleRequests = new LatestRepositoryResourceRequestFence<number>();
   let routeGeneration = 0;
 
   // The head of a pull request may live in a fork (card_87f9b1c97489). The
@@ -128,9 +131,36 @@
   });
 
   $effect(() => {
-    const expected = [owner, repo, filterState, currentPage] as const;
+    const expected = [owner, repo, filterState, filterMilestoneId, currentPage] as const;
     untrack(() => void loadPRs(...expected));
   });
+
+  $effect(() => {
+    const expectedOwner = owner;
+    const expectedRepo = repo;
+    const expectedMilestoneId = filterMilestoneId;
+    untrack(() => void loadMilestoneTitle(expectedOwner, expectedRepo, expectedMilestoneId));
+  });
+
+  async function loadMilestoneTitle(
+    expectedOwner: string,
+    expectedRepo: string,
+    expectedMilestoneId: number | undefined,
+  ) {
+    filterMilestoneTitle = null;
+    if (expectedMilestoneId === undefined) return;
+    const claim = milestoneTitleRequests.begin(expectedOwner, expectedRepo, expectedMilestoneId);
+    try {
+      const m = await milestones.get(expectedOwner, expectedRepo, expectedMilestoneId);
+      if (milestoneTitleRequests.owns(claim, owner, repo, filterMilestoneId)) {
+        filterMilestoneTitle = m?.title ?? null;
+      }
+    } catch {
+      if (milestoneTitleRequests.owns(claim, owner, repo, filterMilestoneId)) {
+        filterMilestoneTitle = null;
+      }
+    }
+  }
 
   function applyCreatePrefill(expectedOwner: string, expectedRepo: string, expectedRoute: number) {
     const query = page.url.searchParams;
@@ -220,8 +250,15 @@
     return routeGeneration === expectedRoute && owner === expectedOwner && repo === expectedRepo;
   }
 
-  function pageHref(number: number, filter = filterState): string {
-    return listHref(`/${owner}/${repo}/pulls`, number, { state: filter === FILTERS[0] ? undefined : filter });
+  function pageHref(
+    number: number,
+    filter = filterState,
+    milestoneId: number | undefined = filterMilestoneId,
+  ): string {
+    return listHref(`/${owner}/${repo}/pulls`, number, {
+      state: filter === FILTERS[0] ? undefined : filter,
+      milestone_id: milestoneId !== undefined ? String(milestoneId) : undefined,
+    });
   }
 
   function selectFilter(nextFilter: string) {
@@ -233,15 +270,26 @@
     expectedOwner = owner,
     expectedRepo = repo,
     expectedFilter = filterState,
+    expectedMilestoneId = filterMilestoneId,
     expectedPage = currentPage,
     expectedRoute = routeGeneration,
   ) {
     if (!isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) return;
-    const claim = pullListRequests.begin(expectedOwner, expectedRepo, `${expectedFilter}:${expectedPage}`);
+    const key = `${expectedFilter}:${expectedMilestoneId ?? ''}:${expectedPage}`;
+    const claim = pullListRequests.begin(expectedOwner, expectedRepo, key);
     try {
       loading = true;
       error = '';
-      const nextPulls = await pulls.list(expectedOwner, expectedRepo, expectedFilter, expectedPage);
+      const nextPulls = expectedMilestoneId !== undefined
+        ? await pulls.list(
+            expectedOwner,
+            expectedRepo,
+            expectedFilter,
+            expectedPage,
+            undefined,
+            expectedMilestoneId,
+          )
+        : await pulls.list(expectedOwner, expectedRepo, expectedFilter, expectedPage);
       if (
         pullListRequests.owns(claim, owner, repo, shown) &&
         isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)
@@ -335,7 +383,7 @@
       newDraft = false;
       // The new one is at the top of the first page.
       if (currentPage > 1) await goto(pageHref(1), { reset: false });
-      else await loadPRs(expectedOwner, expectedRepo, filterState, 1, expectedRoute);
+      else await loadPRs(expectedOwner, expectedRepo, filterState, filterMilestoneId, 1, expectedRoute);
     } catch (e: any) {
       if (isCurrentRoute(expectedOwner, expectedRepo, expectedRoute)) error = e.message;
     } finally {
@@ -400,6 +448,16 @@
       {t('pulls.new')}
     </button>
   </div>
+
+  {#if filterMilestoneId !== undefined}
+    <div class="milestone-filter-banner">
+      <span>{t('milestones.filtered_by', { title: filterMilestoneTitle ?? `#${filterMilestoneId}` })}</span>
+      <div class="milestone-filter-actions">
+        <a href={`/${owner}/${repo}/issues?milestone_id=${filterMilestoneId}`}>{t('milestones.view_issues')}</a>
+        <a href={pageHref(1, filterState, undefined)}>{t('milestones.clear_filter')}</a>
+      </div>
+    </div>
+  {/if}
 
   {#if showCreate}
     <div class="create-form gh-card">
@@ -542,6 +600,33 @@
     align-items: center;
     justify-content: space-between;
     margin-bottom: 16px;
+  }
+
+  .milestone-filter-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 12px;
+    margin-bottom: 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-secondary);
+    font-size: 13px;
+  }
+
+  .milestone-filter-actions {
+    display: flex;
+    gap: 12px;
+  }
+
+  .milestone-filter-actions a {
+    color: var(--accent);
+    text-decoration: none;
+  }
+
+  .milestone-filter-actions a:hover {
+    text-decoration: underline;
   }
 
   .filter-tabs {

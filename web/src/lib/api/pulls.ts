@@ -101,8 +101,10 @@ export type MergeQueueEntry = {
 export const pulls = {
   template: (owner: string, repo: string) =>
     request<{ content: string; file_name: string } | undefined>(`${repoPath(owner, repo)}/pull_request_template`),
-  list: (owner: string, repo: string, state?: string, page?: number, perPage?: number) => {
-    return request<PaginatedResponse<any>>(`${repoPath(owner, repo)}/pulls${qs({ state, page, per_page: perPage })}`);
+  list: (owner: string, repo: string, state?: string, page?: number, perPage?: number, milestoneId?: number) => {
+    return request<PaginatedResponse<any>>(
+      `${repoPath(owner, repo)}/pulls${qs({ state, page, per_page: perPage, milestone_id: milestoneId })}`,
+    );
   },
   get: (owner: string, repo: string, number: number) =>
     request<any>(`${repoPath(owner, repo)}/pulls/${number}`),

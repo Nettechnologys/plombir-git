@@ -624,10 +624,11 @@ pub async fn list_issues_paginated(
     db: &DatabaseConnection,
     repo_id: i64,
     state: Option<&str>,
+    milestone_id: Option<i64>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<Issue>, i64)> {
-    issue_ops::list_by_repo_paginated(db, repo_id, state, offset, limit).await
+    issue_ops::list_by_repo_paginated(db, repo_id, state, milestone_id, offset, limit).await
 }
 
 /// Paginated list of issues filtered by labels. Returns issues that have ALL specified labels.
@@ -637,12 +638,13 @@ pub async fn list_issues_paginated(
 /// for an intersection of two labels, got the whole of one, and nothing in the
 /// response said the condition had been weakened.
 ///
-/// The repo and state predicates live in SQL now, so `total` and the page are
-/// counted the same way — see `find_issues_with_all_labels`.
+/// The repo, state and milestone predicates live in SQL now, so `total` and the
+/// page are counted the same way — see `find_issues_with_all_labels`.
 pub async fn list_issues_filtered_by_labels(
     db: &DatabaseConnection,
     repo_id: i64,
     state: Option<&str>,
+    milestone_id: Option<i64>,
     label_names: &[String],
     offset: u64,
     limit: u64,
@@ -664,6 +666,7 @@ pub async fn list_issues_filtered_by_labels(
         repo_id,
         &required_label_ids,
         state,
+        milestone_id,
         offset,
         limit,
     )

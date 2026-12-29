@@ -108,6 +108,25 @@
     void focus.giveBack();
   }
 
+  function milestoneProgress(milestone: Milestone): { open: number; closed: number; percent: number } {
+    const open = milestone.open_issues ?? 0;
+    const closed = milestone.closed_issues ?? 0;
+    const total = open + closed;
+    return {
+      open,
+      closed,
+      percent: total > 0 ? Math.round((closed / total) * 100) : 0,
+    };
+  }
+
+  function milestoneIssuesHref(milestoneId: number): string {
+    return `/${owner}/${repo}/issues?milestone_id=${milestoneId}`;
+  }
+
+  function milestonePullsHref(milestoneId: number): string {
+    return `/${owner}/${repo}/pulls?milestone_id=${milestoneId}`;
+  }
+
   function startCreate() {
     editingId = null;
     form = emptyForm();
@@ -296,10 +315,15 @@
   {:else}
     <div class="milestone-list">
       {#each visibleMilestones as milestone (milestone.id)}
+        {@const progress = milestoneProgress(milestone)}
         <article class="milestone">
           <div class="milestone-main">
             <div class="milestone-title-row">
-              <h2>{milestone.title}</h2>
+              <h2>
+                <a class="milestone-link" href={milestoneIssuesHref(milestone.id)}>
+                  {milestone.title}
+                </a>
+              </h2>
               <span class:closed={milestone.state === 'closed'} class="state-badge">
                 {t(`milestones.${milestone.state}`, undefined, formatTranslationFallback(milestone.state))}
               </span>
@@ -307,6 +331,29 @@
             {#if milestone.description}
               <div class="milestone-description"><Markdown text={milestone.description} /></div>
             {/if}
+            <div class="milestone-progress">
+              <div
+                class="progress-bar"
+                role="progressbar"
+                aria-valuenow={progress.percent}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-label={t('milestones.progress', { percent: progress.percent })}
+              >
+                <div class="progress-fill" style={`width: ${progress.percent}%`}></div>
+              </div>
+              <div class="milestone-stats">
+                <span class="progress-percent">{t('milestones.progress', { percent: progress.percent })}</span>
+                <span>{t('milestones.open_count', { count: progress.open })}</span>
+                <span>{t('milestones.closed_count', { count: progress.closed })}</span>
+                <a class="milestone-filter-link" href={milestoneIssuesHref(milestone.id)}>
+                  {t('milestones.view_issues')}
+                </a>
+                <a class="milestone-filter-link" href={milestonePullsHref(milestone.id)}>
+                  {t('milestones.view_pulls')}
+                </a>
+              </div>
+            </div>
             <div class="milestone-meta">
               {milestone.due_date
                 ? t('milestones.due', { date: formatDate(milestone.due_date) })
@@ -348,10 +395,19 @@
   .loading, .empty { color: var(--text-secondary); text-align: center; padding: 40px; }
   .milestone-list { display: flex; flex-direction: column; gap: 10px; }
   .milestone { display: flex; justify-content: space-between; gap: 16px; border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
-  .milestone-main { min-width: 0; }
+  .milestone-main { min-width: 0; flex: 1; }
   .milestone-title-row { display: flex; align-items: center; gap: 8px; }
   .milestone h2 { margin: 0; font-size: 16px; }
+  .milestone-link { color: var(--text-primary); text-decoration: none; }
+  .milestone-link:hover { color: var(--accent); text-decoration: underline; }
   .milestone-description { margin: 8px 0; color: var(--text-secondary); }
+  .milestone-progress { margin: 10px 0 6px; max-width: 420px; }
+  .progress-bar { height: 8px; border-radius: 999px; background: var(--bg-secondary); overflow: hidden; }
+  .progress-fill { height: 100%; background: var(--fill-accent); transition: width 0.2s ease; }
+  .milestone-stats { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 6px; font-size: 12px; color: var(--text-secondary); }
+  .progress-percent { font-weight: 600; color: var(--text-primary); }
+  .milestone-filter-link { color: var(--accent); text-decoration: none; }
+  .milestone-filter-link:hover { text-decoration: underline; }
   .milestone-meta { font-size: 12px; color: var(--text-muted); }
   .state-badge { border-radius: 10px; padding: 2px 8px; font-size: 11px; background: var(--success-bg); color: var(--success-text); }
   .state-badge.closed { background: var(--neutral-bg); color: var(--text-secondary); }

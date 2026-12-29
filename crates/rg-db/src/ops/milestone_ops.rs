@@ -1,5 +1,7 @@
 //! Database operations for milestones.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use sea_orm::sea_query::Expr;
 use sea_orm::*;
@@ -9,6 +11,95 @@ use crate::entities::milestone::{
 };
 use crate::entities::{issue, pull_request};
 use crate::far_date::FarDate;
+
+/// Open and closed work items (issues and pull requests combined, matching
+/// GitHub) belonging to one milestone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MilestoneCounts {
+    pub open_issues: i64,
+    pub closed_issues: i64,
+}
+
+/// Maximum number of milestone IDs grouped into one `IN (...)` batch.
+const COUNTS_CHUNK_SIZE: usize = 500;
+
+/// Build the single SQL statement that counts open and closed issues and pull
+/// requests for `milestone_ids` in `repo_id`.
+///
+/// Each branch aggregates its own table by `milestone_id` so the `UNION ALL`
+/// produces at most two rows per milestone, with no outer derived-table sort.
+/// Pull requests in `merging` are still open (unfinished); `merged` and
+/// `closed` pull requests count as closed. `COUNT(CASE ...)` yields a native
+/// 64-bit integer on SQLite, PostgreSQL, and MySQL alike without dialect casts.
+pub fn counts_statement(backend: DbBackend, repo_id: i64, milestone_ids: &[i64]) -> Statement {
+    let id_list = milestone_ids
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT milestone_id, \
+                COUNT(CASE WHEN state = 'open' THEN 1 END) AS open_count, \
+                COUNT(CASE WHEN state = 'closed' THEN 1 END) AS closed_count \
+         FROM issues \
+         WHERE repo_id = ? AND milestone_id IN ({id_list}) \
+         GROUP BY milestone_id \
+         UNION ALL \
+         SELECT milestone_id, \
+                COUNT(CASE WHEN state IN ('open', 'merging') THEN 1 END) AS open_count, \
+                COUNT(CASE WHEN state IN ('closed', 'merged') THEN 1 END) AS closed_count \
+         FROM pull_requests \
+         WHERE repo_id = ? AND milestone_id IN ({id_list}) \
+         GROUP BY milestone_id"
+    );
+    Statement::from_sql_and_values(
+        backend,
+        crate::prepare_sql(backend, &sql),
+        vec![repo_id.into(), repo_id.into()],
+    )
+}
+
+/// Count open and closed issues + pull requests for all `milestone_ids` of
+/// `repo_id` in one query (chunked only past [`COUNTS_CHUNK_SIZE`]).
+///
+/// Milestones with no items are absent from the returned map and default to
+/// zero.
+pub async fn counts_by_milestone_ids(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    milestone_ids: &[i64],
+) -> Result<HashMap<i64, MilestoneCounts>> {
+    let mut ids: Vec<i64> = milestone_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let backend = db.get_database_backend();
+    let mut counts: HashMap<i64, MilestoneCounts> = HashMap::new();
+    for chunk in ids.chunks(COUNTS_CHUNK_SIZE) {
+        let rows = db
+            .query_all(counts_statement(backend, repo_id, chunk))
+            .await
+            .context("db: count open and closed items per milestone")?;
+        for row in rows {
+            let milestone_id: i64 = row
+                .try_get_by_index(0)
+                .context("db: decode milestone_id for milestone counts")?;
+            let open_count: i64 = row
+                .try_get_by_index(1)
+                .context("db: decode open_count for milestone counts")?;
+            let closed_count: i64 = row
+                .try_get_by_index(2)
+                .context("db: decode closed_count for milestone counts")?;
+            let entry = counts.entry(milestone_id).or_default();
+            entry.open_issues += open_count;
+            entry.closed_issues += closed_count;
+        }
+    }
+    Ok(counts)
+}
 
 /// Find a milestone by id.
 pub async fn find_by_id(db: &DatabaseConnection, id: i64) -> Result<Option<Milestone>> {

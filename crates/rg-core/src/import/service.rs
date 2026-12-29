@@ -8652,10 +8652,17 @@ mod tests {
         .unwrap();
 
         for label in [&bug, &triage] {
-            let (issue_ids, total) =
-                issue_label_ops::find_issues_with_all_labels(&db, 1, &[label.id], None, 0, 10)
-                    .await
-                    .unwrap();
+            let (issue_ids, total) = issue_label_ops::find_issues_with_all_labels(
+                &db,
+                1,
+                &[label.id],
+                None,
+                None,
+                0,
+                10,
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 total, 1,
                 "filter did not find imported label {}",
