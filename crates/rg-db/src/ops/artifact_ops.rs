@@ -75,7 +75,10 @@ pub async fn create_artifact_if_job_running(
         .await
         .context("db: lock running job for artifact publication")?;
     if locked.rows_affected != 1 {
-        let _ = transaction.rollback().await;
+        transaction
+            .rollback()
+            .await
+            .context("db: roll back stale artifact publication")?;
         return Ok(None);
     }
 
