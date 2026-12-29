@@ -3685,8 +3685,8 @@ impl PipelineRunner {
 
         let policy = rg_db::ops::ci_retention_ops::get_policy(&self.db, self.repo_id).await?;
         let effective_days = match request.retention_days {
+            Some(0) | None => policy.artifact_retention_days,
             Some(days) => policy.artifact_retention_days.min(days as i32),
-            None => policy.artifact_retention_days,
         };
         let expires_at = Some(rg_db::ops::ci_retention_ops::expires_after(effective_days));
 

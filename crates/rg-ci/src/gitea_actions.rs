@@ -2200,11 +2200,12 @@ fn parse_if_no_files_found(
     }
 }
 
-fn parse_retention_days(value: &str) -> std::result::Result<u32, String> {
+fn parse_retention_days(value: &str) -> std::result::Result<Option<u32>, String> {
     match value.trim().parse::<u32>() {
-        Ok(days) if (1..=90).contains(&days) => Ok(days),
+        Ok(0) => Ok(None),
+        Ok(days) if (1..=90).contains(&days) => Ok(Some(days)),
         _ => Err(format!(
-            "input 'retention-days' must be a whole number from 1 to 90, got `{}`",
+            "input 'retention-days' must be a whole number from 0 to 90, got `{}`",
             value.trim()
         )),
     }
@@ -2237,6 +2238,9 @@ fn validate_artifact_action_inputs(job_name: &str, index: usize, step: &GiteaSte
     let prefix = format!("{job_name}: step {} {uses}", index + 1);
     let mut errors = Vec::new();
     if is_upload(uses) {
+        if !step.with.get("path").is_some_and(|v| !v.trim().is_empty()) {
+            errors.push(format!("{prefix} requires input 'path'"));
+        }
         if let Some(value) = step.with.get("if-no-files-found") {
             if let Err(err) = parse_if_no_files_found(value) {
                 errors.push(format!("{prefix} {err}"));
@@ -4646,6 +4650,15 @@ impl GiteaWorkflow {
         // Generate stage names
         let stages: Vec<String> = (0..=max_stage).map(|i| format!("stage-{}", i)).collect();
 
+        // If any job in this workflow downloads artifacts, every job that
+        // uploads artifacts requires runner protocol 11 so its archive carries
+        // the common-directory PAX header (H4).
+        let workflow_has_download = self.jobs.values().any(|job| {
+            job.steps
+                .iter()
+                .any(|step| step.uses.as_deref().is_some_and(is_download))
+        });
+
         // Convert each job
         let mut job_configs: IndexMap<String, JobConfig> = IndexMap::new();
         for (name, job) in &self.jobs {
@@ -4663,7 +4676,7 @@ impl GiteaWorkflow {
                 variant_actions,
                 decided_actions,
                 steps,
-            } = self.build_job_script(job, &env, ctx);
+            } = self.build_job_script(job, &env, ctx, workflow_has_download);
             // What the job's steps read of the jobs it needs, and what it
             // leaves for the jobs that need it.
             let reads_env = |value: &str| {
@@ -4999,6 +5012,7 @@ impl GiteaWorkflow {
         job: &GiteaJob,
         env: &JobEnv<'_>,
         ctx: &WorkflowContext,
+        workflow_has_download: bool,
     ) -> JobTranslation {
         // GitHub's default bash invocation is fail-fast; preserving this
         // prevents a later successful step from masking an earlier failure.
@@ -5060,6 +5074,7 @@ impl GiteaWorkflow {
                     .contains(&needle.to_ascii_lowercase())
             };
             job.outputs.values().any(|v| matches_text(v))
+                || job.environment_url().is_some_and(|v| matches_text(v))
                 || job.steps.iter().any(|s| {
                     s.run.as_deref().is_some_and(matches_text)
                         || s.condition.as_deref().is_some_and(matches_text)
@@ -5068,7 +5083,48 @@ impl GiteaWorkflow {
                         || s.with.values().any(|v| matches_text(v))
                 })
         };
-        let upload_needs_protocol_11 = |step: &GiteaStep| {
+        let upload_name_is_runtime = |idx: usize, step: &GiteaStep| {
+            let Some(raw) = step.with.get("name") else {
+                return false;
+            };
+            let earlier_has_step = job.steps[..idx]
+                .iter()
+                .any(|s| s.run.is_some() || s.action.is_some());
+            let waits = |text: &str| {
+                workflow_expressions(text)
+                    .iter()
+                    .any(|key| rg_process::ci_steps::RuntimeKey::parse(key).is_some())
+            };
+            let is_open = |expression: &String| {
+                rg_process::ci_steps::RuntimeKey::parse(expression).is_some()
+                    || context_member(expression, "env").is_some_and(|name| {
+                        earlier_has_step || env.values.get(name).is_some_and(|value| waits(value))
+                    })
+            };
+            workflow_expressions(raw).into_iter().any(|expr| {
+                match context_member(&expr, "env").and_then(|name| step.env.get(name)) {
+                    Some(value) => waits(value) || workflow_expressions(value).iter().any(is_open),
+                    None => is_open(&expr),
+                }
+            })
+        };
+        // H3: an upload that still has executable steps after it must run in
+        // place so later edits, deletions or failures cannot change what it
+        // captures. A simple trailing upload stays on protocol 10.
+        let has_step_after_upload = job
+            .steps
+            .iter()
+            .rposition(|step| step.uses.as_deref().is_some_and(is_upload))
+            .is_some_and(|idx| {
+                job.steps[idx + 1..].iter().any(|later| {
+                    later.run.is_some()
+                        || later
+                            .uses
+                            .as_deref()
+                            .is_some_and(|u| !u.starts_with("actions/checkout"))
+                })
+            });
+        let upload_needs_protocol_11 = |(idx, step): (usize, &GiteaStep)| {
             let if_no_files = step
                 .with
                 .get("if-no-files-found")
@@ -5077,7 +5133,7 @@ impl GiteaWorkflow {
             let retention = step
                 .with
                 .get("retention-days")
-                .and_then(|v| parse_retention_days(v).ok());
+                .and_then(|v| parse_retention_days(v).ok().flatten());
             let overwrite = step
                 .with
                 .get("overwrite")
@@ -5097,6 +5153,7 @@ impl GiteaWorkflow {
                 let text = env.in_text(raw, &step.env);
                 !text.contains("${{") && !rg_process::kept_files::is_legacy_artifact_name(&text)
             });
+            let runtime_name = upload_name_is_runtime(idx, step);
             if_no_files != rg_process::ci_steps::IfNoFilesFound::Warn
                 || retention.is_some()
                 || overwrite
@@ -5104,13 +5161,17 @@ impl GiteaWorkflow {
                 || runs_after_fail
                 || reads_artifact_id
                 || non_legacy_name
+                || runtime_name
         };
         let use_protocol_11_artifacts = has_download
+            || (workflow_has_download && upload_count > 0)
             || upload_count > 1
+            || has_step_after_upload
             || job
                 .steps
                 .iter()
-                .filter(|step| step.uses.as_deref().is_some_and(is_upload))
+                .enumerate()
+                .filter(|(_, step)| step.uses.as_deref().is_some_and(is_upload))
                 .any(upload_needs_protocol_11);
 
         // Process steps
@@ -5278,7 +5339,7 @@ impl GiteaWorkflow {
                                 retention_days: step
                                     .with
                                     .get("retention-days")
-                                    .and_then(|v| parse_retention_days(v).ok()),
+                                    .and_then(|v| parse_retention_days(v).ok().flatten()),
                                 overwrite: step
                                     .with
                                     .get("overwrite")
@@ -13059,10 +13120,33 @@ jobs:
             .to_string();
         assert!(err.contains("name") && err.contains("pattern"), "{err}");
 
+        // retention-days: 0 is accepted as "use repository default retention" (GitHub contract).
+        let zero_retention = "on: push\njobs:\n  a:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          path: dist\n          retention-days: 0\n";
+        GiteaWorkflow::parse(zero_retention)
+            .unwrap()
+            .validate_supported_actions()
+            .unwrap();
+
+        // Missing or blank `path` on upload-artifact is refused naming job and step (M4).
+        for yml in [
+            "on: push\njobs:\n  build:\n    steps:\n      - run: echo ok\n      - uses: actions/upload-artifact@v4\n        with:\n          name: report\n          if-no-files-found: error\n",
+            "on: push\njobs:\n  build:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          name: report\n          path: '   '\n",
+        ] {
+            let err = GiteaWorkflow::parse(yml)
+                .unwrap()
+                .validate_supported_actions()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("build") && err.contains("step ") && err.contains("path"),
+                "missing path error must name job, step and path: {err}"
+            );
+        }
+
         // Out-of-range retention-days / compression-level / bad if-no-files-found / bad overwrite.
         for (input, value) in [
-            ("retention-days", "0"),
             ("retention-days", "91"),
+            ("retention-days", "-1"),
             ("if-no-files-found", "abort"),
             ("overwrite", "maybe"),
             ("include-hidden-files", "yes"),

@@ -2190,7 +2190,42 @@ async fn create_variant_jobs(
                 read_unset_as_empty(&mut context, &variant);
                 let refused =
                     built_in_actions.store_in(&mut context, rows, job_config, &variant)?;
-                if let Some((name, paths)) = promoted_upload.take() {
+                // M1 / M2: if any `BuiltIn::Artifact` in `context.actions` has
+                // a non-legacy name (e.g. from matrix expansion) or matches a
+                // promoted row upload, upgrade it in place into `BuiltIn::Upload`
+                // so it keeps its position, condition, id and runtime
+                // expressions, runs on protocol 11, and is never published twice.
+                let mut upgraded = false;
+                for action in &mut context.actions {
+                    let needs_upgrade = matches!(
+                        &action.does,
+                        rg_process::ci_steps::BuiltIn::Artifact { name, .. }
+                            if promoted_upload.is_some()
+                                || (!name.contains("${{")
+                                    && !rg_process::kept_files::is_legacy_artifact_name(name))
+                    );
+                    if needs_upgrade {
+                        if let rg_process::ci_steps::BuiltIn::Artifact {
+                            name: existing_name,
+                            paths: existing_paths,
+                        } = &action.does
+                        {
+                            let dyn_name = existing_name.clone();
+                            let dyn_paths = existing_paths.clone();
+                            action.does = rg_process::ci_steps::BuiltIn::Upload {
+                                name: dyn_name,
+                                paths: dyn_paths,
+                                if_no_files_found: Default::default(),
+                                retention_days: None,
+                                overwrite: false,
+                                include_hidden_files: true,
+                            };
+                            action.answered_before = false;
+                            upgraded = true;
+                        }
+                    }
+                }
+                if let Some((name, paths)) = promoted_upload.take().filter(|_| !upgraded) {
                     context.actions.push(rg_process::ci_steps::BuiltInAction {
                         after: job_config.steps.as_ref().map_or(0, Vec::len),
                         id: None,

@@ -474,14 +474,14 @@ pub async fn upload_artifact(
         Err(error) => return AppError::from(error).into_response(),
     };
     let effective_retention_days = match request.retention_days {
+        Some(0) | None => policy.artifact_retention_days,
         Some(days) if (1..=90).contains(&days) => policy.artifact_retention_days.min(days),
         Some(days) => {
             return AppError::bad_request(format!(
-                "retention_days must be between 1 and 90, got {days}"
+                "retention_days must be between 0 and 90, got {days}"
             ))
             .into_response();
         }
-        None => policy.artifact_retention_days,
     };
     let overwrite = request.overwrite;
 
