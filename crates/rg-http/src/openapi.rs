@@ -666,6 +666,7 @@ pub(crate) fn stamp_security(
         crate::api::runners::download_workspace,
         crate::api::runners::download_action,
         crate::api::runners::download_cache,
+        crate::api::runners::restore_cache_versioned,
         crate::api::runners::upload_cache,
         // Artifacts
         crate::api::artifacts::stage_artifact,
@@ -867,6 +868,7 @@ pub(crate) fn stamp_security(
             crate::api::packages::NpmPublishAttachment,
             crate::api::ci::WorkflowDispatchSchemaResponse,
             crate::api::ci::WorkflowDispatchWorkflowResponse,
+            crate::api::runners::CacheRestoreRequest,
             crate::api::ci::WorkflowNoteResponse,
             crate::api::ci::WorkflowDispatchInputResponse,
         )

@@ -3286,6 +3286,12 @@ pub(crate) fn build_all_routes(
             api::runners::download_cache,
             &runner_auth,
         )
+        .post_with(
+            RUNNER_TOKEN,
+            "/runners/{id}/jobs/{job_id}/cache/restore",
+            api::runners::restore_cache_versioned,
+            &runner_auth,
+        )
         .put_with(
             RUNNER_TOKEN,
             "/runners/{id}/jobs/{job_id}/cache",

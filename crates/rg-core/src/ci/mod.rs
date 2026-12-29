@@ -430,12 +430,15 @@ pub async fn needed_jobs(
 pub use rg_process::artifact_files::MAX_ARTIFACTS_PER_JOB;
 pub use rg_process::ci_steps::{
     is_a_mark, reads_too_much_of_needs, takes_an_output, NeededCalls, NeededJob,
-    ARTIFACTS_PROTOCOL, BUILT_IN_CONDITIONS_PROTOCOL, COMPOSITE_FILES_PROTOCOL, DOLLAR_PLACEHOLDER,
-    EGRESS_PROTOCOL, ENVIRONMENT_URL, JS_ACTIONS_PROTOCOL, MAX_JOB_OUTPUT_BYTES,
-    RUNNER_PROTOCOL_HEADER, SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL, STEPS_PROTOCOL,
-    TEXT_OUTPUTS_PROTOCOL,
+    ARTIFACTS_PROTOCOL, BUILT_IN_CONDITIONS_PROTOCOL, CACHES_PROTOCOL, COMPOSITE_FILES_PROTOCOL,
+    DOLLAR_PLACEHOLDER, EGRESS_PROTOCOL, ENVIRONMENT_URL, JS_ACTIONS_PROTOCOL,
+    MAX_JOB_OUTPUT_BYTES, RUNNER_PROTOCOL_HEADER, SCOPED_SECRETS_PROTOCOL, SERVICES_PROTOCOL,
+    STEPS_PROTOCOL, TEXT_OUTPUTS_PROTOCOL,
 };
-pub use rg_process::kept_files::check_actions_artifact_name;
+pub use rg_process::kept_files::{
+    cache_paths_version, check_actions_artifact_name, check_actions_cache_key,
+    check_actions_cache_restore_keys,
+};
 
 /// How an external runner names its jobs and their attempts, for the HTTP layer
 /// — see [`rg_process::ci_steps::HELD_JOBS_PROTOCOL`].
@@ -477,8 +480,8 @@ pub fn is_builtin_ci_variable(name: &str) -> bool {
 /// `github.ref_name` of a ref — `CI_REF_NAME` in its jobs. See
 /// [`rg_process::ci_condition::ref_name_short`].
 pub use rg_process::ci_condition::{
-    answered_otherwise_before, names as names_in_condition, readable_before, ref_name_short,
-    same_name,
+    answered_otherwise_before, calls_hash_files, names as names_in_condition, readable_before,
+    reads_runner_os, ref_name_short, same_name,
 };
 
 /// `github.head_ref` and `github.base_ref` of a run — `CI_HEAD_REF` and
