@@ -277,10 +277,7 @@ where
     let mut ids: Vec<i64> = Vec::with_capacity(names.len());
     for name in names {
         let Some(label) = all_labels.iter().find(|l| &l.name == name) else {
-            return Err(crate::error::not_found(format!(
-                "label '{}'",
-                name.chars().take(64).collect::<String>()
-            )));
+            return Err(crate::error::not_found("label"));
         };
         if !ids.contains(&label.id) {
             ids.push(label.id);

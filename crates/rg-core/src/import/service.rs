@@ -7727,12 +7727,24 @@ mod imported_issue_label_tests {
     #[tokio::test]
     async fn imported_pull_requests_store_labels_in_pr_labels_and_reimport_is_idempotent() {
         let db = test_db().await;
-        let bug = rg_db::ops::label_ops::create(&db, 1, "bug", "#d73a4a", None)
-            .await
-            .unwrap();
-        let urgent = rg_db::ops::label_ops::create(&db, 1, "urgent", "#e99695", None)
-            .await
-            .unwrap();
+        let bug = crate::label::service::create_label(
+            &db,
+            1,
+            "bug".to_string(),
+            "#d73a4a".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        let urgent = crate::label::service::create_label(
+            &db,
+            1,
+            "urgent".to_string(),
+            "#e99695".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
         let label_map = HashMap::from([
             ("bug".to_string(), bug.id),
             ("urgent".to_string(), urgent.id),

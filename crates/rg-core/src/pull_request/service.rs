@@ -5713,9 +5713,6 @@ pub async fn try_auto_merge(
     let pools = db.owned();
     let db = pools.read();
     let pr = get_pr(db, repo_id, number).await?;
-    if let Some(ref names) = labels {
-        crate::label::service::resolve_label_ids_not_found(db, repo_id, names).await?;
-    }
     if !pr.auto_merge_enabled {
         return Ok(AutoMergeOutcome {
             status: "disabled".into(),
@@ -8648,12 +8645,14 @@ mod number_allocation_tests {
             &db,
             repo_id,
             pr_model(repo_id, user_id, "first"),
+            None,
             gate(same_read.clone()),
         );
         let second = insert_with_repo_number_gated(
             &db,
             repo_id,
             pr_model(repo_id, user_id, "second"),
+            None,
             gate(same_read.clone()),
         );
 
@@ -8719,6 +8718,7 @@ mod number_allocation_tests {
             &db,
             repo_id,
             pr_model(repo_id, user_id, "mine"),
+            None,
             |attempt| {
                 let db = db.clone();
                 let planted = planted.clone();
