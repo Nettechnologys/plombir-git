@@ -1277,13 +1277,20 @@ async fn created_issue_masks_secrets_and_notifies_mentions() {
         .unwrap_or("")
         .contains("Plain context"));
 
-    // Mention notification delivered to @bob (matching ordinary agent comment rules).
-    rg_core::task_tracker::delivery_tracker().wait().await;
-    let bob_notifs = rg_db::entities::notification::Entity::find()
-        .filter(rg_db::entities::notification::Column::UserId.eq(f.bob_id))
-        .all(&f.db)
-        .await
-        .unwrap();
+    // Mention notification delivered asynchronously to @bob (matching ordinary agent comment rules).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut bob_notifs = Vec::new();
+    loop {
+        bob_notifs = rg_db::entities::notification::Entity::find()
+            .filter(rg_db::entities::notification::Column::UserId.eq(f.bob_id))
+            .all(&f.db)
+            .await
+            .unwrap();
+        if !bob_notifs.is_empty() || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     assert!(
         !bob_notifs.is_empty(),
         "mentioned user @bob should receive notification"
