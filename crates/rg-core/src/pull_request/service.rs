@@ -572,8 +572,17 @@ async fn link_to_agent_run(
     run_id: i64,
     pr: &PullRequest,
 ) -> std::result::Result<(), UnlinkedPullRequest> {
-    let error = match rg_db::ops::agent_run_ops::record_opened_pull_request(db, run_id, pr.id).await
-    {
+    let recorded = rg_db::ops::agent_run_ops::record_opened_pull_request(db, run_id, pr.id).await;
+    finish_link(db, run_id, pr, recorded).await
+}
+
+async fn finish_link(
+    db: &DatabaseConnection,
+    run_id: i64,
+    pr: &PullRequest,
+    recorded: Result<bool>,
+) -> std::result::Result<(), UnlinkedPullRequest> {
+    let error = match recorded {
         Ok(true) => return Ok(()),
         Ok(false) => crate::error::conflict(
             "this agent run already has its pull request, or has ended with a question",
@@ -8411,6 +8420,42 @@ mod number_allocation_tests {
         .expect("create repo row");
 
         (dir, db, user.id, repo.id)
+    }
+
+    #[tokio::test]
+    async fn an_unknown_commit_of_the_link_keeps_the_recorded_pull_request() {
+        use sea_orm::ActiveModelTrait as _;
+        let (_dir, db, bot, repo) = repo_fixture("prcommit").await;
+        let mut model = pr_model(repo, bot, "work");
+        model.number = Set(1);
+        let pr = model.insert(&db).await.unwrap();
+        let run = rg_db::entities::agent_run::ActiveModel {
+            bot_id: Set(bot),
+            repository_id: Set(repo),
+            triggered_by: Set(bot),
+            trigger_key: Set("one".into()),
+            iteration: Set(1),
+            active: Set(Some(true)),
+            status: Set("running".into()),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        assert!(
+            rg_db::ops::agent_run_ops::record_opened_pull_request(&db, run.id, pr.id)
+                .await
+                .unwrap()
+        );
+        // The database committed the pair. Only its acknowledgement was lost.
+        let lost = anyhow::anyhow!("lost acknowledgement").context(rg_db::CommitOutcomeUnknown);
+        let answer = finish_link(&db, run.id, &pr, Err(lost)).await;
+        assert!(pull_request_ops::find_by_id(&db, pr.id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(answer.is_ok());
     }
 
     fn pr_model(repo_id: i64, author_id: i64, title: &str) -> pull_request::ActiveModel {
