@@ -6,20 +6,26 @@
 //! Earlier releases (`<= v0.5.1`) wrote imported pull request label names as a
 //! JSON array in `pull_requests.labels` while normal PR writes left it `NULL`.
 //! This migration copies every name into the normalized `pr_labels` table
-//! (reusing an existing repository label by exact name, or creating one with
-//! the schema default color `#ffffff` when absent, matching import semantics).
+//! (reusing an existing repository label when the database considers the name
+//! equal to an existing row in `labels`, or creating one with the schema
+//! default color `#ffffff` when absent, matching import semantics).
 //!
 //! The old `pull_requests.labels` column is deliberately **not** dropped here:
 //! dropping a column on SQLite/MySQL rewrites the table and makes rolling back
 //! to v0.5.1 destructive. Production code stops reading and writing
 //! `pull_requests.labels` and treats `pr_labels` as the sole owner.
 //!
+//! On `down`, the current normalized labels are written back into
+//! `pull_requests.labels` before `pr_labels` is dropped. If any pull request's
+//! serialized label array exceeds the legacy column's capacity, `down` stops
+//! with an error before changing `pull_requests.labels` or dropping `pr_labels`.
+//!
 //! # Resumability
 //!
 //! Every DDL step uses `create_table_if_absent` / `create_index_if_absent`, and
-//! the backfill checks existing `labels` and `pr_labels` rows before every
-//! insert. Stopping after any statement and restarting is safe on SQLite,
-//! PostgreSQL, MySQL, and MariaDB.
+//! the backfill checks existing `labels` (using database equality) and
+//! `pr_labels` rows before every insert. Stopping after any statement and
+//! restarting is safe on SQLite, PostgreSQL, MySQL, and MariaDB.
 
 use std::collections::{HashMap, HashSet};
 
@@ -114,12 +120,203 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        // `pull_requests.labels` was never modified or removed, so dropping
-        // `pr_labels` restores the pre-migration schema cleanly.
+        if manager.has_table("pr_labels").await?
+            && manager.has_table("pull_requests").await?
+            && manager.has_column("pull_requests", "labels").await?
+        {
+            restore_legacy_pr_labels(manager).await?;
+        }
         manager
             .drop_table(Table::drop().table(PrLabels::Table).if_exists().to_owned())
             .await
     }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct LegacyColumnCapacity {
+    max_chars: Option<usize>,
+    max_bytes: Option<usize>,
+}
+
+fn parse_sqlite_declared_length(col_type: &str) -> Option<usize> {
+    let start = col_type.find('(')?;
+    let end = col_type[start + 1..].find(')')?;
+    col_type[start + 1..start + 1 + end].trim().parse().ok()
+}
+
+async fn legacy_labels_column_capacity(
+    db: &SchemaManagerConnection<'_>,
+    backend: DbBackend,
+) -> Result<LegacyColumnCapacity, DbErr> {
+    match backend {
+        DbBackend::MySql => {
+            let row = db
+                .query_one(Statement::from_string(
+                    backend,
+                    "SELECT CAST(CHARACTER_MAXIMUM_LENGTH AS SIGNED) AS max_chars, \
+                            CAST(CHARACTER_OCTET_LENGTH AS SIGNED) AS max_bytes \
+                     FROM information_schema.COLUMNS \
+                     WHERE TABLE_SCHEMA = DATABASE() \
+                       AND TABLE_NAME = 'pull_requests' \
+                       AND COLUMN_NAME = 'labels'"
+                        .to_string(),
+                ))
+                .await?;
+            let Some(row) = row else {
+                return Ok(LegacyColumnCapacity::default());
+            };
+            let max_chars = row
+                .try_get::<Option<i64>>("", "max_chars")?
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0);
+            let max_bytes = row
+                .try_get::<Option<i64>>("", "max_bytes")?
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0);
+            Ok(LegacyColumnCapacity {
+                max_chars,
+                max_bytes,
+            })
+        }
+        DbBackend::Postgres => {
+            let row = db
+                .query_one(Statement::from_string(
+                    backend,
+                    "SELECT CAST(character_maximum_length AS BIGINT) AS max_chars, \
+                            CAST(character_octet_length AS BIGINT) AS max_bytes \
+                     FROM information_schema.columns \
+                     WHERE table_schema = current_schema() \
+                       AND table_name = 'pull_requests' \
+                       AND column_name = 'labels'"
+                        .to_string(),
+                ))
+                .await?;
+            let Some(row) = row else {
+                return Ok(LegacyColumnCapacity::default());
+            };
+            let max_chars = row
+                .try_get::<Option<i64>>("", "max_chars")?
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0);
+            let max_bytes = row
+                .try_get::<Option<i64>>("", "max_bytes")?
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0);
+            Ok(LegacyColumnCapacity {
+                max_chars,
+                max_bytes,
+            })
+        }
+        DbBackend::Sqlite => {
+            let rows = db
+                .query_all(Statement::from_string(
+                    backend,
+                    "PRAGMA table_info(pull_requests)".to_string(),
+                ))
+                .await?;
+            for row in rows {
+                let name: String = row.try_get("", "name")?;
+                if name == "labels" {
+                    let col_type: String = row.try_get("", "type")?;
+                    return Ok(LegacyColumnCapacity {
+                        max_chars: parse_sqlite_declared_length(&col_type),
+                        max_bytes: None,
+                    });
+                }
+            }
+            Ok(LegacyColumnCapacity::default())
+        }
+    }
+}
+
+async fn restore_legacy_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+    let db = manager.get_connection();
+    let backend = db.get_database_backend();
+    let capacity = legacy_labels_column_capacity(db, backend).await?;
+
+    let link_rows = db
+        .query_all(Statement::from_string(
+            backend,
+            "SELECT pl.pr_id, l.name \
+             FROM pr_labels pl \
+             JOIN labels l ON l.id = pl.label_id \
+             ORDER BY pl.pr_id ASC, pl.id ASC"
+                .to_string(),
+        ))
+        .await?;
+    let mut names_by_pr: HashMap<i64, Vec<String>> = HashMap::new();
+    for row in link_rows {
+        let pr_id: i64 = row.try_get("", "pr_id")?;
+        let name: String = row.try_get("", "name")?;
+        names_by_pr.entry(pr_id).or_default().push(name);
+    }
+
+    let pr_rows = db
+        .query_all(Statement::from_string(
+            backend,
+            "SELECT id, labels FROM pull_requests ORDER BY id ASC".to_string(),
+        ))
+        .await?;
+
+    // Validate every row before executing any write so an overflow stops the
+    // rollback cleanly with both `pull_requests.labels` and `pr_labels` intact.
+    let mut updates: Vec<(i64, Option<String>)> = Vec::new();
+    for row in pr_rows {
+        let pr_id: i64 = row.try_get("", "id")?;
+        let current_legacy: Option<String> = row.try_get("", "labels")?;
+        let desired = match names_by_pr.get(&pr_id) {
+            Some(names) if !names.is_empty() => {
+                let json = serde_json::to_string(names).map_err(|error| {
+                    DbErr::Custom(format!(
+                        "cannot roll back m20261228_000075_pull_request_labels: \
+                         failed to serialize labels for pull request {pr_id}: {error}"
+                    ))
+                })?;
+                if let Some(limit) = capacity.max_chars {
+                    let chars = json.chars().count();
+                    if chars > limit {
+                        return Err(DbErr::Custom(format!(
+                            "cannot roll back m20261228_000075_pull_request_labels: \
+                             pull request {pr_id} has labels JSON of {chars} characters, \
+                             exceeding pull_requests.labels capacity of {limit} characters; \
+                             pr_labels was left intact to prevent data loss"
+                        )));
+                    }
+                }
+                if let Some(limit) = capacity.max_bytes {
+                    let bytes = json.len();
+                    if bytes > limit {
+                        return Err(DbErr::Custom(format!(
+                            "cannot roll back m20261228_000075_pull_request_labels: \
+                             pull request {pr_id} has labels JSON of {bytes} bytes, \
+                             exceeding pull_requests.labels capacity of {limit} bytes; \
+                             pr_labels was left intact to prevent data loss"
+                        )));
+                    }
+                }
+                Some(json)
+            }
+            _ => None,
+        };
+        if current_legacy != desired {
+            updates.push((pr_id, desired));
+        }
+    }
+
+    let update_sql = match backend {
+        DbBackend::Postgres => "UPDATE pull_requests SET labels = $1 WHERE id = $2",
+        _ => "UPDATE pull_requests SET labels = ? WHERE id = ?",
+    };
+    for (pr_id, desired) in updates {
+        db.execute(Statement::from_sql_and_values(
+            backend,
+            update_sql,
+            [desired.into(), pr_id.into()],
+        ))
+        .await?;
+    }
+
+    Ok(())
 }
 
 fn truncate_label_name(name: &str) -> String {
@@ -207,6 +404,15 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
         for name in names {
             let label_id = if let Some(&id) = label_ids.get(&(repo_id, name.clone())) {
                 id
+            } else if let Some(id) =
+                find_label_id_by_db_equality(db, backend, repo_id, &name).await?
+            {
+                // The database's own collation considers this name equal to an
+                // existing label in the same repository (e.g. `Bug` vs `bug` on
+                // MySQL/MariaDB). Reuse that row instead of tripping the unique
+                // constraint.
+                label_ids.insert((repo_id, name), id);
+                id
             } else {
                 let id = insert_missing_label(db, backend, repo_id, &name, now).await?;
                 label_ids.insert((repo_id, name), id);
@@ -232,6 +438,27 @@ async fn backfill_pr_labels(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     }
 
     Ok(())
+}
+
+async fn find_label_id_by_db_equality(
+    db: &SchemaManagerConnection<'_>,
+    backend: DbBackend,
+    repo_id: i64,
+    name: &str,
+) -> Result<Option<i64>, DbErr> {
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            backend,
+            match backend {
+                DbBackend::Postgres => {
+                    "SELECT id FROM labels WHERE repo_id = $1 AND name = $2 ORDER BY id ASC LIMIT 1"
+                }
+                _ => "SELECT id FROM labels WHERE repo_id = ? AND name = ? ORDER BY id ASC LIMIT 1",
+            },
+            [repo_id.into(), name.into()],
+        ))
+        .await?;
+    row.map(|row| row.try_get("", "id")).transpose()
 }
 
 async fn insert_missing_label(
@@ -263,22 +490,13 @@ async fn insert_missing_label(
     ))
     .await?;
 
-    let row = db
-        .query_one(Statement::from_sql_and_values(
-            backend,
-            match backend {
-                DbBackend::Postgres => "SELECT id FROM labels WHERE repo_id = $1 AND name = $2",
-                _ => "SELECT id FROM labels WHERE repo_id = ? AND name = ?",
-            },
-            [repo_id.into(), name.into()],
-        ))
+    find_label_id_by_db_equality(db, backend, repo_id, name)
         .await?
         .ok_or_else(|| {
             DbErr::Custom(format!(
                 "inserted missing label {name:?} in repository {repo_id}, but could not read its id"
             ))
-        })?;
-    row.try_get("", "id")
+        })
 }
 
 #[derive(DeriveIden)]

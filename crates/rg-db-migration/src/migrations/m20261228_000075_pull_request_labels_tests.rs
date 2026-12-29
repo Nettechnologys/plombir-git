@@ -74,13 +74,18 @@ async fn seed(db: &DatabaseConnection) {
     let owner = BASE;
     let repo_a = BASE;
     let repo_b = BASE + 1;
+    let repo_c = BASE + 2;
     let label_a_bug = BASE;
     let label_b_bug = BASE + 1;
+    let label_c_bug_upper = BASE + 2;
     let pr_a1 = BASE;
     let pr_a2 = BASE + 1;
     let pr_a3 = BASE + 2;
     let pr_a4 = BASE + 3;
     let pr_b1 = BASE + 4;
+    let pr_c1 = BASE + 5;
+    let pr_c2 = BASE + 6;
+    let pr_c3 = BASE + 7;
 
     let script = format!(
         r#"
@@ -91,12 +96,17 @@ async fn seed(db: &DatabaseConnection) {
         VALUES ({repo_a}, {owner}, 'prlab-a-{repo_a}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
         INSERT INTO repositories (id, owner_id, name, created_at, updated_at)
         VALUES ({repo_b}, {owner}, 'prlab-b-{repo_b}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+        INSERT INTO repositories (id, owner_id, name, created_at, updated_at)
+        VALUES ({repo_c}, {owner}, 'prlab-c-{repo_c}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
 
         INSERT INTO labels (id, repo_id, name, color, description, created_at, updated_at)
         VALUES ({label_a_bug}, {repo_a}, 'bug', '#d73a4a', 'Confirmed defect',
                 CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
         INSERT INTO labels (id, repo_id, name, color, description, created_at, updated_at)
         VALUES ({label_b_bug}, {repo_b}, 'bug', '#112233', NULL,
+                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+        INSERT INTO labels (id, repo_id, name, color, description, created_at, updated_at)
+        VALUES ({label_c_bug_upper}, {repo_c}, 'Bug', '#abcdef', 'Capitalized existing label',
                 CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
 
         INSERT INTO pull_requests (id, repo_id, number, title, state, author_id,
@@ -123,6 +133,21 @@ async fn seed(db: &DatabaseConnection) {
                                    head_branch, base_branch, labels, created_at, updated_at)
         VALUES ({pr_b1}, {repo_b}, 1, 'Repo B PR', 'open', {owner},
                 'feat-b', 'main', '["bug","shared-name"]',
+                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+        INSERT INTO pull_requests (id, repo_id, number, title, state, author_id,
+                                   head_branch, base_branch, labels, created_at, updated_at)
+        VALUES ({pr_c1}, {repo_c}, 1, 'Case mismatch against existing', 'open', {owner},
+                'feat-c1', 'main', '["bug","Bug"]',
+                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+        INSERT INTO pull_requests (id, repo_id, number, title, state, author_id,
+                                   head_branch, base_branch, labels, created_at, updated_at)
+        VALUES ({pr_c2}, {repo_c}, 2, 'Case pair first', 'open', {owner},
+                'feat-c2', 'main', '["Triage"]',
+                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+        INSERT INTO pull_requests (id, repo_id, number, title, state, author_id,
+                                   head_branch, base_branch, labels, created_at, updated_at)
+        VALUES ({pr_c3}, {repo_c}, 3, 'Case pair second', 'open', {owner},
+                'feat-c3', 'main', '["triage"]',
                 CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
         "#
     );
@@ -262,6 +287,63 @@ async fn assert_backfilled_state(db: &DatabaseConnection) {
         ]
     );
 
+    // Repo C: case-sensitivity follows the database's own collation on `labels.name`.
+    let repo_c = BASE + 2;
+    let pr_c1 = BASE + 5;
+    let pr_c2 = BASE + 6;
+    let pr_c3 = BASE + 7;
+    if db.get_database_backend() == sea_orm::DatabaseBackend::MySql {
+        // MySQL/MariaDB compare `labels.name` case-insensitively: `"bug"` reuses
+        // existing `'Bug'`, and `"triage"` reuses the newly created `'Triage'`.
+        assert_eq!(
+            scalar::<i64>(
+                db,
+                &format!("SELECT COUNT(*) FROM labels WHERE repo_id = {repo_c}")
+            )
+            .await,
+            2,
+            "case-insensitive database must reuse existing `Bug` and newly inserted `Triage`"
+        );
+        assert_eq!(
+            pr_label_pairs(db, pr_c1).await,
+            vec![("Bug".to_string(), "#abcdef".to_string())]
+        );
+        assert_eq!(
+            pr_label_pairs(db, pr_c2).await,
+            vec![("Triage".to_string(), "#ffffff".to_string())]
+        );
+        assert_eq!(
+            pr_label_pairs(db, pr_c3).await,
+            vec![("Triage".to_string(), "#ffffff".to_string())]
+        );
+    } else {
+        // SQLite/PostgreSQL compare `labels.name` case-sensitively: distinct cases
+        // stay distinct labels.
+        assert_eq!(
+            scalar::<i64>(
+                db,
+                &format!("SELECT COUNT(*) FROM labels WHERE repo_id = {repo_c}")
+            )
+            .await,
+            4
+        );
+        assert_eq!(
+            pr_label_pairs(db, pr_c1).await,
+            vec![
+                ("Bug".to_string(), "#abcdef".to_string()),
+                ("bug".to_string(), "#ffffff".to_string()),
+            ]
+        );
+        assert_eq!(
+            pr_label_pairs(db, pr_c2).await,
+            vec![("Triage".to_string(), "#ffffff".to_string())]
+        );
+        assert_eq!(
+            pr_label_pairs(db, pr_c3).await,
+            vec![("triage".to_string(), "#ffffff".to_string())]
+        );
+    }
+
     // Legacy column stays on disk untouched for safe rollback.
     assert_eq!(
         scalar::<Option<String>>(
@@ -271,6 +353,180 @@ async fn assert_backfilled_state(db: &DatabaseConnection) {
         .await
         .as_deref(),
         Some(r#"["bug","imported-only","bug","   "]"#)
+    );
+}
+
+async fn exercise_down_and_up(db: &DatabaseConnection) {
+    let owner = BASE;
+    let repo_a = BASE;
+    let pr_a1 = BASE;
+    let pr_a2 = BASE + 1;
+    let label_a_bug = BASE;
+    let pr_created_after_up = BASE + 80;
+    let label_docs = BASE + 80;
+
+    // 1. Perform post-migration edits:
+    //    - remove `bug` from pr_a1,
+    //    - clear all labels from pr_a2,
+    //    - create a brand new PR (legacy `labels = NULL`) and assign `docs` to it.
+    db.execute_unprepared(&format!(
+        "DELETE FROM pr_labels WHERE pr_id = {pr_a1} AND label_id = {label_a_bug}"
+    ))
+    .await
+    .expect("remove bug from pr_a1");
+    db.execute_unprepared(&format!("DELETE FROM pr_labels WHERE pr_id = {pr_a2}"))
+        .await
+        .expect("clear all labels from pr_a2");
+    db.execute_unprepared(&format!(
+        "INSERT INTO pull_requests (id, repo_id, number, title, state, author_id, \
+         head_branch, base_branch, labels, created_at, updated_at) \
+         VALUES ({pr_created_after_up}, {repo_a}, 80, 'Created after up', 'open', {owner}, \
+         'docs-branch', 'main', NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+    ))
+    .await
+    .expect("insert post-migration PR");
+    db.execute_unprepared(&format!(
+        "INSERT INTO labels (id, repo_id, name, color, created_at, updated_at) \
+         VALUES ({label_docs}, {repo_a}, 'docs', '#0075ca', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+    ))
+    .await
+    .expect("insert docs label");
+    db.execute_unprepared(&format!(
+        "INSERT INTO pr_labels (pr_id, label_id, created_at) \
+         VALUES ({pr_created_after_up}, {label_docs}, CURRENT_TIMESTAMP)"
+    ))
+    .await
+    .expect("attach docs label to post-migration PR");
+
+    // 2. On MySQL/MariaDB (`pull_requests.labels` is VARCHAR(255)), verify that
+    //    `down` stops before any data loss when a PR's serialized labels exceed
+    //    the column's capacity.
+    if db.get_database_backend() == sea_orm::DatabaseBackend::MySql {
+        let long_a = format!("a{}", "x".repeat(120));
+        let long_b = format!("b{}", "y".repeat(120));
+        let long_c = format!("c{}", "z".repeat(120));
+        let long_id_a = BASE + 81;
+        let long_id_b = BASE + 82;
+        let long_id_c = BASE + 83;
+        for (id, name) in [
+            (long_id_a, &long_a),
+            (long_id_b, &long_b),
+            (long_id_c, &long_c),
+        ] {
+            db.execute_unprepared(&format!(
+                "INSERT INTO labels (id, repo_id, name, color, created_at, updated_at) \
+                 VALUES ({id}, {repo_a}, '{name}', '#123456', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ))
+            .await
+            .expect("insert oversized label");
+            db.execute_unprepared(&format!(
+                "INSERT INTO pr_labels (pr_id, label_id, created_at) \
+                 VALUES ({pr_created_after_up}, {id}, CURRENT_TIMESTAMP)"
+            ))
+            .await
+            .expect("attach oversized label");
+        }
+
+        let err = super::Migration
+            .down(&SchemaManager::new(db))
+            .await
+            .expect_err("down must refuse when serialized labels exceed VARCHAR(255)");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&pr_created_after_up.to_string()) && msg.contains("255"),
+            "error must name PR id and capacity, got: {msg}"
+        );
+        assert!(
+            SchemaManager::new(db)
+                .has_table("pr_labels")
+                .await
+                .expect("check pr_labels existence"),
+            "pr_labels must remain intact after refused rollback"
+        );
+        assert_eq!(
+            pr_label_pairs(db, pr_created_after_up).await.len(),
+            4,
+            "all four labels must still be present in pr_labels"
+        );
+        assert_eq!(
+            scalar::<Option<String>>(
+                db,
+                &format!("SELECT labels FROM pull_requests WHERE id = {pr_created_after_up}")
+            )
+            .await,
+            None,
+            "legacy column must stay untouched when rollback is refused"
+        );
+
+        // Remove oversized labels so the normal down -> up round-trip can proceed.
+        db.execute_unprepared(&format!(
+            "DELETE FROM labels WHERE id IN ({long_id_a}, {long_id_b}, {long_id_c})"
+        ))
+        .await
+        .expect("clean up oversized labels");
+    }
+
+    // 3. Run `down`: must write current labels back to `pull_requests.labels`
+    //    and drop `pr_labels`.
+    super::Migration
+        .down(&SchemaManager::new(db))
+        .await
+        .expect("down must restore current labels to pull_requests.labels");
+    assert!(
+        !SchemaManager::new(db)
+            .has_table("pr_labels")
+            .await
+            .expect("check pr_labels dropped"),
+        "pr_labels table must be dropped after down"
+    );
+    assert_eq!(
+        scalar::<Option<String>>(
+            db,
+            &format!("SELECT labels FROM pull_requests WHERE id = {pr_a1}")
+        )
+        .await
+        .as_deref(),
+        Some(r#"["imported-only"]"#),
+        "removed `bug` must be gone from legacy column after down"
+    );
+    assert_eq!(
+        scalar::<Option<String>>(
+            db,
+            &format!("SELECT labels FROM pull_requests WHERE id = {pr_a2}")
+        )
+        .await,
+        None,
+        "emptied PR must clear legacy column to NULL after down"
+    );
+    assert_eq!(
+        scalar::<Option<String>>(
+            db,
+            &format!("SELECT labels FROM pull_requests WHERE id = {pr_created_after_up}")
+        )
+        .await
+        .as_deref(),
+        Some(r#"["docs"]"#),
+        "post-migration PR must carry its labels into legacy column after down"
+    );
+
+    // 4. Re-run `up`: post-migration edits must survive the round-trip intact.
+    super::Migration
+        .up(&SchemaManager::new(db))
+        .await
+        .expect("re-running up after down must restore edited labels");
+    assert_eq!(
+        pr_label_pairs(db, pr_a1).await,
+        vec![("imported-only".to_string(), "#ffffff".to_string())],
+        "removed `bug` must NOT come back after down -> up"
+    );
+    assert!(
+        pr_label_pairs(db, pr_a2).await.is_empty(),
+        "emptied PR must stay empty after down -> up"
+    );
+    assert_eq!(
+        pr_label_pairs(db, pr_created_after_up).await,
+        vec![("docs".to_string(), "#0075ca".to_string())],
+        "newly labeled PR must keep `docs` after down -> up"
     );
 }
 
@@ -286,14 +542,19 @@ async fn exercise(db: &DatabaseConnection) {
     assert_backfilled_state(db).await;
 
     // Simulate a mid-migration interruption: table, indexes, and part of the
-    // backfill are already committed, while one link and one newly created
-    // label are still missing. Restarting `up` must finish cleanly.
+    // backfill are already committed, while one link, one newly created label,
+    // and one case-variant link in repo C are still missing. Restarting `up`
+    // must finish cleanly without recreating existing labels.
     let repo_a = BASE;
     let pr_a2 = BASE + 1;
     let pr_b1 = BASE + 4;
+    let pr_c3 = BASE + 7;
     db.execute_unprepared(&format!("DELETE FROM pr_labels WHERE pr_id = {pr_b1}"))
         .await
         .expect("remove repo B links to simulate mid-backfill stop");
+    db.execute_unprepared(&format!("DELETE FROM pr_labels WHERE pr_id = {pr_c3}"))
+        .await
+        .expect("remove repo C case-variant link to simulate mid-backfill stop");
     db.execute_unprepared(&format!(
         "DELETE FROM labels WHERE repo_id = {repo_a} AND name = 'second-missing'"
     ))
@@ -301,6 +562,7 @@ async fn exercise(db: &DatabaseConnection) {
     .expect("remove one created label to simulate mid-backfill stop");
     assert_eq!(pr_label_pairs(db, pr_a2).await.len(), 1);
     assert!(pr_label_pairs(db, pr_b1).await.is_empty());
+    assert!(pr_label_pairs(db, pr_c3).await.is_empty());
 
     super::Migration
         .up(&SchemaManager::new(db))
@@ -381,6 +643,72 @@ async fn exercise(db: &DatabaseConnection) {
         .await,
         0,
         "deleting a pull request must cascade to pr_labels"
+    );
+
+    exercise_down_and_up(db).await;
+}
+
+#[tokio::test]
+async fn down_stops_before_dropping_pr_labels_when_legacy_column_capacity_is_exceeded() {
+    let temp = TempDb::new();
+    let db = rg_db::connect_with_pool(&temp.url(), rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 1)
+        .await
+        .expect("connect to throwaway SQLite database");
+
+    // Minimal schema with a bounded VARCHAR(32) legacy `pull_requests.labels`
+    // column to exercise the capacity guard deterministically on SQLite as well.
+    let setup = r#"
+        CREATE TABLE pull_requests (
+            id INTEGER PRIMARY KEY,
+            repo_id INTEGER NOT NULL,
+            labels VARCHAR(32) NULL
+        );
+        CREATE TABLE labels (
+            id INTEGER PRIMARY KEY,
+            repo_id INTEGER NOT NULL,
+            name VARCHAR(255) NOT NULL
+        );
+        CREATE TABLE pr_labels (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pr_id INTEGER NOT NULL,
+            label_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO pull_requests (id, repo_id, labels) VALUES (1, 1, '["old"]');
+        INSERT INTO pull_requests (id, repo_id, labels) VALUES (2, 1, NULL);
+        INSERT INTO labels (id, repo_id, name) VALUES (1, 1, 'short');
+        INSERT INTO labels (id, repo_id, name) VALUES (2, 1, 'aaaaaaaaaaaaaaaaaaaa');
+        INSERT INTO labels (id, repo_id, name) VALUES (3, 1, 'bbbbbbbbbbbbbbbbbbbb');
+        INSERT INTO pr_labels (pr_id, label_id, created_at) VALUES (1, 1, '2026-12-28T00:00:00Z');
+        INSERT INTO pr_labels (pr_id, label_id, created_at) VALUES (2, 2, '2026-12-28T00:00:00Z');
+        INSERT INTO pr_labels (pr_id, label_id, created_at) VALUES (2, 3, '2026-12-28T00:00:00Z');
+    "#;
+    for stmt in setup.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        db.execute_unprepared(stmt).await.expect("setup statement");
+    }
+
+    let err = super::Migration
+        .down(&SchemaManager::new(&db))
+        .await
+        .expect_err("down must abort when PR 2 labels JSON exceeds VARCHAR(32)");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("pull request 2") && msg.contains("32"),
+        "error should name PR 2 and column limit, got: {msg}"
+    );
+    assert!(
+        SchemaManager::new(&db)
+            .has_table("pr_labels")
+            .await
+            .expect("has_table"),
+        "pr_labels must NOT be dropped on refused rollback"
+    );
+    assert_eq!(
+        scalar::<Option<String>>(&db, "SELECT labels FROM pull_requests WHERE id = 1")
+            .await
+            .as_deref(),
+        Some(r#"["old"]"#),
+        "PR 1 legacy column must stay untouched because validation happens before any write"
     );
 }
 
