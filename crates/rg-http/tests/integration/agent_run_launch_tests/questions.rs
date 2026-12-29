@@ -602,6 +602,59 @@ async fn only_a_person_who_can_write_answers() {
     assert_eq!(f.last_run().await.triggered_by, writer_id);
 }
 
+/// The run of another bot, one that may write here, answers nothing: an agent does not set
+/// an agent to work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_run_of_another_bot_does_not_answer() {
+    let f = fixture().await;
+    let response = f
+        .http
+        .post(format!("{}/api/v1/users/bots", f.base))
+        .bearer_auth(&f.alice)
+        .json(&serde_json::json!({ "username": "other-agent", "display_name": "Another" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
+    let response = f
+        .http
+        .post(format!("{}/api/v1/repos/alice/app/collaborators", f.base))
+        .bearer_auth(&f.alice)
+        .json(&serde_json::json!({ "username": "other-agent", "permission": "write" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let other = rg_db::ops::user_ops::find_by_username(&f.db, "other-agent")
+        .await
+        .unwrap()
+        .unwrap();
+    let asked = f.asked(QUESTION).await;
+    let attempt_id = f.run_attempt(f.repo_id, other.id).await;
+    let grant = rg_core::auth::access_token::AgentRunGrant {
+        bot: &other,
+        repository_id: f.repo_id,
+        attempt_id,
+        write_ref_prefix: "refs/heads/agent/other-agent/",
+        timeout_secs: 1200,
+    };
+    let token = rg_core::auth::access_token::issue_for_agent_run(&f.db, grant)
+        .await
+        .unwrap()
+        .raw;
+
+    f.mcp_tool(
+        &token,
+        "comment_issue",
+        f.asking(1, "@alice-agent the new one"),
+    )
+    .await;
+    assert_eq!(f.refusals().await, ["not_a_person"]);
+    let runs = f.runs_here().await;
+    assert_eq!(runs.iter().filter(|run| run.bot_id == f.bot.id).count(), 1);
+    assert_eq!(f.shown(asked.id).await["waiting"], true);
+}
+
 /// A question that no longer says what was asked takes no answer. The bot says so, or
 /// nobody would know why nothing begins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
