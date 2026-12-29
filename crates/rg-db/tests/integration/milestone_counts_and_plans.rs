@@ -38,7 +38,7 @@ async fn explain_lines(db: &DatabaseConnection, stmt: Statement) -> Vec<String> 
     let explain_sql = match backend {
         DatabaseBackend::Sqlite => format!("EXPLAIN QUERY PLAN {}", stmt.sql),
         DatabaseBackend::Postgres => format!("EXPLAIN (ANALYZE, FORMAT TEXT) {}", stmt.sql),
-        DatabaseBackend::MySql => format!("EXPLAIN {}", stmt.sql),
+        DatabaseBackend::MySql => format!("EXPLAIN FORMAT=TREE {}", stmt.sql),
     };
     let explain = Statement::from_sql_and_values(
         backend,
@@ -48,17 +48,15 @@ async fn explain_lines(db: &DatabaseConnection, stmt: Statement) -> Vec<String> 
     let rows = db.query_all(explain).await.expect("run EXPLAIN");
     rows.iter()
         .map(|row| match backend {
-            DatabaseBackend::Sqlite => row.try_get::<String>("", "detail").unwrap_or_default(),
-            DatabaseBackend::Postgres => row.try_get_by_index::<String>(0).unwrap_or_default(),
-            DatabaseBackend::MySql => {
-                let table = row.try_get::<Option<String>>("", "table").ok().flatten().unwrap_or_default();
-                let access_type = row.try_get::<Option<String>>("", "type").ok().flatten().unwrap_or_default();
-                let possible = row.try_get::<Option<String>>("", "possible_keys").ok().flatten().unwrap_or_default();
-                let key = row.try_get::<Option<String>>("", "key").ok().flatten().unwrap_or_default();
-                let rows_est = row.try_get::<Option<i64>>("", "rows").ok().flatten().unwrap_or_default();
-                let extra = row.try_get::<Option<String>>("", "Extra").ok().flatten().unwrap_or_default();
-                format!("table={table} type={access_type} key={key} possible={possible} rows={rows_est} extra={extra}")
-            }
+            DatabaseBackend::Sqlite => row.try_get::<String>("", "detail").expect("sqlite detail"),
+            DatabaseBackend::Postgres => row.try_get_by_index::<String>(0).expect("pg explain"),
+            DatabaseBackend::MySql => row
+                .try_get_by_index::<String>(0)
+                .or_else(|_| {
+                    row.try_get_by_index::<Vec<u8>>(0)
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                })
+                .expect("mysql explain tree"),
         })
         .collect()
 }
