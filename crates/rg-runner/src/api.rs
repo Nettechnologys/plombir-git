@@ -1904,7 +1904,7 @@ pub async fn download_job_artifact(
     Ok(())
 }
 
-async fn remove_spool_if_present(path: &Path) {
+async fn remove_spool_if_present(path: &std::path::Path) {
     if let Err(error) = tokio::fs::remove_file(path).await {
         if error.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(
