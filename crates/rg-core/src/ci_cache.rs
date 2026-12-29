@@ -612,3 +612,15 @@ mod scope_tests {
         assert_ne!(main.save_versioned_hash(&v1, "k"), main.save_hash("k"));
     }
 }
+
+#[test]
+fn cache_default_branch_is_a_short_name_even_when_it_starts_with_refs() {
+    let branch = "refs/pull/1/head";
+    let main = CacheScope::for_pipeline("refs/heads/refs/pull/1/head", branch);
+    assert_eq!(main.read_scopes(), vec!["refs/heads/refs/pull/1/head"]);
+    let pr = CacheScope::for_pipeline(branch, branch);
+    assert_eq!(
+        pr.read_scopes(),
+        vec!["refs/pull/1/head", "refs/heads/refs/pull/1/head"]
+    );
+}

@@ -667,3 +667,105 @@ mod tests {
         assert_eq!(follow_hash, expected_hash(&[b"real", b"real"]));
     }
 }
+
+#[cfg(test)]
+mod cache_walk_tests {
+    use super::*;
+    #[test]
+    fn cache_hash_walk_does_not_depend_on_pattern_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["~backup", "src"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            std::fs::write(dir.path().join(name).join("lock"), name).unwrap();
+        }
+        let hash = |patterns: &[&str]| {
+            hash_files(
+                dir.path(),
+                &patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                &Stop::default(),
+            )
+            .unwrap()
+        };
+        assert!(!hash(&["~backup/lock"]).is_empty());
+        assert_eq!(
+            hash(&["~backup/**", "src/**"]),
+            hash(&["src/**", "~backup/**"])
+        );
+        assert_ne!(hash(&["src/**"]), hash(&["~backup/**", "src/**"]));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn cache_hash_walk_reports_relative_path_and_revisits_dag() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let hash = |p: &str| {
+            hash_files(
+                root,
+                &["--follow-symbolic-links".into(), p.into()],
+                &Stop::default(),
+            )
+        };
+        std::fs::create_dir(root.join("src")).unwrap();
+        let file = root.join("src/lock");
+        std::fs::write(&file, b"x").unwrap();
+        symlink("src", root.join("alt")).unwrap();
+        assert_ne!(hash("**/lock").unwrap(), hash("src/lock").unwrap());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
+        if std::fs::File::open(&file).is_err() {
+            assert!(hash("src/lock").unwrap_err().contains("src/lock"));
+        }
+        symlink("cycle", root.join("cycle")).unwrap();
+        assert!(hash("cycle").unwrap_err().contains("cycle"));
+    }
+    #[test]
+    fn cache_hash_walk_limits() {
+        let stop = Stop::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = HashState {
+            outer: Sha256::new(),
+            files: MAX_HASH_FILES,
+            bytes: MAX_HASH_BYTES,
+            visited: MAX_HASH_VISITED,
+            buf: vec![0; 4],
+            stop: &stop,
+        };
+        let path = dir.path().join("lock");
+        std::fs::write(&path, "x").unwrap();
+        let file = || std::fs::File::open(&path).unwrap();
+        assert!(state.count_visit().unwrap_err().contains("entries"));
+        assert!(state
+            .hash_regular_file(file())
+            .unwrap_err()
+            .contains("files"));
+        state.files = 0;
+        assert!(state
+            .hash_regular_file(file())
+            .unwrap_err()
+            .contains("read limit"));
+        assert!(
+            hash_files(dir.path(), &vec!["*".into(); MAX_HASH_PATTERNS + 1], &stop)
+                .unwrap_err()
+                .contains("patterns")
+        );
+        let mut left = MAX_HASH_CALLS_PER_STEP;
+        for _ in 0..MAX_HASH_CALLS_PER_STEP {
+            crate::ci_condition::evaluate_step_text_with_workspace(
+                "hashFiles('x')",
+                &std::collections::HashMap::new(),
+                dir.path(),
+                &stop,
+                &mut left,
+            )
+            .unwrap();
+        }
+        assert!(crate::ci_condition::evaluate_step_text_with_workspace(
+            "hashFiles('x')",
+            &std::collections::HashMap::new(),
+            dir.path(),
+            &stop,
+            &mut left
+        )
+        .is_err());
+    }
+}

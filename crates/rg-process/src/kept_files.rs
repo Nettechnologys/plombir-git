@@ -386,3 +386,11 @@ mod tests {
         assert_ne!(neg1, neg2);
     }
 }
+
+#[test]
+fn cache_versions_retain_negation_whitespace_and_normalize_components() {
+    let v = |p: &str| cache_paths_version(&["dir".into(), p.into()]);
+    assert_ne!(v("! target"), v("!target"));
+    assert_eq!(v("a//b"), v("a/./b"));
+    assert_eq!(v("~//.npm"), v("~/.npm"));
+}
