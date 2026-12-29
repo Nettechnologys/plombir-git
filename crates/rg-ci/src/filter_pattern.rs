@@ -53,8 +53,10 @@ impl Atom {
 
 /// One NFA state token compiled from a filter pattern.
 ///
-/// `a+` is compiled into `[Once(a), ZeroOrMore(a)]`, so every token has at most
-/// one epsilon transition (skipping to `pos + 1`) and one consuming transition.
+/// `a+` is compiled into `[Once(a), ZeroOrMore(a)]`. A segment-bounded `**/`
+/// (at start of pattern or immediately after `/`) is compiled into
+/// `[BranchSkip(2), DoubleStar, DirSlash]`, matching either zero directory
+/// segments (via the skip) or any prefix ending in `/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Token {
     /// Must match `atom` once.
@@ -67,6 +69,10 @@ enum Token {
     Star,
     /// `**` — zero or more characters including `/`.
     DoubleStar,
+    /// Epsilon branch to both `pos + 1` and `pos + 1 + skip` (used for `**/`).
+    BranchSkip(usize),
+    /// Mandatory `/` closing a `**/` directory prefix (not quantifiable by `?`/`+`).
+    DirSlash,
     /// Invalid pattern fragment: never matches any input.
     Dead,
 }
@@ -82,12 +88,21 @@ fn parse_tokens(pattern: &str) -> Result<Vec<Token>, String> {
     while let Some(&ch) = chars.get(at) {
         match ch {
             '*' if chars.get(at + 1) == Some(&'*') => {
-                tokens.push(Token::DoubleStar);
+                let starts_segment = at == 0 || chars.get(at - 1) == Some(&'/');
                 at += 2;
-                // `**` spans separators. Swallowing an optional `/` right after
-                // it makes `**/x.rs` match top-level `x.rs`, as GitHub documents.
-                if chars.get(at) == Some(&'/') {
+                while chars.get(at) == Some(&'*') {
                     at += 1;
+                }
+                if starts_segment && chars.get(at) == Some(&'/') {
+                    // `**/` at start or right after `/` matches zero or more whole
+                    // directory segments: `**/Cargo.lock` matches `Cargo.lock` and
+                    // `a/Cargo.lock`, never `not-Cargo.lock` or `a/not-Cargo.lock`.
+                    tokens.push(Token::BranchSkip(2));
+                    tokens.push(Token::DoubleStar);
+                    tokens.push(Token::DirSlash);
+                    at += 1;
+                } else {
+                    tokens.push(Token::DoubleStar);
                 }
             }
             '*' => {
@@ -308,6 +323,7 @@ fn run_nfa(input: &str, tokens: &[Token]) -> bool {
                 }
                 Some(Token::Star) if ch != '/' => next.insert(tokens, pos),
                 Some(Token::DoubleStar) => next.insert(tokens, pos),
+                Some(Token::DirSlash) if ch == '/' => next.insert(tokens, pos + 1),
                 _ => {}
             }
         }
@@ -339,16 +355,26 @@ impl States {
     }
 
     /// Add `position` and every position reachable via zero-width (epsilon)
-    /// skips (`ZeroOrOne`, `ZeroOrMore`, `Star`, `DoubleStar`).
-    fn insert(&mut self, tokens: &[Token], mut position: usize) {
-        while !self.present[position] {
-            self.present[position] = true;
-            self.positions.push(position);
-            match tokens.get(position) {
-                Some(
-                    Token::ZeroOrOne(_) | Token::ZeroOrMore(_) | Token::Star | Token::DoubleStar,
-                ) => position += 1,
-                _ => return,
+    /// skips (`ZeroOrOne`, `ZeroOrMore`, `Star`, `DoubleStar`, `BranchSkip`).
+    fn insert(&mut self, tokens: &[Token], position: usize) {
+        let mut stack = vec![position];
+        while let Some(mut pos) = stack.pop() {
+            while !self.present[pos] {
+                self.present[pos] = true;
+                self.positions.push(pos);
+                match tokens.get(pos) {
+                    Some(Token::BranchSkip(skip)) => {
+                        stack.push(pos + 1 + *skip);
+                        pos += 1;
+                    }
+                    Some(
+                        Token::ZeroOrOne(_)
+                        | Token::ZeroOrMore(_)
+                        | Token::Star
+                        | Token::DoubleStar,
+                    ) => pos += 1,
+                    _ => break,
+                }
             }
         }
     }
@@ -508,5 +534,39 @@ mod tests {
             elapsed < std::time::Duration::from_millis(100),
             "took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn double_star_slash_respects_directory_segment_boundaries() {
+        // Leading `**/`: zero or more whole directories.
+        assert!(matches("Cargo.lock", "**/Cargo.lock"));
+        assert!(matches("crates/Cargo.lock", "**/Cargo.lock"));
+        assert!(matches("a/b/c/Cargo.lock", "**/Cargo.lock"));
+        assert!(!matches("not-Cargo.lock", "**/Cargo.lock"));
+        assert!(!matches("src/fake-Cargo.lock", "**/Cargo.lock"));
+
+        // Interior `/**/`: zero or more whole directories between `a/` and `b`.
+        assert!(matches("a/b", "a/**/b"));
+        assert!(matches("a/x/b", "a/**/b"));
+        assert!(matches("a/x/y/b", "a/**/b"));
+        assert!(!matches("a/xb", "a/**/b"));
+        assert!(!matches("ax/b", "a/**/b"));
+        assert!(!matches("a/x/yb", "a/**/b"));
+
+        // `paths-ignore: ['**/README.md']` must not ignore `src/NOT_README.md`.
+        assert!(match_path_pattern("README.md", "**/README.md"));
+        assert!(match_path_pattern("docs/README.md", "**/README.md"));
+        assert!(!match_path_pattern("NOT_README.md", "**/README.md"));
+        assert!(!match_path_pattern("src/NOT_README.md", "**/README.md"));
+
+        // Non-segment `foo**/bar` still requires the `/` before `bar`.
+        assert!(matches("foo/bar", "foo**/bar"));
+        assert!(matches("foox/bar", "foo**/bar"));
+        assert!(matches("foo/x/bar", "foo**/bar"));
+        assert!(!matches("foobar", "foo**/bar"));
+
+        // Quantifier right after `**/` remains invalid.
+        assert!(validate_pattern("**/?").is_err());
+        assert!(validate_pattern("**/+").is_err());
     }
 }
