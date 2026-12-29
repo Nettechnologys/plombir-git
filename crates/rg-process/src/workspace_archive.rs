@@ -113,6 +113,8 @@ pub struct WorkspaceArchive<W: Write> {
     include_hidden: bool,
     has_files: bool,
     skipped_hidden: bool,
+    #[cfg(unix)]
+    warned_fifo: bool,
 }
 
 impl<W: Write> WorkspaceArchive<W> {
@@ -148,6 +150,8 @@ impl<W: Write> WorkspaceArchive<W> {
             include_hidden: true,
             has_files: false,
             skipped_hidden: false,
+            #[cfg(unix)]
+            warned_fifo: false,
         })
     }
 
@@ -472,6 +476,12 @@ impl<W: Write> WorkspaceArchive<W> {
                     found = true;
                 }
                 // Named, never opened: that waits for whoever writes to it.
+                FileType::Fifo if self.cache => {
+                    if !self.warned_fifo {
+                        tracing::warn!("skipping FIFOs in CI cache archive");
+                        self.warned_fifo = true;
+                    }
+                }
                 FileType::Fifo => {
                     let mut header = nameless_header(&stat, tar::EntryType::Fifo);
                     self.builder.append_data(&mut header, &path, io::empty())?;
@@ -603,7 +613,6 @@ fn nameless_header(stat: &rustix::fs::Stat, kind: tar::EntryType) -> tar::Header
 
 /// What an absolute link in a workspace may start with and stay in it: the
 /// workspace here, and in the job's container.
-#[cfg(unix)]
 fn names_of(workspace: &Path) -> [&Path; 2] {
     [workspace, Path::new(crate::ci_steps::CONTAINER_WORKSPACE)]
 }
@@ -704,7 +713,15 @@ fn unpack_part<R: Read>(
         let (unpacked, moved) = (beside.join("unpacked"), beside.join("moved"));
         std::fs::create_dir(&unpacked)?;
         std::fs::create_dir(&moved)?;
-        let from = unpack_tar_artifact(reader, &unpacked, root, MOST_CLOSED, budget, stop, cache)?;
+        let from = unpack_tar_artifact(
+            reader,
+            &unpacked,
+            root,
+            MOST_CLOSED,
+            budget,
+            stop,
+            cache.then_some(workspace.as_path()),
+        )?;
         stop.check()?;
         let laid = if into.as_os_str().is_empty() {
             from
@@ -779,7 +796,15 @@ fn unpack_portable<R: Read>(
     let lay = || {
         let unpacked = beside.join("unpacked");
         std::fs::create_dir(&unpacked)?;
-        let from = unpack_tar_artifact(reader, &unpacked, root, MOST_CLOSED, budget, stop, cache)?;
+        let from = unpack_tar_artifact(
+            reader,
+            &unpacked,
+            root,
+            MOST_CLOSED,
+            budget,
+            stop,
+            cache.then_some(workspace.as_path()),
+        )?;
         stop.check()?;
         let (target_dir, created_leaf) = ensure_portable_target_dir(&workspace, into)?;
         let saved_root_perms = if created_leaf && !into.as_os_str().is_empty() {
@@ -802,6 +827,29 @@ fn unpack_portable<R: Read>(
 }
 
 #[cfg(any(not(unix), test))]
+fn portable_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
+
+#[cfg(any(not(unix), test))]
+fn check_portable_destination(workspace: &Path, destination: &Path) -> io::Result<()> {
+    if destination.strip_prefix(workspace).is_ok_and(root_git) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot unpack into the workspace .git",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
 fn ensure_portable_target_dir(workspace: &Path, into: &Path) -> io::Result<(PathBuf, bool)> {
     let mut cur = workspace.to_path_buf();
     let mut created_leaf = false;
@@ -810,9 +858,10 @@ fn ensure_portable_target_dir(workspace: &Path, into: &Path) -> io::Result<(Path
             continue;
         };
         cur.push(part);
+        check_portable_destination(workspace, &cur)?;
         created_leaf = false;
         match std::fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if portable_link(&meta) => {
                 let resolved = match cur.canonicalize() {
                     Ok(resolved) => resolved,
                     Err(error) if is_absent(&error) => {
@@ -823,6 +872,7 @@ fn ensure_portable_target_dir(workspace: &Path, into: &Path) -> io::Result<(Path
                     }
                     Err(error) => return Err(error),
                 };
+                check_portable_destination(workspace, &resolved)?;
                 if !resolved.starts_with(workspace) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -895,7 +945,7 @@ fn lay_over_portable(
     if level > 256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "unpacked artifact directory tree is too deep",
+            "unpacked directory tree is too deep",
         ));
     }
     let _ = temporarily_open_dir(from_dir)?;
@@ -905,6 +955,7 @@ fn lay_over_portable(
         let name = entry.file_name();
         let src = from_dir.join(&name);
         let dst = to_dir.join(&name);
+        check_portable_destination(workspace, &dst)?;
         let src_meta = std::fs::symlink_metadata(&src)?;
         if src_meta.is_dir() {
             match std::fs::symlink_metadata(&dst) {
@@ -931,10 +982,10 @@ fn lay_over_portable(
                         }
                     }
                 }
-                Ok(dst_meta) if dst_meta.is_dir() => {
+                Ok(dst_meta) if dst_meta.is_dir() && !portable_link(&dst_meta) => {
                     lay_over_portable(&src, &dst, workspace, budget, stop, level + 1)?;
                 }
-                Ok(dst_meta) if dst_meta.file_type().is_symlink() => {
+                Ok(dst_meta) if portable_link(&dst_meta) => {
                     let resolved = match dst.canonicalize() {
                         Ok(resolved) => resolved,
                         Err(error) if is_absent(&error) => {
@@ -945,6 +996,7 @@ fn lay_over_portable(
                         }
                         Err(error) => return Err(error),
                     };
+                    check_portable_destination(workspace, &resolved)?;
                     if !resolved.starts_with(workspace) {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
@@ -1054,7 +1106,7 @@ fn copy_entry_within_budget(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "artifact `{}` unpacked past the {}-byte unpacked size limit",
+                    "file `{}` unpacked past the {}-byte unpacked size limit",
                     dst.display(),
                     budget.max_bytes
                 ),
@@ -1108,7 +1160,7 @@ fn ensure_dir_without_symlinks(destination: &Path, rel: &Path) -> io::Result<()>
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!(
-                        "artifact directory `{}` traverses symlink `{}`",
+                        "archive directory `{}` traverses symlink `{}`",
                         rel.display(),
                         part.to_string_lossy()
                     ),
@@ -1119,7 +1171,7 @@ fn ensure_dir_without_symlinks(destination: &Path, rel: &Path) -> io::Result<()>
                 return Err(io::Error::new(
                     io::ErrorKind::NotADirectory,
                     format!(
-                        "artifact directory `{}` collides with non-directory `{}`",
+                        "archive directory `{}` collides with non-directory `{}`",
                         rel.display(),
                         part.to_string_lossy()
                     ),
@@ -1143,8 +1195,13 @@ fn unpack_tar_artifact(
     most_closed: usize,
     budget: &mut crate::artifact_files::UnpackBudget,
     stop: &Stop,
-    cache: bool,
+    cache_workspace: Option<&Path>,
 ) -> io::Result<PathBuf> {
+    let (kind, operation) = if cache_workspace.is_some() {
+        ("cache", "cache restore")
+    } else {
+        ("artifact", "download-artifact step")
+    };
     const OPEN: u32 = 0o700;
     let reader = StoppableReader {
         inner: reader,
@@ -1169,7 +1226,7 @@ fn unpack_tar_artifact(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "artifact archive exceeds the limit of {} entries",
+                    "{kind} archive exceeds the limit of {} entries",
                     crate::artifact_files::MAX_ARCHIVE_ENTRIES
                 ),
             ));
@@ -1178,7 +1235,7 @@ fn unpack_tar_artifact(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "download-artifact step exceeds the limit of {} unpacked entries",
+                    "{operation} exceeds the limit of {} unpacked entries",
                     crate::artifact_files::MAX_DOWNLOAD_STEP_ENTRIES
                 ),
             ));
@@ -1194,13 +1251,13 @@ fn unpack_tar_artifact(
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "artifact entry `{}` escapes the destination directory",
+                    "{kind} entry `{}` escapes the destination directory",
                     raw_path.display()
                 ),
             ));
         }
         let path = plain(&raw_path);
-        if cache && root_git(&path) {
+        if cache_workspace.is_some() && root_git(&path) {
             tracing::warn!("skipping .git in CI cache archive");
             continue;
         }
@@ -1220,7 +1277,9 @@ fn unpack_tar_artifact(
         }
         if entry_type.is_symlink() {
             let target = entry.link_name()?.unwrap_or_default().into_owned();
-            if !cache {
+            if let Some(workspace) = cache_workspace {
+                check_cache_target(workspace, &path, &target)?;
+            } else {
                 check_symlink_target(&path, &target, root)?;
             }
             if entry.unpack_in(destination)? {
@@ -1234,7 +1293,7 @@ fn unpack_tar_artifact(
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "artifact `{}` would unpack past the {}-byte unpacked size limit",
+                        "{kind} `{}` would unpack past the {}-byte unpacked size limit",
                         path.display(),
                         budget.max_bytes
                     ),
@@ -1250,7 +1309,7 @@ fn unpack_tar_artifact(
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "artifact `{}` unpacked past the {}-byte unpacked size limit",
+                            "{kind} `{}` unpacked past the {}-byte unpacked size limit",
                             path.display(),
                             budget.max_bytes
                         ),
@@ -1265,7 +1324,7 @@ fn unpack_tar_artifact(
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "artifact entry `{}` has unsupported file type {:?}",
+                    "{kind} entry `{}` has unsupported file type {:?}",
                     path.display(),
                     entry_type
                 ),
@@ -1323,6 +1382,41 @@ fn unpack_tar_artifact(
 /// symlink in `workspace` obeys this rule (all `..` strictly at the front, count
 /// `<= depth`, followed only by normal components), no chain or replacement of
 /// symlinks across any number of artifacts can ever climb above `root`.
+// Cache links can name system tools or a sibling dependency store. Do not
+// dereference those targets. Compare their paths in both runner namespaces.
+fn check_cache_target(workspace: &Path, entry: &Path, target: &Path) -> io::Result<()> {
+    if target.as_os_str().is_empty() || target.to_string_lossy().contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cache symlink has an empty or NUL target",
+        ));
+    }
+    let base = entry.parent().unwrap_or(Path::new(""));
+    let mut resolved = PathBuf::new();
+    for part in workspace.join(base).join(target).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            _ => resolved.push(part),
+        }
+    }
+    if names_of(workspace)
+        .iter()
+        .any(|name| resolved.strip_prefix(name).is_ok_and(root_git))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "cache symlink `{}` points into the workspace .git",
+                entry.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn check_symlink_target(entry_path: &Path, target: &Path, root: &Path) -> io::Result<()> {
     let target_str = target.to_string_lossy();
     if target.as_os_str().is_empty() || target_str.contains('\0') {
@@ -2731,6 +2825,7 @@ mod cache_tests {
             for target in [
                 Path::new(".git"),
                 Path::new("dir/../.git/config"),
+                Path::new("/workspace/.git/config"),
                 git.as_path(),
             ] {
                 assert!(
@@ -2842,15 +2937,18 @@ mod cache_tests {
         header.set_entry_type(tar::EntryType::Fifo);
         tar.append_data(&mut header, "pipe", io::empty()).unwrap();
         let archive = tar.into_inner().unwrap();
-        assert!(unpack_cache(
+        let error = unpack_cache(
             &archive[..],
             dst.path(),
             &mut UnpackBudget::for_step(None),
-            &stop
+            &stop,
         )
         .unwrap_err()
-        .to_string()
-        .contains("cache entry"));
+        .to_string();
+        assert!(
+            error.contains("cache entry") && error.contains("unsupported"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

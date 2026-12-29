@@ -381,6 +381,10 @@ pub(crate) mod unix {
         /// in the directory. `names` are what the directory is called: a link may
         /// spell one out.
         pub(crate) fn find(&self, path: &Path, names: &[&Path]) -> Result<Found, NotFound> {
+            self.resolve(path, names, false)
+        }
+
+        fn resolve(&self, path: &Path, names: &[&Path], overlay: bool) -> Result<Found, NotFound> {
             let mut entered: Vec<Self> = Vec::new();
             let mut left: VecDeque<OsString> = VecDeque::new();
             let mut links = 0;
@@ -391,6 +395,10 @@ pub(crate) mod unix {
                         return Err(NotFound::Outside(PathBuf::from("..")));
                     }
                     continue;
+                }
+                // Check after each link expansion, including absolute links and "..".
+                if overlay && entered.is_empty() && name.eq_ignore_ascii_case(".git") {
+                    return Err(git_destination().into());
                 }
                 let here = entered.last().unwrap_or(self);
                 match here.directory(&name) {
@@ -506,6 +514,13 @@ pub(crate) mod unix {
         Ok(())
     }
 
+    fn git_destination() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot unpack into the workspace .git",
+        )
+    }
+
     fn lay_one(
         from: &Directory,
         to: &Directory,
@@ -515,6 +530,14 @@ pub(crate) mod unix {
         path: &mut PathBuf,
         level: usize,
     ) -> io::Result<()> {
+        // A link to "." can bring a nested overlay back to the workspace root.
+        if name.eq_ignore_ascii_case(".git") {
+            let here = rustix::fs::fstat(&to.0)?;
+            let workspace = rustix::fs::fstat(&root.0)?;
+            if here.st_dev == workspace.st_dev && here.st_ino == workspace.st_ino {
+                return Err(git_destination());
+            }
+        }
         let kind = FileType::from_raw_mode(from.stat(name)?.st_mode);
         if kind != FileType::Directory {
             return Ok(from.rename(name, to, name)?);
@@ -545,25 +568,27 @@ pub(crate) mod unix {
         }
         let there = match to.directory(name) {
             Ok(there) => there,
-            Err(Errno::NOTDIR | Errno::LOOP | Errno::MLINK) => match root.find(path, names) {
-                Ok(Found::Directory(there)) => there,
-                Ok(_) | Err(NotFound::Absent) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotADirectory,
-                        "it is not a directory in the workspace",
-                    ))
+            Err(Errno::NOTDIR | Errno::LOOP | Errno::MLINK) => {
+                match root.resolve(path, names, true) {
+                    Ok(Found::Directory(there)) => there,
+                    Ok(_) | Err(NotFound::Absent) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotADirectory,
+                            "it is not a directory in the workspace",
+                        ))
+                    }
+                    Err(NotFound::Outside(target)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "a link leads it out of the workspace, to `{}`",
+                                target.display()
+                            ),
+                        ))
+                    }
+                    Err(NotFound::Error(error)) => return Err(error),
                 }
-                Err(NotFound::Outside(target)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "a link leads it out of the workspace, to `{}`",
-                            target.display()
-                        ),
-                    ))
-                }
-                Err(NotFound::Error(error)) => return Err(error),
-            },
+            }
             Err(error) => return Err(error.into()),
         };
         lay_level(&directory, &there, root, names, path, level + 1)
