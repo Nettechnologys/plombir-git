@@ -81,7 +81,7 @@ pub async fn set_state(db: &impl ConnectionTrait, id: i64, state: &str) -> Resul
 
 /// Find issues by IDs (batch query using IN clause).
 /// Returns only existing issues — missing IDs are silently skipped.
-pub async fn find_by_ids(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<Issue>> {
+pub async fn find_by_ids(db: &impl ConnectionTrait, ids: &[i64]) -> Result<Vec<Issue>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
