@@ -2053,6 +2053,14 @@ struct BuiltInRun {
 }
 
 impl BuiltInRun {
+    fn schedule_save(&mut self, key: &str, paths: &[String]) {
+        if !self.saved.contains(&(
+            key.to_owned(),
+            crate::kept_files::cache_paths_version(paths),
+        )) {
+            self.taken.caches.push((key.to_owned(), paths.to_vec()));
+        }
+    }
     /// Decide the actions that stand after the first `done` steps, by what a
     /// step in their place would read, and keep in `states` what the steps after
     /// them read of them. The last one taken is the job's. One that cannot do
@@ -2368,12 +2376,7 @@ impl BuiltInRun {
                                 &format!("restored cache from restore-key '{matched_key}'"),
                             );
                             if *save_on_success {
-                                if !self.saved.contains(&(
-                                    key.clone(),
-                                    crate::kept_files::cache_paths_version(paths),
-                                )) {
-                                    self.taken.caches.push((key.clone(), paths.clone()));
-                                }
+                                self.schedule_save(key, paths);
                             }
                         }
                     }
@@ -2383,12 +2386,7 @@ impl BuiltInRun {
                         } else {
                             self.say(action, &format!("cache miss for key '{key}'"));
                             if *save_on_success && !*lookup_only {
-                                if !self.saved.contains(&(
-                                    key.clone(),
-                                    crate::kept_files::cache_paths_version(paths),
-                                )) {
-                                    self.taken.caches.push((key.clone(), paths.clone()));
-                                }
+                                self.schedule_save(key, paths);
                             }
                         }
                     }
@@ -2398,12 +2396,7 @@ impl BuiltInRun {
                         } else {
                             self.say(action, &format!("the cache was not restored: {reason}"));
                             if *save_on_success && !*lookup_only {
-                                if !self.saved.contains(&(
-                                    key.clone(),
-                                    crate::kept_files::cache_paths_version(paths),
-                                )) {
-                                    self.taken.caches.push((key.clone(), paths.clone()));
-                                }
+                                self.schedule_save(key, paths);
                             }
                         }
                     }

@@ -2743,7 +2743,7 @@ mod cache_tests {
                 let read = move |buf: &mut [u8]| {
                     if bytes.position() >= 512 {
                         if let Some(entered) = entered.take() {
-                            let _ = entered.send(());
+                            entered.send(()).unwrap();
                             go.recv().unwrap();
                         }
                     }

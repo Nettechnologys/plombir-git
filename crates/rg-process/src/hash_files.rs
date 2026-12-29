@@ -781,7 +781,7 @@ mod cache_walk_tests {
         std::fs::write(&file, b"x").unwrap();
         symlink("src", root.join("alt")).unwrap();
         assert_ne!(hash("**/lock").unwrap(), hash("src/lock").unwrap());
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::File::open(&file).is_err() {
             assert!(hash("src/lock").unwrap_err().contains("src/lock"));
         }
