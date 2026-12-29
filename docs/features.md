@@ -549,14 +549,21 @@ requests, goes to the repository it was made to, under the name that one has by 
 What the API reads from the files and commits of a repository is from the one the
 request was let in to. If that is renamed or transferred before the answer is there,
 the answer is the one its old address gives from then on: `308` to the new address for
-whoever may read it there, and `404` for everybody else. If it is the fork of a
-comparison or of a pull request's changes, the answer is `503`, and the same request
-succeeds when it is sent again.
+whoever may read it there, and `404` for everybody else. A fork is read where it is by
+then: for a comparison, for a pull request's changes and for the commits a pull request
+gets from it.
 
 A clone, a fetch, an archive and the download of a large file can take hours, and do not
 keep a repository from being renamed. One that has begun goes on from the repository it
-began with, on a server that runs on Linux. One whose repository loses its name while it
-is let in is answered as at an address without a repository.
+began with, on a server that runs on Linux; the LFS files an archive carries are looked
+up where the repository is by then. One whose repository loses its name while it is let
+in is answered as at an address without a repository.
+
+The runner in the server works from the repository its pipeline was started for, also
+when that is renamed before the pipeline ends. While the rename lasts the pipeline waits
+for up to ten minutes; one whose repository cannot be opened fails, and its jobs say why.
+An import that is started for a repository
+which gives up its name at that moment answers `503` and starts nothing.
 
 ## Tech stack
 

@@ -382,10 +382,11 @@ impl Fixture {
     /// pipeline was started.
     async fn pull_request_ci_runs(&self, number: i64) -> bool {
         let pr = self.pr(number).await;
-        rg_core::pull_request::trigger_pull_request_ci(
+        rg_core::pull_request::trigger_pull_request_ci_for_action(
             &self.db,
             &self.repo_root,
             &pr,
+            None,
             None,
             &self.state.pipeline_ci(),
             None,

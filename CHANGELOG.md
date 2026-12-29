@@ -65,11 +65,38 @@ This project records user-facing changes here. The format follows
   milestone, and whoever may write to the repository chooses it there.
 - The API answers `head_repository` of a pull request to those who may read the fork,
   and the pages name such a head as `owner:branch`.
+- An agent at work on an issue can ask a question instead of guessing. The bot posts it
+  on the issue, and the run ends as `asked`. A comment that mentions the bot answers it
+  and starts the next run, which gets the issue, the question and the answer. The checks
+  and the limits of an assignment hold for it. See "When the agent has a question" in
+  `docs/agents.md`.
+- `actions/download-artifact`, and any number of `actions/upload-artifact` in a job, also
+  between its steps and with `if: always()`. An upload takes `if-no-files-found`,
+  `retention-days`, `overwrite` and `include-hidden-files`. A job downloads what jobs of
+  the same pipeline uploaded.
+- `actions/cache` works as on GitHub: `restore-keys`, `hashFiles()`, `runner.os`,
+  `lookup-only`, `fail-on-cache-miss`, up to 16 caches in a job, and
+  `actions/cache/restore` and `actions/cache/save` on their own.
+- `on: release` starts a workflow when a release is published, with `types` choosing
+  between `published`, `created`, `released` and `prereleased`. `types` of
+  `pull_request` chooses between `opened`, `synchronize`, `reopened` and
+  `ready_for_review` (`ready_for_review` only runs workflows that ask for it, and not
+  `.plombir-git-ci.yml`). An input of `workflow_dispatch` without a `type` is a string.
+- Filters of branches, tags and paths take `?`, `+` and `[…]` as on GitHub, such as
+  `v[0-9]+.[0-9]+`.
+- `github.event.*` for the fields that `docs/gitea-actions.md` lists, and the same data in
+  the file that `$GITHUB_EVENT_PATH` names.
+- Issues and pull requests can be listed by milestone, on the pages, with `?milestone_id=`
+  in the API and by the MCP server. A milestone shows how many of its issues and pull
+  requests are open and closed.
+- `continue-on-error` on a step that uses an action, also a composite one or one within
+  another. The `action.yml` of more published actions is read: what GitHub ignores in it
+  is ignored here too.
 
 
 ### Changed
 
-- Nine migrations run on the first start. `m20261228_000001_repository_purges`
+- Twelve migrations run on the first start. `m20261228_000001_repository_purges`
   creates a table. `m20261228_000010_mirror_timed_out_passes` adds a column to
   `mirrors` and `push_mirrors`, and `m20261228_000020_pipelines_name_their_sender`
   one to `pipelines`. `m20261228_000030_later_dates_mysql` changes three date columns
@@ -79,7 +106,29 @@ This project records user-facing changes here. The format follows
   `pipeline_jobs`, with an index. `m20261228_000060_pipeline_job_turns` creates a
   table. `m20261228_000070_job_environment_url` and
   `m20261228_000071_job_in_place_of` add a column each to `pipeline_jobs`, the first
-  one with an index.
+  one with an index. `m20261228_000072_oci_upload_account` adds a column with an index to
+  `oci_upload`. `m20261228_000073_agent_run_questions` creates a table and adds two
+  columns to `agent_runs`, and `m20261229_000074_ci_cache_scope_and_key` adds columns
+  with an index to `ci_cache_entries`.
+- **Upgrade the runners right after the server.** A `plombir-git-runner` of an earlier
+  release goes on with the jobs it knows. A job that uses something new waits for a newer
+  runner, and its log says so. A new runner with an older server is not supported.
+- `actions/upload-artifact` leaves out files and directories whose names begin with a dot,
+  as on GitHub. If you upload any, such as `.next` or `.vitepress/dist`, set
+  `include-hidden-files: true`. `artifacts` of `.plombir-git-ci.yml` holds them as before.
+- An Actions cache belongs to the branch, tag or pull request whose job saved it. A job
+  reads those of its own and of the default branch. The first cache saved under a key
+  stays until it expires; a later one is not saved, and the log says so. After the upgrade
+  the first lookup of an older cache can miss.
+- In filters of a workflow `?` means that the character before it may be missing, and `+`
+  that it may repeat. Write `\?` and `\+` for the characters themselves. `**/` matches
+  zero or more complete path segments (so `**/README.md` finds `README.md` and
+  `docs/README.md`, and no longer matches inside a filename such as `myREADME.md`).
+- Publishing a release (directly or from a draft) checks tag protection rules even when
+  the tag already exists in Git; editing an already-published release does not require
+  tag permission.
+- A symlink in an artifact that leads out of the directory it is unpacked to fails the
+  step, which names it.
 - Jobs of a workflow are started and shown in the order of its file, and the variants
   of a matrix in the order GitHub gives them.
 - The server gives memory it no longer needs back to the system when it has little to
@@ -114,7 +163,7 @@ This project records user-facing changes here. The format follows
 - A workflow file that cannot be run no longer stops the other files of the event. It
   is a failed job named `CI configuration: <file>`, with the reason in its log, and the
   pipeline fails. A file only for events that GitHub has and this server does not, such
-  as `on: release`, is a skipped job instead, and the pipeline does not fail for it.
+  as `on: issues`, is a skipped job instead, and the pipeline does not fail for it.
 - Git requests that are still arriving no longer fill the disk without a limit. Past
   64 KiB each needs one of a bounded number of places, and has to keep arriving at 16
   KiB a second or so. For a push that counts from when it has its place, and one pause
@@ -241,6 +290,12 @@ This project records user-facing changes here. The format follows
   status and after auto-merge is switched off.
 - Taking migrations back on PostgreSQL is one transaction: if one of them fails, none is
   taken back.
+- A job in a container of an image with an `ENTRYPOINT` runs: its script takes the place
+  of the entrypoint, as on GitHub. An image without `sh` is named in the log of the job.
+- A push, an import or a pipeline that meets the renaming of its repository goes on where
+  it is by then. A pipeline waits up to ten minutes for that.
+- Deleting a milestone while an issue or a pull request is given to it no longer leaves
+  one that names a milestone that is gone.
 
 ### Security
 
@@ -273,8 +328,8 @@ This project records user-facing changes here. The format follows
   that is stored under another spelling of its repository.
 - What the API reads from the files and commits of a repository comes from the one the
   request was let in to. If it is renamed or transferred meanwhile, the answer is `308`
-  to its new address, or `404` to whoever may not read it there. A comparison with a
-  fork that is renamed meanwhile asks to try again.
+  to its new address, or `404` to whoever may not read it there. A fork is read where it
+  is by then.
 - A clone, a fetch, an archive or the download of a large file goes on from the
   repository it began with when that is renamed meanwhile, on a server that runs on
   Linux.

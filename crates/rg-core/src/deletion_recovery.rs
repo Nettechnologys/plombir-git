@@ -4888,7 +4888,7 @@ mod tests {
             )
             .await;
             write_file(&archive, "live cache archive");
-            rg_db::ops::ci_retention_ops::replace_cache_entry(
+            rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
                 &db,
                 repo.id,
                 &key_hash,
@@ -4897,6 +4897,8 @@ mod tests {
                 18,
                 None,
                 7,
+                None,
+                None,
             )
             .await
             .unwrap();

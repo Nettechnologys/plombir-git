@@ -90,7 +90,7 @@ pub async fn after_review_mention(
 /// Whether `text` mentions the account `username` — by the same reading of
 /// `@names` the notifications use, so code and e-mail addresses mention
 /// nobody.
-fn mentions(username: &str, text: &str) -> bool {
+pub(super) fn mentions(username: &str, text: &str) -> bool {
     crate::notification::thread::mentioned_usernames(text)
         .iter()
         .any(|name| name.eq_ignore_ascii_case(username))
@@ -108,7 +108,7 @@ fn iterable(bot: &user::Model, pr: &pull_request::Model) -> bool {
 
 /// The refusals a mention by somebody who may not start a run gets: written
 /// down, never said.
-fn said_out_loud(refusal: &Refusal) -> bool {
+pub(super) fn said_out_loud(refusal: &Refusal) -> bool {
     !matches!(refusal.reason, "not_a_person" | "assigner_cannot_write")
 }
 
@@ -268,43 +268,63 @@ async fn try_after_review_mention(
         })),
     };
     let trigger_key = format!("pr_mention:{}:{}", mention.source, speaker.bot.id);
+    let pr_id = pr.id;
     let write = pools.write();
-    let reserved = rg_db::contention::retry_transaction("record an agent run iteration", || {
-        let planned = &planned;
-        let trigger_key = &trigger_key;
-        async move {
-            let txn = write
-                .begin()
-                .await
-                .context("db: begin recording an agent run iteration")?;
-            let reserved = async {
-                // The run names the issue and the pull request as well, and MySQL
-                // comes to them first. Whoever deletes one of them has the repository
-                // by then.
-                rg_db::ops::administration_ops::lock_repository(&txn, planned.repository_id)
-                    .await?;
-                run::reserve_in(&txn, planned, issue_id, trigger_key).await
-            };
-            match reserved.await {
-                Ok(reserved) => {
-                    txn.commit()
-                        .await
-                        .context("db: commit an agent run iteration")?;
-                    Ok(reserved)
-                }
-                Err(error) => {
-                    if let Err(rollback) = txn.rollback().await {
-                        tracing::warn!(
-                            error = %format!("{rollback:#}"),
-                            "an agent run iteration could not be rolled back"
-                        );
+    let (reserved, planned) =
+        rg_db::contention::retry_transaction("record an agent run iteration", || {
+            let mut planned = planned.clone();
+            let trigger_key = &trigger_key;
+            async move {
+                let txn = write
+                    .begin()
+                    .await
+                    .context("db: begin recording an agent run iteration")?;
+                let reserved = async {
+                    // The run names the issue and the pull request as well, and MySQL
+                    // comes to them first. Whoever deletes one of them has the repository
+                    // by then.
+                    rg_db::ops::agent_profile_ops::hold_for_launch(&txn, planned.speaker.bot.id)
+                        .await?;
+                    rg_db::ops::administration_ops::lock_repository(&txn, planned.repository_id)
+                        .await?;
+                    // The owner may have lowered the limit since it was read, and another
+                    // round may have come and gone.
+                    let limit = match run::refresh_plan(&txn, launcher, &mut planned).await? {
+                        Ok(limit) => limit,
+                        Err(reason) => return Ok(Reservation::Refused(reason)),
+                    };
+                    let rounds = rg_db::ops::agent_run_ops::runs_on_pull_request(&txn, pr_id)
+                        .await?
+                        .iter()
+                        // Not this very round, whose commit went through and did not say so.
+                        .filter(|run| run.pull_request_id == Some(pr_id))
+                        .filter(|run| run.trigger_key != *trigger_key)
+                        .count() as i64;
+                    if rounds >= limit {
+                        return Ok(Reservation::Refused(iteration_limit(limit)));
                     }
-                    Err(error)
+                    run::reserve_in(&txn, &planned, issue_id, trigger_key).await
+                };
+                match reserved.await {
+                    Ok(reserved) => {
+                        txn.commit()
+                            .await
+                            .context("db: commit an agent run iteration")?;
+                        Ok((reserved, planned))
+                    }
+                    Err(error) => {
+                        if let Err(rollback) = txn.rollback().await {
+                            tracing::warn!(
+                                error = %format!("{rollback:#}"),
+                                "an agent run iteration could not be rolled back"
+                            );
+                        }
+                        Err(error)
+                    }
                 }
             }
-        }
-    })
-    .await?;
+        })
+        .await?;
     match reserved {
         Reservation::Refused(refusal) => refused(in_progress_here(read, &pr, refusal).await?).await,
         Reservation::Run { run_id, attempt_id } => {

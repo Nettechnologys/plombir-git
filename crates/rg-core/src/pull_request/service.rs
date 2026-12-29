@@ -130,7 +130,7 @@ pub async fn create_pr(
     // A missing branch is a caller error, but an unreadable repository or ref store
     // is ours: `try_get_branch_sha` preserves that distinction instead of turning both
     // into a nullable `head_sha` on a newly-created PR.
-    let fork_path = if let Some(head_repo_id) = head_repo_id {
+    let fork = if let Some(head_repo_id) = head_repo_id {
         // For fork PRs, resolve from the fork repo's git data
         let head_repo = repo_entity::Entity::find_by_id(head_repo_id)
             .one(db)
@@ -144,23 +144,24 @@ pub async fn create_pr(
                 "write access to a private head repository is required to open a pull request",
             ));
         }
-        let head_namespace = repository_namespace(db, &head_repo).await?;
-        Some(repo_root.join(format!("{head_namespace}/{}.git", head_repo.name)))
+        let held = super::fork_source::open(db, repo_root, &head_repo).await?;
+        Some(std::sync::Arc::new(held))
     } else {
         None
     };
-    let head_path = fork_path.clone().unwrap_or_else(|| target_path.clone());
+    let head_from = fork.clone();
     let branch_for_read = head_branch.clone();
     let base_for_read = base_branch.clone();
     let base_path = target_path.clone();
-    let (head_sha, base_sha) =
-        crate::blocking::run_blocking_git("read pull request branches", move || {
-            Ok((
-                crate::repo::service::try_get_branch_sha(&head_path, &branch_for_read)?,
-                crate::repo::service::try_get_branch_sha(&base_path, &base_for_read)?,
-            ))
-        })
-        .await?;
+    let read = crate::blocking::run_blocking_git("read pull request branches", move || {
+        let head_path = head_from.as_ref().map_or(&*base_path, |fork| fork.path());
+        Ok((
+            crate::repo::service::try_get_branch_sha(head_path, &branch_for_read)?,
+            crate::repo::service::try_get_branch_sha(&base_path, &base_for_read)?,
+        ))
+    })
+    .await;
+    let (head_sha, base_sha) = read?;
     let head_sha = head_sha.ok_or_else(|| {
         crate::error::invalid_request(format!("head branch '{head_branch}' not found"))
     })?;
@@ -177,10 +178,9 @@ pub async fn create_pr(
     // takes the head away. A fork may have moved since it was read; what was
     // brought over is the head.
     let held = crate::repo::objects::while_kept(repo_root, repo_id, async {
-        match &fork_path {
-            Some(fork_path) => {
-                super::held_commits::bring_from_fork(&target_path, fork_path, &head_branch, None)
-                    .await
+        match fork {
+            Some(fork) => {
+                super::held_commits::bring_from_fork(&target_path, fork, &head_branch, None).await
             }
             None => super::held_commits::PendingCommit::local(&target_path, head_sha).await,
         }
@@ -563,19 +563,42 @@ async fn end_transaction<T>(txn: DatabaseTransaction, done: Result<T>, what: &st
 /// Record that agent run `run_id` opened `pr`, or take `pr` back.
 ///
 /// Fail-closed: a pull request of an agent that the run does not name would
-/// pass the CI gate as anyone's. If the link cannot be written — another pull
-/// request of the same run won the race, or the write failed — the pull request
-/// is deleted again before anything (its `pull_request` pipeline, its
-/// webhook) has seen it, and the caller gets the error.
+/// pass the CI gate as anyone's. Take back a refused pull request before
+/// its pipeline or webhook sees it. An undecided link keeps the row and its head.
 async fn link_to_agent_run(
     db: &DatabaseConnection,
     run_id: i64,
     pr: &PullRequest,
 ) -> std::result::Result<(), UnlinkedPullRequest> {
-    let error = match rg_db::ops::agent_run_ops::record_opened_pull_request(db, run_id, pr.id).await
-    {
+    let recorded = rg_db::ops::agent_run_ops::record_opened_pull_request(db, run_id, pr.id).await;
+    finish_link(db, run_id, pr, recorded).await
+}
+
+async fn finish_link(
+    db: &DatabaseConnection,
+    run_id: i64,
+    pr: &PullRequest,
+    recorded: Result<bool>,
+) -> std::result::Result<(), UnlinkedPullRequest> {
+    let error = match recorded {
         Ok(true) => return Ok(()),
-        Ok(false) => crate::error::conflict("this agent run already has its pull request"),
+        Ok(false) => crate::error::conflict(
+            "this agent run already has its pull request, or has ended with a question",
+        ),
+        Err(error) if error.is::<rg_db::CommitOutcomeUnknown>() => {
+            // A broken connection says nothing about the link. Wait for the
+            // writer before deciding whether it is safe to remove this PR.
+            match rg_db::read_decided::<rg_db::entities::agent_run::Entity>(db, run_id).await {
+                Ok(Some(run)) if run.result_pull_request_id == Some(pr.id) => return Ok(()),
+                Ok(_) => error.context("the agent run did not record its pull request"),
+                Err(check) => {
+                    return Err(UnlinkedPullRequest {
+                        error: check.context("could not decide the agent run link"),
+                        row_is_gone: false,
+                    })
+                }
+            }
+        }
         Err(error) => error.context("record the pull request an agent run opened"),
     };
     use rg_db::ops::pull_request_ops::PrDeletion;
@@ -828,10 +851,11 @@ pub async fn list_prs_paginated(
     db: &DatabaseConnection,
     repo_id: i64,
     state: Option<&str>,
+    milestone_id: Option<i64>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<PullRequest>, i64)> {
-    pull_request_ops::list_by_repo_paginated(db, repo_id, state, offset, limit).await
+    pull_request_ops::list_by_repo_paginated(db, repo_id, state, milestone_id, offset, limit).await
 }
 
 /// Get a single PR.
@@ -886,6 +910,28 @@ async fn hold_base(
 ///
 /// `delivery_tracker` carries the watch fan-out off this call's critical path —
 /// see [`announce_pr_to_watchers`] for what `None` means.
+/// Persisted pull request together with the exact transitions performed by
+/// this update request under row lock.
+#[derive(Debug, Clone)]
+pub struct PullRequestUpdate {
+    pub pull_request: PullRequest,
+    /// `true` only when this request itself moved `state` into `"open"`.
+    pub reopened: bool,
+    /// `true` only when this request itself moved `state` into `"closed"`.
+    pub closed: bool,
+    /// `Some(true)` if this request converted the PR to draft, `Some(false)` if
+    /// this request marked it ready for review.
+    pub draft_changed: Option<bool>,
+}
+
+struct UpdateTxResult {
+    written: bool,
+    reopened: bool,
+    closed: bool,
+    draft_changed: Option<bool>,
+    before_state: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn update_pr(
     db: &impl crate::db::DbPools,
@@ -899,7 +945,46 @@ pub async fn update_pr(
     milestone_id: Option<Option<i64>>,
     actor_id: i64,
     delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
-) -> Result<PullRequest> {
+) -> Result<PullRequestUpdate> {
+    update_pr_gated(
+        db,
+        repo_root,
+        repo_id,
+        number,
+        title,
+        body,
+        state,
+        is_draft,
+        milestone_id,
+        actor_id,
+        delivery_tracker,
+        || std::future::ready(()),
+    )
+    .await
+}
+
+/// Testable boundary of [`update_pr`]: `before_write_tx` runs after all early
+/// reads and validations and immediately before entering the locked write
+/// transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_pr_gated<F, Fut>(
+    db: &impl crate::db::DbPools,
+    repo_root: &std::path::Path,
+    repo_id: i64,
+    number: i64,
+    title: Option<String>,
+    body: Option<String>,
+    state: Option<String>,
+    is_draft: Option<bool>,
+    milestone_id: Option<Option<i64>>,
+    actor_id: i64,
+    delivery_tracker: Option<&crate::task_tracker::TaskTracker>,
+    before_write_tx: F,
+) -> Result<PullRequestUpdate>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     crate::text_limits::check_optional(
         "title",
         title.as_deref(),
@@ -959,9 +1044,6 @@ pub async fn update_pr(
         Some("closed") => {
             changes.state = Set("closed".to_string());
             changes.auto_merge_enabled = Set(false);
-            if pr.closed_at.is_none() {
-                changes.closed_at = Set(Some(Utc::now()));
-            }
         }
         // Not by hand: a merged pull request names the commit it became.
         Some(other) => {
@@ -980,39 +1062,79 @@ pub async fn update_pr(
     } else {
         None
     };
+
+    before_write_tx().await;
+
     // What is allowed was judged by the state read above, so it is written only
-    // while that is still the state.
+    // while that is still the state. Lock the PR row first so `reopened`,
+    // `closed`, and `draft_changed` reflect the exact transition made by this
+    // request rather than a stale pre-read snapshot.
     let judged_by = (state.is_some() || is_draft.is_some()).then_some(pr.state.as_str());
-    let written = match milestone_id.flatten() {
-        None => pull_request_ops::change(db, pr.id, judged_by, changes).await?,
-        Some(milestone) => {
-            rg_db::contention::retry_transaction("put a pull request into a milestone", || {
-                let changes = changes.clone();
-                async move {
-                    let txn = db.begin().await.context("db: begin transaction")?;
-                    let written = async {
-                        hold_milestone(&txn, Some(milestone)).await?;
-                        pull_request_ops::change(&txn, pr.id, judged_by, changes).await
-                    }
-                    .await;
-                    end_transaction(txn, written, "pull request update").await
+    let milestone_to_hold = milestone_id.flatten();
+    let state_ref = state.as_deref();
+    let write_db = pools.write();
+    let tx_result = rg_db::contention::retry_transaction("update pull request", || {
+        let changes = changes.clone();
+        async move {
+            let txn = write_db.begin().await.context("db: begin transaction")?;
+            let outcome = async {
+                hold_milestone(&txn, milestone_to_hold).await?;
+                let Some(current) = pull_request_ops::lock_by_id_for_update(&txn, pr.id).await?
+                else {
+                    return Err(NotFound::new("pull request").into());
+                };
+                if judged_by.is_some_and(|expected| current.state != expected) {
+                    return Ok(UpdateTxResult {
+                        written: false,
+                        reopened: false,
+                        closed: false,
+                        draft_changed: None,
+                        before_state: current.state,
+                    });
                 }
-            })
-            .await?
+                let mut changes = changes;
+                if state_ref == Some("closed") && current.closed_at.is_none() {
+                    changes.closed_at = Set(Some(Utc::now()));
+                }
+                let before_state = current.state;
+                let before_is_draft = current.is_draft;
+                let changed = pull_request_ops::change(&txn, pr.id, judged_by, changes).await?;
+                if !changed {
+                    return Ok(UpdateTxResult {
+                        written: false,
+                        reopened: false,
+                        closed: false,
+                        draft_changed: None,
+                        before_state,
+                    });
+                }
+                let reopened = state_ref == Some("open") && before_state != "open";
+                let closed = state_ref == Some("closed") && before_state != "closed";
+                let draft_changed = is_draft.filter(|&d| d != before_is_draft);
+                Ok(UpdateTxResult {
+                    written: true,
+                    reopened,
+                    closed,
+                    draft_changed,
+                    before_state,
+                })
+            }
+            .await;
+            end_transaction(txn, outcome, "pull request update").await
         }
-    };
+    })
+    .await?;
     drop(base);
     let mut updated = pull_request_ops::find_by_id(db, pr.id)
         .await?
         .ok_or_else(|| NotFound::new("pull request"))?;
-    if !written {
+    if !tx_result.written {
         return Err(crate::error::conflict(format!(
             "the pull request became `{}` while it was being changed; look at it and try again",
             updated.state
         )));
     }
-    let new_state = state.filter(|state| *state != pr.state);
-    if new_state.as_deref() == Some("open") {
+    if tx_result.reopened {
         match super::held_commits::follow_opened(db, repo_root, pr.id).await {
             // At its tip already, but not always by this call: a push finds it as soon as it
             // is open.
@@ -1044,7 +1166,7 @@ pub async fn update_pr(
             ),
         }
     }
-    if let Some(is_draft) = is_draft.filter(|draft| *draft != pr.is_draft) {
+    if let Some(is_draft) = tx_result.draft_changed {
         let event_type = if is_draft {
             "pull_request_converted_to_draft"
         } else {
@@ -1071,8 +1193,9 @@ pub async fn update_pr(
             );
         }
     }
-    if let Some(new_state) = new_state {
-        let closed = new_state == "closed";
+    if tx_result.reopened || tx_result.closed {
+        let closed = tx_result.closed;
+        let new_state = if closed { "closed" } else { "open" };
         // Everything from here on tells of a transition that is persisted: a
         // failed write must not announce a close, nor cancel its CI.
         if closed {
@@ -1106,7 +1229,7 @@ pub async fn update_pr(
             Some(actor_id),
             event_type,
             None,
-            serde_json::json!({"from": pr.state, "to": new_state}),
+            serde_json::json!({"from": tx_result.before_state, "to": new_state}),
         )
         .await
         {
@@ -1132,7 +1255,12 @@ pub async fn update_pr(
             super::ci::cancel_pull_request_ci(db, &updated, "pull request left `open`").await;
         }
     }
-    Ok(updated)
+    Ok(PullRequestUpdate {
+        pull_request: updated,
+        reopened: tx_result.reopened,
+        closed: tx_result.closed,
+        draft_changed: tx_result.draft_changed,
+    })
 }
 
 // ── Diff ────────────────────────────────────────────────────────────────
@@ -1318,6 +1446,10 @@ pub async fn compute_diff(
         Some(_) => Some(crate::repo::objects::keep(repo_root, pr.repo_id).await?),
         None => None,
     };
+    let fork = match &fork {
+        Some(fork) => Some(super::fork_source::open(db, repo_root, fork).await?),
+        None => None,
+    };
     let diff = crate::blocking::change_repository("diffing a pull request", move || {
         if !base_repo_path.exists() {
             bail!("repository path does not exist: {:?}", base_repo_path);
@@ -1335,8 +1467,10 @@ pub async fn compute_diff(
         if let Some(diff) = settled_diff(&base_repo_path, &pr)? {
             return Ok((diff, None));
         }
+        // The name of a fork is for the key alone.
+        let head_from = fork.as_ref().map_or(&*head_repo_path, |fork| fork.path());
         require_pull_request_branch(&base_repo_path, "base", &pr.base_branch)?;
-        require_pull_request_branch(&head_repo_path, "head", &pr.head_branch)?;
+        require_pull_request_branch(head_from, "head", &pr.head_branch)?;
         // Resolve the current refs even when the review is pinned to an older
         // head SHA. A deleted or rewritten branch must never reuse old output.
         let key = DiffCacheKey {
@@ -1345,7 +1479,7 @@ pub async fn compute_diff(
             base_branch: pr.base_branch.clone(),
             head_branch: pr.head_branch.clone(),
             base_sha: get_ref_sha(&base_repo_path, &pr.base_branch)?,
-            head_sha: get_ref_sha(&head_repo_path, &pr.head_branch)?,
+            head_sha: get_ref_sha(head_from, &pr.head_branch)?,
             reviewed_head_sha: pr.head_sha.clone(),
         };
         if let Some(diff) = pr_diff_cache()
@@ -1364,15 +1498,9 @@ pub async fn compute_diff(
                 let git = rg_git::cli_gateway::global_gateway()
                     .as_ref()
                     .map_err(|e| anyhow::anyhow!("{}", e))?;
-                run_fork_fetch(
-                    git,
-                    &head_repo_path,
-                    &fetch_ref,
-                    scratch.name(),
-                    &base_repo_path,
-                )?
-                .ensure_success()
-                .context("failed to fetch pull request head branch")?;
+                run_fork_fetch(git, head_from, &fetch_ref, scratch.name(), &base_repo_path)?
+                    .ensure_success()
+                    .context("failed to fetch pull request head branch")?;
                 compute_cross_repo_diff(&base_repo_path, &pr.base_branch, scratch.name(), &pr)
             })();
             drop(scratch);
@@ -1387,14 +1515,13 @@ pub async fn compute_diff(
         // the uncached implementation always could.
         let stands = get_ref_sha(&base_repo_path, &pr.base_branch).ok().as_ref()
             == Some(&key.base_sha)
-            && get_ref_sha(&head_repo_path, &pr.head_branch).ok().as_ref() == Some(&key.head_sha);
+            && get_ref_sha(head_from, &pr.head_branch).ok().as_ref() == Some(&key.head_sha);
         Ok((diff, stands.then_some(key)))
     });
     let read = match objects {
         Some(objects) => objects.scope(diff).await,
         None => diff.await,
     };
-    super::fork_source::still_in_place(db, fork.as_deref()).await?;
     let (diff, key) = read?;
     if let Some(key) = key {
         pr_diff_cache()
@@ -1948,12 +2075,18 @@ pub async fn compare_branches(
         true => None,
         false => Some(crate::repo::objects::keep(repo_root, base_repo.id).await?),
     };
+    let fork = match fork {
+        Some(fork) => Some(super::fork_source::open(db, repo_root, fork).await?),
+        None => None,
+    };
     let comparison = crate::blocking::change_repository("comparing branches", move || {
+        // The name of a fork is for the key alone.
+        let head_from = fork.as_ref().map_or(&*head_path, |fork| fork.path());
         let resolve_head = |name: &str| {
             if same_repo {
-                resolve_compared_rev(&head_path, name)
+                resolve_compared_rev(head_from, name)
             } else {
-                crate::repo::service::try_get_branch_sha(&head_path, name)
+                crate::repo::service::try_get_branch_sha(head_from, name)
             }
         };
         let base_sha = resolve_compared_rev(&base_path, &base)?
@@ -1995,7 +2128,7 @@ pub async fn compare_branches(
                     .map_err(|e| anyhow::anyhow!("{}", e))?;
                 run_fork_fetch(
                     git,
-                    &head_path,
+                    head_from,
                     &format!("refs/heads/{head_branch}"),
                     scratch.name(),
                     &base_path,
@@ -2026,7 +2159,6 @@ pub async fn compare_branches(
         Some(objects) => objects.scope(comparison).await,
         None => comparison.await,
     };
-    super::fork_source::still_in_place(db, fork).await?;
     let (comparison, key) = read?;
     if let Some(key) = key {
         comparison_cache()
@@ -8406,6 +8538,42 @@ mod number_allocation_tests {
         (dir, db, user.id, repo.id)
     }
 
+    #[tokio::test]
+    async fn an_unknown_commit_of_the_link_keeps_the_recorded_pull_request() {
+        use sea_orm::ActiveModelTrait as _;
+        let (_dir, db, bot, repo) = repo_fixture("prcommit").await;
+        let mut model = pr_model(repo, bot, "work");
+        model.number = Set(1);
+        let pr = model.insert(&db).await.unwrap();
+        let run = rg_db::entities::agent_run::ActiveModel {
+            bot_id: Set(bot),
+            repository_id: Set(repo),
+            triggered_by: Set(bot),
+            trigger_key: Set("one".into()),
+            iteration: Set(1),
+            active: Set(Some(true)),
+            status: Set("running".into()),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+        assert!(
+            rg_db::ops::agent_run_ops::record_opened_pull_request(&db, run.id, pr.id)
+                .await
+                .unwrap()
+        );
+        // The database committed the pair. Only its acknowledgement was lost.
+        let lost = anyhow::anyhow!("lost acknowledgement").context(rg_db::CommitOutcomeUnknown);
+        let answer = finish_link(&db, run.id, &pr, Err(lost)).await;
+        assert!(pull_request_ops::find_by_id(&db, pr.id)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(answer.is_ok());
+    }
+
     fn pr_model(repo_id: i64, author_id: i64, title: &str) -> pull_request::ActiveModel {
         let now = Utc::now();
         pull_request::ActiveModel {
@@ -8593,6 +8761,237 @@ mod number_allocation_tests {
             !chain.contains("stayed contended"),
             "a missing table is not a lost race, got: {chain}"
         );
+    }
+
+    /// Round 2 #6: concurrent PR PATCHes decide `reopened`, `closed`, and
+    /// `draft_changed` from the locked row inside the write transaction, so
+    /// parallel updates neither miss nor duplicate `ready_for_review` / `reopened`.
+    #[tokio::test]
+    async fn update_pr_locked_transitions_prevent_duplicate_and_missed_draft_and_reopen() {
+        let (dir, db, user_id, repo_id) = repo_fixture("prlocktrans").await;
+        let mut model = pr_model(repo_id, user_id, "feat");
+        model.is_draft = Set(false);
+        let pr = insert_with_repo_number(&db, repo_id, model)
+            .await
+            .expect("insert PR");
+        let root = dir.path().to_path_buf();
+
+        // 1. A sees ready PR (`is_draft = false`) and sends `draft: false`.
+        // Before A enters the write tx, B converts it to draft (`is_draft = true`).
+        // A's locked write actually flips `true -> false` and must report `Some(false)`.
+        let db_b = db.clone();
+        let root_b = root.clone();
+        let out_a = update_pr_gated(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+            user_id,
+            None,
+            || async move {
+                let b = update_pr(
+                    &db_b,
+                    &root_b,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    None,
+                    Some(true),
+                    None,
+                    user_id,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(b.draft_changed, Some(true));
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out_a.draft_changed,
+            Some(false),
+            "ready_for_review transition must not be missed when B converted PR to draft in between"
+        );
+        assert!(!out_a.pull_request.is_draft);
+
+        // 2. Convert back to draft; A edits title only (`is_draft: None`) while
+        // B marks ready (`is_draft: Some(false)`). A must NOT report `draft_changed`.
+        update_pr(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let db_b = db.clone();
+        let root_b = root.clone();
+        let title_out = update_pr_gated(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            Some("Updated title".to_string()),
+            None,
+            None,
+            None,
+            None,
+            user_id,
+            None,
+            || async move {
+                let b = update_pr(
+                    &db_b,
+                    &root_b,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    user_id,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(b.draft_changed, Some(false));
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            title_out.draft_changed, None,
+            "title-only edit must not duplicate ready_for_review"
+        );
+        assert!(!title_out.pull_request.is_draft);
+
+        // 3. Two simultaneous undrafts on a draft PR: B commits first (`Some(false)`),
+        // then A enters the lock and sees `before_is_draft == false`, reporting `None`.
+        update_pr(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let db_b = db.clone();
+        let root_b = root.clone();
+        let second_undraft = update_pr_gated(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+            user_id,
+            None,
+            || async move {
+                let b = update_pr(
+                    &db_b,
+                    &root_b,
+                    repo_id,
+                    pr.number,
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    user_id,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(b.draft_changed, Some(false));
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            second_undraft.draft_changed, None,
+            "second concurrent undraft must not duplicate ready_for_review"
+        );
+
+        // 4. Reopen race: close PR, then A edits title only (`state: None`) while
+        // B reopens it (`reopened: true`). A must report `reopened == false`.
+        let closed = update_pr(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            None,
+            None,
+            Some("closed".to_string()),
+            None,
+            None,
+            user_id,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(closed.closed);
+        let db_b = db.clone();
+        let root_b = root.clone();
+        let title_while_reopen = update_pr_gated(
+            &db,
+            &root,
+            repo_id,
+            pr.number,
+            Some("Title during reopen".to_string()),
+            None,
+            None,
+            None,
+            None,
+            user_id,
+            None,
+            || async move {
+                // Reopen directly in DB so `hold_base` does not need a bare git repo here.
+                let updated = pull_request_ops::change(
+                    &db_b,
+                    pr.id,
+                    Some("closed"),
+                    pull_request::ActiveModel {
+                        state: Set("open".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(updated);
+                let _ = root_b;
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !title_while_reopen.reopened,
+            "title-only edit must not claim another request's reopen"
+        );
+        assert!(!title_while_reopen.closed);
     }
 }
 

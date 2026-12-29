@@ -125,6 +125,17 @@ pub struct PushPolicy {
     pub keep_objects: Option<std::sync::Arc<dyn KeepObjects>>,
 }
 
+impl PushPolicy {
+    /// First matching rejection reason for `refname` from `rejected_refs`
+    /// (pull mirror read-only, token narrowing, branch/tag protection).
+    pub fn rejection_reason(&self, refname: &str) -> Option<&str> {
+        self.rejected_refs
+            .iter()
+            .find(|(pattern, _)| ref_matches_rejection_pattern(refname, pattern))
+            .map(|(_, message)| message.as_str())
+    }
+}
+
 /// The caller's own step between the last check of a push and its first ref
 /// write ([`PushPolicy::before_publish`]).
 pub trait BeforePublish: Send + Sync + std::fmt::Debug {

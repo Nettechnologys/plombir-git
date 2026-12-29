@@ -336,6 +336,10 @@ const STEPS_KEEPALIVE: &str = "trap 'exit 0' TERM; while :; do sleep 3600 & wait
 /// job that checks its process group is cleaned up would fail only in CI. The
 /// init binary comes with the Docker engine, so `--pull never` still holds.
 ///
+/// `--entrypoint sh`: the program of the container is the job's shell, whatever the
+/// image has for one. With an `ENTRYPOINT` of its own the shell and the script were
+/// only its arguments, and the job never began. GitHub's runner replaces it too.
+///
 /// The Docker socket is never mounted and `--privileged` is never passed, so the
 /// job has no path to the daemon or to host devices. Secret values never appear
 /// on the command line: only variable names do.
@@ -467,9 +471,10 @@ fn container_args(
     args.extend([
         "-e".to_string(),
         job.home.variable(),
+        "--entrypoint".to_string(),
+        "sh".to_string(),
         "--".to_string(),
         image_id.to_string(),
-        "sh".to_string(),
         "-c".to_string(),
         if steps {
             STEPS_KEEPALIVE.to_string()
@@ -957,6 +962,18 @@ async fn kill_in_container(program: impl AsRef<std::ffi::OsStr>, container: &str
     }
 }
 
+/// The line a job log gets when the container of its script ended with `exit_code`
+/// because the image has no shell. What Docker's init, or the runtime, says of it
+/// names neither the image nor what a job needs.
+pub fn missing_shell_notice(exit_code: i32, log: &str) -> Option<String> {
+    let not_found = ["exec sh failed", "exec: \"sh\""];
+    (exit_code == 127 && not_found.iter().any(|said| log.contains(said))).then(|| {
+        "The job did not start: its image has no `sh`, and a job needs one to run its script. \
+         Take an image that has a shell."
+            .to_string()
+    })
+}
+
 /// Variables both runners give every job for running on the host: the host's
 /// `PATH` and `LANG`, and the workspace as `HOME`. A container takes these from
 /// its image, so leaving them out is not something to report.
@@ -1141,6 +1158,7 @@ mod tests {
 
     const IMAGE_ID: &str =
         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    #[cfg(unix)]
     const CONTAINER_ID: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
@@ -1415,16 +1433,37 @@ mod tests {
     }
 
     #[test]
+    fn a_container_that_had_no_shell_to_start_is_told_of() {
+        let tini = "[FATAL tini (7)] exec sh failed: No such file or directory\n";
+        let runc = "Error response from daemon: failed to create task for container: exec: \
+                    \"sh\": executable file not found in $PATH: unknown\n";
+        for log in [tini, runc] {
+            let said = missing_shell_notice(127, log).unwrap();
+            assert!(said.contains("no `sh`"), "{said}");
+            assert_eq!(missing_shell_notice(1, log), None);
+        }
+        assert_eq!(missing_shell_notice(127, "sh: 1: cargo: not found\n"), None);
+    }
+
+    #[test]
     fn the_image_and_script_terminate_the_invocation() {
         let variables: [(String, String); 0] = [];
         let args = run_args(&job(Path::new("/srv/repo"), &variables), IMAGE_ID).unwrap();
 
         assert_eq!(
-            &args[args.len() - 5..],
-            &["--", IMAGE_ID, "sh", "-c", "echo hi"]
+            &args[args.len() - 6..],
+            &["--entrypoint", "sh", "--", IMAGE_ID, "-c", "echo hi"]
         );
         assert!(has_pair(&args, "--pull", "never"), "{args:?}");
         assert!(!args.iter().any(|arg| arg == "alpine:3.20"), "{args:?}");
+
+        let mut steps_job = job(Path::new("/srv/repo"), &variables);
+        steps_job.temp = Some(Path::new("/srv/temp"));
+        let steps_args = steps_run_args(&steps_job, IMAGE_ID).unwrap();
+        assert_eq!(
+            &steps_args[steps_args.len() - 6..],
+            &["--entrypoint", "sh", "--", IMAGE_ID, "-c", STEPS_KEEPALIVE]
+        );
     }
 
     /// The ID comes out of a host process's stdout; anything else in that

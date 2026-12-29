@@ -75,22 +75,26 @@ async fn paginated_listings_read_their_page_off_an_index() {
     let cases = [
         (
             "issues, one state",
-            plan(&db, issue_ops::page_query(1, Some("open")).limit(20)).await,
+            plan(&db, issue_ops::page_query(1, Some("open"), None).limit(20)).await,
             "idx_issues_repo_state_created",
         ),
         (
             "issues, every state",
-            plan(&db, issue_ops::page_query(1, None).limit(20)).await,
+            plan(&db, issue_ops::page_query(1, None, None).limit(20)).await,
             "idx_issues_repo_created",
         ),
         (
             "pull requests, one state",
-            plan(&db, pull_request_ops::page_query(1, Some("open")).limit(20)).await,
+            plan(
+                &db,
+                pull_request_ops::page_query(1, Some("open"), None).limit(20),
+            )
+            .await,
             "idx_pull_requests_repo_state_created",
         ),
         (
             "pull requests, every state",
-            plan(&db, pull_request_ops::page_query(1, None).limit(20)).await,
+            plan(&db, pull_request_ops::page_query(1, None, None).limit(20)).await,
             "idx_pull_requests_repo_created",
         ),
         (

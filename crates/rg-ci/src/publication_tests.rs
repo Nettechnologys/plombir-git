@@ -199,7 +199,6 @@ async fn the_refused_pipeline_of_an_agent_run_is_published_once() {
         rg_core::ci::AgentRunPipelineParams {
             db: &db,
             repo_root: temp.path(),
-            repo_path: temp.path(),
             repo_id: repo.id,
             commit_sha: &sha,
             ref_name: "refs/heads/main",

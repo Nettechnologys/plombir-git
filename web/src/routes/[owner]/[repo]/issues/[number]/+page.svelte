@@ -719,6 +719,15 @@
                     {t('agent_runs.pull_request', { number: run.pull_request_number })}
                   </a>
                 {/if}
+                {#if run.question && run.issue_number !== null}
+                  {#if run.question.comment_id !== null}
+                    <a class="agent-run-question" href={`/${owner}/${repo}/issues/${run.issue_number}#comment-${run.question.comment_id}`}>
+                      {run.question.waiting ? t('agent_runs.question_waiting') : t('agent_runs.question')}
+                    </a>
+                  {:else}
+                    <span class="agent-run-question">{t('agent_runs.question_deleted')}</span>
+                  {/if}
+                {/if}
                 {#if run.failure_reason && run.status !== 'succeeded'}
                   <span class="agent-run-reason">{run.failure_reason}</span>
                 {/if}
@@ -906,6 +915,7 @@
     background: var(--bg-secondary);
   }
   .agent-run-status.status-succeeded { color: var(--success-text); }
+  .agent-run-status.status-asked { color: var(--warning-text); }
   .agent-run-status.status-failed,
   .agent-run-status.status-timed_out { color: var(--danger-text); }
   .agent-run-who { color: var(--text-secondary); }

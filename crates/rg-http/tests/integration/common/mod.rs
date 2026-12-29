@@ -400,6 +400,32 @@ pub const TEST_ENCRYPTION_KEY: &str = "test-encryption-key";
 /// test that does not take it.
 pub static SHARED_SERVER_DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Open the disposable server database for one test, and close what the test
+/// before it left open.
+///
+/// The router of a test app holds itself (`McpRouterSlot`), so its pool outlives
+/// the test. Two dozen tests in one process would take every connection
+/// PostgreSQL allows. The caller holds [`SHARED_SERVER_DB`]: nobody uses the pool
+/// before this one any more.
+pub async fn open_server_database(url: &str, max_connections: u32) -> rg_db::DatabaseConnection {
+    static LAST: std::sync::Mutex<Option<rg_db::DatabaseConnection>> = std::sync::Mutex::new(None);
+
+    let last = LAST.lock().unwrap().take();
+    if let Some(last) = last {
+        // A connection the ended test had in hand never comes back, and closing
+        // would wait for it. The idle ones are closed first.
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(1), last.close()).await;
+        if !matches!(closed, Ok(Ok(()))) {
+            eprintln!("the pool of the test before this one is not closed yet: {closed:?}");
+        }
+    }
+    let db = rg_db::connect_with_pool(url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, max_connections)
+        .await
+        .expect("connect to disposable server database");
+    *LAST.lock().unwrap() = Some(db.clone());
+    db
+}
+
 /// The secret every test AppState derives its provenance identity from.
 ///
 /// A third distinct string, for the same reason `TEST_ENCRYPTION_KEY` is a
@@ -1144,6 +1170,11 @@ pub async fn seed_artifact(
     rg_db::ops::pipeline_ops::assign_job(db, job.id, runner.id)
         .await
         .expect("assign job");
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(db, job.id, None)
+            .await
+            .unwrap()
+    );
 
     let response = upload_artifact_metadata(
         base,

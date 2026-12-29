@@ -162,6 +162,10 @@ fn tool_probes() -> Vec<(&'static str, serde_json::Value)> {
             with(serde_json::json!({ "number": 1, "body": "probe" })),
         ),
         (
+            "ask_question",
+            with(serde_json::json!({ "number": 1, "body": "probe" })),
+        ),
+        (
             "set_issue_labels",
             with(serde_json::json!({ "number": 1, "labels": ["probe"] })),
         ),

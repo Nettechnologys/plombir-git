@@ -24,7 +24,7 @@ async fn with_grants(db: &impl ConnectionTrait, protection: Model) -> Result<Rul
     })
 }
 
-pub async fn list_by_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<Model>> {
+pub async fn list_by_repo(db: &impl ConnectionTrait, repo_id: i64) -> Result<Vec<Model>> {
     Entity::find()
         .filter(protected_tag::Column::RepoId.eq(repo_id))
         .order_by_asc(protected_tag::Column::Pattern)
@@ -32,7 +32,7 @@ pub async fn list_by_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<M
         .await
         .context("db: list protected tags")
 }
-pub async fn list_rules_by_repo(db: &DatabaseConnection, repo_id: i64) -> Result<Vec<Rule>> {
+pub async fn list_rules_by_repo(db: &impl ConnectionTrait, repo_id: i64) -> Result<Vec<Rule>> {
     let protections = list_by_repo(db, repo_id).await?;
     let mut rules = Vec::with_capacity(protections.len());
     for protection in protections {

@@ -478,6 +478,11 @@ const VACUOUS_ALLOW: &[(&str, &str)] = &[
          cross_repo_id_scope_sweep_tests drive both with a real run",
     ),
     (
+        "POST /api/v1/repos/{owner}/{name}/issues/{number}/agent-question",
+        "asks for the agent run whose token the request carries, and a person has none: 404 for \
+         good. agent_run_launch_tests (`only_a_run_asks_and_only_on_its_issue`) asks as a run",
+    ),
+    (
         "GET /api/v1/auth/sso/{slug}",
         "no SSO provider is configured on this instance",
     ),

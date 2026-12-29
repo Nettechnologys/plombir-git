@@ -286,6 +286,8 @@ const ANCHORED: &[AnchoredFile] = &[
             // They go through the variant that also refuses a job that is no
             // longer active — it calls `assigned_job` first (card_a0377b61860e).
             ("job_id", &["assigned_job", "assigned_active_job"]),
+            // Runner artifact download: scoped strictly to the job's own pipeline.
+            ("artifact_id", &["artifact_in_pipeline"]),
         ],
     ),
     (
@@ -358,6 +360,20 @@ const SIGNED_OFF: &[(&str, &str, &str, &str)] = &[
         "runner_id",
         "same route layer again — staging is the byte half of the upload above, mounted \
          on the same runner path and held to the layer by the same test",
+    ),
+    (
+        "api/artifacts.rs",
+        "list_runner_job_artifacts",
+        "runner_id",
+        "same route layer — lists artifacts of this runner job's own pipeline, held to \
+         the layer by the same test",
+    ),
+    (
+        "api/artifacts.rs",
+        "download_runner_job_artifact",
+        "runner_id",
+        "same route layer — streams an artifact of this runner job's own pipeline, held \
+         to the layer by the same test",
     ),
 ];
 
@@ -469,7 +485,7 @@ const LEAF_COMPARISONS: &[(&str, &str, &[&str])] = &[
 /// that keeps those calls legitimate rather than signed off.
 const RELEASE_PRIMITIVES: &[&str] = &[
     "get_release",
-    "update_release",
+    "update_release_guarded",
     "delete_release",
     "get_asset",
     "list_assets",
@@ -561,10 +577,9 @@ const UNSCOPED_ROW_PRIMITIVES: &[UnscopedRowPrimitives] = &[
                  to the repository gate; deletion only receives that anchored model",
             ),
             (
-                "rg-http/src/api/ci_retention.rs",
-                "the retention sweep receives `artifact.id` from `list_expired`, optionally \
-                 re-anchors its job to the requested repository, and hands that same model to \
-                 reversible storage staging before deleting its row",
+                "rg-core/src/artifact.rs",
+                "delete takes the model from ArtifactWrite, the repo-filtered or instance retention sweep, \
+                 or list_expired_by_job for the starting job. The delete matches both its id and job_id",
             ),
             (
                 "rg-core/src/deletion_recovery.rs",
@@ -678,7 +693,15 @@ const UNSCOPED_ROW_PRIMITIVES: &[UnscopedRowPrimitives] = &[
 /// 179 since card_ac4c407823df: `api::orgs::team_leftovers` and
 /// `api::orgs::team_member_leftovers` take a team id, anchored by
 /// `resolve_team_in_org`, and the second a user id beside it, a scoped call.
-const CENSUS_TOTAL: usize = 179;
+/// 184 since card_d61ee4bcf922: `api::artifacts::list_runner_job_artifacts`
+/// takes `(runner_id, job_id)` and `download_runner_job_artifact` takes
+/// `(runner_id, job_id, artifact_id)` — the route layer anchors `runner_id`,
+/// `assigned_active_job` anchors `job_id`, and `artifact_in_pipeline` scopes
+/// `artifact_id` to the job's own pipeline.
+/// 186 since card_8179ead9099d: `api::runners::restore_cache_versioned` takes
+/// `(runner_id, job_id)` — the route layer anchors `runner_id` and
+/// `assigned_job_repo` anchors `job_id`.
+const CENSUS_TOTAL: usize = 186;
 
 /// Path parameters that name the gated repository or organisation rather than a
 /// row inside it. A call that carries one of these is carrying the scope.

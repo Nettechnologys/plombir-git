@@ -248,6 +248,34 @@ where
     crate::blocking::run_blocking_git(what, move || read(&repo_path)).await
 }
 
+/// Check whether `actor_id` (under the current request's credential) is
+/// permitted to push `refname`, applying the same token-scope, pull-mirror,
+/// and branch/tag protection rules as [`change_ref`].
+pub async fn check_ref_push_allowed(
+    db: &DatabaseConnection,
+    repo_id: i64,
+    actor_id: Option<i64>,
+    refname: &str,
+) -> Result<()> {
+    crate::auth::credential_context::refuse_ref_outside_write_scope(db, repo_id, refname, false)
+        .await?;
+    let credential = crate::auth::credential_context::current().unwrap_or_default();
+    let policy = crate::branch_protection::push_rules::load_receive_pack_policy(
+        db,
+        repo_id,
+        actor_id,
+        credential.deny_protected_writes,
+        None,
+        credential.agent_run_attempt_id,
+    )
+    .await
+    .context("load push policy")?;
+    if let Some(reason) = policy.rejection_reason(refname) {
+        return Err(crate::error::conflict(reason.to_string()));
+    }
+    Ok(())
+}
+
 /// Apply one ref change under the caller's push policy.
 ///
 /// `actor_id` is the account the change is made for — the one whose

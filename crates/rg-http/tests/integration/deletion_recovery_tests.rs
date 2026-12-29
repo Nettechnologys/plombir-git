@@ -146,6 +146,14 @@ async fn a_deletion_killed_after_its_commit_leaves_no_bytes_behind() {
         .unwrap()
         .expect("artifact row");
     let live = BlobKey::new(stored.file_path.clone()).expect("artifact blob key");
+    let mut different_job = stored.clone();
+    different_job.job_id += 1;
+    assert!(
+        !rg_db::ops::artifact_ops::delete_by_id(&app.db, &different_job)
+            .await
+            .unwrap(),
+        "the artifact belongs to another job"
+    );
     let deletion_id = "fedcba9876543210fedcba9876543210";
     let staged = staged_key(artifact_id, deletion_id);
     let storage = LocalBlobStorage::new(app.repo_root.clone());
@@ -157,7 +165,7 @@ async fn a_deletion_killed_after_its_commit_leaves_no_bytes_behind() {
         .await
         .expect("mark the deletion committed");
     assert!(
-        rg_db::ops::artifact_ops::delete_by_id(&app.db, artifact_id)
+        rg_db::ops::artifact_ops::delete_by_id(&app.db, &stored)
             .await
             .expect("delete the artifact row"),
         "the fixture did not delete the metadata it was supposed to commit"

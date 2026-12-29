@@ -977,10 +977,11 @@ impl Fixture {
             external_url: None,
             storage_limits: Default::default(),
         };
-        rg_core::pull_request::trigger_pull_request_ci(
+        rg_core::pull_request::trigger_pull_request_ci_for_action(
             &self.db,
             &self.repo_root,
             pr,
+            None,
             None,
             &ci,
             None,
@@ -1682,4 +1683,1329 @@ async fn opening_again_runs_the_pipeline_of_the_tip_of_the_branch() {
     let commits: Vec<_> = triggered.iter().map(|(sha, ..)| sha.as_str()).collect();
     assert_eq!(commits, [tip.as_str()], "{triggered:?}");
     fixture.server.abort();
+}
+
+/// card_6192557f2471: a workflow with a narrower `pull_request.types:` subset
+/// (`[opened, reopened]`) runs on PR open and reopen, and does NOT run when
+/// new commits are pushed to the PR branch (`synchronize`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn narrow_pull_request_types_skips_synchronize_and_runs_opened_and_reopened() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let (db, _db_dir) = setup_test_db().await;
+    let repo_dir = tempfile::tempdir().unwrap();
+    let ci_engine: Arc<dyn rg_core::ci::CiTrigger> = Arc::new(rg_ci::CiEngine::new());
+    let mut state = build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    state.ci_engine = ci_engine;
+    state.external_runners = true;
+    let tracker = state.delivery_tracker.clone();
+
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    wait_for_listener(&addr.to_string()).await;
+
+    let (jwt, _) = register_full(&base, "prtypes", "prtypes@example.com").await;
+    let repo_id = create_repo(&base, &jwt, "pr-types-repo").await;
+    let repo_url = format!("{base}/api/v1/repos/prtypes/pr-types-repo");
+    let client = reqwest::Client::new();
+
+    // Seed main with a workflow listening only to opened + reopened.
+    let workflow = "on:\n  pull_request:\n    types: [opened, reopened]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+    let seed = client
+        .post(format!("{repo_url}/contents/.github/workflows/pr.yml"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": workflow,
+            "message": "add pr workflow",
+            "branch": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(seed.status().is_success(), "{}", seed.text().await.unwrap());
+
+    // Create feature branch with a change.
+    let br = client
+        .post(format!("{repo_url}/branches"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "feature", "from": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(br.status().is_success(), "{}", br.text().await.unwrap());
+    let c1 = client
+        .post(format!("{repo_url}/contents/f1.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "v1\n",
+            "message": "commit 1",
+            "branch": "feature",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(c1.status().is_success(), "{}", c1.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "seed push hooks").await;
+
+    let count_pr_pipelines = || {
+        let db = db.clone();
+        async move {
+            rg_db::entities::pipeline::Entity::find()
+                .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo_id))
+                .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+                .all(&db)
+                .await
+                .unwrap()
+                .len()
+        }
+    };
+    assert_eq!(count_pr_pipelines().await, 0);
+
+    // 1. Open PR -> `opened` matches -> 1 pipeline.
+    let pr_resp = client
+        .post(format!("{repo_url}/pulls"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "title": "Add f1",
+            "head": "feature",
+            "base": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr_resp.status(), 201, "{}", pr_resp.text().await.unwrap());
+    let pr: serde_json::Value = pr_resp.json().await.unwrap();
+    let number = pr["number"].as_i64().unwrap();
+    drain_delivery_tracker(&tracker, "opened PR CI").await;
+    assert_eq!(
+        count_pr_pipelines().await,
+        1,
+        "opening a PR must trigger types: [opened, reopened]"
+    );
+
+    // 2. Push new commit to PR branch -> `synchronize` must NOT trigger.
+    let c2 = client
+        .post(format!("{repo_url}/contents/f2.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "v2\n",
+            "message": "commit 2",
+            "branch": "feature",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(c2.status().is_success(), "{}", c2.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "synchronize PR CI").await;
+    assert_eq!(
+        count_pr_pipelines().await,
+        1,
+        "pushing to an open PR (synchronize) must not trigger types: [opened, reopened]"
+    );
+
+    // 3. Close and reopen PR -> `reopened` matches -> 2nd pipeline.
+    let pull_url = format!("{repo_url}/pulls/{number}");
+    assert_eq!(
+        client
+            .patch(&pull_url)
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({ "state": "closed" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .patch(&pull_url)
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({ "state": "open" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    drain_delivery_tracker(&tracker, "reopened PR CI").await;
+    assert_eq!(
+        count_pr_pipelines().await,
+        2,
+        "reopening a PR must trigger types: [opened, reopened]"
+    );
+
+    server.abort();
+}
+
+/// card_6192557f2471: `github.event.*` expressions and `$GITHUB_EVENT_PATH`
+/// carry matching event data on both embedded and external runners, pass
+/// untrusted PR titles/bodies/commit messages strictly as data (never executed
+/// as shell code), evaluate typed booleans/numbers in `if:`, redact private
+/// fork `head.repo` to `null`/empty, and still refuse unknown `github.event.*`
+/// expressions by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_event_expressions_and_event_json_are_data_only_and_redact_private_forks() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let (db, _db_dir) = setup_test_db().await;
+    let repo_dir = tempfile::tempdir().unwrap();
+    let pwn_dir = tempfile::tempdir().unwrap();
+    let pwn_marker = pwn_dir.path().join("pwned");
+    let malicious_title = format!("Fix $(touch {}); echo PWN", pwn_marker.display());
+    let malicious_body = format!("Body `touch {}` ; $(id)", pwn_marker.display());
+
+    let mut state = build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    state.ci_engine = Arc::new(rg_ci::CiEngine::new());
+    state.allow_host_runner = true;
+    state.external_runners = false;
+    let tracker = state.delivery_tracker.clone();
+
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    wait_for_listener(&addr.to_string()).await;
+
+    let (jwt, user_id) = register_full(&base, "evowner", "evowner@example.com").await;
+    rg_db::ops::user_ops::update_by_id(&db, user_id, None, None, Some(true), None)
+        .await
+        .unwrap();
+    let repo_id = create_repo(&base, &jwt, "ev-repo").await;
+    let repo_url = format!("{base}/api/v1/repos/evowner/ev-repo");
+    let client = reqwest::Client::new();
+
+    // Workflow reading PR event expressions + `$GITHUB_EVENT_PATH` + typed `if:`.
+    let wf = r#"
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || (!github.event.pull_request.draft && github.event.pull_request.number > 0)
+    steps:
+      - name: Inspect event
+        run: |
+          echo "ACTION=${{ github.event.action }}"
+          echo "REPO=${{ github.event.repository.full_name }}"
+          echo "PR_NUM=${{ github.event.pull_request.number }}"
+          echo "PR_TITLE=${{ github.event.pull_request.title }}"
+          echo "PR_HEAD=${{ github.event.pull_request.head.ref }}"
+          echo "PR_HEAD_REPO=${{ github.event.pull_request.head.repo.full_name }}"
+          echo "PR_BASE_REPO=${{ github.event.pull_request.base.repo.full_name }}"
+          echo "PR_USER=${{ github.event.pull_request.user.login }}"
+          echo "PUSH_MSG=${{ github.event.head_commit.message }}"
+          echo "EVENT_JSON=$(cat "$GITHUB_EVENT_PATH" | tr -d '\n')"
+"#;
+    let seed = client
+        .post(format!("{repo_url}/contents/.github/workflows/ev.yml"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": wf,
+            "message": "seed workflow $(id)",
+            "branch": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(seed.status().is_success(), "{}", seed.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "seed push").await;
+
+    // Wait for the seed push pipeline to finish and verify push `github.event.*`.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let push_pipeline = loop {
+        let rows = rg_db::entities::pipeline::Entity::find()
+            .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo_id))
+            .filter(rg_db::entities::pipeline::Column::TriggerType.eq("push"))
+            .all(&db)
+            .await
+            .unwrap();
+        if let Some(p) = rows.into_iter().find(|p| p.status == "success") {
+            break p;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "push pipeline timed out"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let push_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, push_pipeline.id)
+        .await
+        .unwrap();
+    let push_log = push_jobs[0].log.as_deref().unwrap_or("");
+    assert!(push_log.contains("REPO=evowner/ev-repo"), "{push_log}");
+    assert!(
+        push_log.contains("PUSH_MSG=seed workflow $(id)"),
+        "{push_log}"
+    );
+    assert!(push_log.contains("\"head_commit\""), "{push_log}");
+
+    // Create feature branch and open PR with shell-injection title & body.
+    assert!(client
+        .post(format!("{repo_url}/branches"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "feat-ev", "from": "main" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert!(client
+        .post(format!("{repo_url}/contents/hello.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "hi\n",
+            "message": "feat commit",
+            "branch": "feat-ev",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    drain_delivery_tracker(&tracker, "feature commit").await;
+
+    let pr_resp = client
+        .post(format!("{repo_url}/pulls"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "title": malicious_title,
+            "body": malicious_body,
+            "head": "feat-ev",
+            "base": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr_resp.status(), 201, "{}", pr_resp.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "PR opened CI").await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let pr_pipeline = loop {
+        let rows = rg_db::entities::pipeline::Entity::find()
+            .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo_id))
+            .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+            .all(&db)
+            .await
+            .unwrap();
+        if let Some(p) = rows.into_iter().find(|p| p.status == "success") {
+            break p;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "PR pipeline timed out"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let pr_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pr_pipeline.id)
+        .await
+        .unwrap();
+    let pr_log = pr_jobs[0].log.as_deref().unwrap_or("");
+    assert!(
+        !pwn_marker.exists(),
+        "shell injection in PR title/body MUST NEVER execute!"
+    );
+    assert!(pr_log.contains("ACTION=opened"), "{pr_log}");
+    assert!(pr_log.contains("PR_NUM=1"), "{pr_log}");
+    assert!(
+        pr_log.contains(&format!("PR_TITLE={malicious_title}")),
+        "{pr_log}"
+    );
+    assert!(pr_log.contains("PR_HEAD=feat-ev"), "{pr_log}");
+    assert!(pr_log.contains("PR_HEAD_REPO=evowner/ev-repo"), "{pr_log}");
+    assert!(pr_log.contains("PR_BASE_REPO=evowner/ev-repo"), "{pr_log}");
+    assert!(pr_log.contains("PR_USER=evowner"), "{pr_log}");
+    assert!(pr_log.contains("\"pull_request\""), "{pr_log}");
+
+    // Verify private fork redaction directly through build_event_payload:
+    // Create a private fork repository row, point PR #1's head_repo_id to it,
+    // and assert `head.repo` is `null` and `CI_EVENT_PR_HEAD_REPO_FULL_NAME` is `""`.
+    let (other_jwt, _) = register_full(&base, "secretforker", "sf@example.com").await;
+    let private_fork_resp = client
+        .post(format!("{base}/api/v1/repos"))
+        .bearer_auth(&other_jwt)
+        .json(&serde_json::json!({
+            "name": "secret-private-fork",
+            "is_private": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(private_fork_resp.status(), 201);
+    let private_fork_id = private_fork_resp.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let pr_row = rg_db::ops::pull_request_ops::find_by_repo_and_number(&db, repo_id, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut pr_active: rg_db::entities::pull_request::ActiveModel = pr_row.into();
+    pr_active.head_repo_id = sea_orm::ActiveValue::Set(Some(private_fork_id));
+    rg_db::entities::pull_request::Entity::update(pr_active)
+        .exec(&db)
+        .await
+        .unwrap();
+
+    let bare = repo_dir.path().join("evowner/ev-repo.git");
+    let fork_payload = rg_core::ci::event_payload::build_event_payload(
+        &rg_core::ci::event_payload::EventPayloadParams {
+            db: &db,
+            repo_path: &bare,
+            repo_id,
+            repo_owner: "evowner",
+            repo_name: "ev-repo",
+            trigger_type: "pull_request",
+            event_action: Some("opened"),
+            ref_name: "refs/pull/1/head",
+            commit_sha: &pr_pipeline.commit_sha,
+            previous_sha: None,
+            head_branch: Some("feat-ev"),
+            base_branch: Some("main"),
+            schedule_cron: None,
+            dispatch_inputs: None,
+        },
+    )
+    .await;
+    assert!(
+        fork_payload["pull_request"]["head"]["repo"].is_null(),
+        "private fork head.repo must be null: {fork_payload}"
+    );
+    assert!(
+        !fork_payload.to_string().contains("secret-private-fork")
+            && !fork_payload.to_string().contains("secretforker"),
+        "private fork owner/name leaked into event payload: {fork_payload}"
+    );
+    let env_map: std::collections::HashMap<_, _> =
+        rg_core::ci::env_vars_from_event(Some(&fork_payload))
+            .into_iter()
+            .collect();
+    assert_eq!(env_map["CI_EVENT_PR_HEAD_REPO_FULL_NAME"], "");
+
+    // External runner poll check: verify `PollJobResponse` carries BOTH `CI_EVENT_*`
+    // variables AND `event` JSON matching the embedded runner!
+    server.abort();
+    let mut ext_state = build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    ext_state.ci_engine = Arc::new(rg_ci::CiEngine::new());
+    ext_state.allow_host_runner = false;
+    ext_state.external_runners = true;
+    let ext_tracker = ext_state.delivery_tracker.clone();
+    let ext_app = rg_http::create_router_for_test(ext_state);
+    let ext_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ext_addr = ext_listener.local_addr().unwrap();
+    let ext_base = format!("http://{ext_addr}");
+    let ext_server = tokio::spawn(async move {
+        axum::serve(ext_listener, ext_app).await.unwrap();
+    });
+    wait_for_listener(&ext_addr.to_string()).await;
+
+    let reg = client
+        .post(format!("{ext_base}/api/v1/runners/register"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "repository": "evowner/ev-repo",
+            "name": "ext-event-runner",
+            "labels": ["ubuntu-latest"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 201);
+    let reg_json: serde_json::Value = reg.json().await.unwrap();
+    let runner_id = reg_json["id"].as_i64().unwrap();
+    let runner_token = reg_json["token"].as_str().unwrap().to_string();
+
+    // Push a commit on main to trigger external runner job.
+    let c3 = client
+        .post(format!(
+            "{ext_base}/api/v1/repos/evowner/ev-repo/contents/ext.txt"
+        ))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "ext\n",
+            "message": "external commit $(whoami)",
+            "branch": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(c3.status().is_success(), "{}", c3.text().await.unwrap());
+    drain_delivery_tracker(&ext_tracker, "ext push CI").await;
+
+    let poll = client
+        .get(format!(
+            "{ext_base}/api/v1/runners/{runner_id}/jobs/poll?timeout=5"
+        ))
+        .bearer_auth(&runner_token)
+        .header(
+            rg_core::ci::RUNNER_PROTOCOL_HEADER,
+            rg_core::ci::BUILT_IN_CONDITIONS_PROTOCOL.to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.status(), 200, "{}", poll.text().await.unwrap());
+    let polled: serde_json::Value = poll.json().await.unwrap();
+    assert_eq!(
+        polled["variables"]["CI_EVENT_HEAD_COMMIT_MESSAGE"].as_str(),
+        Some("external commit $(whoami)")
+    );
+    assert_eq!(
+        polled["event"]["head_commit"]["message"].as_str(),
+        Some("external commit $(whoami)")
+    );
+    assert_eq!(
+        polled["event"]["repository"]["full_name"].as_str(),
+        Some("evowner/ev-repo")
+    );
+
+    ext_server.abort();
+}
+
+/// M4 + M1 + L1:
+/// - `pull_request.types: [ready_for_review]` fires when a draft PR is marked
+///   ready for review (`draft: false`), while bare `on: pull_request` does not.
+/// - Retrying an older `opened` PR pipeline after a newer commit was pushed
+///   reruns only the `types: [opened]` workflow (not `types: [synchronize]`),
+///   preserves `github.event.action == "opened"`, and keeps
+///   `github.event.pull_request.head.sha` pinned to the retried commit SHA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pull_request_ready_for_review_and_retry_preserve_action_and_commit_head_sha() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let (db, _db_dir) = setup_test_db().await;
+    let repo_dir = tempfile::tempdir().unwrap();
+    let ci_engine: Arc<dyn rg_core::ci::CiTrigger> = Arc::new(rg_ci::CiEngine::new());
+    let mut state = build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    state.ci_engine = ci_engine;
+    state.external_runners = true;
+    let tracker = state.delivery_tracker.clone();
+
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    wait_for_listener(&addr.to_string()).await;
+
+    let (jwt, _) = register_full(&base, "prrfr", "prrfr@example.com").await;
+    let repo_id = create_repo(&base, &jwt, "pr-rfr-repo").await;
+    let repo_url = format!("{base}/api/v1/repos/prrfr/pr-rfr-repo");
+    let client = reqwest::Client::new();
+
+    // Three workflows: bare `on: pull_request`, `types: [opened]`, `types: [synchronize]`,
+    // and `types: [ready_for_review]`.
+    let wf_bare = "on: pull_request\njobs:\n  bare_job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo bare\n";
+    let wf_opened = "on:\n  pull_request:\n    types: [opened]\njobs:\n  opened_job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo opened\n";
+    let wf_sync = "on:\n  pull_request:\n    types: [synchronize]\njobs:\n  sync_job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo sync\n";
+    let wf_rfr = "on:\n  pull_request:\n    types: [ready_for_review]\njobs:\n  rfr_job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ready\n";
+
+    for (path, content) in [
+        (".github/workflows/bare.yml", wf_bare),
+        (".github/workflows/opened.yml", wf_opened),
+        (".github/workflows/sync.yml", wf_sync),
+        (".github/workflows/rfr.yml", wf_rfr),
+    ] {
+        let resp = client
+            .post(format!("{repo_url}/contents/{path}"))
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({
+                "content": content,
+                "message": format!("add {path}"),
+                "branch": "main",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    }
+    drain_delivery_tracker(&tracker, "seed workflows").await;
+
+    let br = client
+        .post(format!("{repo_url}/branches"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "feat", "from": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(br.status().is_success(), "{}", br.text().await.unwrap());
+
+    let c1 = client
+        .post(format!("{repo_url}/contents/f1.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "one\n",
+            "message": "commit one",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(c1.status().is_success(), "{}", c1.text().await.unwrap());
+    let c1_sha = c1.json::<serde_json::Value>().await.unwrap()["commit_sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drain_delivery_tracker(&tracker, "push c1").await;
+
+    let pr_pipelines = || {
+        let db = db.clone();
+        async move {
+            let mut rows = rg_db::entities::pipeline::Entity::find()
+                .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo_id))
+                .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+                .all(&db)
+                .await
+                .unwrap();
+            rows.sort_by_key(|p| p.id);
+            rows
+        }
+    };
+
+    // 1. Open as a draft PR -> triggers `bare` + `opened` (NOT `sync`, NOT `rfr`).
+    let pr = client
+        .post(format!("{repo_url}/pulls"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "title": "Draft feature",
+            "head": "feat",
+            "base": "main",
+            "draft": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr.status(), 201, "{}", pr.text().await.unwrap());
+    let pr_number = pr.json::<serde_json::Value>().await.unwrap()["number"]
+        .as_i64()
+        .unwrap();
+    drain_delivery_tracker(&tracker, "open draft PR").await;
+
+    let pipes = pr_pipelines().await;
+    assert_eq!(pipes.len(), 1);
+    let opened_pipeline_id = pipes[0].id;
+    let opened_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, opened_pipeline_id)
+        .await
+        .unwrap();
+    let opened_names: Vec<&str> = opened_jobs.iter().map(|j| j.name.as_str()).collect();
+    assert!(
+        opened_names.iter().any(|n| n.contains("bare_job")),
+        "{opened_names:?}"
+    );
+    assert!(
+        opened_names.iter().any(|n| n.contains("opened_job")),
+        "{opened_names:?}"
+    );
+    assert!(
+        !opened_names.iter().any(|n| n.contains("sync_job")),
+        "{opened_names:?}"
+    );
+    assert!(
+        !opened_names.iter().any(|n| n.contains("rfr_job")),
+        "{opened_names:?}"
+    );
+
+    // 2. Mark draft PR ready for review -> triggers ONLY `rfr_job` (NOT `bare_job`).
+    let undraft = client
+        .patch(format!("{repo_url}/pulls/{pr_number}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "draft": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undraft.status(), 200, "{}", undraft.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "ready_for_review").await;
+
+    let pipes = pr_pipelines().await;
+    assert_eq!(pipes.len(), 2, "ready_for_review must trigger a pipeline");
+    let rfr_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipes[1].id)
+        .await
+        .unwrap();
+    let rfr_names: Vec<&str> = rfr_jobs.iter().map(|j| j.name.as_str()).collect();
+    assert_eq!(
+        rfr_names,
+        vec!["rfr/rfr_job"],
+        "bare on: pull_request must NOT fire on ready_for_review"
+    );
+    let rfr_ctx: serde_json::Value =
+        serde_json::from_str(rfr_jobs[0].job_context.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        rfr_ctx["event"]["action"].as_str(),
+        Some("ready_for_review")
+    );
+    assert_eq!(
+        rfr_ctx["event"]["pull_request"]["draft"].as_bool(),
+        Some(false)
+    );
+
+    // 3. Push a second commit C2 so PR's live head_sha moves past C1.
+    let c2 = client
+        .post(format!("{repo_url}/contents/f2.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "two\n",
+            "message": "commit two",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(c2.status().is_success(), "{}", c2.text().await.unwrap());
+    let c2_sha = c2.json::<serde_json::Value>().await.unwrap()["commit_sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(c1_sha, c2_sha);
+    drain_delivery_tracker(&tracker, "push c2").await;
+
+    // 4. Retry the original `opened` pipeline (on C1): must rerun ONLY `bare` + `opened`
+    // (NOT `sync`, NOT `rfr`), preserve `action == "opened"`, and keep
+    // `pull_request.head.sha == C1` (not the live C2).
+    let retry = client
+        .post(format!("{repo_url}/pipelines/{opened_pipeline_id}/retry"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), 201, "{}", retry.text().await.unwrap());
+    let retried_id = retry.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let retried_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, retried_id)
+        .await
+        .unwrap();
+    let retried_names: Vec<&str> = retried_jobs.iter().map(|j| j.name.as_str()).collect();
+    assert!(
+        retried_names.iter().any(|n| n.contains("bare_job")),
+        "{retried_names:?}"
+    );
+    assert!(
+        retried_names.iter().any(|n| n.contains("opened_job")),
+        "{retried_names:?}"
+    );
+    assert!(
+        !retried_names.iter().any(|n| n.contains("sync_job")),
+        "{retried_names:?}"
+    );
+    assert!(
+        !retried_names.iter().any(|n| n.contains("rfr_job")),
+        "{retried_names:?}"
+    );
+    let retried_ctx: serde_json::Value =
+        serde_json::from_str(retried_jobs[0].job_context.as_deref().unwrap()).unwrap();
+    assert_eq!(retried_ctx["event"]["action"].as_str(), Some("opened"));
+    assert_eq!(
+        retried_ctx["event"]["pull_request"]["head"]["sha"].as_str(),
+        Some(c1_sha.as_str()),
+        "retried pipeline must keep head.sha equal to the retried commit, not live PR head"
+    );
+
+    server.abort();
+}
+
+/// Review 7.8 + M4:
+/// 1. With `required_status_checks: ["check"]`, a draft PR whose job has
+///    `if: github.event.pull_request.draft == false` produces a skipped job and
+///    stays blocked from merging; marking the PR ready for review fires
+///    `ready_for_review`, creates a runnable job on the same `head_sha`, and
+///    unblocks merge once that check passes.
+/// 2. With a narrow `pull_request.types: [opened]` (omitting `synchronize`),
+///    pushing a second commit C2 creates no pipeline and blocks merging — the
+///    passing status from C1 never carries over to C2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn required_status_checks_with_draft_if_and_narrow_pull_request_types() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let (db, _db_dir) = setup_test_db().await;
+    let repo_dir = tempfile::tempdir().unwrap();
+    let ci_engine: Arc<dyn rg_core::ci::CiTrigger> = Arc::new(rg_ci::CiEngine::new());
+    let mut state = build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    state.ci_engine = ci_engine;
+    state.external_runners = true;
+    let tracker = state.delivery_tracker.clone();
+
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    wait_for_listener(&addr.to_string()).await;
+
+    let (jwt, _) = register_full(&base, "prchecks", "prchecks@example.com").await;
+    let client = reqwest::Client::new();
+
+    // --- Part 1: draft `if: github.event.pull_request.draft == false` + ready_for_review ---
+    let repo1_id = create_repo(&base, &jwt, "draft-checks").await;
+    let repo1_url = format!("{base}/api/v1/repos/prchecks/draft-checks");
+    let wf1 = "\
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+jobs:
+  check:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+";
+    let resp = client
+        .post(format!("{repo1_url}/contents/.github/workflows/ci.yml"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": wf1,
+            "message": "add ci workflow",
+            "branch": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "seed wf1").await;
+
+    let prot1 = client
+        .post(format!("{repo1_url}/branches/protection"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "branch_name": "main",
+            "require_pr": true,
+            "require_status_check": true,
+            "required_status_checks": ["ci/check"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prot1.status(), 201, "{}", prot1.text().await.unwrap());
+
+    assert!(client
+        .post(format!("{repo1_url}/branches"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "feat", "from": "main" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    let c1 = client
+        .post(format!("{repo1_url}/contents/a.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "a\n",
+            "message": "add a",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(c1.status().is_success(), "{}", c1.text().await.unwrap());
+    let c1_sha = c1.json::<serde_json::Value>().await.unwrap()["commit_sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drain_delivery_tracker(&tracker, "push repo1 c1").await;
+
+    let pr1 = client
+        .post(format!("{repo1_url}/pulls"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "title": "Draft PR",
+            "head": "feat",
+            "base": "main",
+            "draft": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr1.status(), 201, "{}", pr1.text().await.unwrap());
+    let pr1_num = pr1.json::<serde_json::Value>().await.unwrap()["number"]
+        .as_i64()
+        .unwrap();
+    drain_delivery_tracker(&tracker, "open draft pr1").await;
+
+    let mut pipes1 = rg_db::entities::pipeline::Entity::find()
+        .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo1_id))
+        .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+        .all(&db)
+        .await
+        .unwrap();
+    pipes1.sort_by_key(|p| p.id);
+    assert_eq!(pipes1.len(), 1);
+    let draft_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipes1[0].id)
+        .await
+        .unwrap();
+    assert_eq!(draft_jobs.len(), 1);
+    assert_eq!(draft_jobs[0].name, "ci/check");
+    assert_eq!(draft_jobs[0].status, "skipped");
+
+    // Merging while still draft is refused.
+    let merge_draft = client
+        .post(format!("{repo1_url}/pulls/{pr1_num}/merge"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": c1_sha }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !merge_draft.status().is_success(),
+        "draft PR with skipped check must not merge: {}",
+        merge_draft.status()
+    );
+
+    // Mark ready for review -> `ready_for_review` creates a runnable pipeline on c1_sha.
+    let undraft = client
+        .patch(format!("{repo1_url}/pulls/{pr1_num}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "draft": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undraft.status(), 200, "{}", undraft.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "undraft pr1").await;
+
+    let mut pipes1 = rg_db::entities::pipeline::Entity::find()
+        .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo1_id))
+        .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+        .all(&db)
+        .await
+        .unwrap();
+    pipes1.sort_by_key(|p| p.id);
+    assert_eq!(pipes1.len(), 2, "ready_for_review must trigger a pipeline");
+    let rfr_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipes1[1].id)
+        .await
+        .unwrap();
+    assert_eq!(rfr_jobs.len(), 1);
+    assert_eq!(rfr_jobs[0].name, "ci/check");
+    assert_eq!(rfr_jobs[0].status, "pending");
+
+    // Before the check passes, merge is still blocked.
+    let merge_pending = client
+        .post(format!("{repo1_url}/pulls/{pr1_num}/merge"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": c1_sha }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(merge_pending.status(), 403);
+
+    // Complete the `ready_for_review` check -> merge now succeeds.
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(&db, rfr_jobs[0].id, None)
+            .await
+            .unwrap()
+    );
+    rg_db::ops::pipeline_ops::finish_embedded_job(
+        &db,
+        pipes1[1].id,
+        rfr_jobs[0].stage_id,
+        rfr_jobs[0].id,
+        "success",
+        Some(0),
+        None,
+        Some(chrono::Utc::now().naive_utc()),
+    )
+    .await
+    .unwrap();
+
+    let merge_ok = client
+        .post(format!("{repo1_url}/pulls/{pr1_num}/merge"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": c1_sha }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        merge_ok.status().is_success(),
+        "PR must merge after ready_for_review check passes: {} {}",
+        merge_ok.status(),
+        merge_ok.text().await.unwrap()
+    );
+
+    // --- Part 2: narrow `types: [opened]` (no `synchronize`) does not carry C1 pass to C2 ---
+    let repo2_id = create_repo(&base, &jwt, "narrow-types").await;
+    let repo2_url = format!("{base}/api/v1/repos/prchecks/narrow-types");
+    let wf2 = "\
+on:
+  pull_request:
+    types: [opened]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+";
+    assert!(client
+        .post(format!("{repo2_url}/contents/.github/workflows/ci.yml"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": wf2,
+            "message": "add narrow workflow",
+            "branch": "main",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    drain_delivery_tracker(&tracker, "seed wf2").await;
+
+    assert_eq!(
+        client
+            .post(format!("{repo2_url}/branches/protection"))
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({
+                "branch_name": "main",
+                "require_pr": true,
+                "require_status_check": true,
+                "required_status_checks": ["ci/check"],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    assert!(client
+        .post(format!("{repo2_url}/branches"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "feat", "from": "main" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert!(client
+        .post(format!("{repo2_url}/contents/b1.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "one\n",
+            "message": "c1",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    drain_delivery_tracker(&tracker, "push repo2 c1").await;
+
+    let pr2 = client
+        .post(format!("{repo2_url}/pulls"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "title": "Narrow PR",
+            "head": "feat",
+            "base": "main",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr2.status(), 201);
+    let pr2_num = pr2.json::<serde_json::Value>().await.unwrap()["number"]
+        .as_i64()
+        .unwrap();
+    drain_delivery_tracker(&tracker, "open pr2").await;
+
+    let pipes2 = rg_db::entities::pipeline::Entity::find()
+        .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo2_id))
+        .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(pipes2.len(), 1);
+    let p2_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipes2[0].id)
+        .await
+        .unwrap();
+    assert!(
+        rg_db::ops::pipeline_ops::start_job_if_active(&db, p2_jobs[0].id, None)
+            .await
+            .unwrap()
+    );
+    rg_db::ops::pipeline_ops::finish_embedded_job(
+        &db,
+        pipes2[0].id,
+        p2_jobs[0].stage_id,
+        p2_jobs[0].id,
+        "success",
+        Some(0),
+        None,
+        Some(chrono::Utc::now().naive_utc()),
+    )
+    .await
+    .unwrap();
+
+    // Push C2: `synchronize` is excluded by `types: [opened]`, so no new pipeline is created.
+    let c2 = client
+        .post(format!("{repo2_url}/contents/b2.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "two\n",
+            "message": "c2",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(c2.status().is_success());
+    let c2_sha = c2.json::<serde_json::Value>().await.unwrap()["commit_sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drain_delivery_tracker(&tracker, "push repo2 c2").await;
+
+    let pipes2_after = rg_db::entities::pipeline::Entity::find()
+        .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo2_id))
+        .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+        .all(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        pipes2_after.len(),
+        1,
+        "synchronize must not trigger a workflow with types: [opened]"
+    );
+
+    let merge_c2 = client
+        .post(format!("{repo2_url}/pulls/{pr2_num}/merge"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "strategy": "merge", "head_sha": c2_sha }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        merge_c2.status(),
+        403,
+        "passing check on C1 must never allow merging C2 when synchronize produced no pipeline"
+    );
+
+    server.abort();
+}
+
+/// Round 2 #4 and #5:
+/// - In a repo with both `.github/workflows/opened.yml` (`pull_request.types: [opened]`)
+///   and `.plombir-git-ci.yml` (`on: pull_request`):
+///   1. Opening a draft PR triggers `opened/opened_job`.
+///   2. Marking the draft PR ready for review (`ready_for_review`) triggers
+///      NEITHER `opened.yml` NOR `.plombir-git-ci.yml` (#5).
+///   3. Pushing a second commit (`synchronize`) filters out `opened.yml` and runs
+///      the native `.plombir-git-ci.yml` job (`native_check`) in flat-script
+///      mode (`steps == None`) while persisting `event_action == "synchronize"`.
+///   4. Retrying that native pipeline replays the exact same native job
+///      (`["native_check"]`, still `steps == None`) rather than switching to
+///      `opened/opened_job` (#4).
+///   5. Legacy rows without `job_context` still retry as before (`event_action == None`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_pipeline_retry_preserves_event_action_and_ready_for_review_skips_native_config() {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    let (db, _db_dir) = setup_test_db().await;
+    let repo_dir = tempfile::tempdir().unwrap();
+    let ci_engine: Arc<dyn rg_core::ci::CiTrigger> = Arc::new(rg_ci::CiEngine::new());
+    let mut state = build_test_app_state(db.clone(), repo_dir.path().to_path_buf());
+    state.ci_engine = ci_engine;
+    state.external_runners = true;
+    let tracker = state.delivery_tracker.clone();
+
+    let app = rg_http::create_router_for_test(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    wait_for_listener(&addr.to_string()).await;
+
+    let (jwt, _) = register_full(&base, "natretry", "natretry@example.com").await;
+    let repo_id = create_repo(&base, &jwt, "native-pr-repo").await;
+    let repo_url = format!("{base}/api/v1/repos/natretry/native-pr-repo");
+    let client = reqwest::Client::new();
+
+    let wf_opened = "on:\n  pull_request:\n    types: [opened]\njobs:\n  opened_job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo opened\n";
+    let native_yml = "on: pull_request\nnative_check:\n  script:\n    - echo native\n";
+    for (path, content) in [
+        (".github/workflows/opened.yml", wf_opened),
+        (".plombir-git-ci.yml", native_yml),
+    ] {
+        let resp = client
+            .post(format!("{repo_url}/contents/{path}"))
+            .bearer_auth(&jwt)
+            .json(&serde_json::json!({
+                "content": content,
+                "message": format!("add {path}"),
+                "branch": "main",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    }
+    drain_delivery_tracker(&tracker, "seed workflows and native config").await;
+
+    assert!(client
+        .post(format!("{repo_url}/branches"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "name": "feat", "from": "main" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert!(client
+        .post(format!("{repo_url}/contents/f1.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "one\n",
+            "message": "c1",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    drain_delivery_tracker(&tracker, "push c1").await;
+
+    let pr_pipelines = || {
+        let db = db.clone();
+        async move {
+            let mut rows = rg_db::entities::pipeline::Entity::find()
+                .filter(rg_db::entities::pipeline::Column::RepoId.eq(repo_id))
+                .filter(rg_db::entities::pipeline::Column::TriggerType.eq("pull_request"))
+                .all(&db)
+                .await
+                .unwrap();
+            rows.sort_by_key(|p| p.id);
+            rows
+        }
+    };
+
+    // 1. Open draft PR -> `opened.yml` matches.
+    let pr = client
+        .post(format!("{repo_url}/pulls"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "title": "Native PR",
+            "head": "feat",
+            "base": "main",
+            "draft": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr.status(), 201, "{}", pr.text().await.unwrap());
+    let pr_num = pr.json::<serde_json::Value>().await.unwrap()["number"]
+        .as_i64()
+        .unwrap();
+    drain_delivery_tracker(&tracker, "open draft PR").await;
+
+    let pipes = pr_pipelines().await;
+    assert_eq!(pipes.len(), 1);
+    let opened_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipes[0].id)
+        .await
+        .unwrap();
+    let opened_names: Vec<&str> = opened_jobs.iter().map(|j| j.name.as_str()).collect();
+    assert_eq!(opened_names, vec!["opened/opened_job"]);
+
+    // 2. Round 2 #5: mark ready for review -> `ready_for_review` must NOT fall
+    // through and start `.plombir-git-ci.yml`.
+    let undraft = client
+        .patch(format!("{repo_url}/pulls/{pr_num}"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({ "draft": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undraft.status(), 200, "{}", undraft.text().await.unwrap());
+    drain_delivery_tracker(&tracker, "undraft PR").await;
+
+    let pipes_after_undraft = pr_pipelines().await;
+    assert_eq!(
+        pipes_after_undraft.len(),
+        1,
+        "ready_for_review must not trigger native .plombir-git-ci.yml"
+    );
+
+    // 3. Push C2 (`synchronize`) -> `opened.yml` skips, native `.plombir-git-ci.yml` runs.
+    assert!(client
+        .post(format!("{repo_url}/contents/f2.txt"))
+        .bearer_auth(&jwt)
+        .json(&serde_json::json!({
+            "content": "two\n",
+            "message": "c2",
+            "branch": "feat",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    drain_delivery_tracker(&tracker, "push c2").await;
+
+    let pipes = pr_pipelines().await;
+    assert_eq!(pipes.len(), 2);
+    let sync_pipe_id = pipes[1].id;
+    let sync_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, sync_pipe_id)
+        .await
+        .unwrap();
+    let sync_names: Vec<&str> = sync_jobs.iter().map(|j| j.name.as_str()).collect();
+    assert_eq!(sync_names, vec!["native_check"]);
+    assert!(
+        sync_jobs[0].steps.is_none(),
+        "native job must stay in flat-script mode (steps == None)"
+    );
+    let sync_ctx: serde_json::Value =
+        serde_json::from_str(sync_jobs[0].job_context.as_deref().unwrap()).unwrap();
+    assert_eq!(sync_ctx["event_action"].as_str(), Some("synchronize"));
+
+    // 4. Round 2 #4: retrying the native pipeline must keep the exact same
+    // job set (`["native_check"]`) instead of switching to `opened/opened_job`.
+    let retry = client
+        .post(format!("{repo_url}/pipelines/{sync_pipe_id}/retry"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), 201, "{}", retry.text().await.unwrap());
+    let retried_id = retry.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let retried_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, retried_id)
+        .await
+        .unwrap();
+    let retried_names: Vec<&str> = retried_jobs.iter().map(|j| j.name.as_str()).collect();
+    assert_eq!(
+        retried_names, sync_names,
+        "retrying native synchronize pipeline must run the same native job, not Actions opened.yml"
+    );
+    assert!(retried_jobs[0].steps.is_none());
+
+    // 5. Legacy compatibility: clearing `job_context` (simulating a pre-W28 row
+    // with unknown action) still retries cleanly using the legacy `None` action.
+    let mut legacy_job: rg_db::entities::pipeline_job::ActiveModel = sync_jobs[0].clone().into();
+    legacy_job.job_context = Set(None);
+    legacy_job.update(&db).await.unwrap();
+    let legacy_retry = client
+        .post(format!("{repo_url}/pipelines/{sync_pipe_id}/retry"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        legacy_retry.status(),
+        201,
+        "legacy row without job_context must still retry: {}",
+        legacy_retry.text().await.unwrap()
+    );
+
+    server.abort();
 }

@@ -138,6 +138,17 @@ async fn create_cached_job_on(
     rg_db::ops::pipeline_ops::assign_job(db, job.id, runner_id)
         .await
         .unwrap();
+    let assigned = rg_db::ops::pipeline_ops::get_job(db, job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rg_db::ops::pipeline_ops::start_runner_job(
+        db,
+        &assigned,
+        chrono::Utc::now().naive_utc()
+    )
+    .await
+    .unwrap());
     job.id
 }
 
@@ -219,6 +230,22 @@ async fn a_branch_cache_upload_never_reaches_the_default_branch() {
         .unwrap();
     assert_eq!(restore.status(), 200);
     assert_eq!(restore.bytes().await.unwrap().as_ref(), b"built on main");
+    let hash = rg_core::ci_cache::CacheScope::for_pipeline("refs/heads/feature", "main")
+        .save_hash(cache_key);
+    let entry = rg_db::ops::ci_retention_ops::find_cache_entry(&db, repo_id, &hash)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(entry.file_path).unwrap();
+    let fallback = client
+        .get(url(feature_job))
+        .bearer_auth(&runner_token)
+        .header("x-cache-key", cache_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fallback.status(), 200);
+    assert_eq!(fallback.bytes().await.unwrap().as_ref(), b"built on main");
 }
 
 #[tokio::test]
@@ -638,7 +665,7 @@ async fn a_failed_retry_keeps_the_previous_cache_archive_downloadable() {
         .unwrap();
     assert_eq!(first.status(), 204, "the first upload must succeed");
 
-    // The row exists now, so the retry's `replace_cache_entry` updates it — the
+    // The row exists now, so the retry's `replace_cache_entry_for_job` updates it — the
     // last step before the new archive would become the live one.
     let fault = fail_db_writes(&app.db, "ci_cache_entries", DbWrite::Update).await;
     let retry = client
@@ -1001,7 +1028,7 @@ async fn http_cache_publication_refuses_an_unwritable_journal() {
 
 /// The embedded runner and the external runners' HTTP route are two writers
 /// and two readers of one directory. The embedded runner publishes through
-/// `rg_core::ci_cache::publish_from_spool` under a root it derives itself; the
+/// `rg_core::ci_cache::publish_cache_for_job` under a root it derives itself; the
 /// HTTP route must serve that archive, and both must have written it where
 /// `_ci_cache/<repo_id>/` says, however the root was spelled.
 #[tokio::test]
@@ -1038,7 +1065,7 @@ async fn an_archive_the_embedded_runner_published_is_served_over_http() {
     let mut spool = rg_core::ci_cache::spool_in(&directory).unwrap();
     std::io::Write::write_all(&mut spool, &bytes).unwrap();
     let sha = hex::encode(Sha256::digest(&bytes));
-    let entry = rg_core::ci_cache::publish_from_spool(
+    let (entry, _) = rg_core::ci_cache::publish_cache_for_job(
         &app.db,
         &embedded_root,
         repo_id,
@@ -1047,6 +1074,8 @@ async fn an_archive_the_embedded_runner_published_is_served_over_http() {
         i64::try_from(bytes.len()).unwrap(),
         &sha,
         &rg_core::storage_quota::StorageLimits::default(),
+        None,
+        None,
     )
     .await
     .expect("embedded publication");
@@ -1108,7 +1137,7 @@ async fn saving_one_cache_twice_at_once_leaves_one_archive() {
             let mut spool = rg_core::ci_cache::spool_in(&directory).unwrap();
             std::io::Write::write_all(&mut spool, bytes).unwrap();
             async move {
-                rg_core::ci_cache::publish_from_spool(
+                rg_core::ci_cache::publish_cache_for_job(
                     &db,
                     &root,
                     repo_id,
@@ -1117,8 +1146,11 @@ async fn saving_one_cache_twice_at_once_leaves_one_archive() {
                     bytes.len() as i64,
                     &hex::encode(Sha256::digest(bytes)),
                     &rg_core::storage_quota::StorageLimits::default(),
+                    None,
+                    None,
                 )
                 .await
+                .map(|(entry, _)| entry)
             }
         };
         let archives = || {
@@ -1606,5 +1638,70 @@ async fn expired_cache_cleanup_counts_a_retained_tombstone_as_a_failure() {
     assert!(
         !leftover_cache_files(&cache_dir(&app.repo_root, repo_id)).is_empty(),
         "failed cleanup did not leave a discoverable tombstone"
+    );
+}
+
+#[tokio::test]
+async fn stale_and_finished_cache_reads_do_not_extend_expiry() {
+    let (base, db) = spawn_test_app_with_db().await;
+    let (token, _) = register_full(&base, "read_owner", "read_owner@example.com").await;
+    let repo = create_private_repo(&base, &token, "cache-read").await;
+    let (runner, token) = rg_db::ops::runner_ops::register_runner(
+        &db,
+        None,
+        repo,
+        "read-runner",
+        "",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let key = "build";
+    let id = create_cached_job(&db, repo, runner.id, key).await;
+    let url = format!("{base}/api/v1/runners/{}/jobs/{id}/cache", runner.id);
+    let client = reqwest::Client::new();
+    let put = client
+        .put(&url)
+        .bearer_auth(&token)
+        .header("x-cache-key", key)
+        .body("data")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 204);
+    let entry = cache_entry(&db, repo, key).await.unwrap();
+    let mut row: rg_db::entities::ci_cache_entry::ActiveModel = entry.into();
+    row.expires_at = Set((chrono::Utc::now() + chrono::Duration::hours(1)).into());
+    let expiry = row.update(&db).await.unwrap().expires_at;
+    let job = rg_db::ops::pipeline_ops::get_job(&db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let attempt = job.attempt;
+    let mut row: rg_db::entities::pipeline_job::ActiveModel = job.into();
+    row.attempt = Set(attempt + 1);
+    let job = row.update(&db).await.unwrap();
+    let get = |n: i64| {
+        client
+            .get(&url)
+            .bearer_auth(&token)
+            .header("x-cache-key", key)
+            .header(rg_core::ci::JOB_ATTEMPT_HEADER, n.to_string())
+            .send()
+    };
+    let stale = get(attempt).await.unwrap();
+    let mut row: rg_db::entities::pipeline_job::ActiveModel = job.into();
+    row.status = Set("success".into());
+    row.update(&db).await.unwrap();
+    let done = get(attempt + 1).await.unwrap();
+    assert_eq!(
+        (stale.status().as_u16(), done.status().as_u16()),
+        (404, 409)
+    );
+    assert_eq!(
+        cache_entry(&db, repo, key).await.unwrap().expires_at,
+        expiry
     );
 }

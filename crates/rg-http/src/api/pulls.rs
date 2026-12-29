@@ -296,6 +296,11 @@ pub struct ListQuery {
     /// anything else is a `400` (card_8d29eeb02ee1).
     #[param(schema_with = crate::api::list_state::pull_request_states)]
     pub state: Option<String>,
+    /// Filter to pull requests assigned to this milestone id. A milestone from
+    /// another repository matches no pull requests here, identical to a
+    /// nonexistent id.
+    #[serde(default)]
+    pub milestone_id: Option<i64>,
     #[serde(flatten)]
     #[param(ignore)]
     pub pagination: PaginationParams,
@@ -343,6 +348,7 @@ pub async fn list_prs(
         &state.db,
         repository.id,
         state_filter,
+        params.milestone_id,
         pagination.offset(),
         pagination.limit(),
     )
@@ -563,7 +569,11 @@ pub async fn create_pr(
                     // `.gitea/workflows/pr.yml` with `on: pull_request` got a
                     // matcher that handled the event, unit tests that covered
                     // it, and no pipeline ever.
-                    state.spawn_pull_request_ci(pr.clone(), Some(user_id));
+                    state.spawn_pull_request_ci_for_action(
+                        pr.clone(),
+                        Some(rg_core::pull_request::ci::PR_ACTION_OPENED),
+                        Some(user_id),
+                    );
                     // CODEOWNERS is advisory: a malformed/missing file or an
                     // unavailable diff must not prevent PR creation.
                     match ask_code_owners(&state, &repo_model, &pr, user_id).await {
@@ -784,18 +794,32 @@ pub async fn update_pr(
     )
     .await
     {
-        Ok(pr) => {
-            // Reopening is a `pull_request` event of its own: the head may have
-            // moved (or the base may have) while the PR sat closed, and nothing
-            // ran CI for it in the meantime.
-            if existing.state != "open" && pr.state == "open" {
-                state.spawn_pull_request_ci(pr.clone(), Some(actor_id));
+        Ok(updated) => {
+            // Reopening is a `pull_request` event of its own: trigger CI only
+            // when this request itself moved the PR into `open`.
+            if updated.reopened {
+                state.spawn_pull_request_ci_for_action(
+                    updated.pull_request.clone(),
+                    Some(rg_core::pull_request::ci::PR_ACTION_REOPENED),
+                    Some(actor_id),
+                );
+            }
+            // Marking a draft pull request ready for review fires the
+            // `ready_for_review` activity type only when this request itself
+            // moved `is_draft` from `true` to `false` under lock (matched only
+            // by workflows that opt into it via `pull_request.types:`).
+            if updated.draft_changed == Some(false) && updated.pull_request.state == "open" {
+                state.spawn_pull_request_ci_for_action(
+                    updated.pull_request.clone(),
+                    Some(rg_core::pull_request::ci::PR_ACTION_READY_FOR_REVIEW),
+                    Some(actor_id),
+                );
             }
             // It may stand in the merge queue, which takes neither.
-            if pr.state != "open" || pr.is_draft {
+            if updated.closed || updated.draft_changed == Some(true) {
                 state.wake_merge_queue(repo_model).await;
             }
-            (StatusCode::OK, Json(pr)).into_response()
+            (StatusCode::OK, Json(updated.pull_request)).into_response()
         }
         // A rejected title or an unparseable state → 400 from the service's
         // own markers; a draft change on a PR that is no longer open → 409,

@@ -111,34 +111,36 @@
   {:else if locks.length === 0}
     <div class="empty-state">{t('settings.lfs_locks.empty')}</div>
   {:else}
-    <table class="lock-table">
-      <thead>
-        <tr>
-          <th>{t('settings.lfs_locks.path')}</th>
-          <th>{t('settings.lfs_locks.owner')}</th>
-          <th>{t('settings.lfs_locks.locked_at')}</th>
-          <th></th>
-        </tr>
-      </thead>
-      <tbody>
-        {#each locks as lock (lock.id)}
+    <div class="table-wrap">
+      <table class="lock-table">
+        <thead>
           <tr>
-            <td><code>{lock.path}</code></td>
-            <td>{lock.owner.name}</td>
-            <td>{formatDateTime(lock.locked_at)}</td>
-            <td class="actions">
-              <button
-                class="btn btn-danger"
-                type="button"
-                disabled={unlockingId !== null}
-                aria-busy={unlockingId === lock.id}
-                onclick={() => forceUnlock(lock)}
-              >{t('settings.lfs_locks.force_unlock')}</button>
-            </td>
+            <th>{t('settings.lfs_locks.path')}</th>
+            <th>{t('settings.lfs_locks.owner')}</th>
+            <th>{t('settings.lfs_locks.locked_at')}</th>
+            <th></th>
           </tr>
-        {/each}
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          {#each locks as lock (lock.id)}
+            <tr>
+              <td><code>{lock.path}</code></td>
+              <td>{lock.owner.name}</td>
+              <td>{formatDateTime(lock.locked_at)}</td>
+              <td class="actions">
+                <button
+                  class="btn btn-danger"
+                  type="button"
+                  disabled={unlockingId !== null}
+                  aria-busy={unlockingId === lock.id}
+                  onclick={() => forceUnlock(lock)}
+                >{t('settings.lfs_locks.force_unlock')}</button>
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
     {#if nextCursor}
       <button class="btn more" type="button" disabled={loadingMore} aria-busy={loadingMore} onclick={loadMore}>
         {t('settings.lfs_locks.more')}
@@ -155,6 +157,7 @@
   h1 { margin-bottom: 6px; }
   header p { color: var(--text-secondary); }
   .empty-state { margin-bottom: 18px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); }
+  .table-wrap { overflow-x: auto; }
   .lock-table { width: 100%; border-collapse: collapse; }
   .lock-table th, .lock-table td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; }
   .lock-table code { font-family: var(--font-mono); overflow-wrap: anywhere; }

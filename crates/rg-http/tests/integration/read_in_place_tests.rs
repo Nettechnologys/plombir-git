@@ -322,18 +322,18 @@ async fn what_is_read_from_a_fork_is_from_that_fork() {
         call_it(&db, fork, "gone").await;
         std::fs::rename(at("other"), at("app")).unwrap();
         call_it(&db, secret, "app").await;
+        std::fs::remove_file(at("gone").join("HEAD")).unwrap();
+        std::fs::write(at("gone").join("HEAD"), &head).unwrap();
         pipe.write_all(&head).await.unwrap();
         drop(pipe);
         let (status, said) = asked.await.unwrap();
         assert!(
-            status == 503 && !said.contains(THEIRS),
+            status == 200 && said.contains(OURS) && !said.contains(THEIRS),
             "{path} is read from a repository that is not the fork: {status} {said}"
         );
 
         std::fs::rename(at("app"), at("other")).unwrap();
         call_it(&db, secret, "other").await;
-        std::fs::remove_file(at("gone").join("HEAD")).unwrap();
-        std::fs::write(at("gone").join("HEAD"), &head).unwrap();
         std::fs::rename(at("gone"), at("app")).unwrap();
         call_it(&db, fork, "app").await;
         let (status, said) = ask().await.unwrap();

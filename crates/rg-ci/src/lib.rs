@@ -34,6 +34,7 @@ pub mod actions;
 mod budget;
 pub mod condition;
 pub mod config;
+mod filter_pattern;
 pub mod gitea_actions;
 #[cfg(test)]
 mod job_group_tests;
@@ -51,6 +52,7 @@ mod refused_workflow_tests;
 pub mod runner;
 #[cfg(test)]
 mod skipped_pipeline_tests;
+mod trigger_rules;
 
 use crate::budget::Budget;
 use crate::job_row::{JobRow, Start};
@@ -524,7 +526,6 @@ async fn enqueue_agent_run_with_engine(
     let rg_core::ci::AgentRunPipelineParams {
         db,
         repo_root,
-        repo_path,
         repo_id,
         commit_sha,
         ref_name,
@@ -572,6 +573,7 @@ async fn enqueue_agent_run_with_engine(
         head_branch: None,
         previous_sha: None,
         schedule: None,
+        event_payload: None,
         config: &config,
     };
     let pipeline_id =
@@ -583,7 +585,6 @@ async fn enqueue_agent_run_with_engine(
     start_published_pipeline(PublishedPipeline {
         db,
         repo_root,
-        repo_path,
         repo_id,
         pipeline_id,
         docker_enabled,
@@ -803,6 +804,7 @@ mod engine_ci_config_gate_tests {
                     repo_path: repo.path(),
                     commit_sha: &sha,
                     event: "push",
+                    event_action: None,
                     ref_name: "refs/heads/main",
                     base_branch: None,
                     previous_sha: None,
@@ -891,7 +893,6 @@ async fn resume_pipeline_with_engine(
         work,
         params.db,
         params.repo_root,
-        params.repo_path,
         params.repo_id,
         params.pipeline_id,
         params.docker_enabled,
@@ -1016,8 +1017,23 @@ async fn instance_action_repository(
     if repository.deleted_at.is_some() {
         return Ok(None);
     }
+    let named = repo_root.join(format!("{namespace}/{}.git", repository.name));
+    // By its id: no request waits here, and none takes the place of this.
+    let held = rg_core::repo::reading::hold_directory_of(db, repo_root, repository.id).await;
+    let held = match held {
+        Err(error) if error.is::<rg_core::error::NotFound>() => return Ok(None),
+        held => held?,
+    };
+    // It can have been withdrawn while the directory was looked for.
+    let now = rg_db::ops::repo_ops::find_by_id(db, repository.id).await?;
+    let Some(repository) = now.filter(|repository| repository.deleted_at.is_none()) else {
+        return Ok(None);
+    };
     Ok(Some(actions::InstanceRepository {
-        path: repo_root.join(format!("{namespace}/{}.git", repository.name)),
+        directory: actions::ActionDirectory {
+            named,
+            held: Some(std::sync::Arc::new(held)),
+        },
         is_private: repository.is_private,
         id: repository.id,
     }))
@@ -1060,6 +1076,7 @@ async fn trigger_pipeline_sent_by_with_engine(
         commit_sha,
         ref_name,
         trigger_type,
+        event_action,
         base_branch,
         head_branch,
         previous_sha,
@@ -1092,6 +1109,25 @@ async fn trigger_pipeline_sent_by_with_engine(
         .as_ref()
         .map(|(owner, name)| (owner.as_str(), name.as_str()))
         .unwrap_or(("", ""));
+    let event_payload = rg_core::ci::event_payload::build_event_payload(
+        &rg_core::ci::event_payload::EventPayloadParams {
+            db,
+            repo_path,
+            repo_id,
+            repo_owner: identity_owner,
+            repo_name: identity_name,
+            trigger_type,
+            event_action,
+            ref_name,
+            commit_sha,
+            previous_sha,
+            head_branch,
+            base_branch,
+            schedule_cron: schedule.map(|run| run.cron),
+            dispatch_inputs: inputs,
+        },
+    )
+    .await;
     // Reading the workflows means opening the repository, reading every
     // workflow blob (up to `MAX_WORKFLOW_TOTAL_BYTES`), parsing them and diffing
     // the event's trees for `paths:` — work whose size the pushed content picks.
@@ -1105,6 +1141,7 @@ async fn trigger_pipeline_sent_by_with_engine(
             ref_name.to_string(),
             trigger_type.to_string(),
         );
+        let event_action = event_action.map(str::to_string);
         let base_branch = base_branch.map(str::to_string);
         let head_branch = head_branch.map(str::to_string);
         let previous_sha = previous_sha.map(str::to_string);
@@ -1113,6 +1150,7 @@ async fn trigger_pipeline_sent_by_with_engine(
         let policy = engine.actions_policy().clone();
         let repo_root = repo_root.to_path_buf();
         let vars = variables.as_ref().cloned().unwrap_or_default();
+        let event_payload_for_read = event_payload.clone();
         let lookup_db = db.clone();
         let lookup_root = repo_root.clone();
         let runtime = tokio::runtime::Handle::current();
@@ -1147,6 +1185,7 @@ async fn trigger_pipeline_sent_by_with_engine(
                 &ref_name,
                 WorkflowInvocation {
                     event: &event,
+                    event_action: event_action.as_deref(),
                     base_branch: base_branch.as_deref(),
                     head_branch: head_branch.as_deref(),
                     previous_sha: previous_sha.as_deref(),
@@ -1156,6 +1195,7 @@ async fn trigger_pipeline_sent_by_with_engine(
                         .map(|(workflow, cron)| rg_core::ci::ScheduledRun { workflow, cron }),
                     actions: Some(&loader),
                     vars: Some(&vars),
+                    event_payload: Some(&event_payload_for_read),
                 },
             )
         })
@@ -1193,6 +1233,7 @@ async fn trigger_pipeline_sent_by_with_engine(
     let dispatch_inputs = persisted_dispatch_inputs(trigger_type, inputs)?;
     let (repo_owner, repo_name) = (&repo_owner, &repo_name);
     let dispatch_inputs = dispatch_inputs.as_deref();
+    let event_payload = &event_payload;
     let mut before_concurrency_lock = before_concurrency_lock;
     let mut files_refused = 0;
     let published = loop {
@@ -1292,26 +1333,29 @@ async fn trigger_pipeline_sent_by_with_engine(
                 // turn comes. Keeping the entire graph under this transaction makes it
                 // visible all at once; for grouped workflows the same commit also
                 // publishes the concurrency decision that admitted it.
-                let pipeline_id = PipelineGraph {
-                    repo_id,
-                    repository: RepositoryName {
-                        owner: repo_owner,
-                        name: repo_name,
-                    },
-                    commit_sha,
-                    ref_name,
-                    trigger_type,
-                    triggered_by,
-                    sender_id,
-                    concurrency_group: concurrency_group.as_deref(),
-                    dispatch_inputs,
-                    base_branch: persisted_replay_value(base_branch),
-                    head_branch: persisted_replay_value(head_branch),
-                    previous_sha: persisted_replay_value(previous_sha),
-                    schedule,
-                    config: config_of_run,
-                }
-                .create(&tx)
+                let pipeline_id = Box::pin(
+                    PipelineGraph {
+                        repo_id,
+                        repository: RepositoryName {
+                            owner: repo_owner,
+                            name: repo_name,
+                        },
+                        commit_sha,
+                        ref_name,
+                        trigger_type,
+                        triggered_by,
+                        sender_id,
+                        concurrency_group: concurrency_group.as_deref(),
+                        dispatch_inputs,
+                        base_branch: persisted_replay_value(base_branch),
+                        head_branch: persisted_replay_value(head_branch),
+                        previous_sha: persisted_replay_value(previous_sha),
+                        schedule,
+                        event_payload: Some(event_payload),
+                        config: config_of_run,
+                    }
+                    .create(&tx),
+                )
                 .await?;
                 if withheld_push {
                     rg_db::ops::withheld_push_ops::record_pipeline(
@@ -1423,7 +1467,6 @@ async fn trigger_pipeline_sent_by_with_engine(
     start_published_pipeline(PublishedPipeline {
         db,
         repo_root,
-        repo_path,
         repo_id,
         pipeline_id,
         docker_enabled,
@@ -1456,7 +1499,6 @@ enum Published {
 struct PublishedPipeline<'a> {
     db: &'a sea_orm::DatabaseConnection,
     repo_root: &'a std::path::Path,
-    repo_path: &'a std::path::Path,
     repo_id: i64,
     pipeline_id: i64,
     docker_enabled: bool,
@@ -1477,7 +1519,6 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
     let PublishedPipeline {
         db,
         repo_root,
-        repo_path,
         repo_id,
         pipeline_id,
         docker_enabled,
@@ -1522,7 +1563,6 @@ async fn start_published_pipeline(published: PublishedPipeline<'_>) -> Result<i6
             RunnerWork::Everything,
             db,
             repo_root,
-            repo_path,
             repo_id,
             pipeline_id,
             docker_enabled,
@@ -1680,6 +1720,9 @@ struct PipelineGraph<'a> {
     /// retry that has to select the same file again, and read by a job
     /// condition as `github.event.schedule`.
     schedule: Option<rg_core::ci::ScheduledRun<'a>>,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` and projected
+    /// into `github.event.*` expressions and conditions.
+    event_payload: Option<&'a serde_json::Value>,
     config: &'a CiConfig,
 }
 
@@ -1772,6 +1815,7 @@ impl PipelineGraph<'_> {
             base_branch,
             head_branch,
             schedule,
+            event_payload,
             config,
             ..
         } = *self;
@@ -1808,9 +1852,17 @@ impl PipelineGraph<'_> {
             // A matrix that reads a needed job's outputs has no variants yet:
             // the job is one placeholder until its stage is reached.
             if let Some(spec) = waiting_matrix(job_config) {
-                create_deferred_matrix_job(tx, stage_id, job_name, job_config, spec, &budget)
-                    .await
-                    .map_err(|error| in_workflow_of(job_config, error))?;
+                Box::pin(create_deferred_matrix_job(
+                    tx,
+                    stage_id,
+                    job_name,
+                    job_config,
+                    spec,
+                    event_payload,
+                    &budget,
+                ))
+                .await
+                .map_err(|error| in_workflow_of(job_config, error))?;
                 continue;
             }
             let (head_ref, base_ref) =
@@ -1824,16 +1876,17 @@ impl PipelineGraph<'_> {
                 schedule_cron: schedule.map(|run| run.cron),
                 head_ref,
                 base_ref,
+                event_payload,
                 in_place_of: None,
             };
-            create_variant_jobs(
+            Box::pin(create_variant_jobs(
                 tx,
                 &rows,
                 stage_id,
                 job_name,
                 job_config,
                 variants.remove(job_name).unwrap_or_default(),
-            )
+            ))
             .await
             .map_err(|error| in_workflow_of(job_config, error))?;
         }
@@ -1999,6 +2052,8 @@ struct JobRowContext<'a> {
     /// `github.head_ref` / `github.base_ref` ([`rg_core::ci::pull_request_refs`]).
     head_ref: &'a str,
     base_ref: &'a str,
+    /// The JSON event payload for `github.event.*` conditions and cache sealing.
+    event_payload: Option<&'a serde_json::Value>,
     /// The row the jobs written are made of, if they take the place of one.
     in_place_of: Option<i64>,
 }
@@ -2033,6 +2088,19 @@ async fn create_variant_jobs(
     job_config: &config::JobConfig,
     variants: Vec<MatrixVariant>,
 ) -> Result<()> {
+    // Prefer the per-workflow event payload stored on `job_config.job_context`
+    // (which carries the `action` matched by that workflow's `types:`), falling
+    // back to the pipeline-wide event payload.
+    let per_job_event = job_config
+        .job_context
+        .as_ref()
+        .and_then(|ctx| ctx.event.as_ref())
+        .or(rows.event_payload);
+    let job_rows = JobRowContext {
+        event_payload: per_job_event,
+        ..*rows
+    };
+    let rows = &job_rows;
     let JobRowContext {
         repo_id,
         repository,
@@ -2042,6 +2110,29 @@ async fn create_variant_jobs(
         ..
     } = *rows;
     let number_of_variants = variants.len();
+    // A literal matrix key is copied into every job. Check that growth
+    // before applying the per-key limit, without charging the rows twice.
+    if let (Some(first), Some(cache)) = (
+        variants.first(),
+        job_config.cache.as_ref().filter(|c| {
+            job_config.steps.is_some() && number_of_variants > 1 && !c.key.contains('$')
+        }),
+    ) {
+        if !first
+            .budget
+            .has_room(cache.key.len().saturating_mul(number_of_variants))
+        {
+            first
+                .budget
+                .check()
+                .map_err(rg_core::error::invalid_request)?;
+        }
+        rg_process::kept_files::check_actions_cache_key(&cache.key).map_err(|error| {
+            rg_core::error::invalid_request(format!(
+                "job '{job_name}': actions/cache input 'key': {error}"
+            ))
+        })?;
+    }
     for (variant_index, variant) in variants.into_iter().enumerate() {
         let of_no_variant;
         let written_for_all = if variant.refused.is_some() {
@@ -2137,12 +2228,22 @@ async fn create_variant_jobs(
         let cache_paths = cache_paths
             .map(|paths| serde_json::to_string(&paths))
             .transpose()?;
-        let artifacts = built_in_actions
-            .artifact_of_the_row(job_config, &fields, &variant)?
-            .map(|(name, paths)| {
-                serde_json::to_string(&serde_json::json!({ "name": name, "paths": paths }))
-            })
-            .transpose()?;
+        let artifacts = built_in_actions.artifact_of_the_row(job_config, &fields, &variant)?;
+        let mut promoted_upload: Option<(String, Vec<String>)> = None;
+        let artifacts = match artifacts {
+            Some((name, paths))
+                if job_config.steps.is_some()
+                    && !rg_process::kept_files::is_legacy_artifact_name(&name) =>
+            {
+                promoted_upload = Some((name, paths));
+                None
+            }
+            Some((name, paths)) => Some(serde_json::to_string(&serde_json::json!({
+                "name": name,
+                "paths": paths
+            }))?),
+            None => None,
+        };
         // Every variant names its matrix job and carries the job's
         // strategy: `fail-fast` and `max-parallel` are read off the rows.
         let matrix = match &job_config.matrix_strategy {
@@ -2180,6 +2281,66 @@ async fn create_variant_jobs(
                 read_unset_as_empty(&mut context, &variant);
                 let refused =
                     built_in_actions.store_in(&mut context, rows, job_config, &variant)?;
+                // M1 / M2: if any `BuiltIn::Artifact` in `context.actions` has
+                // a non-legacy name (e.g. from matrix expansion) or matches a
+                // promoted row upload, upgrade it in place into `BuiltIn::Upload`
+                // so it keeps its position, condition, id and runtime
+                // expressions, runs on protocol 11, and is never published twice.
+                let upload_opts = job_config
+                    .action_templates
+                    .as_ref()
+                    .and_then(|templates| templates.artifact_upload)
+                    .unwrap_or_default();
+                let mut upgraded = false;
+                for action in &mut context.actions {
+                    let needs_upgrade = matches!(
+                        &action.does,
+                        rg_process::ci_steps::BuiltIn::Artifact { name, .. }
+                            if promoted_upload.is_some()
+                                || (!name.contains("${{")
+                                    && !rg_process::kept_files::is_legacy_artifact_name(name))
+                    );
+                    if needs_upgrade {
+                        if let rg_process::ci_steps::BuiltIn::Artifact {
+                            name: existing_name,
+                            paths: existing_paths,
+                        } = &action.does
+                        {
+                            let dyn_name = existing_name.clone();
+                            let dyn_paths = existing_paths.clone();
+                            action.does = rg_process::ci_steps::BuiltIn::Upload {
+                                name: dyn_name,
+                                paths: dyn_paths,
+                                if_no_files_found: upload_opts.if_no_files_found,
+                                retention_days: upload_opts.retention_days,
+                                overwrite: upload_opts.overwrite,
+                                include_hidden_files: upload_opts.include_hidden_files,
+                            };
+                            action.answered_before = false;
+                            upgraded = true;
+                        }
+                    }
+                }
+                if let Some((name, paths)) = promoted_upload.take().filter(|_| !upgraded) {
+                    context.actions.push(rg_process::ci_steps::BuiltInAction {
+                        after: job_config.steps.as_ref().map_or(0, Vec::len),
+                        id: None,
+                        uses: "actions/upload-artifact".to_owned(),
+                        condition: "success()".to_owned(),
+                        env: Default::default(),
+                        matrix: variant.in_conditions(),
+                        does: rg_process::ci_steps::BuiltIn::Upload {
+                            name,
+                            paths,
+                            if_no_files_found: upload_opts.if_no_files_found,
+                            retention_days: upload_opts.retention_days,
+                            overwrite: upload_opts.overwrite,
+                            include_hidden_files: upload_opts.include_hidden_files,
+                        },
+                        answered_before: false,
+                        continue_on_error: false,
+                    });
+                }
                 field_refused = field_refused.or(refused);
                 let context = serde_json::to_string(&context).context("serialize job context")?;
                 let context = paid(context)?;
@@ -2200,6 +2361,10 @@ async fn create_variant_jobs(
                 event: trigger_type,
                 sha: commit_sha,
                 repository,
+                event_payload: job_config
+                    .job_context
+                    .as_ref()
+                    .and_then(|c| c.event.as_ref()),
             };
             let steps = steps
                 .iter()
@@ -2644,6 +2809,11 @@ impl JobData {
                 variables.remove(name);
                 texts.insert(name.into(), value.to_owned());
             }
+            for (name, value) in rg_process::event_context::env_vars_from_event(rows.event_payload)
+            {
+                variables.remove(name);
+                texts.insert(name.into(), value);
+            }
             let marked = texts
                 .into_iter()
                 .filter(|(name, value)| beside(name) || value.contains(['$', '%']))
@@ -2813,10 +2983,16 @@ struct DeferredMatrixJob {
     typed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     concurrency: Option<config::JobGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_payload: Option<serde_json::Value>,
 }
 
 impl DeferredMatrixJob {
-    fn of(job_config: &config::JobConfig, spec: &matrix::MatrixSpec) -> Self {
+    fn of(
+        job_config: &config::JobConfig,
+        spec: &matrix::MatrixSpec,
+        event_payload: Option<&serde_json::Value>,
+    ) -> Self {
         Self {
             config: job_config.clone(),
             action_templates: job_config.action_templates.clone(),
@@ -2830,6 +3006,11 @@ impl DeferredMatrixJob {
             strategy: job_config.matrix_strategy,
             typed: true,
             concurrency: job_config.concurrency.clone(),
+            event_payload: job_config
+                .job_context
+                .as_ref()
+                .and_then(|ctx| ctx.event.clone())
+                .or_else(|| event_payload.cloned()),
         }
     }
 
@@ -2859,6 +3040,7 @@ async fn create_deferred_matrix_job(
     job_name: &str,
     job_config: &config::JobConfig,
     spec: &matrix::MatrixSpec,
+    event_payload: Option<&serde_json::Value>,
     budget: &Budget,
 ) -> Result<()> {
     let paid = |text: String| {
@@ -2866,7 +3048,7 @@ async fn create_deferred_matrix_job(
             rg_core::error::invalid_request(format!("job '{job_name}': {reason}"))
         })
     };
-    let stored = serde_json::to_string(&DeferredMatrixJob::of(job_config, spec))
+    let stored = serde_json::to_string(&DeferredMatrixJob::of(job_config, spec, event_payload))
         .context("serialize a deferred matrix job")?;
     JobRow {
         stage_id,
@@ -2935,6 +3117,7 @@ pub async fn expand_deferred_matrix(
     let job_name = placeholder.name.clone();
     let spec = stored.matrix.clone();
     let typed = stored.typed;
+    let stored_event_payload = stored.event_payload.clone();
     let job_config = stored.job_config();
     let needs = job_config
         .job_context
@@ -3042,6 +3225,20 @@ pub async fn expand_deferred_matrix(
         pipeline.head_branch.as_deref(),
         pipeline.base_branch.as_deref(),
     );
+    let placeholder_event = job_config
+        .job_context
+        .as_ref()
+        .and_then(|ctx| ctx.event.clone())
+        .or(stored_event_payload)
+        .or_else(|| {
+            placeholder
+                .job_context
+                .as_deref()
+                .and_then(|json| {
+                    serde_json::from_str::<rg_process::ci_steps::JobContext>(json).ok()
+                })
+                .and_then(|ctx| ctx.event)
+        });
     let rows = JobRowContext {
         repo_id: pipeline.repo_id,
         repository: RepositoryName {
@@ -3054,6 +3251,7 @@ pub async fn expand_deferred_matrix(
         schedule_cron: pipeline.schedule_cron.as_deref(),
         head_ref,
         base_ref,
+        event_payload: placeholder_event.as_ref(),
         in_place_of: Some(placeholder.id),
     };
     let expanded = rg_db::ops::pipeline_matrix_ops::expand_deferred_job(db, placeholder, |tx| {
@@ -3817,12 +4015,9 @@ async fn go_on(
     db: &sea_orm::DatabaseConnection,
     pipeline: &rg_db::entities::pipeline::Model,
 ) -> Result<()> {
-    let (owner, name) = rg_core::repo::service::repository_identity(db, pipeline.repo_id).await?;
-    let repo_path = context.repo_root.join(format!("{owner}/{name}.git"));
     let resumed = context.ci_engine.resume_pipeline(ResumePipelineParams {
         db,
         repo_root: &context.repo_root,
-        repo_path: &repo_path,
         repo_id: pipeline.repo_id,
         pipeline_id: pipeline.id,
         docker_enabled: context.docker_enabled,
@@ -3906,7 +4101,6 @@ fn spawn_internal_runner(
     work: RunnerWork,
     db: &sea_orm::DatabaseConnection,
     repo_root: &std::path::Path,
-    repo_path: &std::path::Path,
     repo_id: i64,
     pipeline_id: i64,
     docker_enabled: bool,
@@ -3919,7 +4113,6 @@ fn spawn_internal_runner(
     let db_clone = db.clone();
     let engine = engine.clone();
     let repo_root_owned = repo_root.to_path_buf();
-    let repo_path_owned = repo_path.to_path_buf();
     let jwt_secret_owned = jwt_secret.map(str::to_string);
     let encryption_key_owned = encryption_key.map(str::to_string);
     let oidc_token_url =
@@ -3946,7 +4139,6 @@ fn spawn_internal_runner(
             let runner = build_internal_runner(
                 db_clone,
                 &repo_root_owned,
-                &repo_path_owned,
                 repo_id,
                 pipeline_id,
                 docker_enabled,
@@ -3971,7 +4163,6 @@ fn spawn_internal_runner(
 fn build_internal_runner(
     db: sea_orm::DatabaseConnection,
     repo_root: &std::path::Path,
-    repo_path: &std::path::Path,
     repo_id: i64,
     pipeline_id: i64,
     docker_enabled: bool,
@@ -3981,23 +4172,13 @@ fn build_internal_runner(
     oidc_token_url: Option<String>,
     engine: &CiEngine,
 ) -> PipelineRunner {
-    let mut runner = if docker_enabled {
-        PipelineRunner::new_with_job_timeout(
-            db,
-            repo_root,
-            repo_path,
-            pipeline_id,
-            engine.job_timeout_secs,
-        )
-    } else {
-        PipelineRunner::new_local_only_with_job_timeout(
-            db,
-            repo_root,
-            repo_path,
-            pipeline_id,
-            engine.job_timeout_secs,
-        )
-    };
+    let mut runner = PipelineRunner::with_job_timeout(
+        db,
+        repo_root,
+        pipeline_id,
+        docker_enabled,
+        engine.job_timeout_secs,
+    );
     runner.set_repo_id(repo_id);
     runner.set_allow_host_runner(allow_host_runner);
     runner.set_runner_labels(engine.runner_labels().to_vec());
@@ -4296,7 +4477,12 @@ fn validate_execution_semantics(config: &CiConfig) -> Result<()> {
             } else {
                 artifacts
             };
-            if let Err(error) = artifact_spec(name, artifacts) {
+            let check = if of_actions {
+                actions_artifact_spec(name, artifacts)
+            } else {
+                artifact_spec(name, artifacts)
+            };
+            if let Err(error) = check {
                 return Err(rg_core::error::invalid_request(format!(
                     "job '{name}' has an unusable artifacts block: {error}"
                 )));
@@ -4322,6 +4508,18 @@ pub(crate) fn artifact_spec(
         .clone()
         .unwrap_or_else(|| job_name.to_owned());
     rg_process::kept_files::check_artifact(&name, &artifacts.paths)?;
+    Ok((name, artifacts.paths.clone()))
+}
+
+pub(crate) fn actions_artifact_spec(
+    job_name: &str,
+    artifacts: &config::ArtifactsConfig,
+) -> std::result::Result<(String, Vec<String>), String> {
+    let name = artifacts
+        .name
+        .clone()
+        .unwrap_or_else(|| job_name.to_owned());
+    rg_process::kept_files::check_actions_artifact(&name, &artifacts.paths)?;
     Ok((name, artifacts.paths.clone()))
 }
 
@@ -4449,14 +4647,17 @@ fn artifact_of_variant(
             .clone()
             .unwrap_or_else(|| artifacts.paths.clone()),
     };
-    artifact_spec(&variant.name, &artifacts)
-        .map(Some)
-        .map_err(|error| {
-            rg_core::error::invalid_request(format!(
-                "job '{}' has an unusable artifacts block: {error}",
-                variant.name
-            ))
-        })
+    let check = if job_config.steps.is_some() {
+        actions_artifact_spec(&variant.name, &artifacts)
+    } else {
+        artifact_spec(&variant.name, &artifacts)
+    };
+    check.map(Some).map_err(|error| {
+        rg_core::error::invalid_request(format!(
+            "job '{}' has an unusable artifacts block: {error}",
+            variant.name
+        ))
+    })
 }
 
 /// `action`, which the runner decides, as it is stored with this variant of the
@@ -4504,19 +4705,202 @@ fn built_in_action(
         ..job_config.clone()
     };
     let data = JobData::of(rows, &job, variant)?;
-    let paths = read.paths.iter().map(|path| data.fill(path)).collect();
-    let does = if is_cache {
+    let does = if action.place.uses.starts_with("actions/checkout") {
+        rg_process::ci_steps::BuiltIn::Decided {
+            taken: true,
+            cache: false,
+            note: None,
+        }
+    } else if let Some(cache_action) = action.cache_action {
+        let settled = |text: &str| !text.contains("${{") && !text.contains('$');
+        match cache_action {
+            config::CacheActionSpec::Restore {
+                key,
+                restore_keys,
+                paths,
+                save_on_success,
+                fail_on_cache_miss,
+                lookup_only,
+            } => {
+                let key = data.cache_key(&key);
+                let restore_keys: Vec<String> =
+                    restore_keys.iter().map(|rk| data.cache_key(rk)).collect();
+                let paths: Vec<String> = paths.iter().map(|path| data.fill(path)).collect();
+                if settled(&key) {
+                    rg_process::kept_files::check_actions_cache_key(key.trim()).map_err(
+                        |error| {
+                            rg_core::error::invalid_request(format!(
+                                "job '{}': actions/cache input 'key': {error}",
+                                variant.name
+                            ))
+                        },
+                    )?;
+                }
+                for rk in &restore_keys {
+                    if settled(rk) && !rk.trim().is_empty() {
+                        rg_process::kept_files::check_actions_cache_key(rk.trim()).map_err(
+                            |error| {
+                                rg_core::error::invalid_request(format!(
+                                    "job '{}': actions/cache input 'restore-keys': {error}",
+                                    variant.name
+                                ))
+                            },
+                        )?;
+                    }
+                }
+                if paths.iter().all(|path| settled(path)) {
+                    rg_process::kept_files::check_actions_cache("k", &[], &paths).map_err(
+                        |error| {
+                            rg_core::error::invalid_request(format!(
+                                "job '{}' has an unusable cache block: {error}",
+                                variant.name
+                            ))
+                        },
+                    )?;
+                }
+                rg_process::ci_steps::BuiltIn::CacheRestore {
+                    key,
+                    restore_keys,
+                    paths,
+                    save_on_success,
+                    fail_on_cache_miss,
+                    lookup_only,
+                }
+            }
+            config::CacheActionSpec::Save { key, paths } => {
+                let key = data.cache_key(&key);
+                let paths: Vec<String> = paths.iter().map(|path| data.fill(path)).collect();
+                if settled(&key) {
+                    rg_process::kept_files::check_actions_cache_key(key.trim()).map_err(
+                        |error| {
+                            rg_core::error::invalid_request(format!(
+                                "job '{}': actions/cache/save input 'key': {error}",
+                                variant.name
+                            ))
+                        },
+                    )?;
+                }
+                if paths.iter().all(|path| settled(path)) {
+                    rg_process::kept_files::check_actions_cache("k", &[], &paths).map_err(
+                        |error| {
+                            rg_core::error::invalid_request(format!(
+                                "job '{}' has an unusable cache block: {error}",
+                                variant.name
+                            ))
+                        },
+                    )?;
+                }
+                rg_process::ci_steps::BuiltIn::CacheSave { key, paths }
+            }
+        }
+    } else if is_cache {
+        let paths = read.paths.iter().map(|path| data.fill(path)).collect();
         rg_process::ci_steps::BuiltIn::Cache {
             key: data.cache_key(&read.name),
             paths,
         }
+    } else if let Some(download) = action.download {
+        let name = download
+            .name
+            .as_deref()
+            .map(|text| data.fill(text))
+            .filter(|text| !text.trim().is_empty());
+        let pattern = download
+            .pattern
+            .as_deref()
+            .map(|text| data.fill(text))
+            .filter(|text| !text.trim().is_empty());
+        let path = data.fill(&download.path);
+        let settled = |text: &str| !text.contains("${{");
+        if name.as_deref().is_some_and(settled) && pattern.as_deref().is_some_and(settled) {
+            return Err(rg_core::error::invalid_request(format!(
+                "job '{}': actions/download-artifact inputs 'name' and 'pattern' cannot be used \
+                 together",
+                variant.name
+            )));
+        }
+        if let Some(name) = name.as_deref().filter(|text| settled(text)) {
+            rg_process::kept_files::check_actions_artifact_name(name.trim()).map_err(|error| {
+                rg_core::error::invalid_request(format!(
+                    "job '{}': actions/download-artifact input 'name': {error}",
+                    variant.name
+                ))
+            })?;
+        }
+        if let Some(pattern) = pattern.as_deref().filter(|text| settled(text)) {
+            rg_process::kept_paths::check_artifact_pattern(pattern.trim()).map_err(|error| {
+                rg_core::error::invalid_request(format!(
+                    "job '{}': actions/download-artifact input 'pattern': {error}",
+                    variant.name
+                ))
+            })?;
+        }
+        if settled(&path) {
+            let wanted = rg_process::artifact_files::Wanted {
+                name: None,
+                pattern: None,
+                path: if path.trim().is_empty() {
+                    ".".to_owned()
+                } else {
+                    path.trim().to_owned()
+                },
+                merge: download.merge,
+            };
+            wanted.check().map_err(|error| {
+                rg_core::error::invalid_request(format!(
+                    "job '{}': actions/download-artifact input 'path': {error}",
+                    variant.name
+                ))
+            })?;
+        }
+        rg_process::ci_steps::BuiltIn::Download {
+            name,
+            pattern,
+            path,
+            merge: download.merge,
+        }
+    } else if let Some(upload) = action.upload {
+        let name = data.fill(&read.name);
+        let paths: Vec<String> = read.paths.iter().map(|path| data.fill(path)).collect();
+        if !name.contains("${{") {
+            rg_process::kept_files::check_actions_artifact_name(&name).map_err(|error| {
+                rg_core::error::invalid_request(format!(
+                    "job '{}' has an unusable artifacts block: {error}",
+                    variant.name
+                ))
+            })?;
+        }
+        if paths.iter().all(|path| !path.contains("${{")) {
+            rg_process::kept_files::check_actions_artifact("artifact", &paths).map_err(
+                |error| {
+                    rg_core::error::invalid_request(format!(
+                        "job '{}' has an unusable artifacts block: {error}",
+                        variant.name
+                    ))
+                },
+            )?;
+        }
+        rg_process::ci_steps::BuiltIn::Upload {
+            name,
+            paths,
+            if_no_files_found: upload.if_no_files_found,
+            retention_days: upload.retention_days,
+            overwrite: upload.overwrite,
+            include_hidden_files: upload.include_hidden_files,
+        }
     } else {
+        let paths = read.paths.iter().map(|path| data.fill(path)).collect();
         rg_process::ci_steps::BuiltIn::Artifact {
             name: data.fill(&read.name),
             paths,
         }
     };
-    let config::ActionPlace { after, id, uses } = action.place;
+    let config::ActionPlace {
+        after,
+        id,
+        uses,
+        continue_on_error,
+    } = action.place;
     Ok(rg_process::ci_steps::BuiltInAction {
         after,
         id,
@@ -4530,6 +4914,7 @@ fn built_in_action(
         matrix: variant.in_conditions(),
         does,
         answered_before: read.answered_before,
+        continue_on_error,
     })
 }
 
@@ -4632,6 +5017,7 @@ impl ActionsOfVariant {
                         note: action.note,
                     },
                     answered_before: true,
+                    continue_on_error: false,
                 })
             });
         let at_run_time = self
@@ -4704,23 +5090,22 @@ fn with_actions_of_variant(
         })?;
         let context = job_condition_context(rows, &env, &variant.in_conditions());
         let status = condition::StepStatus::default();
-        let holds = condition::evaluate_step_condition(&action.condition, &context, status)
-            .or_else(|error| {
-                // What a step will leave is read as empty here, and may be no
-                // JSON for that alone. The runner asks again.
-                match action.at_run_time {
-                    Some(_) => Ok(false),
-                    None => Err(error),
-                }
-            })
-            .map_err(|error| {
-                rg_core::error::invalid_request(format!(
-                    "job '{}': the if: of a built-in action, `{}`, cannot be read: {error:#}",
-                    variant.name, action.condition
-                ))
-            })?;
+        let prediction = condition::evaluate_step_condition(&action.condition, &context, status);
+        // Only a compatibility projection. The runner still owns this action.
+        if prediction.is_err() && action.at_run_time.is_some() {
+            continue;
+        }
+        let holds = prediction.map_err(|error| {
+            rg_core::error::invalid_request(format!(
+                "job '{}': the if: of a built-in action, `{}`, cannot be read: {error:#}",
+                variant.name, action.condition
+            ))
+        })?;
         if holds {
             take_action(&mut before, action);
+            if action.cache_action.is_some() && action.place.after == 0 {
+                take_action(&mut chosen, action);
+            }
         }
         if action.at_run_time.is_some() {
             continue;
@@ -4745,7 +5130,9 @@ fn with_actions_of_variant(
             // The last one is the job's, whoever decides those before it.
             at_run_time.retain(|earlier| {
                 !(action.cache.is_some() && earlier.cache.is_some()
-                    || action.artifacts.is_some() && earlier.artifacts.is_some())
+                    || action.artifacts.is_some()
+                        && earlier.artifacts.is_some()
+                        && earlier.upload.is_none())
             });
             take_action(&mut chosen, action);
         }
@@ -5014,6 +5401,7 @@ fn job_condition_context(
         ("github.head_ref".into(), head_ref.to_string()),
         ("github.base_ref".into(), base_ref.to_string()),
     ]);
+    rg_process::event_context::insert_condition_entries(&mut context, rows.event_payload);
     for (name, value) in variables {
         context.insert(format!("env.{name}"), value.clone());
     }
@@ -5079,6 +5467,7 @@ struct ActionTemplateContext<'value, 'repo> {
     event: &'value str,
     sha: &'value str,
     repository: RepositoryName<'repo>,
+    event_payload: Option<&'value serde_json::Value>,
 }
 
 impl MatrixVariant {
@@ -5161,6 +5550,15 @@ fn action_expression_value(
             context
                 .variant
                 .text(&gitea_actions::event_input_environment_name(name))
+                .unwrap_or_default(),
+        ),
+        config::ActionExpression::EventField(name) => Some(
+            rg_process::event_context::field_by_expression(name)
+                .and_then(|field| {
+                    context.event_payload.map(|payload| {
+                        rg_process::event_context::extract_field(payload, field.json_path)
+                    })
+                })
                 .unwrap_or_default(),
         ),
         config::ActionExpression::Unsupported(_) => None,
@@ -5256,6 +5654,7 @@ fn resolve_action_job_fields(
         event,
         sha,
         repository,
+        event_payload: config.job_context.as_ref().and_then(|c| c.event.as_ref()),
     };
 
     let unset = |field: &str, templates_of_field: &[config::ActionTemplate]| {
@@ -5369,7 +5768,11 @@ fn resolve_action_job_fields(
                 name: name.cloned(),
                 paths: paths.clone(),
             };
-            let rule = artifact_spec(&variant.name, &left).err();
+            let rule = if config.steps.is_some() {
+                actions_artifact_spec(&variant.name, &left).err()
+            } else {
+                artifact_spec(&variant.name, &left).err()
+            };
             artifact_refused = rule
                 .filter(|_| !unset_in_it.is_empty())
                 .map(|rule| unset_in_it.refusal(&format!("actions/upload-artifact: {rule}")));
@@ -5655,6 +6058,7 @@ pub struct RepositoryName<'a> {
 #[derive(Clone, Copy)]
 struct WorkflowInvocation<'a> {
     event: &'a str,
+    event_action: Option<&'a str>,
     base_branch: Option<&'a str>,
     /// See [`rg_core::ci::TriggerPipelineParams::head_branch`].
     head_branch: Option<&'a str>,
@@ -5672,6 +6076,9 @@ struct WorkflowInvocation<'a> {
     /// organization's. `None` leaves every `vars.*` for the workflow check to
     /// refuse, which is what a reader with no repository behind it gets.
     vars: Option<&'a std::collections::BTreeMap<String, String>>,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` and projected
+    /// into `github.event.*` expressions and conditions.
+    event_payload: Option<&'a serde_json::Value>,
 }
 
 /// Read CI configuration from the repo at the given commit.
@@ -5717,6 +6124,7 @@ fn read_ci_config(
         ref_name,
         WorkflowInvocation {
             event,
+            event_action: None,
             base_branch,
             head_branch: None,
             previous_sha,
@@ -5724,6 +6132,7 @@ fn read_ci_config(
             schedule: None,
             actions: None,
             vars: None,
+            event_payload: None,
         },
     )
 }
@@ -5807,8 +6216,8 @@ fn read_ci_config_with_inputs(
     };
     let started_by =
         native::StartedBy::read(ci_filename, &ci_yml).map_err(rg_core::error::invalid_request)?;
-    if !started_by.is(invocation.event) {
-        let why = started_by.why_not(ci_filename, invocation.event);
+    if !started_by.matches_event_action(invocation.event, invocation.event_action) {
+        let why = started_by.why_not_action(ci_filename, invocation.event, invocation.event_action);
         return Err(untriggered(match untriggered_dir {
             Some(dir) => format!(
                 "no workflow in {dir}/ is triggered by event {} on {ref_name}, and {why}",
@@ -5827,6 +6236,20 @@ fn read_ci_config_with_inputs(
     let mut config: CiConfig = rg_core::yaml::from_str(&ci_yml).map_err(|e| {
         rg_core::error::invalid_request(format!("failed to parse {ci_filename}: {e}"))
     })?;
+    // Persist the triggering `event_action` in `job_context` without setting
+    // `steps`, `secrets`, `services`, or `actions`, so native jobs keep their
+    // flat-script execution mode while retries reproduce the exact event action
+    // instead of falling back to `None` and matching unrelated Actions `types:`.
+    if let Some(raw_action) = invocation.event_action.filter(|action| !action.is_empty()) {
+        for job in config.jobs.values_mut() {
+            if job.job_context.is_none() {
+                job.job_context = Some(rg_process::ci_steps::JobContext {
+                    event_action: Some(raw_action.to_owned()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
     if let Some(reason) = started_by.note(ci_filename) {
         config.note_workflow(config::WorkflowNote {
             file: ci_filename.to_owned(),
@@ -6452,13 +6875,20 @@ fn try_read_gitea_workflows(
         event_schedule: scheduled.map(|run| run.cron.to_string()),
         head_ref: head_ref.to_string(),
         base_ref: base_ref.to_string(),
+        event_payload: invocation.event_payload.cloned(),
     };
     let mut budget = Budget::default();
     for (name, mut workflow) in workflows {
         // Check if this workflow should be triggered
         let triggered = match scheduled {
             Some(run) => name == run.workflow && workflow.matches_schedule(run.cron),
-            None => workflow.matches_event(invocation.event, ref_name, &match_branch, &changed),
+            None => workflow.matches_event_action(
+                invocation.event,
+                invocation.event_action,
+                ref_name,
+                &match_branch,
+                &changed,
+            ),
         };
         if !triggered {
             notes.retain(|note| note.file != name);
@@ -6477,9 +6907,28 @@ fn try_read_gitea_workflows(
         }
         let half = budget.half();
         workflow.budget = budget.clone();
-        let read = jobs_of_workflow(&sources, &name, workflow, &ctx, &invocation, &config);
+        let workflow_action =
+            workflow.matched_event_action(invocation.event, invocation.event_action);
+        let workflow_ctx = ctx.with_event_action(workflow_action.as_deref());
+        let read = jobs_of_workflow(
+            &sources,
+            &name,
+            workflow,
+            &workflow_ctx,
+            &invocation,
+            &config,
+        );
         match read {
-            Ok(part) => config.add_workflow(part),
+            Ok(mut part) => {
+                if let Some(raw_action) = invocation.event_action {
+                    for job in part.jobs.values_mut() {
+                        if let Some(job_context) = job.job_context.as_mut() {
+                            job_context.event_action = Some(raw_action.to_owned());
+                        }
+                    }
+                }
+                config.add_workflow(part);
+            }
             Err(error) => {
                 refused.push(config::RefusedWorkflow {
                     reason: refusal_of(error)?,
@@ -6945,6 +7394,7 @@ fn would_start_pipeline(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<bo
         query.ref_name,
         WorkflowInvocation {
             event: query.event,
+            event_action: query.event_action,
             base_branch: query.base_branch,
             head_branch: None,
             previous_sha: query.previous_sha,
@@ -6952,6 +7402,7 @@ fn would_start_pipeline(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<bo
             schedule: None,
             actions: None,
             vars: None,
+            event_payload: None,
         },
     )
     .and_then(|mut config| select_jobs_for_ref(&mut config, query.ref_name));
@@ -6998,6 +7449,7 @@ fn workflow_matches_event_at(
         repo_path,
         commit_sha,
         event,
+        event_action: None,
         ref_name,
         base_branch,
         previous_sha: None,
@@ -7009,6 +7461,7 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
         repo_path,
         commit_sha,
         event,
+        event_action,
         ref_name,
         base_branch,
         previous_sha,
@@ -7021,7 +7474,7 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
         };
         // What else is wrong with the file is for the trigger to say, and a file
         // without a job is wrong.
-        Ok(native.started_by.is(event)
+        Ok(native.started_by.matches_event_action(event, event_action)
             && rg_core::yaml::from_str::<CiConfig>(&native.yaml).map_or(true, |config| {
                 config.jobs.is_empty() || config.jobs.values().any(|job| is_for_ref(job, ref_name))
             }))
@@ -7042,7 +7495,7 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
         workflows, refused, ..
     } = parse_gitea_workflows(&sources);
     let selects = |(_, workflow): &(String, gitea_actions::GiteaWorkflow)| {
-        workflow.matches_event(event, ref_name, &match_branch, &changed)
+        workflow.matches_event_action(event, event_action, ref_name, &match_branch, &changed)
     };
     if workflows.iter().any(selects) {
         return Ok(true);
@@ -7267,7 +7720,6 @@ mod notification_wiring_tests {
         let runner = build_internal_runner(
             db.clone(),
             std::path::Path::new("/srv/repos"),
-            std::path::Path::new("/srv/repos/o/r.git"),
             1,
             1,
             false,
@@ -7288,7 +7740,6 @@ mod notification_wiring_tests {
         let standalone = build_internal_runner(
             db,
             std::path::Path::new("/srv/repos"),
-            std::path::Path::new("/srv/repos/o/r.git"),
             1,
             1,
             false,
@@ -7367,7 +7818,6 @@ mod notification_wiring_tests {
             RunnerWork::Everything,
             &db,
             std::path::Path::new("/nonexistent"),
-            std::path::Path::new("/nonexistent/owner/repo.git"),
             1,
             pipeline_id,
             false,
@@ -7401,7 +7851,6 @@ mod notification_wiring_tests {
             let runner = build_internal_runner(
                 db.clone(),
                 std::path::Path::new("/srv/repos"),
-                std::path::Path::new("/srv/repos/o/r.git"),
                 1,
                 2,
                 docker_enabled,
@@ -7438,7 +7887,6 @@ mod notification_wiring_tests {
             let runner = build_internal_runner(
                 db.clone(),
                 std::path::Path::new("/srv/repos"),
-                std::path::Path::new("/srv/repos/o/r.git"),
                 1,
                 2,
                 true,
@@ -7589,6 +8037,7 @@ mod matrix_tests {
             head_ref: "",
             base_ref: "",
             in_place_of: None,
+            event_payload: None,
         };
         let error = with_actions_of_variant(&rows, &job, &variants[0])
             .expect_err("the condition names a context nobody has");
@@ -7622,6 +8071,7 @@ mod matrix_tests {
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let job = &config.jobs["test"];
         let variant = expand_matrix("test", job, &Budget::default())
@@ -7796,6 +8246,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -7915,6 +8366,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/dev",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -8061,6 +8513,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -8255,6 +8708,7 @@ mod matrix_tests {
             commit_sha: sha,
             ref_name: "refs/heads/main",
             trigger_type,
+            event_action: None,
             base_branch: None,
             head_branch: None,
             previous_sha: None,
@@ -8873,6 +9327,118 @@ mod matrix_tests {
         }
     }
 
+    /// The repository of a pipeline cannot be opened, and where it was when the pipeline
+    /// was triggered there is another one with the same commit. The pipeline fails and
+    /// says why, and nothing of it runs from there.
+    #[tokio::test]
+    async fn a_pipeline_without_its_repository_does_not_run_from_another() {
+        let config = b"stages: [build]\ncompile:\n  stage: build\n  script:\n    - echo ran\n";
+        let (temp, sha, db, user, repo) = concurrency_fixture(config, "unopened.db").await;
+        let storage = tempfile::tempdir().unwrap();
+        let namespace = storage.path().join(&user.username);
+        std::fs::create_dir_all(&namespace).unwrap();
+        std::fs::write(namespace.join(format!("{}.git", repo.name)), "").unwrap();
+
+        let trigger = TriggerPipelineParams {
+            repo_root: storage.path(),
+            external_runners: false,
+            allow_host_runner: true,
+            ..concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push")
+        };
+        let pipeline_id = trigger_pipeline(trigger, &CiNotifications::default()).await;
+        let pipeline_id = pipeline_id.expect("the pipeline is recorded");
+        for _ in 0..600 {
+            if !rg_core::ci::embedded_runners::has_embedded_runner(pipeline_id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        assert_eq!(pipeline_status(&db, pipeline_id).await, "failed");
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id);
+        let log = jobs.await.unwrap().remove(0).log.unwrap_or_default();
+        assert!(log.contains("could not open the repository"), "{log}");
+        assert!(!log.contains("ran"), "{log}");
+        assert!(!temp.path().join(".git/worktrees").exists());
+    }
+
+    /// The repository of a pipeline is renamed before its runner starts, and once more
+    /// while a job runs. The job has the commit to work on, and afterwards nothing of its
+    /// workspace is left in the repository.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_embedded_runner_works_from_a_repository_that_is_renamed() {
+        use sea_orm::ActiveModelTrait as _;
+
+        let config = b"stages: [build]\ncompile:\n  stage: build\n  script:\n    - test -f .plombir-git-ci.yml\n    - touch ../started\n    - while [ ! -e ../go-on ]; do sleep 0.1; done\n";
+        let (temp, sha, db, user, repo) = concurrency_fixture(config, "renamed-runner.db").await;
+        let trigger = concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push");
+        let pipeline_id = trigger_pipeline(trigger, &CiNotifications::default()).await;
+        let pipeline_id = pipeline_id.expect("the pipeline is recorded");
+
+        let storage = tempfile::tempdir().unwrap();
+        let namespace = storage.path().join(&user.username);
+        std::fs::create_dir_all(&namespace).unwrap();
+        let at = |name: &str| namespace.join(format!("{name}.git"));
+        let gateway = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        let (from, to) = (temp.path().to_string_lossy(), at("second"));
+        let cloned = gateway.run(
+            &["clone", "-q", "--bare", &from, &to.to_string_lossy()],
+            None,
+        );
+        assert!(cloned.unwrap().success());
+        let call = |name: &'static str| {
+            let mut renamed: rg_db::entities::repository::ActiveModel = repo.clone().into();
+            renamed.name = Set(name.into());
+            renamed.update(&db)
+        };
+        call("second").await.unwrap();
+
+        spawn_internal_runner(
+            RunnerWork::Everything,
+            &db,
+            storage.path(),
+            repo.id,
+            pipeline_id,
+            false,
+            true,
+            None,
+            None,
+            None,
+            &CiEngine::new(),
+        );
+        let workspaces = rg_core::ci::workspaces::of_repository(storage.path(), repo.id);
+        for _ in 0..600 {
+            let status = pipeline_status(&db, pipeline_id).await;
+            if workspaces.join("started").exists() || !["pending", "running"].contains(&&*status) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            workspaces.join("started").exists(),
+            "the job did not run: {:?}",
+            rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id).await
+        );
+        std::fs::rename(at("second"), at("third")).unwrap();
+        call("third").await.unwrap();
+        std::fs::write(workspaces.join("go-on"), "").unwrap();
+
+        for _ in 0..600 {
+            if !rg_core::ci::embedded_runners::has_embedded_runner(pipeline_id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(pipeline_status(&db, pipeline_id).await, "success");
+        let left = std::fs::read_dir(at("third").join("worktrees"));
+        assert_eq!(
+            left.map_or(0, |left| left.count()),
+            0,
+            "a workspace is registered"
+        );
+    }
+
     /// W14I-R1: v0.4.6 parked the pipeline at the gate before its first stage had
     /// run. Once the gate is opened, the runner in the server starts with that
     /// stage all the same.
@@ -9460,6 +10026,7 @@ mod matrix_tests {
 
     /// The embedded runner waits as well: nothing of the pipeline runs while
     /// the group is busy, and it runs by itself once the group is free.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_embedded_runner_waits_for_its_concurrency_group() {
         let (temp, sha, db, user, repo) = concurrency_fixture(
@@ -9467,6 +10034,10 @@ mod matrix_tests {
             "embedded-queue.db",
         )
         .await;
+        let namespace = temp.path().join(&user.username);
+        std::fs::create_dir(&namespace).unwrap();
+        let address = namespace.join(format!("{}.git", repo.name));
+        std::os::unix::fs::symlink(temp.path(), address).unwrap();
         let ahead = trigger_pipeline(
             concurrency_trigger(&db, temp.path(), repo.id, &sha, user.id, "push"),
             &CiNotifications::default(),
@@ -9687,6 +10258,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -9830,6 +10402,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "manual",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -9878,6 +10451,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/other",
                 trigger_type: "manual",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -9993,6 +10567,7 @@ mod matrix_tests {
                         commit_sha: &sha,
                         ref_name,
                         trigger_type: "push",
+                        event_action: None,
                         base_branch: None,
                         head_branch: None,
                         previous_sha: None,
@@ -10169,7 +10744,11 @@ mod matrix_tests {
     /// key has to be answered with a value by one of them.
     #[test]
     fn every_condition_key_the_validator_accepts_is_answered_by_both_contexts() {
-        let contexts = |event: &str, schedule: Option<&str>, head: &str, base: &str| {
+        let contexts = |event: &str,
+                        schedule: Option<&str>,
+                        head: &str,
+                        base: &str,
+                        payload: serde_json::Value| {
             let job = job_condition_context(
                 &JobRowContext {
                     repo_id: 1,
@@ -10183,6 +10762,7 @@ mod matrix_tests {
                     schedule_cron: schedule,
                     head_ref: head,
                     base_ref: base,
+                    event_payload: Some(&payload),
                     in_place_of: None,
                 },
                 &std::collections::BTreeMap::new(),
@@ -10198,14 +10778,81 @@ mod matrix_tests {
                     event_schedule: schedule.map(str::to_string),
                     head_ref: head.into(),
                     base_ref: base.into(),
+                    event_payload: Some(payload),
                 },
                 &std::collections::HashMap::new(),
             );
             [("job", job), ("step", step)]
         };
         let runs = [
-            contexts("schedule", Some("0 3 * * *"), "", ""),
-            contexts("pull_request", None, "feature", "main"),
+            contexts(
+                "schedule",
+                Some("0 3 * * *"),
+                "",
+                "",
+                serde_json::json!({
+                    "schedule": "0 3 * * *",
+                    "repository": { "full_name": "acme/api" },
+                }),
+            ),
+            contexts(
+                "pull_request",
+                None,
+                "feature",
+                "main",
+                serde_json::json!({
+                    "action": "opened",
+                    "repository": { "full_name": "acme/api" },
+                    "pull_request": {
+                        "number": 7,
+                        "title": "Add feature",
+                        "body": "Details",
+                        "draft": false,
+                        "state": "open",
+                        "head": {
+                            "ref": "feature",
+                            "sha": "111",
+                            "repo": { "full_name": "acme/api" },
+                        },
+                        "base": {
+                            "ref": "main",
+                            "sha": "222",
+                            "repo": { "full_name": "acme/api" },
+                        },
+                        "user": { "login": "alice" },
+                    }
+                }),
+            ),
+            contexts(
+                "push",
+                None,
+                "",
+                "",
+                serde_json::json!({
+                    "ref": "refs/heads/main",
+                    "before": "000",
+                    "after": "abc123",
+                    "repository": { "full_name": "acme/api" },
+                    "head_commit": { "id": "abc123", "message": "init" },
+                }),
+            ),
+            contexts(
+                "release",
+                None,
+                "",
+                "",
+                serde_json::json!({
+                    "action": "published",
+                    "repository": { "full_name": "acme/api" },
+                    "release": {
+                        "tag_name": "v1.0.0",
+                        "name": "v1.0.0",
+                        "body": "notes",
+                        "draft": false,
+                        "prerelease": false,
+                    }
+                }),
+            ),
         ];
 
         for key in condition::GITHUB_CONTEXT_KEYS {
@@ -10329,6 +10976,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -11421,6 +12069,7 @@ mod matrix_tests {
                     commit_sha: sha,
                     ref_name: "refs/heads/main",
                     trigger_type: "manual",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -11505,6 +12154,7 @@ mod matrix_tests {
                     commit_sha: sha,
                     ref_name: "refs/heads/main",
                     trigger_type: "manual",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -11607,7 +12257,7 @@ mod matrix_tests {
     #[test]
     fn an_unknown_event_filter_is_reported_with_its_file_and_key() {
         for (event, filter, expected) in [
-            ("pull_request", "types: [labeled]", "pull_request.types"),
+            ("push", "types: [labeled]", "push.types"),
             ("push", "branch: [main]", "push.branch"),
         ] {
             let workflow = format!(
@@ -11667,6 +12317,7 @@ mod matrix_tests {
                     commit_sha: &sha,
                     ref_name: "refs/heads/main",
                     trigger_type: "manual",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -11824,6 +12475,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -12192,6 +12844,7 @@ mod matrix_tests {
                 repo_path: repo.path(),
                 commit_sha: &sha,
                 event: "pull_request",
+                event_action: None,
                 ref_name: "refs/pull/1/head",
                 base_branch: Some("main"),
                 previous_sha: None,
@@ -13146,6 +13799,7 @@ mod matrix_tests {
                 commit_sha: &sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -13601,6 +14255,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -13608,6 +14263,7 @@ jobs:
                 schedule: None,
                 actions: None,
                 vars: None,
+                event_payload: None,
             },
         )
         .expect("typed dispatch inputs must reach the committed workflow");
@@ -13645,6 +14301,7 @@ jobs:
                 "refs/heads/main",
                 WorkflowInvocation {
                     event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -13652,6 +14309,7 @@ jobs:
                     schedule: None,
                     actions: None,
                     vars: None,
+                    event_payload: None,
                 },
             )
             .expect_err("an invalid dispatch input must refuse the committed workflow");
@@ -13745,6 +14403,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -13752,6 +14411,7 @@ jobs:
                 schedule: None,
                 actions: None,
                 vars: None,
+                event_payload: None,
             },
         )
         .expect("each workflow must receive its slice of the aggregate map");
@@ -13775,6 +14435,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -13782,6 +14443,7 @@ jobs:
                 schedule: None,
                 actions: None,
                 vars: None,
+                event_payload: None,
             },
         )
         .expect_err("an input declared by no matching workflow must be refused");
@@ -13848,6 +14510,7 @@ jobs:
             "refs/heads/main",
             WorkflowInvocation {
                 event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -13855,6 +14518,7 @@ jobs:
                 schedule: None,
                 actions: None,
                 vars: None,
+                event_payload: None,
             },
         )
         .expect("the compatible aggregate must run both workflows");
@@ -13926,6 +14590,7 @@ jobs:
                 "refs/heads/main",
                 WorkflowInvocation {
                     event: rg_core::ci::WORKFLOW_DISPATCH_EVENT,
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -13933,6 +14598,7 @@ jobs:
                     schedule: None,
                     actions: None,
                     vars: None,
+                    event_payload: None,
                 },
             )
             .expect_err("the real trigger must reject the same aggregate contract");
@@ -14118,6 +14784,7 @@ jobs:
             commit_sha: sha,
             ref_name: "refs/heads/main",
             trigger_type,
+            event_action: None,
             base_branch: None,
             head_branch: None,
             previous_sha: None,
@@ -14748,6 +15415,7 @@ mod trigger_filter_tests {
                 repo_path: temp.path(),
                 commit_sha: sha,
                 event: "push",
+                event_action: None,
                 ref_name,
                 base_branch: None,
                 previous_sha: Some(NEW),
@@ -15216,10 +15884,10 @@ mod trigger_filter_tests {
         );
     }
 
-    /// The other half of that dialect: `?` is refused where the file is read,
-    /// so a ref pattern using it never reaches the matcher at all. A workflow
-    /// whose filters cannot be honoured is not a workflow that selects this
-    /// event (card_eeffc067afdd).
+    /// `?` follows GitHub's filter dialect ("zero or one of the preceding
+    /// character"), NOT the shell glob "any one character"
+    /// (card_eeffc067afdd, card_6192557f2471): `release?/**` matches
+    /// `release/api` and `releas/api`, never `releaseX/api`.
     #[test]
     fn a_ref_pattern_using_a_question_mark_is_not_run_as_a_wildcard() {
         let (temp, sha) = commit_repo(&[(
@@ -15227,12 +15895,49 @@ mod trigger_filter_tests {
             &workflow("  push:\n    branches:\n      - 'release?/**'\n"),
         )]);
 
-        let error =
-            workflow_matches_event_at(temp.path(), &sha, "push", "refs/heads/releaseX/api", None)
-                .expect_err("a filter this engine cannot honour is refused, not silently widened")
-                .to_string();
-        assert!(error.contains("release?/**"), "{error}");
-        assert!(error.contains("`?`"), "{error}");
+        assert!(
+            !workflow_matches_event_at(temp.path(), &sha, "push", "refs/heads/releaseX/api", None)
+                .unwrap(),
+            "`?` must not match an arbitrary character like `X`"
+        );
+        assert!(
+            workflow_matches_event_at(temp.path(), &sha, "push", "refs/heads/release/api", None)
+                .unwrap(),
+            "`?` matches one copy of the preceding `e`"
+        );
+        assert!(
+            workflow_matches_event_at(temp.path(), &sha, "push", "refs/heads/releas/api", None)
+                .unwrap(),
+            "`?` matches zero copies of the preceding `e`"
+        );
+    }
+
+    #[test]
+    fn semver_tag_filter_matches_release_and_skips_rc_with_negation_order() {
+        let (temp, sha) = commit_repo(&[(
+            ".gitea/workflows/release-tag.yml",
+            &workflow(
+                "  push:\n    tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+'\n      - '!v0.*'\n      - 'v0.9.9'\n",
+            ),
+        )]);
+        assert!(
+            workflow_matches_event_at(temp.path(), &sha, "push", "refs/tags/v1.2.3", None).unwrap()
+        );
+        assert!(!workflow_matches_event_at(
+            temp.path(),
+            &sha,
+            "push",
+            "refs/tags/v1.2.3-rc1",
+            None
+        )
+        .unwrap());
+        assert!(
+            !workflow_matches_event_at(temp.path(), &sha, "push", "refs/tags/v0.1.0", None)
+                .unwrap()
+        );
+        assert!(
+            workflow_matches_event_at(temp.path(), &sha, "push", "refs/tags/v0.9.9", None).unwrap()
+        );
     }
 
     #[test]
@@ -15249,11 +15954,11 @@ mod trigger_filter_tests {
         assert!(m("README.md", "**/*.md"));
         assert!(m("src/a/b/c.rs", "src/**/*.rs"));
         assert!(m("exact/path.rs", "exact/path.rs"));
-        // `?` is not a wildcard here and not GitHub's quantifier either — it is
-        // refused where the file is read, and whatever reaches the matcher
-        // without passing that gate is the literal character (card_eeffc067afdd).
-        assert!(m("?.rs", "?.rs"));
+        // `?` at the start of a pattern has no preceding atom and is malformed;
+        // `\?` matches a literal `?`.
+        assert!(!m("?.rs", "?.rs"));
         assert!(!m("a.rs", "?.rs"));
+        assert!(m("?.rs", "\\?.rs"));
         // A backslash makes the next character a literal — GitHub's own escape,
         // and the only way to name a file that carries a metacharacter.
         assert!(m("a*b.txt", "a\\*b.txt"));
@@ -15382,6 +16087,7 @@ mod artifact_publication_tests {
                 commit_sha: sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -15579,6 +16285,9 @@ mod artifact_publication_tests {
         let mut found = Vec::new();
         for entry in archive.entries().unwrap() {
             let mut entry = entry.unwrap();
+            if entry.header().entry_type().is_pax_global_extensions() {
+                continue;
+            }
             let path = entry.path().unwrap().display().to_string();
             let mut content = String::new();
             std::io::Read::read_to_string(&mut entry, &mut content).unwrap();
@@ -15637,8 +16346,8 @@ mod artifact_publication_tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            settled.status, "success",
-            "artifact publication failure must not rewrite the script result"
+            settled.status, "failed",
+            "M6: for Actions workflows an unwritable journal / storage error fails the job"
         );
         assert!(
             settled
@@ -15663,6 +16372,56 @@ mod artifact_publication_tests {
             std::fs::read_dir(&artifact_dir).is_err(),
             "the embedded runner wrote final artifact bytes without durable recovery intent"
         );
+    }
+
+    /// M6 companion: native `.plombir-git-ci.yml` jobs keep their non-fatal
+    /// warning policy when artifact storage fails, unlike Actions jobs.
+    #[tokio::test]
+    async fn native_ci_artifact_storage_failure_keeps_job_successful() {
+        let (temp, _sha, db, user, repo, repo_path) = workflow_fixture(WORKFLOW).await;
+        // Replace `.github/workflows/ci.yml` with a native `.plombir-git-ci.yml`.
+        let native_cfg = b"stages: [build]\nbuild:\n  stage: build\n  script:\n    - mkdir -p out && printf artifact-bytes > out/report.txt\n  artifacts:\n    name: native-report\n    paths:\n      - out/report.txt\n";
+        std::fs::remove_file(repo_path.join(".gitea/workflows/build.yml")).unwrap();
+        std::fs::write(repo_path.join(".plombir-git-ci.yml"), native_cfg).unwrap();
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec!["commit", "-m", "Use native CI config"],
+        ] {
+            assert!(git.run(&args, Some(&repo_path)).unwrap().success());
+        }
+        let sha = git
+            .run(&["rev-parse", "HEAD"], Some(&repo_path))
+            .unwrap()
+            .stdout_str()
+            .trim()
+            .to_owned();
+        let pipeline_id = trigger_graph(&db, temp.path(), &repo_path, repo.id, &sha, user.id).await;
+        let job = only_job(&db, pipeline_id).await;
+        assert!(job.steps.is_none(), "native job must not have steps");
+
+        std::fs::create_dir_all(temp.path().join("_deleted")).unwrap();
+        std::fs::write(temp.path().join("_deleted/journal"), b"not a directory").unwrap();
+
+        let mut runner =
+            PipelineRunner::new_local_only(db.clone(), temp.path(), &repo_path, pipeline_id);
+        runner.set_repo_id(repo.id);
+        runner.set_allow_host_runner(true);
+        runner.run().await.unwrap();
+
+        let settled = rg_db::ops::pipeline_ops::get_job(&db, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settled.status, "success",
+            "M6: native CI storage error must remain non-fatal: {:?}",
+            settled.log
+        );
+        assert!(settled
+            .log
+            .unwrap_or_default()
+            .contains("was not published"));
     }
 
     /// A job that fails publishes nothing, and a declaration whose paths the
@@ -16369,6 +17128,7 @@ jobs:
                 "refs/heads/main",
                 WorkflowInvocation {
                     event: "schedule",
+                    event_action: None,
                     base_branch: None,
                     head_branch: None,
                     previous_sha: None,
@@ -16376,6 +17136,7 @@ jobs:
                     schedule,
                     actions: None,
                     vars: None,
+                    event_payload: None,
                 },
             )
         };
@@ -16647,6 +17408,7 @@ mod step_model_tests {
                 commit_sha: &sha,
                 ref_name: event.ref_name,
                 trigger_type: event.event,
+                event_action: None,
                 base_branch: event.base_branch,
                 head_branch: event.head_branch,
                 previous_sha: None,
@@ -17569,10 +18331,31 @@ jobs:
                 .unwrap()
                 .into_iter()
                 .map(|job| {
-                    let artifacts: serde_json::Value =
-                        serde_json::from_str(job.artifacts.as_deref().expect("an artifact"))
-                            .unwrap();
-                    (job.name, artifacts["name"].as_str().unwrap().to_owned())
+                    let name = if let Some(raw) = job.artifacts.as_deref() {
+                        let artifacts: serde_json::Value = serde_json::from_str(raw).unwrap();
+                        artifacts["name"].as_str().unwrap().to_owned()
+                    } else {
+                        // M2: runtime env.* artifact names run in-step as `BuiltIn::Upload`
+                        // with `${{ env.VAR }}` resolved from `job.variables` at runtime.
+                        let ctx: serde_json::Value =
+                            serde_json::from_str(job.job_context.as_deref().expect("job_context"))
+                                .unwrap();
+                        let raw_name = ctx["actions"][0]["does"]["upload"]["name"]
+                            .as_str()
+                            .expect("an artifact")
+                            .to_owned();
+                        let vars: std::collections::HashMap<String, String> = job
+                            .variables
+                            .as_deref()
+                            .and_then(|v| serde_json::from_str(v).ok())
+                            .unwrap_or_default();
+                        let mut rendered = raw_name.replace("${CI_REF_NAME}", "main");
+                        for (k, v) in vars {
+                            rendered = rendered.replace(&format!("${{{{ env.{k} }}}}"), &v);
+                        }
+                        rendered
+                    };
+                    (job.name, name)
                 })
                 .collect(),
         )
@@ -18281,9 +19064,13 @@ jobs:
             json(&jobs[0].cache_paths),
             serde_json::json!(["a/${LABEL}"])
         );
+        // H3: `upload-artifact` appears before `run:`, so it runs in-step as
+        // `BuiltIn::Upload`, which the runner fills in — therefore `vars.TITLE`
+        // is sealed (`${PLOMBIR_GIT_DOLLAR}{LABEL}`) and `env.JOB` stays an
+        // expression for the runner to read.
         assert_eq!(
-            json(&jobs[0].artifacts)["paths"],
-            serde_json::json!(["a/${LABEL}", "b/${LABEL}"])
+            json(&jobs[0].job_context)["actions"][0]["does"]["upload"]["paths"],
+            serde_json::json!([format!("a/{sealed}"), "b/${{ env.JOB }}"])
         );
         assert_eq!(jobs[0].display_name.as_deref(), Some("of ${LABEL}"));
         assert_eq!(json(&jobs[0].steps)[0]["run"], "echo '${LABEL}'");
@@ -19888,12 +20675,12 @@ jobs:
     /// no step can mend.
     #[tokio::test]
     async fn a_name_no_artifact_may_have_is_refused_before_the_job_runs() {
-        const WORKFLOW: &str = "on: push\njobs:\n  a:\n    steps:\n      - run: echo ok\n      - uses: actions/upload-artifact@v4\n        with: { path: \"${{ env.OUT }}\", name: not a name }\n";
+        const WORKFLOW: &str = "on: push\njobs:\n  a:\n    steps:\n      - run: echo ok\n      - uses: actions/upload-artifact@v4\n        with: { path: \"${{ env.OUT }}\", name: \"bad:name\" }\n";
         let error = publish_pipeline_on(WORKFLOW, &[], "push", None)
             .await
             .map(|_| ())
             .expect_err("no artifact has such a name");
-        assert!(format!("{error:#}").contains("not a name"), "{error:#}");
+        assert!(format!("{error:#}").contains("bad:name"), "{error:#}");
     }
 
     /// A script the engine loses its way in still runs, and its log says that
@@ -20775,7 +21562,7 @@ jobs:
     fn a_matrix_held_before_values_had_types_is_read_as_it_was() {
         let spec = matrix::MatrixSpec::parse(&serde_json::json!({ "on": [true] })).unwrap();
         let job = serde_json::from_str::<config::JobConfig>(r#"{ "script": ["true"] }"#).unwrap();
-        let mut held = serde_json::to_value(DeferredMatrixJob::of(&job, &spec)).unwrap();
+        let mut held = serde_json::to_value(DeferredMatrixJob::of(&job, &spec, None)).unwrap();
         for (typed, holds) in [(true, false), (false, true)] {
             if !typed {
                 held.as_object_mut().unwrap().remove("typed").unwrap();
@@ -23754,6 +24541,7 @@ jobs:
                 timeout_minutes: _,
                 granted_secrets: _,
                 action: _,
+                absorbed_error: _,
             } = step;
         }
         const MANY: &str = "at most 32 MiB";
@@ -24271,6 +25059,132 @@ jobs:
         );
     }
 
+    /// Deferred matrix variants inherit the pipeline's `event_payload` so
+    /// `JobContext.event` and `if: github.event.*` evaluate against the real
+    /// event rather than an empty object.
+    #[tokio::test]
+    async fn deferred_matrix_variants_receive_event_payload() {
+        let (db, pipeline_id, repo_id, _temp) = publish_pipeline(
+            r#"on: push
+jobs:
+  setup:
+    outputs:
+      os: ${{ steps.list.outputs.os }}
+    steps:
+      - id: list
+        run: echo 'os=["linux","mac"]' >> "$GITHUB_OUTPUT"
+  matched:
+    needs: setup
+    if: github.event.head_commit.message == 'workflow'
+    strategy:
+      matrix:
+        os: ${{ fromJSON(needs.setup.outputs.os) }}
+    steps:
+      - run: echo "msg=${{ github.event.head_commit.message }} os=${{ matrix.os }}"
+  mismatched:
+    needs: setup
+    if: github.event.head_commit.message == 'other'
+    strategy:
+      matrix:
+        os: ${{ fromJSON(needs.setup.outputs.os) }}
+    steps:
+      - run: echo never
+"#,
+        )
+        .await;
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap();
+        let setup = jobs.iter().find(|job| job.name == "build/setup").unwrap();
+        assert!(
+            rg_db::ops::pipeline_ops::start_job_if_active(&db, setup.id, None)
+                .await
+                .unwrap()
+        );
+        assert!(rg_db::ops::pipeline_step_ops::record_job_outputs(
+            &db,
+            setup.id,
+            r#"{"os":"[\"linux\",\"mac\"]"}"#,
+        )
+        .await
+        .unwrap());
+        rg_db::ops::pipeline_ops::finish_embedded_job(
+            &db,
+            pipeline_id,
+            setup.stage_id,
+            setup.id,
+            "success",
+            Some(0),
+            None,
+            Some(chrono::Utc::now().naive_utc()),
+        )
+        .await
+        .unwrap();
+
+        let ready = rg_db::ops::pipeline_matrix_ops::ready_deferred_jobs(&db, repo_id)
+            .await
+            .unwrap();
+        assert_eq!(ready.len(), 2);
+        for placeholder in &ready {
+            rg_core::ci::CiTrigger::expand_deferred_matrix(&CiEngine::new(), &db, placeholder)
+                .await
+                .unwrap();
+        }
+        for held in rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(&db, repo_id)
+            .await
+            .unwrap()
+        {
+            rg_core::ci::CiTrigger::decide_deferred_condition(
+                &CiEngine::new(),
+                &db,
+                std::path::Path::new(""),
+                &held,
+            )
+            .await
+            .unwrap();
+        }
+
+        let all_jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&db, pipeline_id)
+            .await
+            .unwrap();
+        let matched: Vec<_> = all_jobs
+            .iter()
+            .filter(|job| job.name.starts_with("build/matched ["))
+            .collect();
+        assert_eq!(matched.len(), 2, "{all_jobs:?}");
+        for variant in &matched {
+            assert_eq!(
+                variant.status, "pending",
+                "{} should stay runnable when github.event.head_commit.message matches",
+                variant.name
+            );
+            let ctx: rg_process::ci_steps::JobContext =
+                serde_json::from_str(variant.job_context.as_deref().unwrap()).unwrap();
+            let event = ctx
+                .event
+                .as_ref()
+                .expect("expanded deferred matrix variant must carry JobContext.event");
+            assert_eq!(
+                event
+                    .pointer("/head_commit/message")
+                    .and_then(|v| v.as_str()),
+                Some("workflow")
+            );
+        }
+        let mismatched: Vec<_> = all_jobs
+            .iter()
+            .filter(|job| job.name.starts_with("build/mismatched ["))
+            .collect();
+        assert_eq!(mismatched.len(), 2, "{all_jobs:?}");
+        for variant in &mismatched {
+            assert_eq!(
+                variant.status, "skipped",
+                "{} should be skipped when github.event.head_commit.message does not match",
+                variant.name
+            );
+        }
+    }
+
     /// What the needed job left has to be a matrix; when it is not, the job
     /// fails saying why, and so does the pipeline.
     #[tokio::test]
@@ -24630,7 +25544,7 @@ mod composite_action_tests {
 
     async fn trigger(fixture: &Fixture, policy: actions::ActionsPolicy) -> Result<i64> {
         let engine = CiEngine::new().with_actions_policy(policy);
-        trigger_pipeline_with_barrier_and_engine(
+        Box::pin(trigger_pipeline_with_barrier_and_engine(
             TriggerPipelineParams {
                 by_hand: false,
                 db: &fixture.db,
@@ -24640,6 +25554,7 @@ mod composite_action_tests {
                 commit_sha: &fixture.sha,
                 ref_name: "refs/heads/main",
                 trigger_type: "push",
+                event_action: None,
                 base_branch: None,
                 head_branch: None,
                 previous_sha: None,
@@ -24657,7 +25572,7 @@ mod composite_action_tests {
             &engine,
             None,
             false,
-        )
+        ))
         .await
     }
 
@@ -24671,7 +25586,7 @@ mod composite_action_tests {
         );
         runner.set_repo_id(fixture.repo_id);
         runner.set_allow_host_runner(true);
-        runner.run().await.unwrap();
+        Box::pin(runner.run()).await.unwrap();
         let job = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, pipeline_id)
             .await
             .unwrap()
@@ -24993,6 +25908,68 @@ mod composite_action_tests {
         assert_eq!(total, 0, "a refused action published a pipeline");
     }
 
+    /// The action is read from the repository that was found, also when that is renamed
+    /// before its files are.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_action_is_read_from_the_repository_that_was_found() {
+        let fixture = fixture(CALLER).await;
+        let root = fixture.temp.path();
+        let found = instance_action_repository(&fixture.db, root, "tools", "greet").await;
+        let found = found.unwrap().expect("the action is there");
+        let of = |bare: &std::path::Path| git(&["rev-parse", "v1^{tree}"], bare);
+        let tree = of(&root.join("tools/greet.git"));
+
+        std::fs::rename(root.join("tools/greet.git"), root.join("tools/gone.git")).unwrap();
+        bare_with(
+            &root.join("tools/greet.git"),
+            &[("action.yml", "another's")],
+        );
+        assert_eq!(of(found.directory.path()), tree);
+    }
+
+    /// An action is deleted, or made private, while its directory is waited for. It is
+    /// not there then, or as private as it is by now.
+    #[tokio::test]
+    async fn an_action_withdrawn_meanwhile_is_withdrawn() {
+        use rg_core::operation_lock::{self, Subject};
+        use sea_orm::ActiveModelTrait as _;
+
+        for deleted in [true, false] {
+            let fixture = fixture(CALLER).await;
+            let (db, root) = (&fixture.db, fixture.temp.path());
+            let (action, _) =
+                rg_core::repo::service::find_repo_and_namespace_by_owner_name(db, "tools", "greet")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let lock = operation_lock::take(root, Subject::Repository(action.id));
+            let lock = lock.await.unwrap();
+            let at = |name: &str| root.join(format!("tools/{name}.git"));
+            std::fs::rename(at("greet"), at("away")).unwrap();
+
+            let withdrawn = async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let mut row: rg_db::entities::repository::ActiveModel = action.into();
+                if deleted {
+                    row.deleted_at = Set(Some(chrono::Utc::now()));
+                } else {
+                    row.is_private = Set(true);
+                    std::fs::rename(at("away"), at("greet")).unwrap();
+                }
+                row.update(db).await.unwrap();
+                drop(lock);
+            };
+            let looked = instance_action_repository(db, root, "tools", "greet");
+            let (found, ()) = tokio::join!(looked, withdrawn);
+            let found = found.expect("an action that is gone is no failure");
+            assert_eq!(
+                found.map(|action| action.is_private),
+                (!deleted).then_some(true)
+            );
+        }
+    }
+
     /// An action the instance does not hold comes from the upstream when the
     /// policy allows it — here a `file://` directory of mirrors — and is
     /// cached by its commit; when the policy does not, it is refused naming
@@ -25053,6 +26030,1535 @@ mod composite_action_tests {
             .await
             .expect("a SHA the cache holds needs no upstream");
     }
+
+    /// card_3bf4f00d77c9: composite action status functions (`success()`,
+    /// `failure()`, `always()`, `!cancelled()`), `steps.<id>.outcome` /
+    /// `conclusion`, and outputs after failure — both with and without
+    /// `continue-on-error: true`, across nested composites, action-scoped
+    /// isolation after an earlier job failure, and JavaScript actions with
+    /// `pre`.
+    #[tokio::test]
+    async fn a_composite_action_with_continue_on_error_stops_at_its_first_failure_and_keeps_the_job_green(
+    ) {
+        let failing_action = "\
+name: Failing composite
+env:
+  IGNORED_TOP_LEVEL: 1
+outputs:
+  before:
+    value: ${{ steps.soft.outputs.val }}
+  from_failure:
+    value: ${{ steps.on_fail.outputs.val }}
+  from_always:
+    value: ${{ steps.on_always.outputs.val }}
+runs:
+  using: composite
+  steps:
+    - id: soft
+      name: Soft inner failure
+      shell: sh
+      continue-on-error: true
+      env:
+        RUSTUP_PERMIT_COPY_RENAME: 1
+        ENABLED: true
+      run: |
+        echo \"env=$RUSTUP_PERMIT_COPY_RENAME/$ENABLED\"
+        echo \"val=ok\" >> \"$GITHUB_OUTPUT\"
+        exit 1
+    - name: Hard inner failure
+      shell: sh
+      run: |
+        echo \"step-two-ran\"
+        exit 1
+    - name: Must be skipped (default)
+      shell: sh
+      run: |
+        echo \"step-three-should-not-run\"
+        touch skipped-marker
+    - name: Must be skipped (success)
+      shell: sh
+      if: success()
+      run: |
+        echo \"step-four-should-not-run\"
+        touch skipped-marker
+    - id: on_fail
+      name: Inner failure handler
+      shell: sh
+      if: failure()
+      run: |
+        echo \"inner-failure-ran\"
+        echo \"val=caught\" >> \"$GITHUB_OUTPUT\"
+    - id: on_always
+      name: Inner always handler
+      shell: sh
+      if: always()
+      run: |
+        echo \"inner-always-ran\"
+        echo \"val=cleaned\" >> \"$GITHUB_OUTPUT\"
+    - name: Inner not-cancelled handler
+      shell: sh
+      if: '!cancelled()'
+      run: echo \"inner-not-cancelled-ran\"
+";
+        let policy = actions::ActionsPolicy::default();
+
+        // 1. With `continue-on-error: true`: stops normal inner steps after step 2,
+        // runs `failure()`, `always()`, `!cancelled()`, publishes outputs, sets
+        // `outcome=failure` / `conclusion=success`, and keeps the job green.
+        let green = fixture_with(&[
+            (".github/actions/fail/action.yml", failing_action),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: comp\n        uses: ./.github/actions/fail\n        continue-on-error: true\n      - name: Check failure outcome\n        if: steps.comp.outcome == 'failure' && steps.comp.conclusion == 'success'\n        run: |\n          test ! -e skipped-marker\n          echo \"after-ran out=${{ steps.comp.outputs.before }}/${{ steps.comp.outputs.from_failure }}/${{ steps.comp.outputs.from_always }}\"\n",
+            ),
+        ])
+        .await;
+        let pipeline_id = trigger(&green, policy.clone()).await.unwrap();
+        let (status, log) = run_log(&green, pipeline_id).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(log.contains("env=1/true"), "{log}");
+        assert!(log.contains("step-two-ran"), "{log}");
+        assert!(!log.contains("step-three-should-not-run"), "{log}");
+        assert!(!log.contains("step-four-should-not-run"), "{log}");
+        assert!(log.contains("inner-failure-ran"), "{log}");
+        assert!(log.contains("inner-always-ran"), "{log}");
+        assert!(log.contains("inner-not-cancelled-ran"), "{log}");
+        assert!(log.contains("after-ran out=ok/caught/cleaned"), "{log}");
+
+        // 2. Same action WITHOUT `continue-on-error`: preserves `6626b808c`
+        // expansion (normal steps after failure are skipped, inner `failure()` /
+        // `always()` / `!cancelled()` run under job status, job fails, and
+        // `Outputs` keeps `condition: None` so it is skipped after failure).
+        let red = fixture_with(&[
+            (".github/actions/fail/action.yml", failing_action),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: comp\n        uses: ./.github/actions/fail\n      - name: Skipped after\n        run: echo \"after-should-not-run\"\n      - name: Always after\n        if: always()\n        run: echo \"red-after outcome=${{ steps.comp.outcome }} conclusion=${{ steps.comp.conclusion }}\"\n",
+            ),
+        ])
+        .await;
+        let pipeline_id = trigger(&red, policy.clone()).await.unwrap();
+        let (status, log) = run_log(&red, pipeline_id).await;
+        assert_eq!(status, "failed", "{log}");
+        assert!(!log.contains("step-three-should-not-run"), "{log}");
+        assert!(!log.contains("step-four-should-not-run"), "{log}");
+        assert!(log.contains("inner-failure-ran"), "{log}");
+        assert!(log.contains("inner-always-ran"), "{log}");
+        assert!(log.contains("inner-not-cancelled-ran"), "{log}");
+        assert!(!log.contains("after-should-not-run"), "{log}");
+        assert!(
+            log.contains("red-after outcome=skipped conclusion=skipped"),
+            "{log}"
+        );
+
+        let has_line = |log: &str, expected: &str| log.lines().any(|line| line == expected);
+        let count_lines =
+            |log: &str, expected: &str| log.lines().filter(|line| *line == expected).count();
+
+        // 3. Action-scoped status isolation under `continue-on-error: true`:
+        // an earlier job step fails; a later composite with `if: always()`
+        // starts with its own `action_status == success`, so its normal step
+        // runs and its inner `if: failure()` does NOT run; a skipped composite
+        // (no `if:`) runs neither inner `always()` nor `failure()`.
+        let clean_action = "\
+runs:
+  using: composite
+  steps:
+    - name: Clean normal step
+      shell: sh
+      run: echo \"clean-step-ran\"
+    - name: Clean failure step
+      shell: sh
+      if: failure()
+      run: echo \"clean-failure-should-not-run\"
+    - name: Clean always step
+      shell: sh
+      if: always()
+      run: echo \"clean-always-ran\"
+";
+        let scoped = fixture_with(&[
+            (".github/actions/clean/action.yml", clean_action),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - name: Fail earlier\n        run: exit 1\n      - id: skipped_comp\n        uses: ./.github/actions/clean\n        continue-on-error: true\n      - id: cleanup_comp\n        if: always()\n        uses: ./.github/actions/clean\n        continue-on-error: true\n      - name: Check scoped outcomes\n        if: always()\n        run: echo \"skipped=${{ steps.skipped_comp.outcome }} cleanup=${{ steps.cleanup_comp.outcome }}\"\n",
+            ),
+        ])
+        .await;
+        let pipeline_id = trigger(&scoped, policy.clone()).await.unwrap();
+        let (status, log) = run_log(&scoped, pipeline_id).await;
+        assert_eq!(status, "failed", "{log}");
+        assert_eq!(count_lines(&log, "clean-step-ran"), 1, "{log}");
+        assert_eq!(count_lines(&log, "clean-always-ran"), 1, "{log}");
+        assert!(!has_line(&log, "clean-failure-should-not-run"), "{log}");
+        assert!(has_line(&log, "skipped=skipped cleanup=success"), "{log}");
+
+        // 4. Nested composite under `continue-on-error: true`: leaf fails, leaf's
+        // `failure()` / `always()` run, outer's normal step is skipped, outer's
+        // `failure()` / `always()` run, job stays green with `outcome=failure`.
+        let leaf = "\
+runs:
+  using: composite
+  steps:
+    - name: Leaf fail
+      shell: sh
+      run: exit 1
+    - name: Leaf skipped
+      shell: sh
+      run: echo \"leaf-skipped-should-not-run\"
+    - name: Leaf failure handler
+      shell: sh
+      if: failure()
+      run: echo \"leaf-failure-ran\"
+    - name: Leaf always handler
+      shell: sh
+      if: always()
+      run: echo \"leaf-always-ran\"
+";
+        let outer = "\
+runs:
+  using: composite
+  steps:
+    - id: inner
+      uses: ./.github/actions/leaf
+    - name: Outer skipped
+      shell: sh
+      run: echo \"outer-skipped-should-not-run\"
+    - name: Outer failure handler
+      shell: sh
+      if: failure()
+      run: echo \"outer-failure-ran inner=${{ steps.inner.outcome }}\"
+    - name: Outer always handler
+      shell: sh
+      if: always()
+      run: echo \"outer-always-ran\"
+";
+        let nested = fixture_with(&[
+            (".github/actions/leaf/action.yml", leaf),
+            (".github/actions/outer/action.yml", outer),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: top\n        uses: ./.github/actions/outer\n        continue-on-error: true\n      - name: Check nested outcome\n        run: echo \"nested-after outcome=${{ steps.top.outcome }} conclusion=${{ steps.top.conclusion }}\"\n",
+            ),
+        ])
+        .await;
+        let pipeline_id = trigger(&nested, policy).await.unwrap();
+        let (status, log) = run_log(&nested, pipeline_id).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(!has_line(&log, "leaf-skipped-should-not-run"), "{log}");
+        assert!(has_line(&log, "leaf-failure-ran"), "{log}");
+        assert!(has_line(&log, "leaf-always-ran"), "{log}");
+        assert!(!has_line(&log, "outer-skipped-should-not-run"), "{log}");
+        assert!(has_line(&log, "outer-failure-ran inner=failure"), "{log}");
+        assert!(has_line(&log, "outer-always-ran"), "{log}");
+        assert!(
+            has_line(&log, "nested-after outcome=failure conclusion=success"),
+            "{log}"
+        );
+    }
+
+    /// card_3bf4f00d77c9: a JavaScript action with `pre` and
+    /// `continue-on-error: true` skips `main` when `pre` fails, still reports
+    /// `steps.<id>.outcome == 'failure'` and `conclusion == 'success'`, and
+    /// forwards declared and undeclared outputs when `pre` succeeds.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_javascript_action_with_pre_and_continue_on_error_reports_failure_outcome() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let workspace = root.path().join("workspace");
+        let action_dir = workspace.join(".github/actions/js");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&action_dir).unwrap();
+        // Stub `node` that runs the entry script via `sh`, avoiding a host Node dependency.
+        let fake_node = bin.join("node");
+        std::fs::write(&fake_node, "#!/bin/sh\nexec sh \"$1\"\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = "\
+outputs:
+  declared:
+    description: declared output
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+  post: post.js
+";
+        std::fs::write(action_dir.join("action.yml"), manifest).unwrap();
+        std::fs::write(action_dir.join("post.js"), "echo post-ran\n").unwrap();
+
+        let workflow_yaml = "\
+on: push
+jobs:
+  build:
+    steps:
+      - id: js
+        uses: ./.github/actions/js
+        continue-on-error: true
+      - run: echo \"js-after outcome=${{ steps.js.outcome }} conclusion=${{ steps.js.conclusion }} d=${{ steps.js.outputs.declared }} u=${{ steps.js.outputs.extra }}\"
+";
+        let mut workflow = gitea_actions::GiteaWorkflow::parse(workflow_yaml).unwrap();
+        struct LocalManifest(String);
+        impl actions::ActionLoader for LocalManifest {
+            fn load(
+                &self,
+                _reference: &actions::ActionReference,
+            ) -> Result<actions::LoadedAction, actions::ActionLoadError> {
+                Ok(actions::LoadedAction {
+                    sha: "a".repeat(40),
+                    origin: "test".into(),
+                    manifest: self.0.clone(),
+                    source: None,
+                })
+            }
+        }
+        actions::expand_actions(&mut workflow, &LocalManifest(manifest.to_string()))
+            .unwrap()
+            .unwrap();
+        workflow.validate_supported_actions().unwrap();
+        let config = workflow.to_ci_config(&gitea_actions::WorkflowContext {
+            ref_name: "refs/heads/main".into(),
+            sha: "a".repeat(40),
+            event: "push".into(),
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            event_schedule: None,
+            head_ref: String::new(),
+            base_ref: String::new(),
+            event_payload: None,
+        });
+        let steps = config.jobs["build"].steps.clone().unwrap();
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let env = vec![
+            ("CI".to_string(), "true".to_string()),
+            ("CI_REF".to_string(), "refs/heads/main".to_string()),
+            ("CI_EVENT".to_string(), "push".to_string()),
+            ("PATH".to_string(), path_env),
+        ];
+        let mask = rg_core::auth::log_mask::LogMask::new(&[]);
+
+        // Case A: `pre` fails -> `main` is skipped, `post` still runs to clean up
+        // after `pre` (matching GitHub's ActionRunner), `steps.js.outcome` is
+        // `failure`, `conclusion` is `success`, job stays green.
+        std::fs::write(action_dir.join("pre.js"), "echo pre-failed; exit 1\n").unwrap();
+        std::fs::write(action_dir.join("main.js"), "echo main-should-not-run\n").unwrap();
+        let run = rg_process::ci_steps::run_job_steps(
+            &steps,
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert_eq!(run.exit_code, 0, "{}", run.log);
+        assert!(run.log.contains("pre-failed"), "{}", run.log);
+        assert!(!run.log.contains("main-should-not-run"), "{}", run.log);
+        assert!(run.log.contains("post-ran"), "{}", run.log);
+        assert!(
+            run.log
+                .contains("js-after outcome=failure conclusion=success d= u="),
+            "{}",
+            run.log
+        );
+
+        // Case B: `pre` succeeds, `main` writes declared + undeclared outputs and fails ->
+        // outputs still reach later steps, `outcome=failure`, `conclusion=success`, `post` runs.
+        std::fs::write(action_dir.join("pre.js"), "echo pre-ok\n").unwrap();
+        std::fs::write(
+            action_dir.join("main.js"),
+            "echo declared=yes >> \"$GITHUB_OUTPUT\"\necho extra=bonus >> \"$GITHUB_OUTPUT\"\nexit 1\n",
+        )
+        .unwrap();
+        let run = rg_process::ci_steps::run_job_steps(
+            &steps,
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert_eq!(run.exit_code, 0, "{}", run.log);
+        assert!(run.log.contains("post-ran"), "{}", run.log);
+        assert!(
+            run.log
+                .contains("js-after outcome=failure conclusion=success d=yes u=bonus"),
+            "{}",
+            run.log
+        );
+    }
+
+    /// Regression (#1): a JavaScript action with `pre` and a caller `if:`
+    /// (without `continue-on-error`) must skip `main` when `pre` fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_javascript_action_with_pre_and_if_skips_main_when_pre_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let workspace = root.path().join("workspace");
+        let action_dir = workspace.join(".github/actions/js");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&action_dir).unwrap();
+        let fake_node = bin.join("node");
+        std::fs::write(&fake_node, "#!/bin/sh\nexec sh \"$1\"\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = "\
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+  post: post.js
+";
+        std::fs::write(action_dir.join("action.yml"), manifest).unwrap();
+        std::fs::write(action_dir.join("pre.js"), "echo pre-failed; exit 1\n").unwrap();
+        std::fs::write(action_dir.join("main.js"), "echo main-should-not-run\n").unwrap();
+        std::fs::write(action_dir.join("post.js"), "echo post-ran\n").unwrap();
+
+        let workflow_yaml = "\
+on: push
+jobs:
+  build:
+    steps:
+      - id: js
+        if: github.ref == 'refs/heads/main'
+        uses: ./.github/actions/js
+      - if: always()
+        run: echo \"after outcome=${{ steps.js.outcome }}\"
+";
+        let mut workflow = gitea_actions::GiteaWorkflow::parse(workflow_yaml).unwrap();
+        struct LocalManifest(String);
+        impl actions::ActionLoader for LocalManifest {
+            fn load(
+                &self,
+                _reference: &actions::ActionReference,
+            ) -> Result<actions::LoadedAction, actions::ActionLoadError> {
+                Ok(actions::LoadedAction {
+                    sha: "a".repeat(40),
+                    origin: "test".into(),
+                    manifest: self.0.clone(),
+                    source: None,
+                })
+            }
+        }
+        actions::expand_actions(&mut workflow, &LocalManifest(manifest.to_string()))
+            .unwrap()
+            .unwrap();
+        workflow.validate_supported_actions().unwrap();
+        let config = workflow.to_ci_config(&gitea_actions::WorkflowContext {
+            ref_name: "refs/heads/main".into(),
+            sha: "a".repeat(40),
+            event: "push".into(),
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            event_schedule: None,
+            head_ref: String::new(),
+            base_ref: String::new(),
+            event_payload: None,
+        });
+        let steps = config.jobs["build"].steps.clone().unwrap();
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let env = vec![
+            ("CI".to_string(), "true".to_string()),
+            ("CI_REF".to_string(), "refs/heads/main".to_string()),
+            ("CI_EVENT".to_string(), "push".to_string()),
+            ("PATH".to_string(), path_env),
+        ];
+        let mask = rg_core::auth::log_mask::LogMask::new(&[]);
+        let run = rg_process::ci_steps::run_job_steps(
+            &steps,
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert_ne!(run.exit_code, 0, "{}", run.log);
+        assert!(run.log.contains("pre-failed"), "{}", run.log);
+        assert!(!run.log.contains("main-should-not-run"), "{}", run.log);
+        assert!(
+            run.log.contains("post-ran"),
+            "post must clean up after failed pre: {}",
+            run.log
+        );
+        assert!(run.log.contains("after outcome=skipped"), "{}", run.log);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_parent_reads_undeclared_outputs_of_nested_js_with_pre() {
+        let workflow = r#"on: push
+jobs:
+  job:
+    steps:
+      - run: |
+          mkdir bin
+          printf '#!/bin/sh\nexec sh "$1"\n' > bin/node
+          chmod +x bin/node
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+      - id: wrap
+        uses: ./.github/actions/wrapper
+      - run: echo "outside=<${{ steps.wrap.outputs.result }}>"
+"#;
+        let wrapper = r#"outputs:
+  result:
+    value: ${{ steps.sub.outputs.nested_out }}
+runs:
+  using: composite
+  steps:
+    - id: sub
+      uses: ./.github/actions/js
+      continue-on-error: true
+    - shell: sh
+      run: echo "inside=<${{ steps.sub.outputs.step_out }}>"
+"#;
+        let fixture = fixture_with(&[
+            (".gitea/workflows/build.yml", workflow),
+            (".github/actions/wrapper/action.yml", wrapper),
+            (".github/actions/js/action.yml", "runs:\n  using: node20\n  pre: pre.js\n  main: main.js\n"),
+            (".github/actions/js/pre.js", "echo started\n"),
+            (".github/actions/js/main.js", "echo nested_out=42 >> \"$GITHUB_OUTPUT\"\necho step_out=17 >> \"$GITHUB_OUTPUT\"\necho wrote-values\n"),
+        ]).await;
+        let pipeline = trigger(&fixture, actions::ActionsPolicy::default())
+            .await
+            .unwrap();
+        let (status, log) = run_log(&fixture, pipeline).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(log.contains("wrote-values"), "{log}");
+        assert!(log.contains("inside=<17>"), "{log}");
+        assert!(log.contains("outside=<42>"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn malformed_dynamic_pre_if_is_absorbed_by_the_action() {
+        let workflow = r#"on: push
+jobs:
+  job:
+    steps:
+      - id: prepare
+        run: echo flag=oops >> "$GITHUB_OUTPUT"
+      - id: js
+        uses: ./.github/actions/js
+        continue-on-error: true
+      - run: echo "after=${{ steps.js.outcome }}/${{ steps.js.conclusion }}"
+"#;
+        let fixture = fixture_with(&[
+            (".gitea/workflows/build.yml", workflow),
+            (".github/actions/js/action.yml", "runs:\n  using: node20\n  pre: pre.js\n  pre-if: fromJSON(steps.prepare.outputs.flag)\n  main: main.js\n"),
+            (".github/actions/js/pre.js", "console.log('unexpected-pre');\n"),
+            (".github/actions/js/main.js", "console.log('unexpected-main');\n"),
+        ]).await;
+        let pipeline = trigger(&fixture, actions::ActionsPolicy::default())
+            .await
+            .unwrap();
+        let (status, log) = run_log(&fixture, pipeline).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(log.contains("after=failure/success"), "{log}");
+        assert!(!log.contains("unexpected-"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn failed_composite_summary_depends_on_continue_on_error() {
+        let action = r#"outputs:
+  result:
+    value: ${{ steps.write.outputs.x }}
+runs:
+  using: composite
+  steps:
+    - id: write
+      shell: sh
+      run: |
+        echo x=42 >> "$GITHUB_OUTPUT"
+        exit 1
+"#;
+        for (flag, expected_status, expected_summary) in [
+            ("", "failed", "seen=skipped/skipped/<>"),
+            (
+                "continue-on-error: true",
+                "success",
+                "seen=failure/success/<42>",
+            ),
+        ] {
+            let workflow = r#"on: push
+jobs:
+  job:
+    steps:
+      - id: build
+        uses: ./.github/actions/build
+        FLAG
+      - if: always()
+        run: echo "seen=${{ steps.build.outcome }}/${{ steps.build.conclusion }}/<${{ steps.build.outputs.result }}>"
+"#.replace("FLAG", flag);
+            let fixture = fixture_with(&[
+                (".gitea/workflows/build.yml", &workflow),
+                (".github/actions/build/action.yml", action),
+            ])
+            .await;
+            let pipeline = trigger(&fixture, actions::ActionsPolicy::default())
+                .await
+                .unwrap();
+            let (status, log) = run_log(&fixture, pipeline).await;
+            assert_eq!(status, expected_status, "{log}");
+            assert!(log.contains(expected_summary), "{log}");
+        }
+    }
+
+    /// Regression (#2): a composite action calling built-in actions
+    /// (`actions/checkout`, `actions/cache`, `actions/upload-artifact`) under a
+    /// normal caller `if:` (or inner `if: success()`) without `continue-on-error`
+    /// must remain accepted and runnable, as before the branch.
+    #[tokio::test]
+    async fn a_composite_action_with_builtin_actions_and_caller_if_runs_green() {
+        let comp = "\
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+    - shell: sh
+      run: echo built > out.txt
+    - uses: actions/cache@v4
+      if: success()
+      with:
+        path: out.txt
+        key: k1
+    - uses: actions/upload-artifact@v4
+      with:
+        name: build-out
+        path: out.txt
+";
+        let fixture = fixture_with(&[
+            (".github/actions/build/action.yml", comp),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - if: github.ref == 'refs/heads/main'\n        uses: ./.github/actions/build\n",
+            ),
+        ])
+        .await;
+        let pipeline_id = trigger(&fixture, actions::ActionsPolicy::default())
+            .await
+            .expect("composite with built-in actions under normal if: must be accepted");
+        let (status, log) = run_log(&fixture, pipeline_id).await;
+        assert_eq!(status, "success", "{log}");
+        let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&fixture.db, pipeline_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            artifacts.len(),
+            1,
+            "built-in upload-artifact inside composite must actually publish its artifact"
+        );
+    }
+
+    /// Review 301 follow-up (#2, #5):
+    /// 1. Composite with `continue-on-error: true` + `actions/upload-artifact`:
+    ///    uploads when inner steps succeed, skips upload (still green) when an
+    ///    inner step fails.
+    /// 2. Composite under `if: failure()` + `matrix`: runs its own normal steps
+    ///    with fresh `action_status == success` and skips inner `if: failure()`.
+    /// 3. Large composite (20 steps, triggering checkpoint compaction) under
+    ///    `continue-on-error: true`: failure before and after the checkpoint
+    ///    both skip later normal steps, run `if: failure()`, and set
+    ///    `outcome=failure` / `conclusion=success`.
+    #[tokio::test]
+    async fn composite_builtin_continue_on_error_failure_matrix_and_compaction() {
+        let policy = actions::ActionsPolicy::default();
+
+        let upload_comp = "\
+inputs:
+  fail:
+    default: '0'
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+    - shell: sh
+      run: |
+        echo payload > out.txt
+        if [ \"${{ inputs.fail }}\" = '1' ]; then exit 1; fi
+    - uses: actions/upload-artifact@v4
+      with:
+        name: build-out
+        path: out.txt
+";
+        // 1a. Succeeding inner step under `continue-on-error: true` uploads artifact.
+        let ok_fix = fixture_with(&[
+            (".github/actions/up/action.yml", upload_comp),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: up\n        uses: ./.github/actions/up\n        continue-on-error: true\n      - run: echo \"outcome=${{ steps.up.outcome }} conclusion=${{ steps.up.conclusion }}\"\n",
+            ),
+        ])
+        .await;
+        let pid = trigger(&ok_fix, policy.clone()).await.unwrap();
+        let (status, log) = run_log(&ok_fix, pid).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(log.contains("outcome=success conclusion=success"), "{log}");
+        let ok_artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&ok_fix.db, pid)
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_artifacts.len(),
+            1,
+            "expected artifact when inner step succeeded"
+        );
+
+        // 1b. Failing inner step under `continue-on-error: true` skips artifact upload, stays green.
+        let fail_fix = fixture_with(&[
+            (".github/actions/up/action.yml", upload_comp),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: up\n        uses: ./.github/actions/up\n        continue-on-error: true\n        with:\n          fail: '1'\n      - run: echo \"outcome=${{ steps.up.outcome }} conclusion=${{ steps.up.conclusion }}\"\n",
+            ),
+        ])
+        .await;
+        let pid = trigger(&fail_fix, policy.clone()).await.unwrap();
+        let (status, log) = run_log(&fail_fix, pid).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(log.contains("outcome=failure conclusion=success"), "{log}");
+        let fail_artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&fail_fix.db, pid)
+            .await
+            .unwrap();
+        assert!(
+            fail_artifacts.is_empty(),
+            "artifact must not be uploaded after an inner failure"
+        );
+
+        // 1c. Combined `actions/cache@v4` inside a composite action under
+        // `continue-on-error: true` AND `if: always()` cannot honour running
+        // after a job failure and is refused with a clear reason, while
+        // in-sequence `actions/upload-artifact@v4` (protocol 11) is accepted.
+        let cache_comp = "\
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        key: comp-cache
+        path: out
+";
+        let refused_fix = fixture_with(&[
+            (".github/actions/cc/action.yml", cache_comp),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: cc\n        if: always()\n        uses: ./.github/actions/cc\n        continue-on-error: true\n",
+            ),
+        ])
+        .await;
+        let refused_err = trigger(&refused_fix, policy.clone()).await.unwrap_err();
+        let refused_msg = format!("{refused_err:#}");
+        assert!(
+            refused_msg.contains("actions/cache@v4") && refused_msg.contains("always()"),
+            "expected clear refusal for combined actions/cache under continue-on-error + if: always(), got: {refused_msg}"
+        );
+
+        let always_upload = "on: push\njobs:\n  build:\n    steps:\n      - id: up\n        if: always()\n        uses: ./.github/actions/up\n        continue-on-error: true\n";
+        // Checkout cannot run after a job failure. Check its refusal separately
+        // so it does not mask the in-sequence upload we want to exercise.
+        let checkout_fix = fixture_with(&[
+            (".github/actions/up/action.yml", upload_comp),
+            (".gitea/workflows/build.yml", always_upload),
+        ])
+        .await;
+        let err = trigger(&checkout_fix, policy.clone()).await.unwrap_err();
+        let reason = format!("{err:#}");
+        assert!(
+            reason.contains("actions/checkout@v4") && reason.contains("always()"),
+            "{reason}"
+        );
+
+        let upload_only = upload_comp.replace("    - uses: actions/checkout@v4\n", "");
+        let accepted_up_fix = fixture_with(&[
+            (".github/actions/up/action.yml", &upload_only),
+            (".gitea/workflows/build.yml", always_upload),
+        ])
+        .await;
+        let pid = trigger(&accepted_up_fix, policy.clone())
+            .await
+            .expect("actions/upload-artifact inside composite under if: always() must be accepted");
+        let (status, log) = run_log(&accepted_up_fix, pid).await;
+        assert_eq!(status, "success", "{log}");
+        let artifacts = rg_db::ops::artifact_ops::list_by_pipeline(&accepted_up_fix.db, pid)
+            .await
+            .unwrap();
+        assert_eq!(artifacts.len(), 1, "{log}");
+
+        // 1d. `github.event.*` works in both cache `key:` and artifact `name:`
+        // (and `hashFiles()` works inside a composite action's `if:` and cache `key:`).
+        let event_wf = gitea_actions::GiteaWorkflow::parse(
+            r#"
+on:
+  release:
+    types: [published]
+jobs:
+  ship:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-${{ github.event.release.tag_name }}-${{ hashFiles('**/Cargo.lock') }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ github.event.release.tag_name }}
+          path: dist/
+      - run: echo ok
+"#,
+        )
+        .unwrap();
+        event_wf.validate_supported_actions().unwrap();
+        let event_ctx = gitea_actions::WorkflowContext {
+            ref_name: "refs/tags/v2.5.0".into(),
+            sha: "1111111111111111111111111111111111111111".into(),
+            event: "release".into(),
+            repo_owner: "acme".into(),
+            repo_name: "app".into(),
+            event_schedule: None,
+            head_ref: String::new(),
+            base_ref: String::new(),
+            event_payload: Some(serde_json::json!({
+                "action": "published",
+                "release": { "tag_name": "v2.5.0" }
+            })),
+        };
+        let event_ci = event_wf.to_ci_config(&event_ctx);
+        let ship = &event_ci.jobs["ship"];
+        let empty_variant = MatrixVariant {
+            name: String::new(),
+            variables: Default::default(),
+            data: Default::default(),
+            coordinates: Default::default(),
+            types: Default::default(),
+            refused: None,
+            budget: Budget::default(),
+        };
+        let resolved_ship = resolve_action_job_fields(
+            "ship",
+            ship,
+            &empty_variant,
+            &event_ctx.ref_name,
+            &event_ctx.event,
+            &event_ctx.sha,
+            RepositoryName {
+                owner: "acme",
+                name: "app",
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved_ship.refused, None);
+        let up_tpl = ship
+            .action_templates
+            .as_ref()
+            .unwrap()
+            .variant_actions
+            .iter()
+            .find(|a| a.upload.is_some())
+            .expect("upload variant action");
+        let rendered_name = render_action_template(
+            "ship",
+            "artifact name",
+            up_tpl
+                .artifact_name
+                .as_ref()
+                .expect("templated artifact name"),
+            &ActionTemplateContext {
+                variant: &empty_variant,
+                ref_name: &event_ctx.ref_name,
+                event: &event_ctx.event,
+                sha: &event_ctx.sha,
+                repository: RepositoryName {
+                    owner: "acme",
+                    name: "app",
+                },
+                event_payload: event_ctx.event_payload.as_ref(),
+            },
+        )
+        .unwrap();
+        assert_eq!(rendered_name, "dist-v2.5.0");
+
+        // 2. Caller `if: failure()` inside a matrix job.
+        let recovery = "\
+runs:
+  using: composite
+  steps:
+    - name: Run recovery
+      shell: sh
+      run: echo \"recovery-ran-${{ matrix.target }}\"
+    - name: Inner failure handler
+      shell: sh
+      if: failure()
+      run: echo \"inner-failure-should-not-run\"
+";
+        let mat_fix = fixture_with(&[
+            (".github/actions/rec/action.yml", recovery),
+            (
+                ".gitea/workflows/build.yml",
+                "\
+on: push
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [a, b]
+    steps:
+      - run: |
+          if [ \"${{ matrix.target }}\" = 'a' ]; then exit 1; fi
+          echo \"ok-${{ matrix.target }}\"
+      - id: rec
+        if: failure()
+        uses: ./.github/actions/rec
+        continue-on-error: true
+",
+            ),
+        ])
+        .await;
+        let pid = trigger(&mat_fix, policy.clone()).await.unwrap();
+        let mut runner = runner::PipelineRunner::new_local_only(
+            mat_fix.db.clone(),
+            mat_fix.temp.path(),
+            &mat_fix.repo_path,
+            pid,
+        );
+        runner.set_repo_id(mat_fix.repo_id);
+        runner.set_allow_host_runner(true);
+        runner.run().await.unwrap();
+        let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&mat_fix.db, pid)
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 2);
+        let mut saw_a = false;
+        let mut saw_b = false;
+        let has_line = |log: &str, expected: &str| log.lines().any(|line| line == expected);
+        for job in jobs {
+            let text = job.log.unwrap_or_default();
+            if job.name.contains("target=a") {
+                saw_a = true;
+                assert_eq!(job.status, "failed", "{text}");
+                assert!(has_line(&text, "recovery-ran-a"), "{text}");
+                assert!(!has_line(&text, "inner-failure-should-not-run"), "{text}");
+            } else {
+                saw_b = true;
+                assert_eq!(job.status, "success", "{text}");
+                assert!(has_line(&text, "ok-b"), "{text}");
+                assert!(!has_line(&text, "recovery-ran-b"), "{text}");
+            }
+        }
+        assert!(saw_a && saw_b);
+
+        // 3. Large composite (20 steps -> checkpoint compaction triggers at 16):
+        // failing at step 3 (before checkpoint) and at step 18 (after checkpoint).
+        let mut big = String::from(
+            "inputs:\n  fail_at:\n    default: '0'\nruns:\n  using: composite\n  steps:\n",
+        );
+        for i in 1..=20 {
+            big.push_str(&format!(
+                "    - name: Step {i}\n      shell: sh\n      run: |\n        echo \"step-{i}\"\n        if [ \"${{{{ inputs.fail_at }}}}\" = '{i}' ]; then exit 1; fi\n"
+            ));
+        }
+        big.push_str(
+            "    - name: Inner fail handler\n      shell: sh\n      if: failure()\n      run: echo \"big-failure-ran\"\n",
+        );
+        for fail_at in ["3", "18"] {
+            let big_fix = fixture_with(&[
+                (".github/actions/big/action.yml", big.as_str()),
+                (
+                    ".gitea/workflows/build.yml",
+                    &format!(
+                        "on: push\njobs:\n  build:\n    steps:\n      - id: big\n        uses: ./.github/actions/big\n        continue-on-error: true\n        with:\n          fail_at: '{fail_at}'\n      - run: echo \"big-after outcome=${{{{ steps.big.outcome }}}} conclusion=${{{{ steps.big.conclusion }}}}\"\n"
+                    ),
+                ),
+            ])
+            .await;
+            let pid = trigger(&big_fix, policy.clone()).await.unwrap();
+            let (status, log) = run_log(&big_fix, pid).await;
+            assert_eq!(status, "success", "fail_at={fail_at}: {log}");
+            assert!(log.contains("big-failure-ran"), "fail_at={fail_at}: {log}");
+            assert!(!log.contains("step-20"), "fail_at={fail_at}: {log}");
+            assert!(
+                log.contains("big-after outcome=failure conclusion=success"),
+                "fail_at={fail_at}: {log}"
+            );
+        }
+    }
+
+    /// Review 301 follow-up (#1B, #4.2, #4.5):
+    /// 1. After an earlier job failure, a JS action with `pre` and no `if:` skips
+    ///    `pre`, `main` and `post` (never runs `pre` on a skipped step).
+    /// 2. Under `if: always()` + `continue-on-error: true` after an earlier job
+    ///    failure, a `pre-if` without a status function still runs `pre` before `main`.
+    /// 3. Under `pre` + `continue-on-error: true`, forwarding 640 KiB (8 × 80 KiB)
+    ///    of undeclared outputs from `main` through `Outputs of ...` does not
+    ///    double-count against the 1 MiB job output budget.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn javascript_action_pre_post_skipped_pre_if_and_large_output_forwarding() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let workspace = root.path().join("workspace");
+        let action_dir = workspace.join(".github/actions/js");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&action_dir).unwrap();
+        let fake_node = bin.join("node");
+        std::fs::write(&fake_node, "#!/bin/sh\nexec sh \"$1\"\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run_wf = |manifest: &str, workflow_yaml: &str| {
+            let mut workflow = gitea_actions::GiteaWorkflow::parse(workflow_yaml).unwrap();
+            struct LocalManifest(String);
+            impl actions::ActionLoader for LocalManifest {
+                fn load(
+                    &self,
+                    _reference: &actions::ActionReference,
+                ) -> Result<actions::LoadedAction, actions::ActionLoadError> {
+                    Ok(actions::LoadedAction {
+                        sha: "a".repeat(40),
+                        origin: "test".into(),
+                        manifest: self.0.clone(),
+                        source: None,
+                    })
+                }
+            }
+            actions::expand_actions(&mut workflow, &LocalManifest(manifest.to_string()))
+                .unwrap()
+                .unwrap();
+            workflow.validate_supported_actions().unwrap();
+            workflow.to_ci_config(&gitea_actions::WorkflowContext {
+                ref_name: "refs/heads/main".into(),
+                sha: "a".repeat(40),
+                event: "push".into(),
+                repo_owner: "o".into(),
+                repo_name: "r".into(),
+                event_schedule: None,
+                head_ref: String::new(),
+                base_ref: String::new(),
+                event_payload: None,
+            })
+        };
+
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let env = vec![
+            ("CI".to_string(), "true".to_string()),
+            ("CI_REF".to_string(), "refs/heads/main".to_string()),
+            ("CI_EVENT".to_string(), "push".to_string()),
+            ("PATH".to_string(), path_env),
+        ];
+        let mask = rg_core::auth::log_mask::LogMask::new(&[]);
+
+        // Case 1 (#1B): earlier step fails -> JS action with `pre` and no `if:` skips everything.
+        let manifest1 = "\
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+  post: post.js
+";
+        std::fs::write(action_dir.join("pre.js"), "echo pre-should-not-run\n").unwrap();
+        std::fs::write(action_dir.join("main.js"), "echo main-should-not-run\n").unwrap();
+        std::fs::write(action_dir.join("post.js"), "echo post-should-not-run\n").unwrap();
+        let cfg1 = run_wf(
+            manifest1,
+            "on: push\njobs:\n  build:\n    steps:\n      - run: exit 1\n      - uses: ./.github/actions/js\n",
+        );
+        let run1 = rg_process::ci_steps::run_job_steps(
+            cfg1.jobs["build"].steps.as_deref().unwrap(),
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert_ne!(run1.exit_code, 0, "{}", run1.log);
+        assert!(!run1.log.contains("pre-should-not-run"), "{}", run1.log);
+        assert!(!run1.log.contains("main-should-not-run"), "{}", run1.log);
+        assert!(!run1.log.contains("post-should-not-run"), "{}", run1.log);
+
+        // Case 2 (#4.2): earlier step fails, caller has `if: always()` + `continue-on-error: true`,
+        // `pre-if` has no status function -> `pre` MUST still run before `main`.
+        let manifest2 = "\
+runs:
+  using: node20
+  pre: pre.js
+  pre-if: github.event_name == 'push'
+  main: main.js
+";
+        std::fs::write(action_dir.join("pre.js"), "echo pre-always-ran\n").unwrap();
+        std::fs::write(action_dir.join("main.js"), "echo main-always-ran\n").unwrap();
+        let cfg2 = run_wf(
+            manifest2,
+            "on: push\njobs:\n  build:\n    steps:\n      - run: exit 1\n      - if: always()\n        uses: ./.github/actions/js\n        continue-on-error: true\n",
+        );
+        let run2 = rg_process::ci_steps::run_job_steps(
+            cfg2.jobs["build"].steps.as_deref().unwrap(),
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert!(run2.log.contains("pre-always-ran"), "{}", run2.log);
+        assert!(run2.log.contains("main-always-ran"), "{}", run2.log);
+
+        // Case 3 (#4.5): 8 × 80 KiB (640 KiB, > half of 1 MiB) undeclared outputs
+        // forwarded through `Outputs of ...` under `pre` + `continue-on-error: true`
+        // fit within the 1 MiB budget without double-counting.
+        let manifest3 = "\
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+";
+        std::fs::write(action_dir.join("pre.js"), "echo pre-ok\n").unwrap();
+        let mut main_script = String::new();
+        let mut check_parts = Vec::new();
+        for i in 0..8 {
+            main_script.push_str(&format!(
+                "head -c 80000 /dev/zero | tr '\\0' x | sed 's/^/p{i}=/' >> \"$GITHUB_OUTPUT\"; echo >> \"$GITHUB_OUTPUT\"\n"
+            ));
+            check_parts.push(format!("${{{{ steps.js.outputs.p{i} }}}}"));
+        }
+        std::fs::write(action_dir.join("main.js"), main_script).unwrap();
+        let cfg3 = run_wf(
+            manifest3,
+            &format!(
+                "on: push\njobs:\n  build:\n    steps:\n      - id: js\n        uses: ./.github/actions/js\n        continue-on-error: true\n      - run: n=$(printf '%s' \"{}\" | wc -c | tr -d ' '); echo \"total=$n\"\n",
+                check_parts.join("")
+            ),
+        );
+        let run3 = rg_process::ci_steps::run_job_steps(
+            cfg3.jobs["build"].steps.as_deref().unwrap(),
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert_eq!(run3.exit_code, 0, "{}", run3.log);
+        assert!(run3.log.contains("total=640000"), "{}", run3.log);
+        assert!(
+            !run3.log.contains("takes the job's outputs past"),
+            "{}",
+            run3.log
+        );
+        assert!(!run3.log.contains("Argument list too long"), "{}", run3.log);
+    }
+
+    /// Non-shell interpreters (`python`, `pwsh`) refuse untrusted `github.event.*`
+    /// text while accepting safe values, and a composite action receiving
+    /// `github.event.*` through `with:` keeps metacharacters as data rather than
+    /// executing them.
+    #[tokio::test]
+    async fn non_shell_interpreters_refuse_unsafe_event_text_and_composite_with_stays_data() {
+        fn bare_with_msg(bare: &std::path::Path, files: &[(&str, &str)], message: &str) -> String {
+            let work = tempfile::tempdir().unwrap();
+            for (path, content) in files {
+                let path = work.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+            for args in [
+                vec!["init", "-q", "-b", "main"],
+                vec!["config", "user.name", "CI"],
+                vec!["config", "user.email", "ci@example.com"],
+                vec!["add", "-A"],
+                vec!["commit", "-q", "-m", message],
+            ] {
+                git(&args, work.path());
+            }
+            std::fs::create_dir_all(bare).unwrap();
+            git(&["init", "-q", "--bare"], bare);
+            let bare_arg = bare.to_string_lossy();
+            git(&["push", "-q", &bare_arg, "main"], work.path());
+            git(&["rev-parse", "HEAD"], work.path())
+        }
+
+        // 1. Unsafe event text in `shell: python` and `shell: pwsh` is refused.
+        for shell in ["python", "pwsh"] {
+            let workflow = format!(
+                "on: push\njobs:\n  build:\n    steps:\n      - shell: {shell}\n        run: echo \"${{{{ github.event.head_commit.message }}}}\"\n"
+            );
+            let fixture = fixture(&workflow).await;
+            std::fs::remove_dir_all(&fixture.repo_path).unwrap();
+            let sha = bare_with_msg(
+                &fixture.repo_path,
+                &[(".gitea/workflows/build.yml", &workflow)],
+                "fix: it's $(echo PWNED)",
+            );
+            let fixture = Fixture { sha, ..fixture };
+            let pipeline_id = trigger(&fixture, actions::ActionsPolicy::default())
+                .await
+                .unwrap();
+            for held in rg_db::ops::pipeline_condition_ops::ready_deferred_conditions(
+                &fixture.db,
+                fixture.repo_id,
+            )
+            .await
+            .unwrap()
+            {
+                rg_core::ci::CiTrigger::decide_deferred_condition(
+                    &CiEngine::new(),
+                    &fixture.db,
+                    std::path::Path::new(""),
+                    &held,
+                )
+                .await
+                .unwrap();
+            }
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, pipeline_id)
+                .await
+                .unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(
+                jobs[0].status, "failed",
+                "shell: {shell} must refuse unsafe event text: {:?}",
+                jobs[0].log
+            );
+            assert!(
+                jobs[0]
+                    .log
+                    .as_deref()
+                    .is_some_and(|log| log.contains("github.event.head_commit.message")),
+                "shell: {shell} refusal should name the expression: {:?}",
+                jobs[0].log
+            );
+        }
+
+        // 2. Safe event text in `shell: python` and `shell: pwsh` is accepted.
+        for shell in ["python", "pwsh"] {
+            let workflow = format!(
+                "on: push\njobs:\n  build:\n    steps:\n      - shell: {shell}\n        run: echo \"${{{{ github.event.head_commit.message }}}}\"\n"
+            );
+            let fixture = fixture(&workflow).await;
+            std::fs::remove_dir_all(&fixture.repo_path).unwrap();
+            let sha = bare_with_msg(
+                &fixture.repo_path,
+                &[(".gitea/workflows/build.yml", &workflow)],
+                "safe_msg_123",
+            );
+            let fixture = Fixture { sha, ..fixture };
+            let pipeline_id = trigger(&fixture, actions::ActionsPolicy::default())
+                .await
+                .unwrap();
+            let jobs = rg_db::ops::pipeline_ops::list_jobs_by_pipeline(&fixture.db, pipeline_id)
+                .await
+                .unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(
+                jobs[0].status, "pending",
+                "shell: {shell}: {:?}",
+                jobs[0].log
+            );
+            assert!(
+                jobs[0]
+                    .steps
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("safe_msg_123"),
+                "shell: {shell} should substitute safe event text: {:?}",
+                jobs[0].steps
+            );
+        }
+
+        // 3. Composite action receiving untrusted `github.event.*` via `with:`
+        // keeps shell metacharacters as data and never executes them.
+        let workflow = "\
+on: push
+jobs:
+  build:
+    steps:
+      - uses: tools/greet@v1
+        with:
+          who: ${{ github.event.head_commit.message }}
+";
+        let fixture = fixture(workflow).await;
+        std::fs::remove_dir_all(&fixture.repo_path).unwrap();
+        let marker = fixture.temp.path().join("pwned-marker");
+        let payload = format!("a\"; touch \"{}\"; echo \"b", marker.display());
+        let sha = bare_with_msg(
+            &fixture.repo_path,
+            &[(".gitea/workflows/build.yml", workflow)],
+            &payload,
+        );
+        let fixture = Fixture { sha, ..fixture };
+        let pipeline_id = trigger(&fixture, actions::ActionsPolicy::default())
+            .await
+            .unwrap();
+        let (status, log) = run_log(&fixture, pipeline_id).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(
+            !marker.exists(),
+            "shell metacharacters in event text passed via composite with: must not execute: {log}"
+        );
+        assert!(
+            log.contains(&format!("composite says Hello, {payload}")),
+            "composite action should print event text verbatim as data: {log}"
+        );
+    }
+
+    /// Review 309 (#3 under `continue-on-error`, #4 `pre-if: success()`, #5 16/17 boundaries):
+    /// 1. Runtime failure of `actions/upload-artifact` inside a composite action
+    ///    under `continue-on-error: true` stops subsequent normal steps, runs
+    ///    inner `if: failure()`, records `steps.<id>.outcome == 'failure'` and
+    ///    `conclusion == 'success'`, and keeps the outer job green.
+    /// 2. JS action with `pre-if: success() && github.event_name == 'push'` under
+    ///    `if: always()` after an earlier job failure runs `Pre` before `Main`.
+    /// 3. Conditional 17-step composite under `continue-on-error: true` handles
+    ///    both a failing 16th step and a skipped 16th step across the lazy
+    ///    `Check status` boundary.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn round2_builtin_failure_under_continue_on_error_and_pre_if_success_and_16_step_boundaries(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let policy = actions::ActionsPolicy::default();
+
+        // 1. Runtime failure of built-in upload-artifact inside composite under continue-on-error.
+        let bad_upload_comp = "\
+runs:
+  using: composite
+  steps:
+    - name: Set bad artifact name
+      shell: sh
+      run: |
+        echo 'NAME=../bad' >> \"$GITHUB_ENV\"
+        echo ok > out.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ${{ env.NAME }}
+        path: out.txt
+    - name: After upload
+      shell: sh
+      run: echo 'AFTER_UPLOAD_SHOULD_NOT_RUN'
+    - name: On upload failure
+      shell: sh
+      if: failure()
+      run: echo 'ON_UPLOAD_FAILURE_RAN'
+";
+        let up_fix = fixture_with(&[
+            (".github/actions/badup/action.yml", bad_upload_comp),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: up\n        uses: ./.github/actions/badup\n        continue-on-error: true\n      - name: Check outcome\n        run: echo \"up=${{ steps.up.outcome }}/${{ steps.up.conclusion }}\"\n",
+            ),
+        ])
+        .await;
+        let pid = trigger(&up_fix, policy.clone()).await.unwrap();
+        let (status, log) = run_log(&up_fix, pid).await;
+        assert_eq!(
+            status, "success",
+            "job must stay green under continue-on-error: {log}"
+        );
+        assert!(
+            !log.lines().any(|l| l == "AFTER_UPLOAD_SHOULD_NOT_RUN"),
+            "subsequent normal step must be skipped after built-in failure: {log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "ON_UPLOAD_FAILURE_RAN"),
+            "inner failure() handler must run after built-in failure: {log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "up=failure/success"),
+            "composite outcome must be failure/success: {log}"
+        );
+
+        // 2. JS action with `pre-if: success() && github.event_name == 'push'` under
+        // `if: always()` after an earlier job failure must run Pre before Main.
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let workspace = root.path().join("workspace");
+        let action_dir = workspace.join(".github/actions/js-succ");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&action_dir).unwrap();
+        let fake_node = bin.join("node");
+        std::fs::write(&fake_node, "#!/bin/sh\nexec sh \"$1\"\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manifest = "\
+runs:
+  using: node20
+  pre: pre.js
+  pre-if: success() && github.event_name == 'push'
+  main: main.js
+";
+        std::fs::write(action_dir.join("action.yml"), manifest).unwrap();
+        std::fs::write(action_dir.join("pre.js"), "echo PRE_SUCC_RAN\n").unwrap();
+        std::fs::write(action_dir.join("main.js"), "echo MAIN_SUCC_RAN\n").unwrap();
+
+        let wf_yaml = "\
+on: push
+jobs:
+  build:
+    steps:
+      - name: Earlier failure
+        run: exit 1
+      - id: js
+        if: always()
+        uses: ./.github/actions/js-succ
+";
+        let mut wf = gitea_actions::GiteaWorkflow::parse(wf_yaml).unwrap();
+        struct StaticLoader(String);
+        impl actions::ActionLoader for StaticLoader {
+            fn load(
+                &self,
+                _reference: &actions::ActionReference,
+            ) -> Result<actions::LoadedAction, actions::ActionLoadError> {
+                Ok(actions::LoadedAction {
+                    sha: "b".repeat(40),
+                    origin: "test".into(),
+                    manifest: self.0.clone(),
+                    source: None,
+                })
+            }
+        }
+        actions::expand_actions(&mut wf, &StaticLoader(manifest.into()))
+            .unwrap()
+            .unwrap();
+        let ci = wf.to_ci_config(&gitea_actions::WorkflowContext {
+            ref_name: "refs/heads/main".into(),
+            sha: "b".repeat(40),
+            event: "push".into(),
+            repo_owner: "acme".into(),
+            repo_name: "app".into(),
+            event_schedule: None,
+            head_ref: String::new(),
+            base_ref: String::new(),
+            event_payload: None,
+        });
+        let steps = ci.jobs["build"].steps.as_ref().unwrap();
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let env = vec![
+            ("PATH".into(), path_env),
+            ("CI_EVENT".into(), "push".into()),
+        ];
+        let mask = rg_core::auth::log_mask::LogMask::new(&[]);
+        let run = rg_process::ci_steps::run_job_steps(
+            steps,
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert!(
+            run.log.contains("PRE_SUCC_RAN") && run.log.contains("MAIN_SUCC_RAN"),
+            "pre-if: success() && X must run Pre before Main: {}",
+            run.log
+        );
+
+        // 3. 17 conditional steps under continue-on-error: test both failing 16th
+        // and skipped 16th across the lazy `Check status` boundary.
+        let mut cond17 = String::from(
+            "inputs:\n  mode:\n    default: skip16\nruns:\n  using: composite\n  steps:\n",
+        );
+        for i in 1..=15 {
+            cond17.push_str(&format!(
+                "    - name: C{i}\n      shell: sh\n      if: env.ON == '1'\n      run: echo c{i}\n"
+            ));
+        }
+        cond17.push_str(
+            "    - name: C16\n      shell: sh\n      if: inputs.mode == 'fail16'\n      run: exit 1\n",
+        );
+        cond17.push_str(
+            "    - name: C17\n      shell: sh\n      if: env.ON == '1'\n      run: echo 'STEP17_RAN'\n",
+        );
+        cond17.push_str(
+            "    - name: FailH\n      shell: sh\n      if: failure()\n      run: echo 'FAIL17_RAN'\n",
+        );
+        for (mode, expect_17, expect_fail, expect_out) in [
+            ("skip16", true, false, "success/success"),
+            ("fail16", false, true, "failure/success"),
+        ] {
+            let fix17 = fixture_with(&[
+                (".github/actions/c17/action.yml", cond17.as_str()),
+                (
+                    ".gitea/workflows/build.yml",
+                    &format!(
+                        "on: push\njobs:\n  build:\n    env:\n      ON: '1'\n    steps:\n      - id: c17\n        uses: ./.github/actions/c17\n        continue-on-error: true\n        with:\n          mode: '{mode}'\n      - name: Check17\n        run: echo \"c17=${{{{ steps.c17.outcome }}}}/${{{{ steps.c17.conclusion }}}}\"\n"
+                    ),
+                ),
+            ])
+            .await;
+            let pid = trigger(&fix17, policy.clone()).await.unwrap();
+            let (status, log) = run_log(&fix17, pid).await;
+            assert_eq!(status, "success", "mode={mode}: {log}");
+            assert_eq!(
+                log.lines().any(|l| l == "STEP17_RAN"),
+                expect_17,
+                "mode={mode}: {log}"
+            );
+            assert_eq!(
+                log.lines().any(|l| l == "FAIL17_RAN"),
+                expect_fail,
+                "mode={mode}: {log}"
+            );
+            assert!(
+                log.lines().any(|l| l == format!("c17={expect_out}")),
+                "mode={mode}: {log}"
+            );
+        }
+    }
 }
 
 /// card_a1290adf28fd: the acceptance — the real `actions/setup-node` and
@@ -25109,6 +27615,7 @@ mod javascript_action_tests {
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let job = &config.jobs["build"];
         let steps = job.steps.clone().unwrap();
@@ -25161,10 +27668,12 @@ mod javascript_action_tests {
                     built_in: &[],
                     caches: None,
                     cache_was_there: false,
+                    artifacts: None,
                     tool_cache: Some(&tool_cache),
                     live: None,
                     uncut: None,
                     home: Default::default(),
+                    event: None,
                 },
                 &mut rg_process::ci_steps::Silent,
             )

@@ -1,7 +1,17 @@
 import { request } from './_base.svelte';
 
 /** Where an agent run is (ADR-0001 D10). */
-export type AgentRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled';
+export type AgentRunStatus = 'queued' | 'running' | 'succeeded' | 'asked' | 'failed' | 'timed_out' | 'cancelled';
+
+/** The question a run ended with. */
+export interface AgentRunQuestion {
+  /** The comment that asks it, or null once that is deleted. */
+  comment_id: number | null;
+  /** The page of that comment, on a server that knows its external URL. */
+  url: string | null;
+  /** Whether a comment that mentions the bot would start its next run. */
+  waiting: boolean;
+}
 
 /** One agent run, as an issue page or the bot's owner reads it. */
 export interface AgentRun {
@@ -13,7 +23,7 @@ export interface AgentRun {
   status: AgentRunStatus;
   /** Whether the run is still under way. */
   active: boolean;
-  /** 1 for the run of an issue, then one more per review iteration. */
+  /** 1 for the run of an issue, then one more per review iteration or answer. */
   iteration: number;
   issue_number: number | null;
   /** The pull request the run opened, or the one an iteration works on. */
@@ -21,6 +31,8 @@ export interface AgentRun {
   /** The pipeline whose page streams the run's log. */
   pipeline_id: number | null;
   failure_reason: string | null;
+  /** What the run asked, if that is how it ended. */
+  question: AgentRunQuestion | null;
   triggered_by: string | null;
   created_at: string;
   finished_at: string | null;

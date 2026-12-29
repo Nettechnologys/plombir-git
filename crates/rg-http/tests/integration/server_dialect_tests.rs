@@ -35,11 +35,9 @@ async fn api(
 /// The app over the disposable server database, and the directory its
 /// repositories live in.
 async fn server_app() -> (String, rg_db::DatabaseConnection, tempfile::TempDir) {
-    let database_url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
+    let url = std::env::var("PLOMBIR_GIT_TEST_DATABASE_URL")
         .expect("PLOMBIR_GIT_TEST_DATABASE_URL must be set");
-    let db = rg_db::connect_with_pool(&database_url, rg_db::TEST_CONNECT_TIMEOUT_SECS, 60, 4)
-        .await
-        .expect("connect to disposable server database");
+    let db = crate::common::open_server_database(&url, 4).await;
     rg_db::run_migrations(&db)
         .await
         .expect("migrate disposable server database");
@@ -1256,7 +1254,7 @@ async fn far_dates(base: &str, db: &rg_db::DatabaseConnection, owner: &str) {
     // ten years an artifact may be kept end after January 2038.
     let twenty_years = 20 * 365;
     let far = moment(&json!("2040-01-01T00:00:00Z"));
-    let entry = rg_db::ops::ci_retention_ops::replace_cache_entry(
+    let entry = rg_db::ops::ci_retention_ops::replace_cache_entry_for_job(
         db,
         repo_id,
         "far",
@@ -1265,6 +1263,8 @@ async fn far_dates(base: &str, db: &rg_db::DatabaseConnection, owner: &str) {
         1,
         None,
         twenty_years,
+        None,
+        None,
     )
     .await
     .unwrap();

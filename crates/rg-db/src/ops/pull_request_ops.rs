@@ -71,10 +71,11 @@ pub async fn list_by_repo_paginated(
     db: &DatabaseConnection,
     repo_id: i64,
     state: Option<&str>,
+    milestone_id: Option<i64>,
     offset: u64,
     limit: u64,
 ) -> Result<(Vec<PullRequest>, i64)> {
-    let query = page_query(repo_id, state);
+    let query = page_query(repo_id, state, milestone_id);
 
     let total = query
         .clone()
@@ -93,10 +94,17 @@ pub async fn list_by_repo_paginated(
 
 /// The ordered selection [`list_by_repo_paginated`] cuts a page from, kept
 /// apart so `query_plan_tests` explains the statement the server sends.
-pub(crate) fn page_query(repo_id: i64, state: Option<&str>) -> Select<PrEntity> {
+pub(crate) fn page_query(
+    repo_id: i64,
+    state: Option<&str>,
+    milestone_id: Option<i64>,
+) -> Select<PrEntity> {
     let mut base = PrEntity::find().filter(pull_request::Column::RepoId.eq(repo_id));
     if let Some(s) = state {
         base = base.filter(pull_request::Column::State.eq(s));
+    }
+    if let Some(milestone_id) = milestone_id {
+        base = base.filter(pull_request::Column::MilestoneId.eq(milestone_id));
     }
     base.order_by_desc(pull_request::Column::CreatedAt)
         .order_by_desc(pull_request::Column::Id)

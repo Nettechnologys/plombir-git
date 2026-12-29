@@ -34,8 +34,8 @@ use indexmap::IndexMap;
 
 use crate::config::{
     ActionExpression, ActionJobTemplates, ActionPlace, ActionTemplate, ActionTemplatePart,
-    ArtifactsConfig, AtRunTime, CacheConfig, CiConfig, ConcurrencyConfig, DecidedAction, JobConfig,
-    VariantAction,
+    ArtifactsConfig, AtRunTime, CacheActionSpec, CacheConfig, CiConfig, ConcurrencyConfig,
+    DecidedAction, DownloadActionSpec, JobConfig, UploadActionOptions, VariantAction,
 };
 
 /// A parsed Gitea Actions workflow file.
@@ -63,7 +63,7 @@ pub struct GiteaWorkflow {
     pub concurrency: Option<GiteaConcurrency>,
 
     /// Workflow-level environment variables.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub env: HashMap<String, String>,
 
     /// Defaults inherited by every `run:` step unless a job or step overrides
@@ -121,6 +121,7 @@ impl WorkflowTriggers {
                     pull_request,
                     pull_request_target,
                     merge_group,
+                    release,
                     schedule,
                     workflow_dispatch,
                     workflow_call,
@@ -133,6 +134,7 @@ impl WorkflowTriggers {
                         .is_some()
                         .then_some(PULL_REQUEST_TARGET_TRIGGER),
                     merge_group.is_some().then_some(MERGE_GROUP_TRIGGER),
+                    release.is_some().then_some(RELEASE_TRIGGER),
                     schedule.is_some().then_some(SCHEDULE_TRIGGER),
                     workflow_dispatch
                         .is_some()
@@ -184,6 +186,9 @@ pub struct WorkflowTriggerSingle {
     /// merge-queue checks at all, with no error anywhere (card_69d4f18b0b23).
     #[serde(default, deserialize_with = "deserialize_present_filter")]
     pub merge_group: Option<EventFilter>,
+    /// Release publication trigger (`on: release` / `on: { release: { types: [...] } }`).
+    #[serde(default, deserialize_with = "deserialize_present_filter")]
+    pub release: Option<EventFilter>,
     /// `on: schedule`, kept as the YAML the author wrote.
     ///
     /// Not deserialized into a typed list: [`WorkflowTriggers`] is untagged, so
@@ -555,6 +560,8 @@ const RUN_NAME_MAX: usize = 255;
 const PULL_REQUEST_TRIGGER: &str = "pull_request";
 /// The `on:` spelling of the merge queue's speculative-merge event.
 const MERGE_GROUP_TRIGGER: &str = "merge_group";
+/// The `on:` spelling of [`rg_core::ci::RELEASE_EVENT`].
+const RELEASE_TRIGGER: &str = rg_core::ci::RELEASE_EVENT;
 /// Parsed, matched by nothing: the workflow would be taken from the base branch
 /// rather than from the PR's head, which no producer here does (card_c8f24edaee89).
 const PULL_REQUEST_TARGET_TRIGGER: &str = "pull_request_target";
@@ -570,7 +577,7 @@ fn is_runnable_trigger(name: &str) -> bool {
 /// `on-mapping-strict` of its own workflow schema (`actions/languageservices`,
 /// `workflow-v1.0.json`) without those of [`is_runnable_trigger`]. A repository
 /// brought over from there has files for them. Any other name is a mistake.
-const EVENTS_WITHOUT_A_SOURCE: [&str; 31] = [
+const EVENTS_WITHOUT_A_SOURCE: [&str; 30] = [
     "branch_protection_rule",
     "check_run",
     "check_suite",
@@ -597,7 +604,6 @@ const EVENTS_WITHOUT_A_SOURCE: [&str; 31] = [
     "pull_request_review_comment",
     PULL_REQUEST_TARGET_TRIGGER,
     "registry_package",
-    "release",
     "repository_dispatch",
     "status",
     "watch",
@@ -690,9 +696,15 @@ fn collect_trigger_input_schema_issues(
         }
         issues.extend(definition.other.keys().map(|key| format!("{prefix}.{key}")));
 
-        let Some(input_type) = &definition.input_type else {
-            issues.push(format!("{prefix}.type (required)"));
-            continue;
+        let input_type = match &definition.input_type {
+            Some(input_type) => input_type,
+            // GitHub defaults `workflow_dispatch` inputs without `type:` to `string`.
+            // `workflow_call` inputs still require an explicit `type:`.
+            None if is_dispatch => &GiteaInputType::String,
+            None => {
+                issues.push(format!("{prefix}.type (required)"));
+                continue;
+            }
         };
         let allowed = match input_type {
             GiteaInputType::Boolean | GiteaInputType::Number | GiteaInputType::String => true,
@@ -776,10 +788,13 @@ fn resolve_declared_inputs(
     let mut resolved = HashMap::new();
     for name in names {
         let definition = &definitions[name];
-        let input_type = definition
-            .input_type
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("{trigger_name}.inputs.{name}.type is required"))?;
+        let input_type = match &definition.input_type {
+            Some(input_type) => input_type,
+            None if trigger_name == rg_core::ci::WORKFLOW_DISPATCH_EVENT => &GiteaInputType::String,
+            None => {
+                anyhow::bail!("{trigger_name}.inputs.{name}.type is required");
+            }
+        };
         let value = if let Some(value) = provided.get(name) {
             value.clone()
         } else if let Some(default) = &definition.default {
@@ -1083,7 +1098,7 @@ pub struct GiteaJob {
     pub services: std::collections::BTreeMap<String, GiteaService>,
 
     /// Job-level environment variables.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub env: HashMap<String, String>,
 
     /// Dependencies (job names that must complete before this job).
@@ -1451,7 +1466,7 @@ impl GiteaEnvironment {
 
 impl GiteaJob {
     /// `environment.url`, if the job has one.
-    fn environment_url(&self) -> Option<&String> {
+    pub(crate) fn environment_url(&self) -> Option<&String> {
         self.environment.as_ref().and_then(GiteaEnvironment::url)
     }
 
@@ -1568,7 +1583,7 @@ pub struct GiteaStep {
     pub timeout_minutes: Option<serde_json::Value>,
 
     /// Step-level environment variables.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub env: HashMap<String, String>,
 
     /// Step condition.
@@ -1576,7 +1591,7 @@ pub struct GiteaStep {
     pub condition: Option<String>,
 
     /// Input parameters for the action.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub with: HashMap<String, String>,
 
     /// Never in a workflow: set on each step an action's `uses:` was
@@ -1592,6 +1607,11 @@ pub struct GiteaStep {
     /// Node, in place of `run:`.
     #[serde(skip)]
     pub(crate) action: Option<rg_process::ci_steps::ActionStep>,
+
+    /// Never in a workflow: set on a built-in action step inside a composite
+    /// action whose caller set `continue-on-error: true`.
+    #[serde(skip)]
+    pub(crate) absorbed_error: bool,
 }
 
 /// The secrets `text` names: every `secrets.<name>` in it, read the way
@@ -1633,6 +1653,7 @@ pub(crate) fn secrets_named_by_step(step: &GiteaStep, names: &mut BTreeSet<Strin
         with,
         granted_secrets: _,
         action: _,
+        absorbed_error: _,
     } = step;
     for text in [name, uses, run, shell, working_directory, condition]
         .into_iter()
@@ -1733,7 +1754,7 @@ pub struct GiteaContainer {
     pub options: Option<String>,
 
     /// Environment variables for the container.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub env: HashMap<String, String>,
 }
 
@@ -1755,7 +1776,7 @@ impl From<String> for GiteaContainer {
 #[serde(deny_unknown_fields)]
 pub struct GiteaService {
     pub image: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scalar_string_map")]
     pub env: HashMap<String, String>,
     #[serde(default)]
     pub ports: Vec<GiteaServicePort>,
@@ -2056,25 +2077,35 @@ impl From<String> for GiteaConcurrency {
 /// different branch ran green against the pipeline's commit.
 const CHECKOUT_INPUTS: &[&str] = &["fetch-depth"];
 
-/// The `with:` inputs `actions/cache` is translated from.
-///
-/// `build_job_script` reads these two into a [`CacheConfig`]. The rest change
-/// behaviour that Plombir Git's cache does not implement — `restore-keys` turns a
-/// miss into a fallback hit, `fail-on-cache-miss` turns a miss into a job
-/// failure, `lookup-only` skips the restore — so accepting them would report the
-/// opposite of what the workflow asked for.
-const CACHE_INPUTS: &[&str] = &["path", "key"];
+/// The `with:` inputs `actions/cache` and `actions/cache/restore` are translated from.
+const CACHE_INPUTS: &[&str] = &[
+    "path",
+    "key",
+    "restore-keys",
+    "fail-on-cache-miss",
+    "lookup-only",
+];
+
+/// The `with:` inputs `actions/cache/save` is translated from.
+const CACHE_SAVE_INPUTS: &[&str] = &["path", "key"];
 
 /// The `with:` inputs `actions/upload-artifact` is translated from.
+const UPLOAD_ARTIFACT_INPUTS: &[&str] = &[
+    "name",
+    "path",
+    "if-no-files-found",
+    "retention-days",
+    "overwrite",
+    "include-hidden-files",
+    "compression-level",
+];
+
+/// The `with:` inputs `actions/download-artifact` is translated from.
 ///
-/// `build_job_script` reads these two into an [`ArtifactsConfig`]. The rest
-/// change behaviour Plombir Git's artifact store does not implement —
-/// `retention-days` overrides a policy the repository owns, `overwrite`,
-/// `if-no-files-found` and `include-hidden-files` decide what an empty or
-/// partial match means, `compression-level` picks an archive format that is
-/// not the `tar` this engine writes — so accepting them would report the
-/// opposite of what the workflow asked for.
-const UPLOAD_ARTIFACT_INPUTS: &[&str] = &["name", "path"];
+/// Cross-run and GitHub-API inputs (`run-id`, `github-token`, `repository`,
+/// `artifact-ids`) are deliberately refused by name: downloads stay strictly
+/// inside the current pipeline without a GitHub token.
+const DOWNLOAD_ARTIFACT_INPUTS: &[&str] = &["name", "pattern", "path", "merge-multiple"];
 
 /// The name `actions/upload-artifact` publishes under without a `name:`, as on
 /// GitHub.
@@ -2082,14 +2113,17 @@ const DEFAULT_ARTIFACT_NAME: &str = "artifact";
 
 /// The `uses:` values this engine implements natively.
 ///
-/// A constant rather than two literals inside the filter below, because the
+/// A constant rather than literals inside the filter below, because the
 /// list is half of what `docs/gitea-actions.md` promises an author: the page is
 /// held to it by `every_boundary_the_engine_enforces_is_named_in_the_documentation`,
 /// so an action gained or lost cannot leave the page behind.
 const SUPPORTED_ACTIONS: &[&str] = &[
     "actions/checkout@",
     "actions/cache@",
+    "actions/cache/restore@",
+    "actions/cache/save@",
     "actions/upload-artifact@",
+    "actions/download-artifact@",
 ];
 
 /// Whether `uses` is one of the [`SUPPORTED_ACTIONS`] this engine implements
@@ -2110,10 +2144,14 @@ fn unsupported_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> 
     };
     let supported = if uses.starts_with("actions/checkout") {
         CHECKOUT_INPUTS
-    } else if uses.starts_with("actions/cache@") {
+    } else if is_cache_combined(uses) || is_cache_restore(uses) {
         CACHE_INPUTS
-    } else if uses.starts_with("actions/upload-artifact@") {
+    } else if is_cache_save(uses) {
+        CACHE_SAVE_INPUTS
+    } else if is_upload(uses) {
         UPLOAD_ARTIFACT_INPUTS
+    } else if is_download(uses) {
+        DOWNLOAD_ARTIFACT_INPUTS
     } else {
         // Any other action is already refused whole, inputs and all.
         return Vec::new();
@@ -2135,7 +2173,240 @@ fn unsupported_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> 
     unknown
 }
 
-const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 9] = [
+/// Strip a leading `${{ github.workspace }}` (or `${{ github['workspace'] }}`)
+/// from a `path:` line of `actions/upload-artifact` or `actions/download-artifact`.
+/// Preserves a leading `!` negation marker.
+fn strip_github_workspace_prefix(line: &str) -> String {
+    let trimmed = line.trim();
+    let (negated, body) = match trimmed.strip_prefix('!') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, trimmed),
+    };
+    let Some(after_open) = body.strip_prefix("${{") else {
+        return trimmed.to_owned();
+    };
+    let Some(close) = end_of_expression(after_open) else {
+        return trimmed.to_owned();
+    };
+    let expr = after_open[..close].trim();
+    let is_workspace = expr.eq_ignore_ascii_case("github.workspace")
+        || expr.eq_ignore_ascii_case("github['workspace']")
+        || expr.eq_ignore_ascii_case("github[\"workspace\"]");
+    if !is_workspace {
+        return trimmed.to_owned();
+    }
+    let rest = &after_open[close + 2..];
+    let normalized: std::borrow::Cow<'_, str> = if rest.is_empty() {
+        std::borrow::Cow::Borrowed(".")
+    } else if let Some(after_slash) = rest.strip_prefix('/') {
+        let after_slashes = after_slash.trim_start_matches('/');
+        if after_slashes.is_empty() {
+            std::borrow::Cow::Borrowed(".")
+        } else {
+            std::borrow::Cow::Borrowed(after_slashes)
+        }
+    } else if let Some(after_backslash) = rest.strip_prefix('\\') {
+        let after_seps = after_backslash.trim_start_matches(['\\', '/']);
+        if after_seps.is_empty() {
+            std::borrow::Cow::Borrowed(".")
+        } else {
+            std::borrow::Cow::Owned(after_seps.replace('\\', "/"))
+        }
+    } else {
+        return trimmed.to_owned();
+    };
+    if negated {
+        format!("!{normalized}")
+    } else {
+        normalized.into_owned()
+    }
+}
+
+fn parse_if_no_files_found(
+    value: &str,
+) -> std::result::Result<rg_process::ci_steps::IfNoFilesFound, String> {
+    match value.trim() {
+        "warn" => Ok(rg_process::ci_steps::IfNoFilesFound::Warn),
+        "error" => Ok(rg_process::ci_steps::IfNoFilesFound::Error),
+        "ignore" => Ok(rg_process::ci_steps::IfNoFilesFound::Ignore),
+        other => Err(format!(
+            "input 'if-no-files-found' must be 'warn', 'error' or 'ignore', got `{other}`"
+        )),
+    }
+}
+
+fn parse_retention_days(value: &str) -> std::result::Result<Option<u32>, String> {
+    match value.trim().parse::<u32>() {
+        Ok(0) => Ok(None),
+        Ok(days) if (1..=90).contains(&days) => Ok(Some(days)),
+        _ => Err(format!(
+            "input 'retention-days' must be a whole number from 0 to 90, got `{}`",
+            value.trim()
+        )),
+    }
+}
+
+fn parse_bool_action_input(input: &str, value: &str) -> std::result::Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "input '{input}' must be 'true' or 'false', got `{other}`"
+        )),
+    }
+}
+
+fn parse_compression_level(value: &str) -> std::result::Result<u8, String> {
+    match value.trim().parse::<u8>() {
+        Ok(level) if level <= 9 => Ok(level),
+        _ => Err(format!(
+            "input 'compression-level' must be a whole number from 0 to 9, got `{}`",
+            value.trim()
+        )),
+    }
+}
+
+fn validate_artifact_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> Vec<String> {
+    let Some(uses) = step.uses.as_deref() else {
+        return Vec::new();
+    };
+    let prefix = format!("{job_name}: step {} {uses}", index + 1);
+    let mut errors = Vec::new();
+    if is_upload(uses) {
+        if !step.with.contains_key("path") {
+            errors.push(format!("{prefix} requires input 'path'"));
+        }
+        if let Some(value) = step.with.get("if-no-files-found") {
+            if let Err(err) = parse_if_no_files_found(value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(value) = step.with.get("retention-days") {
+            if let Err(err) = parse_retention_days(value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(value) = step.with.get("overwrite") {
+            if let Err(err) = parse_bool_action_input("overwrite", value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(value) = step.with.get("include-hidden-files") {
+            if let Err(err) = parse_bool_action_input("include-hidden-files", value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(value) = step.with.get("compression-level") {
+            if let Err(err) = parse_compression_level(value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+    } else if is_download(uses) {
+        if let Some(value) = step.with.get("merge-multiple") {
+            if let Err(err) = parse_bool_action_input("merge-multiple", value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        let name = step
+            .with
+            .get("name")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty());
+        let pattern = step
+            .with
+            .get("pattern")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty());
+        if name.is_some() && pattern.is_some() {
+            errors.push(format!(
+                "{prefix} inputs 'name' and 'pattern' cannot be used together"
+            ));
+        }
+        if let Some(name) = name.filter(|v| !v.contains("${{")) {
+            if let Err(err) = rg_process::kept_files::check_actions_artifact_name(name) {
+                errors.push(format!("{prefix} input 'name': {err}"));
+            }
+        }
+        if let Some(pattern) = pattern.filter(|v| !v.contains("${{")) {
+            if let Err(err) = rg_process::kept_paths::check_artifact_pattern(pattern) {
+                errors.push(format!("{prefix} input 'pattern': {err}"));
+            }
+        }
+        if let Some(path) = step.with.get("path") {
+            let normalized = strip_github_workspace_prefix(path);
+            if !normalized.contains("${{") {
+                let wanted = rg_process::artifact_files::Wanted {
+                    name: None,
+                    pattern: None,
+                    path: normalized,
+                    merge: false,
+                };
+                if let Err(err) = wanted.check() {
+                    errors.push(format!("{prefix} input 'path': {err}"));
+                }
+            }
+        }
+    }
+    errors
+}
+
+fn validate_cache_action_inputs(
+    job_name: &str,
+    index: usize,
+    step: &GiteaStep,
+    matrix: bool,
+) -> Vec<String> {
+    let Some(uses) = step.uses.as_deref().filter(|uses| is_cache(uses)) else {
+        return Vec::new();
+    };
+    let prefix = format!("{job_name}: step {} {uses}", index + 1);
+    let mut errors = Vec::new();
+    if is_cache_combined(uses) || is_cache_restore(uses) {
+        if let Some(value) = step.with.get("fail-on-cache-miss") {
+            if let Err(err) = parse_bool_action_input("fail-on-cache-miss", value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(value) = step.with.get("lookup-only") {
+            if let Err(err) = parse_bool_action_input("lookup-only", value) {
+                errors.push(format!("{prefix} {err}"));
+            }
+        }
+        if let Some(restore_keys) = step.with.get("restore-keys") {
+            let lines: Vec<&str> = restore_keys
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            if lines.len() > rg_process::kept_files::MAX_RESTORE_KEYS {
+                errors.push(format!(
+                    "{prefix} input 'restore-keys': accepts at most {} prefixes, got {}",
+                    rg_process::kept_files::MAX_RESTORE_KEYS,
+                    lines.len()
+                ));
+            }
+            for line in lines {
+                if !line.contains("${{") && !line.contains('$') {
+                    if let Err(err) = rg_process::kept_files::check_actions_cache_key(line) {
+                        errors.push(format!("{prefix} input 'restore-keys': {err}"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(key) = step.with.get("key") {
+        let trimmed = key.trim();
+        // For a matrix, charge the expansion budget before checking the resolved key.
+        if !matrix && !trimmed.contains("${{") && !trimmed.contains('$') {
+            if let Err(err) = rg_process::kept_files::check_actions_cache_key(trimmed) {
+                errors.push(format!("{prefix} input 'key': {err}"));
+            }
+        }
+    }
+    errors
+}
+
+const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 34] = [
     ("github.ref", "${CI_REF}"),
     ("github.ref_name", "${CI_REF_NAME}"),
     ("github.sha", "${CI_SHA}"),
@@ -2149,6 +2420,66 @@ const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 9] = [
     // `pull_request` run, `''` for any other (`rg_core::ci::pull_request_refs`).
     ("github.head_ref", "${CI_HEAD_REF}"),
     ("github.base_ref", "${CI_BASE_REF}"),
+    // Runner OS (`Linux`, `macOS`, or `Windows`), set by both runners.
+    ("runner.os", "${RUNNER_OS}"),
+    // `github.event.*` data variables (see `rg_process::event_context::EVENT_FIELDS`).
+    ("github.event.action", "${CI_EVENT_ACTION}"),
+    (
+        "github.event.repository.full_name",
+        "${CI_EVENT_REPO_FULL_NAME}",
+    ),
+    ("github.event.pull_request.number", "${CI_EVENT_PR_NUMBER}"),
+    ("github.event.pull_request.title", "${CI_EVENT_PR_TITLE}"),
+    ("github.event.pull_request.body", "${CI_EVENT_PR_BODY}"),
+    ("github.event.pull_request.draft", "${CI_EVENT_PR_DRAFT}"),
+    ("github.event.pull_request.state", "${CI_EVENT_PR_STATE}"),
+    (
+        "github.event.pull_request.head.ref",
+        "${CI_EVENT_PR_HEAD_REF}",
+    ),
+    (
+        "github.event.pull_request.head.sha",
+        "${CI_EVENT_PR_HEAD_SHA}",
+    ),
+    (
+        "github.event.pull_request.head.repo.full_name",
+        "${CI_EVENT_PR_HEAD_REPO_FULL_NAME}",
+    ),
+    (
+        "github.event.pull_request.base.ref",
+        "${CI_EVENT_PR_BASE_REF}",
+    ),
+    (
+        "github.event.pull_request.base.sha",
+        "${CI_EVENT_PR_BASE_SHA}",
+    ),
+    (
+        "github.event.pull_request.base.repo.full_name",
+        "${CI_EVENT_PR_BASE_REPO_FULL_NAME}",
+    ),
+    (
+        "github.event.pull_request.user.login",
+        "${CI_EVENT_PR_USER_LOGIN}",
+    ),
+    ("github.event.head_commit.id", "${CI_EVENT_HEAD_COMMIT_ID}"),
+    (
+        "github.event.head_commit.message",
+        "${CI_EVENT_HEAD_COMMIT_MESSAGE}",
+    ),
+    ("github.event.before", "${CI_EVENT_BEFORE}"),
+    ("github.event.after", "${CI_EVENT_AFTER}"),
+    ("github.event.ref", "${CI_EVENT_REF}"),
+    (
+        "github.event.release.tag_name",
+        "${CI_EVENT_RELEASE_TAG_NAME}",
+    ),
+    ("github.event.release.name", "${CI_EVENT_RELEASE_NAME}"),
+    ("github.event.release.body", "${CI_EVENT_RELEASE_BODY}"),
+    ("github.event.release.draft", "${CI_EVENT_RELEASE_DRAFT}"),
+    (
+        "github.event.release.prerelease",
+        "${CI_EVENT_RELEASE_PRERELEASE}",
+    ),
 ];
 
 /// The job variable `${{ github.event.inputs.<name> }}` reads in a text field:
@@ -2219,6 +2550,33 @@ fn unsupported_run_expressions(input: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether `expression` is supported inside an `actions/cache*` input (`key`,
+/// `restore-keys`, `path`): everything [`supported_run_expression`] accepts
+/// plus runner-evaluated expressions such as `hashFiles(...)`, `runner.os`,
+/// `format(...)`, etc.
+fn supported_cache_expression(expression: &str) -> bool {
+    supported_run_expression(expression)
+        || rg_process::ci_condition::validate_step_text_expression(expression, |name| {
+            supported_run_expression(name)
+        })
+        .is_ok()
+}
+
+fn unsupported_cache_expressions(input: &str) -> Vec<String> {
+    workflow_expressions(input)
+        .into_iter()
+        .filter(|expression| !supported_cache_expression(expression))
+        .collect()
+}
+
+fn text_needs_runner_cache_eval(input: &str) -> bool {
+    workflow_expressions(input).iter().any(|expr| {
+        rg_process::ci_condition::calls_hash_files(expr)
+            || rg_process::ci_condition::reads_runner_os(expr)
+            || !supported_run_expression(expr)
+    })
+}
+
 fn job_field_expression(key: &str) -> Option<ActionExpression> {
     match key {
         "github.ref" => Some(ActionExpression::GithubRef),
@@ -2235,6 +2593,10 @@ fn job_field_expression(key: &str) -> Option<ActionExpression> {
             .or_else(|| {
                 context_member(key, "github.event.inputs")
                     .map(|name| ActionExpression::EventInput(name.to_owned()))
+            })
+            .or_else(|| {
+                rg_process::event_context::field_by_expression(key)
+                    .map(|field| ActionExpression::EventField(field.expression.to_owned()))
             }),
     }
 }
@@ -2338,6 +2700,7 @@ fn split_action_template_list(
 /// site instead.
 fn unsupported_run_expression_sites(workflow: &GiteaWorkflow) -> Vec<String> {
     let mut unsupported = Vec::new();
+    let mut cache_unsupported = Vec::new();
     let mut inspect = |site: String, value: &str| {
         unsupported.extend(
             unsupported_run_expressions(value)
@@ -2405,12 +2768,34 @@ fn unsupported_run_expression_sites(workflow: &GiteaWorkflow) -> Vec<String> {
             if let Some(directory) = &step.working_directory {
                 inspect(format!("{site} working-directory"), directory);
             }
+            let is_cache_step = step.uses.as_deref().is_some_and(is_cache);
             if let Some(key) = step.with.get("key") {
-                inspect(format!("{site} with.key"), key);
+                if is_cache_step {
+                    cache_unsupported.extend(
+                        unsupported_cache_expressions(key)
+                            .into_iter()
+                            .map(|expression| format!("{site} with.key expression `{expression}`")),
+                    );
+                } else {
+                    inspect(format!("{site} with.key"), key);
+                }
+            }
+            if is_cache_step {
+                if let Some(restore_keys) = step.with.get("restore-keys") {
+                    cache_unsupported.extend(
+                        unsupported_cache_expressions(restore_keys)
+                            .into_iter()
+                            .map(|expression| {
+                                format!("{site} with.restore-keys expression `{expression}`")
+                            }),
+                    );
+                }
             }
         }
     }
 
+    drop(inspect);
+    unsupported.extend(cache_unsupported);
     unsupported
 }
 
@@ -3057,12 +3442,28 @@ fn unresolvable_runtime_references(workflow: &GiteaWorkflow) -> Vec<String> {
                      write `name=value` to $GITHUB_OUTPUT instead"
                 ));
             }
+            let is_cache_step = step.uses.as_deref().is_some_and(is_cache);
             if step.uses.is_some() {
                 for (input, value) in &step.with {
+                    if is_cache_step && matches!(input.as_str(), "key" | "restore-keys" | "path") {
+                        continue;
+                    }
                     nowhere(format!("{site} with.{input}"), value, &mut problems);
                 }
             }
             let mut texts = Vec::new();
+            if is_cache_step {
+                for input in ["key", "restore-keys", "path"] {
+                    if let Some(value) = step.with.get(input) {
+                        let refs = workflow_expressions(value)
+                            .into_iter()
+                            .flat_map(|expr| rg_process::ci_condition::names(&expr))
+                            .filter_map(|key| RuntimeKey::parse(&key).map(|parsed| (key, parsed)))
+                            .collect();
+                        texts.push((format!("with.{input}"), refs));
+                    }
+                }
+            }
             if let Some(run) = &step.run {
                 texts.push(("run".to_string(), keys(run)));
             }
@@ -3166,7 +3567,7 @@ fn unresolvable_runtime_references(workflow: &GiteaWorkflow) -> Vec<String> {
 fn read_in_a_url(key: &str) -> bool {
     GITHUB_RUN_EXPRESSIONS
         .iter()
-        .any(|(supported, _)| key == *supported)
+        .any(|(supported, _)| key == *supported && *supported != "runner.os")
         || ["env", "matrix", "inputs", "github.event.inputs"]
             .iter()
             .any(|context| context_member(key, context).is_some())
@@ -3238,15 +3639,18 @@ fn unsupported_job_field_expression_sites(workflow: &GiteaWorkflow) -> Vec<Strin
         for (index, step) in job.steps.iter().enumerate() {
             let uses = step.uses.as_deref().unwrap_or_default();
             // The `with:` inputs that are job fields rather than shell text:
-            // an artifact's name and paths, and a cache's paths (its key is
+            // an artifact's name/pattern/paths, and a cache's paths (its key is
             // expanded by the runners and checked with the `run:` text).
-            let inputs: &[&str] = if uses.starts_with("actions/upload-artifact@") {
+            let inputs: &[&str] = if is_upload(uses) {
                 &["name", "path"]
-            } else if uses.starts_with("actions/cache@") {
+            } else if is_download(uses) {
+                &["name", "pattern", "path"]
+            } else if is_cache(uses) {
                 &["path"]
             } else {
                 &[]
             };
+            let allows_workspace = is_upload(uses) || is_download(uses) || is_cache(uses);
             for input in inputs {
                 let Some(value) = step.with.get(*input) else {
                     continue;
@@ -3255,7 +3659,18 @@ fn unsupported_job_field_expression_sites(workflow: &GiteaWorkflow) -> Vec<Strin
                 // (`JobEnv::in_text`); every other name is the template's.
                 let site = format!("{job_name}: step {} with.{input}", index + 1);
                 for line in value.lines() {
-                    if let Some(template) = compile_action_template(line) {
+                    let normalized = if allows_workspace && *input == "path" {
+                        strip_github_workspace_prefix(line)
+                    } else {
+                        line.to_owned()
+                    };
+                    if is_cache(uses) {
+                        step_fields.extend(
+                            unsupported_cache_expressions(&normalized)
+                                .into_iter()
+                                .map(|expression| format!("{site} expression `{expression}`")),
+                        );
+                    } else if let Some(template) = compile_action_template(&normalized) {
                         step_fields.extend(
                             template
                                 .unsupported_expressions()
@@ -3281,6 +3696,7 @@ fn unsupported_job_field_expression_sites(workflow: &GiteaWorkflow) -> Vec<Strin
 /// and `${{ github.repository_owner }}` in an `if:` condition resolved to the
 /// empty string, which an expression like `github.repository == 'acme/api'`
 /// reports as a plain false (card_054e997a46e6).
+#[derive(Clone)]
 pub struct WorkflowContext {
     pub ref_name: String,
     pub sha: String,
@@ -3294,12 +3710,35 @@ pub struct WorkflowContext {
     /// `''` for every other event (`rg_core::ci::pull_request_refs`).
     pub head_ref: String,
     pub base_ref: String,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` and projected
+    /// into `github.event.*` expressions (`CI_EVENT_*`).
+    pub event_payload: Option<serde_json::Value>,
 }
 
 impl WorkflowContext {
     /// `<owner>/<name>` — the value GitHub calls `github.repository`.
     pub fn repository(&self) -> String {
         format!("{}/{}", self.repo_owner, self.repo_name)
+    }
+
+    /// Clone this context with `event_payload["action"]` set to `action` (when
+    /// both `action` and an object `event_payload` are present), so each
+    /// matched workflow observes the `github.event.action` that matched its
+    /// own `types:` filter.
+    pub fn with_event_action(&self, action: Option<&str>) -> Self {
+        let mut next = self.clone();
+        if let (Some(action), Some(serde_json::Value::Object(map))) =
+            (action, next.event_payload.as_mut())
+        {
+            map.insert(
+                "action".to_owned(),
+                serde_json::Value::String(rg_process::event_context::truncate_utf8(
+                    action,
+                    rg_process::event_context::MAX_EVENT_SHORT_BYTES,
+                )),
+            );
+        }
+        next
     }
 }
 
@@ -3568,9 +4007,10 @@ impl GiteaWorkflow {
         let mut inputs = Vec::with_capacity(names.len());
         for name in names {
             let definition = &definitions[name];
-            let input_type = definition.input_type.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("workflow_dispatch.inputs.{name}.type is required")
-            })?;
+            let input_type = definition
+                .input_type
+                .as_ref()
+                .unwrap_or(&GiteaInputType::String);
             inputs.push(rg_core::ci::WorkflowDispatchInput {
                 name: name.clone(),
                 description: definition.description.clone(),
@@ -3611,9 +4051,10 @@ impl GiteaWorkflow {
                     );
                 }
                 let definition = &definitions[name];
-                let input_type = definition.input_type.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("workflow_dispatch.inputs.{name}.type is required")
-                })?;
+                let input_type = definition
+                    .input_type
+                    .as_ref()
+                    .unwrap_or(&GiteaInputType::String);
                 // A field left blank is one nobody filled in: it has the `default`
                 // of the input, as on GitHub, and is empty without one.
                 if value.is_empty() && *input_type == GiteaInputType::Number {
@@ -3807,6 +4248,7 @@ impl GiteaWorkflow {
             // Nothing emits it, so its filters select nothing.
             pull_request_target: _,
             merge_group,
+            release,
             schedule: _,
             workflow_dispatch: _,
             workflow_call: _,
@@ -3817,6 +4259,7 @@ impl GiteaWorkflow {
             ("push", push.as_ref()),
             (PULL_REQUEST_TRIGGER, pull_request.as_ref()),
             (MERGE_GROUP_TRIGGER, merge_group.as_ref()),
+            (RELEASE_TRIGGER, release.as_ref()),
         ]
         .into_iter()
         .filter_map(|(trigger_name, filter)| filter.map(|filter| (trigger_name, filter)))
@@ -3829,14 +4272,49 @@ impl GiteaWorkflow {
             .event_filters()
             .into_iter()
             .flat_map(|(trigger_name, filter)| {
-                filter
+                let mut keys: Vec<String> = filter
                     .other
                     .keys()
-                    .map(move |key| format!("{trigger_name}.{key}"))
+                    .filter(|key| {
+                        !(key.as_str() == "types"
+                            && crate::trigger_rules::trigger_accepts_types_key(trigger_name))
+                    })
+                    .map(|key| format!("{trigger_name}.{key}"))
+                    .collect();
+                // GitHub's `on: release` only accepts `types:`; ref/path
+                // filters are not valid keys under `release:`.
+                if trigger_name == RELEASE_TRIGGER {
+                    for (key, present) in [
+                        ("branches", filter.branches.is_some()),
+                        ("branches-ignore", filter.branches_ignore.is_some()),
+                        ("tags", filter.tags.is_some()),
+                        ("tags-ignore", filter.tags_ignore.is_some()),
+                        ("paths", filter.paths.is_some()),
+                        ("paths-ignore", filter.paths_ignore.is_some()),
+                    ] {
+                        if present {
+                            keys.push(format!("{trigger_name}.{key}"));
+                        }
+                    }
+                }
+                keys
             })
             .collect::<Vec<_>>();
         unsupported.sort();
         unsupported
+    }
+
+    /// Invalid `types:` declarations on triggers that accept `types:`.
+    fn invalid_event_types(&self) -> Vec<String> {
+        let mut issues = self
+            .event_filters()
+            .into_iter()
+            .filter_map(|(trigger_name, filter)| {
+                crate::trigger_rules::validate_trigger_types(trigger_name, filter).err()
+            })
+            .collect::<Vec<_>>();
+        issues.sort();
+        issues
     }
 
     /// Filter patterns whose spelling this engine cannot honour as written.
@@ -3904,26 +4382,15 @@ impl GiteaWorkflow {
                         // full; the length is the whole answer.
                         continue;
                     }
-                    if ends_with_dangling_escape(pattern) {
-                        defects.push(format!(
-                            "{trigger_name}.{key}: `{pattern}` ends in a lone `\\`, which escapes \
-                             nothing and matches nothing"
-                        ));
-                    }
-                    for (metacharacter, meaning) in unimplemented_metacharacters(pattern) {
-                        defects.push(format!(
-                            "{trigger_name}.{key}: `{pattern}` uses `{metacharacter}`, a filter \
-                             metacharacter this engine does not implement — GitHub reads it as \
-                             \"{meaning}\", and here it would be matched as the literal \
-                             character. Write `\\{metacharacter}` if the literal character is \
-                             what you meant"
-                        ));
-                    }
                     if ignore_alternative.is_none() && negated_pattern(pattern).is_some() {
                         defects.push(format!(
                             "{trigger_name}.{key}: `{pattern}` negates a pattern inside an \
                              exclusion list, which has nothing to exclude it from"
                         ));
+                    }
+                    let body = negated_pattern(pattern).unwrap_or(pattern);
+                    if let Err(reason) = crate::filter_pattern::validate_pattern(body) {
+                        defects.push(format!("{trigger_name}.{key}: {reason}"));
                     }
                 }
                 if let Some(ignore_alternative) = ignore_alternative {
@@ -3971,6 +4438,13 @@ impl GiteaWorkflow {
                 "unsupported event filter key(s): {}. Supported event filters: {}",
                 unsupported_filters.join(", "),
                 SUPPORTED_EVENT_FILTERS.join(", ")
+            );
+        }
+        let invalid_types = self.invalid_event_types();
+        if !invalid_types.is_empty() {
+            anyhow::bail!(
+                "unsupported event filter types: {}",
+                invalid_types.join("; ")
             );
         }
         let unhonourable_patterns = self.unhonourable_filter_patterns();
@@ -4154,7 +4628,7 @@ impl GiteaWorkflow {
                 .steps
                 .iter()
                 .filter_map(|step| step.id.as_deref())
-                .filter(|id| !ids.insert(*id))
+                .filter(|id| !ids.insert(id.to_ascii_lowercase()))
                 .map(|id| format!("{job_name}: step id `{id}` is used twice"))
                 .collect::<Vec<_>>();
             let step_features = job.steps.iter().enumerate().flat_map(move |(index, step)| {
@@ -4186,7 +4660,10 @@ impl GiteaWorkflow {
                         }),
                     step.continue_on_error
                         .as_ref()
-                        .and_then(|_| run_only("continue-on-error"))
+                        .and_then(|_| {
+                            (step.run.is_none() && step.action.is_none())
+                                .then(|| format!("{prefix} continue-on-error without run"))
+                        })
                         .or_else(|| {
                             step_continue_on_error(step)
                                 .err()
@@ -4236,28 +4713,26 @@ impl GiteaWorkflow {
         // ran green against a tree that had neither. Same for `actions/cache`,
         // where only `path` and `key` are read.
         unsupported.extend(self.jobs.iter().flat_map(|(job_name, job)| {
-            job.steps
-                .iter()
-                .enumerate()
-                .flat_map(move |(index, step)| unsupported_action_inputs(job_name, index, step))
-        }));
-        // A job publishes one artifact, so a second `actions/upload-artifact`
-        // step in the same job is refused by name rather than resolved. The
-        // translation keeps the last one it reads, and the workflow shows two
-        // uploads where only one archive would ever exist — the same silent
-        // last-wins the duplicate `stages:` entry is refused for.
-        unsupported.extend(self.jobs.iter().filter_map(|(job_name, job)| {
-            let uploads = job
+            let cache_count = job
                 .steps
                 .iter()
-                .filter(|step| {
-                    step.uses
-                        .as_deref()
-                        .is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
-                })
+                .filter(|step| step.uses.as_deref().is_some_and(is_cache))
                 .count();
-            (uploads > 1)
-                .then(|| format!("{job_name}: {uploads} actions/upload-artifact steps in one job"))
+            let too_many_caches = (cache_count > rg_process::kept_files::MAX_CACHE_ACTIONS_PER_JOB)
+                .then(|| {
+                    format!(
+                        "{job_name}: at most {} cache actions are allowed per job, got {cache_count}",
+                        rg_process::kept_files::MAX_CACHE_ACTIONS_PER_JOB
+                    )
+                });
+            too_many_caches.into_iter().chain(
+                job.steps.iter().enumerate().flat_map(move |(index, step)| {
+                    unsupported_action_inputs(job_name, index, step)
+                        .into_iter()
+                        .chain(validate_artifact_action_inputs(job_name, index, step))
+                        .chain(validate_cache_action_inputs(job_name, index, step, job.strategy.is_some()))
+                }),
+            )
         }));
         unsupported.extend(unsupported_service_declarations(self));
         unsupported.extend(uses_of_a_reserved_mark(self));
@@ -4389,6 +4864,39 @@ impl GiteaWorkflow {
         base_branch: &str,
         changed: &ChangedPaths<'_>,
     ) -> bool {
+        self.matches_event_action(event, None, ref_name, base_branch, changed)
+    }
+
+    /// Check if this workflow should be triggered for the given event, activity
+    /// type (`action`, e.g. `opened` / `synchronize` / `reopened`), and ref.
+    /// The `github.event.action` value this workflow observes for `event` and
+    /// `action`: the first declared entry in `on.<event>.types` that matched,
+    /// or [`rg_process::event_context::primary_action`] when `types:` is
+    /// omitted (so bare `on: release` sees `"published"`).
+    pub fn matched_event_action(&self, event: &str, action: Option<&str>) -> Option<String> {
+        let filter = match &self.on {
+            WorkflowTriggers::Single(trigger) => {
+                if event == PULL_REQUEST_TRIGGER {
+                    trigger.pull_request.as_ref()
+                } else if event == RELEASE_TRIGGER {
+                    trigger.release.as_ref()
+                } else {
+                    None
+                }
+            }
+            WorkflowTriggers::Simple(_) | WorkflowTriggers::Array(_) => None,
+        };
+        crate::trigger_rules::matched_event_action(event, filter, action)
+    }
+
+    pub fn matches_event_action(
+        &self,
+        event: &str,
+        action: Option<&str>,
+        ref_name: &str,
+        base_branch: &str,
+        changed: &ChangedPaths<'_>,
+    ) -> bool {
         // The merge queue's alias, in the two shapes that carry no filters. It
         // lived only in the mapped arm below, so a one-line `on: pull_request`
         // — or the same name inside `on: [push, pull_request]` — matched
@@ -4396,7 +4904,8 @@ impl GiteaWorkflow {
         // speculative commit at all, while the very same declaration written as
         // `on:\n  pull_request:` did run them (card_69d4f18b0b23).
         let declares = |name: &str| {
-            name == event || (event == MERGE_GROUP_TRIGGER && name == PULL_REQUEST_TRIGGER)
+            (name == event && crate::trigger_rules::action_matches_filter(event, None, action))
+                || (event == MERGE_GROUP_TRIGGER && name == PULL_REQUEST_TRIGGER)
         };
         match &self.on {
             WorkflowTriggers::Simple(name) => declares(name),
@@ -4412,6 +4921,7 @@ impl GiteaWorkflow {
                     pull_request,
                     pull_request_target: _,
                     merge_group,
+                    release,
                     schedule: _,
                     workflow_dispatch,
                     workflow_call: _,
@@ -4441,7 +4951,14 @@ impl GiteaWorkflow {
                             false
                         }
                     }
-                    PULL_REQUEST_TRIGGER => base_branch_matches(pull_request.as_ref()),
+                    PULL_REQUEST_TRIGGER => {
+                        base_branch_matches(pull_request.as_ref())
+                            && crate::trigger_rules::action_matches_filter(
+                                PULL_REQUEST_TRIGGER,
+                                pull_request.as_ref(),
+                                action,
+                            )
+                    }
                     // Two spellings, one event. The queue merges the PR
                     // speculatively, so the workflows the PR declares are the
                     // ones it has to run — that alias stays. But `merge_group`
@@ -4450,6 +4967,14 @@ impl GiteaWorkflow {
                     // used to match nothing at all (card_69d4f18b0b23).
                     MERGE_GROUP_TRIGGER => {
                         base_branch_matches(merge_group.as_ref().or(pull_request.as_ref()))
+                    }
+                    RELEASE_TRIGGER => {
+                        release.is_some()
+                            && crate::trigger_rules::action_matches_filter(
+                                RELEASE_TRIGGER,
+                                release.as_ref(),
+                                action,
+                            )
                     }
                     // A manual run carries no ref filter of its own — GitHub's
                     // `workflow_dispatch` takes `inputs`, not `branches` — so
@@ -4479,6 +5004,15 @@ impl GiteaWorkflow {
         // Generate stage names
         let stages: Vec<String> = (0..=max_stage).map(|i| format!("stage-{}", i)).collect();
 
+        // If any job in this workflow downloads artifacts, every job that
+        // uploads artifacts requires runner protocol 11 so its archive carries
+        // the common-directory PAX header (H4).
+        let workflow_has_download = self.jobs.values().any(|job| {
+            job.steps
+                .iter()
+                .any(|step| step.uses.as_deref().is_some_and(is_download))
+        });
+
         // Convert each job
         let mut job_configs: IndexMap<String, JobConfig> = IndexMap::new();
         for (name, job) in &self.jobs {
@@ -4493,10 +5027,11 @@ impl GiteaWorkflow {
                 variables: job_vars,
                 cache,
                 artifacts,
+                artifact_upload,
                 variant_actions,
                 decided_actions,
                 steps,
-            } = self.build_job_script(job, &env, ctx);
+            } = self.build_job_script(job, &env, ctx, workflow_has_download);
             // What the job's steps read of the jobs it needs, and what it
             // leaves for the jobs that need it.
             let reads_env = |value: &str| {
@@ -4583,6 +5118,8 @@ impl GiteaWorkflow {
                 // Written for each variant (`create_variant_jobs`).
                 actions: Vec::new(),
                 settled_actions: None,
+                event: ctx.event_payload.clone(),
+                event_action: None,
             };
             // Both forms are filled in for each variant (`fill_outputs`).
             if let Some(url) = job.environment_url() {
@@ -4633,6 +5170,7 @@ impl GiteaWorkflow {
                         .unwrap_or_else(|| ActionTemplate::literal(name.clone()))
                 }),
                 allow_failure: continue_on_error_template,
+                artifact_upload,
                 empty_vars: job.empty_vars.clone(),
                 variant_actions,
                 decided_actions,
@@ -4832,6 +5370,7 @@ impl GiteaWorkflow {
         job: &GiteaJob,
         env: &JobEnv<'_>,
         ctx: &WorkflowContext,
+        workflow_has_download: bool,
     ) -> JobTranslation {
         // GitHub's default bash invocation is fail-fast; preserving this
         // prevents a later successful step from masking an earlier failure.
@@ -4839,6 +5378,7 @@ impl GiteaWorkflow {
         let mut job_vars: HashMap<String, String> = HashMap::new();
         let mut cache = None;
         let mut artifacts = None;
+        let mut artifact_upload = None;
         let mut variant_actions = Vec::<VariantAction>::new();
         let mut decided_actions = Vec::<DecidedAction>::new();
         let mut steps = Vec::new();
@@ -4875,6 +5415,195 @@ impl GiteaWorkflow {
             taken.map_or_else(|_| BTreeSet::new(), |()| job_level_secrets.clone())
         };
 
+        // Whether this job needs runner protocol 11 (`BuiltIn::Upload` / `BuiltIn::Download`)
+        // instead of the legacy single post-job `pipeline_jobs.artifacts` / `BuiltIn::Artifact`.
+        let upload_count = job
+            .steps
+            .iter()
+            .filter(|step| step.uses.as_deref().is_some_and(is_upload))
+            .count();
+        let has_download = job
+            .steps
+            .iter()
+            .any(|step| step.uses.as_deref().is_some_and(is_download));
+        let upload_id_is_read = |id: &str| {
+            let needle = format!("steps.{id}.outputs.artifact-id");
+            let matches_text = |text: &str| {
+                text.to_ascii_lowercase()
+                    .contains(&needle.to_ascii_lowercase())
+            };
+            job.outputs.values().any(|v| matches_text(v))
+                || job.environment_url().is_some_and(|v| matches_text(v))
+                || job.steps.iter().any(|s| {
+                    s.run.as_deref().is_some_and(matches_text)
+                        || s.condition.as_deref().is_some_and(matches_text)
+                        || s.env.values().any(|v| matches_text(v))
+                        || s.working_directory.as_deref().is_some_and(matches_text)
+                        || s.with.values().any(|v| matches_text(v))
+                })
+        };
+        let upload_name_is_runtime = |idx: usize, step: &GiteaStep| {
+            let Some(raw) = step.with.get("name") else {
+                return false;
+            };
+            let earlier_has_step = job.steps[..idx]
+                .iter()
+                .any(|s| s.run.is_some() || s.action.is_some());
+            let waits = |text: &str| {
+                workflow_expressions(text)
+                    .iter()
+                    .any(|key| rg_process::ci_steps::RuntimeKey::parse(key).is_some())
+            };
+            let is_open = |expression: &String| {
+                rg_process::ci_steps::RuntimeKey::parse(expression).is_some()
+                    || context_member(expression, "env").is_some_and(|name| {
+                        earlier_has_step || env.values.get(name).is_some_and(|value| waits(value))
+                    })
+            };
+            workflow_expressions(raw).into_iter().any(|expr| {
+                match context_member(&expr, "env").and_then(|name| step.env.get(name)) {
+                    Some(value) => waits(value) || workflow_expressions(value).iter().any(is_open),
+                    None => is_open(&expr),
+                }
+            })
+        };
+        // H3 / M3: an upload that still has executable steps after it (including
+        // expanded JS actions) must run in place so later edits, deletions or
+        // failures cannot change what it captures. A simple trailing upload
+        // stays on protocol 10.
+        let has_step_after_upload = job
+            .steps
+            .iter()
+            .rposition(|step| step.uses.as_deref().is_some_and(is_upload))
+            .is_some_and(|idx| {
+                job.steps[idx + 1..].iter().any(|later| {
+                    later.run.is_some()
+                        || later.action.is_some()
+                        || later
+                            .uses
+                            .as_deref()
+                            .is_some_and(|u| !u.starts_with("actions/checkout"))
+                })
+            });
+        let upload_needs_protocol_11 = |(idx, step): (usize, &GiteaStep)| {
+            let if_no_files = step
+                .with
+                .get("if-no-files-found")
+                .and_then(|v| parse_if_no_files_found(v).ok())
+                .unwrap_or_default();
+            let retention = step
+                .with
+                .get("retention-days")
+                .and_then(|v| parse_retention_days(v).ok().flatten());
+            let overwrite = step
+                .with
+                .get("overwrite")
+                .and_then(|v| parse_bool_action_input("overwrite", v).ok())
+                .unwrap_or(false);
+            // Round 3 H3: explicit `include-hidden-files: false` OR `true`
+            // requires protocol 11 so an older runner never silently disobeys
+            // the explicit input. When omitted, a simple trailing upload may
+            // still go to protocol-10 runners (with a log notice).
+            let explicit_include_hidden = step.with.contains_key("include-hidden-files");
+            let runs_after_fail = step
+                .condition
+                .as_deref()
+                .is_some_and(crate::condition::runs_after_failure);
+            let reads_artifact_id = step.id.as_deref().is_some_and(&upload_id_is_read);
+            let non_legacy_name = step.with.get("name").is_some_and(|raw| {
+                let text = env.in_text(raw, &step.env);
+                !text.contains("${{")
+                    && rg_process::kept_files::check_actions_artifact_name(&text).is_ok()
+                    && !rg_process::kept_files::is_legacy_artifact_name(&text)
+            });
+            let runtime_name = upload_name_is_runtime(idx, step);
+            if_no_files != rg_process::ci_steps::IfNoFilesFound::Warn
+                || retention.is_some()
+                || overwrite
+                || explicit_include_hidden
+                || runs_after_fail
+                || reads_artifact_id
+                || non_legacy_name
+                || runtime_name
+        };
+        let use_protocol_11_artifacts = has_download
+            || (workflow_has_download && upload_count > 0)
+            || upload_count > 1
+            || has_step_after_upload
+            || job
+                .steps
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| step.uses.as_deref().is_some_and(is_upload))
+                .any(upload_needs_protocol_11);
+
+        // Whether this job needs runner protocol 12 (`BuiltIn::CacheRestore` /
+        // `BuiltIn::CacheSave`) instead of the legacy single `pipeline_jobs.cache`
+        // / `BuiltIn::Cache` that pre-12 runners still execute.
+        let cache_count = job
+            .steps
+            .iter()
+            .filter(|step| step.uses.as_deref().is_some_and(is_cache))
+            .count();
+        let cache_output_is_read = |id: &str, output: &str| {
+            let needle = format!("steps.{id}.outputs.{output}").to_ascii_lowercase();
+            let matches_text = |text: &str| {
+                text.to_ascii_lowercase().contains(&needle)
+                    || (text.contains('[')
+                        && (rg_process::ci_condition::names(text)
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(&needle))
+                            || workflow_expressions(text)
+                                .iter()
+                                .flat_map(|expr| rg_process::ci_condition::names(expr))
+                                .any(|name| name.eq_ignore_ascii_case(&needle))))
+            };
+            job.outputs.values().any(|v| matches_text(v))
+                || job.steps.iter().any(|s| {
+                    s.run.as_deref().is_some_and(matches_text)
+                        || s.condition.as_deref().is_some_and(matches_text)
+                        || s.env.values().any(|v| matches_text(v))
+                        || s.working_directory.as_deref().is_some_and(matches_text)
+                        || s.with.values().any(|v| matches_text(v))
+                })
+        };
+        let cache_needs_protocol_12 = |step: &GiteaStep| {
+            let uses = step.uses.as_deref().unwrap_or_default();
+            if is_cache_restore(uses) || is_cache_save(uses) {
+                return true;
+            }
+            let has_restore_keys = step
+                .with
+                .get("restore-keys")
+                .is_some_and(|v| !v.trim().is_empty());
+            let fail_on_miss = step
+                .with
+                .get("fail-on-cache-miss")
+                .and_then(|v| parse_bool_action_input("fail-on-cache-miss", v).ok())
+                .unwrap_or(false);
+            let lookup_only = step
+                .with
+                .get("lookup-only")
+                .and_then(|v| parse_bool_action_input("lookup-only", v).ok())
+                .unwrap_or(false);
+            let uses_runner_eval = ["key", "restore-keys", "path"].iter().any(|field| {
+                step.with
+                    .get(*field)
+                    .is_some_and(|v| text_needs_runner_cache_eval(v))
+            });
+            let reads_new_outputs = step.id.as_deref().is_some_and(|id| {
+                cache_output_is_read(id, "cache-matched-key")
+                    || cache_output_is_read(id, "cache-primary-key")
+            });
+            has_restore_keys || fail_on_miss || lookup_only || uses_runner_eval || reads_new_outputs
+        };
+        let use_protocol_12_caches = cache_count > 1
+            || job
+                .steps
+                .iter()
+                .filter(|step| step.uses.as_deref().is_some_and(is_cache))
+                .any(cache_needs_protocol_12);
+
         // Process steps
         let mut has_checkout = false;
         let default_working_directory = job
@@ -4907,9 +5636,9 @@ impl GiteaWorkflow {
             // as if the steps before it succeeded. The steps themselves carry
             // their `if:` to the runner, which reads it between steps.
             // One that asks for the matrix is another in each variant.
-            let statically_runs = step.condition.as_deref().is_none_or(|condition| {
+            let prediction = step.condition.as_deref().map_or(Ok(true), |condition| {
                 if step.uses.is_none() && reads_the_matrix(condition) {
-                    return true;
+                    return Ok(true);
                 }
                 let variables = names_in_condition(condition)
                     .into_iter()
@@ -4930,16 +5659,38 @@ impl GiteaWorkflow {
                     &context,
                     crate::condition::StepStatus::default(),
                 )
-                .unwrap_or(false)
             });
+            // An indeterminate action stays in the runtime plan even when we
+            // cannot give an older runner a precomputed answer.
+            let statically_runs = matches!(prediction, Ok(true));
             // A built-in action that the runner decides, or fills in, or each
             // variant.
-            let waits = step.uses.is_some() && env.waits_for_the_steps(step, &steps);
-            let at_run_time = waits || env.reads_what_a_step_may_write(step, &steps);
+            let is_p11_artifact = step.uses.as_deref().is_some_and(|uses| {
+                is_download(uses) || (use_protocol_11_artifacts && is_upload(uses))
+            });
+            let is_p12_cache = step.uses.as_deref().is_some_and(|uses| {
+                is_cache_restore(uses)
+                    || is_cache_save(uses)
+                    || (use_protocol_12_caches && is_cache_combined(uses))
+            });
+            let runner_condition = step.uses.is_some()
+                && (prediction.is_err()
+                    || env.waits_for_the_steps(step, &steps)
+                    || step.condition.as_deref().is_some_and(|expr| {
+                        rg_process::ci_condition::calls_hash_files(expr)
+                            || rg_process::ci_condition::reads_runner_os(expr)
+                    }));
+            // Keep the legacy pre-step projection of simple caches, including
+            // the last enabled one in each matrix row. The runner executes the list.
+            let project_cache = is_p12_cache && !runner_condition && !cache_needs_protocol_12(step);
+            let waits = is_p11_artifact || (is_p12_cache && !project_cache) || runner_condition;
+            let at_run_time =
+                waits || project_cache || env.reads_what_a_step_may_write(step, &steps);
             let place = ActionPlace {
                 after: steps.len(),
                 id: step.id.clone(),
                 uses: step.uses.clone().unwrap_or_default(),
+                continue_on_error: step.absorbed_error,
             };
             let of_a_variant = step
                 .condition
@@ -4982,58 +5733,62 @@ impl GiteaWorkflow {
             if let Some(ref uses) = step.uses {
                 if uses.starts_with("actions/checkout") {
                     has_checkout = true;
+                    if let Some(action) = of_a_variant {
+                        variant_actions.push(action);
+                    }
                     continue;
                 }
                 if is_cache(uses) {
                     if let (Some(path), Some(key)) = (step.with.get("path"), step.with.get("key")) {
-                        // The key reaches both runners' `cache_spec`, which
-                        // expands it against the job's variables; the paths
-                        // reach no shell, so they are rendered per matrix
-                        // variant (`ActionJobTemplates::cache_paths`).
-                        let paths = action_field_lines(path, env, &step.env);
-                        let taken = CacheConfig {
-                            key: env.substitute(key, Some(&step.env), false),
-                            paths,
-                        };
-                        if let Some(action) = of_a_variant {
-                            let (taken, cache_paths) = split_cache(taken);
-                            variant_actions.push(VariantAction {
-                                cache: Some(taken),
-                                cache_paths,
-                                ..action
-                            });
+                        if use_protocol_12_caches {
+                            if let Some(mut action) = of_a_variant {
+                                if project_cache {
+                                    let (cache, paths) = split_cache(CacheConfig {
+                                        key: env.substitute(key, Some(&step.env), false),
+                                        paths: action_field_lines(path, env, &step.env),
+                                    });
+                                    action.cache = Some(cache);
+                                    action.cache_paths = paths;
+                                }
+                                let spec = env.cache_action_spec(step, uses);
+                                variant_actions.push(VariantAction {
+                                    cache_action: Some(spec),
+                                    ..action
+                                });
+                            }
                         } else {
-                            // The job's last cache is the one it has.
-                            variant_actions.retain(|action| action.cache.is_none());
-                            cache = Some(taken);
+                            // The key reaches both runners' `cache_spec`, which
+                            // expands it against the job's variables; the paths
+                            // reach no shell, so they are rendered per matrix
+                            // variant (`ActionJobTemplates::cache_paths`).
+                            let paths = action_field_lines(path, env, &step.env);
+                            let taken = CacheConfig {
+                                key: env.substitute(key, Some(&step.env), false),
+                                paths,
+                            };
+                            if let Some(action) = of_a_variant {
+                                let (taken, cache_paths) = split_cache(taken);
+                                variant_actions.push(VariantAction {
+                                    cache: Some(taken),
+                                    cache_paths,
+                                    ..action
+                                });
+                            } else {
+                                // The job's last cache is the one it has.
+                                variant_actions.retain(|action| action.cache.is_none());
+                                cache = Some(taken);
+                            }
                         }
                     } else {
-                        script.push(
-                            "echo \"actions/cache requires both 'path' and 'key'\" >&2; exit 78"
-                                .into(),
-                        );
+                        script.push(format!(
+                            "echo \"{uses} requires both 'path' and 'key'\" >&2; exit 78"
+                        ));
                     }
                     continue;
                 }
-                if uses.starts_with("actions/upload-artifact@") {
-                    // One artifact per job, because one job publishes one
-                    // archive: a second step would otherwise replace the first
-                    // silently, and the workflow would show two uploads where
-                    // only the last one exists. The last-wins reading is
-                    // refused by name in `validate_supported_actions`.
+                if is_upload(uses) {
                     if let Some(path) = step.with.get("path") {
-                        // Only `env.*` is read here, as text: the name and the
-                        // paths are job fields, rendered per matrix variant
-                        // when the graph is written (`ActionJobTemplates::
-                        // artifact_name` / `artifact_paths`), and never reach
-                        // a shell that would expand the `${MATRIX_OS}`
-                        // `JobEnv::substitute` defers an expression to.
-                        //
-                        // Without a name it is GitHub's `artifact`. The native
-                        // default — the job's name — is `<file>/<job>` here,
-                        // which no artifact name may spell, so every unnamed
-                        // upload used to be refused.
-                        let paths = action_field_lines(path, env, &step.env);
+                        let paths = artifact_path_lines(path, env, &step.env);
                         let name = step.with.get("name").map_or_else(
                             || DEFAULT_ARTIFACT_NAME.to_owned(),
                             |name| env.in_text(name, &step.env),
@@ -5042,9 +5797,45 @@ impl GiteaWorkflow {
                             name: Some(name),
                             paths,
                         };
-                        if let Some(action) = of_a_variant {
+                        let upload_opts = UploadActionOptions {
+                            if_no_files_found: step
+                                .with
+                                .get("if-no-files-found")
+                                .and_then(|v| parse_if_no_files_found(v).ok())
+                                .unwrap_or_default(),
+                            retention_days: step
+                                .with
+                                .get("retention-days")
+                                .and_then(|v| parse_retention_days(v).ok().flatten()),
+                            overwrite: step
+                                .with
+                                .get("overwrite")
+                                .and_then(|v| parse_bool_action_input("overwrite", v).ok())
+                                .unwrap_or(false),
+                            include_hidden_files: step
+                                .with
+                                .get("include-hidden-files")
+                                .and_then(|v| {
+                                    parse_bool_action_input("include-hidden-files", v).ok()
+                                })
+                                .unwrap_or(false),
+                        };
+                        if use_protocol_11_artifacts {
+                            if let Some(action) = of_a_variant {
+                                let (published, artifact_name, artifact_paths) =
+                                    split_artifacts(published);
+                                variant_actions.push(VariantAction {
+                                    artifacts: Some(published),
+                                    artifact_name,
+                                    artifact_paths,
+                                    upload: Some(upload_opts),
+                                    ..action
+                                });
+                            }
+                        } else if let Some(action) = of_a_variant {
                             let (published, artifact_name, artifact_paths) =
                                 split_artifacts(published);
+                            artifact_upload = Some(upload_opts);
                             variant_actions.push(VariantAction {
                                 artifacts: Some(published),
                                 artifact_name,
@@ -5052,12 +5843,23 @@ impl GiteaWorkflow {
                                 ..action
                             });
                         } else {
+                            artifact_upload = Some(upload_opts);
                             artifacts = Some(published);
                         }
                     } else {
                         script.push(
                             "echo \"actions/upload-artifact requires 'path'\" >&2; exit 78".into(),
                         );
+                    }
+                    continue;
+                }
+                if is_download(uses) {
+                    if let Some(action) = of_a_variant {
+                        let download = env.download_action_spec(step);
+                        variant_actions.push(VariantAction {
+                            download: Some(download),
+                            ..action
+                        });
                     }
                     continue;
                 }
@@ -5194,6 +5996,7 @@ impl GiteaWorkflow {
             variables: job_vars,
             cache,
             artifacts,
+            artifact_upload,
             variant_actions,
             // A cache without an `id:` counts too: it may be the job's.
             decided_actions: if job.steps.iter().any(|step| step.id.is_some()) {
@@ -5256,6 +6059,7 @@ struct JobTranslation {
     variables: HashMap<String, String>,
     cache: Option<CacheConfig>,
     artifacts: Option<ArtifactsConfig>,
+    artifact_upload: Option<UploadActionOptions>,
     /// The caches and the artifact only some of the job's variants take.
     variant_actions: Vec<VariantAction>,
     /// The rest of its built-in actions.
@@ -5813,6 +6617,102 @@ fn call_outputs(
     Ok(outputs)
 }
 
+/// A YAML/JSON scalar read as text — strings as written, numbers and booleans
+/// formatted as GitHub formats them, null as empty. Mappings and lists fail.
+struct ScalarString(String);
+
+impl<'de> serde::Deserialize<'de> for ScalarString {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ScalarString;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string, number or boolean")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                value: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(
+                self,
+                value: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value))
+            }
+
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                value: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value.to_string()))
+            }
+
+            fn visit_i64<E: serde::de::Error>(
+                self,
+                value: i64,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value.to_string()))
+            }
+
+            fn visit_u64<E: serde::de::Error>(
+                self,
+                value: u64,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value.to_string()))
+            }
+
+            fn visit_f64<E: serde::de::Error>(
+                self,
+                value: f64,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(value.to_string()))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(String::new()))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ScalarString(String::new()))
+            }
+
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Self::Value, D::Error> {
+                ScalarString::deserialize(deserializer)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// A string-to-scalar mapping (`env:`, `with:`): numbers and booleans become
+/// text as on GitHub, whether read directly from YAML or through `serde_json::Value`
+/// (`action.yml` `runs.steps`).
+pub(crate) fn deserialize_scalar_string_map<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = HashMap::<String, ScalarString>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(key, ScalarString(value))| (key, value))
+        .collect())
+}
+
 /// An `if:` with the names in it spelled one way: `github['sha']` and `GitHub.sha`
 /// are `github.sha` to everything that looks for what a condition reads.
 pub(crate) fn deserialize_condition<'de, D>(
@@ -5821,8 +6721,8 @@ pub(crate) fn deserialize_condition<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let condition = Option::<String>::deserialize(deserializer)?;
-    Ok(condition.map(|condition| {
+    let condition = Option::<ScalarString>::deserialize(deserializer)?;
+    Ok(condition.map(|ScalarString(condition)| {
         crate::condition::with_contexts_in_lower_case(&crate::condition::dotted(&condition))
     }))
 }
@@ -6091,74 +6991,6 @@ const MAX_FILTER_PATTERN_BYTES: usize = 256;
 /// The most patterns one such list may have: the other factor its author chooses.
 const MAX_FILTER_PATTERNS: usize = 200;
 
-/// Does the pattern end in a backslash with nothing left to escape?
-///
-/// Counted as a run, not as one byte: `a\\` ends in an escaped backslash and is
-/// a perfectly good pattern, while `a\` ends in a dangling one.
-fn ends_with_dangling_escape(pattern: &str) -> bool {
-    pattern
-        .bytes()
-        .rev()
-        .take_while(|byte| *byte == b'\\')
-        .count()
-        % 2
-        == 1
-}
-
-/// The filter metacharacters GitHub's dialect defines and this matcher lacks,
-/// each with the meaning that dialect gives it, in the order they first appear
-/// in the pattern.
-///
-/// GitHub's cheat sheet gives `+` the meaning "one or more of the preceding
-/// character" and `[…]` "one alphanumeric character listed in the brackets or
-/// included in ranges". [`glob_segments`] knows neither, so both reach the
-/// literal arm of [`glob_tokens`]: `tags: ['v1.[0-9]']` parses, validates, and
-/// then matches only a tag spelled with those five characters. No such tag is
-/// ever pushed, the release workflow never runs, and the author's only evidence
-/// is the silence (card_61e3349073d7).
-///
-/// `?` is the third character of that cheat sheet and the one that used to be
-/// worse than either, because it did not fall through: this matcher read it as
-/// "any one character", the way a shell glob does, while the dialect the page
-/// is copied from reads it as "zero or one of the *preceding* character". Two
-/// engines, two different pattern languages, one spelling — and the divergence
-/// runs both ways. `v1.?` selects `v1.0` here and `v1` / `v1.` there; the
-/// direction that matters is the other one, where `release?/**` selected
-/// `releaseX/**` — a run on a branch the author never named (card_eeffc067afdd).
-/// So `?` is refused by name for the same reason and with the same wording as
-/// `+`: this engine implements a glob, not the half-regular expression the
-/// cheat sheet documents, and a spelling it cannot honour as written is a
-/// refusal rather than a second meaning.
-///
-/// The escape is honoured, because it is the answer the refusal offers: `\+`,
-/// `\[` and `\?` already reach the literal character through
-/// [`glob_tokens`]'s backslash arm, so a pattern for a ref or file genuinely
-/// named with one is still writable and is not reported here.
-fn unimplemented_metacharacters(pattern: &str) -> Vec<(char, &'static str)> {
-    let mut found: Vec<(char, &'static str)> = Vec::new();
-    let mut escaped = false;
-    for character in pattern.chars() {
-        let meaning = match character {
-            _ if escaped => {
-                escaped = false;
-                continue;
-            }
-            '\\' => {
-                escaped = true;
-                continue;
-            }
-            '+' => "one or more of the character before it",
-            '[' => "one character from the set or range in the brackets",
-            '?' => "zero or one of the character before it — not \"any one character\"",
-            _ => continue,
-        };
-        if !found.iter().any(|(seen, _)| *seen == character) {
-            found.push((character, meaning));
-        }
-    }
-    found
-}
-
 /// The files an event changed, computed on demand.
 ///
 /// Lazy because most workflows declare no path filter at all, and a tree diff
@@ -6346,186 +7178,26 @@ fn changed_paths_between(source: &ChangedPathsSource<'_>) -> Result<Vec<String>>
 
 /// Match one repository-relative path against one filter pattern.
 ///
-/// Separate from [`match_glob`], which matches branch and tag names: those have
-/// no meaningful path separator, while a path pattern's whole vocabulary is
-/// built around one. GitHub's rules — `*` matches any run of characters except
-/// `/`, `**` matches any run including `/` — and a pattern ending in `/` or
-/// `/**` covers everything under that directory.
+/// Delegates to [`crate::filter_pattern::match_path_pattern`] (linear Thompson
+/// NFA supporting `*`, `**`, `?`, `+`, `[…]`, and `\` escapes).
 fn match_path_pattern(path: &str, pattern: &str) -> bool {
-    // `docs/` and `docs/**` both mean "everything under docs".
-    if let Some(dir) = pattern.strip_suffix("/**").or(pattern.strip_suffix('/')) {
-        if path == dir || path.starts_with(&format!("{dir}/")) {
-            return true;
-        }
-    }
-    glob_segments(path.as_bytes(), pattern.as_bytes())
+    crate::filter_pattern::match_path_pattern(path, pattern)
 }
 
-/// One unit of a filter pattern, as [`glob_segments`] reads it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GlobToken {
-    /// A byte that has to be there: an ordinary one, or one a `\` escaped.
-    Byte(u8),
-    /// `*` — any run of bytes that holds no `/`.
-    Star,
-    /// `**` — any run of bytes, separators included.
-    DoubleStar,
-    /// A trailing `\` that escapes nothing. No input gets past it.
-    Dead,
-}
-
-/// Read a filter pattern into [`GlobToken`]s.
-///
-/// `?` is deliberately absent, and its absence is the decision recorded in
-/// [`unimplemented_metacharacters`]: the character means "zero or one of the
-/// preceding character" in the dialect this file's documentation points at, and
-/// implementing that would make the pattern language half regular. So it lands
-/// on the literal arm below, exactly as `+` and `[` do — which is what the
-/// refusal promises the author ("it would be matched as the literal
-/// character"), and the promise has to be true for the workflows that never
-/// reach the validator.
-fn glob_tokens(pattern: &[u8]) -> Vec<GlobToken> {
-    let mut tokens = Vec::with_capacity(pattern.len());
-    let mut at = 0;
-    while let Some(&byte) = pattern.get(at) {
-        match byte {
-            b'*' if pattern.get(at + 1) == Some(&b'*') => {
-                tokens.push(GlobToken::DoubleStar);
-                at += 2;
-                // `**` spans separators. Swallowing an optional `/` right after
-                // it is what makes `**/x.rs` match a top-level `x.rs`, exactly
-                // as GitHub documents.
-                if pattern.get(at) == Some(&b'/') {
-                    at += 1;
-                }
-            }
-            b'*' => {
-                tokens.push(GlobToken::Star);
-                at += 1;
-            }
-            // GitHub's escape: a backslash makes the next byte a literal, so `\*`
-            // reaches the file actually named with a star and `\!` a pattern that
-            // opens with an exclamation mark instead of negating. Without this arm
-            // the backslash stayed in the pattern as an ordinary byte and could
-            // only match a path that physically carried one (card_8dc2adb75578) —
-            // the same defect `pattern_matches` had in CODEOWNERS.
-            b'\\' => match pattern.get(at + 1) {
-                Some(&literal) => {
-                    tokens.push(GlobToken::Byte(literal));
-                    at += 2;
-                }
-                // A trailing backslash escapes nothing.
-                // `unhonourable_filter_patterns` refuses one where the file is
-                // read, so this arm is only reached through the matcher's other
-                // callers.
-                None => {
-                    tokens.push(GlobToken::Dead);
-                    at += 1;
-                }
-            },
-            literal => {
-                tokens.push(GlobToken::Byte(literal));
-                at += 1;
-            }
-        }
-    }
-    tokens
-}
-
-/// Match a path or ref name against a filter pattern of `*` and `**`.
-///
-/// Run as a set of live pattern positions advanced one input byte at a time,
-/// so the cost is bounded by `input length × pattern length` whatever the
-/// pattern looks like, and no recursion is involved.
-///
-/// It used to be a recursive backtracker in which every star tried every
-/// possible skip and asked the rest of the pattern again, without remembering
-/// the answers. That is exponential in the number of stars:
-/// `*a*a*a*a*a*a*a*a*a*b` against a branch of 250 `a`s never returns. The
-/// pattern comes from a workflow file any user with push rights writes, and the
-/// match runs on the async worker that handles the push — a few such pushes
-/// stopped every HTTP and SSH request sharing the runtime (card_7b3ccbd2a12c).
-/// [`MAX_FILTER_PATTERN_BYTES`] caps the second factor of the bound.
+#[cfg(test)]
 fn glob_segments(path: &[u8], pattern: &[u8]) -> bool {
-    let tokens = glob_tokens(pattern);
-    let accept = tokens.len();
-    let mut live = GlobStates::new(accept);
-    let mut next = GlobStates::new(accept);
-    live.insert(&tokens, 0);
-    for &byte in path {
-        next.clear();
-        for &position in &live.positions {
-            match tokens.get(position) {
-                Some(GlobToken::Byte(expected)) if *expected == byte => {
-                    next.insert(&tokens, position + 1);
-                }
-                Some(GlobToken::Star) if byte != b'/' => next.insert(&tokens, position),
-                Some(GlobToken::DoubleStar) => next.insert(&tokens, position),
-                _ => {}
-            }
-        }
-        if next.positions.is_empty() {
-            return false;
-        }
-        std::mem::swap(&mut live, &mut next);
-    }
-    live.contains(accept)
-}
-
-/// The pattern positions a prefix of the input can leave [`glob_segments`] at.
-struct GlobStates {
-    positions: Vec<usize>,
-    present: Vec<bool>,
-}
-
-impl GlobStates {
-    fn new(accept: usize) -> Self {
-        Self {
-            positions: Vec::new(),
-            present: vec![false; accept + 1],
-        }
-    }
-
-    fn contains(&self, position: usize) -> bool {
-        self.present[position]
-    }
-
-    /// Add a position, and every position a star in front of it can reach by
-    /// matching nothing at all.
-    fn insert(&mut self, tokens: &[GlobToken], mut position: usize) {
-        while !self.present[position] {
-            self.present[position] = true;
-            self.positions.push(position);
-            match tokens.get(position) {
-                Some(GlobToken::Star | GlobToken::DoubleStar) => position += 1,
-                _ => return,
-            }
-        }
-    }
-
-    fn clear(&mut self) {
-        for position in self.positions.drain(..) {
-            self.present[position] = false;
-        }
-    }
+    let (Ok(path), Ok(pattern)) = (std::str::from_utf8(path), std::str::from_utf8(pattern)) else {
+        return false;
+    };
+    crate::filter_pattern::matches(path, pattern)
 }
 
 /// Match a branch or tag name against a `branches:` / `tags:` pattern.
 ///
-/// The same matcher the path filters use, on a ref name instead of a file
-/// path. A ref is hierarchical for exactly the same reason a path is
-/// (`release/1.0`, `v1/rc`), and GitHub draws the `*` / `**` distinction on
-/// `/` in both.
-///
-/// It used to be a ladder of `starts_with` / `ends_with` special cases, and a
-/// pattern with a star anywhere but at one end fell through it to `false`:
-/// `releases/**` was tested as `starts_with("releases/*")`, and `*-rc*` — the
-/// shape every `tags-ignore` is written in — was tested as
-/// `starts_with("*-rc")`. Both are workflows that read as configured and match
-/// nothing. (The `*middle*` arm that was meant to catch the second could never
-/// be reached: the `strip_suffix('*')` arm above it answered first.)
+/// Uses the same linear Thompson NFA matcher as path filters
+/// ([`crate::filter_pattern::matches`]).
 fn match_glob(s: &str, pattern: &str) -> bool {
-    glob_segments(s.as_bytes(), pattern.as_bytes())
+    crate::filter_pattern::matches(s, pattern)
 }
 
 /// A step `id:` as GitHub accepts it.
@@ -6570,7 +7242,7 @@ fn job_continue_on_error(
 
 /// A step's `continue-on-error:`, which has to be a boolean here: an
 /// expression would need a value the workflow does not have when it is read.
-fn step_continue_on_error(step: &GiteaStep) -> std::result::Result<bool, String> {
+pub(crate) fn step_continue_on_error(step: &GiteaStep) -> std::result::Result<bool, String> {
     match &step.continue_on_error {
         None => Ok(false),
         Some(serde_json::Value::Bool(value)) => Ok(*value),
@@ -6610,7 +7282,7 @@ fn reads_the_matrix(condition: &str) -> bool {
 fn answered_for_each_variant(step: &GiteaStep) -> bool {
     step.uses
         .as_deref()
-        .is_some_and(|uses| is_cache(uses) || uses.starts_with("actions/upload-artifact@"))
+        .is_some_and(|uses| is_cache(uses) || is_upload(uses) || is_download(uses))
 }
 
 /// The `if:` of a step with every `matrix.<name>` in it written as the value
@@ -6659,7 +7331,10 @@ fn unsupported_step_condition(step: &GiteaStep, condition: &str) -> Option<Strin
         ));
     }
     let after_a_failure = crate::condition::runs_after_failure(condition);
-    (step.uses.is_some() && after_a_failure).then(|| {
+    let runs_in_sequence = step.uses.as_deref().is_some_and(|uses| {
+        is_upload(uses) || is_download(uses) || is_cache_restore(uses) || is_cache_save(uses)
+    });
+    (step.uses.is_some() && !runs_in_sequence && after_a_failure).then(|| {
         format!(
             "step {} if: {condition} — a natively implemented action runs once, after a job that \
              succeeded, so it cannot run after a failure",
@@ -6689,6 +7364,7 @@ pub(crate) fn actions_condition_context(
         ("github.head_ref".into(), ctx.head_ref.clone()),
         ("github.base_ref".into(), ctx.base_ref.clone()),
     ]);
+    rg_process::event_context::insert_condition_entries(&mut context, ctx.event_payload.as_ref());
     for (name, value) in variables {
         context.insert(format!("env.{name}"), value.clone());
     }
@@ -7045,12 +7721,12 @@ impl GiteaWorkflow {
                 }
             }
             for step in &job.steps {
-                if step
-                    .uses
-                    .as_deref()
-                    .is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
-                {
+                if step.uses.as_deref().is_some_and(is_upload) {
                     for field in ["name", "path"] {
+                        note(field, step.with.get(field).map_or("", String::as_str));
+                    }
+                } else if step.uses.as_deref().is_some_and(is_download) {
+                    for field in ["name", "pattern", "path"] {
                         note(field, step.with.get(field).map_or("", String::as_str));
                     }
                 }
@@ -7103,14 +7779,11 @@ impl GiteaWorkflow {
                 {
                     filled_in(value).map_err(at)?;
                 }
-                // Read by the engine itself, but for the key of a cache, which
-                // both runners fill in.
-                let caches = step
-                    .uses
-                    .as_deref()
-                    .is_some_and(|uses| uses.starts_with("actions/cache@"));
+                // Read by the engine itself, but for the key / restore-keys of a
+                // cache, which both runners fill in.
+                let caches = step.uses.as_deref().is_some_and(is_cache);
                 for (name, value) in &mut step.with {
-                    if caches && name == "key" {
+                    if caches && matches!(name.as_str(), "key" | "restore-keys") {
                         cache_key(value).map_err(at)?;
                     } else {
                         text(value).map_err(at)?;
@@ -7457,6 +8130,18 @@ impl GiteaWorkflow {
                         ActionExpression::EventInput(name) => {
                             Some(input(&dispatch_declared, name, true))
                         }
+                        ActionExpression::EventField(name) => Some(
+                            rg_process::event_context::field_by_expression(name)
+                                .and_then(|field| {
+                                    ctx.event_payload.as_ref().map(|payload| {
+                                        rg_process::event_context::extract_field(
+                                            payload,
+                                            field.json_path,
+                                        )
+                                    })
+                                })
+                                .unwrap_or_default(),
+                        ),
                         ActionExpression::Matrix(_) | ActionExpression::Unsupported(_) => None,
                     };
                     self.budget.fits(value?)
@@ -7630,6 +8315,18 @@ impl GiteaWorkflow {
                     *condition = context_in_condition(condition, "inputs.", literal).map_err(at)?;
                 }
             }
+            for step in &mut job.steps {
+                if step.uses.as_deref().is_some_and(is_cache) {
+                    for text in step.with.values_mut() {
+                        if workflow_expressions(text)
+                            .iter()
+                            .any(|expr| expr.contains("inputs.") && !supported_run_expression(expr))
+                        {
+                            *text = context_in_text(text, "inputs.", literal).map_err(at)?;
+                        }
+                    }
+                }
+            }
             if let Some(name) = job_texts(job)
                 .into_iter()
                 .map(String::as_str)
@@ -7733,6 +8430,18 @@ impl GiteaWorkflow {
                 *expression =
                     context_in_expression(expression, "github.event.inputs.", &mut { literal })
                         .map_err(|error| at(format!("strategy.matrix {error}")))?;
+            }
+            for step in &mut job.steps {
+                if step.uses.as_deref().is_some_and(is_cache) {
+                    for text in step.with.values_mut() {
+                        if workflow_expressions(text).iter().any(|expr| {
+                            expr.contains("github.event.inputs.") && !supported_run_expression(expr)
+                        }) {
+                            *text = context_in_text(text, "github.event.inputs.", literal)
+                                .map_err(at)?;
+                        }
+                    }
+                }
             }
             for name in job_texts(job)
                 .into_iter()
@@ -8299,7 +9008,7 @@ impl<'a> JobEnv<'a> {
             })
         };
         let condition = step.condition.as_deref().unwrap_or_default();
-        let fields = ["key", "name", "path"]
+        let fields = ["key", "restore-keys", "name", "pattern", "path"]
             .into_iter()
             .filter_map(|field| step.with.get(field));
         let reads_one = names_in_condition(condition)
@@ -8368,6 +9077,29 @@ impl<'a> JobEnv<'a> {
             Some(written(text, Some(&step.env), opened))
         };
         let cache = step.uses.as_deref().is_some_and(is_cache);
+        let upload = step.uses.as_deref().is_some_and(is_upload);
+        let download = step.uses.as_deref().is_some_and(is_download);
+        let paths = if download {
+            Vec::new()
+        } else {
+            let raw_path = step
+                .with
+                .get("path")
+                .map(String::as_str)
+                .unwrap_or_default();
+            raw_path
+                .lines()
+                .map(|line| {
+                    let line = if upload || cache {
+                        strip_github_workspace_prefix(line)
+                    } else {
+                        line.trim().to_owned()
+                    };
+                    written(&line, Some(&step.env), true)
+                })
+                .filter(|path| !path.is_empty())
+                .collect()
+        };
         AtRunTime {
             env: step
                 .env
@@ -8376,17 +9108,160 @@ impl<'a> JobEnv<'a> {
                 .collect(),
             name: if cache {
                 field("key", false).unwrap_or_default()
+            } else if download {
+                String::new()
             } else {
                 field("name", true).unwrap_or_else(|| DEFAULT_ARTIFACT_NAME.to_owned())
             },
-            paths: field("path", true)
-                .unwrap_or_default()
-                .lines()
-                .map(str::trim)
-                .filter(|path| !path.is_empty())
-                .map(str::to_owned)
-                .collect(),
+            paths,
             answered_before,
+        }
+    }
+
+    /// Encode `actions/download-artifact` inputs for the runner, preserving
+    /// `${{ env.* }}` and converting matrix/github/inputs into placeholders.
+    fn download_action_spec(&self, step: &GiteaStep) -> DownloadActionSpec {
+        let written = |text: &str| {
+            let read = step
+                .env
+                .values()
+                .map(String::as_str)
+                .chain([text])
+                .flat_map(workflow_expressions)
+                .filter_map(|name| Some(context_member(&name, "env")?.to_owned()))
+                .collect();
+            let unread = JobEnv {
+                inputs: &read,
+                values: HashMap::new(),
+                secrets: Default::default(),
+                budget: self.budget.clone(),
+            };
+            unread
+                .parts(text, Some(&step.env), true)
+                .into_iter()
+                .map(|part| match part {
+                    TextPart::Text(text) => rg_process::ci_steps::seal_placeholders(&text),
+                    TextPart::Expression(key) if context_member(&key, "env").is_some() => {
+                        format!("${{{{ {key} }}}}")
+                    }
+                    expression => references(&[expression], &self.secrets),
+                })
+                .collect::<String>()
+        };
+        let name = step
+            .with
+            .get("name")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(written);
+        let pattern = step
+            .with
+            .get("pattern")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(written);
+        let path = step
+            .with
+            .get("path")
+            .map(|v| strip_github_workspace_prefix(v))
+            .map(|v| written(&v))
+            .unwrap_or_else(|| ".".to_owned());
+        let merge = step
+            .with
+            .get("merge-multiple")
+            .and_then(|v| parse_bool_action_input("merge-multiple", v).ok())
+            .unwrap_or(false);
+        DownloadActionSpec {
+            name,
+            pattern,
+            path,
+            merge,
+        }
+    }
+
+    /// Encode `actions/cache`, `actions/cache/restore`, or `actions/cache/save`
+    /// inputs for runner protocol 12, preserving `${{ env.* }}`, `${{ steps.* }}`,
+    /// `${{ needs.* }}`, `${{ runner.os }}`, and `${{ hashFiles(...) }}`.
+    fn cache_action_spec(&self, step: &GiteaStep, uses: &str) -> CacheActionSpec {
+        let written = |text: &str, opened: bool| {
+            let read = step
+                .env
+                .values()
+                .map(String::as_str)
+                .chain([text])
+                .flat_map(workflow_expressions)
+                .filter_map(|name| Some(context_member(&name, "env")?.to_owned()))
+                .collect();
+            let unread = JobEnv {
+                inputs: &read,
+                values: HashMap::new(),
+                secrets: Default::default(),
+                budget: self.budget.clone(),
+            };
+            unread
+                .parts(text, Some(&step.env), opened)
+                .into_iter()
+                .map(|part| match part {
+                    TextPart::Text(text) if opened => {
+                        rg_process::ci_steps::seal_placeholders(&text)
+                    }
+                    TextPart::Text(text) => text,
+                    TextPart::Expression(key)
+                        if context_member(&key, "env").is_some()
+                            || key.eq_ignore_ascii_case("runner.os")
+                            || !supported_run_expression(&key) =>
+                    {
+                        format!("${{{{ {key} }}}}")
+                    }
+                    expression => references(&[expression], &self.secrets),
+                })
+                .collect::<String>()
+        };
+        let key = step
+            .with
+            .get("key")
+            .map(|v| written(v.trim(), false))
+            .unwrap_or_default();
+        let paths: Vec<String> = step
+            .with
+            .get("path")
+            .map(String::as_str)
+            .unwrap_or_default()
+            .lines()
+            .map(strip_github_workspace_prefix)
+            .filter(|line| !line.is_empty())
+            .map(|line| written(&line, true))
+            .collect();
+        if is_cache_save(uses) {
+            return CacheActionSpec::Save { key, paths };
+        }
+        let restore_keys: Vec<String> = step
+            .with
+            .get("restore-keys")
+            .map(String::as_str)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| written(line, false))
+            .collect();
+        let fail_on_cache_miss = step
+            .with
+            .get("fail-on-cache-miss")
+            .and_then(|v| parse_bool_action_input("fail-on-cache-miss", v).ok())
+            .unwrap_or(false);
+        let lookup_only = step
+            .with
+            .get("lookup-only")
+            .and_then(|v| parse_bool_action_input("lookup-only", v).ok())
+            .unwrap_or(false);
+        CacheActionSpec::Restore {
+            key,
+            restore_keys,
+            paths,
+            save_on_success: is_cache_combined(uses),
+            fail_on_cache_miss,
+            lookup_only,
         }
     }
 
@@ -8626,8 +9501,43 @@ pub(crate) fn reads_variables(shell: Option<&str>) -> bool {
     !matches!(rg_process::ci_steps::Shell::parse(shell), Ok(shell) if !shell.reads_variables())
 }
 
-fn is_cache(uses: &str) -> bool {
+fn is_cache_combined(uses: &str) -> bool {
     uses.starts_with("actions/cache@")
+}
+
+fn is_cache_restore(uses: &str) -> bool {
+    uses.starts_with("actions/cache/restore@")
+}
+
+fn is_cache_save(uses: &str) -> bool {
+    uses.starts_with("actions/cache/save@")
+}
+
+fn is_cache(uses: &str) -> bool {
+    is_cache_combined(uses) || is_cache_restore(uses) || is_cache_save(uses)
+}
+
+fn is_upload(uses: &str) -> bool {
+    uses.starts_with("actions/upload-artifact@")
+}
+
+fn is_download(uses: &str) -> bool {
+    uses.starts_with("actions/download-artifact@")
+}
+
+/// The `path:` lines of `actions/upload-artifact`, normalizing any leading
+/// `${{ github.workspace }}` prefix and reading `env.*` as text.
+fn artifact_path_lines(
+    input: &str,
+    env: &JobEnv<'_>,
+    step_env: &HashMap<String, String>,
+) -> Vec<String> {
+    input
+        .lines()
+        .map(strip_github_workspace_prefix)
+        .filter(|path| !path.is_empty())
+        .map(|path| env.in_text(&path, step_env))
+        .collect()
 }
 
 /// The `path:` lines of `actions/cache` / `actions/upload-artifact`, one path
@@ -8887,7 +9797,7 @@ mod tests {
         }
     }
 
-    fn test_context() -> WorkflowContext {
+    pub(super) fn test_context() -> WorkflowContext {
         WorkflowContext {
             ref_name: "refs/heads/main".into(),
             sha: "abc123".into(),
@@ -8897,6 +9807,7 @@ mod tests {
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         }
     }
 
@@ -9614,6 +10525,11 @@ pub struct GiteaStep {
                 UPLOAD_ARTIFACT_INPUTS,
                 "actions/upload-artifact",
             ),
+            (
+                "<!-- inventory: download-artifact-inputs -->",
+                DOWNLOAD_ARTIFACT_INPUTS,
+                "actions/download-artifact",
+            ),
         ] {
             let documented_inputs: BTreeSet<String> =
                 inventory_after(name, content, marker).into_iter().collect();
@@ -9688,6 +10604,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci_config = wf.to_ci_config(&ctx);
         assert_eq!(ci_config.jobs.len(), 1);
@@ -9746,7 +10663,7 @@ jobs:
     #[test]
     fn unknown_event_filter_keys_are_rejected_by_name() {
         for (event, filter, expected) in [
-            ("pull_request", "types: [labeled]", "pull_request.types"),
+            ("push", "types: [labeled]", "push.types"),
             ("push", "branch: [main]", "push.branch"),
         ] {
             let yaml = format!(
@@ -9767,36 +10684,63 @@ jobs:
         }
     }
 
-    /// The recursive backtracker [`glob_segments`] used to be, kept verbatim so
-    /// the replacement can be held to every answer it gave. Exponential in the
-    /// number of stars — only ever fed the short inputs below.
+    /// The recursive backtracker [`glob_segments`] is checked against,
+    /// including segment-bounded `**/` (zero or more whole directory segments).
+    /// Exponential in the number of stars — only ever fed the short inputs below.
     fn backtracking_glob_segments(path: &[u8], pattern: &[u8]) -> bool {
+        backtracking_glob_segments_inner(path, pattern, true)
+    }
+
+    fn backtracking_glob_segments_inner(path: &[u8], pattern: &[u8], starts_segment: bool) -> bool {
         match pattern.first() {
             None => path.is_empty(),
             Some(b'*') => {
                 if pattern.get(1) == Some(&b'*') {
-                    let rest = &pattern[2..];
-                    let rest = rest.strip_prefix(b"/").unwrap_or(rest);
-                    (0..=path.len()).any(|skip| backtracking_glob_segments(&path[skip..], rest))
-                        || backtracking_glob_segments(path, rest)
+                    let mut end = 2;
+                    while pattern.get(end) == Some(&b'*') {
+                        end += 1;
+                    }
+                    if starts_segment && pattern.get(end) == Some(&b'/') {
+                        let rest = &pattern[end + 1..];
+                        backtracking_glob_segments_inner(path, rest, true)
+                            || (1..=path.len())
+                                .filter(|&skip| path[skip - 1] == b'/')
+                                .any(|skip| {
+                                    backtracking_glob_segments_inner(&path[skip..], rest, true)
+                                })
+                    } else {
+                        let rest = &pattern[end..];
+                        (0..=path.len()).any(|skip| {
+                            backtracking_glob_segments_inner(&path[skip..], rest, false)
+                        })
+                    }
                 } else {
                     let rest = &pattern[1..];
                     let bound = path.iter().position(|b| *b == b'/').unwrap_or(path.len());
-                    (0..=bound).any(|skip| backtracking_glob_segments(&path[skip..], rest))
+                    (0..=bound)
+                        .any(|skip| backtracking_glob_segments_inner(&path[skip..], rest, false))
                 }
             }
             Some(b'\\') => match pattern.get(1) {
                 Some(literal) => {
                     !path.is_empty()
                         && path[0] == *literal
-                        && backtracking_glob_segments(&path[1..], &pattern[2..])
+                        && backtracking_glob_segments_inner(
+                            &path[1..],
+                            &pattern[2..],
+                            *literal == b'/',
+                        )
                 }
                 None => false,
             },
             Some(expected) => {
                 !path.is_empty()
                     && path[0] == *expected
-                    && backtracking_glob_segments(&path[1..], &pattern[1..])
+                    && backtracking_glob_segments_inner(
+                        &path[1..],
+                        &pattern[1..],
+                        *expected == b'/',
+                    )
             }
         }
     }
@@ -9995,35 +10939,46 @@ jobs:
             .expect("an exclusion with a preceding selection is honoured, not refused");
     }
 
-    /// `+`, `?` and `[…]` carry a meaning in the filter dialect this page's
-    /// author is reading, and this matcher has none of the three: they fall
-    /// through to its literal arm, so `tags: ['v1.[0-9]']` selects no tag that
-    /// anybody pushes and the release workflow silently never runs
-    /// (card_61e3349073d7). The refusal has to name the author's key *and* the
-    /// character, because the only other evidence of the defect is a job that
-    /// did not happen.
+    /// `+`, `?` and `[…]` now implement GitHub's filter dialect linearly
+    /// (card_6192557f2471), while malformed spellings of them are refused by
+    /// name.
     #[test]
-    fn filter_metacharacters_this_engine_lacks_are_refused_by_name() {
+    fn filter_metacharacters_are_accepted_when_well_formed_and_refused_when_malformed() {
+        for filter in [
+            "tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+'",
+            "branches:\n      - 'release+'",
+            "branches:\n      - 'releases?/**'",
+            "tags-ignore:\n      - 'v1.?'",
+        ] {
+            let yaml = format!(
+                "on:\n  push:\n    {filter}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+            );
+            GiteaWorkflow::parse(&yaml)
+                .expect("parse")
+                .validate_supported_triggers()
+                .expect("well-formed GitHub filter metacharacters must be accepted");
+        }
+
         for (filter, expected) in [
             (
-                "tags:\n      - 'v1.[0-9]'",
-                vec!["push.tags", "v1.[0-9]", "`[`", "\\["],
+                "tags:\n      - 'v1.[0-9'",
+                vec!["push.tags", "v1.[0-9", "unclosed `[`"],
             ),
             (
-                "branches:\n      - 'release+'",
-                vec!["push.branches", "release+", "`+`", "\\+"],
+                "branches:\n      - '+release'",
+                vec!["push.branches", "+release", "without a preceding"],
             ),
             (
                 "paths-ignore:\n      - 'c++/[a-z]*'",
-                vec!["push.paths-ignore", "`+`", "`[`"],
+                vec!["push.paths-ignore", "c++/[a-z]*", "without a preceding"],
             ),
             (
-                "branches:\n      - 'release?/**'",
-                vec!["push.branches", "release?/**", "`?`", "\\?"],
+                "tags:\n      - 'v1.[9-0]'",
+                vec!["push.tags", "v1.[9-0]", "reversed character range"],
             ),
             (
-                "tags-ignore:\n      - 'v1.?'",
-                vec!["push.tags-ignore", "v1.?", "`?`"],
+                "tags-ignore:\n      - '?v1'",
+                vec!["push.tags-ignore", "?v1", "without a preceding"],
             ),
         ] {
             let yaml = format!(
@@ -10033,9 +10988,7 @@ jobs:
                 GiteaWorkflow::parse(&yaml).expect("the pattern parses; the validator judges it");
             let error = workflow
                 .validate_supported_triggers()
-                .expect_err(
-                    "a pattern whose metacharacter this matcher lacks must not be run as a literal",
-                )
+                .expect_err("a malformed filter pattern must be refused by name")
                 .to_string();
             for needle in expected {
                 assert!(error.contains(needle), "missing {needle:?}: {error}");
@@ -10043,10 +10996,8 @@ jobs:
         }
     }
 
-    /// The escape the refusal offers has to be a real way out, or the gate has
-    /// simply banned three bytes from every ref and file name: `\+`, `\[` and
-    /// `\?` stay accepted, and they match the character itself and nothing
-    /// else.
+    /// The escaped spelling `\+`, `\[` and `\?` stays accepted, and matches the
+    /// character itself and nothing else.
     #[test]
     fn the_escaped_spelling_of_those_metacharacters_stays_accepted_and_matches() {
         let workflow = GiteaWorkflow::parse(
@@ -10055,7 +11006,7 @@ jobs:
         .expect("parse");
         workflow
             .validate_supported_triggers()
-            .expect("an escaped metacharacter is a literal, which this matcher does implement");
+            .expect("an escaped metacharacter is a literal");
 
         assert!(match_path_pattern("c++/main.cc", "c\\+\\+/**"));
         assert!(!match_path_pattern("cc/main.cc", "c\\+\\+/**"));
@@ -10065,59 +11016,31 @@ jobs:
         assert!(!match_path_pattern("docs/faqx.md", "docs/faq\\?.md"));
     }
 
-    /// The decision `card_eeffc067afdd` asked for, written down where a reader
-    /// meets it: **both** meanings of `?` are named here, so neither can be
-    /// "fixed" from memory by somebody who knows only one of them.
-    ///
-    /// - GitHub's filter cheat sheet: "zero or one of the **preceding**
-    ///   character", which makes `v1.?` match `v1` and `v1.` and nothing else.
-    /// - A shell glob, which is what this matcher used to implement: "any one
-    ///   character", which makes the same `v1.?` match `v1.0`.
-    ///
-    /// Neither is implemented now. The first would make the pattern language
-    /// half a regular expression — and `+`, its other half, was refused by name
-    /// one card earlier (card_61e3349073d7). The second is the one that shipped,
-    /// and it is the reason this card exists: the divergence runs both ways, and
-    /// the expensive direction is the wide one, where `release?/**` selected
-    /// `releaseX/**` and ran a job on a branch nobody named. So `?` is refused,
-    /// like the other two, and `\?` is the way to a name that carries one.
+    /// `?` implements GitHub's filter dialect ("zero or one of the preceding
+    /// character") and never the shell-glob meaning ("any one character").
     #[test]
-    fn both_meanings_of_a_question_mark_are_named_and_neither_is_implemented() {
-        // The refusal quotes GitHub's meaning, so the author reading it learns
-        // what their pattern would have meant on the engine they copied it from.
+    fn question_mark_follows_github_dialect_and_not_shell_glob() {
         let workflow = GiteaWorkflow::parse(
             "on:\n  push:\n    branches:\n      - 'v1.?'\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
         )
-        .expect("the pattern parses; the validator judges it");
-        let error = workflow
+        .expect("parse");
+        workflow
             .validate_supported_triggers()
-            .expect_err("`?` is not this engine's, so it is refused rather than given a meaning")
-            .to_string();
-        for needle in [
-            "push.branches",
-            "v1.?",
-            "`?`",
-            "zero or one of the character before it",
-            "any one character",
-            "\\?",
-        ] {
-            assert!(error.contains(needle), "missing {needle:?}: {error}");
-        }
+            .expect("`v1.?` is valid in GitHub's filter dialect");
 
-        // And the matcher agrees with the refusal's promise: a `?` that never
-        // reaches the validator is the literal character, not either meaning.
-        assert!(match_glob("v1.?", "v1.?"), "the literal arm still matches");
+        assert!(match_glob("v1", "v1.?"), "`?` makes `.` optional");
+        assert!(match_glob("v1.", "v1.?"), "`?` matches one `.`");
         assert!(
             !match_glob("v1.0", "v1.?"),
-            "the shell-glob meaning is gone: `?` no longer stands for any one character"
+            "`?` does not stand for any one character"
         );
         assert!(
-            !match_glob("v1", "v1.?"),
-            "GitHub's meaning is not implemented either: `?` does not make `.` optional"
+            !match_glob("v1.?", "v1.?"),
+            "unescaped `?` is a quantifier, not a literal"
         );
         assert!(
             !match_path_pattern("releaseX/deploy.sh", "release?/**"),
-            "the wide direction that ran a job on an unnamed branch is closed"
+            "`release?/**` must never match `releaseX/deploy.sh`"
         );
     }
 
@@ -10256,9 +11179,9 @@ jobs:
             .expect("fetch-depth is met by the pipeline worktree");
     }
 
-    /// `actions/cache` reads `path` and `key`. `restore-keys` would turn a miss
-    /// into a fallback hit and `fail-on-cache-miss` would turn one into a job
-    /// failure — accepting them reports the opposite of what was asked.
+    /// `actions/cache` reads `path`, `key`, `restore-keys`, `fail-on-cache-miss`,
+    /// and `lookup-only`; unsupported inputs such as `enableCrossOsArchive` and
+    /// `save-always` are rejected by name.
     #[test]
     fn cache_inputs_beyond_path_and_key_are_rejected_by_name() {
         let yml = r#"
@@ -10271,8 +11194,8 @@ jobs:
         with:
           path: target
           key: build-${{ github.sha }}
-          restore-keys: build-
-          fail-on-cache-miss: true
+          enableCrossOsArchive: true
+          save-always: true
       - run: cargo build
 "#;
         let workflow = GiteaWorkflow::parse(yml).unwrap();
@@ -10280,28 +11203,63 @@ jobs:
             .validate_supported_actions()
             .unwrap_err()
             .to_string();
-        assert!(error.contains("input 'restore-keys'"), "{error}");
-        assert!(error.contains("input 'fail-on-cache-miss'"), "{error}");
-        assert!(error.contains("supported: path, key"), "{error}");
+        assert!(error.contains("input 'enableCrossOsArchive'"), "{error}");
+        assert!(error.contains("input 'save-always'"), "{error}");
+        assert!(
+            error.contains("supported: path, key, restore-keys, fail-on-cache-miss, lookup-only"),
+            "{error}"
+        );
 
-        // The two it does read stay accepted, or the rejection above would only
-        // mean "cache is unsupported".
+        // GitHub docs Cargo, Node, Python, Go cache patterns + restore/save are accepted.
         let supported = r#"
 on: push
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/cache@v4
+      - id: cargo
+        uses: actions/cache@v4
         with:
-          path: target
-          key: build-key
+          path: |
+            ~/.cargo/bin/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - id: node
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: ${{ runner.os }}-node-
+          fail-on-cache-miss: false
+          lookup-only: false
+      - uses: actions/cache/save@v4
+        if: always() && steps.node.outputs.cache-hit != 'true'
+        with:
+          path: ~/.npm
+          key: ${{ steps.node.outputs.cache-primary-key }}
       - run: cargo build
+        if: hashFiles('**/Cargo.lock') != '' && runner.os == 'Linux'
 "#;
         GiteaWorkflow::parse(supported)
             .unwrap()
             .validate_supported_actions()
-            .expect("path and key are the inputs the translation reads");
+            .expect("actions/cache with runner.os, hashFiles, restore-keys, /restore, /save must be accepted");
+
+        // Job-level if: still refuses hashFiles() and runner.os.
+        let bad_job_if = r#"
+on: push
+jobs:
+  build:
+    if: hashFiles('**/Cargo.lock') != ''
+    steps:
+      - run: echo hi
+"#;
+        assert!(GiteaWorkflow::parse(bad_job_if)
+            .unwrap()
+            .validate_supported_actions()
+            .is_err());
     }
 
     /// `container.options` is raw `docker run` flags, and the runner's sandbox
@@ -10359,6 +11317,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let job = workflow
             .to_ci_config(&ctx)
@@ -10771,10 +11730,10 @@ jobs:
                 "timeout-minutes without run",
             ),
             (
-                "      - uses: actions/upload-artifact@v4\n        if: always()\n        with:\n          path: out\n",
+                "      - uses: actions/cache@v4\n        if: always()\n        with:\n          key: deps\n          path: out\n",
                 "cannot run after a failure",
             ),
-            ("      - run: echo ok\n        if: hashFiles('x')\n", "unsupported step condition"),
+            ("      - run: echo ok\n        if: unknownFunc('x')\n", "unsupported step condition"),
         ] {
             let yaml = format!("on: push\njobs:\n  build:\n    steps:\n{step}");
             let error = format!(
@@ -10938,6 +11897,38 @@ jobs:
     /// card_5013aa8fca9e: a `steps.*` / `needs.*` reference names a step or a
     /// job, and one that names nothing is refused by that name at parse time —
     /// GitHub would hand the step an empty string instead.
+    #[test]
+    fn cache_runtime_references_inside_functions_and_bracket_outputs() {
+        for expr in [
+            "format('{0}', steps.later.outputs.key)",
+            "format('{0}', needs.missing.outputs.key)",
+        ] {
+            let yaml="on: push\njobs:\n  build:\n    steps:\n      - uses: actions/cache@v4\n        with:\n          key: ${{ EXPR }}\n          path: out\n      - id: later\n        run: echo ok\n".replace("EXPR",expr);
+            let error = GiteaWorkflow::parse(&yaml)
+                .unwrap()
+                .validate_supported_actions()
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("with.key"), "{error}");
+        }
+        for reference in [
+            "steps['c'].outputs.cache-matched-key",
+            "steps.c.outputs['cache-primary-key']",
+        ] {
+            let yaml="on: push\njobs:\n  build:\n    steps:\n      - id: c\n        uses: actions/cache@v4\n        with: {path: out, key: test}\n      - if: REF != ''\n        run: echo ok\n".replace("REF",reference);
+            let wf = GiteaWorkflow::parse(&yaml).unwrap();
+            wf.validate_supported_actions().unwrap();
+            let config = wf.to_ci_config(&test_context());
+            assert!(config.jobs["build"]
+                .action_templates
+                .as_ref()
+                .unwrap()
+                .variant_actions
+                .iter()
+                .any(|a| a.cache_action.is_some()));
+        }
+    }
+
     #[test]
     fn runtime_references_must_name_a_step_or_job_that_has_a_value() {
         for (jobs, named) in [
@@ -11322,6 +12313,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let cache = ci.jobs["test"].cache.as_ref().unwrap();
         assert_eq!(cache.key, "build-${CI_SHA}");
@@ -11396,6 +12388,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         assert!(ci.jobs["shared/build"]
             .script
@@ -11490,6 +12483,7 @@ jobs:
             event_schedule: None,
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         });
         assert_eq!(ci.jobs["test"].allow_failure, Some(true));
         assert_eq!(ci.jobs["test"].timeout_seconds, Some(180));
@@ -11507,6 +12501,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         assert_eq!(
             ci.jobs["test"].condition.as_deref(),
@@ -11710,6 +12705,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         let job = ci.jobs.get("build").unwrap();
@@ -11741,6 +12737,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         let job = ci.jobs.get("build").unwrap();
@@ -11779,6 +12776,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         assert_eq!(ci.jobs.len(), 3);
@@ -11836,6 +12834,7 @@ jobs:
             event_schedule: None,
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         };
         let unguarded = workflow("buidl").to_ci_config(&ctx);
         assert_eq!(unguarded.jobs["build"].stage.as_deref(), Some("stage-0"));
@@ -11986,6 +12985,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         let cc = ci.concurrency.as_ref().unwrap();
@@ -12035,6 +13035,7 @@ jobs:
             event_schedule: None,
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         });
         let job = ci.jobs.get("test").unwrap();
         let names = crate::expand_matrix("test", job, &Budget::default())
@@ -12306,6 +13307,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let script = ci.jobs["build"].script.join("\n");
 
@@ -12555,6 +13557,7 @@ mod schedule_tests {
             event_schedule: Some("0 3 * * *".into()),
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         });
         let script = config.jobs["build"].script.join("\n");
         assert!(
@@ -12564,6 +13567,230 @@ mod schedule_tests {
         assert!(
             !script.contains("echo never"),
             "the step whose condition names another entry must not run: {script}"
+        );
+    }
+
+    #[test]
+    fn download_artifact_and_multiple_uploads_validate_and_reject_unsupported_inputs() {
+        // Starter-style python-publish workflow with push trigger, multiple uploads,
+        // github.workspace prefix, retention-days, overwrite, include-hidden-files,
+        // compression-level, and if: always() on upload.
+        let valid = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir -p dist target && echo whl > dist/pkg.whl && echo jar > target/app.jar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          retention-days: 5
+          compression-level: 6
+          overwrite: true
+          include-hidden-files: false
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: SARIF file
+          path: ${{ github.workspace }}/target/*.jar
+          if-no-files-found: ignore
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: ${{ github.workspace }}/dist
+      - run: ls -la dist
+  collect:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*"
+          path: all
+          merge-multiple: true
+"#;
+        let wf = GiteaWorkflow::parse(valid).unwrap();
+        wf.validate_supported_actions().unwrap();
+        let cfg = wf.to_ci_config(&WorkflowContext {
+            ref_name: "refs/heads/main".into(),
+            sha: "abc123".into(),
+            event: "push".into(),
+            repo_owner: "owner".into(),
+            repo_name: "repo".into(),
+            event_schedule: None,
+            head_ref: String::new(),
+            base_ref: String::new(),
+            event_payload: None,
+        });
+        let build_actions = &cfg.jobs["build"]
+            .action_templates
+            .as_ref()
+            .unwrap()
+            .variant_actions;
+        assert_eq!(build_actions.len(), 2);
+        assert!(build_actions[0].upload.is_some());
+        assert_eq!(build_actions[0].upload.unwrap().retention_days, Some(5));
+        assert!(build_actions[0].upload.unwrap().overwrite);
+        assert!(!build_actions[0].upload.unwrap().include_hidden_files);
+        assert_eq!(
+            build_actions[1].at_run_time.as_ref().unwrap().paths,
+            vec!["target/*.jar".to_owned()]
+        );
+        let pub_actions = &cfg.jobs["publish"]
+            .action_templates
+            .as_ref()
+            .unwrap()
+            .variant_actions;
+        assert_eq!(pub_actions.len(), 1);
+        let dl = pub_actions[0].download.as_ref().unwrap();
+        assert_eq!(dl.name.as_deref(), Some("python-package-distributions"));
+        assert_eq!(dl.path, "dist");
+
+        // Refused inputs on download-artifact must name the input.
+        for (input, value) in [
+            ("run-id", "12345"),
+            ("github-token", "tok"),
+            ("repository", "other/repo"),
+            ("artifact-ids", "1,2"),
+        ] {
+            let yml = format!(
+                "on: push\njobs:\n  a:\n    steps:\n      - uses: actions/download-artifact@v4\n        with:\n          {input}: {value}\n"
+            );
+            let err = GiteaWorkflow::parse(&yml)
+                .unwrap()
+                .validate_supported_actions()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(input), "{input}: {err}");
+        }
+
+        // name + pattern together refused.
+        let both = "on: push\njobs:\n  a:\n    steps:\n      - uses: actions/download-artifact@v4\n        with:\n          name: a\n          pattern: 'a*'\n";
+        let err = GiteaWorkflow::parse(both)
+            .unwrap()
+            .validate_supported_actions()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("name") && err.contains("pattern"), "{err}");
+
+        // retention-days: 0 is accepted as "use repository default retention" (GitHub contract).
+        let zero_retention = "on: push\njobs:\n  a:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          path: dist\n          retention-days: 0\n";
+        GiteaWorkflow::parse(zero_retention)
+            .unwrap()
+            .validate_supported_actions()
+            .unwrap();
+
+        // Missing `path` on upload-artifact is refused naming job and step (M4).
+        let missing_path = "on: push\njobs:\n  build:\n    steps:\n      - run: echo ok\n      - uses: actions/upload-artifact@v4\n        with:\n          name: report\n          if-no-files-found: error\n";
+        let err = GiteaWorkflow::parse(missing_path)
+            .unwrap()
+            .validate_supported_actions()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("build") && err.contains("step 2") && err.contains("path"),
+            "missing path error must name job, step and path: {err}"
+        );
+
+        // Out-of-range retention-days / compression-level / bad if-no-files-found / bad overwrite.
+        for (input, value) in [
+            ("retention-days", "91"),
+            ("retention-days", "-1"),
+            ("if-no-files-found", "abort"),
+            ("overwrite", "maybe"),
+            ("include-hidden-files", "yes"),
+            ("compression-level", "10"),
+        ] {
+            let yml = format!(
+                "on: push\njobs:\n  a:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          path: dist\n          {input}: {value}\n"
+            );
+            let err = GiteaWorkflow::parse(&yml)
+                .unwrap()
+                .validate_supported_actions()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(input), "{input}={value}: {err}");
+        }
+
+        // github.workspace without slash prefix is refused.
+        let bad_ws = "on: push\njobs:\n  a:\n    steps:\n      - uses: actions/upload-artifact@v4\n        with:\n          path: ${{ github.workspace }}extra\n";
+        let err = GiteaWorkflow::parse(bad_ws)
+            .unwrap()
+            .validate_supported_actions()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("github.workspace"), "{err}");
+
+        // Round 2 6d: backslash separator and whitespace after `!` are stripped cleanly.
+        assert_eq!(
+            strip_github_workspace_prefix(r"${{ github.workspace }}\target\*.jar"),
+            "target/*.jar"
+        );
+        assert_eq!(
+            strip_github_workspace_prefix("! ${{ github.workspace }}/dist"),
+            "!dist"
+        );
+        assert_eq!(
+            strip_github_workspace_prefix(r"! ${{ github.workspace }}\dist\tmp"),
+            "!dist/tmp"
+        );
+        assert_eq!(
+            strip_github_workspace_prefix(r"${{ github.workspace }}\"),
+            "."
+        );
+        assert_eq!(
+            strip_github_workspace_prefix(r"${{ github.workspace }}/a\ b"),
+            r"a\ b"
+        );
+
+        // Round 3 M3: a single upload-artifact followed by an expanded JS action
+        // step (`run: None, uses: None, action: Some(...)`) promotes to protocol 11.
+        let mut wf = GiteaWorkflow::parse(
+            "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mkdir -p dist && echo ok > dist/a.txt\n      - uses: actions/upload-artifact@v4\n        with:\n          name: dist\n          path: dist/\n",
+        )
+        .unwrap();
+        wf.jobs.get_mut("build").unwrap().steps.push(GiteaStep {
+            name: Some("Post JS action".to_owned()),
+            absorbed_error: false,
+            id: None,
+            uses: None,
+            with: HashMap::new(),
+            run: None,
+            shell: None,
+            env: HashMap::new(),
+            working_directory: None,
+            condition: None,
+            continue_on_error: None,
+            timeout_minutes: None,
+            action: Some(rg_process::ci_steps::ActionStep {
+                files: rg_process::ci_steps::ActionFiles::Workspace {
+                    path: ".github/actions/post".to_owned(),
+                },
+                repository: String::new(),
+                git_ref: String::new(),
+                using: "node20".to_owned(),
+                entry: "post.js".to_owned(),
+                state: "s1".to_owned(),
+            }),
+            granted_secrets: None,
+        });
+        let ci = wf.ci_config(&tests::test_context()).unwrap();
+        let build_job = ci.jobs.get("build").unwrap();
+        assert!(
+            build_job.artifacts.is_none(),
+            "M3: upload before expanded JS action must not stay as end-of-job row artifact"
+        );
+        let actions = &build_job.action_templates.as_ref().unwrap().variant_actions;
+        assert!(
+            actions.iter().any(|a| a.upload.is_some()),
+            "M3: upload before expanded JS action must promote to protocol-11 BuiltIn::Upload"
         );
     }
 }

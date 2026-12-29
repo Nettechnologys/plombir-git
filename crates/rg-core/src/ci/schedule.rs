@@ -358,6 +358,7 @@ async fn trigger(
             commit_sha,
             ref_name,
             trigger_type: SCHEDULE_EVENT,
+            event_action: None,
             // A scheduled run targets the branch it runs on, and has no
             // previous revision: `paths:` does not apply to it.
             base_branch: None,

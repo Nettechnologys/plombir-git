@@ -62,7 +62,7 @@ const COMPARED_AS_IT_IS = [
       agent_run_quota: ['day'],
       artifact: ['file_path'],
       attachment: ['blob_key', 'uuid'],
-      ci_cache_entry: ['file_path', 'key_hash'],
+      ci_cache_entry: ['file_path', 'key_hash', 'scope_hash', 'version_hash'],
       deploy_key: ['fingerprint'],
       email_confirmation: ['token_hash'],
       instance_signing_key: ['kid'],

@@ -2299,6 +2299,7 @@ async fn ensure_merge_group_ci(
                     commit_sha: &group_sha,
                     ref_name: &group_ref,
                     trigger_type: "merge_group",
+                    event_action: None,
                     // `merge_group` shares the `on: pull_request` filter, and the
                     // ref above is the synthetic group ref — the branch the filter
                     // is about is the one the queue is merging into.

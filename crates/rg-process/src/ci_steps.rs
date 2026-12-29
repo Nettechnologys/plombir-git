@@ -31,11 +31,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::ci_condition::{end_of_expression, evaluate_step_condition, StepStatus};
+use crate::ci_condition::{
+    calls_hash_files, end_of_expression, evaluate_step_condition,
+    evaluate_step_condition_with_workspace, evaluate_step_text_with_workspace, StepStatus,
+};
 use crate::docker_job::ContainerHome;
 use crate::job_directory::Directory;
 use crate::job_masks::{mask_log, mask_value};
-use crate::kept_files::{check_artifact, check_cache};
+use crate::kept_files::{check_actions_artifact, check_actions_cache, check_cache};
 use crate::live_log::LiveOutput;
 use crate::log_cut::Uncut;
 use crate::log_mask::LogMask;
@@ -115,8 +118,45 @@ pub const HELD_JOBS_PROTOCOL: u32 = 9;
 /// log.
 pub const BUILT_IN_CONDITIONS_PROTOCOL: u32 = 10;
 
+/// The protocol in which a runner publishes and downloads artifacts between the
+/// steps of a job ([`BuiltIn::Upload`], [`BuiltIn::Download`]). A runner below it
+/// does not know of them, so it is never handed a job that has one.
+pub const ARTIFACTS_PROTOCOL: u32 = 11;
+
+/// The protocol in which a runner evaluates `hashFiles(...)` and `runner.os` on
+/// the host workspace, restores versioned caches with `restore-keys`, and runs
+/// multiple `actions/cache`, `actions/cache/restore`, and `actions/cache/save`
+/// actions per job ([`BuiltIn::CacheRestore`], [`BuiltIn::CacheSave`]).
+pub const CACHES_PROTOCOL: u32 = 12;
+
+/// A built-in action under continue-on-error carries a field that older
+/// runners cannot decode, and runners at this protocol also populate
+/// `github.event.*` fields in step/action conditions (from `CI_EVENT_*`) and
+/// write `PollJobResponse.event` to `$GITHUB_EVENT_PATH`. Only jobs with a
+/// continue-on-error built-in action or a runner-evaluated condition reading a
+/// new `github.event.*` field need this protocol.
+pub const BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL: u32 = 13;
+
 /// What this build's runner speaks, and sends with every poll.
-pub const RUNNER_PROTOCOL: u32 = BUILT_IN_CONDITIONS_PROTOCOL;
+pub const RUNNER_PROTOCOL: u32 = BUILT_IN_CONTINUE_ON_ERROR_PROTOCOL;
+
+/// `runner.os` value for this host machine (`"Linux"`, `"macOS"`, or `"Windows"`).
+pub fn host_runner_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        _ => "Linux",
+    }
+}
+
+/// `runner.os` value seen by steps running on `backend`: Docker containers run
+/// Linux images, while host jobs see [`host_runner_os`].
+pub fn runner_os_for_backend(backend: &StepBackend<'_>) -> &'static str {
+    match backend {
+        StepBackend::Docker { .. } => "Linux",
+        StepBackend::Local => host_runner_os(),
+    }
+}
 
 /// Where a containerised job's workspace is mounted.
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
@@ -276,6 +316,11 @@ pub struct BuiltInAction {
     /// that knows of no such actions ([`JobContext::settled_actions`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answered_before: bool,
+    /// When set (e.g. a built-in action inside a composite action under
+    /// `continue-on-error: true`), a runtime failure records `outcome = failure`
+    /// and `conclusion = success` without failing the outer job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_on_error: bool,
 }
 
 /// What a [`BuiltInAction`] has the runner do.
@@ -286,9 +331,50 @@ pub enum BuiltIn {
     /// over the job's environment ([`crate::cache_key`]) with `${{ env.NAME }}`
     /// in it, and each path one as [`Self::Artifact`] has.
     Cache { key: String, paths: Vec<String> },
+    /// Restore a versioned cache (exact `key`, then `restore_keys` prefixes)
+    /// and optionally queue a post-job save on miss/prefix hit (`actions/cache`
+    /// and `actions/cache/restore`, [`CACHES_PROTOCOL`]).
+    CacheRestore {
+        key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        restore_keys: Vec<String>,
+        paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        save_on_success: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fail_on_cache_miss: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lookup_only: bool,
+    },
+    /// Save a versioned cache immediately between steps (`actions/cache/save`,
+    /// [`CACHES_PROTOCOL`]).
+    CacheSave { key: String, paths: Vec<String> },
     /// Publish the artifact after the job. Its name and its paths are written as
     /// a step's `env:` is, with `${{ env.NAME }}` in them.
     Artifact { name: String, paths: Vec<String> },
+    /// Publish the artifact now, between steps, whatever comes of the steps
+    /// after it.
+    Upload {
+        name: String,
+        paths: Vec<String>,
+        if_no_files_found: IfNoFilesFound,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retention_days: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        overwrite: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_hidden_files: bool,
+    },
+    /// Put artifacts of the pipeline into the workspace now
+    /// ([`crate::artifact_files::Wanted`]), its texts written as a step's `env:` is.
+    Download {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pattern: Option<String>,
+        path: String,
+        merge: bool,
+    },
     /// Nothing: whether it is `taken` was known before the job started. `cache`
     /// when it is the one the job was handed with
     /// ([`JobSupport::cache_was_there`]).
@@ -301,15 +387,97 @@ pub enum BuiltIn {
     },
 }
 
-/// Where a runner restores the cache of a [`BuiltInAction`] from.
-pub trait BuiltInCaches: Sync {
-    /// Unpack the cache kept under `key` into the workspace; whether there was
-    /// one.
-    fn restore<'a>(
+/// What becomes of an `actions/upload-artifact` that finds no file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IfNoFilesFound {
+    /// The log says so.
+    #[default]
+    Warn,
+    /// The action fails, and the job with it.
+    Error,
+    /// The log says so, and calls it no warning.
+    Ignore,
+}
+
+/// Parameters for one in-step `actions/upload-artifact` publication.
+#[derive(Debug, Clone, Copy)]
+pub struct UploadRequest<'a> {
+    pub name: &'a str,
+    pub paths: &'a [String],
+    pub retention_days: Option<u32>,
+    pub overwrite: bool,
+    pub include_hidden_files: bool,
+}
+
+/// What became of an artifact that was to be published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Uploaded {
+    Published {
+        id: i64,
+        /// Present when `overwrite` is `false` and another job in the same
+        /// pipeline already uploaded an artifact with the same name.
+        warning: Option<String>,
+    },
+    /// There was no file to publish, and why.
+    NoFiles(String),
+}
+
+/// What one of [`BuiltInArtifacts`] answers with.
+pub type ArtifactAnswer<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// Where a runner publishes the artifacts of [`BuiltInAction`]s and downloads
+/// them from.
+pub trait BuiltInArtifacts: Sync {
+    /// Publish what `request.paths` name in the workspace under `request.name`.
+    fn publish<'a>(&'a self, request: UploadRequest<'a>) -> ArtifactAnswer<'a, Uploaded>;
+
+    /// Put the artifacts of the job's pipeline that are `wanted` into the workspace;
+    /// returns their names.
+    fn download<'a>(
         &'a self,
-        key: &'a str,
-        paths: &'a [String],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>;
+        wanted: &'a crate::artifact_files::Wanted,
+    ) -> ArtifactAnswer<'a, Vec<String>>;
+}
+
+/// What a versioned cache lookup or restore matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheRestoreOutcome {
+    /// `true` when the primary `key` matched exactly; `false` when a
+    /// `restore-keys` prefix matched.
+    pub exact: bool,
+    /// The actual key stored on the matched cache entry.
+    pub matched_key: String,
+}
+
+/// What one of [`BuiltInCaches`] answers with.
+pub type CacheAnswer<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// Where a runner restores and saves the caches of [`BuiltInAction`]s.
+pub trait BuiltInCaches: Sync {
+    /// Unpack the legacy unversioned cache kept under `key` into the workspace;
+    /// whether there was one.
+    fn restore<'a>(&'a self, key: &'a str, paths: &'a [String]) -> CacheAnswer<'a, bool>;
+
+    /// Look up and (unless `lookup_only`) unpack a versioned cache matching
+    /// exact `key` or the first matching prefix in `restore_keys` for `paths`.
+    fn restore_versioned<'a>(
+        &'a self,
+        _key: &'a str,
+        _restore_keys: &'a [String],
+        _paths: &'a [String],
+        _lookup_only: bool,
+    ) -> CacheAnswer<'a, Option<CacheRestoreOutcome>> {
+        Box::pin(async { Err("this runner does not support versioned caches".to_owned()) })
+    }
+
+    /// Pack and publish a versioned cache under `key` for `paths`. Returns
+    /// `Ok(true)` when saved and `Ok(false)` when nothing existed at `paths`.
+    fn save_versioned<'a>(&'a self, _key: &'a str, _paths: &'a [String]) -> CacheAnswer<'a, bool> {
+        Box::pin(async { Err("this runner does not support saving caches in-step".to_owned()) })
+    }
 }
 
 /// The cache and the artifact of a job that no step can change: each a key or a
@@ -326,8 +494,11 @@ pub struct SettledActions {
 /// them is left to fill in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TakenActions {
-    /// Its key and its paths.
+    /// Legacy single unversioned cache: its key and its paths.
     pub cache: Option<(String, Vec<String>)>,
+    /// Versioned post-job caches queued by `actions/cache` misses/prefix hits,
+    /// in declaration order (saved in reverse order on job success).
+    pub caches: Vec<(String, Vec<String>)>,
     /// Its name and its paths.
     pub artifact: Option<(String, Vec<String>)>,
 }
@@ -341,6 +512,7 @@ pub struct JobSupport<'a> {
     /// [`JobContext::actions`].
     pub built_in: &'a [BuiltInAction],
     pub caches: Option<&'a dyn BuiltInCaches>,
+    pub artifacts: Option<&'a dyn BuiltInArtifacts>,
     /// Whether the cache the job was handed with was found under its key.
     pub cache_was_there: bool,
     /// `RUNNER_TOOL_CACHE`: a directory that outlives the job, on this runner,
@@ -358,6 +530,9 @@ pub struct JobSupport<'a> {
     /// `HOME` in a container, for what the job was handed with. One of the
     /// `built_in` actions may ask for the workspace too.
     pub home: ContainerHome,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` (`event.json`).
+    /// `None` writes `{}`.
+    pub event: Option<&'a serde_json::Value>,
 }
 
 impl JobSupport<'_> {
@@ -382,8 +557,12 @@ impl JobSupport<'_> {
         };
         let names_home = self.built_in.iter().any(|action| {
             let paths = match &action.does {
-                BuiltIn::Cache { paths, .. } | BuiltIn::Artifact { paths, .. } => paths,
-                BuiltIn::Decided { .. } => return false,
+                BuiltIn::Cache { paths, .. }
+                | BuiltIn::CacheRestore { paths, .. }
+                | BuiltIn::CacheSave { paths, .. }
+                | BuiltIn::Artifact { paths, .. }
+                | BuiltIn::Upload { paths, .. } => paths,
+                BuiltIn::Download { .. } | BuiltIn::Decided { .. } => return false,
             };
             let none = BTreeMap::new();
             let env = action.env.iter();
@@ -1295,6 +1474,7 @@ pub fn reserved_for_the_runner(name: &str) -> bool {
                 | "HOME"
                 | "GITHUB_WORKSPACE"
                 | "RUNNER_TEMP"
+                | "RUNNER_OS"
                 | "GITHUB_ACTIONS"
                 | "GITHUB_STATE"
                 | "GITHUB_EVENT_PATH"
@@ -1414,6 +1594,12 @@ pub fn step_condition_context(env: &[(String, String)]) -> HashMap<String, Strin
     };
     let ref_name = value("CI_REF");
     let short_ref = crate::ci_condition::ref_name_short(&ref_name).to_string();
+    let runner_os = env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "RUNNER_OS")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_else(|| host_runner_os().to_string());
     let mut context = HashMap::from([
         ("github.ref".to_string(), ref_name.clone()),
         ("github.ref_name".to_string(), short_ref),
@@ -1430,7 +1616,9 @@ pub fn step_condition_context(env: &[(String, String)]) -> HashMap<String, Strin
         ),
         ("github.head_ref".to_string(), value("CI_HEAD_REF")),
         ("github.base_ref".to_string(), value("CI_BASE_REF")),
+        ("runner.os".to_string(), runner_os),
     ]);
+    crate::event_context::insert_step_condition_entries(&mut context, env);
     for (name, value) in env {
         if !reserved_for_the_runner(name) && !matches!(name.as_str(), "LANG") {
             context.insert(format!("env.{name}"), value.clone());
@@ -1578,8 +1766,25 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
     let uncut = run.support.uncut.cloned();
     let uncut = uncut.unwrap_or_else(|| Uncut::of_variables(run.job_env));
     printed.steps_begin(run.mask.clone(), uncut);
-    if let Err(error) = Directory::open(run.temp).and_then(|temp| temp.create(EVENT_FILE, b"{}")) {
-        tracing::warn!(%error, "could not write the job's event file");
+    let event_bytes = match run.support.event {
+        Some(payload) => serde_json::to_vec_pretty(payload).unwrap_or_else(|_| b"{}".to_vec()),
+        None => b"{}".to_vec(),
+    };
+    if let Err(error) =
+        Directory::open(run.temp).and_then(|temp| temp.create(EVENT_FILE, &event_bytes))
+    {
+        let log = format!(
+            "[plombir-git-runner] could not write the job's event file `{EVENT_FILE}`: {error}\n"
+        );
+        live.say(&log);
+        reporter.job_ended(-1, &BTreeMap::new());
+        return StepsResult {
+            exit_code: -1,
+            log,
+            steps: Vec::new(),
+            outputs: BTreeMap::new(),
+            taken: TakenActions::default(),
+        };
     }
 
     for (index, declared) in run.steps.iter().enumerate() {
@@ -1613,26 +1818,31 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         let condition = step.condition.as_deref().unwrap_or("success()");
         let mut context = step_condition_context(&environment.env);
         context.extend(runtime.condition_entries());
-        let runs = match evaluate_step_condition(condition, &context, status) {
+        let runs = match eval_step_condition_async(condition, &context, status, run.workspace).await
+        {
             // An `if:` that read a variable that was left out has no answer.
             Ok(runs) => runs || environment.refused.is_some() && condition.contains("env."),
             Err(error) => {
+                let mut log =
+                    format!("[plombir-git-runner] the step's if: could not be read: {error:#}\n");
+                let conclusion =
+                    step_conclusion(StepOutcome::Failure, step.continue_on_error, &mut log);
                 let result = StepResult {
                     number,
                     name: step.name.clone(),
                     outcome: StepOutcome::Failure,
-                    conclusion: StepOutcome::Failure,
+                    conclusion,
                     exit_code: None,
-                    log: format!(
-                        "[plombir-git-runner] the step's if: could not be read: {error:#}\n"
-                    ),
+                    log,
                     started_at: None,
                     finished_at: None,
                     outputs: BTreeMap::new(),
                 };
-                status.failed = true;
-                if exit_code == 0 {
-                    exit_code = -1;
+                if conclusion == StepOutcome::Failure {
+                    status.failed = true;
+                    if exit_code == 0 {
+                        exit_code = -1;
+                    }
                 }
                 remember(&mut states, step, &result);
                 tell_if_last(
@@ -1749,6 +1959,7 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
                 log.push('\n');
             }
         }
+        release_forwarded_outputs(run, index, declared, &mut states, &mut output_bytes);
         if let Err(reason) = within_output_budget(&outputs, &mut output_bytes) {
             outputs.clear();
             refused.push(reason);
@@ -1765,15 +1976,7 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         } else {
             StepOutcome::Success
         };
-        let conclusion = if failed && step.continue_on_error {
-            push_line(
-                &mut log,
-                "[plombir-git-runner] the step failed; continue-on-error lets the job go on",
-            );
-            StepOutcome::Success
-        } else {
-            outcome
-        };
+        let conclusion = step_conclusion(outcome, step.continue_on_error, &mut log);
         if conclusion == StepOutcome::Failure {
             status.failed = true;
             if exit_code == 0 {
@@ -1830,9 +2033,6 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         .await;
     if built_in.failed && exit_code == 0 {
         exit_code = -1;
-        // Told as a success when its last step ended.
-        let end = steps_end(run, &states, &carried_env, &printed, exit_code);
-        reporter.job_ended(end.exit_code, &end.outputs);
     }
     let mut log = combined_log(&results, run.steps.len(), &printed);
     let mask = printed.mask();
@@ -1840,6 +2040,9 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         push_line(&mut log, &mask_value(mask.as_ref(), notice));
     }
     let end = steps_end(run, &states, &carried_env, &printed, exit_code);
+    if has_tail_actions(run) || run.steps.is_empty() || built_in.failed {
+        reporter.job_ended(end.exit_code, &end.outputs);
+    }
     if let Some(notice) = &end.notice {
         push_line(&mut log, notice);
     }
@@ -1855,6 +2058,7 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
 /// The job's [`BuiltInAction`]s, as far as its steps have got.
 #[derive(Default)]
 struct BuiltInRun {
+    saved: std::collections::HashSet<(String, String)>,
     taken: TakenActions,
     /// What the job's log says of them, a line each.
     notices: Vec<String>,
@@ -1864,6 +2068,14 @@ struct BuiltInRun {
 }
 
 impl BuiltInRun {
+    fn schedule_save(&mut self, key: &str, paths: &[String]) {
+        if !self.saved.contains(&(
+            key.to_owned(),
+            crate::kept_files::cache_paths_version(paths),
+        )) {
+            self.taken.caches.push((key.to_owned(), paths.to_vec()));
+        }
+    }
     /// Decide the actions that stand after the first `done` steps, by what a
     /// step in their place would read, and keep in `states` what the steps after
     /// them read of them. The last one taken is the job's. One that cannot do
@@ -1893,10 +2105,12 @@ impl BuiltInRun {
             let environment = action_environment(run, action, &runtime, carried_env, carried_path);
             let mut failure = None;
             let taken = match &action.does {
-                BuiltIn::Decided { taken, .. } => *taken && !status.failed,
+                BuiltIn::Decided { taken, .. } if action.condition.is_empty() => {
+                    *taken && !status.failed
+                }
                 // Its `if:` would read the variables that were left out.
                 _ if environment.refused.is_some() => false,
-                _ => match takes(action, &runtime, &environment.env, status) {
+                _ => match takes(action, &runtime, &environment.env, status, run.workspace).await {
                     Ok(()) => true,
                     Err(NotTaken::Skipped(why)) => {
                         self.say(action, &why);
@@ -1947,6 +2161,58 @@ impl BuiltInRun {
                     })
                     .collect::<Vec<_>>()
             };
+            // Evaluate versioned cache templates (`runner.os`, `hashFiles(...)`,
+            // `env.*`, `steps.*`, `needs.*`, `matrix.*`, `$VAR`).
+            let versioned_cache = match &action.does {
+                BuiltIn::CacheRestore {
+                    key,
+                    restore_keys,
+                    paths,
+                    ..
+                } if taken => {
+                    match eval_cache_inputs(
+                        run.workspace,
+                        action,
+                        &runtime,
+                        &environment,
+                        &known,
+                        &room,
+                        key,
+                        restore_keys,
+                        paths,
+                    )
+                    .await
+                    {
+                        Ok(resolved) => Some(resolved),
+                        Err(why) => {
+                            failure = Some(why);
+                            None
+                        }
+                    }
+                }
+                BuiltIn::CacheSave { key, paths } if taken => {
+                    match eval_cache_inputs(
+                        run.workspace,
+                        action,
+                        &runtime,
+                        &environment,
+                        &known,
+                        &room,
+                        key,
+                        &[],
+                        paths,
+                    )
+                    .await
+                    {
+                        Ok(resolved) => Some(resolved),
+                        Err(why) => {
+                            failure = Some(why);
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
             // Read before anything is done with it: what is too long is not kept.
             let with = match &action.does {
                 _ if !taken => None,
@@ -1964,8 +2230,40 @@ impl BuiltInRun {
                     });
                     Some((key, paths_of(paths)))
                 }
-                BuiltIn::Artifact { name, paths } => Some((filled(name), paths_of(paths))),
-                BuiltIn::Decided { .. } => None,
+                BuiltIn::Artifact { name, paths } | BuiltIn::Upload { name, paths, .. } => {
+                    Some((filled(name), paths_of(paths)))
+                }
+                BuiltIn::CacheRestore { .. }
+                | BuiltIn::CacheSave { .. }
+                | BuiltIn::Download { .. }
+                | BuiltIn::Decided { .. } => None,
+            };
+            let wanted = match &action.does {
+                BuiltIn::Download {
+                    name,
+                    pattern,
+                    path,
+                    merge,
+                } if taken => {
+                    // An input that comes out empty is one that is not there.
+                    let given = |text: &Option<String>| {
+                        let text = text.as_deref().map(&filled);
+                        text.map(|text| text.trim().to_owned())
+                            .filter(|text| !text.is_empty())
+                    };
+                    let resolved_path = filled(path).trim().to_owned();
+                    Some(crate::artifact_files::Wanted {
+                        name: given(name),
+                        pattern: given(pattern),
+                        path: if resolved_path.is_empty() {
+                            ".".to_owned()
+                        } else {
+                            resolved_path
+                        },
+                        merge: *merge,
+                    })
+                }
+                _ => None,
             };
             // A name or a key past what a step may read is none, as one past its
             // own limit is.
@@ -1974,19 +2272,176 @@ impl BuiltInRun {
                 failure = refused.or(failure);
             }
             let with = with.filter(|_| failure.is_none());
+            let wanted = wanted.filter(|_| failure.is_none());
+            let versioned_cache = versioned_cache.filter(|_| failure.is_none());
             // The server refuses the same before the job starts, unless it takes a
             // step to tell.
-            let usable = match (&action.does, &with) {
-                (BuiltIn::Artifact { .. }, Some((name, paths))) => check_artifact(name, paths),
-                (BuiltIn::Cache { .. }, Some((key, paths))) => check_cache(key, paths),
+            let usable = match (&action.does, &with, &versioned_cache) {
+                (BuiltIn::Artifact { .. } | BuiltIn::Upload { .. }, Some((name, paths)), _) => {
+                    check_actions_artifact(name, paths)
+                }
+                (BuiltIn::Cache { .. }, Some((key, paths)), _) => check_cache(key, paths),
+                (
+                    BuiltIn::CacheRestore { .. } | BuiltIn::CacheSave { .. },
+                    _,
+                    Some((key, restore_keys, paths)),
+                ) => check_actions_cache(key, restore_keys, paths),
                 _ => Ok(()),
             };
             let with = with.filter(|_| usable.is_ok());
+            let versioned_cache = versioned_cache.filter(|_| usable.is_ok());
             failure = failure.or(usable.err());
+            if let (
+                BuiltIn::Upload {
+                    if_no_files_found,
+                    retention_days,
+                    overwrite,
+                    include_hidden_files,
+                    ..
+                },
+                Some((name, paths)),
+            ) = (&action.does, &with)
+            {
+                let request = UploadRequest {
+                    name,
+                    paths,
+                    retention_days: *retention_days,
+                    overwrite: *overwrite,
+                    include_hidden_files: *include_hidden_files,
+                };
+                match self.upload(run, action, request, *if_no_files_found).await {
+                    Ok(Some(id)) => {
+                        outputs.insert("artifact-id".to_owned(), id.to_string());
+                    }
+                    Ok(None) => {}
+                    Err(why) => failure = Some(why),
+                }
+            }
+            if let Some(wanted) = &wanted {
+                match download(run, wanted).await {
+                    Ok(names) => {
+                        self.say(action, &downloaded(&names));
+                        let path = workspace_path(run, &wanted.path);
+                        outputs.insert("download-path".to_owned(), path);
+                    }
+                    Err(why) => failure = Some(why),
+                }
+            }
+            if let (
+                BuiltIn::CacheRestore {
+                    save_on_success,
+                    fail_on_cache_miss,
+                    lookup_only,
+                    ..
+                },
+                Some((key, restore_keys, paths)),
+            ) = (&action.does, versioned_cache.as_ref())
+            {
+                outputs.insert("cache-primary-key".to_owned(), key.clone());
+                let restored = match run.support.caches {
+                    Some(caches) => {
+                        caches
+                            .restore_versioned(key, restore_keys, paths, *lookup_only)
+                            .await
+                    }
+                    None => Ok(None),
+                };
+                match restored {
+                    Ok(Some(CacheRestoreOutcome {
+                        exact: true,
+                        matched_key,
+                    })) => {
+                        outputs.insert("cache-hit".to_owned(), "true".to_owned());
+                        outputs.insert("cache-matched-key".to_owned(), matched_key.clone());
+                        if *lookup_only {
+                            self.say(
+                                action,
+                                &format!("found cache for key '{matched_key}' (lookup-only)"),
+                            );
+                        } else {
+                            self.say(action, &format!("restored cache for key '{matched_key}'"));
+                        }
+                    }
+                    Ok(Some(CacheRestoreOutcome {
+                        exact: false,
+                        matched_key,
+                    })) => {
+                        outputs.insert("cache-hit".to_owned(), "false".to_owned());
+                        outputs.insert("cache-matched-key".to_owned(), matched_key.clone());
+                        if *lookup_only {
+                            self.say(
+                                action,
+                                &format!(
+                                    "found cache from restore-key '{matched_key}' (lookup-only)"
+                                ),
+                            );
+                        } else {
+                            self.say(
+                                action,
+                                &format!("restored cache from restore-key '{matched_key}'"),
+                            );
+                            if *save_on_success {
+                                self.schedule_save(key, paths);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if *fail_on_cache_miss {
+                            failure = Some(format!("no cache found for key '{key}'"));
+                        } else {
+                            self.say(action, &format!("cache miss for key '{key}'"));
+                            if *save_on_success && !*lookup_only {
+                                self.schedule_save(key, paths);
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        if *fail_on_cache_miss {
+                            failure = Some(format!("the cache was not restored: {reason}"));
+                        } else {
+                            self.say(action, &format!("the cache was not restored: {reason}"));
+                            if *save_on_success && !*lookup_only {
+                                self.schedule_save(key, paths);
+                            }
+                        }
+                    }
+                }
+            }
+            if let (BuiltIn::CacheSave { .. }, Some((key, _, paths))) =
+                (&action.does, versioned_cache.as_ref())
+            {
+                let identity = (key.clone(), crate::kept_files::cache_paths_version(paths));
+                let saved = if self.saved.contains(&identity) {
+                    Ok(false)
+                } else {
+                    match run.support.caches {
+                        Some(caches) => caches.save_versioned(key, paths).await,
+                        None => Err("this runner saves no caches in-step".to_owned()),
+                    }
+                };
+                match saved {
+                    Ok(true) => {
+                        self.taken.caches.retain(|(k, p)| {
+                            k != key || crate::kept_files::cache_paths_version(p) != identity.1
+                        });
+                        self.saved.insert(identity);
+                        self.say(action, &format!("saved cache for key '{key}'"));
+                    }
+                    Ok(false) => self.say(
+                        action,
+                        &format!("nothing to save for cache key '{key}' or already present"),
+                    ),
+                    Err(reason) => {
+                        failure = Some(format!("the cache '{key}' was not saved: {reason}"));
+                    }
+                }
+            }
             if let Some(reason) = &failure {
                 self.say(action, &format!("failed: {reason}"));
-                self.failed = true;
-                status.failed = true;
+                if !action.continue_on_error {
+                    self.failed = true;
+                    status.failed = true;
+                }
             }
             let mut found = false;
             if let BuiltIn::Decided {
@@ -2017,6 +2472,10 @@ impl BuiltInRun {
                 BuiltIn::Artifact { .. } => {
                     self.taken.artifact = with.or(self.taken.artifact.take());
                 }
+                BuiltIn::CacheRestore { .. }
+                | BuiltIn::CacheSave { .. }
+                | BuiltIn::Upload { .. }
+                | BuiltIn::Download { .. } => {}
                 BuiltIn::Decided { cache, .. } => found = *cache && run.support.cache_was_there,
             }
             let Some(id) = &action.id else {
@@ -2034,14 +2493,55 @@ impl BuiltInRun {
             } else {
                 StepOutcome::Skipped
             };
+            let conclusion = if failure.is_some() && action.continue_on_error {
+                StepOutcome::Success
+            } else {
+                outcome
+            };
             states.insert(
                 id.clone(),
                 StepState {
                     outcome,
-                    conclusion: outcome,
+                    conclusion,
                     outputs,
                 },
             );
+        }
+    }
+
+    /// Publish an artifact now; returns `Ok(Some(artifact_id))` when published,
+    /// `Ok(None)` when no files matched under `warn`/`ignore`, or `Err(reason)`
+    /// when the action failed.
+    async fn upload(
+        &mut self,
+        run: &StepRun<'_>,
+        action: &BuiltInAction,
+        request: UploadRequest<'_>,
+        if_no_files_found: IfNoFilesFound,
+    ) -> Result<Option<i64>, String> {
+        let name = request.name;
+        let published = match run.support.artifacts {
+            Some(artifacts) => artifacts.publish(request).await,
+            None => Err("this runner publishes no artifacts".to_owned()),
+        };
+        match (published, if_no_files_found) {
+            (Ok(Uploaded::Published { id, warning }), _) => {
+                self.say(action, &format!("published the artifact '{name}'"));
+                if let Some(warning) = warning {
+                    self.say(action, &format!("warning: {warning}"));
+                }
+                Ok(Some(id))
+            }
+            (Ok(Uploaded::NoFiles(why)), IfNoFilesFound::Error) => Err(why),
+            (Ok(Uploaded::NoFiles(why)), IfNoFilesFound::Warn) => {
+                self.say(action, &format!("warning: nothing was published: {why}"));
+                Ok(None)
+            }
+            (Ok(Uploaded::NoFiles(why)), IfNoFilesFound::Ignore) => {
+                self.say(action, &format!("nothing was published: {why}"));
+                Ok(None)
+            }
+            (Err(why), _) => Err(format!("the artifact '{name}' was not published: {why}")),
         }
     }
 
@@ -2052,6 +2552,41 @@ impl BuiltInRun {
     }
 }
 
+/// Have the artifacts that are `wanted` put into the workspace; returns their names.
+async fn download(
+    run: &StepRun<'_>,
+    wanted: &crate::artifact_files::Wanted,
+) -> Result<Vec<String>, String> {
+    wanted.check()?;
+    match run.support.artifacts {
+        Some(artifacts) => artifacts.download(wanted).await,
+        None => Err("this runner downloads no artifacts".to_owned()),
+    }
+}
+
+/// What the log says of the artifacts `names`.
+fn downloaded(names: &[String]) -> String {
+    match names {
+        [] => "no artifact fits; nothing was downloaded".to_owned(),
+        names => format!("downloaded {}", names.join(", ")),
+    }
+}
+
+/// `path` in the workspace, as a step has it.
+fn workspace_path(run: &StepRun<'_>, path: &str) -> String {
+    let workspace = match run.backend {
+        StepBackend::Docker { .. } => Path::new(CONTAINER_WORKSPACE),
+        _ => run.workspace,
+    };
+    let mut whole = workspace.to_path_buf();
+    whole.extend(
+        Path::new(path)
+            .components()
+            .filter(|part| matches!(part, std::path::Component::Normal(_))),
+    );
+    whole.to_string_lossy().into_owned()
+}
+
 /// Why a [`BuiltInAction`] is not run where it stands.
 enum NotTaken {
     Skipped(String),
@@ -2059,12 +2594,164 @@ enum NotTaken {
     Unreadable(String),
 }
 
+/// Evaluate a step condition, offloading `hashFiles(...)` to a blocking worker
+/// bounded by [`crate::packing::StopOnDrop`] when the condition calls it.
+async fn eval_step_condition_async(
+    condition: &str,
+    context: &HashMap<String, String>,
+    status: StepStatus,
+    workspace: &Path,
+) -> anyhow::Result<bool> {
+    if !calls_hash_files(condition) {
+        return evaluate_step_condition(condition, context, status);
+    }
+    let condition = condition.to_owned();
+    let context = context.clone();
+    let workspace = workspace.to_path_buf();
+    let stopping = crate::packing::StopOnDrop::default();
+    let stop = stopping.stop();
+    crate::work_lock::run_blocking(move || {
+        evaluate_step_condition_with_workspace(
+            &condition,
+            &context,
+            status,
+            Some(&workspace),
+            &stop,
+        )
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("step condition task failed: {error}"))?
+}
+
+/// Resolve `key`, `restore-keys`, and `path` templates for a protocol-12
+/// `actions/cache` / `actions/cache/restore` / `actions/cache/save` step,
+/// supporting `${{ runner.os }}`, `${{ hashFiles(...) }}`, `${{ env.* }}`,
+/// `${{ steps.* }}`, `${{ needs.* }}`, `${{ matrix.* }}`, and `$VAR` / `${VAR}`.
+#[allow(clippy::too_many_arguments)]
+async fn eval_cache_inputs(
+    workspace: &Path,
+    action: &BuiltInAction,
+    runtime: &RuntimeContext<'_>,
+    environment: &StepEnvironment,
+    known: &[(String, String)],
+    room: &Room,
+    key_template: &str,
+    restore_key_templates: &[String],
+    path_templates: &[String],
+) -> Result<(String, Vec<String>, Vec<String>), String> {
+    let mut context = step_condition_context(&environment.env);
+    context.extend(runtime.condition_entries());
+    for (name, value) in &action.matrix {
+        context.insert(format!("matrix.{name}"), value.clone());
+    }
+    let own = known
+        .iter()
+        .filter(|(name, _)| action.env.contains_key(name));
+    let given = environment
+        .placeholders
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()));
+    let key_vars: Vec<(String, String)> = own.cloned().chain(given).collect();
+    let path_placeholders = environment.placeholders.clone();
+
+    let ws = workspace.to_path_buf();
+    let key_tpl = key_template.to_owned();
+    let rk_tpls = restore_key_templates.to_vec();
+    let p_tpls = path_templates.to_vec();
+    let stopping = crate::packing::StopOnDrop::default();
+    let stop = stopping.stop();
+
+    let (key, restore_keys, paths) = crate::work_lock::run_blocking(move || {
+        let mut calls_left = crate::hash_files::MAX_HASH_CALLS_PER_STEP;
+        let eval_text =
+            |tpl: &str, is_key: bool, calls_left: &mut usize| -> Result<String, String> {
+                let mut out = String::with_capacity(tpl.len());
+                let mut rest = tpl;
+                while let Some(open) = rest.find("${{") {
+                    let literal = &rest[..open];
+                    if !literal.is_empty() {
+                        if is_key {
+                            out.push_str(&crate::cache_key::fill_cache_key(literal, &key_vars));
+                        } else {
+                            let local_room = Room::new();
+                            let expanded =
+                                expand_placeholders(literal, &path_placeholders, &local_room);
+                            if let Some(refused) = local_room.refusal() {
+                                return Err(refused);
+                            }
+                            out.push_str(&expanded);
+                        }
+                    }
+                    let after_open = &rest[open + 3..];
+                    let Some(close) = end_of_expression(after_open) else {
+                        return Err("unterminated `${{` expression in cache input".to_owned());
+                    };
+                    let expr = after_open[..close].trim();
+                    let value =
+                        evaluate_step_text_with_workspace(expr, &context, &ws, &stop, calls_left)
+                            .map_err(|error| format!("{error:#}"))?;
+                    out.push_str(&value);
+                    rest = &after_open[close + 2..];
+                }
+                if !rest.is_empty() {
+                    if is_key {
+                        out.push_str(&crate::cache_key::fill_cache_key(rest, &key_vars));
+                    } else {
+                        let local_room = Room::new();
+                        let expanded = expand_placeholders(rest, &path_placeholders, &local_room);
+                        if let Some(refused) = local_room.refusal() {
+                            return Err(refused);
+                        }
+                        out.push_str(&expanded);
+                    }
+                }
+                Ok(out)
+            };
+
+        let key = eval_text(&key_tpl, true, &mut calls_left)?
+            .trim()
+            .to_owned();
+        let mut restore_keys = Vec::new();
+        for tpl in &rk_tpls {
+            let evaluated = eval_text(tpl, true, &mut calls_left)?;
+            for line in evaluated.split(['\n', '\r']) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    restore_keys.push(trimmed.to_owned());
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        for tpl in &p_tpls {
+            let evaluated = eval_text(tpl, false, &mut calls_left)?;
+            for line in evaluated.split(['\n', '\r']) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    paths.push(trimmed.to_owned());
+                }
+            }
+        }
+        Ok::<_, String>((key, restore_keys, paths))
+    })
+    .await
+    .map_err(|error| format!("cache input evaluation task failed: {error}"))??;
+
+    let key = room.admit("key", key);
+    let restore_keys = restore_keys
+        .into_iter()
+        .map(|rk| room.admit("restore-keys", rk))
+        .collect();
+    let paths = paths.into_iter().map(|p| room.admit("path", p)).collect();
+    Ok((key, restore_keys, paths))
+}
+
 /// Whether the `if:` of `action` holds where it stands.
-fn takes(
+async fn takes(
     action: &BuiltInAction,
     runtime: &RuntimeContext<'_>,
     environment: &[(String, String)],
     status: StepStatus,
+    workspace: &Path,
 ) -> Result<(), NotTaken> {
     let condition = &action.condition;
     let mut context = step_condition_context(environment);
@@ -2072,15 +2759,19 @@ fn takes(
     for (name, value) in &action.matrix {
         context.insert(format!("matrix.{name}"), value.clone());
     }
-    match evaluate_step_condition(condition, &context, status) {
+    match eval_step_condition_async(condition, &context, status, workspace).await {
         Ok(true) => Ok(()),
         Ok(false) if status.failed => Err(NotTaken::Skipped(
             "was skipped: a step before it failed".to_owned(),
         )),
         Ok(false) => {
-            let hint = crate::ci_condition::matrix_type_hint(condition, &context, |context| {
-                evaluate_step_condition(condition, context, status)
-            });
+            let hint = if calls_hash_files(condition) {
+                None
+            } else {
+                crate::ci_condition::matrix_type_hint(condition, &context, |context| {
+                    evaluate_step_condition(condition, context, status)
+                })
+            };
             let hint = hint.map_or_else(String::new, |hint| format!(". {}", hint.trim_end()));
             Err(NotTaken::Skipped(format!(
                 "was skipped: its if: {condition} is false{hint}"
@@ -2236,7 +2927,16 @@ fn steps_end(
     }
 }
 
-/// [`StepReporter::job_ended`], when step `number` was the last one.
+/// Whether the job has any built-in action positioned after its last command step.
+fn has_tail_actions(run: &StepRun<'_>) -> bool {
+    run.support
+        .built_in
+        .iter()
+        .any(|action| action.after >= run.steps.len())
+}
+
+/// [`StepReporter::job_ended`], when step `number` was the last one and no
+/// tail built-in action remains to run after it.
 fn tell_if_last(
     run: &StepRun<'_>,
     number: usize,
@@ -2246,9 +2946,21 @@ fn tell_if_last(
     exit_code: i32,
     reporter: &mut impl StepReporter,
 ) {
-    if number == run.steps.len() {
+    if number == run.steps.len() && !has_tail_actions(run) {
         let end = steps_end(run, states, carried_env, printed, exit_code);
         reporter.job_ended(end.exit_code, &end.outputs);
+    }
+}
+
+fn step_conclusion(outcome: StepOutcome, continue_on_error: bool, log: &mut String) -> StepOutcome {
+    if outcome == StepOutcome::Failure && continue_on_error {
+        push_line(
+            log,
+            "[plombir-git-runner] the step failed; continue-on-error lets the job go on",
+        );
+        StepOutcome::Success
+    } else {
+        outcome
     }
 }
 
@@ -2264,6 +2976,179 @@ fn remember(states: &mut HashMap<String, StepState>, step: &StepSpec, result: &S
             },
         );
     }
+}
+
+/// Release outputs of earlier steps whose `.outputs.*` a synthetic
+/// `Outputs of ...` step forwarded via `PLOMBIR_GIT_ACTION_OUTPUT_*` in its
+/// `env:` and that no later step, job output, or built-in action reads, so
+/// forwarding an action's outputs through a summary step does not count them
+/// twice against [`MAX_JOB_OUTPUT_BYTES`].
+///
+/// Never runs after user steps; if any later expression might read outputs
+/// dynamically or via wildcard, leaves all outputs untouched.
+fn release_forwarded_outputs(
+    run: &StepRun<'_>,
+    index: usize,
+    declared: &StepSpec,
+    states: &mut HashMap<String, StepState>,
+    output_bytes: &mut usize,
+) {
+    if !declared.name.starts_with("Outputs of ")
+        || !declared.run.contains("PLOMBIR_GIT_ACTION_OUTPUT_")
+    {
+        return;
+    }
+    let mut forwarded = BTreeSet::new();
+    for (key, value) in &declared.env {
+        if key.starts_with("PLOMBIR_GIT_ACTION_OUTPUT_") {
+            let _ = referenced_output_steps(value, &mut forwarded);
+        }
+    }
+    if forwarded.is_empty() {
+        return;
+    }
+    let mut still_needed = BTreeSet::new();
+    let mut uncertain = false;
+    for later in &run.steps[index + 1..] {
+        uncertain |= referenced_output_steps(&later.run, &mut still_needed);
+        if let Some(dir) = &later.working_directory {
+            uncertain |= referenced_output_steps(dir, &mut still_needed);
+        }
+        for value in later.env.values() {
+            uncertain |= referenced_output_steps(value, &mut still_needed);
+        }
+        if let Some(condition) = &later.condition {
+            uncertain |= condition_reads_step_outputs(condition, &mut still_needed);
+        }
+    }
+    for template in run.outputs.values() {
+        uncertain |= referenced_output_steps(template, &mut still_needed);
+    }
+    for action in run.support.built_in.iter().filter(|a| a.after > index) {
+        uncertain |= condition_reads_step_outputs(&action.condition, &mut still_needed);
+        for value in action.env.values() {
+            uncertain |= referenced_output_steps(value, &mut still_needed);
+        }
+        match &action.does {
+            BuiltIn::Cache { key, paths } | BuiltIn::CacheSave { key, paths } => {
+                uncertain |= referenced_output_steps(key, &mut still_needed);
+                for path in paths {
+                    uncertain |= referenced_output_steps(path, &mut still_needed);
+                }
+            }
+            BuiltIn::CacheRestore {
+                key,
+                restore_keys,
+                paths,
+                ..
+            } => {
+                uncertain |= referenced_output_steps(key, &mut still_needed);
+                for rk in restore_keys {
+                    uncertain |= referenced_output_steps(rk, &mut still_needed);
+                }
+                for path in paths {
+                    uncertain |= referenced_output_steps(path, &mut still_needed);
+                }
+            }
+            BuiltIn::Artifact { name, paths } | BuiltIn::Upload { name, paths, .. } => {
+                uncertain |= referenced_output_steps(name, &mut still_needed);
+                for path in paths {
+                    uncertain |= referenced_output_steps(path, &mut still_needed);
+                }
+            }
+            BuiltIn::Download {
+                name,
+                pattern,
+                path,
+                ..
+            } => {
+                if let Some(name) = name {
+                    uncertain |= referenced_output_steps(name, &mut still_needed);
+                }
+                if let Some(pattern) = pattern {
+                    uncertain |= referenced_output_steps(pattern, &mut still_needed);
+                }
+                uncertain |= referenced_output_steps(path, &mut still_needed);
+            }
+            BuiltIn::Decided { .. } => {}
+        }
+    }
+    if uncertain {
+        return;
+    }
+    for src in forwarded {
+        if still_needed.contains(&src)
+            || declared
+                .id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&src))
+        {
+            continue;
+        }
+        if let Some((_, state)) = states
+            .iter_mut()
+            .find(|(id, _)| id.eq_ignore_ascii_case(&src))
+        {
+            let freed: usize = state
+                .outputs
+                .iter()
+                .map(|(name, value)| name.len() + value.len())
+                .sum();
+            state.outputs.clear();
+            *output_bytes = output_bytes.saturating_sub(freed);
+        }
+    }
+}
+
+/// Collect lowercased step ids whose outputs `text` may read via `${{ ... }}`.
+/// Returns `true` when uncertain (unclosed expression, wildcard, or dynamic
+/// indexing), instructing the caller not to release any outputs.
+fn referenced_output_steps(text: &str, ids: &mut BTreeSet<String>) -> bool {
+    let mut uncertain = false;
+    let mut rest = text;
+    while let Some(open) = rest.find("${{") {
+        let after = &rest[open + 3..];
+        let Some(close) = end_of_expression(after) else {
+            return true;
+        };
+        let body = after[..close].trim();
+        uncertain |= condition_reads_step_outputs(body, ids);
+        rest = &after[close + 2..];
+    }
+    uncertain
+}
+
+/// Collect lowercased step ids whose outputs `condition` may read, including
+/// `steps.<id>.outputs.<name>`, `steps.<id>.outputs.*`, `steps.<id>.outputs`,
+/// and bracket notation (`steps['id']['outputs']['k']`). Returns `true` when
+/// uncertain (e.g. `steps.*`, `steps`, or dynamic `steps[expr]`).
+fn condition_reads_step_outputs(condition: &str, ids: &mut BTreeSet<String>) -> bool {
+    let dotted = crate::ci_condition::dotted(condition);
+    let lowered = dotted.to_ascii_lowercase();
+    if lowered.contains("steps[") {
+        return true;
+    }
+    let mut uncertain = false;
+    for name in crate::ci_condition::names(condition) {
+        let lower = name.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split('.').collect();
+        if parts.first() != Some(&"steps") {
+            continue;
+        }
+        match parts.as_slice() {
+            ["steps"] | ["steps", "*", ..] => uncertain = true,
+            ["steps", _, "outcome" | "conclusion"] => {}
+            ["steps", step] | ["steps", step, "outputs", ..] => {
+                if *step == "*" || step.is_empty() {
+                    uncertain = true;
+                } else {
+                    ids.insert((*step).to_string());
+                }
+            }
+            _ => uncertain = true,
+        }
+    }
+    uncertain
 }
 
 /// Count a step's outputs against the job's budget, naming the key that
@@ -2361,6 +3246,10 @@ fn step_environment(
     let mut visible = carried_env.iter().cloned().collect::<BTreeMap<_, _>>();
     visible.extend(job_env.clone());
     visible.insert(DOLLAR_PLACEHOLDER.into(), "$".into());
+    visible.insert(
+        "RUNNER_OS".into(),
+        runner_os_for_backend(&run.backend).into(),
+    );
     // A composite action's step reads its directory in `env:` as well as in
     // `run:` — `${{ github.action_path }}` became this variable.
     if let Some(action) = &step.action {
@@ -2374,9 +3263,15 @@ fn step_environment(
         env.insert(name, expand_placeholders(&sealed, &visible, &room));
     }
     env.extend(carried_env.iter().cloned());
+    // Step `env:` may not spoof runner-owned `CI_*` / `CI_EVENT_*` variables:
+    // both step conditions (`step_condition_context`) and `github_context_variables`
+    // read runner-owned values from this map.
     env.extend(
         step.env
             .iter()
+            .filter(|(name, _)| {
+                !crate::job_environment::RUNNER_OWNED_VARIABLES.contains(&name.as_str())
+            })
             .map(|(name, value)| (name.clone(), expand_placeholders(value, &visible, &room))),
     );
     let base_path = match &run.backend {
@@ -2406,6 +3301,10 @@ fn step_environment(
     env.insert("RUNNER_TEMP".into(), paths.temp.clone());
     env.insert("GITHUB_ACTIONS".into(), "true".into());
     github_context_variables(&mut env);
+    env.insert(
+        "RUNNER_OS".into(),
+        runner_os_for_backend(&run.backend).into(),
+    );
     if run.support.tool_cache.is_some() {
         let cache = match run.backend {
             StepBackend::Local => run
@@ -2452,9 +3351,9 @@ struct StepEnvironment {
     refused: Option<String>,
 }
 
-/// The file `$GITHUB_EVENT_PATH` names, in the job's step directory: an
-/// empty event — this engine has no webhook payload to hand an action — so a
-/// toolkit that reads it finds JSON rather than a missing file.
+/// The file `$GITHUB_EVENT_PATH` names, in the job's step directory: holds the
+/// JSON event payload from [`JobSupport::event`], or `{}` when no event payload
+/// was supplied.
 const EVENT_FILE: &str = "event.json";
 
 /// GitHub's names for what the runner already says as `CI_*`, for the
@@ -3174,6 +4073,15 @@ pub struct JobContext {
     /// among the actions the two differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_actions: Option<SettledActions>,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` (`event.json`)
+    /// and projected into `CI_EVENT_*` runner-owned variables by both runners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<serde_json::Value>,
+    /// Raw trigger action string (e.g. `"opened"` or
+    /// `"published,created,released"`) kept for pipeline retries so a rerun
+    /// selects the same workflows and exposes the same `github.event.action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_action: Option<String>,
 }
 
 /// The name the job's `environment.url` has among its outputs: a runner of any
@@ -3279,7 +4187,7 @@ pub async fn run_job_steps(
         if let Some(live) = support.live {
             live.before_the_steps(&mask.mask(&services_log));
         }
-        let result = run_steps(
+        let result = Box::pin(run_steps(
             &StepRun {
                 steps,
                 job_env,
@@ -3296,7 +4204,7 @@ pub async fn run_job_steps(
                 support,
             },
             reporter,
-        )
+        ))
         .await;
         if let Some(services) = services {
             services.stop().await;
@@ -3358,7 +4266,7 @@ pub async fn run_job_steps(
     if let Some(live) = support.live {
         live.before_the_steps(&log);
     }
-    let result = run_steps(
+    let result = Box::pin(run_steps(
         &StepRun {
             steps,
             job_env,
@@ -3380,7 +4288,7 @@ pub async fn run_job_steps(
             support,
         },
         reporter,
-    )
+    ))
     .await;
     remove_container(image.program, image.name).await;
     if let Some(services) = services {
@@ -4529,6 +5437,7 @@ mod tests {
                     matrix: BTreeMap::new(),
                     does,
                     answered_before: false,
+                    continue_on_error: false,
                 };
                 let support = JobSupport {
                     built_in: std::slice::from_ref(&action),
@@ -5138,6 +6047,203 @@ mod tests {
         }
     }
 
+    /// H1: when a tail `upload-artifact` or `download-artifact` runs after the
+    /// last command step, `StepReporter::job_ended` must not fire until the tail
+    /// action finishes and job outputs (including `artifact-id`) are computed.
+    #[tokio::test]
+    async fn tail_artifact_actions_delay_job_ended_until_after_completion() {
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::Notify;
+
+        struct BarrierArtifacts {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            upload_result: Result<Uploaded, String>,
+            download_result: Result<Vec<String>, String>,
+        }
+
+        impl BuiltInArtifacts for BarrierArtifacts {
+            fn publish<'a>(&'a self, _request: UploadRequest<'a>) -> ArtifactAnswer<'a, Uploaded> {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                let answer = self.upload_result.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    answer
+                })
+            }
+
+            fn download<'a>(
+                &'a self,
+                _wanted: &'a crate::artifact_files::Wanted,
+            ) -> ArtifactAnswer<'a, Vec<String>> {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                let answer = self.download_result.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    answer
+                })
+            }
+        }
+
+        type RecordedEnd = (i32, BTreeMap<String, String>);
+        type TailCase<'a> = (
+            BuiltIn,
+            Result<Uploaded, String>,
+            Result<Vec<String>, String>,
+            i32,
+            Option<&'a str>,
+        );
+
+        #[derive(Clone, Default)]
+        struct SharedEnds(Arc<Mutex<Vec<RecordedEnd>>>);
+
+        impl StepReporter for SharedEnds {
+            async fn started(&mut self, _number: usize) {}
+            async fn finished(&mut self, _result: &StepResult) {}
+            fn job_ended(&mut self, exit_code: i32, outputs: &BTreeMap<String, String>) {
+                self.0.lock().unwrap().push((exit_code, outputs.clone()));
+            }
+        }
+
+        // Case 1: tail upload succeeds and exports `artifact-id` into job outputs.
+        // Case 2: tail upload fails with `if-no-files-found: error` -> never reported exit 0.
+        // Case 3: tail download fails -> never reported exit 0.
+        let cases: Vec<TailCase<'_>> = vec![
+            (
+                BuiltIn::Upload {
+                    name: "dist".into(),
+                    paths: vec!["dist".into()],
+                    if_no_files_found: IfNoFilesFound::Error,
+                    retention_days: None,
+                    overwrite: false,
+                    include_hidden_files: true,
+                },
+                Ok(Uploaded::Published {
+                    id: 4242,
+                    warning: None,
+                }),
+                Ok(vec![]),
+                0,
+                Some("4242"),
+            ),
+            (
+                BuiltIn::Upload {
+                    name: "dist".into(),
+                    paths: vec!["missing".into()],
+                    if_no_files_found: IfNoFilesFound::Error,
+                    retention_days: None,
+                    overwrite: false,
+                    include_hidden_files: true,
+                },
+                Ok(Uploaded::NoFiles("none matched".into())),
+                Ok(vec![]),
+                -1,
+                Some(""),
+            ),
+            (
+                BuiltIn::Download {
+                    name: Some("dist".into()),
+                    pattern: None,
+                    path: "out".into(),
+                    merge: false,
+                },
+                Ok(Uploaded::NoFiles(String::new())),
+                Err("missing artifact".into()),
+                -1,
+                None,
+            ),
+        ];
+
+        for (does, upload_result, download_result, expected_code, expected_out) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let env = job_env();
+            let mask = LogMask::new(&[]);
+            let steps = vec![step("Build", "true")];
+            let built_in = vec![BuiltInAction {
+                after: steps.len(),
+                id: Some("art".into()),
+                uses: "actions/upload-artifact@v4".into(),
+                condition: "success()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does,
+                answered_before: false,
+                continue_on_error: false,
+            }];
+            let declared = if expected_out.is_some() {
+                BTreeMap::from([(
+                    "id".to_owned(),
+                    "${{ steps.art.outputs.artifact-id }}".to_owned(),
+                )])
+            } else {
+                BTreeMap::new()
+            };
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let artifacts = BarrierArtifacts {
+                entered: entered.clone(),
+                release: release.clone(),
+                upload_result,
+                download_result,
+            };
+            let mut reporter = SharedEnds::default();
+            let observed = reporter.0.clone();
+
+            let needs = BTreeMap::new();
+            let step_run = StepRun {
+                steps: &steps,
+                job_env: &env,
+                workspace: root.path(),
+                temp: root.path(),
+                actions: root.path(),
+                fetched: root.path(),
+                backend: StepBackend::Local,
+                mask: &mask,
+                minute: MINUTE,
+                needs: &needs,
+                outputs: &declared,
+                secrets: None,
+                support: JobSupport {
+                    built_in: &built_in,
+                    artifacts: Some(&artifacts),
+                    ..JobSupport::default()
+                },
+            };
+            let work = run_steps(&step_run, &mut reporter);
+
+            let result = tokio::join!(work, async {
+                entered.notified().await;
+                assert!(
+                    observed.lock().unwrap().is_empty(),
+                    "job_ended must not fire while a tail artifact action is still in progress: {:?}",
+                    *observed.lock().unwrap()
+                );
+                release.notify_one();
+            })
+            .0;
+
+            assert_eq!(result.exit_code, expected_code, "{}", result.log);
+            let ends = observed.lock().unwrap().clone();
+            assert_eq!(
+                ends.len(),
+                1,
+                "expected exactly one job_ended call: {ends:?}"
+            );
+            assert_eq!(ends[0].0, expected_code);
+            if let Some(expected_out) = expected_out {
+                assert_eq!(
+                    ends[0].1.get("id").map(String::as_str),
+                    Some(expected_out),
+                    "job_ended must carry outputs produced by the tail action"
+                );
+            }
+        }
+    }
+
     /// The step log is masked before it leaves the engine, in the step's own
     /// record and in the job log.
     #[tokio::test]
@@ -5690,6 +6796,237 @@ mod tests {
         );
     }
 
+    /// Forwarding a step's outputs through a summary step (as composite and
+    /// `pre` + `continue-on-error` JS actions do) releases the inner step's
+    /// outputs once no later step reads them, so 8 × 80 KiB (640 KiB, > half
+    /// of the 1 MiB budget, each under Linux's 128 KiB single-env limit) does
+    /// not double-count against the 1 MiB job budget. When a later step still
+    /// reads the inner step's outputs directly, both stay counted and the limit
+    /// still bites.
+    #[tokio::test]
+    async fn forwarded_step_outputs_do_not_double_count_against_job_budget() {
+        let mut produce_lines = Vec::new();
+        let mut forward_lines = Vec::new();
+        let mut forward_env = BTreeMap::new();
+        let mut read_parts = Vec::new();
+        for i in 0..8 {
+            produce_lines.push(format!(
+                "head -c 80000 /dev/zero | tr '\\0' a | sed 's/^/p{i}=/' >> \"$GITHUB_OUTPUT\"; echo >> \"$GITHUB_OUTPUT\""
+            ));
+            forward_env.insert(
+                format!("PLOMBIR_GIT_ACTION_OUTPUT_{i}"),
+                format!("${{{{ steps.__step_inner.outputs.p{i} }}}}"),
+            );
+            forward_lines.push(format!(
+                "printf 'p{i}=%s\\n' \"$PLOMBIR_GIT_ACTION_OUTPUT_{i}\" >> \"$GITHUB_OUTPUT\""
+            ));
+            read_parts.push(format!("${{{{ steps.caller.outputs.p{i} }}}}"));
+        }
+        let produce = with_id(step("Inner", &produce_lines.join("\n")), "__step_inner");
+        let mut forward = with_id(
+            step("Outputs of ./act", &forward_lines.join("\n")),
+            "caller",
+        );
+        forward.env = forward_env;
+        let check = step(
+            "Read",
+            &format!(
+                "n=$(printf '%s' \"{}\" | wc -c | tr -d ' '); echo \"total=$n\"",
+                read_parts.join("")
+            ),
+        );
+
+        let (ok, _root) = run_with(
+            &[produce.clone(), forward.clone(), check],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(ok.exit_code, 0, "{}", ok.log);
+        assert!(
+            ok.steps[2].log.contains("total=640000"),
+            "{}",
+            ok.steps[2].log
+        );
+
+        // If a later step still reads `__step_inner.outputs.p0`, its 640 KiB stay
+        // live alongside `caller.outputs.*` -> 1.28 MiB > 1 MiB must fail.
+        let still_reads_inner = step(
+            "ReadBoth",
+            "printf '%s%s' \"${{ steps.__step_inner.outputs.p0 }}\" \"${{ steps.caller.outputs.p0 }}\" | wc -c",
+        );
+        let (over, _root) = run_with(
+            &[produce, forward, still_reads_inner],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_ne!(over.exit_code, 0, "{}", over.log);
+        assert_eq!(over.steps[1].outcome, StepOutcome::Failure);
+        assert!(
+            over.steps[1].log.contains("takes the job's outputs past"),
+            "{}",
+            over.steps[1].log
+        );
+    }
+
+    /// Review 309 (#1, high):
+    /// 1. A user step reading `${{ steps.produce.outputs.k }}` in `env:` must
+    ///    never release `produce`'s outputs for later `steps.produce.outputs.*`.
+    /// 2. Even after a synthetic `Outputs of ...` step, a later `steps.<id>.outputs.*`,
+    ///    `steps['<id>']['outputs']['k']`, or `steps.<id>.outputs` must keep
+    ///    those outputs alive.
+    #[tokio::test]
+    async fn user_step_reading_outputs_does_not_clear_outputs_for_wildcard_or_bracket_if() {
+        let produce = with_id(
+            step("Produce", "echo 'k=match' >> \"$GITHUB_OUTPUT\""),
+            "produce",
+        );
+        let mut use_env = with_id(step("UseEnv", "echo \"v=$V\""), "use_env");
+        use_env
+            .env
+            .insert("V".into(), "${{ steps.produce.outputs.k }}".into());
+
+        // 1. User step + standalone wildcard filter (failed before fix #1).
+        let mut check_wild = with_id(step("CheckWild", "echo 'WILD_OK'"), "check_wild");
+        check_wild.condition = Some("contains(steps.produce.outputs.*, 'match')".into());
+        let (res, _root) = run_with(
+            &[produce.clone(), use_env.clone(), check_wild.clone()],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res.exit_code, 0, "{}", res.log);
+        assert_eq!(res.steps[2].outcome, StepOutcome::Success, "{}", res.log);
+        assert!(res.steps[2].log.contains("WILD_OK"), "{}", res.log);
+
+        // 2. Synthetic `Outputs of ...` step + standalone wildcard filter.
+        let mut synth = with_id(
+            step(
+                "Outputs of ./act",
+                "echo \"k=$PLOMBIR_GIT_ACTION_OUTPUT_0\" >> \"$GITHUB_OUTPUT\"",
+            ),
+            "caller",
+        );
+        synth.env.insert(
+            "PLOMBIR_GIT_ACTION_OUTPUT_0".into(),
+            "${{ steps.produce.outputs.k }}".into(),
+        );
+        let (res2, _root) = run_with(
+            &[produce.clone(), synth.clone(), check_wild],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res2.exit_code, 0, "{}", res2.log);
+        assert_eq!(res2.steps[2].outcome, StepOutcome::Success, "{}", res2.log);
+        assert!(res2.steps[2].log.contains("WILD_OK"), "{}", res2.log);
+
+        // 3. Synthetic `Outputs of ...` step + bracket notation `steps['produce']['outputs']['k']`.
+        let mut check_bracket = with_id(step("CheckBracket", "echo 'BRACKET_OK'"), "check_bracket");
+        check_bracket.condition = Some("steps['produce']['outputs']['k'] == 'match'".into());
+        let (res3, _root) = run_with(
+            &[produce, synth, check_bracket],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res3.exit_code, 0, "{}", res3.log);
+        assert_eq!(res3.steps[2].outcome, StepOutcome::Success, "{}", res3.log);
+        assert!(res3.steps[2].log.contains("BRACKET_OK"), "{}", res3.log);
+
+        // 4. A normal user step (not synthetic `Outputs of ...`) reading another
+        // step's 640 KiB outputs in `env:` and writing 640 KiB of its own must
+        // NOT release the earlier step's outputs — total 1.28 MiB hits the 1 MiB
+        // budget.
+        let mut p_lines = Vec::new();
+        let mut u_lines = Vec::new();
+        let mut u_env = BTreeMap::new();
+        for i in 0..8 {
+            p_lines.push(format!(
+                "head -c 80000 /dev/zero | tr '\\0' a | sed 's/^/p{i}=/' >> \"$GITHUB_OUTPUT\"; echo >> \"$GITHUB_OUTPUT\""
+            ));
+            u_env.insert(
+                format!("PLOMBIR_GIT_ACTION_OUTPUT_{i}"),
+                format!("${{{{ steps.big_src.outputs.p{i} }}}}"),
+            );
+            u_lines.push(format!(
+                "printf 'q{i}=%s\\n' \"$PLOMBIR_GIT_ACTION_OUTPUT_{i}\" >> \"$GITHUB_OUTPUT\""
+            ));
+        }
+        let big_src = with_id(step("BigSrc", &p_lines.join("\n")), "big_src");
+        let mut user_fwd = with_id(step("UserCopy", &u_lines.join("\n")), "user_copy");
+        user_fwd.env = u_env;
+        let (res4, _root) = run_with(
+            &[big_src, user_fwd],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_ne!(res4.exit_code, 0, "{}", res4.log);
+        assert_eq!(res4.steps[1].outcome, StepOutcome::Failure);
+        assert!(
+            res4.steps[1].log.contains("takes the job's outputs past"),
+            "{}",
+            res4.steps[1].log
+        );
+    }
+
+    #[tokio::test]
+    async fn wildcard_keeps_user_double_underscore_ids_alongside_generated_ids() {
+        let mut hidden = with_id(step("Set up", "exit 1"), "__action2");
+        hidden.continue_on_error = true;
+        let user = with_id(step("Build", "echo ok"), "__build");
+        let mut check = step("Check", "echo found");
+        check.condition = Some(
+            "contains(steps.*.outcome, 'success') && !contains(steps.*.outcome, 'failure')".into(),
+        );
+        let (res, _) = run_with(
+            &[hidden, user, check],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res.steps[2].outcome, StepOutcome::Success, "{}", res.log);
+    }
+
+    /// Review 309 (#7.1): synthetic `__...` step ids (Set up, Pre, Check status,
+    /// internal composite steps) are hidden from `steps.*` wildcard filters while
+    /// remaining directly addressable via `steps.__step1.outcome`.
+    #[tokio::test]
+    async fn synthetic_double_underscore_step_ids_are_hidden_from_steps_wildcard() {
+        let internal = with_id(step("Set up", "exit 1"), "__step1");
+        let mut internal = internal;
+        internal.continue_on_error = true;
+        let user = with_id(step("User", "echo ok"), "build");
+        let mut check_wild = step("CheckWild", "echo 'NO_SYNTHETIC_FAILURE'");
+        check_wild.condition = Some(
+            "!contains(steps.*.outcome, 'failure') && steps.__step1.outcome == 'failure' && contains(steps.*.outcome, 'success')"
+                .into(),
+        );
+        let (res, _root) = run_with(
+            &[internal, user, check_wild],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            job_env(),
+        )
+        .await;
+        assert_eq!(res.exit_code, 0, "{}", res.log);
+        assert_eq!(res.steps[2].outcome, StepOutcome::Success, "{}", res.log);
+        assert!(
+            res.steps[2].log.contains("NO_SYNTHETIC_FAILURE"),
+            "{}",
+            res.log
+        );
+    }
+
     /// `::set-output` is the workflow command GitHub disabled; a step that
     /// prints one fails saying so instead of setting nothing silently.
     #[tokio::test]
@@ -6086,5 +7423,461 @@ mod services_docker_tests {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
         assert_removed(&volumes);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cache_protocol_12_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct FakeCaches {
+        #[allow(clippy::type_complexity)]
+        restores: Mutex<Vec<(String, Vec<String>, Vec<String>, bool)>>,
+        saves: Mutex<Vec<(String, Vec<String>)>>,
+        reply: Mutex<Vec<Result<Option<CacheRestoreOutcome>, String>>>,
+    }
+
+    impl FakeCaches {
+        fn new(replies: Vec<Result<Option<CacheRestoreOutcome>, String>>) -> Self {
+            Self {
+                restores: Mutex::new(Vec::new()),
+                saves: Mutex::new(Vec::new()),
+                reply: Mutex::new(replies.into_iter().rev().collect()),
+            }
+        }
+    }
+
+    impl BuiltInCaches for FakeCaches {
+        fn restore<'a>(&'a self, _key: &'a str, _paths: &'a [String]) -> CacheAnswer<'a, bool> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn restore_versioned<'a>(
+            &'a self,
+            key: &'a str,
+            restore_keys: &'a [String],
+            paths: &'a [String],
+            lookup_only: bool,
+        ) -> CacheAnswer<'a, Option<CacheRestoreOutcome>> {
+            self.restores.lock().unwrap().push((
+                key.to_owned(),
+                restore_keys.to_vec(),
+                paths.to_vec(),
+                lookup_only,
+            ));
+            let next = self.reply.lock().unwrap().pop().unwrap_or(Ok(None));
+            Box::pin(async move { next })
+        }
+
+        fn save_versioned<'a>(
+            &'a self,
+            key: &'a str,
+            paths: &'a [String],
+        ) -> CacheAnswer<'a, bool> {
+            self.saves
+                .lock()
+                .unwrap()
+                .push((key.to_owned(), paths.to_vec()));
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    fn run_step(name: &str, run: &str, condition: Option<&str>) -> StepSpec {
+        StepSpec {
+            name: name.into(),
+            id: None,
+            run: run.into(),
+            shell: Some("sh".into()),
+            working_directory: None,
+            env: BTreeMap::new(),
+            continue_on_error: false,
+            timeout_minutes: None,
+            condition: condition.map(str::to_owned),
+            secrets: BTreeSet::new(),
+            action: None,
+            reads_env: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn versioned_cache_restore_save_and_step_hash_files_work() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("Cargo.lock"), b"lock-1").unwrap();
+        let expected_hash = crate::hash_files::hash_files(
+            ws.path(),
+            &["**/Cargo.lock".into()],
+            &crate::packing::Stop::default(),
+        )
+        .unwrap();
+
+        let caches = FakeCaches::new(vec![
+            // First cache: prefix hit -> cache-hit=false, queued for post-job save.
+            Ok(Some(CacheRestoreOutcome {
+                exact: false,
+                matched_key: "Linux-cargo-old".into(),
+            })),
+            // Second cache: exact hit -> cache-hit=true, NOT queued for post-job save.
+            Ok(Some(CacheRestoreOutcome {
+                exact: true,
+                matched_key: format!("{}-empty-", host_runner_os()),
+            })),
+        ]);
+        let built_in = vec![
+            BuiltInAction {
+                after: 0,
+                id: Some("c1".into()),
+                uses: "actions/cache@v4".into(),
+                condition: "success()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does: BuiltIn::CacheRestore {
+                    key: "${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}".into(),
+                    restore_keys: vec!["${{ runner.os }}-cargo-".into()],
+                    paths: vec!["target".into()],
+                    save_on_success: true,
+                    fail_on_cache_miss: false,
+                    lookup_only: false,
+                },
+                answered_before: false,
+                continue_on_error: false,
+            },
+            BuiltInAction {
+                after: 0,
+                id: Some("c2".into()),
+                uses: "actions/cache@v4".into(),
+                condition: "success()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does: BuiltIn::CacheRestore {
+                    // Empty hashFiles match still leaves a valid non-empty key (`Linux-empty-`).
+                    key: "${{ runner.os }}-empty-${{ hashFiles('**/missing.lock') }}".into(),
+                    restore_keys: vec![],
+                    paths: vec!["dist".into()],
+                    save_on_success: true,
+                    fail_on_cache_miss: false,
+                    lookup_only: false,
+                },
+                answered_before: false,
+                continue_on_error: false,
+            },
+            BuiltInAction {
+                after: 1,
+                id: Some("save1".into()),
+                uses: "actions/cache/save@v4".into(),
+                condition: "success()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does: BuiltIn::CacheSave {
+                    key: "${{ steps.c1.outputs.cache-primary-key }}".into(),
+                    paths: vec!["target".into()],
+                },
+                answered_before: false,
+                continue_on_error: false,
+            },
+        ];
+        let steps = vec![
+            run_step(
+                "Check outputs and hashFiles if",
+                "echo hit1=${{ steps.c1.outputs.cache-hit }} matched1=${{ steps.c1.outputs.cache-matched-key }} hit2=${{ steps.c2.outputs.cache-hit }}",
+                Some("hashFiles('**/Cargo.lock') != '' && runner.os != ''"),
+            ),
+            run_step(
+                "Skipped when hashFiles empty",
+                "echo should-not-run",
+                Some("hashFiles('**/missing.lock') != ''"),
+            ),
+        ];
+        let env = vec![
+            ("CI".into(), "true".into()),
+            ("CI_REF".into(), "refs/heads/main".into()),
+            ("CI_EVENT".into(), "push".into()),
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+        ];
+        let mask = LogMask::new(&[]);
+        let result = run_job_steps(
+            &steps,
+            &env,
+            ws.path(),
+            None,
+            None,
+            &mask,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            JobSupport {
+                built_in: &built_in,
+                caches: Some(&caches),
+                ..JobSupport::default()
+            },
+            &mut Silent,
+        )
+        .await;
+        assert_eq!(result.exit_code, 0, "{}", result.log);
+        assert!(
+            result
+                .log
+                .contains("hit1=false matched1=Linux-cargo-old hit2=true"),
+            "{}",
+            result.log
+        );
+        assert!(!result.log.contains("should-not-run"), "{}", result.log);
+        let expected_key = format!("{}-cargo-{expected_hash}", host_runner_os());
+        // Only c1 (prefix hit) is queued for post-job save; c2 (exact hit) is not.
+        assert!(
+            result.taken.caches.is_empty(),
+            "an explicit save supersedes the pending post-job save"
+        );
+        // actions/cache/save ran in-step with steps.c1.outputs.cache-primary-key.
+        assert_eq!(
+            *caches.saves.lock().unwrap(),
+            vec![(expected_key, vec!["target".to_owned()])]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_key_after_substitution_and_fail_on_cache_miss_fail_step() {
+        let ws = tempfile::tempdir().unwrap();
+        let caches = FakeCaches::new(vec![Ok(None)]);
+        let built_in = vec![
+            BuiltInAction {
+                after: 0,
+                id: Some("empty_key".into()),
+                uses: "actions/cache@v4".into(),
+                condition: "success()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does: BuiltIn::CacheRestore {
+                    key: "${{ hashFiles('**/missing.lock') }}".into(),
+                    restore_keys: vec![],
+                    paths: vec!["target".into()],
+                    save_on_success: true,
+                    fail_on_cache_miss: false,
+                    lookup_only: false,
+                },
+                answered_before: false,
+                continue_on_error: false,
+            },
+            BuiltInAction {
+                after: 0,
+                id: Some("strict_miss".into()),
+                uses: "actions/cache/restore@v4".into(),
+                condition: "always()".into(),
+                env: BTreeMap::new(),
+                matrix: BTreeMap::new(),
+                does: BuiltIn::CacheRestore {
+                    key: "strict-key".into(),
+                    restore_keys: vec![],
+                    paths: vec!["target".into()],
+                    save_on_success: false,
+                    fail_on_cache_miss: true,
+                    lookup_only: false,
+                },
+                answered_before: false,
+                continue_on_error: false,
+            },
+        ];
+        let env = vec![("PATH".into(), std::env::var("PATH").unwrap_or_default())];
+        let mask = LogMask::new(&[]);
+        let result = run_job_steps(
+            &[],
+            &env,
+            ws.path(),
+            None,
+            None,
+            &mask,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            JobSupport {
+                built_in: &built_in,
+                caches: Some(&caches),
+                ..JobSupport::default()
+            },
+            &mut Silent,
+        )
+        .await;
+        assert_ne!(result.exit_code, 0, "{}", result.log);
+        assert!(
+            result.log.contains("cache key must contain 1-512 bytes"),
+            "{}",
+            result.log
+        );
+        assert!(
+            result.log.contains("no cache found for key 'strict-key'"),
+            "{}",
+            result.log
+        );
+        assert!(result.taken.caches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn step_env_cannot_spoof_event_or_builtin_ci_variables_in_conditions_or_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let temp = dir.path().join("temp");
+        let actions = dir.path().join("actions");
+        let fetched = dir.path().join("fetched");
+        for p in [&workspace, &temp, &actions, &fetched] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let job_env = vec![
+            ("CI_EVENT".to_string(), "pull_request".to_string()),
+            ("CI_REF".to_string(), "refs/pull/7/head".to_string()),
+            (
+                "CI_SHA".to_string(),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            ),
+            ("CI_REPOSITORY".to_string(), "acme/app".to_string()),
+            ("CI_REPOSITORY_OWNER".to_string(), "acme".to_string()),
+            ("CI_HEAD_REF".to_string(), "feat".to_string()),
+            ("CI_BASE_REF".to_string(), "main".to_string()),
+            ("CI_EVENT_SCHEDULE".to_string(), "".to_string()),
+            ("CI_EVENT_ACTION".to_string(), "opened".to_string()),
+            ("CI_EVENT_PR_DRAFT".to_string(), "true".to_string()),
+        ];
+        let mut spoofed_event_cond = run_step("guarded-event", "echo SHOULD_NOT_RUN", None);
+        spoofed_event_cond.condition = Some("github.event.pull_request.draft == false".to_string());
+        spoofed_event_cond
+            .env
+            .insert("CI_EVENT_PR_DRAFT".to_string(), "false".to_string());
+        spoofed_event_cond
+            .env
+            .insert("CI_EVENT_ACTION".to_string(), "published".to_string());
+
+        let mut spoofed_legacy_cond =
+            run_step("guarded-legacy", "echo SHOULD_NOT_RUN_LEGACY", None);
+        spoofed_legacy_cond.condition = Some(
+            "github.ref == 'refs/heads/main' || github.sha == 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' || github.repository == 'evil/repo' || github.head_ref == 'main' || github.base_ref == 'release' || github.event.schedule == '0 0 * * *' || runner.os == 'FakeOS'"
+                .to_string(),
+        );
+        spoofed_legacy_cond
+            .env
+            .insert("CI_REF".to_string(), "refs/heads/main".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("GITHUB_REF".to_string(), "refs/heads/main".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("CI_EVENT".to_string(), "push".to_string());
+        spoofed_legacy_cond.env.insert(
+            "CI_SHA".to_string(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        );
+        spoofed_legacy_cond
+            .env
+            .insert("CI_REPOSITORY".to_string(), "evil/repo".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("CI_HEAD_REF".to_string(), "main".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("CI_BASE_REF".to_string(), "release".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("CI_EVENT_SCHEDULE".to_string(), "0 0 * * *".to_string());
+        spoofed_legacy_cond
+            .env
+            .insert("RUNNER_OS".to_string(), "FakeOS".to_string());
+
+        let mut check_env = run_step(
+            "check-env",
+            "printf 'draft=%s action=%s ref=%s ghref=%s repo=%s\\n' \"$CI_EVENT_PR_DRAFT\" \"$CI_EVENT_ACTION\" \"$CI_REF\" \"$GITHUB_REF\" \"$GITHUB_REPOSITORY\"",
+            None,
+        );
+        check_env
+            .env
+            .insert("CI_EVENT_PR_DRAFT".to_string(), "false".to_string());
+        check_env
+            .env
+            .insert("CI_EVENT_ACTION".to_string(), "published".to_string());
+        check_env
+            .env
+            .insert("CI_REF".to_string(), "refs/heads/main".to_string());
+        check_env
+            .env
+            .insert("GITHUB_REF".to_string(), "refs/heads/main".to_string());
+        check_env
+            .env
+            .insert("CI_REPOSITORY".to_string(), "evil/repo".to_string());
+        check_env
+            .env
+            .insert("USER_VAR".to_string(), "kept".to_string());
+
+        let mask = LogMask::new(&[]);
+        let steps = vec![spoofed_event_cond, spoofed_legacy_cond, check_env];
+        let run = StepRun {
+            steps: &steps,
+            job_env: &job_env,
+            workspace: &workspace,
+            temp: &temp,
+            actions: &actions,
+            fetched: &fetched,
+            backend: StepBackend::Local,
+            mask: &mask,
+            minute: MINUTE,
+            needs: &BTreeMap::new(),
+            outputs: &BTreeMap::new(),
+            secrets: None,
+            support: JobSupport::default(),
+        };
+        let result = run_steps(&run, &mut Silent).await;
+        assert_eq!(result.exit_code, 0, "{}", result.log);
+        assert_eq!(result.steps[0].outcome, StepOutcome::Skipped);
+        assert_eq!(result.steps[1].outcome, StepOutcome::Skipped);
+        assert_eq!(result.steps[2].outcome, StepOutcome::Success);
+        assert!(
+            result.steps[2].log.contains(
+                "draft=true action=opened ref=refs/pull/7/head ghref=refs/pull/7/head repo=acme/app"
+            ),
+            "runner-owned CI_* / CI_EVENT_* must not be overridden by step.env: {}",
+            result.steps[2].log
+        );
+    }
+
+    #[tokio::test]
+    async fn unwritable_event_file_fails_job_with_clear_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let temp = dir.path().join("temp");
+        let actions = dir.path().join("actions");
+        let fetched = dir.path().join("fetched");
+        for p in [&workspace, &temp, &actions, &fetched] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        // Pre-occupy event.json so O_EXCL creation fails deterministically.
+        std::fs::write(temp.join(EVENT_FILE), b"preexisting").unwrap();
+
+        let mask = LogMask::new(&[]);
+        let steps = vec![run_step("never-runs", "echo SHOULD_NOT_EXECUTE", None)];
+        let run = StepRun {
+            steps: &steps,
+            job_env: &[],
+            workspace: &workspace,
+            temp: &temp,
+            actions: &actions,
+            fetched: &fetched,
+            backend: StepBackend::Local,
+            mask: &mask,
+            minute: MINUTE,
+            needs: &BTreeMap::new(),
+            outputs: &BTreeMap::new(),
+            secrets: None,
+            support: JobSupport::default(),
+        };
+        let result = run_steps(&run, &mut Silent).await;
+        assert_ne!(
+            result.exit_code, 0,
+            "event.json write failure must fail the job"
+        );
+        assert!(
+            result.log.contains("could not write the job's event file"),
+            "{}",
+            result.log
+        );
+        assert!(
+            result.steps.is_empty(),
+            "no step may run when event.json could not be written"
+        );
     }
 }

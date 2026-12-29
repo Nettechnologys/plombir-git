@@ -146,8 +146,22 @@ export const issues = {
     request<IssueTemplate[]>(`${repoPath(owner, repo)}/issue_templates`),
   templateConfig: (owner: string, repo: string) =>
     request<IssueConfig>(`${repoPath(owner, repo)}/issue_config`),
-  list: (owner: string, repo: string, state?: string, page?: number, perPage?: number, labels?: string | string[]) => {
-    const scalar = qs({ state, page, per_page: perPage, labels: Array.isArray(labels) ? undefined : labels });
+  list: (
+    owner: string,
+    repo: string,
+    state?: string,
+    page?: number,
+    perPage?: number,
+    labels?: string | string[],
+    milestoneId?: number,
+  ) => {
+    const scalar = qs({
+      state,
+      page,
+      per_page: perPage,
+      labels: Array.isArray(labels) ? undefined : labels,
+      milestone_id: milestoneId,
+    });
     const structural = labelFilterQuery(labels);
     const query = structural.length > 0
       ? `${scalar === '' ? '?' : `${scalar}&`}${structural.join('&')}`

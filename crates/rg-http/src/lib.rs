@@ -836,6 +836,16 @@ impl AppState {
             .spawn_pull_request_ci(&self.db, pr, actor_id);
     }
 
+    pub fn spawn_pull_request_ci_for_action(
+        &self,
+        pr: rg_db::entities::pull_request::Model,
+        action: Option<&'static str>,
+        actor_id: Option<i64>,
+    ) {
+        self.post_push_context()
+            .spawn_pull_request_ci_for_action(&self.db, pr, action, actor_id);
+    }
+
     /// This process's CI wiring, in the borrowed form a pipeline-triggering
     /// path takes (the merge queue, the pull-request trigger).
     /// What an assignment to a bot needs to start an agent run
@@ -862,6 +872,31 @@ impl AppState {
             notifier: Some(self.notifier()),
             storage_limits: self.storage_limits,
         }
+    }
+
+    /// Trigger `on: release` CI for a newly published release, tracked on
+    /// `delivery_tracker` so graceful shutdown drains it.
+    pub fn spawn_release_ci(
+        &self,
+        repo_id: i64,
+        actor_id: i64,
+        tag_name: String,
+        event_action: &'static str,
+    ) {
+        let state = self.clone();
+        self.delivery_tracker.spawn(async move {
+            let ci = state.pipeline_ci();
+            rg_core::release::ci::trigger_release_ci_best_effort(
+                &state.db,
+                &state.repo_root,
+                repo_id,
+                actor_id,
+                &tag_name,
+                event_action,
+                &ci,
+            )
+            .await;
+        });
     }
 }
 
@@ -1853,7 +1888,7 @@ pub async fn sweep_stuck_jobs(state: &AppState, heard: &hearing::Hearing) {
         };
         match reset {
             Ok(handed_back) => {
-                crate::api::runners::after_hand_back(state, handed_back).await;
+                crate::api::runners::after_hand_back(state, job_id, handed_back).await;
             }
             Err(e) => {
                 tracing::error!(job_id, error = %format!("{e:#}"), "Failed to reset stuck job");
@@ -2315,28 +2350,9 @@ async fn remove_containers_of(state: &AppState, repo_id: i64, pipeline_id: i64) 
     if !free {
         return Ok(());
     }
-    let repo_path = path_of_finished(state, repo_id).await?;
-    resume(state, repo_id, pipeline_id, &repo_path)
+    resume(state, repo_id, pipeline_id)
         .await
         .context("start a runner for a finished pipeline")
-}
-
-/// Where the repository of a finished pipeline is.
-async fn path_of_finished(state: &AppState, repo_id: i64) -> Result<std::path::PathBuf> {
-    let repo = rg_db::ops::repo_ops::find_by_id(&state.db, repo_id)
-        .await
-        .context("load the repository of a finished pipeline")?;
-    Ok(match &repo {
-        Some(repo) => {
-            let storage_owner = recovery_storage_owner(state, repo).await?;
-            state
-                .repo_root
-                .join(format!("{storage_owner}/{}.git", repo.name))
-        }
-        // A repository can be deleted once its pipelines are canceled. There is
-        // no worktree of it to take off a list, only the directory.
-        None => rg_core::ci::workspaces::of_repository(&state.repo_root, repo_id),
-    })
 }
 
 /// How often a running server tries again to delete the workspaces of finished
@@ -2448,13 +2464,15 @@ async fn remove_workspace_of(state: &AppState, repo_id: i64, pipeline_id: i64) -
     if !is_over().await? {
         return Ok(false);
     }
-    let repo_path = path_of_finished(state, repo_id).await?;
+    // A repository can be deleted once its pipelines are canceled.
+    let held =
+        rg_core::repo::reading::hold_directory_of(&state.db, &state.repo_root, repo_id).await;
     let storage_root = state.repo_root.clone();
     tokio::task::spawn_blocking(move || {
         rg_core::ci::workspaces::remove_left_over(
             lock,
             &storage_root,
-            &repo_path,
+            held.as_ref().ok(),
             repo_id,
             pipeline_id,
         )
@@ -2515,34 +2533,19 @@ async fn recover_one_pipeline(
     // The runner takes it again for itself.
     drop(lock);
 
-    let repo = rg_db::ops::repo_ops::find_by_id(&state.db, pipeline.repo_id)
-        .await
-        .context("load the repository of an interrupted pipeline")?
-        .context("repository of an interrupted pipeline no longer exists")?;
-    let storage_owner = recovery_storage_owner(state, &repo).await?;
-    let repo_path = state
-        .repo_root
-        .join(format!("{storage_owner}/{}.git", repo.name));
-
-    resume(state, repo.id, pipeline.id, &repo_path)
+    resume(state, pipeline.repo_id, pipeline.id)
         .await
         .context("resume an interrupted pipeline")?;
     Ok(true)
 }
 
 /// Give `pipeline_id` a runner.
-async fn resume(
-    state: &AppState,
-    repo_id: i64,
-    pipeline_id: i64,
-    repo_path: &std::path::Path,
-) -> Result<()> {
+async fn resume(state: &AppState, repo_id: i64, pipeline_id: i64) -> Result<()> {
     state
         .ci_engine
         .resume_pipeline(rg_core::ci::ResumePipelineParams {
             db: &state.db,
             repo_root: &state.repo_root,
-            repo_path,
             repo_id,
             pipeline_id,
             docker_enabled: state.docker_enabled,
@@ -2553,28 +2556,6 @@ async fn resume(
             external_url: state.external_url.as_deref(),
         })
         .await
-}
-
-/// The on-disk owner directory of a repository, resolved without a route to
-/// read it from: the organization's name for an org repository, otherwise the
-/// owning user's username. The handler-side twin is `resolve_repo_storage_owner`
-/// in `api::ci`, which takes the owner straight off the URL.
-async fn recovery_storage_owner(
-    state: &AppState,
-    repo: &rg_db::entities::repository::Model,
-) -> Result<String> {
-    if let Some(org_id) = repo.org_id {
-        return rg_db::ops::org_ops::get_org(&state.db, org_id)
-            .await
-            .context("load the organization owning an interrupted pipeline's repository")?
-            .map(|org| org.name)
-            .context("organization owning an interrupted pipeline's repository no longer exists");
-    }
-    rg_db::ops::user_ops::find_by_id(&state.db, repo.owner_id)
-        .await
-        .context("load the user owning an interrupted pipeline's repository")?
-        .map(|user| user.username)
-        .context("user owning an interrupted pipeline's repository no longer exists")
 }
 
 #[cfg(test)]
