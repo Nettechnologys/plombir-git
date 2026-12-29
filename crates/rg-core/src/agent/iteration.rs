@@ -268,6 +268,7 @@ async fn try_after_review_mention(
         })),
     };
     let trigger_key = format!("pr_mention:{}:{}", mention.source, speaker.bot.id);
+    let pr_id = pr.id;
     let write = pools.write();
     let reserved = rg_db::contention::retry_transaction("record an agent run iteration", || {
         let planned = &planned;
@@ -283,6 +284,25 @@ async fn try_after_review_mention(
                 // by then.
                 rg_db::ops::administration_ops::lock_repository(&txn, planned.repository_id)
                     .await?;
+                // The owner may have lowered the limit since it was read, and another
+                // round may have come and gone.
+                let bot_id = planned.speaker.bot.id;
+                let Some(profile) =
+                    rg_db::ops::agent_profile_ops::find_by_bot(&txn, bot_id).await?
+                else {
+                    return Ok(Reservation::Refused(run::no_profile()));
+                };
+                let limit = profile.max_iterations;
+                let rounds = rg_db::ops::agent_run_ops::runs_on_pull_request(&txn, pr_id)
+                    .await?
+                    .iter()
+                    // Not this very round, whose commit went through and did not say so.
+                    .filter(|run| run.pull_request_id == Some(pr_id))
+                    .filter(|run| run.trigger_key != *trigger_key)
+                    .count() as i64;
+                if rounds >= limit {
+                    return Ok(Reservation::Refused(iteration_limit(limit)));
+                }
                 run::reserve_in(&txn, planned, issue_id, trigger_key).await
             };
             match reserved.await {

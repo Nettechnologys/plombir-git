@@ -6104,6 +6104,40 @@ async fn the_profiles_limit_of_rounds_stops_them_and_says_so() {
     );
 }
 
+/// The bot's owner lowers the limit, or takes the profile away, while a mention is being
+/// checked: the round is held to what there is when its run is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limit_lowered_meanwhile_holds_for_a_round() {
+    use sea_orm::ConnectionTrait as _;
+    for (meanwhile, refusal) in [
+        (
+            "UPDATE agent_profiles SET max_iterations = 1",
+            "iteration_limit",
+        ),
+        ("DELETE FROM agent_profiles", "no_profile"),
+    ] {
+        let f = fixture().await;
+        let pr = f.first_run_opens_a_pull_request(|_| {}).await;
+        f.line_comment(&f.alice, pr.number, "@alice-agent once")
+            .await;
+        let round = f.runs_by_id().await.remove(1);
+        f.run_to_the_end(round.id).await;
+        // Once the comment is there, the next to write to the repository's row is the
+        // transaction of the round.
+        f.db.execute_unprepared(&format!(
+            "CREATE TRIGGER meanwhile AFTER UPDATE ON repositories \
+             WHEN EXISTS (SELECT 1 FROM review_comments WHERE body LIKE '%twice') \
+             BEGIN {meanwhile}; END;"
+        ))
+        .await
+        .unwrap();
+        f.line_comment(&f.alice, pr.number, "@alice-agent twice")
+            .await;
+        assert_eq!(f.runs_by_id().await.len(), 2, "{refusal}: a round started");
+        assert_eq!(f.refusals().await.last().map(String::as_str), Some(refusal));
+    }
+}
+
 /// A round that applies a reviewer's suggestion credits the reviewer in the
 /// commit (eb23997e), through the round's own token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
