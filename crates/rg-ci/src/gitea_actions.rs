@@ -5151,7 +5151,9 @@ impl GiteaWorkflow {
             let reads_artifact_id = step.id.as_deref().is_some_and(&upload_id_is_read);
             let non_legacy_name = step.with.get("name").is_some_and(|raw| {
                 let text = env.in_text(raw, &step.env);
-                !text.contains("${{") && !rg_process::kept_files::is_legacy_artifact_name(&text)
+                !text.contains("${{")
+                    && rg_process::kept_files::check_actions_artifact_name(&text).is_ok()
+                    && !rg_process::kept_files::is_legacy_artifact_name(&text)
             });
             let runtime_name = upload_name_is_runtime(idx, step);
             if_no_files != rg_process::ci_steps::IfNoFilesFound::Warn
@@ -11215,7 +11217,7 @@ jobs:
                 "timeout-minutes without run",
             ),
             (
-                "      - uses: actions/upload-artifact@v4\n        if: always()\n        with:\n          path: out\n",
+                "      - uses: actions/cache@v4\n        if: always()\n        with:\n          key: deps\n          path: out\n",
                 "cannot run after a failure",
             ),
             ("      - run: echo ok\n        if: hashFiles('x')\n", "unsupported step condition"),

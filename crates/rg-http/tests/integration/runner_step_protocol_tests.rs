@@ -8040,7 +8040,7 @@ jobs:
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
-    drop(stop.send(()));
+    stop.send(()).ok();
     drop(agent.await);
     assert_eq!(consume_job.status, "success", "{:?}", consume_job.log);
     assert!(
@@ -8338,20 +8338,6 @@ async fn artifact_limit_128_and_retry_after_interrupt_behave_consistently_on_bot
     let (base, db, _repo_root) = crate::common::spawn_test_app_with_db_and_repo_root().await;
     let seeded = seed(&base, &db, "m7-h2").await;
     let polled_j = job(&db, seeded.stage_id, "many-ext", &["echo ok"]).await;
-    let future = Some(chrono::Utc::now() + chrono::Duration::days(5));
-    for i in 0..rg_core::ci::MAX_ARTIFACTS_PER_JOB {
-        rg_db::ops::artifact_ops::create_artifact(
-            &db,
-            polled_j,
-            &format!("art-{i}"),
-            &format!("artifacts/jobs/{polled_j}/{i}.tar"),
-            10,
-            None,
-            future,
-        )
-        .await
-        .unwrap();
-    }
     let polled = poll(&base, &seeded, Some("11")).await;
     assert_eq!(polled.status(), StatusCode::OK);
     let body = polled.json::<serde_json::Value>().await.unwrap();
@@ -8373,6 +8359,22 @@ async fn artifact_limit_128_and_retry_after_interrupt_behave_consistently_on_bot
         .await
         .unwrap();
     assert_eq!(start.status(), StatusCode::OK);
+
+    // Seed 128 live artifacts published during running attempt 1.
+    let future = Some(chrono::Utc::now() + chrono::Duration::days(5));
+    for i in 0..rg_core::ci::MAX_ARTIFACTS_PER_JOB {
+        rg_db::ops::artifact_ops::create_artifact(
+            &db,
+            polled_j,
+            &format!("art-{i}"),
+            &format!("artifacts/jobs/{polled_j}/{i}.tar"),
+            10,
+            None,
+            future,
+        )
+        .await
+        .unwrap();
+    }
 
     // 129th non-empty upload is refused 400 with the 128-artifact cap.
     let tmp = tempfile::tempdir().unwrap();
@@ -8668,14 +8670,11 @@ async fn external_runner_single_actions_upload_fails_on_storage_error_while_nati
     ] {
         let (db, dir) = crate::common::setup_test_db().await;
         let repo_root = dir.path().join("repos");
-        std::fs::create_dir_all(repo_root.join("_deleted")).unwrap();
-        // Sabotage the deletion recovery journal so artifact publication fails
-        // with a storage error on the server.
-        std::fs::write(repo_root.join("_deleted/journal"), b"not a directory").unwrap();
+        std::fs::create_dir_all(&repo_root).unwrap();
 
         let mut state = crate::common::build_test_app_state_with(
             db.clone(),
-            repo_root,
+            repo_root.clone(),
             StateOverrides {
                 ci_engine: Some(std::sync::Arc::new(rg_ci::CiEngine::new())),
                 ..StateOverrides::default()
@@ -8713,6 +8712,11 @@ async fn external_runner_single_actions_upload_fails_on_storage_error_while_nati
             .await
             .unwrap();
         assert!(pushed.status().is_success(), "{config_path}");
+
+        // Sabotage the deletion recovery journal so artifact publication fails
+        // with a storage error on the server.
+        std::fs::create_dir_all(repo_root.join("_deleted")).unwrap();
+        std::fs::write(repo_root.join("_deleted/journal"), b"not a directory").unwrap();
 
         let (registered, runner_token) = rg_db::ops::runner_ops::register_runner(
             &db,
@@ -8759,7 +8763,7 @@ async fn external_runner_single_actions_upload_fails_on_storage_error_while_nati
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         };
-        drop(stop.send(()));
+        stop.send(()).ok();
         drop(agent.await);
 
         assert_eq!(

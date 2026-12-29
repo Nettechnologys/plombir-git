@@ -15854,7 +15854,7 @@ mod artifact_publication_tests {
         let (temp, _sha, db, user, repo, repo_path) = workflow_fixture(WORKFLOW).await;
         // Replace `.github/workflows/ci.yml` with a native `.plombir-git-ci.yml`.
         let native_cfg = b"stages: [build]\nbuild:\n  stage: build\n  script:\n    - mkdir -p out && printf artifact-bytes > out/report.txt\n  artifacts:\n    name: native-report\n    paths:\n      - out/report.txt\n";
-        std::fs::remove_file(repo_path.join(".github/workflows/ci.yml")).unwrap();
+        std::fs::remove_file(repo_path.join(".gitea/workflows/ci.yml")).unwrap();
         std::fs::write(repo_path.join(".plombir-git-ci.yml"), native_cfg).unwrap();
         let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
         for args in [
@@ -17801,10 +17801,31 @@ jobs:
                 .unwrap()
                 .into_iter()
                 .map(|job| {
-                    let artifacts: serde_json::Value =
-                        serde_json::from_str(job.artifacts.as_deref().expect("an artifact"))
-                            .unwrap();
-                    (job.name, artifacts["name"].as_str().unwrap().to_owned())
+                    let name = if let Some(raw) = job.artifacts.as_deref() {
+                        let artifacts: serde_json::Value = serde_json::from_str(raw).unwrap();
+                        artifacts["name"].as_str().unwrap().to_owned()
+                    } else {
+                        // M2: runtime env.* artifact names run in-step as `BuiltIn::Upload`
+                        // with `${{ env.VAR }}` resolved from `job.variables` at runtime.
+                        let ctx: serde_json::Value =
+                            serde_json::from_str(job.job_context.as_deref().expect("job_context"))
+                                .unwrap();
+                        let raw_name = ctx["actions"][0]["does"]["upload"]["name"]
+                            .as_str()
+                            .expect("an artifact")
+                            .to_owned();
+                        let vars: std::collections::HashMap<String, String> = job
+                            .variables
+                            .as_deref()
+                            .and_then(|v| serde_json::from_str(v).ok())
+                            .unwrap_or_default();
+                        let mut rendered = raw_name;
+                        for (k, v) in vars {
+                            rendered = rendered.replace(&format!("${{{{ env.{k} }}}}"), &v);
+                        }
+                        rendered
+                    };
+                    (job.name, name)
                 })
                 .collect(),
         )
@@ -18513,8 +18534,15 @@ jobs:
             json(&jobs[0].cache_paths),
             serde_json::json!(["a/${LABEL}"])
         );
+        // H3: `upload-artifact` appears before `run:`, so it runs in-step as
+        // `BuiltIn::Upload`; its paths still stay unsealed (no shell expands them).
+        let upload_paths = if jobs[0].artifacts.is_some() {
+            json(&jobs[0].artifacts)["paths"].clone()
+        } else {
+            json(&jobs[0].job_context)["actions"][0]["does"]["upload"]["paths"].clone()
+        };
         assert_eq!(
-            json(&jobs[0].artifacts)["paths"],
+            upload_paths,
             serde_json::json!(["a/${LABEL}", "b/${LABEL}"])
         );
         assert_eq!(jobs[0].display_name.as_deref(), Some("of ${LABEL}"));
