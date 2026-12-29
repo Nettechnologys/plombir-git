@@ -489,7 +489,39 @@ pub async fn find_latest_cache_by_prefix(
     if prefix.is_empty() {
         return Ok(None);
     }
-    let backend = db.get_database_backend();
+    let query = cache_prefix_query(
+        db.get_database_backend(),
+        repo_id,
+        scope_hash,
+        version_hash,
+        prefix,
+        now,
+        empty_archive_bytes,
+    );
+    let found = query
+        .one(db)
+        .await
+        .context("db: find latest CI cache entry by prefix")?;
+
+    Ok(found.filter(|entry| {
+        entry
+            .cache_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with(prefix))
+    }))
+}
+
+/// Shared with the parameterized EXPLAIN test, including the live-entry
+/// predicates and ordering used to select the newest matching key.
+pub fn cache_prefix_query(
+    backend: DatabaseBackend,
+    repo_id: i64,
+    scope_hash: &str,
+    version_hash: &str,
+    prefix: &str,
+    now: chrono::DateTime<Utc>,
+    empty_archive_bytes: i64,
+) -> Select<ci_cache_entry::Entity> {
     let bound = FarDate::bound(backend, now);
 
     let mut query = ci_cache_entry::Entity::find()
@@ -513,19 +545,10 @@ pub async fn find_latest_cache_by_prefix(
         }
     }
 
-    let found = query
+    query
         .order_by_desc(ci_cache_entry::Column::CreatedAt)
         .order_by_desc(ci_cache_entry::Column::Id)
-        .one(db)
-        .await
-        .context("db: find latest CI cache entry by prefix")?;
-
-    Ok(found.filter(|entry| {
-        entry
-            .cache_key
-            .as_deref()
-            .is_some_and(|key| key.starts_with(prefix))
-    }))
+        .limit(1)
 }
 
 /// Check whether one repository's metadata still owns an exact cache archive.

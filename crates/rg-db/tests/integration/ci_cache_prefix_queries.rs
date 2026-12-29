@@ -11,7 +11,8 @@ use rg_db::ops::ci_retention_ops::{
 use rg_db::ops::{repo_ops, user_ops};
 use rg_db::sea_orm::{
     ActiveValue::{NotSet, Set},
-    ConnectionTrait as _, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait as _,
+    ConnectionTrait as _, DatabaseBackend, DatabaseConnection, QueryTrait as _,
+    TransactionTrait as _,
 };
 
 async fn setup() -> (DatabaseConnection, tempfile::TempDir) {
@@ -122,6 +123,23 @@ async fn cache_prefix_lookup_is_byte_ordered_versioned_and_indexed_on_every_back
     };
 
     // Case sensitivity, `-`, `_`, `/`, trailing spaces, non-ASCII, surrogate-edge, max-codepoint.
+    let legacy = replace_cache_entry_with_meta(
+        &db,
+        repo.id,
+        &"9".repeat(64),
+        None,
+        "legacy",
+        4096,
+        None,
+        7,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (legacy.scope_hash, legacy.version_hash, legacy.cache_key),
+        (None, None, None)
+    );
     let e_lower = insert("k01", &scope_main, &ver_cargo, "Linux-cargo-aaa", 4096, 7).await;
     let e_upper = insert("k02", &scope_main, &ver_cargo, "Linux-Cargo-aaa", 4096, 7).await;
     let e_under = insert("k03", &scope_main, &ver_cargo, "Linux_cargo_aaa", 4096, 7).await;
@@ -236,101 +254,77 @@ async fn cache_prefix_lookup_is_byte_ordered_versioned_and_indexed_on_every_back
     let (count, _bytes) = ci_retention_ops::repo_cache_usage(&db, repo.id)
         .await
         .unwrap();
-    assert_eq!(count, 15);
+    assert_eq!(count, 16);
 
     // Verify the query plan uses `idx_ci_cache_entries_prefix_lookup` on every backend.
     let backend = db.get_database_backend();
-    let plan = match backend {
-        DatabaseBackend::Sqlite => {
-            let rows = db
-                .query_all(Statement::from_sql_and_values(
-                    backend,
-                    "EXPLAIN QUERY PLAN \
-                     SELECT id FROM ci_cache_entries \
-                     WHERE repo_id = ? AND scope_hash = ? AND version_hash = ? \
-                       AND cache_key >= ? AND cache_key < ? \
-                     ORDER BY created_at DESC, id DESC LIMIT 1",
-                    [
-                        repo.id.into(),
-                        scope_main.clone().into(),
-                        ver_cargo.clone().into(),
-                        "Linux-cargo-".into(),
-                        "Linux-cargo.".into(),
-                    ],
-                ))
-                .await
-                .unwrap();
-            rows.iter()
-                .map(|row| row.try_get_by_index::<String>(3).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        DatabaseBackend::Postgres => {
-            // Force index consideration even on tiny test tables.
-            let tx = db.begin().await.unwrap();
-            tx.execute_unprepared("SET LOCAL enable_seqscan = off")
-                .await
-                .unwrap();
-            let rows = tx
-                .query_all(Statement::from_sql_and_values(
-                    backend,
-                    "EXPLAIN \
-                     SELECT id FROM ci_cache_entries \
-                     WHERE repo_id = $1 AND scope_hash = $2 AND version_hash = $3 \
-                       AND cache_key >= $4 AND cache_key < $5 \
-                     ORDER BY created_at DESC, id DESC LIMIT 1",
-                    [
-                        repo.id.into(),
-                        scope_main.clone().into(),
-                        ver_cargo.clone().into(),
-                        "Linux-cargo-".into(),
-                        "Linux-cargo.".into(),
-                    ],
-                ))
-                .await
-                .unwrap();
-            tx.rollback().await.unwrap();
-            rows.iter()
-                .map(|row| row.try_get_by_index::<String>(0).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        DatabaseBackend::MySql => {
-            use rg_db::sea_orm::sqlx::{raw_sql, Row as _};
-            let sql = format!(
-                "EXPLAIN FORMAT=TRADITIONAL \
-                 SELECT id FROM ci_cache_entries \
-                 WHERE repo_id = {} AND scope_hash = '{scope_main}' AND version_hash = '{ver_cargo}' \
-                   AND cache_key_exact >= _binary'Linux-cargo-' AND cache_key_exact < _binary'Linux-cargo.' \
-                 ORDER BY created_at DESC, id DESC LIMIT 1",
-                repo.id
-            );
-            let rows = raw_sql(&sql)
-                .fetch_all(db.get_mysql_connection_pool())
-                .await
-                .unwrap();
-            rows.iter()
-                .map(|row| {
-                    let col = |name: &str| {
-                        row.try_get_unchecked::<Option<String>, _>(name)
-                            .unwrap_or(None)
-                            .unwrap_or_else(|| "NULL".into())
-                    };
-                    format!(
-                        "type={} key={} key_len={} possible_keys={} extra={}",
-                        col("type"),
-                        col("key"),
-                        col("key_len"),
-                        col("possible_keys"),
-                        col("Extra"),
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-    };
-    assert!(
-        plan.contains("idx_ci_cache_entries_prefix_lookup"),
-        "prefix lookup did not use idx_ci_cache_entries_prefix_lookup on {backend:?}:\n{plan}"
+    let mut statement = ci_retention_ops::cache_prefix_query(
+        backend,
+        repo.id,
+        &scope_main,
+        &ver_cargo,
+        "Linux-cargo-",
+        now,
+        1024,
+    )
+    .build(backend);
+    assert!(statement.values.is_some());
+    statement.sql.insert_str(
+        0,
+        match backend {
+            DatabaseBackend::Sqlite => "EXPLAIN QUERY PLAN ",
+            DatabaseBackend::Postgres => "EXPLAIN ",
+            DatabaseBackend::MySql => "EXPLAIN FORMAT=TRADITIONAL ",
+        },
     );
+    let rows = if backend == DatabaseBackend::Postgres {
+        let tx = db.begin().await.unwrap();
+        tx.execute_unprepared("SET LOCAL enable_seqscan = off")
+            .await
+            .unwrap();
+        let rows = tx.query_all(statement).await.unwrap();
+        tx.rollback().await.unwrap();
+        rows
+    } else {
+        db.query_all(statement).await.unwrap()
+    };
+    let index = "idx_ci_cache_entries_prefix_lookup";
+    if backend == DatabaseBackend::MySql {
+        let row = rows.first().unwrap();
+        let col = |name: &str| {
+            row.try_get::<String>("", name).unwrap_or_else(|_| {
+                String::from_utf8(row.try_get::<Vec<u8>>("", name).unwrap()).unwrap()
+            })
+        };
+        let access = col("type");
+        let used = col("key");
+        let length = col("key_len");
+        eprintln!("{backend:?} type={access} key={used} key_len={length}");
+        assert_eq!(access, "range");
+        assert_eq!(used, index);
+        // repo_id + two nullable ASCII CHAR(64) + nullable VARBINARY(2048).
+        assert!(
+            length.parse::<usize>().unwrap() >= 8 + 65 + 65 + 2048 + 3,
+            "{length}"
+        );
+    } else {
+        let column = if backend == DatabaseBackend::Sqlite {
+            3
+        } else {
+            0
+        };
+        let plan = rows
+            .iter()
+            .map(|r| r.try_get_by_index::<String>(column).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        eprintln!("{backend:?}: {plan}");
+        assert!(
+            plan.contains(index)
+                && plan.contains("cache_key")
+                && plan.contains("scope_hash")
+                && plan.contains("version_hash"),
+            "{plan}"
+        );
+    }
 }

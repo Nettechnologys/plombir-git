@@ -5,7 +5,7 @@
 //! Layout by backend:
 //! - **SQLite**: `scope_hash`, `version_hash`, `cache_key` (`TEXT`, default
 //!   `BINARY` bytewise collation) with B-tree index
-//!   `idx_ci_cache_entries_prefix_lookup(repo_id, scope_hash, version_hash, cache_key, created_at, id)`.
+//!   `idx_ci_cache_entries_prefix_lookup(repo_id, scope_hash, version_hash, cache_key)`.
 //! - **PostgreSQL**: `scope_hash` (`VARCHAR(64)`), `version_hash` (`VARCHAR(64)`),
 //!   `cache_key` (`VARCHAR(512) COLLATE "C"`) so `>= p AND < next_prefix(p)` uses
 //!   raw UTF-8 byte order regardless of database locale, with the same B-tree index.
@@ -14,8 +14,8 @@
 //!   `cache_key` as `VARCHAR(512)` in the server's case-sensitive UTF-8 collation,
 //!   plus a `VIRTUAL` generated `cache_key_exact VARBINARY(2048)` column
 //!   (`CAST(cache_key AS BINARY)` — same pattern as `m20261226_000018`), indexed by
-//!   `idx_ci_cache_entries_prefix_lookup(repo_id, scope_hash, version_hash, cache_key_exact, created_at, id)`.
-//!   Total InnoDB key length is 2204 bytes, well under the 3072-byte ceiling, and
+//!   `idx_ci_cache_entries_prefix_lookup(repo_id, scope_hash, version_hash, cache_key_exact)`.
+//!   Total InnoDB key length is under 2200 bytes, well under the 3072-byte ceiling, and
 //!   `VARBINARY` compares raw UTF-8 bytes without `PAD SPACE` quirks or sqlx `BINARY`
 //!   decode errors.
 
@@ -78,7 +78,7 @@ impl MigrationTrait for Migration {
                 .string_len(512)
                 .extra(format!(
                     "CHARACTER SET utf8mb4 COLLATE {}",
-                    mysql_collation.expect("resolved above")
+                    mysql_collation.as_ref().expect("resolved above")
                 ))
                 .null()
                 .to_owned(),
@@ -96,8 +96,6 @@ impl MigrationTrait for Migration {
                 .col(CiCacheEntries::ScopeHash)
                 .col(CiCacheEntries::VersionHash)
                 .col(CiCacheEntries::CacheKeyExact)
-                .col(CiCacheEntries::CreatedAt)
-                .col(CiCacheEntries::Id)
                 .to_owned(),
             _ => Index::create()
                 .name(INDEX)
@@ -106,15 +104,13 @@ impl MigrationTrait for Migration {
                 .col(CiCacheEntries::ScopeHash)
                 .col(CiCacheEntries::VersionHash)
                 .col(CiCacheEntries::CacheKey)
-                .col(CiCacheEntries::CreatedAt)
-                .col(CiCacheEntries::Id)
                 .to_owned(),
         };
 
         // Inspect every object before the first DDL statement so a refusal
         // leaves the database untouched.
-        has_this_column(manager, TABLE, &scope_hash, None).await?;
-        has_this_column(manager, TABLE, &version_hash, None).await?;
+        let has_scope_hash = has_this_column(manager, TABLE, &scope_hash, None).await?;
+        let has_version_hash = has_this_column(manager, TABLE, &version_hash, None).await?;
         let has_cache_key = has_this_column(manager, TABLE, &cache_key, None).await?;
         if has_cache_key && backend == DatabaseBackend::Postgres {
             verify_postgres_c_collation(manager).await?;
@@ -124,20 +120,41 @@ impl MigrationTrait for Migration {
         } else {
             false
         };
-        has_this_index(manager, TABLE, INDEX, &index).await?;
-
+        let indexed = has_this_index(manager, TABLE, INDEX, &index).await?;
+        if let Some(collation) = mysql_collation {
+            let mut add = Vec::new();
+            for (exists, name) in [
+                (has_scope_hash, "scope_hash"),
+                (has_version_hash, "version_hash"),
+            ] {
+                if !exists {
+                    add.push(format!(
+                        "ADD COLUMN {name} CHAR(64) CHARACTER SET ascii NULL"
+                    ));
+                }
+            }
+            if !has_cache_key {
+                add.push(format!("ADD COLUMN cache_key VARCHAR(512) CHARACTER SET utf8mb4 COLLATE {collation} NULL"));
+            }
+            if !has_exact {
+                add.push(format!("ADD COLUMN {EXACT_COLUMN} VARBINARY(2048) GENERATED ALWAYS AS (CAST(cache_key AS BINARY)) VIRTUAL"));
+            }
+            if !indexed {
+                add.push(format!(
+                    "ADD INDEX {INDEX} (repo_id,scope_hash,version_hash,{EXACT_COLUMN})"
+                ));
+            }
+            if !add.is_empty() {
+                manager
+                    .get_connection()
+                    .execute_unprepared(&format!("ALTER TABLE {TABLE} {}", add.join(", ")))
+                    .await?;
+            }
+            return Ok(());
+        }
         add_column_if_absent(manager, CiCacheEntries::Table, &mut scope_hash).await?;
         add_column_if_absent(manager, CiCacheEntries::Table, &mut version_hash).await?;
         add_column_if_absent(manager, CiCacheEntries::Table, &mut cache_key).await?;
-        if backend == DatabaseBackend::MySql && !has_exact {
-            manager
-                .get_connection()
-                .execute_unprepared(&format!(
-                    "ALTER TABLE `{TABLE}` ADD COLUMN `{EXACT_COLUMN}` VARBINARY(2048) \
-                     GENERATED ALWAYS AS (CAST(`cache_key` AS BINARY)) VIRTUAL"
-                ))
-                .await?;
-        }
         create_index_if_absent(manager, CiCacheEntries::Table, INDEX, index).await?;
         Ok(())
     }
@@ -246,11 +263,9 @@ async fn check_mysql_exact_column(manager: &SchemaManager<'_>) -> Result<bool, D
 #[derive(DeriveIden)]
 enum CiCacheEntries {
     Table,
-    Id,
     RepoId,
     ScopeHash,
     VersionHash,
     CacheKey,
     CacheKeyExact,
-    CreatedAt,
 }
