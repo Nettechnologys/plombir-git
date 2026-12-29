@@ -1454,11 +1454,17 @@ const NON_TEXT_REQUEST_FIELDS: &[(&str, &str, &str)] = &[
     // CreatePrRequest
     ("POST", "/api/v1/repos/{owner}/{name}/pulls", "head"),
     ("POST", "/api/v1/repos/{owner}/{name}/pulls", "base"),
+    ("POST", "/api/v1/repos/{owner}/{name}/pulls", "labels"),
     // UpdatePrRequest
     (
         "PATCH",
         "/api/v1/repos/{owner}/{name}/pulls/{number}",
         "state",
+    ),
+    (
+        "PATCH",
+        "/api/v1/repos/{owner}/{name}/pulls/{number}",
+        "labels",
     ),
     // SubmitReviewRequest
     (
