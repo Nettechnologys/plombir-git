@@ -1,5 +1,5 @@
 //! Pipeline-scoped artifact queries (`list_by_pipeline`, `count_by_job`,
-//! `other_job_with_artifact_name`, `get_in_pipeline`) across SQLite,
+//! `existing_job_with_artifact_name`, `get_in_pipeline`) across SQLite,
 //! PostgreSQL, MySQL and MariaDB.
 //!
 //! `PLOMBIR_GIT_TEST_DATABASE_URL` points the test at a server database; when
@@ -161,16 +161,24 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
     let listed_ids: Vec<i64> = listed.iter().map(|row| row.id).collect();
     assert_eq!(listed_ids, vec![second.id, first.id]);
 
-    // Same job re-uploading the same name must not report another job.
+    // Second upload in the same job (excluding its own row) sees the earlier
+    // upload by that job; a unique artifact excluding itself returns None.
     assert_eq!(
-        artifact_ops::other_job_with_artifact_name(&db, pipeline_a, job_a1, "SARIF file")
+        artifact_ops::existing_job_with_artifact_name(&db, pipeline_a, second.id, "SARIF file")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("build-a")
+    );
+    assert_eq!(
+        artifact_ops::existing_job_with_artifact_name(&db, pipeline_b, foreign.id, "foreign-only")
             .await
             .unwrap(),
         None
     );
     // Another job in the same pipeline sees the earlier uploader's job name.
     assert_eq!(
-        artifact_ops::other_job_with_artifact_name(&db, pipeline_a, job_a2, "SARIF file")
+        artifact_ops::existing_job_with_artifact_name(&db, pipeline_a, -1, "SARIF file")
             .await
             .unwrap()
             .as_deref(),
@@ -178,13 +186,13 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
     );
     // Expired artifacts and foreign pipelines do not trigger duplicate warnings.
     assert_eq!(
-        artifact_ops::other_job_with_artifact_name(&db, pipeline_a, job_a2, "expired-only")
+        artifact_ops::existing_job_with_artifact_name(&db, pipeline_a, -1, "expired-only")
             .await
             .unwrap(),
         None
     );
     assert_eq!(
-        artifact_ops::other_job_with_artifact_name(&db, pipeline_a, job_a2, "foreign-only")
+        artifact_ops::existing_job_with_artifact_name(&db, pipeline_a, -1, "foreign-only")
             .await
             .unwrap(),
         None
@@ -241,7 +249,7 @@ async fn pipeline_artifact_queries_scope_order_and_expiry_on_every_backend() {
         .unwrap()
         .is_none());
     assert_eq!(
-        artifact_ops::other_job_with_artifact_name(&db, pipeline_a, job_a2, "SARIF file")
+        artifact_ops::existing_job_with_artifact_name(&db, pipeline_a, -1, "SARIF file")
             .await
             .unwrap(),
         None

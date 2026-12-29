@@ -136,12 +136,16 @@ pub async fn expire_by_job(db: &impl ConnectionTrait, job_id: i64) -> Result<u64
     Ok(updated.rows_affected)
 }
 
-/// Name of another job in `pipeline_id` that already published a non-expired
-/// artifact named `name`, if any. Re-uploads by the same `job_id` are ignored.
-pub async fn other_job_with_artifact_name(
+/// Name of a job in `pipeline_id` that already published a non-expired artifact
+/// named `name`, excluding the newly committed row `exclude_artifact_id`.
+///
+/// Covers both another job and an earlier `actions/upload-artifact` step in the
+/// same job so `overwrite: false` warns consistently on every duplicate name in
+/// the pipeline.
+pub async fn existing_job_with_artifact_name(
     db: &DatabaseConnection,
     pipeline_id: i64,
-    job_id: i64,
+    exclude_artifact_id: i64,
     name: &str,
 ) -> Result<Option<String>> {
     use crate::entities::{pipeline_job, pipeline_stage};
@@ -151,14 +155,14 @@ pub async fn other_job_with_artifact_name(
         .column(pipeline_stage::Column::Id)
         .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
         .into_query();
-    let other_jobs = pipeline_job::Entity::find()
+    let jobs = pipeline_job::Entity::find()
         .select_only()
         .column(pipeline_job::Column::Id)
         .filter(pipeline_job::Column::StageId.in_subquery(stages))
-        .filter(pipeline_job::Column::Id.ne(job_id))
         .into_query();
     let existing = ArtifactEntity::find()
-        .filter(Column::JobId.in_subquery(other_jobs))
+        .filter(Column::JobId.in_subquery(jobs))
+        .filter(Column::Id.ne(exclude_artifact_id))
         .filter(Column::Name.eq(name))
         .filter(
             Condition::any()

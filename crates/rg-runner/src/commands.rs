@@ -21,8 +21,8 @@ use crate::config::{
     resolve_runner, save_config, ResolvedRunner, RunnerCliArgs, RunnerIdentity,
 };
 use crate::executor::{
-    job_container_name, job_variables, pack_artifact, resolved_artifacts, resolved_cache,
-    run_job_docker, run_job_local,
+    job_container_name, job_variables, pack_artifact_with_hidden, resolved_artifacts,
+    resolved_cache, run_job_docker, run_job_local,
 };
 use crate::job_mark::{retire_job, stop_abandoned_jobs, JobMark};
 use crate::workspace::{
@@ -447,9 +447,10 @@ async fn publish_job_artifact(
     // into the very tree it is packing races the walk that is reading it.
     let archive = job_artifact_path(workspace);
     let pack_workspace = workspace.to_path_buf();
+    let include_hidden = job.steps.is_none();
     let about = (client, server, runner_id, job.claimed(), token);
     let packed = limits.pack(about, &archive, move |archive, most, stop| {
-        pack_artifact(&pack_workspace, &paths, archive, most, stop)
+        pack_artifact_with_hidden(&pack_workspace, &paths, archive, most, stop, include_hidden)
     });
 
     let outcome = match packed.await {

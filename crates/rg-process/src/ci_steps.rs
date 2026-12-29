@@ -304,7 +304,7 @@ pub enum BuiltIn {
         retention_days: Option<u32>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         overwrite: bool,
-        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_hidden_files: bool,
     },
     /// Put artifacts of the pipeline into the workspace now
@@ -327,14 +327,6 @@ pub enum BuiltIn {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn is_true(value: &bool) -> bool {
-    *value
 }
 
 /// What becomes of an `actions/upload-artifact` that finds no file.

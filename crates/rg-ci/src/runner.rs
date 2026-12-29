@@ -2617,7 +2617,8 @@ impl PipelineRunner {
         let is_actions_job = steps.is_some();
         match artifact {
             Some(Ok((name, paths))) => {
-                let packing = deadline.within(self.pack_artifact(job_id, &name, &paths));
+                let packing =
+                    deadline.within(self.pack_artifact(job_id, &name, &paths, !is_actions_job));
                 let Some(packed) = self.while_job_runs(job_id, packing).await else {
                     return Ok(None);
                 };
@@ -3617,6 +3618,7 @@ impl PipelineRunner {
         job_id: i64,
         _name: &str,
         paths: &[String],
+        include_hidden: bool,
     ) -> Result<PackedArtifact> {
         let staging = rg_core::artifact::staging_directory(self.storage_root(), job_id);
         let packed = PackedArtifact(staging.join(rg_core::staging::artifact_archive_spool_name(
@@ -3631,7 +3633,14 @@ impl PipelineRunner {
         let packing = StopOnDrop::default();
         let stop = packing.stop();
         run_blocking_archive_work("packing CI artifact archive", move || {
-            pack_archive_from(&workspace, &pack_paths, &packed.0, most, &stop)?;
+            pack_archive_from(
+                &workspace,
+                &pack_paths,
+                &packed.0,
+                most,
+                &stop,
+                include_hidden,
+            )?;
             Ok(packed)
         })
         .await
@@ -3688,13 +3697,15 @@ impl PipelineRunner {
         }
 
         let archive_for_hash = packed.0.clone();
+        let hashing = StopOnDrop::default();
+        let hash_stop = hashing.stop();
         let (size, sha256) = run_blocking_archive_work("hashing CI artifact archive", move || {
             let size = std::fs::metadata(&archive_for_hash)
                 .map_err(|error| {
                     artifact_path_error("CI artifact archive", &archive_for_hash, &error)
                 })?
                 .len() as i64;
-            let sha256 = hash_archive(&archive_for_hash, &Stop::default()).map_err(|error| {
+            let sha256 = hash_archive(&archive_for_hash, &hash_stop).map_err(|error| {
                 artifact_path_error("CI artifact archive", &archive_for_hash, &error)
             })?;
             Ok((size, sha256))
@@ -3727,15 +3738,15 @@ impl PipelineRunner {
             &self.storage_limits,
         )
         .await?;
-        // M5: check after commit so concurrent uploads from two jobs in the
-        // same pipeline cannot both miss each other.
+        // M5 & Round 2 6a: check after commit so concurrent uploads from two
+        // jobs or two steps in the same job both warn when overwrite is false.
         let warning = if request.overwrite {
             None
         } else {
-            rg_db::ops::artifact_ops::other_job_with_artifact_name(
+            rg_db::ops::artifact_ops::existing_job_with_artifact_name(
                 &self.db,
                 self.pipeline_id,
-                job_id,
+                created.id,
                 request.name,
             )
             .await
@@ -3770,6 +3781,15 @@ impl PipelineRunner {
         wanted: &rg_process::artifact_files::Wanted,
     ) -> Result<Vec<String>> {
         use rg_core::blob_storage::BlobStorage as _;
+        use sea_orm::EntityTrait as _;
+
+        let repo_live = rg_db::entities::repository::Entity::find_by_id(self.repo_id)
+            .one(&self.db)
+            .await?
+            .is_some_and(|repo| repo.deleted_at.is_none());
+        if !repo_live {
+            anyhow::bail!("repository is no longer available");
+        }
         let rows = rg_db::ops::artifact_ops::list_by_pipeline(&self.db, self.pipeline_id).await?;
         let listed: Vec<rg_process::artifact_files::ListedArtifact> = rows
             .into_iter()
@@ -3871,13 +3891,15 @@ impl PipelineRunner {
         archive: &std::path::Path,
     ) -> Result<Option<String>> {
         let archive_for_hash = archive.to_path_buf();
+        let hashing = StopOnDrop::default();
+        let hash_stop = hashing.stop();
         let (size, sha256) = run_blocking_archive_work("hashing CI artifact archive", move || {
             let size = std::fs::metadata(&archive_for_hash)
                 .map_err(|error| {
                     artifact_path_error("CI artifact archive", &archive_for_hash, &error)
                 })?
                 .len() as i64;
-            let sha256 = hash_archive(&archive_for_hash, &Stop::default()).map_err(|error| {
+            let sha256 = hash_archive(&archive_for_hash, &hash_stop).map_err(|error| {
                 artifact_path_error("CI artifact archive", &archive_for_hash, &error)
             })?;
             Ok((size, sha256))
@@ -3888,7 +3910,7 @@ impl PipelineRunner {
             policy?.artifact_retention_days,
         ));
         let storage = rg_core::blob_storage::LocalBlobStorage::new(self.storage_root());
-        rg_core::artifact::publish_from_file(
+        let created = rg_core::artifact::publish_from_file(
             &self.db,
             &storage,
             self.repo_id,
@@ -3901,12 +3923,12 @@ impl PipelineRunner {
             &self.storage_limits,
         )
         .await?;
-        // M5: warn on legacy end-of-job uploads too when another job in this
-        // pipeline already published an artifact with the same name.
-        let warning = rg_db::ops::artifact_ops::other_job_with_artifact_name(
+        // M5 & Round 2 6a: warn on legacy end-of-job uploads too when an
+        // artifact with the same name was already published in this pipeline.
+        let warning = rg_db::ops::artifact_ops::existing_job_with_artifact_name(
             &self.db,
             self.pipeline_id,
-            job_id,
+            created.id,
             name,
         )
         .await
@@ -4197,8 +4219,9 @@ fn pack_archive_from(
     archive: &std::path::Path,
     most: Option<u64>,
     stop: &Stop,
+    include_hidden_files: bool,
 ) -> Result<()> {
-    match pack_archive_with_options(workspace, paths, archive, most, stop, true)? {
+    match pack_archive_with_options(workspace, paths, archive, most, stop, include_hidden_files)? {
         PackOutcome::Packed => Ok(()),
         PackOutcome::NoFiles(why) => Err(NoArtifactFiles(why).into()),
     }
@@ -7827,7 +7850,7 @@ esac
         }
 
         async fn publish_artifact(&self, job_id: i64, name: &str, paths: &[String]) -> Result<()> {
-            let packed = self.pack_artifact(job_id, name, paths).await?;
+            let packed = self.pack_artifact(job_id, name, paths, true).await?;
             self.store_artifact(job_id, name, &packed.0)
                 .await
                 .map(|_| ())

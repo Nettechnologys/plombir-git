@@ -816,7 +816,7 @@ mod tests {
             let mut builder = tar::Builder::new(file);
             write_root(&mut builder, &["dist".to_owned()], |_| false).unwrap();
 
-            let mut dir_hdr = |path: &str, mode: u32| {
+            let dir_hdr = |builder: &mut tar::Builder<std::fs::File>, path: &str, mode: u32| {
                 let mut h = tar::Header::new_gnu();
                 h.set_entry_type(tar::EntryType::Directory);
                 h.set_size(0);
@@ -824,7 +824,7 @@ mod tests {
                 h.set_cksum();
                 builder.append_data(&mut h, path, io::empty()).unwrap();
             };
-            let mut file_hdr = |path: &str, body: &[u8]| {
+            let file_hdr = |builder: &mut tar::Builder<std::fs::File>, path: &str, body: &[u8]| {
                 let mut h = tar::Header::new_gnu();
                 h.set_entry_type(tar::EntryType::Regular);
                 h.set_size(body.len() as u64);
@@ -833,11 +833,11 @@ mod tests {
                 builder.append_data(&mut h, path, body).unwrap();
             };
 
-            dir_hdr("dist", 0o555);
-            file_hdr("dist/file.txt", b"readonly-ok");
-            dir_hdr("dist/sub444", 0o444);
-            dir_hdr("dist/sub111", 0o111);
-            dir_hdr("dist/sub000", 0o000);
+            dir_hdr(&mut builder, "dist", 0o555);
+            file_hdr(&mut builder, "dist/file.txt", b"readonly-ok");
+            dir_hdr(&mut builder, "dist/sub444", 0o444);
+            dir_hdr(&mut builder, "dist/sub111", 0o111);
+            dir_hdr(&mut builder, "dist/sub000", 0o000);
             builder.finish().unwrap();
         }
 

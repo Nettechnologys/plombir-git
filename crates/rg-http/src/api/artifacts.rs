@@ -532,15 +532,15 @@ pub async fn upload_artifact(
 
     match published {
         Ok(artifact) => {
-            // M5: check after commit so concurrent uploads from two jobs in
-            // the same pipeline cannot both miss each other.
+            // M5 & Round 2 6a: check after commit so concurrent uploads from
+            // two jobs or two steps in the same job warn when overwrite=false.
             let warning = if overwrite {
                 None
             } else {
-                match rg_db::ops::artifact_ops::other_job_with_artifact_name(
+                match rg_db::ops::artifact_ops::existing_job_with_artifact_name(
                     &state.db,
                     pipeline_id,
-                    job_id,
+                    artifact.id,
                     &upload.name,
                 )
                 .await
@@ -587,10 +587,11 @@ pub async fn upload_artifact(
     params(
         ("id" = i64, Path, description = "Runner ID"),
         ("job_id" = i64, Path, description = "Job ID, which must be assigned to this runner"),
-        ("x-plombir-git-job-attempt" = Option<i64>, Header, description = "The attempt the poll handed out (runner protocol 9); another one answers 404"),
+        ("x-plombir-git-job-attempt" = i64, Header, description = "The attempt the poll handed out (required on runner protocol 11); a mismatched attempt answers 404"),
     ),
     responses(
         (status = 200, description = "Artifacts in this job's pipeline", body = Vec<RunnerArtifactResponse>),
+        (status = 400, description = "Missing or invalid job attempt header", body = serde_json::Value),
         (status = 404, description = "Job not found", body = serde_json::Value),
         (status = 409, description = "The job is no longer active", body = serde_json::Value),
     ),
@@ -600,17 +601,22 @@ pub async fn list_runner_job_artifacts(
     Path((runner_id, job_id)): Path<(i64, i64)>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let job =
-        match crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers).await {
-            Ok(job) => job,
-            Err(error) => return error.into_response(),
-        };
+    let job = match crate::api::runners::assigned_active_job_with_attempt(
+        &state, runner_id, job_id, &headers,
+    )
+    .await
+    {
+        Ok(job) => job,
+        Err(error) => return error.into_response(),
+    };
     let (repo_id, pipeline_id) = match repo_and_pipeline_for_job(&state, &job).await {
         Ok(ids) => ids,
         Err(error) => return error.into_response(),
     };
-    if !repo_is_live(&state, repo_id).await {
-        return AppError::not_found("artifact not found").into_response();
+    match repo_is_live(&state, repo_id).await {
+        Ok(true) => {}
+        Ok(false) => return AppError::not_found("artifact not found").into_response(),
+        Err(error) => return error.into_response(),
     }
     match rg_db::ops::artifact_ops::list_by_pipeline(&state.db, pipeline_id).await {
         Ok(artifacts) => {
@@ -641,10 +647,11 @@ pub async fn list_runner_job_artifacts(
         ("id" = i64, Path, description = "Runner ID"),
         ("job_id" = i64, Path, description = "Job ID, which must be assigned to this runner"),
         ("artifact_id" = i64, Path, description = "Artifact ID in the same pipeline"),
-        ("x-plombir-git-job-attempt" = Option<i64>, Header, description = "The attempt the poll handed out (runner protocol 9); another one answers 404"),
+        ("x-plombir-git-job-attempt" = i64, Header, description = "The attempt the poll handed out (required on runner protocol 11); a mismatched attempt answers 404"),
     ),
     responses(
         (status = 200, description = "Artifact archive stream", content_type = "application/octet-stream"),
+        (status = 400, description = "Missing or invalid job attempt header", body = serde_json::Value),
         (status = 404, description = "Job or artifact not found in this pipeline", body = serde_json::Value),
         (status = 409, description = "The job is no longer active", body = serde_json::Value),
     ),
@@ -655,17 +662,22 @@ pub async fn download_runner_job_artifact(
     headers: HeaderMap,
     asked: Asked,
 ) -> impl IntoResponse {
-    let job =
-        match crate::api::runners::assigned_active_job(&state, runner_id, job_id, &headers).await {
-            Ok(job) => job,
-            Err(error) => return error.into_response(),
-        };
+    let job = match crate::api::runners::assigned_active_job_with_attempt(
+        &state, runner_id, job_id, &headers,
+    )
+    .await
+    {
+        Ok(job) => job,
+        Err(error) => return error.into_response(),
+    };
     let (repo_id, pipeline_id) = match repo_and_pipeline_for_job(&state, &job).await {
         Ok(ids) => ids,
         Err(error) => return error.into_response(),
     };
-    if !repo_is_live(&state, repo_id).await {
-        return AppError::not_found("artifact not found").into_response();
+    match repo_is_live(&state, repo_id).await {
+        Ok(true) => {}
+        Ok(false) => return AppError::not_found("artifact not found").into_response(),
+        Err(error) => return error.into_response(),
     }
     let artifact = match artifact_in_pipeline(&state, pipeline_id, artifact_id).await {
         Ok(artifact) => artifact,
@@ -687,13 +699,12 @@ async fn artifact_in_pipeline(
         .ok_or_else(|| AppError::not_found("artifact not found"))
 }
 
-async fn repo_is_live(state: &AppState, repo_id: i64) -> bool {
-    rg_db::entities::repository::Entity::find_by_id(repo_id)
+async fn repo_is_live(state: &AppState, repo_id: i64) -> Result<bool, AppError> {
+    let repo = rg_db::entities::repository::Entity::find_by_id(repo_id)
         .one(&state.db)
         .await
-        .ok()
-        .flatten()
-        .is_some_and(|repo| repo.deleted_at.is_none())
+        .map_err(AppError::from)?;
+    Ok(repo.is_some_and(|repo| repo.deleted_at.is_none()))
 }
 
 /// GET /api/v1/repos/:owner/:name/pipelines/:id/artifacts

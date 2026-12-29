@@ -2151,7 +2151,7 @@ fn unsupported_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> 
 fn strip_github_workspace_prefix(line: &str) -> String {
     let trimmed = line.trim();
     let (negated, body) = match trimmed.strip_prefix('!') {
-        Some(rest) => (true, rest),
+        Some(rest) => (true, rest.trim_start()),
         None => (false, trimmed),
     };
     let Some(after_open) = body.strip_prefix("${{") else {
@@ -2168,14 +2168,21 @@ fn strip_github_workspace_prefix(line: &str) -> String {
         return trimmed.to_owned();
     }
     let rest = &after_open[close + 2..];
-    let normalized = if rest.is_empty() {
-        "."
+    let normalized: std::borrow::Cow<'_, str> = if rest.is_empty() {
+        std::borrow::Cow::Borrowed(".")
     } else if let Some(after_slash) = rest.strip_prefix('/') {
         let after_slashes = after_slash.trim_start_matches('/');
         if after_slashes.is_empty() {
-            "."
+            std::borrow::Cow::Borrowed(".")
         } else {
-            after_slashes
+            std::borrow::Cow::Borrowed(after_slashes)
+        }
+    } else if let Some(after_backslash) = rest.strip_prefix('\\') {
+        let after_seps = after_backslash.trim_start_matches(['\\', '/']);
+        if after_seps.is_empty() {
+            std::borrow::Cow::Borrowed(".")
+        } else {
+            std::borrow::Cow::Owned(after_seps.replace('\\', "/"))
         }
     } else {
         return trimmed.to_owned();
@@ -2183,7 +2190,7 @@ fn strip_github_workspace_prefix(line: &str) -> String {
     if negated {
         format!("!{normalized}")
     } else {
-        normalized.to_owned()
+        normalized.into_owned()
     }
 }
 
@@ -5143,7 +5150,7 @@ impl GiteaWorkflow {
                 .with
                 .get("include-hidden-files")
                 .and_then(|v| parse_bool_action_input("include-hidden-files", v).ok())
-                .unwrap_or(true);
+                .unwrap_or(false);
             let runs_after_fail = step
                 .condition
                 .as_deref()
@@ -5159,7 +5166,7 @@ impl GiteaWorkflow {
             if_no_files != rg_process::ci_steps::IfNoFilesFound::Warn
                 || retention.is_some()
                 || overwrite
-                || !include_hidden
+                || include_hidden
                 || runs_after_fail
                 || reads_artifact_id
                 || non_legacy_name
@@ -5353,7 +5360,7 @@ impl GiteaWorkflow {
                                     .and_then(|v| {
                                         parse_bool_action_input("include-hidden-files", v).ok()
                                     })
-                                    .unwrap_or(true),
+                                    .unwrap_or(false),
                             };
                             if let Some(action) = of_a_variant {
                                 let (published, artifact_name, artifact_paths) =
@@ -13169,6 +13176,28 @@ jobs:
             .unwrap_err()
             .to_string();
         assert!(err.contains("github.workspace"), "{err}");
+
+        // Round 2 6d: backslash separator and whitespace after `!` are stripped cleanly.
+        assert_eq!(
+            strip_github_workspace_prefix(r"${{ github.workspace }}\target\*.jar"),
+            "target/*.jar"
+        );
+        assert_eq!(
+            strip_github_workspace_prefix("! ${{ github.workspace }}/dist"),
+            "!dist"
+        );
+        assert_eq!(
+            strip_github_workspace_prefix(r"! ${{ github.workspace }}\dist\tmp"),
+            "!dist/tmp"
+        );
+        assert_eq!(
+            strip_github_workspace_prefix(r"${{ github.workspace }}\"),
+            "."
+        );
+        assert_eq!(
+            strip_github_workspace_prefix(r"${{ github.workspace }}/a\ b"),
+            r"a\ b"
+        );
     }
 }
 

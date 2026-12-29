@@ -578,7 +578,7 @@ pub(crate) struct VariantAction {
 }
 
 /// Options for a protocol-11 in-step `actions/upload-artifact`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UploadActionOptions {
     #[serde(default)]
     pub(crate) if_no_files_found: rg_process::ci_steps::IfNoFilesFound,
@@ -586,12 +586,8 @@ pub(crate) struct UploadActionOptions {
     pub(crate) retention_days: Option<u32>,
     #[serde(default)]
     pub(crate) overwrite: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub(crate) include_hidden_files: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// Declaration of a protocol-11 in-step `actions/download-artifact`.

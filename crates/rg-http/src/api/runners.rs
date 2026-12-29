@@ -4082,6 +4082,24 @@ pub(crate) async fn assigned_active_job(
     Ok(job)
 }
 
+/// [`assigned_active_job`] for protocol-11 routes that always require the
+/// `x-plombir-git-job-attempt` header rather than accepting an omitted header
+/// for pre-protocol-9 compatibility.
+pub(crate) async fn assigned_active_job_with_attempt(
+    state: &AppState,
+    runner_id: i64,
+    job_id: i64,
+    headers: &HeaderMap,
+) -> Result<rg_db::entities::pipeline_job::Model, AppError> {
+    if attempt_header(headers)?.is_none() {
+        return Err(AppError::bad_request(format!(
+            "missing {} header",
+            rg_core::ci::JOB_ATTEMPT_HEADER
+        )));
+    }
+    assigned_active_job(state, runner_id, job_id, headers).await
+}
+
 /// [`assigned_job`] at the attempt the report is for. The request was let in on
 /// that attempt already, but its body may have been a long time coming.
 async fn reported_job(

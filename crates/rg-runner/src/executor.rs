@@ -119,7 +119,18 @@ pub(crate) fn pack_artifact(
     most: Option<u64>,
     stop: &rg_process::packing::Stop,
 ) -> Result<()> {
-    match pack_artifact_with_options(workspace, paths, archive, most, stop, true)? {
+    pack_artifact_with_hidden(workspace, paths, archive, most, stop, true)
+}
+
+pub(crate) fn pack_artifact_with_hidden(
+    workspace: &std::path::Path,
+    paths: &[String],
+    archive: &std::path::Path,
+    most: Option<u64>,
+    stop: &rg_process::packing::Stop,
+    include_hidden_files: bool,
+) -> Result<()> {
+    match pack_artifact_with_options(workspace, paths, archive, most, stop, include_hidden_files)? {
         PackOutcome::Packed => Ok(()),
         PackOutcome::NoFiles(why) => Err(NoArtifactFiles(why).into()),
     }
