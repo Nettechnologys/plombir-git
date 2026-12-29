@@ -39,6 +39,7 @@ async fn explain_lines(db: &DatabaseConnection, stmt: Statement) -> Vec<String> 
         DatabaseBackend::Sqlite => format!("EXPLAIN QUERY PLAN {}", stmt.sql),
         DatabaseBackend::Postgres => format!("EXPLAIN (ANALYZE, FORMAT TEXT) {}", stmt.sql),
         DatabaseBackend::MySql => format!("EXPLAIN FORMAT=TREE {}", stmt.sql),
+        _ => unreachable!("no other database is supported"),
     };
     let explain = Statement::from_sql_and_values(
         backend,
@@ -57,6 +58,7 @@ async fn explain_lines(db: &DatabaseConnection, stmt: Statement) -> Vec<String> 
                         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 })
                 .expect("mysql explain tree"),
+            _ => unreachable!("no other database is supported"),
         })
         .collect()
 }
@@ -443,6 +445,7 @@ async fn milestone_counts_single_query_and_plans_across_backends() {
                 .await
                 .expect("analyze sqlite");
         }
+        _ => unreachable!("no other database is supported"),
     }
 
     statements.lock().unwrap().clear();
