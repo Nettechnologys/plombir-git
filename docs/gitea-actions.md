@@ -1387,8 +1387,19 @@ What `action.yml` (or `action.yaml`) may say:
   `continue-on-error`. Scalar numbers and booleans in `env:` and `with:` become
   strings, as on GitHub.
 
-`continue-on-error: true` on the calling step of a composite action runs the
-action's steps up to the first failure and leaves the job green for later steps.
+`continue-on-error: true` on the calling step of a composite or JavaScript
+action lets the job continue when the action fails. Inside a composite action,
+status functions (`success()`, `failure()`, `always()`, `!cancelled()`) read
+the status of the composite action itself (not the outer job), as in GitHub's
+runner: after a failing inner step, later steps without a status function or
+with `success()` are skipped, while steps with `failure()`, `always()`, or
+`!cancelled()` still run, and the same rule holds for nested composite actions.
+Outputs declared by the action are still evaluated after its steps finish —
+even when an inner step failed — and `steps.<id>.outcome` is `failure` while
+`steps.<id>.conclusion` is `success` under `continue-on-error: true` (or
+`failure` without it). For a JavaScript action with `pre` under
+`continue-on-error: true`, a failing `pre` skips `main` and still records
+`steps.<id>.outcome` as `failure` and `conclusion` as `success`.
 
 Inside the action, `${{ inputs.<name> }}` is the value the step gave, and
 `github.action_repository` / `github.action_ref` name the action. The steps run
@@ -1425,12 +1436,12 @@ fails the step.
 6; an older runner is not handed such a job (`426`, naming the job), and the
 job waits for one that is.
 
-One difference from GitHub to know before writing an `if:` on it: the calling
-step's id belongs to the step that hands the action's `outputs` back, which runs
-last. When a step inside the action fails, that step does not run, so
-`steps.<id>.outcome` reads `skipped` where GitHub says `failure`. Test
-`failure()` / `success()` — they see the inner step — rather than the outcome of
-the calling step.
+The calling step's `id` belongs to a final step that evaluates the action's
+`outputs` and reflects whether any inner step failed: if the calling step was
+skipped, `steps.<id>.outcome` is `skipped`; if the action ran and an inner step
+failed, outputs are still written and `steps.<id>.outcome` is `failure` (with
+`conclusion` `success` under `continue-on-error: true`, or `failure` without
+it), matching GitHub.
 
 Refused, by name:
 
@@ -1442,7 +1453,7 @@ Refused, by name:
 | `secrets.*` inside the action | An action has no secrets context, as on GitHub; the workflow passes what it needs as an input. |
 | `timeout-minutes`, `shell`, `working-directory`, `run` on the calling step | They have no single step to apply to. |
 | `timeout-minutes` on an action's step | GitHub does not allow it either. |
-| Any other key inside `runs:` of `action.yml` | It would be ignored. |
+| Any other key inside `runs:` of `action.yml` | Unknown execution settings cannot be honoured safely and are refused rather than silently dropped. |
 
 ### JavaScript actions
 

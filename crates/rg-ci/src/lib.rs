@@ -25054,12 +25054,12 @@ mod composite_action_tests {
             .expect("a SHA the cache holds needs no upstream");
     }
 
-    /// card_3bf4f00d77c9: a step calling a composite action with
-    /// `continue-on-error: true` runs the action's steps up to the first
-    /// failure, skips the remaining inner steps and outputs, and keeps the job
-    /// green so later workflow steps still run; an inner step's own
-    /// `continue-on-error: true` does not abort the action; numeric/boolean
-    /// values in `env:` reach the script as strings.
+    /// card_3bf4f00d77c9: composite action status functions (`success()`,
+    /// `failure()`, `always()`, `!cancelled()`), `steps.<id>.outcome` /
+    /// `conclusion`, and outputs after failure — both with and without
+    /// `continue-on-error: true`, across nested composites, action-scoped
+    /// isolation after an earlier job failure, and JavaScript actions with
+    /// `pre`.
     #[tokio::test]
     async fn a_composite_action_with_continue_on_error_stops_at_its_first_failure_and_keeps_the_job_green(
     ) {
@@ -25068,12 +25068,17 @@ name: Failing composite
 env:
   IGNORED_TOP_LEVEL: 1
 outputs:
-  reached:
-    value: yes
+  before:
+    value: ${{ steps.soft.outputs.val }}
+  from_failure:
+    value: ${{ steps.on_fail.outputs.val }}
+  from_always:
+    value: ${{ steps.on_always.outputs.val }}
 runs:
   using: composite
   steps:
-    - name: Soft inner failure
+    - id: soft
+      name: Soft inner failure
       shell: sh
       continue-on-error: true
       env:
@@ -25081,26 +25086,53 @@ runs:
         ENABLED: true
       run: |
         echo \"env=$RUSTUP_PERMIT_COPY_RENAME/$ENABLED\"
+        echo \"val=ok\" >> \"$GITHUB_OUTPUT\"
         exit 1
     - name: Hard inner failure
       shell: sh
       run: |
         echo \"step-two-ran\"
         exit 1
-    - name: Must be skipped
+    - name: Must be skipped (default)
       shell: sh
       run: |
         echo \"step-three-should-not-run\"
         touch skipped-marker
+    - name: Must be skipped (success)
+      shell: sh
+      if: success()
+      run: |
+        echo \"step-four-should-not-run\"
+        touch skipped-marker
+    - id: on_fail
+      name: Inner failure handler
+      shell: sh
+      if: failure()
+      run: |
+        echo \"inner-failure-ran\"
+        echo \"val=caught\" >> \"$GITHUB_OUTPUT\"
+    - id: on_always
+      name: Inner always handler
+      shell: sh
+      if: always()
+      run: |
+        echo \"inner-always-ran\"
+        echo \"val=cleaned\" >> \"$GITHUB_OUTPUT\"
+    - name: Inner not-cancelled handler
+      shell: sh
+      if: '!cancelled()'
+      run: echo \"inner-not-cancelled-ran\"
 ";
         let policy = actions::ActionsPolicy::default();
 
-        // With `continue-on-error: true`: stops after step 2, skips step 3, job stays green.
+        // 1. With `continue-on-error: true`: stops normal inner steps after step 2,
+        // runs `failure()`, `always()`, `!cancelled()`, publishes outputs, sets
+        // `outcome=failure` / `conclusion=success`, and keeps the job green.
         let green = fixture_with(&[
             (".github/actions/fail/action.yml", failing_action),
             (
                 ".gitea/workflows/build.yml",
-                "on: push\njobs:\n  build:\n    steps:\n      - id: comp\n        uses: ./.github/actions/fail\n        continue-on-error: true\n      - name: After\n        run: |\n          test ! -e skipped-marker\n          echo \"after-ran output=${{ steps.comp.outputs.reached }}\"\n",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: comp\n        uses: ./.github/actions/fail\n        continue-on-error: true\n      - name: Check failure outcome\n        if: steps.comp.outcome == 'failure' && steps.comp.conclusion == 'success'\n        run: |\n          test ! -e skipped-marker\n          echo \"after-ran out=${{ steps.comp.outputs.before }}/${{ steps.comp.outputs.from_failure }}/${{ steps.comp.outputs.from_always }}\"\n",
             ),
         ])
         .await;
@@ -25110,23 +25142,272 @@ runs:
         assert!(log.contains("env=1/true"), "{log}");
         assert!(log.contains("step-two-ran"), "{log}");
         assert!(!log.contains("step-three-should-not-run"), "{log}");
-        assert!(log.contains("after-ran output="), "{log}");
-        assert!(!log.contains("after-ran output=yes"), "{log}");
+        assert!(!log.contains("step-four-should-not-run"), "{log}");
+        assert!(log.contains("inner-failure-ran"), "{log}");
+        assert!(log.contains("inner-always-ran"), "{log}");
+        assert!(log.contains("inner-not-cancelled-ran"), "{log}");
+        assert!(log.contains("after-ran out=ok/caught/cleaned"), "{log}");
 
-        // With `continue-on-error: false`: the same composite action fails the job.
+        // 2. Same action WITHOUT `continue-on-error`: inner `failure()`, `always()`,
+        // `!cancelled()` still run, outputs are published, `outcome=failure` and
+        // `conclusion=failure`, job fails, and an outer `always()` step sees it.
         let red = fixture_with(&[
             (".github/actions/fail/action.yml", failing_action),
             (
                 ".gitea/workflows/build.yml",
-                "on: push\njobs:\n  build:\n    steps:\n      - uses: ./.github/actions/fail\n        continue-on-error: false\n      - name: After\n        run: echo \"after-should-not-run\"\n",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: comp\n        uses: ./.github/actions/fail\n      - name: Skipped after\n        run: echo \"after-should-not-run\"\n      - name: Always after\n        if: always()\n        run: echo \"red-after outcome=${{ steps.comp.outcome }} conclusion=${{ steps.comp.conclusion }} out=${{ steps.comp.outputs.before }}/${{ steps.comp.outputs.from_failure }}/${{ steps.comp.outputs.from_always }}\"\n",
             ),
         ])
         .await;
-        let pipeline_id = trigger(&red, policy).await.unwrap();
+        let pipeline_id = trigger(&red, policy.clone()).await.unwrap();
         let (status, log) = run_log(&red, pipeline_id).await;
         assert_eq!(status, "failed", "{log}");
         assert!(!log.contains("step-three-should-not-run"), "{log}");
+        assert!(!log.contains("step-four-should-not-run"), "{log}");
+        assert!(log.contains("inner-failure-ran"), "{log}");
+        assert!(log.contains("inner-always-ran"), "{log}");
+        assert!(log.contains("inner-not-cancelled-ran"), "{log}");
         assert!(!log.contains("after-should-not-run"), "{log}");
+        assert!(
+            log.contains("red-after outcome=failure conclusion=failure out=ok/caught/cleaned"),
+            "{log}"
+        );
+
+        // 3. Action-scoped status isolation: an earlier job step fails; a later
+        // composite with `if: always()` starts with its own `action_status == success`,
+        // so its normal step runs and its inner `if: failure()` does NOT run; a
+        // skipped composite (no `if:`) runs neither inner `always()` nor `failure()`.
+        let clean_action = "\
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: echo \"clean-step-ran\"
+    - shell: sh
+      if: failure()
+      run: echo \"clean-failure-should-not-run\"
+    - shell: sh
+      if: always()
+      run: echo \"clean-always-ran\"
+";
+        let scoped = fixture_with(&[
+            (".github/actions/clean/action.yml", clean_action),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - run: exit 1\n      - id: skipped_comp\n        uses: ./.github/actions/clean\n      - id: cleanup_comp\n        if: always()\n        uses: ./.github/actions/clean\n      - if: always()\n        run: echo \"skipped=${{ steps.skipped_comp.outcome }} cleanup=${{ steps.cleanup_comp.outcome }}\"\n",
+            ),
+        ])
+        .await;
+        let pipeline_id = trigger(&scoped, policy.clone()).await.unwrap();
+        let (status, log) = run_log(&scoped, pipeline_id).await;
+        assert_eq!(status, "failed", "{log}");
+        assert_eq!(log.matches("clean-step-ran").count(), 1, "{log}");
+        assert_eq!(log.matches("clean-always-ran").count(), 1, "{log}");
+        assert!(!log.contains("clean-failure-should-not-run"), "{log}");
+        assert!(log.contains("skipped=skipped cleanup=success"), "{log}");
+
+        // 4. Nested composite under `continue-on-error: true`: leaf fails, leaf's
+        // `failure()` / `always()` run, outer's normal step is skipped, outer's
+        // `failure()` / `always()` run, job stays green with `outcome=failure`.
+        let leaf = "\
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: exit 1
+    - shell: sh
+      run: echo \"leaf-skipped-should-not-run\"
+    - shell: sh
+      if: failure()
+      run: echo \"leaf-failure-ran\"
+    - shell: sh
+      if: always()
+      run: echo \"leaf-always-ran\"
+";
+        let outer = "\
+runs:
+  using: composite
+  steps:
+    - id: inner
+      uses: ./.github/actions/leaf
+    - shell: sh
+      run: echo \"outer-skipped-should-not-run\"
+    - shell: sh
+      if: failure()
+      run: echo \"outer-failure-ran inner=${{ steps.inner.outcome }}\"
+    - shell: sh
+      if: always()
+      run: echo \"outer-always-ran\"
+";
+        let nested = fixture_with(&[
+            (".github/actions/leaf/action.yml", leaf),
+            (".github/actions/outer/action.yml", outer),
+            (
+                ".gitea/workflows/build.yml",
+                "on: push\njobs:\n  build:\n    steps:\n      - id: top\n        uses: ./.github/actions/outer\n        continue-on-error: true\n      - run: echo \"nested-after outcome=${{ steps.top.outcome }} conclusion=${{ steps.top.conclusion }}\"\n",
+            ),
+        ])
+        .await;
+        let pipeline_id = trigger(&nested, policy).await.unwrap();
+        let (status, log) = run_log(&nested, pipeline_id).await;
+        assert_eq!(status, "success", "{log}");
+        assert!(!log.contains("leaf-skipped-should-not-run"), "{log}");
+        assert!(log.contains("leaf-failure-ran"), "{log}");
+        assert!(log.contains("leaf-always-ran"), "{log}");
+        assert!(!log.contains("outer-skipped-should-not-run"), "{log}");
+        assert!(log.contains("outer-failure-ran inner=failure"), "{log}");
+        assert!(log.contains("outer-always-ran"), "{log}");
+        assert!(
+            log.contains("nested-after outcome=failure conclusion=success"),
+            "{log}"
+        );
+    }
+
+    /// card_3bf4f00d77c9: a JavaScript action with `pre` and
+    /// `continue-on-error: true` skips `main` when `pre` fails, still reports
+    /// `steps.<id>.outcome == 'failure'` and `conclusion == 'success'`, and
+    /// forwards declared and undeclared outputs when `pre` succeeds.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_javascript_action_with_pre_and_continue_on_error_reports_failure_outcome() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let workspace = root.path().join("workspace");
+        let action_dir = workspace.join(".github/actions/js");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&action_dir).unwrap();
+        // Stub `node` that runs the entry script via `sh`, avoiding a host Node dependency.
+        let fake_node = bin.join("node");
+        std::fs::write(&fake_node, "#!/bin/sh\nexec sh \"$1\"\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = "\
+outputs:
+  declared:
+    description: declared output
+runs:
+  using: node20
+  pre: pre.js
+  main: main.js
+  post: post.js
+";
+        std::fs::write(action_dir.join("action.yml"), manifest).unwrap();
+        std::fs::write(action_dir.join("post.js"), "echo post-ran\n").unwrap();
+
+        let workflow_yaml = "\
+on: push
+jobs:
+  build:
+    steps:
+      - id: js
+        uses: ./.github/actions/js
+        continue-on-error: true
+      - run: echo \"js-after outcome=${{ steps.js.outcome }} conclusion=${{ steps.js.conclusion }} d=${{ steps.js.outputs.declared }} u=${{ steps.js.outputs.extra }}\"
+";
+        let mut workflow = gitea_actions::GiteaWorkflow::parse(workflow_yaml).unwrap();
+        struct LocalManifest(String);
+        impl actions::ActionLoader for LocalManifest {
+            fn load(
+                &self,
+                _reference: &actions::ActionReference,
+            ) -> Result<actions::LoadedAction, actions::ActionLoadError> {
+                Ok(actions::LoadedAction {
+                    sha: "a".repeat(40),
+                    origin: "test".into(),
+                    manifest: self.0.clone(),
+                    source: None,
+                })
+            }
+        }
+        actions::expand_actions(&mut workflow, &LocalManifest(manifest.to_string()))
+            .unwrap()
+            .unwrap();
+        workflow.validate_supported_actions().unwrap();
+        let config = workflow.to_ci_config(&gitea_actions::WorkflowContext {
+            ref_name: "refs/heads/main".into(),
+            sha: "a".repeat(40),
+            event: "push".into(),
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            event_schedule: None,
+            head_ref: String::new(),
+            base_ref: String::new(),
+        });
+        let steps = config.jobs["build"].steps.clone().unwrap();
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let env = vec![
+            ("CI".to_string(), "true".to_string()),
+            ("CI_REF".to_string(), "refs/heads/main".to_string()),
+            ("CI_EVENT".to_string(), "push".to_string()),
+            ("PATH".to_string(), path_env),
+        ];
+        let mask = rg_core::auth::log_mask::LogMask::new(&[]);
+
+        // Case A: `pre` fails -> `main` is skipped, `steps.js.outcome` is `failure`,
+        // `conclusion` is `success`, job stays green.
+        std::fs::write(action_dir.join("pre.js"), "echo pre-failed; exit 1\n").unwrap();
+        std::fs::write(action_dir.join("main.js"), "echo main-should-not-run\n").unwrap();
+        let run = rg_process::ci_steps::run_job_steps(
+            &steps,
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert_eq!(run.exit_code, 0, "{}", run.log);
+        assert!(run.log.contains("pre-failed"), "{}", run.log);
+        assert!(!run.log.contains("main-should-not-run"), "{}", run.log);
+        assert!(!run.log.contains("post-ran"), "{}", run.log);
+        assert!(
+            run.log
+                .contains("js-after outcome=failure conclusion=success d= u="),
+            "{}",
+            run.log
+        );
+
+        // Case B: `pre` succeeds, `main` writes declared + undeclared outputs and fails ->
+        // outputs still reach later steps, `outcome=failure`, `conclusion=success`, `post` runs.
+        std::fs::write(action_dir.join("pre.js"), "echo pre-ok\n").unwrap();
+        std::fs::write(
+            action_dir.join("main.js"),
+            "echo declared=yes >> \"$GITHUB_OUTPUT\"\necho extra=bonus >> \"$GITHUB_OUTPUT\"\nexit 1\n",
+        )
+        .unwrap();
+        let run = rg_process::ci_steps::run_job_steps(
+            &steps,
+            &env,
+            &workspace,
+            None,
+            None,
+            &mask,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+            rg_process::ci_steps::JobSupport::default(),
+            &mut rg_process::ci_steps::Silent,
+        )
+        .await;
+        assert_eq!(run.exit_code, 0, "{}", run.log);
+        assert!(run.log.contains("post-ran"), "{}", run.log);
+        assert!(
+            run.log
+                .contains("js-after outcome=failure conclusion=success d=yes u=bonus"),
+            "{}",
+            run.log
+        );
     }
 }
 
