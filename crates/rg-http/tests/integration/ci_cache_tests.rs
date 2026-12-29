@@ -138,6 +138,17 @@ async fn create_cached_job_on(
     rg_db::ops::pipeline_ops::assign_job(db, job.id, runner_id)
         .await
         .unwrap();
+    let assigned = rg_db::ops::pipeline_ops::get_job(db, job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rg_db::ops::pipeline_ops::start_runner_job(
+        db,
+        &assigned,
+        chrono::Utc::now().naive_utc()
+    )
+    .await
+    .unwrap());
     job.id
 }
 

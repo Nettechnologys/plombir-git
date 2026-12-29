@@ -7615,9 +7615,9 @@ mod cache_protocol_12_tests {
         assert!(!result.log.contains("should-not-run"), "{}", result.log);
         let expected_key = format!("{}-cargo-{expected_hash}", host_runner_os());
         // Only c1 (prefix hit) is queued for post-job save; c2 (exact hit) is not.
-        assert_eq!(
-            result.taken.caches,
-            vec![(expected_key.clone(), vec!["target".to_owned()])]
+        assert!(
+            result.taken.caches.is_empty(),
+            "an explicit save supersedes the pending post-job save"
         );
         // actions/cache/save ran in-step with steps.c1.outputs.cache-primary-key.
         assert_eq!(

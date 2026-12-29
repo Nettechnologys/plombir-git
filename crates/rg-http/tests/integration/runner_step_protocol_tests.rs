@@ -10043,6 +10043,10 @@ async fn protocol_12_caches_enforce_runner_protocol_scopes_cancel_and_quota() {
     rg_db::ops::pipeline_step_ops::set_job_context(&db, p12_job, &p12_ctx.to_string())
         .await
         .unwrap();
+    let stale=client.post(format!("{base}/api/v1/runners/{}/jobs/{p12_job}/cache/restore",seeded.runner_id))
+        .bearer_auth(&seeded.runner_token).header(rg_core::ci::JOB_ATTEMPT_HEADER,(attempt+1).to_string())
+        .json(&serde_json::json!({"key":"old","restore_keys":[],"version":version,"lookup_only":true})).send().await.unwrap();
+    assert_eq!(stale.status(), StatusCode::NOT_FOUND);
     let up_main = put_versioned(p12_job, "Linux-ключ-1", b"main-bytes".to_vec()).await;
     assert_eq!(up_main.status(), StatusCode::NO_CONTENT);
 
@@ -10794,6 +10798,7 @@ jobs:
     needs: prime
     runs-on: ubuntu-latest
     steps:
+      - run: rm -rf out
       - uses: actions/cache/restore@v4
         with: {path: out, key: simple, fail-on-cache-miss: true}
       - run: test "$(cat out/value)" = simple && echo versioned > out/value
@@ -10805,14 +10810,14 @@ jobs:
     steps:
       - uses: actions/cache@v4
         with: {path: out, key: second}
-      - run: test "$(cat out/value)" = versioned
+      - run: test "$(cat out/value)" = versioned && rm -rf out
   unicode:
     needs: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/cache@v4
         with: {path: out, key: ключ}
-      - run: mkdir out && echo utf8 > out/value
+      - run: mkdir -p out && echo utf8 > out/value
   verify:
     needs: unicode
     runs-on: ubuntu-latest
@@ -10929,5 +10934,54 @@ async fn cache_protocol_checks_step_text_and_action_conditions_before_claim() {
         assert_eq!(old.status(),StatusCode::UPGRADE_REQUIRED,"field {n}");
         assert!(old.text().await.unwrap().contains("protocol 12"));
         change(&db,id,|row|row.status=Set("success".into())).await;
+    }
+}
+
+#[tokio::test]
+async fn cache_quota_refuses_step_and_post_job_publication_on_both_runners() {
+    use rg_core::storage_quota::StorageLimits;
+    let workflow = r#"on: push
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with: {key: post, path: out}
+      - run: mkdir -p out && head -c 1000000 /dev/zero > out/data
+  explicit:
+    runs-on: ubuntu-latest
+    needs: post
+    steps:
+      - run: mkdir -p out && head -c 1000000 /dev/zero > out/data
+      - uses: actions/cache/save@v4
+        with: {key: explicit, path: out}
+"#;
+    for limits in [
+        StorageLimits {
+            ci_cache_max_entries_per_repo: Some(0),
+            ..Default::default()
+        },
+        StorageLimits {
+            repo_quota_bytes: Some(512 * 1024),
+            ..Default::default()
+        },
+    ] {
+        for runner in RUNNERS {
+            let ran = run_within(limits, runner, &[], workflow, Started::Push).await;
+            for (name, expected) in [("post", "success"), ("explicit", "failed")] {
+                assert_eq!(
+                    ran.jobs[name].status,
+                    expected,
+                    "{runner}: {}",
+                    ran.log(name)
+                );
+                assert!(!ran.cached(name).await);
+                assert!(
+                    ran.log(name).contains("not saved"),
+                    "{runner}: {}",
+                    ran.log(name)
+                );
+            }
+        }
     }
 }
