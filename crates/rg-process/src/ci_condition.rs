@@ -874,12 +874,18 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
     }
 }
 
-/// What the filter `name` matches, in the order of the names.
-///
-/// Synthetic step ids beginning with `__` (such as `Set up`, `Pre`, `Check
-/// status`, or anonymous action ids) are excluded from `steps.*` wildcard
-/// filters, matching `actions/runner` (`ExecutionContext.cs`), while remaining
-/// directly addressable by their explicit `steps.__...` name.
+/// Expansion numbers its anonymous actions and internal steps from one.
+/// Other double-underscore names can be ordinary workflow ids.
+fn generated_step_id(id: &str) -> bool {
+    id.strip_prefix("__step")
+        .or_else(|| id.strip_prefix("__action"))
+        .is_some_and(|n| {
+            !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// What the filter matches, in the order of the names. Generated ids remain
+/// directly addressable even though the steps wildcard skips them.
 fn filtered(context: &HashMap<String, String>, name: &str) -> Value {
     let is_steps = name
         .split('.')
@@ -892,7 +898,7 @@ fn filtered(context: &HashMap<String, String>, name: &str) -> Value {
             match (parts.next(), wanted.next()) {
                 (None, None) => return true,
                 (Some(part), Some(wanted)) if wanted == "*" => {
-                    if is_steps && idx == 1 && part.starts_with("__") {
+                    if is_steps && idx == 1 && generated_step_id(part) {
                         return false;
                     }
                 }

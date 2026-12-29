@@ -1622,22 +1622,26 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
             // An `if:` that read a variable that was left out has no answer.
             Ok(runs) => runs || environment.refused.is_some() && condition.contains("env."),
             Err(error) => {
+                let mut log =
+                    format!("[plombir-git-runner] the step's if: could not be read: {error:#}\n");
+                let conclusion =
+                    step_conclusion(StepOutcome::Failure, step.continue_on_error, &mut log);
                 let result = StepResult {
                     number,
                     name: step.name.clone(),
                     outcome: StepOutcome::Failure,
-                    conclusion: StepOutcome::Failure,
+                    conclusion,
                     exit_code: None,
-                    log: format!(
-                        "[plombir-git-runner] the step's if: could not be read: {error:#}\n"
-                    ),
+                    log,
                     started_at: None,
                     finished_at: None,
                     outputs: BTreeMap::new(),
                 };
-                status.failed = true;
-                if exit_code == 0 {
-                    exit_code = -1;
+                if conclusion == StepOutcome::Failure {
+                    status.failed = true;
+                    if exit_code == 0 {
+                        exit_code = -1;
+                    }
                 }
                 remember(&mut states, step, &result);
                 tell_if_last(
@@ -1771,15 +1775,7 @@ pub async fn run_steps(run: &StepRun<'_>, reporter: &mut impl StepReporter) -> S
         } else {
             StepOutcome::Success
         };
-        let conclusion = if failed && step.continue_on_error {
-            push_line(
-                &mut log,
-                "[plombir-git-runner] the step failed; continue-on-error lets the job go on",
-            );
-            StepOutcome::Success
-        } else {
-            outcome
-        };
+        let conclusion = step_conclusion(outcome, step.continue_on_error, &mut log);
         if conclusion == StepOutcome::Failure {
             status.failed = true;
             if exit_code == 0 {
@@ -2262,6 +2258,18 @@ fn tell_if_last(
     if number == run.steps.len() {
         let end = steps_end(run, states, carried_env, printed, exit_code);
         reporter.job_ended(end.exit_code, &end.outputs);
+    }
+}
+
+fn step_conclusion(outcome: StepOutcome, continue_on_error: bool, log: &mut String) -> StepOutcome {
+    if outcome == StepOutcome::Failure && continue_on_error {
+        push_line(
+            log,
+            "[plombir-git-runner] the step failed; continue-on-error lets the job go on",
+        );
+        StepOutcome::Success
+    } else {
+        outcome
     }
 }
 

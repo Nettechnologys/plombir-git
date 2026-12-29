@@ -589,7 +589,7 @@ pub(crate) struct ActionPlace {
     pub(crate) after: usize,
     pub(crate) id: Option<String>,
     pub(crate) uses: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) continue_on_error: bool,
 }
 

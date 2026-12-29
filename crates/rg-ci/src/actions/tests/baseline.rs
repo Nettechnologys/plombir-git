@@ -1,9 +1,19 @@
-// Rebuild both fixtures on 6626b808c with scripts/action-baseline.sh.
-// Intentional changes outside these cases: inline JS pre/main/post guards,
-// scalar YAML fields and extra manifest metadata, case-insensitive duplicate
-// checks, synthetic id allocation and binding inner step references, quotes
-// and dotted properties in expressions. The runner also hides generated ids
-// from wildcard filters and releases forwarded outputs at action boundaries.
+// On a disposable 6626b808c checkout run bash scripts/action-baseline.sh
+// after copying the files listed there. The second test uses the HTTP server's
+// own dispatch check on the persisted rows.
+//
+// Intentional differences from 6626b808c outside these cases:
+// * Composite and JS calls can absorb failures (including failed conditions).
+//   An inherited flag on a built-in needs protocol 13. Synthetic status steps,
+//   guarded main/post and output forwarding preserve action-local results.
+// * A JS pre hook also latches setup without the flag. Failed pre skips main
+//   and still allows post. Forwarded outputs can release the original budget.
+// * Scalar env/with/if and output values are accepted, as are additional
+//   manifest and input metadata. Expression boundaries respect both quote
+//   styles and rewriting distinguishes dotted properties from functions.
+// * Step ids differing only in case conflict. Allocation avoids such conflicts
+//   and inner references bind case-insensitively (steps.build can name Build).
+//   Wildcards omit generated __stepN and __actionN but keep __build.
 use super::*;
 
 async fn snapshot_workflow(

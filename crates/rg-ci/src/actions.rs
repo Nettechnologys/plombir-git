@@ -1862,8 +1862,13 @@ impl Expansion<'_> {
             None
         };
 
-        // Without `continue-on-error` anywhere in the call chain, expand
-        // identically to `6626b808c`: same steps, ids, conditions, and outputs.
+        // A nested JS call can absorb its own failure even if its parent
+        // does not. Collect its output names before either expansion path
+        // consumes the steps, without copying the caller's environment.
+        self.referenced_outputs
+            .scan_composite_raw(&steps, &action.outputs, &context);
+
+        // Preserve the original guards and ids for an ordinary parent.
         if !inner_absorb {
             for inner in steps {
                 let mut inner = context.rewrite(inner, &step, &caller_name)?;
@@ -1926,13 +1931,6 @@ impl Expansion<'_> {
         }
 
         let setup_id = setup_id.expect("continue-on-error composite latches setup_id");
-        // Scan raw composite steps and action outputs without buffering copies
-        // of `caller.env`, so nested JS actions with `pre` + `continue-on-error`
-        // forward undeclared outputs while the step loop stays O(1) in memory
-        // and stops at the text budget immediately.
-        self.referenced_outputs
-            .scan_composite_raw(&steps, &action.outputs, &context);
-
         let mut status = ActionStatusState::default();
         for inner in steps {
             // Lazy compaction: emit `Check status` only when a subsequent step
