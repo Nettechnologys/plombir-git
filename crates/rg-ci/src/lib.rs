@@ -15854,17 +15854,21 @@ mod artifact_publication_tests {
         let (temp, _sha, db, user, repo, repo_path) = workflow_fixture(WORKFLOW).await;
         // Replace `.github/workflows/ci.yml` with a native `.plombir-git-ci.yml`.
         let native_cfg = b"stages: [build]\nbuild:\n  stage: build\n  script:\n    - mkdir -p out && printf artifact-bytes > out/report.txt\n  artifacts:\n    name: native-report\n    paths:\n      - out/report.txt\n";
-        let git_repo = rg_git::repository::GitRepository::open(&repo_path).unwrap();
-        let sha = git_repo
-            .commit_files(
-                "refs/heads/main",
-                "Use native CI config",
-                "Tester",
-                "tester@example.com",
-                &[(".plombir-git-ci.yml", native_cfg)],
-                &[".github/workflows/ci.yml"],
-            )
-            .unwrap();
+        std::fs::remove_file(repo_path.join(".github/workflows/ci.yml")).unwrap();
+        std::fs::write(repo_path.join(".plombir-git-ci.yml"), native_cfg).unwrap();
+        let git = rg_git::cli_gateway::global_gateway().as_ref().unwrap();
+        for args in [
+            vec!["add", "-A"],
+            vec!["commit", "-m", "Use native CI config"],
+        ] {
+            assert!(git.run(&args, Some(&repo_path)).unwrap().success());
+        }
+        let sha = git
+            .run(&["rev-parse", "HEAD"], Some(&repo_path))
+            .unwrap()
+            .stdout_str()
+            .trim()
+            .to_owned();
         let pipeline_id = trigger_graph(&db, temp.path(), &repo_path, repo.id, &sha, user.id).await;
         let job = only_job(&db, pipeline_id).await;
         assert!(job.steps.is_none(), "native job must not have steps");

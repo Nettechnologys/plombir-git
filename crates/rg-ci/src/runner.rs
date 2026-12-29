@@ -7828,7 +7828,9 @@ esac
 
         async fn publish_artifact(&self, job_id: i64, name: &str, paths: &[String]) -> Result<()> {
             let packed = self.pack_artifact(job_id, name, paths).await?;
-            self.store_artifact(job_id, name, &packed.0).await
+            self.store_artifact(job_id, name, &packed.0)
+                .await
+                .map(|_| ())
         }
     }
 
