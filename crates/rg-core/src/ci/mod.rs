@@ -3,6 +3,7 @@
 pub mod cron;
 pub mod embedded_runners;
 pub mod environment_url;
+pub mod event_payload;
 pub mod log_write_queue;
 mod push_limit;
 pub mod schedule;
@@ -206,6 +207,7 @@ pub const PIPELINE_EVENTS: [&str; 6] = [
 pub const AGENT_RUN_EVENT: &str = rg_db::ops::pipeline_ops::AGENT_RUN_TRIGGER;
 
 /// How both runners say a job outran its time limit (`rg_process`).
+pub use rg_process::event_context::env_vars_from_event;
 pub use rg_process::live_log::{LIVE_LOG_IS_FULL, MAX_LIVE_LOG_BYTES};
 pub use rg_process::{job_timed_out_message, JOB_TIMED_OUT_PREFIX};
 
@@ -412,7 +414,7 @@ impl NoMatchingCiJobs {
 /// Both the embedded runner and the external-runner API inject this vocabulary.
 /// Keeping one list prevents a new built-in from being protected on one path
 /// while a user-controlled value can still replace it on the other.
-pub const BUILTIN_CI_VARIABLES: [&str; 16] = rg_process::job_environment::RUNNER_OWNED_VARIABLES;
+pub const BUILTIN_CI_VARIABLES: [&str; 40] = rg_process::job_environment::RUNNER_OWNED_VARIABLES;
 
 /// What the jobs and the calls a job needs left, by the alias it reads them with.
 /// The inner `Err` is why what a call left cannot be read.

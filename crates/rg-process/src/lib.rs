@@ -24,6 +24,7 @@ pub mod container_start;
 pub mod docker_job;
 pub mod egress;
 mod env_flag;
+pub mod event_context;
 pub mod held_directory;
 #[cfg(all(test, unix))]
 mod image_entrypoint_tests;

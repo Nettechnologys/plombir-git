@@ -80,7 +80,7 @@ const WINDOWS_PROCESS_VARIABLES: &[&str] = &[
 /// server, `plombir-git-runner` — and both drop a job's own copy of any of
 /// these names. Kept here, below both, so a new built-in is protected on every
 /// path at once; `rg_core::ci::BUILTIN_CI_VARIABLES` is this list.
-pub const RUNNER_OWNED_VARIABLES: [&str; 16] = [
+pub const RUNNER_OWNED_VARIABLES: [&str; 40] = [
     "CI",
     "PLOMBIR_GIT",
     "CI_PIPELINE_ID",
@@ -103,6 +103,31 @@ pub const RUNNER_OWNED_VARIABLES: [&str; 16] = [
     // The `$` a sealed text is rebuilt with, in a service's fields as in a
     // step's: whoever set it to something else would rewrite that text.
     crate::ci_steps::DOLLAR_PLACEHOLDER,
+    // `github.event.*` data variables (see `crate::event_context::EVENT_FIELDS`).
+    "CI_EVENT_ACTION",
+    "CI_EVENT_REPO_FULL_NAME",
+    "CI_EVENT_PR_NUMBER",
+    "CI_EVENT_PR_TITLE",
+    "CI_EVENT_PR_BODY",
+    "CI_EVENT_PR_DRAFT",
+    "CI_EVENT_PR_STATE",
+    "CI_EVENT_PR_HEAD_REF",
+    "CI_EVENT_PR_HEAD_SHA",
+    "CI_EVENT_PR_HEAD_REPO_FULL_NAME",
+    "CI_EVENT_PR_BASE_REF",
+    "CI_EVENT_PR_BASE_SHA",
+    "CI_EVENT_PR_BASE_REPO_FULL_NAME",
+    "CI_EVENT_PR_USER_LOGIN",
+    "CI_EVENT_HEAD_COMMIT_ID",
+    "CI_EVENT_HEAD_COMMIT_MESSAGE",
+    "CI_EVENT_BEFORE",
+    "CI_EVENT_AFTER",
+    "CI_EVENT_REF",
+    "CI_EVENT_RELEASE_TAG_NAME",
+    "CI_EVENT_RELEASE_NAME",
+    "CI_EVENT_RELEASE_BODY",
+    "CI_EVENT_RELEASE_DRAFT",
+    "CI_EVENT_RELEASE_PRERELEASE",
 ];
 
 pub fn valid_environment_name(name: &str) -> bool {

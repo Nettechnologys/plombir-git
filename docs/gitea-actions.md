@@ -1634,6 +1634,30 @@ contexts.
 | `github.event.schedule` | `${CI_EVENT_SCHEDULE}` — the `- cron:` entry of a `schedule` run; empty for any other event. |
 | `github.head_ref` | `${CI_HEAD_REF}` — the branch a pull request comes from; empty for any other event. |
 | `github.base_ref` | `${CI_BASE_REF}` — the branch a pull request targets; empty for any other event. |
+| `github.event.action` | `${CI_EVENT_ACTION}` — activity type (`opened`, `synchronize`, `reopened`, `published`, …); empty when the event has none. |
+| `github.event.repository.full_name` | `${CI_EVENT_REPO_FULL_NAME}` — `<owner>/<name>` of the repository. |
+| `github.event.pull_request.number` | `${CI_EVENT_PR_NUMBER}` — PR number (numeric in `if:` conditions). |
+| `github.event.pull_request.title` | `${CI_EVENT_PR_TITLE}` — PR title (passed as data, never shell code). |
+| `github.event.pull_request.body` | `${CI_EVENT_PR_BODY}` — PR description (truncated at 16 KiB, passed as data). |
+| `github.event.pull_request.draft` | `${CI_EVENT_PR_DRAFT}` — whether the PR is a draft (boolean in `if:` conditions). |
+| `github.event.pull_request.state` | `${CI_EVENT_PR_STATE}` — PR state (`open`, `closed`, `merged`). |
+| `github.event.pull_request.head.ref` | `${CI_EVENT_PR_HEAD_REF}` — PR source branch name. |
+| `github.event.pull_request.head.sha` | `${CI_EVENT_PR_HEAD_SHA}` — PR head commit SHA. |
+| `github.event.pull_request.head.repo.full_name` | `${CI_EVENT_PR_HEAD_REPO_FULL_NAME}` — source repository `<owner>/<name>` for same-repo and public-fork PRs; empty (`null` in `$GITHUB_EVENT_PATH`) for private or deleted forks. |
+| `github.event.pull_request.base.ref` | `${CI_EVENT_PR_BASE_REF}` — PR target branch name. |
+| `github.event.pull_request.base.sha` | `${CI_EVENT_PR_BASE_SHA}` — PR base branch commit SHA. |
+| `github.event.pull_request.base.repo.full_name` | `${CI_EVENT_PR_BASE_REPO_FULL_NAME}` — target repository `<owner>/<name>`. |
+| `github.event.pull_request.user.login` | `${CI_EVENT_PR_USER_LOGIN}` — PR author's username. |
+| `github.event.head_commit.id` | `${CI_EVENT_HEAD_COMMIT_ID}` — pushed head commit SHA. |
+| `github.event.head_commit.message` | `${CI_EVENT_HEAD_COMMIT_MESSAGE}` — pushed head commit message (truncated at 16 KiB, passed as data). |
+| `github.event.before` | `${CI_EVENT_BEFORE}` — previous ref SHA on `push` (all zeros for a new ref). |
+| `github.event.after` | `${CI_EVENT_AFTER}` — new ref SHA on `push`. |
+| `github.event.ref` | `${CI_EVENT_REF}` — full ref name (`refs/heads/…`, `refs/tags/…`) for `push` / `workflow_dispatch`. |
+| `github.event.release.tag_name` | `${CI_EVENT_RELEASE_TAG_NAME}` — release tag name. |
+| `github.event.release.name` | `${CI_EVENT_RELEASE_NAME}` — release title (passed as data). |
+| `github.event.release.body` | `${CI_EVENT_RELEASE_BODY}` — release notes (truncated at 16 KiB, passed as data). |
+| `github.event.release.draft` | `${CI_EVENT_RELEASE_DRAFT}` — whether the release is a draft (boolean in `if:` conditions). |
+| `github.event.release.prerelease` | `${CI_EVENT_RELEASE_PRERELEASE}` — whether the release is a pre-release (boolean in `if:` conditions). |
 | `env.NAME` | The variable's value where the step stands: the step's own `env:`, then what an earlier step wrote to `$GITHUB_ENV`, then the workflow's `env:` maps — the job's over the workflow's over the container's. |
 | `secrets.NAME` | The secret: the environment's value when the job declares an environment that sets the name, the repository-wide one otherwise. Naming it is also what gives the step — and the job — the secret at all (see [Composite actions](#composite-actions)). |
 | `matrix.NAME` | The variant's coordinate. |
@@ -1644,6 +1668,15 @@ contexts.
 secret called `INPUT_<NAME>` or `EVENT_INPUT_<NAME>`: a job that names both reads
 each where it names it. A script's own `$MATRIX_DB` is the secret there, in the
 steps that name it, and nothing when nobody has set the secret.
+
+**`$GITHUB_EVENT_PATH`** points to `event.json` in the job's step directory on
+both the embedded runner and `plombir-git-runner`. It carries the exact same
+fields shown in the `github.event.*` rows above (`action`, `repository`,
+`pull_request`, `head_commit`, `before`, `after`, `ref`, `release`, `schedule`,
+`inputs`), with untrusted strings passed strictly as data (never raw shell code)
+and `pull_request.head.repo` set to `null` for private or deleted forks. Any
+other `github.event.*` expression outside that table is refused by name when
+the workflow is read.
 
 **Between steps**, the runner resolves `steps.*` and `needs.*` — see
 [Outputs](#outputs).

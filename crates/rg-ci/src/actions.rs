@@ -2448,6 +2448,7 @@ mod tests {
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let job = &config.jobs["build"];
         let granted: Vec<(String, Vec<&str>)> = job

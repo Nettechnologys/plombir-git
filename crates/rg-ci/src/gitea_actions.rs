@@ -2150,7 +2150,7 @@ fn unsupported_action_inputs(job_name: &str, index: usize, step: &GiteaStep) -> 
     unknown
 }
 
-const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 9] = [
+const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 33] = [
     ("github.ref", "${CI_REF}"),
     ("github.ref_name", "${CI_REF_NAME}"),
     ("github.sha", "${CI_SHA}"),
@@ -2164,6 +2164,64 @@ const GITHUB_RUN_EXPRESSIONS: [(&str, &str); 9] = [
     // `pull_request` run, `''` for any other (`rg_core::ci::pull_request_refs`).
     ("github.head_ref", "${CI_HEAD_REF}"),
     ("github.base_ref", "${CI_BASE_REF}"),
+    // `github.event.*` data variables (see `rg_process::event_context::EVENT_FIELDS`).
+    ("github.event.action", "${CI_EVENT_ACTION}"),
+    (
+        "github.event.repository.full_name",
+        "${CI_EVENT_REPO_FULL_NAME}",
+    ),
+    ("github.event.pull_request.number", "${CI_EVENT_PR_NUMBER}"),
+    ("github.event.pull_request.title", "${CI_EVENT_PR_TITLE}"),
+    ("github.event.pull_request.body", "${CI_EVENT_PR_BODY}"),
+    ("github.event.pull_request.draft", "${CI_EVENT_PR_DRAFT}"),
+    ("github.event.pull_request.state", "${CI_EVENT_PR_STATE}"),
+    (
+        "github.event.pull_request.head.ref",
+        "${CI_EVENT_PR_HEAD_REF}",
+    ),
+    (
+        "github.event.pull_request.head.sha",
+        "${CI_EVENT_PR_HEAD_SHA}",
+    ),
+    (
+        "github.event.pull_request.head.repo.full_name",
+        "${CI_EVENT_PR_HEAD_REPO_FULL_NAME}",
+    ),
+    (
+        "github.event.pull_request.base.ref",
+        "${CI_EVENT_PR_BASE_REF}",
+    ),
+    (
+        "github.event.pull_request.base.sha",
+        "${CI_EVENT_PR_BASE_SHA}",
+    ),
+    (
+        "github.event.pull_request.base.repo.full_name",
+        "${CI_EVENT_PR_BASE_REPO_FULL_NAME}",
+    ),
+    (
+        "github.event.pull_request.user.login",
+        "${CI_EVENT_PR_USER_LOGIN}",
+    ),
+    ("github.event.head_commit.id", "${CI_EVENT_HEAD_COMMIT_ID}"),
+    (
+        "github.event.head_commit.message",
+        "${CI_EVENT_HEAD_COMMIT_MESSAGE}",
+    ),
+    ("github.event.before", "${CI_EVENT_BEFORE}"),
+    ("github.event.after", "${CI_EVENT_AFTER}"),
+    ("github.event.ref", "${CI_EVENT_REF}"),
+    (
+        "github.event.release.tag_name",
+        "${CI_EVENT_RELEASE_TAG_NAME}",
+    ),
+    ("github.event.release.name", "${CI_EVENT_RELEASE_NAME}"),
+    ("github.event.release.body", "${CI_EVENT_RELEASE_BODY}"),
+    ("github.event.release.draft", "${CI_EVENT_RELEASE_DRAFT}"),
+    (
+        "github.event.release.prerelease",
+        "${CI_EVENT_RELEASE_PRERELEASE}",
+    ),
 ];
 
 /// The job variable `${{ github.event.inputs.<name> }}` reads in a text field:
@@ -3309,6 +3367,9 @@ pub struct WorkflowContext {
     /// `''` for every other event (`rg_core::ci::pull_request_refs`).
     pub head_ref: String,
     pub base_ref: String,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` and projected
+    /// into `github.event.*` expressions (`CI_EVENT_*`).
+    pub event_payload: Option<serde_json::Value>,
 }
 
 impl WorkflowContext {
@@ -4663,6 +4724,7 @@ impl GiteaWorkflow {
                 // Written for each variant (`create_variant_jobs`).
                 actions: Vec::new(),
                 settled_actions: None,
+                event: ctx.event_payload.clone(),
             };
             // Both forms are filled in for each variant (`fill_outputs`).
             if let Some(url) = job.environment_url() {
@@ -6541,6 +6603,7 @@ pub(crate) fn actions_condition_context(
         ("github.head_ref".into(), ctx.head_ref.clone()),
         ("github.base_ref".into(), ctx.base_ref.clone()),
     ]);
+    rg_process::event_context::insert_condition_entries(&mut context, ctx.event_payload.as_ref());
     for (name, value) in variables {
         context.insert(format!("env.{name}"), value.clone());
     }
@@ -8749,6 +8812,7 @@ mod tests {
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         }
     }
 
@@ -9540,6 +9604,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci_config = wf.to_ci_config(&ctx);
         assert_eq!(ci_config.jobs.len(), 1);
@@ -10190,6 +10255,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let job = workflow
             .to_ci_config(&ctx)
@@ -11153,6 +11219,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let cache = ci.jobs["test"].cache.as_ref().unwrap();
         assert_eq!(cache.key, "build-${CI_SHA}");
@@ -11227,6 +11294,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         assert!(ci.jobs["shared/build"]
             .script
@@ -11321,6 +11389,7 @@ jobs:
             event_schedule: None,
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         });
         assert_eq!(ci.jobs["test"].allow_failure, Some(true));
         assert_eq!(ci.jobs["test"].timeout_seconds, Some(180));
@@ -11338,6 +11407,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         assert_eq!(
             ci.jobs["test"].condition.as_deref(),
@@ -11541,6 +11611,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         let job = ci.jobs.get("build").unwrap();
@@ -11572,6 +11643,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         let job = ci.jobs.get("build").unwrap();
@@ -11610,6 +11682,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         assert_eq!(ci.jobs.len(), 3);
@@ -11667,6 +11740,7 @@ jobs:
             event_schedule: None,
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         };
         let unguarded = workflow("buidl").to_ci_config(&ctx);
         assert_eq!(unguarded.jobs["build"].stage.as_deref(), Some("stage-0"));
@@ -11817,6 +11891,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         };
         let ci = wf.to_ci_config(&ctx);
         let cc = ci.concurrency.as_ref().unwrap();
@@ -11866,6 +11941,7 @@ jobs:
             event_schedule: None,
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         });
         let job = ci.jobs.get("test").unwrap();
         let names = crate::expand_matrix("test", job, &Budget::default())
@@ -12137,6 +12213,7 @@ jobs:
             event_schedule: None,
             head_ref: String::new(),
             base_ref: String::new(),
+            event_payload: None,
         });
         let script = ci.jobs["build"].script.join("\n");
 
@@ -12386,6 +12463,7 @@ mod schedule_tests {
             event_schedule: Some("0 3 * * *".into()),
             base_ref: String::new(),
             head_ref: String::new(),
+            event_payload: None,
         });
         let script = config.jobs["build"].script.join("\n");
         assert!(

@@ -179,6 +179,9 @@ pub struct PollJobResponse {
     /// limit; `None` from a server that does not say.
     #[serde(default, deserialize_with = "said")]
     pub(crate) archive_max_bytes: Option<Option<u64>>,
+    /// The JSON event payload written to `$GITHUB_EVENT_PATH` (`event.json`).
+    #[serde(default)]
+    pub(crate) event: Option<serde_json::Value>,
 }
 
 /// A field that is there, `null` or not.

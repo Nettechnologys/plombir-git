@@ -470,7 +470,7 @@ pub fn ref_name_short(reference: &str) -> &str {
         .unwrap_or(reference)
 }
 
-pub const GITHUB_CONTEXT_KEYS: [&str; 9] = [
+pub const GITHUB_CONTEXT_KEYS: [&str; 33] = [
     "github.ref",
     "github.ref_name",
     "github.event_name",
@@ -483,6 +483,31 @@ pub const GITHUB_CONTEXT_KEYS: [&str; 9] = [
     // the empty string for every other event, as on GitHub.
     "github.head_ref",
     "github.base_ref",
+    // `github.event.*` payload fields (see `crate::event_context::EVENT_FIELDS`).
+    "github.event.action",
+    "github.event.repository.full_name",
+    "github.event.pull_request.number",
+    "github.event.pull_request.title",
+    "github.event.pull_request.body",
+    "github.event.pull_request.draft",
+    "github.event.pull_request.state",
+    "github.event.pull_request.head.ref",
+    "github.event.pull_request.head.sha",
+    "github.event.pull_request.head.repo.full_name",
+    "github.event.pull_request.base.ref",
+    "github.event.pull_request.base.sha",
+    "github.event.pull_request.base.repo.full_name",
+    "github.event.pull_request.user.login",
+    "github.event.head_commit.id",
+    "github.event.head_commit.message",
+    "github.event.before",
+    "github.event.after",
+    "github.event.ref",
+    "github.event.release.tag_name",
+    "github.event.release.name",
+    "github.event.release.body",
+    "github.event.release.draft",
+    "github.event.release.prerelease",
 ];
 
 /// What the status functions of a step condition answer.
@@ -865,6 +890,20 @@ fn lookup(context: &HashMap<String, String>, name: &str) -> Option<Value> {
         (Some((name, value)), None) => Some(match name.as_str() {
             "strategy.fail-fast" => matrix_value(value, Some("boolean")),
             name if name.starts_with("strategy.") => matrix_value(value, Some("number")),
+            name if crate::event_context::is_boolean_key(name) => {
+                if value.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Bool(value == "true")
+                }
+            }
+            name if crate::event_context::is_number_key(name) => {
+                if value.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Number(read_number(value))
+                }
+            }
             _ => Value::String(value.clone()),
         }),
         // An output nobody wrote, or the result of a step that never ran, is
@@ -2545,5 +2584,53 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn event_fields_stay_in_sync_with_context_keys_and_runner_owned_vars() {
+        for field in &crate::event_context::EVENT_FIELDS {
+            assert!(
+                GITHUB_CONTEXT_KEYS.contains(&field.expression),
+                "missing {} in GITHUB_CONTEXT_KEYS",
+                field.expression
+            );
+            assert!(
+                crate::job_environment::RUNNER_OWNED_VARIABLES.contains(&field.env_var),
+                "missing {} in RUNNER_OWNED_VARIABLES",
+                field.env_var
+            );
+        }
+    }
+
+    #[test]
+    fn event_boolean_and_number_fields_evaluate_with_typed_semantics_and_unknown_fields_fail() {
+        let mut ctx = HashMap::new();
+        ctx.insert("github.event.pull_request.draft".into(), "false".into());
+        ctx.insert("github.event.pull_request.number".into(), "42".into());
+        ctx.insert("github.event.release.prerelease".into(), "true".into());
+        ctx.insert("github.event.release.draft".into(), String::new());
+
+        assert!(evaluate_condition("!github.event.pull_request.draft", &ctx).unwrap());
+        assert!(evaluate_condition("github.event.pull_request.draft == false", &ctx).unwrap());
+        assert!(!evaluate_condition("github.event.pull_request.draft", &ctx).unwrap());
+        assert!(evaluate_condition("github.event.pull_request.number == 42", &ctx).unwrap());
+        assert!(evaluate_condition("github.event.pull_request.number > 10", &ctx).unwrap());
+        assert!(evaluate_condition("github.event.release.prerelease", &ctx).unwrap());
+        assert!(!evaluate_condition("!github.event.release.prerelease", &ctx).unwrap());
+        // Absent boolean evaluates as null (falsy).
+        assert!(evaluate_condition("!github.event.release.draft", &ctx).unwrap());
+        assert!(evaluate_condition("github.event.release.draft == null", &ctx).unwrap());
+
+        // Unknown github.event.* fields remain refused by name.
+        for unknown in [
+            "github.event.pull_request.unknown_field == 'x'",
+            "github.event.bogus == 'y'",
+            "github.event.release.author.login == 'z'",
+        ] {
+            assert!(
+                validate_condition(unknown).is_err(),
+                "unknown event expression must be refused: {unknown}"
+            );
+        }
     }
 }
