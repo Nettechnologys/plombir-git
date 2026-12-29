@@ -53,6 +53,19 @@ This project records user-facing changes here. The format follows
   twice fires the first time only, unless the entry's hour begins with `*`.
 - `path` of a cache and of an artifact takes patterns (`*`, `?`, `[…]`, `**`, `!`) and
   `~/`, as on GitHub, on both runners. Patterns need a runner on Unix.
+- `.plombir-git-ci.yml` chooses with `on` which events start it: `push`,
+  `pull_request`, `workflow_dispatch` and `merge_group`, one name or a list. Without
+  the key nothing changes: a pull request does not start the file. The form of a manual
+  run and a pull request in the merge queue say which event is missing.
+- `label_images` of `[ci]`, and of `runner.toml` for an external runner, gives a label
+  of `runs-on:` or `tags:` an image: an Actions workflow with `runs-on: ubuntu-latest`
+  and no `container:` runs in a container of it, without a change to the file.
+- `POST` and `PATCH` of a pull request take `milestone_id`, as those of an issue do, and
+  so does the `create_pr` tool of the MCP server. The page of a pull request shows its
+  milestone, and whoever may write to the repository chooses it there.
+- The API answers `head_repository` of a pull request to those who may read the fork,
+  and the pages name such a head as `owner:branch`.
+
 
 ### Changed
 
@@ -111,6 +124,20 @@ This project records user-facing changes here. The format follows
   40 ms for a file read over a connection that is open already.
 - The server no longer reads the whole log of a CI job when a runner reports on it, a
   job token is checked, an artifact is opened or a pipeline moves on.
+- A pipeline whose every job was skipped is `skipped` instead of `success`. A branch
+  rule that asks for a green pipeline and names no checks no longer lets a merge through
+  on it, auto-merge does not start, and the merge queue takes the pull request out with
+  the reason. If the jobs of your workflows are conditional, let at least one run for
+  `pull_request`, and for `merge_group` if you use the queue, or name the checks in the
+  rule. Clients of the API and of the `ci.status` webhook meet `skipped` as the status
+  of a pipeline, also in the answer to starting or retrying one.
+- Uploads of LFS objects, packages, release files and attachments are limited in number,
+  for the server and for each account. One beyond the limit waits up to 20 seconds and
+  is then refused with `Retry-After`; one that arrives too slowly is ended with `408`.
+- Unfinished container image uploads are limited to 256 for each account and a quarter
+  of the disk (at least 20 GiB). None are received when less than 5 % of the disk or
+  1 GiB would stay free. They are removed with their account.
+
 
 ### Fixed
 
@@ -194,6 +221,17 @@ This project records user-facing changes here. The format follows
   giving the entry up, goes on with the other entries when a fork is busy, and moves on
   as soon as the repository is there again.
 - A push whose repository is renamed right after it keeps its pipeline.
+- A pull request from a fork's branch of the same name as the base, such as `main` into
+  `main`, can be opened.
+- A required check that the pipeline of a pull request skipped, because its `if:` asks
+  for a push, counts when it passed in the pipeline of the branch at the same commit.
+- Auto-merge starts as soon as the last pipeline ends, however it ends, when the checks
+  its rule names have passed. It could take ten minutes.
+- The notice that CI has started is not sent for a pipeline that was canceled meanwhile
+  or skipped.
+- The page of a pull request keeps the name of the author after a change of the draft
+  status and after auto-merge is switched off.
+
 
 ### Security
 
@@ -224,6 +262,13 @@ This project records user-facing changes here. The format follows
   repository as the access of its owner.
 - The container registry records a repository while it stays in place, and finds a layer
   that is stored under another spelling of its repository.
+- What the API reads from the files and commits of a repository comes from the one the
+  request was let in to. If it is renamed or transferred meanwhile, the answer is `308`
+  to its new address, or `404` to whoever may not read it there. A comparison with a
+  fork that is renamed meanwhile asks to try again.
+- A clone, a fetch, an archive or the download of a large file goes on from the
+  repository it began with when that is renamed meanwhile, on a server that runs on
+  Linux.
 
 ## [0.5.1] - 2026-12-28
 

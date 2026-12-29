@@ -539,6 +539,11 @@ fn no_answer(path: &Path, subject: Subject, sharing: Sharing, error: io::Error) 
 /// How long [`wait`] and [`share_for_upload`] ask for a lock.
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How often whoever waits for a lock asks for it. Work that has it for long and lets
+/// others go on in between has to leave it free for longer than this: the removal of
+/// unused LFS objects and of layers of images, with [`Subject::Objects`].
+pub const ASKS_EVERY: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// [`take`], for a lock nobody holds longer than one write: asks again until it
 /// is free, and refuses only when it stays taken.
 pub(crate) async fn wait(repo_root: &Path, subject: Subject) -> anyhow::Result<OperationLock> {
@@ -573,21 +578,24 @@ pub(crate) async fn share_for_upload(
 /// Ask for the lock of `subject` until it is free, or somebody has held it for
 /// `patience`. Nobody waits for a lock that could not be asked for.
 ///
-/// Those who share it can be many, all who read a public repository. They ask less and
-/// less often. Those who want it alone come one after the other, and whoever has waited
-/// for long is not to be passed by the next one.
+/// Those who share a repository can be many, all who read a public one, and wait for a
+/// rename or a transfer, which keeps the lock until it is done. They ask less and less
+/// often. Everybody else asks every [`ASKS_EVERY`].
 async fn ask_again(
     repo_root: &Path,
     subject: Subject,
     sharing: Sharing,
     patience: std::time::Duration,
 ) -> anyhow::Result<OperationLock> {
-    const FIRST: std::time::Duration = std::time::Duration::from_millis(10);
     const LONGEST: std::time::Duration = std::time::Duration::from_millis(100);
 
     let place = LockPlace::of(repo_root, subject);
     let until = tokio::time::Instant::now() + patience;
-    let mut pause = FIRST;
+    let readers = matches!(
+        (subject, sharing),
+        (Subject::Repository(_), Sharing::Together)
+    );
+    let mut pause = ASKS_EVERY;
     loop {
         if let Some(lock) = hold_at(&place, subject, sharing).await? {
             return Ok(lock);
@@ -596,7 +604,7 @@ async fn ask_again(
             return Err(subject.busy());
         }
         tokio::time::sleep(pause).await;
-        if sharing == Sharing::Together {
+        if readers {
             pause = (pause * 2).min(LONGEST);
         }
     }
@@ -936,6 +944,25 @@ mod tests {
         assert!(!is_free(root.path(), REPOSITORY).await);
         drop(shared);
         assert!(is_free(root.path(), REPOSITORY).await);
+    }
+
+    /// A clean-up leaves the lock free for a moment only. Whoever has waited for a while
+    /// by then is not to miss it.
+    #[tokio::test(start_paused = true)]
+    async fn whoever_waits_for_the_objects_gets_them_in_a_short_break() {
+        let root = tempfile::tempdir().unwrap();
+        let objects = Subject::Objects(12);
+        let cleaning = take(root.path(), objects).await.unwrap();
+        let waiting = tokio::spawn({
+            let root = root.path().to_path_buf();
+            async move { wait_to_share(&root, objects, PATIENCE).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished());
+        drop(cleaning);
+        tokio::time::sleep(ASKS_EVERY * 2).await;
+        assert!(waiting.is_finished(), "the break was missed");
+        waiting.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]

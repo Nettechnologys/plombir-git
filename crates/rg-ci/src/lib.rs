@@ -7019,10 +7019,11 @@ fn workflow_matches_event(query: rg_core::ci::WorkflowEventQuery<'_>) -> Result<
         let Some(native) = native_starts(&repo, commit_sha)? else {
             return Ok(false);
         };
-        // What else is wrong with the file is for the trigger to say.
+        // What else is wrong with the file is for the trigger to say, and a file
+        // without a job is wrong.
         Ok(native.started_by.is(event)
             && rg_core::yaml::from_str::<CiConfig>(&native.yaml).map_or(true, |config| {
-                config.jobs.values().any(|job| is_for_ref(job, ref_name))
+                config.jobs.is_empty() || config.jobs.values().any(|job| is_for_ref(job, ref_name))
             }))
     };
     let Some(sources) = load_workflow_sources(&repo, commit_sha)? else {
