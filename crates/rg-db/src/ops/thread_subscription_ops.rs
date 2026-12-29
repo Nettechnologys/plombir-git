@@ -71,7 +71,7 @@ pub async fn subscribe_if_absent(
             .do_nothing_on([Column::Id])
             .to_owned(),
     )
-    .do_nothing()
+    .try_insert()
     .exec(db)
     .await
     .context("db: subscribe to thread")?;

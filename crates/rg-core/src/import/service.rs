@@ -493,7 +493,7 @@ mod release_import_tests {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         rg_db::run_migrations(&db).await.unwrap();
         for (id, username) in [(1, "someone_else"), (2, "importer")] {
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 format!(
                     "INSERT INTO users(id, username, email, password_hash, is_admin, is_active, created_at, updated_at) \
@@ -503,7 +503,7 @@ mod release_import_tests {
             .await
             .unwrap();
         }
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) \
              VALUES(1, 2, 'imported', 0, 'main', 0, 0, '2024-01-01', '2024-01-01')"
@@ -7374,7 +7374,7 @@ mod imported_issue_label_tests {
     async fn test_db() -> DatabaseConnection {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         rg_db::run_migrations(&db).await.unwrap();
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO users(id, username, email, password_hash, is_admin, is_active, created_at, updated_at) \
              VALUES(1, 'importer', 'importer@example.com', 'x', 1, 1, '2024-01-01', '2024-01-01')"
@@ -7382,7 +7382,7 @@ mod imported_issue_label_tests {
         ))
         .await
         .unwrap();
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) \
              VALUES(1, 1, 'imported', 0, 'main', 0, 0, '2024-01-01', '2024-01-01')"
@@ -8258,7 +8258,7 @@ mod imported_issue_label_tests {
     #[tokio::test]
     async fn imported_issues_and_their_comments_belong_to_the_importer() {
         let db = test_db().await;
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO users(id, username, email, password_hash, is_admin, is_active, created_at, updated_at) \
              VALUES(7, 'second', 'second@example.com', 'x', 0, 1, '2024-01-01', '2024-01-01')"
@@ -9473,7 +9473,7 @@ mod tests {
     /// Make the target refuse one insert, the way a constraint or a full disk
     /// would: a trigger that aborts on exactly the row a test names.
     async fn refuse_insert(db: &DatabaseConnection, table: &str, condition: &str) {
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             format!(
                 "CREATE TRIGGER refuse_{table} BEFORE INSERT ON {table} WHEN {condition} \
@@ -9956,7 +9956,7 @@ mod tests {
         .unwrap();
         let taken = async || {
             let rows = db
-                .query_all(Statement::from_string(
+                .query_all_raw(Statement::from_string(
                     sea_orm::DatabaseBackend::Sqlite,
                     "SELECT what FROM taken ORDER BY id",
                 ))
@@ -10314,7 +10314,7 @@ mod tests {
         let db = test_db().await;
         // An issue in another repository holding the id the pull request will
         // get. Before the fix the comments surfaced under it.
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) \
              VALUES(2, 1, 'elsewhere', 0, 'main', 0, 0, '2024-01-01', '2024-01-01')"
@@ -10322,7 +10322,7 @@ mod tests {
         ))
         .await
         .unwrap();
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO issues(id, repo_id, number, title, state, author_id, created_at, updated_at) \
              VALUES(1, 2, 1, 'unrelated', 'open', 1, '2024-01-01', '2024-01-01')"
@@ -10589,7 +10589,7 @@ mod import_target_lifecycle_tests {
             .await
             .expect("open SQLite pool");
         rg_db::run_migrations(&db).await.expect("run migrations");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO users(id, username, email, password_hash, is_admin, is_active, created_at, updated_at) \
              VALUES(1, 'importer', 'importer@example.com', 'x', 0, 1, '2024-01-01 00:00:00', '2024-01-01 00:00:00')"
@@ -10597,7 +10597,7 @@ mod import_target_lifecycle_tests {
         ))
         .await
         .expect("seed the importing user");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) \
              VALUES(1, 1, 'imported', 0, 'main', 0, 0, '2024-01-01 00:00:00', '2024-01-01 00:00:00')"
@@ -11495,7 +11495,7 @@ mod clone_effect_tests {
             .await
             .expect("open SQLite pool");
         rg_db::run_migrations(&db).await.expect("run migrations");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "INSERT INTO users(id, username, email, password_hash, is_admin, is_active, created_at, updated_at) \
              VALUES(1, 'importer', 'importer@example.com', 'x', 0, 1, '2024-01-01 00:00:00', '2024-01-01 00:00:00')"

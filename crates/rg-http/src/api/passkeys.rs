@@ -1193,13 +1193,13 @@ mod tests {
         let db = Database::connect(options)
             .await
             .expect("connect in-memory database");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "CREATE TABLE passkey_credentials (credential_id TEXT NOT NULL UNIQUE)",
         ))
         .await
         .expect("create passkey table");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "INSERT INTO passkey_credentials (credential_id) VALUES ('credential-id')",
         ))
@@ -1207,7 +1207,7 @@ mod tests {
         .expect("store first credential");
 
         let error = db
-            .execute(Statement::from_string(
+            .execute_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 "INSERT INTO passkey_credentials (credential_id) VALUES ('credential-id')",
             ))

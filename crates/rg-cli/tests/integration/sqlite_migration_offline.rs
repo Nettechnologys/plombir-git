@@ -53,7 +53,7 @@ async fn migration_versions(database_url: &str) -> Vec<String> {
     .await
     .expect("reopen the migration-history fixture");
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             db.get_database_backend(),
             "SELECT version FROM seaql_migrations ORDER BY version".to_string(),
         ))

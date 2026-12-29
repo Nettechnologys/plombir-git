@@ -132,7 +132,7 @@ async fn unreachable_runner_holding_a_job(db: &DatabaseConnection, label: &str) 
     rg_db::ops::runner_ops::mark_polling_runner_online(db, runner.id)
         .await
         .expect("bring the fixture runner online");
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "UPDATE runners SET last_seen_at = ? WHERE id = ?",
         ["2024-01-01 00:00:00".into(), runner.id.into()],
@@ -216,7 +216,7 @@ async fn a_refused_job_reset_leaves_the_runner_where_the_next_tick_finds_it() {
     // Take the jobs table away, which is the one failure that can be produced
     // from outside without a fault-injection seam. What it stands in for is any
     // reason the reset does not land: a lock, an outage, a constraint.
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "ALTER TABLE pipeline_jobs RENAME TO pipeline_jobs_hidden".to_string(),
     ))
@@ -242,7 +242,7 @@ async fn a_refused_job_reset_leaves_the_runner_where_the_next_tick_finds_it() {
     );
 
     // The next tick, with whatever made the reset fail now over.
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "ALTER TABLE pipeline_jobs_hidden RENAME TO pipeline_jobs".to_string(),
     ))

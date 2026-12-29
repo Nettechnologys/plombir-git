@@ -23,10 +23,11 @@
 //! as long as the transaction lives, so `busy_timeout` is not even consulted.
 //!
 //! `BEGIN IMMEDIATE` would take the write lock up front and put the wait back
-//! under `busy_timeout`, but SeaORM 1.1 cannot issue it — its `AccessMode` is
-//! unsupported on SQLite and only logs a warning. So the remedy is the other
-//! standard one: roll the transaction back and run it again from a fresh
-//! snapshot. Where a transaction can write first instead, that is better still
+//! under `busy_timeout`. SeaORM can issue it since 2.0 (`begin_with_options`
+//! with `SqliteTransactionMode::Immediate`), but no transaction here has been
+//! moved to it: these were written for 1.1, which could not. The remedy they use
+//! is the other standard one: roll the transaction back and run it again from a
+//! fresh snapshot. Where a transaction can write first instead, that is better still
 //! and several already do (see the SQLite branch of
 //! [`transfer_owner`](crate::ops::repo_ops::transfer_owner)).
 //!
@@ -425,7 +426,7 @@ mod tests {
             "the first attempt must have been refused"
         );
         let n: i64 = db
-            .query_one(sea_orm::Statement::from_string(
+            .query_one_raw(sea_orm::Statement::from_string(
                 db.get_database_backend(),
                 "SELECT n FROM t WHERE id = 1",
             ))

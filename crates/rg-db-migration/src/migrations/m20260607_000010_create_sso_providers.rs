@@ -112,7 +112,7 @@ impl MigrationTrait for Migration {
                 .to_owned();
             let db = manager.get_connection();
             if db
-                .query_one(manager.get_database_backend().build(&seeded))
+                .query_one_raw(manager.get_database_backend().build(&seeded))
                 .await?
                 .is_some()
             {

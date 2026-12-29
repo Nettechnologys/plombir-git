@@ -73,7 +73,7 @@ mod tests {
         Migration.up(&SchemaManager::new(&db)).await.unwrap();
 
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM import_tasks WHERE auth_token_encrypted IS NOT NULL"
                     .to_string(),
@@ -89,7 +89,7 @@ mod tests {
 
         // The credential is what goes; the task and its history stay readable.
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT source_url, status, progress FROM import_tasks WHERE id = 1".to_string(),
             ))

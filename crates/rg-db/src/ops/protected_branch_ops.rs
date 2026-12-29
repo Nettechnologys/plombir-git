@@ -219,7 +219,7 @@ async fn update_with_push_grants_once(
     PbEntity::update_many()
         .col_expr(
             protected_branch::Column::UpdatedAt,
-            Expr::col(protected_branch::Column::UpdatedAt).into(),
+            Expr::col(protected_branch::Column::UpdatedAt),
         )
         .filter(protected_branch::Column::Id.eq(id))
         .exec(&transaction)
@@ -365,7 +365,7 @@ async fn delete_by_id_once(db: &DatabaseConnection, by: Option<i64>, id: i64) ->
     PbEntity::update_many()
         .col_expr(
             protected_branch::Column::UpdatedAt,
-            Expr::col(protected_branch::Column::UpdatedAt).into(),
+            Expr::col(protected_branch::Column::UpdatedAt),
         )
         .filter(protected_branch::Column::Id.eq(id))
         .exec(&transaction)

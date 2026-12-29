@@ -78,7 +78,7 @@ impl SlowClaim {
             DbBackend::MySql => {
                 let holder = db.begin().await.unwrap();
                 holder
-                    .query_one(Statement::from_string(
+                    .query_one_raw(Statement::from_string(
                         DbBackend::MySql,
                         format!("SELECT id FROM pipeline_jobs WHERE id = {job_id} FOR UPDATE"),
                     ))
@@ -91,6 +91,7 @@ impl SlowClaim {
                     holder.rollback().await.unwrap();
                 });
             }
+            _ => unreachable!("no other database is supported"),
         }
         Self {
             begun,
@@ -123,7 +124,7 @@ async fn claim_begins(db: &rg_db::DatabaseConnection) {
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     while db
-        .query_one(Statement::from_string(backend, held_up))
+        .query_one_raw(Statement::from_string(backend, held_up))
         .await
         .unwrap()
         .is_none()
@@ -193,6 +194,7 @@ impl GivenAndBack {
                     )
                     .await
                 }
+                _ => unreachable!("no other database is supported"),
             };
             waits = if waiting { waits + 1 } else { 0 };
         }
@@ -207,7 +209,7 @@ impl GivenAndBack {
     /// again and again.
     async fn is_there(&self, query: &str) -> bool {
         let row = Statement::from_string(self.db.get_database_backend(), query);
-        self.db.query_one(row).await.unwrap().is_some()
+        self.db.query_one_raw(row).await.unwrap().is_some()
     }
 }
 

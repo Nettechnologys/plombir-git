@@ -49,7 +49,7 @@ pub async fn last_addresses(
         .order_by(job(pipeline_job::Column::Id), Order::Desc)
         .limit(1)
         .to_owned();
-    let last = SimpleExpr::SubQuery(None, Box::new(last.into_sub_query_statement()));
+    let last = SimpleExpr::SubQuery(None, Box::new(last.into()));
     let found = ci_environment::Entity::find()
         .select_only()
         .column(ci_environment::Column::Id)
@@ -229,7 +229,7 @@ async fn update_with_approvers_once(
     ci_environment::Entity::update_many()
         .col_expr(
             ci_environment::Column::UpdatedAt,
-            Expr::col(ci_environment::Column::UpdatedAt).into(),
+            Expr::col(ci_environment::Column::UpdatedAt),
         )
         .filter(ci_environment::Column::Id.eq(id))
         .exec(&transaction)
@@ -359,7 +359,7 @@ async fn delete_once(db: &DatabaseConnection, by: Option<i64>, id: i64) -> Resul
     ci_environment::Entity::update_many()
         .col_expr(
             ci_environment::Column::UpdatedAt,
-            Expr::col(ci_environment::Column::UpdatedAt).into(),
+            Expr::col(ci_environment::Column::UpdatedAt),
         )
         .filter(ci_environment::Column::Id.eq(id))
         .exec(&transaction)

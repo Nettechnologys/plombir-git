@@ -86,9 +86,10 @@ async fn column_type(
              WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2"
         }
         DatabaseBackend::Sqlite => return None,
+        _ => unreachable!("no other database is supported"),
     };
     let row = db
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
             sql,
             [table.into(), column.into()],

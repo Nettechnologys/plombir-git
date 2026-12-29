@@ -523,7 +523,7 @@ mod tests {
             ("ci_environments", "allowed_approver_ids"),
         ] {
             let row = db
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DbBackend::Sqlite,
                     format!("SELECT {column} FROM {table}"),
                 ))
@@ -538,7 +538,7 @@ mod tests {
             "ci_environment_approver_grants",
         ] {
             let row = db
-                .query_one(Statement::from_string(
+                .query_one_raw(Statement::from_string(
                     DbBackend::Sqlite,
                     format!("SELECT COUNT(*) AS n FROM {table}"),
                 ))

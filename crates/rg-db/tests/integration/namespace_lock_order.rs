@@ -253,7 +253,7 @@ async fn account_is_free(db: &DatabaseConnection, id: i64) -> bool {
     let touch = user::Entity::update_many()
         .col_expr(
             user::Column::SessionVersion,
-            Expr::col(user::Column::SessionVersion).into(),
+            Expr::col(user::Column::SessionVersion),
         )
         .filter(user::Column::Id.eq(id))
         .exec(db);
@@ -1227,7 +1227,7 @@ async fn rows_read(connection: &impl ConnectionTrait) -> i64 {
         return 0;
     }
     let status = connection
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::MySql,
             "SHOW SESSION STATUS LIKE 'Handler_read%'",
         ))

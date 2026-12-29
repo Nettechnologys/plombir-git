@@ -639,7 +639,7 @@ async fn lock_pipeline_for_transition(
             .filter(pipeline::Column::Id.eq(pipeline_id))
             .col_expr(
                 pipeline::Column::Status,
-                Expr::col(pipeline::Column::Status).into(),
+                Expr::col(pipeline::Column::Status),
             )
             .exec(tx)
             .await
@@ -870,7 +870,7 @@ pub async fn finalize_ci_job_token_job(
             let update = pipeline_job::Entity::update_many()
                 .col_expr(
                     pipeline_job::Column::Status,
-                    Expr::col(pipeline_job::Column::Status).into(),
+                    Expr::col(pipeline_job::Column::Status),
                 )
                 .filter(pipeline_job::Column::Id.eq(id))
                 .filter(pipeline_job::Column::Status.is_in(TOKEN_BEARING_STATUSES))
@@ -1487,7 +1487,7 @@ pub async fn get_job_log_slice(
             .context("db: close empty job log snapshot")?;
         return Ok(None);
     };
-    let end = offset.saturating_add(limit).min(base.total_length);
+    let end = Ord::min(offset.saturating_add(limit), base.total_length);
     let mut content = base.content.unwrap_or_default();
     if offset < end {
         let chunks = job_log_chunk::Entity::find()
@@ -1499,8 +1499,8 @@ pub async fn get_job_log_slice(
             .await
             .context("db: read job log chunks")?;
         for chunk in chunks {
-            let first = offset.max(chunk.start_offset) - chunk.start_offset;
-            let last = end.min(chunk.end_offset) - chunk.start_offset;
+            let first = Ord::max(offset, chunk.start_offset) - chunk.start_offset;
+            let last = Ord::min(end, chunk.end_offset) - chunk.start_offset;
             content.extend(
                 chunk
                     .content
@@ -1664,7 +1664,7 @@ pub async fn size_of_graph(db: &impl ConnectionTrait, pipeline_id: i64) -> Resul
             super::aggregate::bytes_of(backend, text)
         })
         .reduce(|sum, bytes| sum.add(bytes))
-        .unwrap_or_else(|| Expr::val(0).into());
+        .unwrap_or_else(|| Expr::val(0));
     let (jobs, bytes) = pipeline_job::Entity::find()
         .inner_join(pipeline_stage::Entity)
         .filter(pipeline_stage::Column::PipelineId.eq(pipeline_id))
@@ -2372,7 +2372,7 @@ async fn first_runnable(
             Some(last) if is_full => after = last,
             _ => return Ok((None, declined)),
         }
-        size = (size * 4).min(LARGEST_PAGE);
+        size = Ord::min(size * 4, LARGEST_PAGE);
     }
 }
 
@@ -2503,7 +2503,10 @@ pub(crate) fn active_pending_jobs_query(repo_id: i64) -> Select<pipeline_job::En
             pipeline_stage::Relation::Pipeline.def(),
         )
         .filter(pipeline_job::Column::Status.eq("pending"))
-        .filter(pipeline_job::Column::RunnerId.is_null())
+        // With the bare column SQLite takes the index on `(status, runner_id)` for as
+        // good as the one that starts with the repository, and since 3.54 it reads the
+        // pending jobs of the whole server by it.
+        .filter(Expr::cust("+pipeline_jobs.runner_id IS NULL"))
         .filter(pipeline_job::Column::RepoId.eq(repo_id))
         .filter(pipeline::Column::Status.is_in(["pending", "running"]))
         .filter(pipeline_stage::Column::Status.is_not_in([
@@ -2565,7 +2568,7 @@ mod job_tag_matching_tests {
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) \
              VALUES(1, 1, 'ci-tags', 0, 'main', 0, 0, '2024-01-01', '2024-01-01')",
         ] {
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 statement,
             ))
@@ -2649,7 +2652,7 @@ mod job_tag_matching_tests {
         let set_job = |id: i64, status: &'static str| {
             let db = &db;
             async move {
-                db.execute(Statement::from_string(
+                db.execute_raw(Statement::from_string(
                     sea_orm::DatabaseBackend::Sqlite,
                     format!("UPDATE pipeline_jobs SET status = '{status}' WHERE id = {id}"),
                 ))
@@ -2784,7 +2787,7 @@ mod job_tag_matching_tests {
         changed: &[(&str, &str)],
     ) {
         let columns: Vec<String> = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 format!("SELECT name FROM pragma_table_info('{table}')"),
             ))
@@ -3350,7 +3353,7 @@ async fn keep_attempt_log(db: &impl ConnectionTrait, job: &pipeline_job::Model) 
     if job.log_length > 0 {
         text.push('\n');
     }
-    let attempt = job.attempt.max(1);
+    let attempt = Ord::max(job.attempt, 1);
     let mut room_for_steps = STEP_LOGS_KEPT_PER_ATTEMPT;
     let own_lines = text.clone();
     let mut shown = ShownLines::of(&own_lines);
@@ -5497,7 +5500,7 @@ mod terminal_status_tests {
             "INSERT INTO repositories(id, owner_id, name, is_private, default_branch, stars_count, forks_count, created_at, updated_at) \
              VALUES(1, 1, 'ci', 0, 'main', 0, 0, '2024-01-01', '2024-01-01')",
         ] {
-            db.execute(Statement::from_string(
+            db.execute_raw(Statement::from_string(
                 sea_orm::DatabaseBackend::Sqlite,
                 statement,
             ))

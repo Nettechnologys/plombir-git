@@ -7,7 +7,7 @@ async fn install_retirement_before_user_update(
     trigger_name: &str,
     columns: &str,
 ) {
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER {trigger_name} BEFORE UPDATE OF {columns} ON users \
@@ -30,7 +30,7 @@ async fn install_delete_before_user_update(
     trigger_name: &str,
     columns: &str,
 ) {
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER {trigger_name} BEFORE UPDATE OF {columns} ON users \

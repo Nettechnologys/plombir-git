@@ -22,7 +22,7 @@ async fn migrated_to(before: &str) -> (tempfile::TempDir, DatabaseConnection) {
 
 async fn run<const N: usize>(db: &DatabaseConnection, sql: &str, values: [sea_orm::Value; N]) {
     let backend = db.get_database_backend();
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         backend,
         crate::prepare_sql(backend, sql),
         values,
@@ -241,7 +241,7 @@ async fn waiting_mail_and_links_follow_the_address() {
         .expect("run the migration");
 
     let hash: String = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             db.get_database_backend(),
             "SELECT destination_hash FROM notification_deliveries",
         ))
@@ -256,7 +256,7 @@ async fn waiting_mail_and_links_follow_the_address() {
         "the dispatcher compares this with the account's address and drops the mail otherwise"
     );
     let links: Vec<String> = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             db.get_database_backend(),
             "SELECT email FROM email_confirmations ORDER BY token_hash",
         ))

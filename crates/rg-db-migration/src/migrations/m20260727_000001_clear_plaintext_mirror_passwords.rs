@@ -68,7 +68,7 @@ mod tests {
         Migration.up(&SchemaManager::new(&db)).await.unwrap();
 
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT COUNT(*) AS n FROM mirrors WHERE password_encrypted IS NOT NULL"
                     .to_string(),
@@ -84,7 +84,7 @@ mod tests {
 
         // The credential is what goes; the mirror itself stays configured.
         let row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT url, username FROM mirrors WHERE id = 1".to_string(),
             ))

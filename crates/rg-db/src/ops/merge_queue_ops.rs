@@ -127,7 +127,7 @@ where
             QueueEntity::update_many()
                 .col_expr(
                     merge_queue_entry::Column::UpdatedAt,
-                    sea_orm::sea_query::Expr::col(merge_queue_entry::Column::UpdatedAt).into(),
+                    sea_orm::sea_query::Expr::col(merge_queue_entry::Column::UpdatedAt),
                 )
                 .filter(merge_queue_entry::Column::Id.eq(id))
                 .filter(merge_queue_entry::Column::RepoId.eq(repo_id))
@@ -406,7 +406,7 @@ pub async fn claim(db: &DatabaseConnection, entry_id: i64, attempt_number: i64) 
         // In this order: MySQL reads the columns as they are by then.
         .col_expr(
             merge_queue_entry::Column::FailingSince,
-            sea_orm::sea_query::Expr::col(merge_queue_entry::Column::StartedAt).into(),
+            sea_orm::sea_query::Expr::col(merge_queue_entry::Column::StartedAt),
         )
         .col_expr(
             merge_queue_entry::Column::StartedAt,
@@ -517,7 +517,7 @@ async fn update_as_read(
     PullRequestEntity::update_many()
         .col_expr(
             pull_request::Column::UpdatedAt,
-            sea_orm::sea_query::Expr::col(pull_request::Column::UpdatedAt).into(),
+            sea_orm::sea_query::Expr::col(pull_request::Column::UpdatedAt),
         )
         .filter(pull_request::Column::Id.eq(read.pr_id))
         .exec(&txn)
@@ -753,7 +753,7 @@ pub(super) async fn withdraw_in_transaction(
     QueueEntity::update_many()
         .col_expr(
             merge_queue_entry::Column::UpdatedAt,
-            sea_orm::sea_query::Expr::col(merge_queue_entry::Column::UpdatedAt).into(),
+            sea_orm::sea_query::Expr::col(merge_queue_entry::Column::UpdatedAt),
         )
         .filter(merge_queue_entry::Column::PrId.eq(pr_id))
         .exec(transaction)

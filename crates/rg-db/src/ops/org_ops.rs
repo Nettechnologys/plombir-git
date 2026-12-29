@@ -401,7 +401,7 @@ async fn delete_org_row_once(
     organization::Entity::update_many()
         .col_expr(
             organization::Column::UpdatedAt,
-            Expr::col(organization::Column::UpdatedAt).into(),
+            Expr::col(organization::Column::UpdatedAt),
         )
         .filter(organization::Column::Id.eq(id))
         .exec(&transaction)
@@ -665,7 +665,7 @@ pub async fn lock_org(transaction: &DatabaseTransaction, org_id: i64) -> Result<
     let rows = organization::Entity::update_many()
         .col_expr(
             organization::Column::UpdatedAt,
-            Expr::col(organization::Column::UpdatedAt).into(),
+            Expr::col(organization::Column::UpdatedAt),
         )
         .filter(organization::Column::Id.eq(org_id))
         .exec(transaction)
@@ -1456,10 +1456,7 @@ pub async fn delete_team(db: &DatabaseConnection, by: Option<i64>, id: i64) -> R
 pub async fn delete_team_in(transaction: &DatabaseTransaction, id: i64) -> Result<bool> {
     // Lock before reading the member set; concurrent grants/deletes serialize.
     team::Entity::update_many()
-        .col_expr(
-            team::Column::UpdatedAt,
-            Expr::col(team::Column::UpdatedAt).into(),
-        )
+        .col_expr(team::Column::UpdatedAt, Expr::col(team::Column::UpdatedAt))
         .filter(team::Column::Id.eq(id))
         .exec(transaction)
         .await?;
@@ -1711,7 +1708,7 @@ pub async fn is_member_of_write_team(
 ) -> Result<bool> {
     let backend = db.get_database_backend();
     let result = db
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(
                 backend,
@@ -1737,7 +1734,7 @@ pub async fn is_member_of_admin_team(
 ) -> Result<bool> {
     let backend = db.get_database_backend();
     let result = db
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(
                 backend,
@@ -1769,7 +1766,7 @@ mod tests {
     }
 
     async fn one_row(db: &DatabaseConnection, sql: &str) -> Option<QueryResult> {
-        db.query_one(Statement::from_string(
+        db.query_one_raw(Statement::from_string(
             db.get_database_backend(),
             sql.to_string(),
         ))

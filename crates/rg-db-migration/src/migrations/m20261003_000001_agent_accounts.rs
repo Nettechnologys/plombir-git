@@ -47,6 +47,7 @@ impl MigrationTrait for Migration {
                      ADD CONSTRAINT fk_users_bot_owner_id FOREIGN KEY (bot_owner_id) \
                      REFERENCES users(id)"
                 }
+                _ => unreachable!("no other database is supported"),
             };
             connection.execute_unprepared(statement).await?;
         }
@@ -253,7 +254,7 @@ mod tests {
     }
 
     async fn count(db: &sea_orm::DatabaseConnection, sql: &str) -> i64 {
-        db.query_one(Statement::from_string(DatabaseBackend::Sqlite, sql))
+        db.query_one_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
             .await
             .unwrap()
             .unwrap()

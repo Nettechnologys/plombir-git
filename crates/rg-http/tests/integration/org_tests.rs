@@ -115,7 +115,7 @@ async fn update_deleted_after_the_scope_read_is_404() {
     // The trigger runs inside the real UPDATE statement, after OrgAdmin has
     // already resolved and authorized the row. It makes the interleaving
     // deterministic without a timing race or a production-only test seam.
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         db.get_database_backend(),
         format!(
             "CREATE TRIGGER delete_org_before_update \

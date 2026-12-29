@@ -60,7 +60,7 @@ pub async fn claim(
             .do_nothing_on([Column::Id])
             .to_owned(),
     )
-    .do_nothing()
+    .try_insert()
     .exec(db)
     .await
     .context("db: claim a withheld push")?;

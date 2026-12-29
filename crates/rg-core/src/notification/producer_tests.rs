@@ -587,7 +587,7 @@ async fn outbox_failure_rolls_back_credential_creation_and_aborted_retirement_ke
         .unwrap()
         .expect("the warning to the previous destination survives");
     assert_eq!(warning.status, "queued");
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "DROP TABLE notification_deliveries".to_owned(),
     ))
@@ -749,7 +749,7 @@ async fn outbox_failure_rolls_back_access_grants_revocations_and_visibility() {
     org_ops::add_team_member(&db, team.id, member.id, "member", None)
         .await
         .unwrap();
-    db.execute(Statement::from_string(DatabaseBackend::Sqlite,
+    db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,
         "CREATE TRIGGER refuse_notices BEFORE INSERT ON notification_deliveries BEGIN SELECT RAISE(ABORT, 'fixture notification failure'); END".to_owned())).await.unwrap();
     assert!(
         repo_collaborator_ops::update_permission(&db, None, row.id, "admin".into())

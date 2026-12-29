@@ -266,7 +266,7 @@ async fn failed_runner_retirement_rolls_back_repository_and_job() {
     };
 
     // Fail after the repo UPDATE and job reset, just before the runner DELETE.
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DbBackend::Sqlite,
         format!(
             "CREATE TRIGGER refuse_retirement BEFORE DELETE ON runners \

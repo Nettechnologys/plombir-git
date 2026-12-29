@@ -101,7 +101,7 @@ fn steps_back_to_migration() -> u32 {
 }
 
 async fn execute(db: &DatabaseConnection, sql: &str) -> Result<(), DbErr> {
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         rg_db::sea_orm::DatabaseBackend::Sqlite,
         sql.to_string(),
     ))

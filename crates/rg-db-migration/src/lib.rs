@@ -109,7 +109,7 @@ async fn run_migrations_locked(db: &DatabaseConnection) -> Result<()> {
     migrations::Migrator::up(db, None)
         .await
         .context("migration failed")?;
-    if matches!(db, DatabaseConnection::SqlxSqlitePoolConnection(_)) {
+    if migrations::is_sqlite_pool(db) {
         migrations::refresh_sqlite_pool_after_schema_change(
             db.get_sqlite_connection_pool(),
             "database migrations",
@@ -160,7 +160,7 @@ mod tests {
         );
         assert!(!refused.contains("1419"), "{refused}");
         let left = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::MySql,
                 "SELECT TABLE_NAME FROM information_schema.TABLES \
                  WHERE TABLE_SCHEMA = DATABASE()",

@@ -62,6 +62,7 @@ impl MigrationTrait for Migration {
                         "ALTER TABLE {table} ADD COLUMN {COLUMN} BIGINT NULL \
                          REFERENCES users (id) ON DELETE SET NULL"
                     ),
+                    _ => unreachable!("no other database is supported"),
                 };
                 manager.get_connection().execute_unprepared(&add).await?;
             }
@@ -94,6 +95,7 @@ impl MigrationTrait for Migration {
                         .execute_unprepared(&format!("ALTER TABLE {table} DROP COLUMN {COLUMN}"))
                         .await?;
                 }
+                _ => unreachable!("no other database is supported"),
             }
         }
         Ok(())

@@ -532,7 +532,7 @@ async fn failed_owned_row_delete_rolls_back_repository_retirement() {
     let (token, _) = register_full(&base, &owner, &format!("{owner}@example.invalid")).await;
     let repo_id = create_repo(&base, &token, "survivor").await;
     seed_owned_rows(&db, repo_id, &unique("retrykey")).await;
-    db.execute(Statement::from_string(
+    db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         format!(
             "CREATE TRIGGER fail_mirror_retirement BEFORE DELETE ON mirrors \

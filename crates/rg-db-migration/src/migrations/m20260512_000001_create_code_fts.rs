@@ -83,6 +83,7 @@ where
                     .await?;
             }
         }
+        _ => unreachable!("no other database is supported"),
     }
     after_stage(CodeFtsCreatePoint::SearchIndex).await?;
 
@@ -135,6 +136,7 @@ fn create_table_statement(backend: DatabaseBackend) -> &'static str {
                 )\
             ) ENGINE=InnoDB"
         }
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -162,7 +164,7 @@ async fn assert_compatible_table(manager: &SchemaManager<'_>) -> Result<(), DbEr
 async fn assert_sqlite_fts5(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     let row = manager
         .get_connection()
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'code_fts'".to_string(),
         ))
@@ -182,7 +184,7 @@ async fn assert_sqlite_fts5(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
 async fn mysql_has_compatible_fulltext_index(manager: &SchemaManager<'_>) -> Result<bool, DbErr> {
     Ok(manager
         .get_connection()
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             DatabaseBackend::MySql,
             "SELECT s.INDEX_NAME AS idx \
              FROM information_schema.STATISTICS s \
@@ -411,7 +413,7 @@ mod tests {
             "INSERT INTO code_fts(repo_id, file_path, file_name, content, language) \
              VALUES (?, ?, ?, ?, ?)",
         );
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             backend,
             &sql,
             [
@@ -428,7 +430,7 @@ mod tests {
 
     async fn rows(db: &DatabaseConnection) -> Vec<(i64, String)> {
         let backend = db.get_database_backend();
-        db.query_all(Statement::from_string(
+        db.query_all_raw(Statement::from_string(
             backend,
             "SELECT repo_id, file_path FROM code_fts ORDER BY repo_id".to_string(),
         ))
@@ -468,6 +470,7 @@ mod tests {
                     .await
                     .expect("inspect MySQL repo index"));
             }
+            _ => unreachable!("no other database is supported"),
         }
     }
 }

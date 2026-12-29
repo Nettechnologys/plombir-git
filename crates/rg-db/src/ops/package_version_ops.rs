@@ -154,7 +154,7 @@ pub async fn list_by_package(
 /// Increment download count for a version.
 pub async fn increment_download_count(db: &DatabaseConnection, id: i64) -> Result<(), DbErr> {
     let backend = db.get_database_backend();
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         backend,
         crate::prepare_sql(
             backend,
@@ -178,7 +178,7 @@ pub async fn increment_download_count(db: &DatabaseConnection, id: i64) -> Resul
 /// same stale total, and one of the two would be lost.
 pub async fn add_size(db: &impl ConnectionTrait, id: i64, delta: i64) -> Result<(), DbErr> {
     let backend = db.get_database_backend();
-    db.execute(Statement::from_sql_and_values(
+    db.execute_raw(Statement::from_sql_and_values(
         backend,
         crate::prepare_sql(
             backend,

@@ -1066,7 +1066,7 @@ async fn a_far_date_is_kept_and_an_impossible_one_is_refused_on_a_server_databas
 #[tokio::test]
 #[ignore = "requires PLOMBIR_GIT_TEST_DATABASE_URL pointing at a disposable server database"]
 async fn a_token_whose_limit_was_lost_has_expired_on_a_server_database() {
-    use sea_orm::{sqlx, ConnectionTrait as _, DatabaseBackend};
+    use sea_orm::{sqlx, DatabaseBackend};
 
     let _shared = crate::common::SHARED_SERVER_DB.lock().await;
     let (base, db, _dir) = server_app().await;
@@ -1421,7 +1421,7 @@ async fn a_file_is_brought_home(
     assert_ne!(own, variant);
     let packages = repo_root.join("packages").join(owner);
     std::fs::rename(packages.join("MyRepo"), packages.join("myrepo")).unwrap();
-    db.execute(sea_orm::Statement::from_string(
+    db.execute_raw(sea_orm::Statement::from_string(
         db.get_database_backend(),
         format!("UPDATE package_files SET storage_path = '{variant}' WHERE storage_path = '{own}'"),
     ))

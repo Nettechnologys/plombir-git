@@ -167,7 +167,7 @@ pub(super) async fn seed_before(db: &DatabaseConnection, next: &str) {
         return;
     };
     let planted = db
-        .query_one(Statement::from_string(
+        .query_one_raw(Statement::from_string(
             db.get_database_backend(),
             seed.planted.to_owned(),
         ))
@@ -230,6 +230,7 @@ fn catalogue(backend: DatabaseBackend) -> &'static [&'static str] {
             "SELECT 'function', proname::text, prosrc FROM pg_proc \
              WHERE pronamespace = 'public'::regnamespace",
         ],
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -351,7 +352,10 @@ pub(super) async fn snapshot(db: &DatabaseConnection) -> Vec<String> {
     let is_mariadb = match backend {
         DatabaseBackend::MySql => {
             let version = Statement::from_string(backend, "SELECT VERSION()");
-            let row = db.query_one(version).await.expect("ask for the version");
+            let row = db
+                .query_one_raw(version)
+                .await
+                .expect("ask for the version");
             words(&row.expect("a version")).contains("MariaDB")
         }
         _ => false,
@@ -364,7 +368,7 @@ pub(super) async fn snapshot(db: &DatabaseConnection) -> Vec<String> {
             false => (*query).to_owned(),
         };
         let rows = db
-            .query_all(Statement::from_string(backend, query.clone()))
+            .query_all_raw(Statement::from_string(backend, query.clone()))
             .await
             .unwrap_or_else(|error| panic!("`{query}`: {error}"));
         lines.extend(rows.iter().map(words));
@@ -393,7 +397,7 @@ pub(super) async fn snapshot(db: &DatabaseConnection) -> Vec<String> {
             .collect::<Vec<_>>()
             .join(", ");
         let rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 backend,
                 format!("SELECT {columns} FROM {table}"),
             ))
@@ -781,8 +785,9 @@ pub(super) async fn tables(db: &DatabaseConnection) -> Vec<String> {
             "SELECT tablename::text FROM pg_tables WHERE schemaname = 'public'"
         }
         DatabaseBackend::Sqlite => panic!("this test needs a server database"),
+        _ => unreachable!("no other database is supported"),
     };
-    db.query_all(Statement::from_string(backend, query.to_owned()))
+    db.query_all_raw(Statement::from_string(backend, query.to_owned()))
         .await
         .expect("list the tables")
         .iter()
@@ -830,6 +835,122 @@ async fn migrate_through(
             .unwrap_or_else(|error| panic!("apply {name}: {error}"));
         visit(snapshot(db).await);
     }
+}
+
+/// How many transactions and savepoints wrote what `table` has on PostgreSQL.
+async fn writers_of(db: &DatabaseConnection, table: &str) -> i64 {
+    db.query_one_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        format!("SELECT COUNT(DISTINCT xmin::text) FROM {table}"),
+    ))
+    .await
+    .expect("read who wrote the rows")
+    .expect("a count")
+    .try_get_by_index(0)
+    .expect("a number")
+}
+
+/// PostgreSQL keeps nothing of a run that failed, however many of its migrations
+/// went through before that: an older server still opens the database. The same
+/// goes for a run that takes migrations back. Neither has a savepoint for each
+/// migration: a row written after one has a transaction id of its own.
+#[tokio::test]
+#[ignore = "requires PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL: an empty PostgreSQL database for this test alone"]
+async fn postgresql_keeps_nothing_of_a_failed_run() {
+    let url = std::env::var("PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL")
+        .expect("PLOMBIR_GIT_TEST_INTERRUPTED_DATABASE_URL must be set");
+    let db = open(&url).await;
+    // MySQL commits every change of the schema by itself.
+    assert_eq!(db.get_database_backend(), DatabaseBackend::Postgres);
+    assert_eq!(
+        tables(&db).await,
+        Vec::<String>::new(),
+        "this test drops every table of its database and only starts on an empty one"
+    );
+    let released = names().len() - 5;
+    Migrator::up(&db, Some(released as u32))
+        .await
+        .expect("the schema of an older release");
+    assert_eq!(writers_of(&db, "seaql_migrations").await, 1);
+    let before = snapshot(&db).await;
+
+    // The last migration is refused after the four before it went through.
+    for statement in [
+        "CREATE FUNCTION refuse_the_last() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$"
+            .to_owned(),
+        format!(
+            "CREATE TRIGGER refuse_the_last BEFORE INSERT ON seaql_migrations FOR EACH ROW \
+             WHEN (NEW.version = '{}') EXECUTE FUNCTION refuse_the_last()",
+            names().last().expect("a migration")
+        ),
+    ] {
+        db.execute_unprepared(&statement)
+            .await
+            .expect("stand in the way");
+    }
+    let error = Migrator::up(&db, None)
+        .await
+        .expect_err("the last migration is refused");
+    assert!(error.to_string().contains("refused by the test"), "{error}");
+    assert_eq!(
+        applied(&db).await,
+        released,
+        "migrations of a failed run stay"
+    );
+
+    db.execute_unprepared("DROP FUNCTION refuse_the_last() CASCADE")
+        .await
+        .expect("step aside");
+    assert_eq!(snapshot(&db).await, before);
+    Migrator::up(&db, None).await.expect("the next start");
+    assert_eq!(applied(&db).await, names().len());
+
+    // Taking the third back is refused after the two before it went through.
+    let migrated = snapshot(&db).await;
+    for statement in [
+        "CREATE FUNCTION refuse_the_third() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$"
+            .to_owned(),
+        format!(
+            "CREATE TRIGGER refuse_the_third BEFORE DELETE ON seaql_migrations FOR EACH ROW \
+             WHEN (OLD.version = '{}') EXECUTE FUNCTION refuse_the_third()",
+            names()[names().len() - 3]
+        ),
+    ] {
+        db.execute_unprepared(&statement)
+            .await
+            .expect("stand in the way");
+    }
+    let error = Migrator::down(&db, Some(3))
+        .await
+        .expect_err("the third is refused");
+    assert!(error.to_string().contains("refused by the test"), "{error}");
+    assert_eq!(
+        applied(&db).await,
+        names().len(),
+        "a failed run took migrations back"
+    );
+    db.execute_unprepared("DROP FUNCTION refuse_the_third() CASCADE")
+        .await
+        .expect("step aside");
+    assert_eq!(snapshot(&db).await, migrated);
+    for statement in [
+        "CREATE TABLE taken_back (version text)",
+        "CREATE FUNCTION note_taken_back() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO taken_back VALUES (OLD.version); RETURN OLD; END $$",
+        "CREATE TRIGGER note_taken_back BEFORE DELETE ON seaql_migrations FOR EACH ROW \
+         EXECUTE FUNCTION note_taken_back()",
+    ] {
+        db.execute_unprepared(statement).await.expect("take notes");
+    }
+    Migrator::down(&db, Some(3)).await.expect("take three back");
+    assert_eq!(applied(&db).await, names().len() - 3);
+    assert_eq!(writers_of(&db, "taken_back").await, 1);
+    db.execute_unprepared("DROP FUNCTION note_taken_back() CASCADE")
+        .await
+        .expect("stop taking notes");
+    wipe(&db).await;
 }
 
 /// Every migration, stopped after every statement, on a real server.

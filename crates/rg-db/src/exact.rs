@@ -16,7 +16,7 @@
 //! unique indexes on MySQL go over a generated `<column>_exact`
 //! (`m20261226_000018_names_unique_by_their_bytes_mysql`).
 
-use sea_orm::sea_query::{Alias, Expr, Func, SimpleExpr};
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func, SimpleExpr};
 use sea_orm::{ColumnTrait, Condition, DatabaseBackend};
 
 /// `value` as MySQL compares it byte for byte. Selected beside a column, it
@@ -33,6 +33,7 @@ pub fn eq(backend: DatabaseBackend, column: impl ColumnTrait, name: &str) -> Con
             same.add(Expr::expr(bytes(column.into_expr())).eq(bytes(Expr::val(name))))
         }
         DatabaseBackend::Postgres | DatabaseBackend::Sqlite => same,
+        _ => unreachable!("no other database is supported"),
     }
 }
 
@@ -45,6 +46,7 @@ pub fn is_in(backend: DatabaseBackend, column: impl ColumnTrait, names: &[String
                 .is_in(names.iter().map(|name| bytes(Expr::val(name.as_str())))),
         ),
         DatabaseBackend::Postgres | DatabaseBackend::Sqlite => listed,
+        _ => unreachable!("no other database is supported"),
     }
 }
 

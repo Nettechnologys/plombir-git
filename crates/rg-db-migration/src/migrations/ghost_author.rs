@@ -42,7 +42,7 @@
 use std::future::Future;
 
 use sea_orm::sqlx::{Executor as _, Row as _, Sqlite};
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::SchemaManagerConnection;
 
@@ -159,6 +159,7 @@ impl GhostAuthorRebuild {
             DatabaseBackend::Sqlite => self.sqlite(manager, shape).await,
             DatabaseBackend::Postgres => self.postgres(manager, shape).await,
             DatabaseBackend::MySql => self.mysql(manager, shape).await,
+            _ => unreachable!("no other database is supported"),
         }
     }
 
@@ -226,15 +227,16 @@ impl GhostAuthorRebuild {
     {
         let migration = self.migration;
         let pool = match manager.get_connection() {
-            SchemaManagerConnection::Connection(
-                db @ DatabaseConnection::SqlxSqlitePoolConnection(_),
-            ) => db.get_sqlite_connection_pool(),
+            SchemaManagerConnection::Connection(db) if super::is_sqlite_pool(db) => {
+                db.get_sqlite_connection_pool()
+            }
             SchemaManagerConnection::Connection(_) => {
                 return Err(DbErr::Migration(format!(
                     "{migration}: SQLite rebuild received a non-SQLite connection"
                 )));
             }
-            SchemaManagerConnection::Transaction(_) => {
+            SchemaManagerConnection::Transaction(_)
+            | SchemaManagerConnection::OwnedTransaction(_) => {
                 return Err(DbErr::Migration(format!(
                     "{migration}: SQLite rebuild requires a non-transactional migration \
                      connection so its connection-local PRAGMAs can be set before BEGIN; \
@@ -575,7 +577,9 @@ impl GhostAuthorRebuild {
         live_columns: &[&str],
     ) -> Result<(), DbErr> {
         let rows = (&mut **connection)
-            .fetch_all(format!("SELECT name FROM pragma_table_info('{name}')").as_str())
+            .fetch_all(sea_orm::sqlx::AssertSqlSafe(format!(
+                "SELECT name FROM pragma_table_info('{name}')"
+            )))
             .await
             .map_err(|error| self.error(&format!("read the {name} columns"), error))?;
 
@@ -624,7 +628,7 @@ impl GhostAuthorRebuild {
         sql: &str,
     ) -> Result<(), DbErr> {
         (&mut **connection)
-            .execute(sql)
+            .execute(sea_orm::sqlx::AssertSqlSafe(sql.to_owned()))
             .await
             .map(|_| ())
             .map_err(|error| self.error(action, error))
@@ -637,7 +641,7 @@ impl GhostAuthorRebuild {
         sql: &str,
     ) -> Result<Option<i64>, DbErr> {
         (&mut **connection)
-            .fetch_optional(sql)
+            .fetch_optional(sea_orm::sqlx::AssertSqlSafe(sql.to_owned()))
             .await
             .map_err(|error| self.error(action, error))?
             .map(|row| {
@@ -654,7 +658,7 @@ impl GhostAuthorRebuild {
         sql: &str,
     ) -> Result<Option<String>, DbErr> {
         (&mut **connection)
-            .fetch_optional(sql)
+            .fetch_optional(sea_orm::sqlx::AssertSqlSafe(sql.to_owned()))
             .await
             .map_err(|error| self.error(action, error))?
             .map(|row| {
@@ -779,7 +783,7 @@ impl GhostAuthorRebuild {
     ) -> Result<Option<String>, DbErr> {
         let row = manager
             .get_connection()
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 r#"
             SELECT con.conname AS conname
@@ -859,7 +863,7 @@ impl GhostAuthorRebuild {
     ) -> Result<Option<String>, DbErr> {
         let row = manager
             .get_connection()
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::MySql,
                 "SELECT k.CONSTRAINT_NAME AS name
              FROM information_schema.KEY_COLUMN_USAGE k
@@ -889,6 +893,7 @@ impl RequiredReferenceRebuild {
             DatabaseBackend::Sqlite => self.sqlite(manager, with_references).await,
             DatabaseBackend::Postgres => self.postgres(manager, with_references).await,
             DatabaseBackend::MySql => self.mysql(manager, with_references).await,
+            _ => unreachable!("no other database is supported"),
         }
     }
 

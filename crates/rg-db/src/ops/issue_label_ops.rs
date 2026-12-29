@@ -99,7 +99,7 @@ pub async fn get_label_names_by_issue_ids(
         .join(", ");
     let backend = db.get_database_backend();
     let rows = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             format!(
                 "SELECT il.issue_id, l.name FROM issue_labels il \
@@ -195,7 +195,7 @@ pub async fn find_issues_with_all_labels(
     let count_sql = format!("SELECT COUNT(*) FROM ({matching_sql}) AS matched");
     let backend = db.get_database_backend();
     let total = db
-        .query_one(Statement::from_sql_and_values(
+        .query_one_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(backend, &count_sql),
             values.clone(),
@@ -207,7 +207,7 @@ pub async fn find_issues_with_all_labels(
     // Get paginated issue IDs
     let sql = format!("{matching_sql} ORDER BY il.issue_id DESC LIMIT {limit} OFFSET {offset}");
     let rows = db
-        .query_all(Statement::from_sql_and_values(
+        .query_all_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(backend, &sql),
             values,
@@ -250,7 +250,7 @@ mod tests {
     }
 
     async fn one_row(db: &DatabaseConnection, sql: &str) -> Option<QueryResult> {
-        db.query_one(Statement::from_string(
+        db.query_one_raw(Statement::from_string(
             db.get_database_backend(),
             sql.to_string(),
         ))

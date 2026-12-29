@@ -60,11 +60,11 @@ pub async fn ensure_exists(db: &DatabaseConnection) -> Result<(), DbErr> {
 pub async fn find_for_update(
     transaction: &DatabaseTransaction,
 ) -> Result<Option<instance_settings::Model>, DbErr> {
-    if transaction.get_database_backend() == DatabaseBackend::Sqlite {
+    if ConnectionTrait::get_database_backend(transaction) == DatabaseBackend::Sqlite {
         Entity::update_many()
             .col_expr(
                 instance_settings::Column::UpdatedAt,
-                sea_orm::sea_query::Expr::col(instance_settings::Column::UpdatedAt).into(),
+                sea_orm::sea_query::Expr::col(instance_settings::Column::UpdatedAt),
             )
             .filter(instance_settings::Column::Id.eq(SINGLETON_ID))
             .exec(transaction)

@@ -101,7 +101,7 @@ pub(crate) async fn settle_addresses<C: ConnectionTrait>(db: &C) -> Result<Settl
     let backend = db.get_database_backend();
     let mut proved = HashSet::new();
     for row in db
-        .query_all(
+        .query_all_raw(
             backend.build(
                 Query::select()
                     .column(alias("id"))
@@ -117,7 +117,7 @@ pub(crate) async fn settle_addresses<C: ConnectionTrait>(db: &C) -> Result<Settl
     let mut settled = Settled::default();
     let mut mailboxes: BTreeMap<String, Vec<Account>> = BTreeMap::new();
     for row in db
-        .query_all(
+        .query_all_raw(
             backend.build(
                 Query::select()
                     .columns([alias("id"), alias("username"), alias("email")])
@@ -181,7 +181,7 @@ async fn other_account_at<C: ConnectionTrait>(
     address: &str,
     not: i64,
 ) -> Result<Option<i64>, DbErr> {
-    db.query_one(
+    db.query_one_raw(
         db.get_database_backend().build(
             Query::select()
                 .column(alias("id"))
@@ -203,7 +203,7 @@ async fn rewrite<C: ConnectionTrait>(
     address: &str,
 ) -> Result<(), DbErr> {
     let backend = db.get_database_backend();
-    db.execute(
+    db.execute_raw(
         backend.build(
             Query::update()
                 .table(alias("users"))
@@ -212,7 +212,7 @@ async fn rewrite<C: ConnectionTrait>(
         ),
     )
     .await?;
-    db.execute(
+    db.execute_raw(
         backend.build(
             Query::update()
                 .table(alias("notification_deliveries"))
@@ -222,7 +222,7 @@ async fn rewrite<C: ConnectionTrait>(
         ),
     )
     .await?;
-    db.execute(
+    db.execute_raw(
         backend.build(
             Query::update()
                 .table(alias("email_confirmations"))
@@ -246,7 +246,7 @@ fn digest(value: &str) -> String {
 async fn rewrite_pending_links<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
     let backend = db.get_database_backend();
     let rows = db
-        .query_all(
+        .query_all_raw(
             backend.build(
                 Query::select()
                     .columns([alias("id"), alias("email")])
@@ -262,7 +262,7 @@ async fn rewrite_pending_links<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> 
             continue;
         };
         if address != email {
-            db.execute(
+            db.execute_raw(
                 backend.build(
                     Query::update()
                         .table(alias("email_confirmations"))
@@ -285,7 +285,7 @@ async fn report_shared<C: ConnectionTrait>(
     const ACTION: &str = "user.email_shared";
     let backend = db.get_database_backend();
     let known = db
-        .query_one(
+        .query_one_raw(
             backend.build(
                 Query::select()
                     .column(alias("id"))
@@ -311,7 +311,7 @@ async fn report_shared<C: ConnectionTrait>(
         "address_held_by": holder_id,
     })
     .to_string();
-    db.execute(
+    db.execute_raw(
         backend.build(
             Query::insert()
                 .into_table(alias("audit_log"))

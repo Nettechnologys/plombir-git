@@ -261,7 +261,7 @@ async fn restore_refuses_a_live_sqlite_pool_without_touching_any_database_file()
     );
 
     let live_row = live
-        .query_one(sea_orm::Statement::from_string(
+        .query_one_raw(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "SELECT value FROM marker".to_owned(),
         ))
@@ -300,7 +300,7 @@ async fn restore_refuses_a_live_sqlite_pool_without_touching_any_database_file()
         .await
         .unwrap();
     let restored_row = reopened
-        .query_one(sea_orm::Statement::from_string(
+        .query_one_raw(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Sqlite,
             "SELECT value FROM marker".to_owned(),
         ))

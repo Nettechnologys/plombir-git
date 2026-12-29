@@ -44,7 +44,7 @@ const KEY_INDEX: &str = "idx_pipelines_repo_concurrency_key";
 async fn write_keys(db: &SchemaManagerConnection<'_>) -> Result<(), DbErr> {
     let backend = db.get_database_backend();
     let unfinished = db
-        .query_all(Statement::from_string(
+        .query_all_raw(Statement::from_string(
             backend,
             "SELECT id, concurrency_group FROM pipelines \
              WHERE concurrency_group IS NOT NULL AND concurrency_key IS NULL \
@@ -54,7 +54,7 @@ async fn write_keys(db: &SchemaManagerConnection<'_>) -> Result<(), DbErr> {
     for row in unfinished {
         let id: i64 = row.try_get("", "id")?;
         let group: String = row.try_get("", "concurrency_group")?;
-        db.execute(Statement::from_sql_and_values(
+        db.execute_raw(Statement::from_sql_and_values(
             backend,
             crate::prepare_sql(
                 backend,

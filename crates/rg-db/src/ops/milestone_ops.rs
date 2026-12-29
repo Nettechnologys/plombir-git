@@ -123,7 +123,7 @@ pub async fn hold(tx: &DatabaseTransaction, id: i64) -> Result<bool> {
     MilestoneEntity::update_many()
         .col_expr(
             milestone::Column::UpdatedAt,
-            Expr::col(milestone::Column::UpdatedAt).into(),
+            Expr::col(milestone::Column::UpdatedAt),
         )
         .filter(milestone::Column::Id.eq(id))
         .exec(tx)
